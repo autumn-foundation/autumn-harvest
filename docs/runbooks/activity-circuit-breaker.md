@@ -107,6 +107,45 @@ The four knobs are:
 > running inline on the workflow worker; the `#[activity]` macro rejects
 > `circuit_breaker` on a local activity at compile time.
 
+## Forecasting a policy before an outage
+
+`harvest circuit forecast` replays the breaker against a steady stream of
+calls and a dependency that is down for a given time. It is local: it sends
+no request and opens no database. Use it to choose `failure_threshold`,
+`window` and `cooldown` before an incident tests them.
+
+```sh
+harvest circuit forecast --threshold 5 --window-secs 10 --cooldown-secs 30 \
+    --interval-ms 1000 --latency-ms 2500 --outage-secs 300
+```
+
+```text
+Circuit forecast for a 300s outage
+  policy:   trip at 5 failures in 10s, cooldown 30s
+  traffic:  one call every 1s, result after 2.5s
+  tripped:  at 6.5s
+  doomed:   15 calls hit the dead dependency
+  probes:   9 admitted, 8 failed
+  shielded: 285 calls during the outage (95.0%), 3 after recovery
+  closed:   at 303.5s, 3.5s after the dependency healed
+```
+
+| Flag | Meaning |
+|------|---------|
+| `--threshold` | `failure_threshold` of the policy (min 1). |
+| `--window-secs` | `window` of the policy, in seconds. |
+| `--cooldown-secs` | `cooldown` of the policy, in seconds. |
+| `--interval-ms` | The time between two calls (min 1). |
+| `--latency-ms` | The time from a dispatch to its result. The default is 0. |
+| `--outage-secs` | The length of the outage, from time zero. |
+| `--format` | `text` (default) or `json`. |
+
+A shorter cooldown closes the breaker sooner after the heal, but it sends
+more probes into the outage. A longer latency lets more calls start before
+the trip, because each failure reports late. The forecast counts each
+arrival as one dispatch decision. In `Defer` mode one task can arrive more
+than once, so the counts are decisions, not distinct tasks.
+
 ## Handling `CircuitOpen` in workflow code
 
 This section applies to `FailFast` mode. In defer mode, the workflow never
