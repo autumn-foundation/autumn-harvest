@@ -1,10 +1,10 @@
-//! Circuit breaker outage forecast: what does a breaker policy do in an outage?
+//! `harvest circuit forecast`: what does a breaker policy do in an outage?
 //!
-//! [`crate::circuit_breaker`] runs a breaker live, one dispatch at a time.
-//! [`crate::retry_ride_through`] asks how long one retrying call survives an
-//! outage. This module joins the two questions for the breaker. It replays
-//! the breaker state machine against a steady stream of calls and a
-//! dependency that is down for a given time.
+//! `autumn_harvest::circuit_breaker` runs a breaker live, one dispatch at a
+//! time. `autumn_harvest::retry_ride_through` asks how long one retrying call
+//! survives an outage. This command asks the same question of the breaker.
+//! It replays the breaker state machine against a steady stream of calls and
+//! a dependency that is down for a given time.
 //!
 //! The report answers the questions that tune a policy:
 //!
@@ -22,19 +22,25 @@
 //!   outage. Any other call succeeds.
 //! - A result and a dispatch at the same instant: the result comes first.
 //!
-//! The transitions are those of [`crate::circuit_breaker`]. A result from an
+//! The transitions are those of `autumn_harvest::circuit_breaker`. A result from an
 //! older breaker generation changes nothing. One probe runs at a time. A
 //! failed probe opens the breaker again at the time of its result. The model
-//! counts each arrival as one dispatch decision. In
-//! [`CircuitOpenMode::Defer`](crate::policy::CircuitOpenMode::Defer) mode a
+//! counts each arrival as one dispatch decision. In `Defer` mode a
 //! short-circuited task goes back to the queue, so one task can arrive more
 //! than once. The counts are then decisions, not distinct tasks.
 //!
 //! ## Example
 //!
+//! ```sh
+//! harvest circuit forecast --threshold 5 --window-secs 10 \
+//!     --cooldown-secs 30 --interval-ms 1000 --outage-secs 60
+//! ```
+//!
+//! The same forecast from Rust:
+//!
 //! ```rust
 //! use std::time::Duration;
-//! use autumn_harvest::circuit_forecast::{Traffic, forecast};
+//! use autumn_harvest_cli::circuit_forecast::{Traffic, forecast};
 //! use autumn_harvest::policy::CircuitBreakerPolicy;
 //!
 //! let secs = Duration::from_secs;
@@ -51,13 +57,15 @@
 //! assert_eq!(report.shielded_after_recovery, 4);
 //! ```
 //!
-//! The module is pure. It sends no SQL and reads no clock.
+//! The command is local. It sends no request and no SQL, and reads no clock.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use crate::circuit_breaker::CircuitPhase;
-use crate::policy::CircuitBreakerPolicy;
+use autumn_harvest::circuit_breaker::CircuitPhase;
+use autumn_harvest::policy::CircuitBreakerPolicy;
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{Value, json};
 
 /// The largest number of arrivals that one forecast replays.
 ///
@@ -324,13 +332,182 @@ pub fn forecast(
     Some(report)
 }
 
+/// Subcommands of `harvest circuit`.
+#[derive(Debug, Subcommand)]
+pub enum CircuitCommand {
+    /// Forecast what a breaker policy does through an outage.
+    ///
+    /// Local only: no request, no database. It replays the breaker against
+    /// one call every `--interval-ms` and a dependency that is down for
+    /// `--outage-secs`.
+    Forecast(ForecastArgs),
+}
+
+/// The output format of `harvest circuit forecast`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum ForecastFormat {
+    /// A short report for a person.
+    #[default]
+    Text,
+    /// One JSON object. Times are in seconds.
+    Json,
+}
+
+/// The arguments of `harvest circuit forecast`.
+#[derive(Debug, Args)]
+pub struct ForecastArgs {
+    /// Failures inside the window that trip the breaker.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub threshold: u32,
+    /// The rolling failure window, in seconds.
+    #[arg(long)]
+    pub window_secs: u64,
+    /// The time from a trip to the next probe, in seconds.
+    #[arg(long)]
+    pub cooldown_secs: u64,
+    /// The time between two calls, in milliseconds.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub interval_ms: u64,
+    /// The time from a dispatch to its result, in milliseconds.
+    #[arg(long, default_value_t = 0)]
+    pub latency_ms: u64,
+    /// The length of the outage, in seconds.
+    #[arg(long)]
+    pub outage_secs: u64,
+    /// Output format.
+    #[arg(long, value_enum, default_value_t)]
+    pub format: ForecastFormat,
+}
+
+impl ForecastArgs {
+    fn policy(&self) -> CircuitBreakerPolicy {
+        CircuitBreakerPolicy::new(
+            self.threshold,
+            Duration::from_secs(self.window_secs),
+            Duration::from_secs(self.cooldown_secs),
+        )
+    }
+
+    const fn traffic(&self) -> Traffic {
+        Traffic::new(
+            Duration::from_millis(self.interval_ms),
+            Duration::from_millis(self.latency_ms),
+        )
+    }
+}
+
+/// Run one `harvest circuit` command and return its output.
+///
+/// It returns `None` when the call interval is zero. The argument parser
+/// refuses that value, so only a direct caller can pass it.
+#[must_use]
+pub fn run(command: &CircuitCommand) -> Option<String> {
+    let CircuitCommand::Forecast(args) = command;
+    let report = forecast(
+        args.policy(),
+        args.traffic(),
+        Duration::from_secs(args.outage_secs),
+    )?;
+    Some(match args.format {
+        ForecastFormat::Text => render_text(args, &report),
+        ForecastFormat::Json => render_json(args, &report).to_string(),
+    })
+}
+
+/// Show a duration in the short form of `Debug`, with `0s` for zero.
+fn show(duration: Duration) -> String {
+    if duration.is_zero() {
+        "0s".to_owned()
+    } else {
+        format!("{duration:?}")
+    }
+}
+
+fn render_text(args: &ForecastArgs, report: &BreakerForecast) -> String {
+    let policy = args.policy();
+    let traffic = args.traffic();
+    let mut lines = vec![
+        format!("Circuit forecast for a {} outage", show(report.outage)),
+        format!(
+            "  policy:   trip at {} failures in {}, cooldown {}",
+            policy.failure_threshold,
+            show(policy.window),
+            show(policy.cooldown)
+        ),
+        format!(
+            "  traffic:  one call every {}, result after {}",
+            show(traffic.interval),
+            show(traffic.latency)
+        ),
+    ];
+    lines.push(report.tripped_at.map_or_else(
+        || "  tripped:  never, so every call in the outage hit the dependency".to_owned(),
+        |at| format!("  tripped:  at {}", show(at)),
+    ));
+    lines.push(format!(
+        "  doomed:   {} calls hit the dead dependency",
+        report.doomed
+    ));
+    lines.push(format!(
+        "  probes:   {} admitted, {} failed",
+        report.probes, report.failed_probes
+    ));
+    lines.push(format!(
+        "  shielded: {} calls during the outage ({:.1}%), {} after recovery",
+        report.shielded_during_outage,
+        report.outage_shield_ratio() * 100.0,
+        report.shielded_after_recovery
+    ));
+    match (report.closed_at, report.recovery_lag()) {
+        (Some(at), Some(lag)) => lines.push(format!(
+            "  closed:   at {}, {} after the dependency healed",
+            show(at),
+            show(lag)
+        )),
+        _ if report.truncated => {
+            lines.push(format!("  closed:   not within {} calls", report.arrivals));
+        }
+        _ => {}
+    }
+    lines.join("\n")
+}
+
+fn render_json(args: &ForecastArgs, report: &BreakerForecast) -> Value {
+    let secs = |d: Option<Duration>| d.map(|d| d.as_secs_f64());
+    json!({
+        "policy": {
+            "failure_threshold": args.threshold,
+            "window_secs": args.window_secs,
+            "cooldown_secs": args.cooldown_secs,
+        },
+        "traffic": {
+            "interval_ms": args.interval_ms,
+            "latency_ms": args.latency_ms,
+        },
+        "outage_secs": report.outage.as_secs_f64(),
+        "tripped_at_secs": secs(report.tripped_at),
+        "closed_at_secs": secs(report.closed_at),
+        "recovery_lag_secs": secs(report.recovery_lag()),
+        "arrivals": report.arrivals,
+        "doomed": report.doomed,
+        "shielded_during_outage": report.shielded_during_outage,
+        "shielded_after_recovery": report.shielded_after_recovery,
+        "outage_shield_ratio": report.outage_shield_ratio(),
+        "probes": report.probes,
+        "failed_probes": report.failed_probes,
+        "truncated": report.truncated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::time::Instant;
 
+    use clap::Parser;
+
     use super::*;
-    use crate::circuit_breaker::{
+    use autumn_harvest::circuit_breaker::{
         AttemptOutcome, CircuitBreakerRegistry, CircuitTransition, DispatchDecision, DispatchToken,
     };
 
@@ -340,7 +517,11 @@ mod tests {
         Duration::from_secs(n)
     }
 
-    fn run(policy: CircuitBreakerPolicy, traffic: Traffic, outage: Duration) -> BreakerForecast {
+    fn predict(
+        policy: CircuitBreakerPolicy,
+        traffic: Traffic,
+        outage: Duration,
+    ) -> BreakerForecast {
         forecast(policy, traffic, outage).expect("non-zero interval")
     }
 
@@ -416,7 +597,7 @@ mod tests {
     #[test]
     fn an_outage_below_the_threshold_never_trips() {
         let policy = CircuitBreakerPolicy::new(5, secs(10), secs(30));
-        let report = run(policy, Traffic::new(secs(1), Duration::ZERO), secs(3));
+        let report = predict(policy, Traffic::new(secs(1), Duration::ZERO), secs(3));
         assert_eq!(report.tripped_at, None);
         assert_eq!(report.closed_at, None);
         assert_eq!(report.recovery_lag(), None);
@@ -429,7 +610,7 @@ mod tests {
     #[test]
     fn a_long_outage_trips_probes_and_closes() {
         let policy = CircuitBreakerPolicy::new(5, secs(10), secs(30));
-        let report = run(policy, Traffic::new(secs(1), Duration::ZERO), secs(60));
+        let report = predict(policy, Traffic::new(secs(1), Duration::ZERO), secs(60));
         assert_eq!(report.tripped_at, Some(secs(4)));
         assert_eq!(report.closed_at, Some(secs(64)));
         assert_eq!(report.probes, 2);
@@ -445,7 +626,7 @@ mod tests {
     fn failures_spread_wider_than_the_window_never_trip() {
         // One failure every 6 s. A 10 s window holds at most two of them.
         let policy = CircuitBreakerPolicy::new(3, secs(10), secs(30));
-        let report = run(policy, Traffic::new(secs(6), Duration::ZERO), secs(600));
+        let report = predict(policy, Traffic::new(secs(6), Duration::ZERO), secs(600));
         assert_eq!(report.tripped_at, None);
         assert_eq!(report.doomed, 100);
     }
@@ -454,8 +635,8 @@ mod tests {
     fn latency_lets_more_calls_reach_the_dead_dependency() {
         // Results come 5 s late, so four more calls start before the trip.
         let policy = CircuitBreakerPolicy::new(5, secs(10), secs(30));
-        let fast = run(policy, Traffic::new(secs(1), Duration::ZERO), secs(60));
-        let slow = run(policy, Traffic::new(secs(1), secs(5)), secs(60));
+        let fast = predict(policy, Traffic::new(secs(1), Duration::ZERO), secs(60));
+        let slow = predict(policy, Traffic::new(secs(1), secs(5)), secs(60));
         assert_eq!(slow.tripped_at, Some(secs(9)));
         assert_eq!(slow.doomed, fast.doomed + 4);
     }
@@ -463,12 +644,12 @@ mod tests {
     #[test]
     fn a_shorter_cooldown_trades_probes_for_a_shorter_lag() {
         let traffic = Traffic::new(secs(1), Duration::ZERO);
-        let long = run(
+        let long = predict(
             CircuitBreakerPolicy::new(5, secs(10), secs(30)),
             traffic,
             secs(60),
         );
-        let short = run(
+        let short = predict(
             CircuitBreakerPolicy::new(5, secs(10), secs(7)),
             traffic,
             secs(60),
@@ -483,7 +664,7 @@ mod tests {
     #[test]
     fn the_replay_stops_at_the_arrival_cap() {
         let policy = CircuitBreakerPolicy::new(1, secs(1), secs(1));
-        let report = run(
+        let report = predict(
             policy,
             Traffic::new(Duration::from_nanos(1), Duration::ZERO),
             secs(10),
@@ -503,7 +684,7 @@ mod tests {
                         for outage in [secs(0), secs(2), secs(17), secs(90)] {
                             let policy = CircuitBreakerPolicy::new(threshold, window, cooldown);
                             let traffic = Traffic::new(secs(1), latency);
-                            let expected = run(policy, traffic, outage);
+                            let expected = predict(policy, traffic, outage);
                             let actual = live(policy, traffic, outage, expected.arrivals);
                             assert_eq!(
                                 actual, expected,
@@ -517,5 +698,81 @@ mod tests {
             }
         }
         assert_eq!(checked, 216);
+    }
+
+    /// The argument list of the example policy, with `overrides` applied.
+    fn argv(overrides: &[(&str, &str)]) -> Vec<String> {
+        let mut flags = vec![
+            ("--threshold", "5"),
+            ("--window-secs", "10"),
+            ("--cooldown-secs", "30"),
+            ("--interval-ms", "1000"),
+            ("--outage-secs", "60"),
+        ];
+        for &(flag, value) in overrides {
+            match flags.iter_mut().find(|(f, _)| *f == flag) {
+                Some(slot) => slot.1 = value,
+                None => flags.push((flag, value)),
+            }
+        }
+        ["harvest", "circuit", "forecast"]
+            .into_iter()
+            .chain(flags.into_iter().flat_map(<[&str; 2]>::from))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn parse(overrides: &[(&str, &str)]) -> ForecastArgs {
+        let cli = crate::Cli::try_parse_from(argv(overrides)).expect("valid arguments");
+        match cli.command {
+            crate::Commands::Circuit {
+                command: CircuitCommand::Forecast(args),
+            } => args,
+            other => panic!("parsed {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_cli_prints_the_text_report() {
+        let args = parse(&[]);
+        let text = super::run(&CircuitCommand::Forecast(args)).expect("non-zero interval");
+        assert_eq!(
+            text,
+            "Circuit forecast for a 60s outage\n\
+             \x20 policy:   trip at 5 failures in 10s, cooldown 30s\n\
+             \x20 traffic:  one call every 1s, result after 0s\n\
+             \x20 tripped:  at 4s\n\
+             \x20 doomed:   6 calls hit the dead dependency\n\
+             \x20 probes:   2 admitted, 1 failed\n\
+             \x20 shielded: 54 calls during the outage (90.0%), 4 after recovery\n\
+             \x20 closed:   at 64s, 4s after the dependency healed"
+        );
+    }
+
+    #[test]
+    fn the_cli_prints_json() {
+        let args = parse(&[("--format", "json"), ("--latency-ms", "5000")]);
+        let text = super::run(&CircuitCommand::Forecast(args)).expect("non-zero interval");
+        let value: Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(value["tripped_at_secs"], json!(9.0));
+        assert_eq!(value["doomed"], json!(10));
+        assert_eq!(value["traffic"]["latency_ms"], json!(5000));
+        assert_eq!(value["truncated"], json!(false));
+    }
+
+    #[test]
+    fn the_cli_reports_a_breaker_that_never_trips() {
+        let args = parse(&[("--outage-secs", "3")]);
+        let text = super::run(&CircuitCommand::Forecast(args)).expect("non-zero interval");
+        assert!(text.contains("tripped:  never"), "{text}");
+        assert!(!text.contains("closed:"), "{text}");
+    }
+
+    #[test]
+    fn the_cli_refuses_a_zero_interval_and_threshold() {
+        for (flag, value) in [("--interval-ms", "0"), ("--threshold", "0")] {
+            let args = argv(&[(flag, value)]);
+            assert!(crate::Cli::try_parse_from(args).is_err(), "{flag} {value}");
+        }
     }
 }

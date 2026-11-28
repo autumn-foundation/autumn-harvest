@@ -1207,6 +1207,13 @@ enum Commands {
         #[command(subcommand)]
         command: agents::AgentCommand,
     },
+    /// Forecast what a circuit breaker policy does through an outage.
+    ///
+    /// Local only: no request, no database.
+    Circuit {
+        #[command(subcommand)]
+        command: circuit_forecast::CircuitCommand,
+    },
     /// Manage workflow executions.
     #[command(alias = "workflows")]
     Workflow {
@@ -3903,6 +3910,7 @@ impl Cli {
             cmd @ (Commands::Backup { .. }
             | Commands::Dr { .. }
             | Commands::Partition { .. }
+            | Commands::Circuit { .. }
             | Commands::DetCheck { .. }
             | Commands::Debug { .. }
             | Commands::Schema { .. }
@@ -3975,6 +3983,7 @@ impl ApiRequest {
 
 mod agent_profile;
 mod agents;
+pub mod circuit_forecast;
 pub mod debug;
 pub mod debug_tui;
 pub mod tui;
@@ -4046,6 +4055,15 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
     // execute path.
     if let Commands::Partition { command } = &cli.command {
         return run_partition(command).await;
+    }
+
+    // `circuit` is a local forecast: no HTTP, no database.
+    if let Commands::Circuit { command } = &cli.command {
+        let output = circuit_forecast::run(command).ok_or(CliError::MissingInput {
+            label: "--interval-ms must be at least 1",
+        })?;
+        println!("{output}");
+        return Ok(());
     }
 
     // det-check is read-only local source analysis: no HTTP, handled entirely
