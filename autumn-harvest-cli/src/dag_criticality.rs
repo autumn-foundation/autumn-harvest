@@ -16,9 +16,37 @@
 //! The analyzer is pure and deterministic. A fixed seed drives a `SplitMix64`
 //! generator, so the same inputs always give the same report. It sends no SQL
 //! and reads no clock.
+//!
+//! The module lives in the CLI crate, not in core. It uses only the public
+//! DAG API.
+//!
+//! ## Example
+//!
+//! ```rust
+//! use std::time::Duration;
+//! use autumn_harvest::dag::DagBuilder;
+//! use autumn_harvest_cli::dag_criticality::{DagCriticalityAnalyzer, DurationRange};
+//!
+//! fn fetch() {}
+//! fn enrich() {}
+//!
+//! let s = Duration::from_secs;
+//! let mut builder = DagBuilder::new();
+//! let _ = builder.activity(fetch);
+//! let _ = builder.activity(enrich);
+//! let dag = builder.build().unwrap();
+//!
+//! let report = DagCriticalityAnalyzer::new(dag)
+//!     .estimate("fetch", DurationRange::new(s(4), s(6), s(8)).unwrap())
+//!     .estimate("enrich", DurationRange::new(s(2), s(4), s(7)).unwrap())
+//!     .with_seed(42)
+//!     .analyze();
+//! // The fetch branch sets the run time in most trials.
+//! assert_eq!(report.ranked()[0].name, "fetch");
+//! assert!(report.probability_within(s(8)) == 1.0);
+//! ```
 
-use crate::dag::DagDefinition;
-use crate::dag_slack::to_duration;
+use autumn_harvest::dag::DagDefinition;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -288,6 +316,14 @@ impl DagCriticalityAnalyzer {
     }
 }
 
+/// Convert nanoseconds to a `Duration`. A value past `Duration::MAX` saturates.
+fn to_duration(nanos: u128) -> Duration {
+    u64::try_from(nanos / 1_000_000_000).map_or(Duration::MAX, |secs| {
+        // The remainder is below 1e9, so it fits in `u32`.
+        Duration::new(secs, (nanos % 1_000_000_000) as u32)
+    })
+}
+
 /// Convert a count to `f64`. A count above `u32::MAX` saturates.
 fn count_f64(n: usize) -> f64 {
     f64::from(u32::try_from(n).unwrap_or(u32::MAX))
@@ -316,8 +352,8 @@ impl SplitMix64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dag::DagBuilder;
-    use crate::dag_slack::DagSlackAnalyzer;
+    use autumn_harvest::dag::DagBuilder;
+    use autumn_harvest::dag_slack::DagSlackAnalyzer;
 
     fn a() {}
     fn b() {}
