@@ -1,6 +1,6 @@
 # `GET /admin/status` — the stalled-workflows anti-join
 
-`status_summary::count_stalled_candidates` (`autumn-harvest-plugin/src/status_summary.rs`)
+`status_summary::count_stalled_candidates` (`crates/autumn-harvest-plugin/src/status_summary.rs`)
 counts stalled candidates for the `stalled_workflows` subsystem of
 `GET /admin/status` (issue #679). Issue #1643 profiled it and found its
 `harvest_events` anti-join responsible for 86.9% of a request's buffers on a
@@ -75,7 +75,7 @@ active-execution count, which is deployment-specific.
 |:--|:--|
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16 (Ubuntu), default `shared_buffers` |
-| Harness | `autumn-harvest-plugin/tests/status_summary_stalled_perf.rs` |
+| Harness | `crates/autumn-harvest-plugin/tests/status_summary_stalled_perf.rs` |
 | Artifacts | `docs/perf-artifacts/status-summary-stalled-cte/` (committed, this page's source) |
 
 ```bash

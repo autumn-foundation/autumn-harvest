@@ -55,11 +55,11 @@ ignore = [
     # ptr::drop_in_place before calling self.detach(), so a panicking Drop
     # skips detach and leaves dangling list pointers). FIXED for our own
     # instance in the scheduled-batch bump flagged by the prior Ballast PR:
-    # autumn-harvest/Cargo.toml's `lru = "0.16"` -> `"0.18"`, lockfile at
+    # crates/autumn-harvest/Cargo.toml's `lru = "0.16"` -> `"0.18"`, lockfile at
     # 0.18.4 (patched >= 0.18.2). CHANGELOG.md read start to finish
     # (0.16.4 -> 0.18.4): every entry is additive (new methods, MSRV bumps,
     # this exact panic-safety fix); nothing touches new/put/get/pop/len/
-    # is_empty/cap, the only methods autumn-harvest/src/cache.rs calls.
+    # is_empty/cap, the only methods crates/autumn-harvest/src/cache.rs calls.
     # Rehearsal: `cargo check -p autumn-harvest --all-features` and
     # `cargo test -p autumn-harvest --lib cache::` (8 tests) both green;
     # `cargo check --workspace` green; the bump also unified with autumn-web's
@@ -139,7 +139,7 @@ ignore = [
     # version workspace-wide, so this also fixes the copy reqwest, the AWS
     # SDK, autumn-web and jsonwebtoken each pull transitively, not just a
     # direct dependency's copy. Lockfile-only: `url = "2"` in
-    # autumn-harvest/Cargo.toml and autumn-harvest-cli/Cargo.toml needed no
+    # crates/autumn-harvest/Cargo.toml and crates/autumn-harvest-cli/Cargo.toml needed no
     # manifest change, and no other package version moved except
     # form_urlencoded 1.2.2 -> 1.2.3 (url's own dependency, same advisory).
     #
@@ -160,7 +160,7 @@ ignore = [
     # process's own configuration (an RPC server endpoint, a Vault path),
     # not from attacker input. The repo's other `url::Url`-returning public
     # function, `completion_callback::validate_target_url`
-    # (autumn-harvest/src/completion_callback.rs:309), is the SSRF guard
+    # (crates/autumn-harvest/src/completion_callback.rs:309), is the SSRF guard
     # for operator-registered callback URLs; it rejects every scheme except
     # `http`/`https` before returning the parsed `Url` and never calls
     # `.origin()` on it at all.
@@ -270,7 +270,7 @@ ignore = [
     # Code in this workspace runs no P-256 or P-384 secret-key operation.
     # The `oidc` feature only verifies ID tokens, and each verify input is
     # public. The only JWT signer here is a test that uses EdDSA
-    # (autumn-harvest-plugin/tests/oidc_login.rs:194-199). Ed25519 does not
+    # (crates/autumn-harvest-plugin/tests/oidc_login.rs:194-199). Ed25519 does not
     # use crypto-bigint. A secret-key operation on 0.5.5 needs a host app
     # that signs ES256 or ES384 with jsonwebtoken. Any leak depends on the
     # compiler and the CPU.
@@ -325,7 +325,7 @@ ignore = [
     # version = "1.88.0"` — 1.94.0+ requires rustc 1.91 — so a manifest
     # bump wasn't even available as an option before this fix.)
     #
-    # Fix: autumn-harvest-plugin/Cargo.toml's `aws-sdk-sqs` dependency now
+    # Fix: crates/autumn-harvest-plugin/Cargo.toml's `aws-sdk-sqs` dependency now
     # requests `default-https-client` instead of `rustls`. This is a
     # feature-flag change only — no version bump, no MSRV change.
     # `aws-config`'s own `rustls` feature was left as-is; it already
@@ -353,7 +353,7 @@ ignore = [
     # The only path is `serde_yaml` 0.9.34, itself deprecated. Since
     # `autumn-web` 0.9.0 moved to `serde-saphyr`, one crate pulls it in: our
     # own dev-dependency in autumn-harvest/Cargo.toml. `grep -rl serde_yaml
-    # autumn-harvest/tests` (re-run at each revisit, since this count drifts
+    # crates/autumn-harvest/tests` (re-run at each revisit, since this count drifts
     # as guards are added) finds 11 integration-test modules importing it
     # directly, not three: `slo_pack_docs`, `supply_chain_ci`,
     # `formal_trace_coverage`, `formal_models_coverage`,

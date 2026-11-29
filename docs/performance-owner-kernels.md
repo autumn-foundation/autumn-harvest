@@ -2,17 +2,17 @@
 
 This page profiles the pure kernels that owner mode runs around each decision
 ([ADR 0009](adr/0009-decision-owner.md), issues #2249 and #2256).
-`DecisionPartition::for_workflow_id` (`autumn-harvest/src/decision_owner.rs:130`)
+`DecisionPartition::for_workflow_id` (`crates/autumn-harvest/src/decision_owner.rs:130`)
 hashes a workflow id to its partition. `OwnerKey::of` (`decision_owner.rs:397`)
 calls it three times per decision: in `pin_owner_tenure`
-(`autumn-harvest/src/worker.rs:22996`), in `prepare_workflow_task_with_cache`
+(`crates/autumn-harvest/src/worker.rs:22996`), in `prepare_workflow_task_with_cache`
 (`worker.rs:23092`) and in `process_workflow_task` (`worker.rs:26628`). Each
 workflow-task enqueue stamps its row once through `with_decision_partition`
-(`autumn-harvest/src/queue.rs:453`). Each owner wake hashes once in
-`resolve_owner_notes` (`autumn-harvest/src/notify.rs:805`). `OwnedClaim::mask`
+(`crates/autumn-harvest/src/queue.rs:453`). Each owner wake hashes once in
+`resolve_owner_notes` (`crates/autumn-harvest/src/notify.rs:805`). `OwnedClaim::mask`
 (`decision_owner.rs:999`) runs once per owned claim query, an empty poll
 included (`queue.rs:2561`, `queue.rs:3503`, `queue.rs:3573`).
-`group_commit::plan_batch` (`autumn-harvest/src/group_commit.rs:64`) runs
+`group_commit::plan_batch` (`crates/autumn-harvest/src/group_commit.rs:64`) runs
 once per `Lane::take` (`group_commit.rs:273`). `LeaseWrite::done`
 (`decision_owner.rs:530`) runs once per renewal or release
 (`decision_owner.rs:1689`). A renewal runs every TTL / 3
@@ -32,7 +32,7 @@ partitions.
 
 ## Workload
 
-[`benches/owner_kernels_profile.rs`](../autumn-harvest/benches/owner_kernels_profile.rs)
+[`benches/owner_kernels_profile.rs`](../crates/autumn-harvest/benches/owner_kernels_profile.rs)
 drives the public kernels with fixed inputs. `OWNER_KERNELS_PROFILE_SHAPE`
 picks the kernel, and `OWNER_KERNELS_PROFILE_N` sets its size:
 

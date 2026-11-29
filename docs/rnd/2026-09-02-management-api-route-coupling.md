@@ -6,7 +6,7 @@
 > does not show up as conflicts. Do not split `api.rs` to cut conflicts.
 
 **Status:** findings memo — no RFC, no decision required from architecture review.
-**Scope examined:** `autumn-harvest/`, `autumn-harvest-plugin/`, `autumn-harvest-cli/`
+**Scope examined:** `crates/autumn-harvest/`, `crates/autumn-harvest-plugin/`, `crates/autumn-harvest-cli/`
 only (the workspace crates with source history relevant to the management
 API and the execution kernel — `autumn-harvest-macros`, `autumn-harvest-redis`
 and `autumn-harvest-sqlite` are deliberately excluded from both the query and
@@ -22,7 +22,7 @@ the denominator below), full commit history from the first commit
 # analyzed cutoff (2026-08-27); pinned so this reproduces the documented
 # 478-commit denominator even after trunk-dev advances further.
 git log --format='@@%H' --name-only 562c7815118e2a486350e8a3ceb879caa28c0212 -- \
-  'autumn-harvest/src/*.rs' 'autumn-harvest-plugin/src/*.rs' 'autumn-harvest-cli/src/*.rs' \
+  'crates/autumn-harvest/src/*.rs' 'crates/autumn-harvest-plugin/src/*.rs' 'crates/autumn-harvest-cli/src/*.rs' \
   > cochange_raw.txt
 # then: parse '@@<sha>' blocks, count per-file touch frequency and pairwise
 # co-change frequency across files in the same commit (see script in this
@@ -36,16 +36,16 @@ Top 10 files by commit-touch frequency, over 478 commits:
 
 | touches | % of commits | file | lines (HEAD) |
 |---:|---:|---|---:|
-| 212 | 44.4% | `autumn-harvest-plugin/src/api.rs` | 55,185 |
-| 163 | 34.1% | `autumn-harvest/src/worker.rs` | 35,926 |
-| 163 | 34.1% | `autumn-harvest/src/lib.rs` | 876 |
-| 125 | 26.2% | `autumn-harvest/src/context.rs` | 29,178 |
-| 89 | 18.6% | `autumn-harvest/src/builder.rs` | — |
-| 84 | 17.6% | `autumn-harvest-cli/src/lib.rs` | — |
-| 81 | 16.9% | `autumn-harvest-plugin/src/ui.rs` | 15,431 |
-| 80 | 16.7% | `autumn-harvest-plugin/src/plugin.rs` | 4,107 |
-| 74 | 15.5% | `autumn-harvest/src/telemetry.rs` | — |
-| 69 | 14.4% | `autumn-harvest/src/schema.rs` | — |
+| 212 | 44.4% | `crates/autumn-harvest-plugin/src/api.rs` | 55,185 |
+| 163 | 34.1% | `crates/autumn-harvest/src/worker.rs` | 35,926 |
+| 163 | 34.1% | `crates/autumn-harvest/src/lib.rs` | 876 |
+| 125 | 26.2% | `crates/autumn-harvest/src/context.rs` | 29,178 |
+| 89 | 18.6% | `crates/autumn-harvest/src/builder.rs` | — |
+| 84 | 17.6% | `crates/autumn-harvest-cli/src/lib.rs` | — |
+| 81 | 16.9% | `crates/autumn-harvest-plugin/src/ui.rs` | 15,431 |
+| 80 | 16.7% | `crates/autumn-harvest-plugin/src/plugin.rs` | 4,107 |
+| 74 | 15.5% | `crates/autumn-harvest/src/telemetry.rs` | — |
+| 69 | 14.4% | `crates/autumn-harvest/src/schema.rs` | — |
 
 `api.rs` also anchors the great majority of the strongest pairwise co-change
 edges in the whole graph (e.g. it co-changes with `worker.rs` in 79 commits,
@@ -54,7 +54,7 @@ with `plugin.rs` in 66, with `ui.rs` in 64, with `audit.rs` in 64, with
 it is not just individually hot, it is the thing that near-every other hot
 file collides with.
 
-`api.rs` size at each tagged release (`git show <tag>:autumn-harvest-plugin/src/api.rs | wc -l`):
+`api.rs` size at each tagged release (`git show <tag>:crates/autumn-harvest-plugin/src/api.rs | wc -l`):
 
 | v0.1.0 | v0.2.0 | v0.3.0 | v0.4.0 | v0.5.0 | trunk-dev |
 |---:|---:|---:|---:|---:|---:|
@@ -102,7 +102,7 @@ Both are present in the top 10, and they should not be treated the same way:
   lower, not the design pedigree.
 - **Accidental, and the outlier:** `api.rs` (and, at smaller scale,
   `ui.rs`) is not inherent. Every other domain concern in
-  `autumn-harvest-plugin/src/` is already factored into its own file —
+  `crates/autumn-harvest-plugin/src/` is already factored into its own file —
   `dag_retry.rs`, `dag_graph.rs`, `mcp_tools.rs`, `preflight.rs`,
   `shard_health.rs`, `status_summary.rs`, `queue_coverage.rs`,
   `canary.rs`, `webhook_receiver.rs`, `lineage.rs`, `schedule_runs.rs`,

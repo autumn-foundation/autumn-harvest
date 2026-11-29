@@ -15,7 +15,7 @@ The [safety report](../safety-report.md) collects the results of this harness
 by guarantee, with a command for each result (issue #2004).
 
 ```toml
-# autumn-harvest/Cargo.toml
+# crates/autumn-harvest/Cargo.toml
 [features]
 chaos = ["db"]      # implies db; never in `default`
 ```

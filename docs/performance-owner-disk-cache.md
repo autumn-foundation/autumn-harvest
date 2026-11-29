@@ -35,9 +35,9 @@ parses, two SHA-256 hashes and a commit.
 
 ## Workload
 
-[`benches/owner_disk_cache_profile.rs`](../autumn-harvest/benches/owner_disk_cache_profile.rs)
+[`benches/owner_disk_cache_profile.rs`](../crates/autumn-harvest/benches/owner_disk_cache_profile.rs)
 drives the public
-[`OwnerDiskCache`](../autumn-harvest/src/owner_disk_cache.rs) API. It writes
+[`OwnerDiskCache`](../crates/autumn-harvest/src/owner_disk_cache.rs) API. It writes
 a real SQLite file and opens no Postgres connection. A history starts with
 `WorkflowStarted`. Pairs of `ActivityScheduled` and `ActivityCompleted`
 follow, each with an order payload. The first scheduled and completed events

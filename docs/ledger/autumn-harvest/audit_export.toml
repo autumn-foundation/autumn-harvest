@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/audit_export.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/audit_export.rs`. See `docs/ledger/README.md`.
 
 ["apply_outcome"]
 driver = "per_tick"

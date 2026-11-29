@@ -237,7 +237,7 @@ jobs:
         # (README.md's Quick example, Chapter 1's fastest path), and it
         # deliberately refuses to run as `root` — a real situation for Docker
         # devcontainers and many CI base images, not a hypothetical, per the
-        # dev runtime's own doc comment (autumn-harvest-plugin/src/dev/postgres.rs,
+        # dev runtime's own doc comment (crates/autumn-harvest-plugin/src/dev/postgres.rs,
         # refuse_to_run_as_root). Neither front-door doc used to say so, so a
         # newcomer in one of those environments hit an undocumented hard stop
         # on the very first command. See xtask/src/check/dev_runtime_root_caveat.rs.
@@ -311,10 +311,10 @@ jobs:
         # directly-constructed ConnectorRuntime, the exact audience the
         # section addresses -- installed RecordingDeadLetterSink, an
         # in-memory, test-only sink per its own doc comment
-        # (autumn-harvest-plugin/src/connector/dead_letter.rs). It never
+        # (crates/autumn-harvest-plugin/src/connector/dead_letter.rs). It never
         # writes harvest_connector_dead_letters -- that is
         # PostgresDeadLetterSink, which is what HarvestPlugin itself
-        # installs as the real default (autumn-harvest-plugin/src/plugin.rs).
+        # installs as the real default (crates/autumn-harvest-plugin/src/plugin.rs).
         # A newcomer who copies the example gets a runtime that compiles,
         # runs, and acknowledges poison messages with no error, but never
         # durably records them: they vanish on restart. See
@@ -327,7 +327,7 @@ jobs:
         # a single-argument closure returning a bare WorkflowId.
         # SourceBinding::map_json requires
         # Fn(&MessageCtx, T) -> Result<MappedMessage, E>
-        # (autumn-harvest-plugin/src/connector/binding.rs) -- every other
+        # (crates/autumn-harvest-plugin/src/connector/binding.rs) -- every other
         # mapping closure in this chapter, and both shipped examples, take
         # the message context plus the typed body and return a
         # MappedMessage. A newcomer following the cutover recipe -- the one
@@ -584,8 +584,8 @@ jobs:
 
       # Folio corpus harness: config-key / env-var / CLI-flag drift scan (see
       # xtask/src/audit/config_cli_drift.rs). Ground truth is extracted
-      # mechanically from autumn-harvest-plugin/src/config.rs and
-      # autumn-harvest-cli/src/lib.rs, so this stays accurate as the config
+      # mechanically from crates/autumn-harvest-plugin/src/config.rs and
+      # crates/autumn-harvest-cli/src/lib.rs, so this stays accurate as the config
       # schema and CLI evolve without hand-maintaining a list here. No
       # network. Exits 1 only on a drift hit
       # inside the reader corpus; a hit inside docs/plans/,
@@ -630,8 +630,8 @@ jobs:
           cargo xtask audit required-migration-versions-sync --self-test
           cargo xtask audit required-migration-versions-sync
 
-      # Issue #2521: autumn-harvest-cli/src/lib.rs and
-      # autumn-harvest-plugin/src/dev/dsn.rs each define
+      # Issue #2521: crates/autumn-harvest-cli/src/lib.rs and
+      # crates/autumn-harvest-plugin/src/dev/dsn.rs each define
       # is_connection_keyword with the same libpq KEYWORDS list. Two copies
       # are below the rule-of-three merge bar, and hoisting the list into
       # autumn-harvest core would be a public-API change needing a human
@@ -642,8 +642,8 @@ jobs:
           cargo xtask audit libpq-keyword-sync --self-test
           cargo xtask audit libpq-keyword-sync
 
-      # Issue #2625: autumn-harvest/src/lib.rs and
-      # autumn-harvest-macros/src/lib.rs each parse the same human-readable
+      # Issue #2625: crates/autumn-harvest/src/lib.rs and
+      # crates/autumn-harvest-macros/src/lib.rs each parse the same human-readable
       # byte-size format. Two copies are below the rule-of-three merge bar,
       # and autumn-harvest-macros is a proc-macro crate that cannot depend on
       # autumn-harvest, so the code links them and does not merge them. This
@@ -656,7 +656,7 @@ jobs:
 
       # Issue #2492: every diesel table! keeps 32 columns or fewer, so the
       # workspace and every embedder build diesel at its default tier. A wider
-      # table splits over two declarations (autumn-harvest/src/table_split.rs).
+      # table splits over two declarations (crates/autumn-harvest/src/table_split.rs).
       - name: Diesel table width (cargo xtask audit diesel-table-width)
         run: |
           cargo xtask audit diesel-table-width --self-test
@@ -759,7 +759,7 @@ jobs:
           python3 -m pip install --quiet --disable-pip-version-check \
             "openapi-spec-validator==0.9.0"
           python3 -m openapi_spec_validator docs/openapi.json
-          python3 -m openapi_spec_validator autumn-harvest-plugin/openapi.json
+          python3 -m openapi_spec_validator crates/autumn-harvest-plugin/openapi.json
 
       # Workflow YAML parse check (see xtask/src/audit/workflow_yaml_parse/).
       # GitHub runs an unparsable workflow file as a zero-job failed run on
@@ -2408,8 +2408,8 @@ jobs:
         # The template names the autumn-web series of the plugin in this tree.
         run: |
           cargo build --manifest-path "${RUNNER_TEMP}/scaffold/Cargo.toml" \
-            --config 'patch.crates-io.autumn-harvest.path="autumn-harvest"' \
-            --config 'patch.crates-io.autumn-harvest-plugin.path="autumn-harvest-plugin"'
+            --config 'patch.crates-io.autumn-harvest.path="crates/autumn-harvest"' \
+            --config 'patch.crates-io.autumn-harvest-plugin.path="crates/autumn-harvest-plugin"'
       - name: Run the scaffold and assert a workflow reaches COMPLETED
         # Boots the generated app, triggers its workflow, and polls the execution
         # to a terminal state — the literal AC-8 assertion ("generate, build, and
@@ -2957,7 +2957,7 @@ jobs:
         # `From<HarvestError> for String`). Not a syntax error, so
         # `cargo xtask audit doc-snippet-syntax` passed it clean. The
         # same broken snippet also lived, unenforced, inside
-        # autumn-harvest/examples/long_lived_entity_deadline.rs's own
+        # crates/autumn-harvest/examples/long_lived_entity_deadline.rs's own
         # ```rust,ignore``` module-doc illustration, so this checks both.
         # Whether a `.map_err(...)` closure actually produces `String` is a
         # type-checker property, not a text shape (review found two
@@ -3157,7 +3157,7 @@ jobs:
   # Under --cfg shuttle, `slot_tuner` takes the Shuttle semaphore, which the
   # db-gated `worker.rs` does not pass. See docs/testing/loom.md and
   # docs/testing/shuttle.md. The guard in
-  # autumn-harvest/tests/integration/concurrency_model_ci.rs asserts this
+  # crates/autumn-harvest/tests/integration/concurrency_model_ci.rs asserts this
   # wiring.
   #
   # Branch protection lists required checks by name. Add "Loom models" and
@@ -3357,7 +3357,7 @@ jobs:
   # split: `--report` prints only the analyzed/proven/unknown/found/allowed
   # counts on stderr, so `time` measures emit + analysis as one wall clock.
   #
-  # Every step below is asserted by `autumn-harvest-verify/tests/ci_wiring.rs`,
+  # Every step below is asserted by `crates/autumn-harvest-verify/tests/ci_wiring.rs`,
   # which fails if one is deleted or renamed. Two of them are env-gated or
   # non-strict and would go quiet rather than red if they simply stopped
   # running.
@@ -3420,7 +3420,7 @@ jobs:
 
   # Issue #962, AC6's *second* corpus: "the repo's own examples/ + test workflow
   # corpus". The job above covers `examples/`. This one covers
-  # `autumn-harvest/tests/`, whose `#[workflow]` fns are the largest body of
+  # `crates/autumn-harvest/tests/`, whose `#[workflow]` fns are the largest body of
   # workflow code in the repository that the analyzer's author did not write —
   # i.e. the highest-value false-positive sample after the examples.
   #
@@ -3440,7 +3440,7 @@ jobs:
   #
   # Non-strict, like the examples gate: `unknown` warns, only a
   # `nondeterminism-found` fails. Asserted by
-  # `autumn-harvest-verify/tests/ci_wiring.rs::tests_corpus_step_is_wired_into_ci`.
+  # `crates/autumn-harvest-verify/tests/ci_wiring.rs::tests_corpus_step_is_wired_into_ci`.
   harvest-verify-tests:
     name: Semantic determinism analysis (test workflow corpus)
     needs: changes

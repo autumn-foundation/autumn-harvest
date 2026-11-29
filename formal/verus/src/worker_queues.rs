@@ -45,7 +45,7 @@ pub open spec fn spec_pin_misses(explicit: bool, pin_set: bool, pin_hits: bool) 
     !explicit && pin_set && !pin_hits
 }
 
-// mirror: autumn-harvest-plugin/src/worker_queues.rs queue_source
+// mirror: crates/autumn-harvest-plugin/src/worker_queues.rs queue_source
 pub fn queue_source(explicit: bool, pin_hits: bool) -> (r: QueueSource)
     ensures
         r == spec_queue_source(explicit, pin_hits),
@@ -57,7 +57,7 @@ pub fn queue_source(explicit: bool, pin_hits: bool) -> (r: QueueSource)
     }
 }
 
-// mirror: autumn-harvest-plugin/src/worker_queues.rs pin_misses
+// mirror: crates/autumn-harvest-plugin/src/worker_queues.rs pin_misses
 pub fn pin_misses(explicit: bool, pin_set: bool, pin_hits: bool) -> (r: bool)
     ensures
         r == spec_pin_misses(explicit, pin_set, pin_hits),

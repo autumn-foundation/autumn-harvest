@@ -122,7 +122,7 @@ With the `testing` feature:
 
 - Integration tests use `testcontainers` for ephemeral Postgres
 - `HistoryMatcher` enables deterministic replay verification
-- Example: `autumn-harvest/tests/integration/integration_e2e.rs`
+- Example: `crates/autumn-harvest/tests/integration/integration_e2e.rs`
 
 ## Crate Metrics
 

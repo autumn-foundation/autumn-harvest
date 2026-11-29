@@ -2,7 +2,7 @@
 
 Issue #2254 tests owner failover against real Postgres. Owner mode is the
 stage 1a model of [ADR 0009](adr/0009-decision-owner.md). The suite is
-`autumn-harvest/tests/integration/owner_failover_tests.rs`. CI runs it on
+`crates/autumn-harvest/tests/integration/owner_failover_tests.rs`. CI runs it on
 the Linux database job.
 
 ## Result

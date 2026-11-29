@@ -459,7 +459,7 @@ pub fn run_capture(ctx: &Ctx, capture: &Capture) -> Result<ExitCode> {
 }
 
 /// The production file that a toggled capture reverts for its "before" half.
-pub const QUEUE_RS: &str = "autumn-harvest/src/queue.rs";
+pub const QUEUE_RS: &str = "crates/autumn-harvest/src/queue.rs";
 
 /// One evidence-capture test that runs twice: on the tree as checked out, then
 /// on `queue.rs` without the fix.
@@ -886,7 +886,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = fs::temp_dir().unwrap();
         let root = dir.path().join("repo");
-        fs::create_dir_all(root.join("autumn-harvest/src")).unwrap();
+        fs::create_dir_all(root.join("crates/autumn-harvest/src")).unwrap();
         git(&root, &["init", "-q"]);
         git(&root, &["config", "user.name", "xtask"]);
         git(&root, &["config", "user.email", "xtask@example.invalid"]);
@@ -900,8 +900,8 @@ mod tests {
         fs::write_string(
             &stub,
             "#!/bin/sh\n\
-             if grep -q MARKER autumn-harvest/src/queue.rs; then label=after; else label=before; fi\n\
-             cp autumn-harvest/src/queue.rs \"../seen-$label\"\n\
+             if grep -q MARKER crates/autumn-harvest/src/queue.rs; then label=after; else label=before; fi\n\
+             cp crates/autumn-harvest/src/queue.rs \"../seen-$label\"\n\
              if [ $label = before ] && [ -e ../fail-before ]; then exit 7; fi\n\
              echo \"== capture complete: label=$label, ok\"\n",
         )
@@ -957,7 +957,7 @@ mod tests {
         );
         assert_eq!(
             git(&ctx.root, &["status", "--porcelain"]),
-            "MM autumn-harvest/src/queue.rs\n"
+            "MM crates/autumn-harvest/src/queue.rs\n"
         );
         assert_eq!(
             git(&ctx.root, &["show", &format!(":{QUEUE_RS}")]),
@@ -984,7 +984,7 @@ mod tests {
         );
         assert_eq!(
             git(&ctx.root, &["status", "--porcelain"]),
-            "M  autumn-harvest/src/queue.rs\n"
+            "M  crates/autumn-harvest/src/queue.rs\n"
         );
     }
 

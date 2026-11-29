@@ -1,7 +1,7 @@
 # Harvest capacity results — open loop, 1 shard
 
 Reference numbers for the open-loop capacity scenario, produced by
-`autumn-harvest/benches/e2e_bench.rs` on `dad23f0` (`trunk-dev` plus this
+`crates/autumn-harvest/benches/e2e_bench.rs` on `dad23f0` (`trunk-dev` plus this
 scenario). This file is a snapshot. A later run adds its own file. See
 [`../benchmarks.md`](../benchmarks.md#capacity-under-an-open-loop) for the
 method and how to reproduce any number here.
@@ -103,7 +103,7 @@ and both capacity arms.
 | Logical CPUs | 4 |
 | OS | linux / x86_64 |
 | Profile | `bench` (release) |
-| Harness | `autumn-harvest/tests/integration/e2e_bench_support.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/e2e_bench_support.rs` |
 | Workers | 1 per shard in the matrix cells, 8 concurrent workflows, 16 concurrent activities |
 | Poll interval | 25 ms (LISTEN/NOTIFY wired per shard) |
 | Pool size | 32 per shard, and per worker process in a capacity cell |

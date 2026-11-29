@@ -8,7 +8,7 @@ assigned shard. The fix adds a counter of delta rows that triggers keep exact.
 
 ## 🎯 Workload
 
-Two captures in `autumn-harvest/tests/integration/worker_sampler_cadence_perf.rs`:
+Two captures in `crates/autumn-harvest/tests/integration/worker_sampler_cadence_perf.rs`:
 
 - `zz_capture_worker_sampler_statement_costs` replays 20 poll ticks of two
   workers. Each tick runs the seven gauge sampler statements, one claim and

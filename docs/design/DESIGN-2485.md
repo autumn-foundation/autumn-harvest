@@ -66,7 +66,7 @@ How could the fix make things worse?
 
 ## Tests
 
-All paths are in `autumn-harvest-agent/`.
+All paths are in `crates/autumn-harvest-agent/`.
 
 | Test | File | Proves |
 |---|---|---|

@@ -1,6 +1,6 @@
 # `GET /admin/schedules` — the overdue-aux N+1
 
-`load_schedule_overdue_aux_by_shard` (in `autumn-harvest-plugin/src/api.rs`)
+`load_schedule_overdue_aux_by_shard` (in `crates/autumn-harvest-plugin/src/api.rs`)
 computes, for every schedule on a shard, the tick-exact `at_capacity`
 suppression basis and the calendar-adjusted `effective_fire_at` the overdue
 read depends on (issue #696 / Codex round 3). It did that **one schedule row
@@ -68,7 +68,7 @@ shipped recently enough that it had not yet been profiled.
 |:--|:--|
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16 (Ubuntu), default `shared_buffers` |
-| Harness | `autumn-harvest-plugin/tests/schedule_overdue_aux_perf.rs` |
+| Harness | `crates/autumn-harvest-plugin/tests/schedule_overdue_aux_perf.rs` |
 | Artifacts | `docs/perf-artifacts/schedule-overdue-aux/` (committed, this page's source) |
 
 ```bash
@@ -147,7 +147,7 @@ Three new batched functions, one per lookup, each doing exactly what the
 per-item version did but for a whole `&[&str]` of names/calendars at once:
 
 ```rust
-// autumn-harvest/src/scheduler.rs
+// crates/autumn-harvest/src/scheduler.rs
 pub async fn schedule_running_basis_batch(
     conn: &mut AsyncPgConnection, schedules: &[(Uuid, &str)],
 ) -> HarvestResult<HashMap<Uuid, i64>> { /* one GROUP BY query + one batched throttle call;
@@ -159,12 +159,12 @@ pub fn resolve_effective_fire_at_pure(
 ) -> Option<DateTime<Utc>> { /* pure, DB-free -- the exact decision logic
                                  resolve_effective_fire_at already had */ }
 
-// autumn-harvest/src/throttle.rs
+// crates/autumn-harvest/src/throttle.rs
 pub async fn pending_throttle_counts_for_workflows(
     conn: &mut AsyncPgConnection, workflow_names: &[&str],
 ) -> HarvestResult<HashMap<String, i64>> { /* one to_regclass check + one GROUP BY query */ }
 
-// autumn-harvest/src/calendar.rs
+// crates/autumn-harvest/src/calendar.rs
 pub async fn load_exclusions_for_calendars(
     conn: &mut AsyncPgConnection, calendar_names: &[&str],
 ) -> HarvestResult<HashMap<String, Vec<NaiveDate>>> { /* one query, grouped in memory */ }
@@ -198,7 +198,7 @@ limitations" below. PR #1433 later batched it with the same functions.
 Tool: `pg_stat_statements`, reset and snapshotted **once** around one real
 `GET /admin/schedules` request against the identical 500-schedule fixture in
 the identical test run (before/after captured as separate runs of the same
-harness, with only `autumn-harvest-plugin/src/api.rs` toggled between the
+harness, with only `crates/autumn-harvest-plugin/src/api.rs` toggled between the
 pre-fix and post-fix version — see "Reproduce" below). The aux-lookup and
 whole-request views are both derived from that single snapshot in-process,
 not from two separate `pg_stat_statements` queries: `pg_stat_statements`
@@ -250,7 +250,7 @@ existing lookups are batched.
 
 ## Known limitations
 
-* **`overdue_schedule_pass`** (`autumn-harvest/src/scheduler.rs`), the
+* **`overdue_schedule_pass`** (`crates/autumn-harvest/src/scheduler.rs`), the
   scheduler tick's own periodic overdue-gauge sampler, has the identical
   per-schedule-loop shape calling `schedule_running_basis` and
   `resolve_effective_fire_at`. It is a background pass on a timer, not a
@@ -312,7 +312,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 ```
 
 To reproduce the "before" numbers, `git stash` (or otherwise revert) just
-`autumn-harvest-plugin/src/api.rs` (the batched helper functions in
+`crates/autumn-harvest-plugin/src/api.rs` (the batched helper functions in
 `scheduler.rs`/`throttle.rs`/`calendar.rs` can stay — they are simply unused
 by the reverted `load_schedule_overdue_aux_by_shard`), run the capture with
 `PERF_LABEL=before`, then restore the file and re-run with `PERF_LABEL=after`.

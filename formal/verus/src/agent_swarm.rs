@@ -1,7 +1,7 @@
 //! The claims of a swarm are fenced, and its merges keep every change
 //! (issue #2814).
 //!
-//! The copies below prove the kernel in `autumn-harvest-agent/src/swarm/kernel.rs`
+//! The copies below prove the kernel in `crates/autumn-harvest-agent/src/swarm/kernel.rs`
 //! for every input:
 //!
 //! - A claim never takes an item from another member that holds a live
@@ -87,7 +87,7 @@ pub open spec fn spec_decide_claim(
     }
 }
 
-// mirror: autumn-harvest-agent/src/swarm/kernel.rs take
+// mirror: crates/autumn-harvest-agent/src/swarm/kernel.rs take
 pub fn take(epoch: u64, held: u32, cap: u32) -> (r: ClaimDecision)
     ensures
         r == spec_take(epoch, held, cap),
@@ -101,7 +101,7 @@ pub fn take(epoch: u64, held: u32, cap: u32) -> (r: ClaimDecision)
     }
 }
 
-// mirror: autumn-harvest-agent/src/swarm/kernel.rs decide_claim
+// mirror: crates/autumn-harvest-agent/src/swarm/kernel.rs decide_claim
 pub fn decide_claim(
     status: ItemStatus,
     mine: bool,
@@ -187,7 +187,7 @@ pub open spec fn spec_lease_end(now_ms: i64, lease_ms: i64) -> i64 {
     }
 }
 
-// mirror: autumn-harvest-agent/src/swarm/kernel.rs lease_end
+// mirror: crates/autumn-harvest-agent/src/swarm/kernel.rs lease_end
 pub fn lease_end(now_ms: i64, lease_ms: i64) -> (r: i64)
     ensures
         r == spec_lease_end(now_ms, lease_ms),
@@ -228,7 +228,7 @@ pub open spec fn spec_fence(status: ItemStatus, holder_matches: bool, epoch_matc
     }
 }
 
-// mirror: autumn-harvest-agent/src/swarm/kernel.rs fence
+// mirror: crates/autumn-harvest-agent/src/swarm/kernel.rs fence
 pub fn fence(status: ItemStatus, holder_matches: bool, epoch_matches: bool) -> (r: Option<
     FenceRefusal,
 >)
@@ -363,7 +363,7 @@ pub open spec fn spec_pick(ours_is_base: bool, theirs_is_base: bool, ours_is_the
     }
 }
 
-// mirror: autumn-harvest-agent/src/swarm/kernel.rs pick
+// mirror: crates/autumn-harvest-agent/src/swarm/kernel.rs pick
 pub fn pick(ours_is_base: bool, theirs_is_base: bool, ours_is_theirs: bool) -> (r: Pick)
     ensures
         r == spec_pick(ours_is_base, theirs_is_base, ours_is_theirs),
@@ -422,7 +422,7 @@ pub open spec fn spec_passes(bar: Bar, candidate: i64, main: i64) -> bool {
     }
 }
 
-// mirror: autumn-harvest-agent/src/swarm/kernel.rs passes
+// mirror: crates/autumn-harvest-agent/src/swarm/kernel.rs passes
 pub fn passes(bar: Bar, candidate: i64, main: i64) -> (r: bool)
     ensures
         r == spec_passes(bar, candidate, main),

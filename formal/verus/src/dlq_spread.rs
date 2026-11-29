@@ -126,7 +126,7 @@ pub proof fn lemma_offset_in_slot(index: int, count: int, window: int, mix: int)
     }
 }
 
-// mirror: autumn-harvest/src/dlq.rs spread_offset_nanos
+// mirror: crates/autumn-harvest/src/dlq.rs spread_offset_nanos
 pub fn spread_offset_nanos(index: u128, count: u128, window: u128, mix: u64) -> (r: u128)
     requires
         count > 0,

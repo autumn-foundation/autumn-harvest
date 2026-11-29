@@ -1,7 +1,7 @@
 # Harvest end-to-end benchmark results — v0.8.0
 
 Reference numbers for release **0.8.0**, produced by
-`autumn-harvest/benches/e2e_bench.rs` on `33294ed` (the 0.8.0 release branch).
+`crates/autumn-harvest/benches/e2e_bench.rs` on `33294ed` (the 0.8.0 release branch).
 This file is a snapshot. A later release adds its own file and leaves this one
 as it is. See [`../benchmarks.md`](../benchmarks.md) for the method and how to
 reproduce any number here.
@@ -23,7 +23,7 @@ reproduce any number here.
 | Poll interval | 25 ms, with LISTEN/NOTIFY wired per shard |
 | Pool size | 32 connections per shard |
 | Load | closed loop, 32 workflows in flight per shard (4x the workflow slots) |
-| Harness | `autumn-harvest/tests/integration/e2e_bench_support.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/e2e_bench_support.rs` |
 | Measured | 2026-10-29, 22:06 to 22:16 UTC, on an otherwise idle box |
 
 **This is not the 0.7.0 box.** The 0.7.0 numbers came from another 4-core
@@ -149,7 +149,7 @@ Verbatim output of the run, rendered by the harness.
 | Logical CPUs | 4 |
 | OS | linux / x86_64 |
 | Profile | `bench` (release) |
-| Harness | `autumn-harvest/tests/integration/e2e_bench_support.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/e2e_bench_support.rs` |
 | Workers | 1 per shard, 8 concurrent workflows, 16 concurrent activities |
 | Poll interval | 25 ms (LISTEN/NOTIFY wired per shard) |
 | Pool size | 32 per shard |

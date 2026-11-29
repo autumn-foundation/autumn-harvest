@@ -265,7 +265,7 @@ handler wait on a key that can wait on it.
 The SQLite backend cannot run an entity today, because it has no queries.
 When it gains queries:
 
-1. Add `harvest_entity_state` to `autumn-harvest-sqlite/src/schema.rs`.
+1. Add `harvest_entity_state` to `crates/autumn-harvest-sqlite/src/schema.rs`.
 2. Write the row in the transaction that appends the snapshot event. SQLite
    has one writer, so an `AFTER INSERT` trigger there gives the same
    atomicity.

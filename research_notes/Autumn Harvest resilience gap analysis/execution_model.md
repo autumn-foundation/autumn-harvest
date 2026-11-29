@@ -99,76 +99,76 @@ Harvest is a Temporal-style event-sourced engine with an unusually deep set of d
 ### Cited Findings (capability matrix)
 
 **Durable state: event-sourced history**
-- **Present and tested.** `harvest_events` is an append-only log with `UNIQUE (workflow_exec_id, event_id)` (`autumn-harvest/migrations/20260409000000_harvest_initial/up.sql:37-45`). `WorkflowEvent` has 50 adjacently-tagged variants (`autumn-harvest/src/event.rs:86`).
-- The append doc comment says a unique violation on `start_id` "indicates a concurrency conflict where two workers tried to advance the same workflow" (`autumn-harvest/src/store.rs:156-167`). The event-id unique constraint is the optimistic-concurrency detector (`autumn-harvest/src/partition.rs` module doc).
+- **Present and tested.** `harvest_events` is an append-only log with `UNIQUE (workflow_exec_id, event_id)` (`crates/autumn-harvest/migrations/20260409000000_harvest_initial/up.sql:37-45`). `WorkflowEvent` has 50 adjacently-tagged variants (`crates/autumn-harvest/src/event.rs:86`).
+- The append doc comment says a unique violation on `start_id` "indicates a concurrency conflict where two workers tried to advance the same workflow" (`crates/autumn-harvest/src/store.rs:156-167`). The event-id unique constraint is the optimistic-concurrency detector (`crates/autumn-harvest/src/partition.rs` module doc).
 - Doc drift: `docs/architecture.md:198-199` lists `event.rs` twice, with 41 and 35 variants.
-- **Transactional outbox, present and wired.** The decision's events and the activity task rows commit in one transaction (`autumn-harvest/src/worker.rs:9986-10080`, `conn.transaction` at about line 10028; `queue::enqueue_batch` at about line 10075). This is the analogue of Temporal writing history and transfer tasks in one shard transaction.
-- No workflow-task events: there is no WorkflowTaskStarted or Completed equivalent in the variant list (`autumn-harvest/src/event.rs:86`). History does not record which build ran each decision. Temporal records this in its workflow-task events.
+- **Transactional outbox, present and wired.** The decision's events and the activity task rows commit in one transaction (`crates/autumn-harvest/src/worker.rs:9986-10080`, `conn.transaction` at about line 10028; `queue::enqueue_batch` at about line 10075). This is the analogue of Temporal writing history and transfer tasks in one shard transaction.
+- No workflow-task events: there is no WorkflowTaskStarted or Completed equivalent in the variant list (`crates/autumn-harvest/src/event.rs:86`). History does not record which build ran each decision. Temporal records this in its workflow-task events.
 
 **Execution driver and suspension detection**
-- **Present and tested, but the mechanism departs from the state of the art.** Each cycle calls `run_workflow_with_state_history_policy_and_caps` with the *entire* `history_events.clone()` (`autumn-harvest/src/worker.rs:20680-20684`). The handler is re-run from the top.
-- Suspension is inferred from `tokio::time::timeout(SUSPENSION_TIMEOUT, ...)` with `SUSPENSION_TIMEOUT = 100 ms` (`autumn-harvest/src/executor.rs:89-91`, `:151-159`). The doc comment reads: "if the workflow hasn't completed within this window, it's blocked on a oneshot channel (suspended)".
-- The codebase names the hazard itself. A live dispatch "still mid-flight on some other I/O -- a slow downstream call, a database round trip -- when SUSPENSION_TIMEOUT elapses" suspends with zero commands and is failed (`autumn-harvest/src/worker.rs:17043-17053`).
+- **Present and tested, but the mechanism departs from the state of the art.** Each cycle calls `run_workflow_with_state_history_policy_and_caps` with the *entire* `history_events.clone()` (`crates/autumn-harvest/src/worker.rs:20680-20684`). The handler is re-run from the top.
+- Suspension is inferred from `tokio::time::timeout(SUSPENSION_TIMEOUT, ...)` with `SUSPENSION_TIMEOUT = 100 ms` (`crates/autumn-harvest/src/executor.rs:89-91`, `:151-159`). The doc comment reads: "if the workflow hasn't completed within this window, it's blocked on a oneshot channel (suspended)".
+- The codebase names the hazard itself. A live dispatch "still mid-flight on some other I/O -- a slow downstream call, a database round trip -- when SUSPENSION_TIMEOUT elapses" suspends with zero commands and is failed (`crates/autumn-harvest/src/worker.rs:17043-17053`).
 - A hot-swap trampoline's `yield_now()` produced exactly that zero-command suspension, "a workflow parked on nothing, which the worker fails terminally" (`docs/changelog.d/pr-967-hot-code-swap.md:127-137`).
-- The simulator treats 100 ms as a "fixed, pre-existing per-suspension cost" (`autumn-harvest/src/simulator.rs:1273-1283`).
+- The simulator treats 100 ms as a "fixed, pre-existing per-suspension cost" (`crates/autumn-harvest/src/simulator.rs:1273-1283`).
 
 **Sticky execution and workflow cache**
 - **Present and tested, opt-in (off by default), and a history cache rather than a state cache.**
-- `WorkflowCache` is an LRU of `CachedWorkflowState { events, next_event_id }` used for delta loads (`autumn-harvest/src/cache.rs:1-17`, `:31-45`).
-- It is used only when `sticky_timeout > 0` (`autumn-harvest/src/worker.rs:17254-17263`). The default is `sticky_timeout: Duration::ZERO` and `workflow_cache_size: 1000` (`autumn-harvest/src/builder.rs:3932-3933`). It is enabled through `with_sticky_routing` (`autumn-harvest/src/builder.rs:4388-4390`).
-- Tests: `autumn-harvest/tests/integration/sticky_routing_tests.rs` (9 tokio tests) and `cache_delta_load_tests.rs` (3 tests).
+- `WorkflowCache` is an LRU of `CachedWorkflowState { events, next_event_id }` used for delta loads (`crates/autumn-harvest/src/cache.rs:1-17`, `:31-45`).
+- It is used only when `sticky_timeout > 0` (`crates/autumn-harvest/src/worker.rs:17254-17263`). The default is `sticky_timeout: Duration::ZERO` and `workflow_cache_size: 1000` (`crates/autumn-harvest/src/builder.rs:3932-3933`). It is enabled through `with_sticky_routing` (`crates/autumn-harvest/src/builder.rs:4388-4390`).
+- Tests: `crates/autumn-harvest/tests/integration/sticky_routing_tests.rs` (9 tokio tests) and `cache_delta_load_tests.rs` (3 tests).
 - The repo's own profile states the consequence: "the workflow function itself still replays every prior activity call from the top on every cycle". Total run cost stays `O(n²)` even with a delta cache (`docs/performance-sqlite-runtime-drive.md:440-457`). The profile was done on the SQLite backend, but it attributes the from-the-top replay to "the determinism engine itself".
 
 **Determinism enforcement, pre-deploy**
-- **Present and tested.** Compile-time guardrails HVG001–HVG011 are pinned by compile-fail fixtures (`autumn-harvest/tests/compile_fail/hvg001_wallclock.rs` … `hvg011_hashmap_iteration.rs`).
-- The `det_check` static analyzer covers DET001–DET011 (`autumn-harvest/src/det_check.rs:1-30`, tests in `autumn-harvest/tests/integration/det_check_tests.rs`).
-- Deterministic side-effect primitives record into `SideEffectRecorded` (`autumn-harvest/src/event.rs:86`; docs `docs/architecture.md:863`).
+- **Present and tested.** Compile-time guardrails HVG001–HVG011 are pinned by compile-fail fixtures (`crates/autumn-harvest/tests/compile_fail/hvg001_wallclock.rs` … `hvg011_hashmap_iteration.rs`).
+- The `det_check` static analyzer covers DET001–DET011 (`crates/autumn-harvest/src/det_check.rs:1-30`, tests in `crates/autumn-harvest/tests/integration/det_check_tests.rs`).
+- Deterministic side-effect primitives record into `SideEffectRecorded` (`crates/autumn-harvest/src/event.rs:86`; docs `docs/architecture.md:863`).
 
 **Determinism enforcement, runtime**
-- **Present and tested (ND-block).** A divergence with `non_deterministic_details` is gated *before* any terminal side effect. It appends zero events, stamps `nd_blocked_at`/`nd_block_count`, and re-pends with backoff of 5 s × 2^n, capped at 300 s (`autumn-harvest/src/worker.rs:21638-21681`, `:7846-7955`, `:5600-5622`). Recovery clears the markers atomically (`:7958-7982`).
-- Tests: `autumn-harvest/tests/integration/nd_block_tests.rs`, 10 tests, including `divergent_replay_blocks_instead_of_failing` at :539 and `blocked_execution_resumes_after_rollback` at :646.
+- **Present and tested (ND-block).** A divergence with `non_deterministic_details` is gated *before* any terminal side effect. It appends zero events, stamps `nd_blocked_at`/`nd_block_count`, and re-pends with backoff of 5 s × 2^n, capped at 300 s (`crates/autumn-harvest/src/worker.rs:21638-21681`, `:7846-7955`, `:5600-5622`). Recovery clears the markers atomically (`:7958-7982`).
+- Tests: `crates/autumn-harvest/tests/integration/nd_block_tests.rs`, 10 tests, including `divergent_replay_blocks_instead_of_failing` at :539 and `blocked_execution_resumes_after_rollback` at :646.
 - This matches Temporal's "workflow-task failure is retried" semantics.
-- **Partially wired: the unconsumed-history drift guard.** `history_has_unconsumed_events()` (`autumn-harvest/src/context.rs:3461`) is called only in the strict and canary executors (`autumn-harvest/src/executor.rs:1182`, `:1312`, `:1482`, `:1578`).
-- The production `drive_workflow` turns `Ok(Ok(output))` into `Completed` and a timeout into `Suspended` with no such check (`autumn-harvest/src/executor.rs:1956-2067`). The worker never calls `run_workflow_strict` or `run_workflow_canary` (grep of `autumn-harvest/src/worker.rs` returns no hits).
+- **Partially wired: the unconsumed-history drift guard.** `history_has_unconsumed_events()` (`crates/autumn-harvest/src/context.rs:3461`) is called only in the strict and canary executors (`crates/autumn-harvest/src/executor.rs:1182`, `:1312`, `:1482`, `:1578`).
+- The production `drive_workflow` turns `Ok(Ok(output))` into `Completed` and a timeout into `Suspended` with no such check (`crates/autumn-harvest/src/executor.rs:1956-2067`). The worker never calls `run_workflow_strict` or `run_workflow_canary` (grep of `crates/autumn-harvest/src/worker.rs` returns no hits).
 - Yet the replay matcher's own comments rely on that guard. `replay.rs:4150-4158` says: "`executor.rs` fails the workflow if `history_has_unconsumed_events()`". `replay.rs:4268-4280` says a stray event "is still unconsumed at suspend, and `executor.rs`'s ... guard nd-blocks the workflow instead of letting it park forever".
-- The pinning test `interleaved_sibling_signal_stray_timer_started_still_diverges` (`autumn-harvest/tests/integration/replayer_tests.rs:9838`) runs through `WorkflowReplayer::replay_from_events`, the strict path, not the worker.
+- The pinning test `interleaved_sibling_signal_stray_timer_started_still_diverges` (`crates/autumn-harvest/tests/integration/replayer_tests.rs:9838`) runs through `WorkflowReplayer::replay_from_events`, the strict path, not the worker.
 - Early-completion drift is tested only in offline gates: `replay_drift_tests.rs:862` (ReplayVerifier) and `replayer_tests.rs:4717`.
-- **Also a partial gap: non-strict matching skips input comparison.** Production uses `match_activity`, which checks only the activity *name*. `match_activity_strict` also compares input (`autumn-harvest/src/replay.rs:2297-2331` vs `:2338`). `docs/performance-replay.md` confirms that ordinary workers run the non-strict path. Temporal documents that changing activity *inputs* is a safe change, so this is parity, not a defect.
+- **Also a partial gap: non-strict matching skips input comparison.** Production uses `match_activity`, which checks only the activity *name*. `match_activity_strict` also compares input (`crates/autumn-harvest/src/replay.rs:2297-2331` vs `:2338`). `docs/performance-replay.md` confirms that ordinary workers run the non-strict path. Temporal documents that changing activity *inputs* is a safe change, so this is parity, not a defect.
 
 **Pre-deploy drift gates**
-- **Present and tested, wired to the API and CLI.** The replay canary (`autumn-harvest/src/executor.rs:1369`) is exposed at `POST /admin/workflows/replay-canary` (`autumn-harvest-plugin/src/api.rs:33436`).
-- The in-flight sample export and bundle gate come from issue #798 (`autumn-harvest/src/replay_sample.rs:1-20`). They are tested by `autumn-harvest/tests/integration/replay_drift_tests.rs` (80 tests) and `replay_canary_tests.rs` (3 tests).
+- **Present and tested, wired to the API and CLI.** The replay canary (`crates/autumn-harvest/src/executor.rs:1369`) is exposed at `POST /admin/workflows/replay-canary` (`crates/autumn-harvest-plugin/src/api.rs:33436`).
+- The in-flight sample export and bundle gate come from issue #798 (`crates/autumn-harvest/src/replay_sample.rs:1-20`). They are tested by `crates/autumn-harvest/tests/integration/replay_drift_tests.rs` (80 tests) and `replay_canary_tests.rs` (3 tests).
 
 **Code versioning**
-- **Present and tested.** `ctx.version` (`autumn-harvest/src/context.rs:5310`), `ctx.patched` (`:5450`) and `ctx.deprecate_patch` (`:5510`). The retirement and usage queries are in `version_gate_retirement.rs` and `version_usage.rs`.
-- Build-ID pinning plus a compatibility graph are enforced in the claim SQL (`autumn-harvest/src/queue.rs:1029-1037`, `:6546-6554`; `autumn-harvest/src/build_routing.rs:24-31`). There is a percentage ramp for issue #604. Tests: `build_routing_tests.rs` (27 fns).
-- **Fail-open default.** The claim predicate includes `OR $3 = ''`, which is documented as "Legacy worker (empty build_id) can claim anything" (`autumn-harvest/src/build_routing.rs:28`, `:97-99`). `WorkerConfig` defaults `build_id: String::new()` (`autumn-harvest/src/builder.rs:3941`).
-- Hot code swap (WASM modules per build) is **present but not in the default build**. It is an R&D spike behind the `hot-code-swap` feature (`autumn-harvest/src/hot_swap.rs:1-6`; `autumn-harvest/Cargo.toml:15,68`). Tests: `hot_code_swap_tests.rs` (41).
+- **Present and tested.** `ctx.version` (`crates/autumn-harvest/src/context.rs:5310`), `ctx.patched` (`:5450`) and `ctx.deprecate_patch` (`:5510`). The retirement and usage queries are in `version_gate_retirement.rs` and `version_usage.rs`.
+- Build-ID pinning plus a compatibility graph are enforced in the claim SQL (`crates/autumn-harvest/src/queue.rs:1029-1037`, `:6546-6554`; `crates/autumn-harvest/src/build_routing.rs:24-31`). There is a percentage ramp for issue #604. Tests: `build_routing_tests.rs` (27 fns).
+- **Fail-open default.** The claim predicate includes `OR $3 = ''`, which is documented as "Legacy worker (empty build_id) can claim anything" (`crates/autumn-harvest/src/build_routing.rs:28`, `:97-99`). `WorkerConfig` defaults `build_id: String::new()` (`crates/autumn-harvest/src/builder.rs:3941`).
+- Hot code swap (WASM modules per build) is **present but not in the default build**. It is an R&D spike behind the `hot-code-swap` feature (`crates/autumn-harvest/src/hot_swap.rs:1-6`; `crates/autumn-harvest/Cargo.toml:15,68`). Tests: `hot_code_swap_tests.rs` (41).
 
 **History growth**
-- Continue-as-new: **present and tested.** See `ctx.continue_as_new` (`autumn-harvest/src/context.rs:12243`), cross-type continue-as-new (`tests/integration/cross_type_continue_as_new_tests.rs`, 20 tests) and run-chain links (`autumn-harvest/src/run_chain.rs:1-20`).
-- The `should_continue_as_new` advisory (`autumn-harvest/src/context.rs:4391`) uses a soft threshold of 10,000 events and a deadline fraction of 0.8 (`autumn-harvest/src/context.rs:49`, `:58`).
-- Hard caps: **present and tested, opt-in, with no default.** The worker-side `history_event_hard_cap` moves the run to the DLQ (`autumn-harvest/src/worker.rs:19879`). The scanner-side `max_workflow_history_events` defaults to `None` (`autumn-harvest/src/builder.rs:198`, `:2119-2132`; `autumn-harvest/src/timeout.rs:5298`). A bloat warning fires at 75% of the cap (`autumn-harvest/src/context.rs:67`; `autumn-harvest/src/worker.rs:20104-20160`).
+- Continue-as-new: **present and tested.** See `ctx.continue_as_new` (`crates/autumn-harvest/src/context.rs:12243`), cross-type continue-as-new (`tests/integration/cross_type_continue_as_new_tests.rs`, 20 tests) and run-chain links (`crates/autumn-harvest/src/run_chain.rs:1-20`).
+- The `should_continue_as_new` advisory (`crates/autumn-harvest/src/context.rs:4391`) uses a soft threshold of 10,000 events and a deadline fraction of 0.8 (`crates/autumn-harvest/src/context.rs:49`, `:58`).
+- Hard caps: **present and tested, opt-in, with no default.** The worker-side `history_event_hard_cap` moves the run to the DLQ (`crates/autumn-harvest/src/worker.rs:19879`). The scanner-side `max_workflow_history_events` defaults to `None` (`crates/autumn-harvest/src/builder.rs:198`, `:2119-2132`; `crates/autumn-harvest/src/timeout.rs:5298`). A bloat warning fires at 75% of the cap (`crates/autumn-harvest/src/context.rs:67`; `crates/autumn-harvest/src/worker.rs:20104-20160`).
 - Tests: `history_ceiling_claim_tests.rs` (2) plus unit tests at `worker.rs:32043+`.
-- There is no history *byte* cap in the engine. `max_history_bytes` exists only as a per-tenant quota (`autumn-harvest/src/quota.rs:213`).
+- There is no history *byte* cap in the engine. `max_history_bytes` exists only as a per-tenant quota (`crates/autumn-harvest/src/quota.rs:213`).
 - Snapshots and state checkpoints: **absent.** Temporal is the same. Restate snapshots partition state.
 
 **Large payloads**
-- **Present and tested.** Default caps: 2 MiB for workflow input and activity input or result, 256 KiB for signals (`autumn-harvest/src/builder.rs:43-49`). The claim-check offload uses an embedder-supplied `PayloadStore` (`autumn-harvest/src/payload_store.rs:1-25`). Offload composes after the codec in the append path (`autumn-harvest/src/store.rs:379-420`).
+- **Present and tested.** Default caps: 2 MiB for workflow input and activity input or result, 256 KiB for signals (`crates/autumn-harvest/src/builder.rs:43-49`). The claim-check offload uses an embedder-supplied `PayloadStore` (`crates/autumn-harvest/src/payload_store.rs:1-25`). Offload composes after the codec in the append path (`crates/autumn-harvest/src/store.rs:379-420`).
 - Tests: `payload_cap_tests.rs`, `payload_offload_db_tests.rs`, `payload_offload_replay_tests.rs` (1 test).
-- Bind-parameter and byte chunking of event inserts: `autumn-harvest/src/store.rs:430-465`.
+- Bind-parameter and byte chunking of event inserts: `crates/autumn-harvest/src/store.rs:430-465`.
 
 **Ownership and fencing, per execution**
-- **Present and tested.** Tasks are claimed with `FOR UPDATE SKIP LOCKED`. The execution row is locked `FOR UPDATE` before history load and append (`autumn-harvest/src/store.rs:921-960`, `:1145-1170`).
-- A `(task_id, worker_id, crash_strikes)` claim-held check guards terminal writes and several park paths (`autumn-harvest/src/queue.rs:4266-4288`; 12 call sites in `worker.rs`, e.g. `:7833`, `:8036`, `:8283`, `:18680`). Tests: `terminal_write_ownership_tests.rs` (11).
-- The workflow-task timeout defaults to 10 s (`autumn-harvest/src/builder.rs:3953`). The stuck-RUNNING reclaim threshold is 4 × timeout + 30 s (`autumn-harvest/src/worker.rs:4296-4304`). Tests: `workflow_task_timeout_tests.rs` (8).
+- **Present and tested.** Tasks are claimed with `FOR UPDATE SKIP LOCKED`. The execution row is locked `FOR UPDATE` before history load and append (`crates/autumn-harvest/src/store.rs:921-960`, `:1145-1170`).
+- A `(task_id, worker_id, crash_strikes)` claim-held check guards terminal writes and several park paths (`crates/autumn-harvest/src/queue.rs:4266-4288`; 12 call sites in `worker.rs`, e.g. `:7833`, `:8036`, `:8283`, `:18680`). Tests: `terminal_write_ownership_tests.rs` (11).
+- The workflow-task timeout defaults to 10 s (`crates/autumn-harvest/src/builder.rs:3953`). The stuck-RUNNING reclaim threshold is 4 × timeout + 30 s (`crates/autumn-harvest/src/worker.rs:4296-4304`). Tests: `workflow_task_timeout_tests.rs` (8).
 
 **Ownership and fencing, per shard and per region**
-- **Present and tested, wired into the claim and persist paths.** `harvest_shard_generation` is a monotonic epoch. The claim CTE cross-joins it, and `assert_fence` takes it `FOR SHARE` at the top of every persist (`autumn-harvest/src/replication.rs:1-30`, `:1171`; call in `autumn-harvest/src/store.rs:220, :333, :406`). Tests: `cross_region_dr_tests.rs` (31).
+- **Present and tested, wired into the claim and persist paths.** `harvest_shard_generation` is a monotonic epoch. The claim CTE cross-joins it, and `assert_fence` takes it `FOR SHARE` at the top of every persist (`crates/autumn-harvest/src/replication.rs:1-30`, `:1171`; call in `crates/autumn-harvest/src/store.rs:220, :333, :406`). Tests: `cross_region_dr_tests.rs` (31).
 - This is the closest analogue to Temporal's range_id. It is per shard database, pinned at worker startup.
 - Shard placement is in the ExecutionId: shard in the UUID's first two bytes plus rendezvous hashing (`docs/architecture.md:166-171`).
-- Rebalancing is **present, tested and wired**, but only for *quiescent* executions (copy, replay-verify, one atomic cutover) (`autumn-harvest/src/shard_rebalance.rs:1-25`, `:3348`). It is exposed through `autumn-harvest-plugin/src/api.rs` and `autumn-harvest-cli/src/lib.rs`. Tests: `shard_rebalance_db_tests.rs` (112).
-- Cross-shard children: **present and tested** (`autumn-harvest/src/cross_shard_child.rs:1-25`; `cross_shard_children_tests.rs`, 19).
+- Rebalancing is **present, tested and wired**, but only for *quiescent* executions (copy, replay-verify, one atomic cutover) (`crates/autumn-harvest/src/shard_rebalance.rs:1-25`, `:3348`). It is exposed through `crates/autumn-harvest-plugin/src/api.rs` and `crates/autumn-harvest-cli/src/lib.rs`. Tests: `shard_rebalance_db_tests.rs` (112).
+- Cross-shard children: **present and tested** (`crates/autumn-harvest/src/cross_shard_child.rs:1-25`; `cross_shard_children_tests.rs`, 19).
 - Doc drift: `docs/architecture.md:162` still says "Cross-shard rebalancing of existing workflows is out of scope". `docs/comparison.md:155`, `:262` and `:294` still say cross-shard workflows are out of scope and multi-region DR is "planned". Both contradict the shipped `shard_rebalance.rs`, `cross_shard_child.rs` and `replication.rs`.
 
 ### Inferences
@@ -189,18 +189,18 @@ One **High** correctness gap: production replay does not detect drift from uncon
 ### Cited Findings (gap register)
 
 **G1: High. The production worker does not ND-block on unconsumed history (silent early completion or parking forever).**
-- Evidence: the guard runs only in the strict and canary executors (`autumn-harvest/src/executor.rs:1182`, `:1312`, `:1482`, `:1578`). The production `drive_workflow` completes or suspends without it (`autumn-harvest/src/executor.rs:1956-2067`). The matcher comments depend on it (`autumn-harvest/src/replay.rs:4150-4158`, `:4268-4280`). The pin test uses the strict replayer (`autumn-harvest/tests/integration/replayer_tests.rs:9838`).
+- Evidence: the guard runs only in the strict and canary executors (`crates/autumn-harvest/src/executor.rs:1182`, `:1312`, `:1482`, `:1578`). The production `drive_workflow` completes or suspends without it (`crates/autumn-harvest/src/executor.rs:1956-2067`). The matcher comments depend on it (`crates/autumn-harvest/src/replay.rs:4150-4158`, `:4268-4280`). The pin test uses the strict replayer (`crates/autumn-harvest/tests/integration/replayer_tests.rs:9838`).
 - Failure scenario: a deploy deletes the last two activity calls of a workflow that is in flight. Offline gates catch this only if an operator ran them (`replay_drift_tests.rs:862`).
 - On the worker, the new code returns `Ok` while `ActivityScheduled` rows are still unconsumed. The worker then persists `WorkflowCompleted` and abandons the in-flight pipeline, with no ND-block. The same applies to a stray `TimerStarted` in front of a signal wait: the run parks indefinitely instead of being ND-blocked, the exact outcome the `replay.rs` comment says is prevented.
 - Temporal flags this class as a non-deterministic error ([Temporal: Workflow Definition](https://docs.temporal.io/workflow-definition)).
 - Remedy:
   - In `drive_workflow`'s `Ok(..)` and `Err(_elapsed)` arms, run `ctx.history_has_unconsumed_events()`. When it is true, return `Failed { non_deterministic_details: Some(..) }` so the existing #603 ND-block path handles it.
-  - Keep the canary frontier and failing-frontier exceptions (`autumn-harvest/src/context.rs:3079-3092`).
+  - Keep the canary frontier and failing-frontier exceptions (`crates/autumn-harvest/src/context.rs:3079-3092`).
   - Add a worker-path integration test to `nd_block_tests.rs`.
 - I found no GitHub tracking issue: semantic searches for "early completion unconsumed history production worker" returned 0 results.
 
 **G2: High. Suspension is detected by a 100 ms wall-clock timeout.**
-- Evidence: `autumn-harvest/src/executor.rs:89-91`, `:151-159`. The codebase documents the hazard at `autumn-harvest/src/worker.rs:17043-17053` and `docs/changelog.d/pr-967-hot-code-swap.md:127-137`.
+- Evidence: `crates/autumn-harvest/src/executor.rs:89-91`, `:151-159`. The codebase documents the hazard at `crates/autumn-harvest/src/worker.rs:17043-17053` and `docs/changelog.d/pr-967-hot-code-swap.md:127-137`.
 - Consequences:
   - Every suspending decision costs at least 100 ms of wall time while holding a workflow slot and a DB connection. That is a throughput and latency floor.
   - Whether a cycle "suspends" depends on scheduling and timing, not on workflow semantics. If an await resolves outside Harvest's replay-controlled futures in more than 100 ms (a slow runtime, a starved tokio worker, an unguarded await), the cycle produces a partial or empty command set. A zero-command suspension is failed terminally.
@@ -209,7 +209,7 @@ One **High** correctness gap: production replay does not detect drift from uncon
 - I found no tracking issue.
 
 **G3: High (performance and scale). From-the-top replay on every decision, sticky cache off by default and holding events only.**
-- Evidence: `autumn-harvest/src/worker.rs:20680-20684`; `autumn-harvest/src/cache.rs:31-45`; default `sticky_timeout: ZERO` (`autumn-harvest/src/builder.rs:3933`); the repo's own `O(n²)` analysis (`docs/performance-sqlite-runtime-drive.md:440-457`).
+- Evidence: `crates/autumn-harvest/src/worker.rs:20680-20684`; `crates/autumn-harvest/src/cache.rs:31-45`; default `sticky_timeout: ZERO` (`crates/autumn-harvest/src/builder.rs:3933`); the repo's own `O(n²)` analysis (`docs/performance-sqlite-runtime-drive.md:440-457`).
 - By default each cycle reloads and re-deserializes the full history, then re-executes the whole function.
 - Temporal's default sticky cache keeps the live workflow and avoids that replay ([Temporal: Sticky Execution](https://docs.temporal.io/sticky-execution)).
 - Combined with G4, a long-lived signal loop grows quadratically in CPU and I/O. The ceiling is 200 ms per 10k-event replay (budget from issue #135, `docs/performance-replay.md`).
@@ -218,14 +218,14 @@ One **High** correctness gap: production replay does not detect drift from uncon
   - Longer term: keep suspended workflow futures resident per execution in the LRU, and feed only new events on a warm hit. That needs a cache-validity check against `next_event_id` and eviction on any conflict.
 
 **G4: Medium. No default history hard cap.**
-- Evidence: `max_workflow_history_events: None` (`autumn-harvest/src/builder.rs:198`). `history_event_hard_cap` is opt-in (`:2094-2098`). Only the advisory `should_continue_as_new` at 10k exists by default (`autumn-harvest/src/context.rs:49`).
+- Evidence: `max_workflow_history_events: None` (`crates/autumn-harvest/src/builder.rs:198`). `history_event_hard_cap` is opt-in (`:2094-2098`). Only the advisory `should_continue_as_new` at 10k exists by default (`crates/autumn-harvest/src/context.rs:49`).
 - Temporal terminates at 51,200 events and Step Functions at 25,000 ([Temporal](https://docs.temporal.io/workflow-execution/event); [AWS](https://docs.aws.amazon.com/step-functions/latest/dg/service-quotas.html)).
 - A runaway loop grows `harvest_events` without bound and makes G3 worse.
-- There is also no history byte-size cap outside tenant quotas (`autumn-harvest/src/quota.rs:213`).
+- There is also no history byte-size cap outside tenant quotas (`crates/autumn-harvest/src/quota.rs:213`).
 - Remedy: ship defaults, for example a warning at about 10k and a hard cap at about 50k, plus a byte cap. Keep the builder override.
 
 **G5: Medium. Build pinning fails open.**
-- Evidence: `OR $3 = ''` in the claim SQL (`autumn-harvest/src/queue.rs:1031`, `:6548`). The rule is documented at `autumn-harvest/src/build_routing.rs:28`, and the default is `build_id: String::new()` (`autumn-harvest/src/builder.rs:3941`).
+- Evidence: `OR $3 = ''` in the claim SQL (`crates/autumn-harvest/src/queue.rs:1031`, `:6548`). The rule is documented at `crates/autumn-harvest/src/build_routing.rs:28`, and the default is `build_id: String::new()` (`crates/autumn-harvest/src/builder.rs:3941`).
 - One worker deployed without a build id, for example because of a config regression, can claim executions pinned to *any* build. That defeats the pinning guarantee and invites non-determinism, which ND-block then parks.
 - In Temporal, pinned workflows are "guaranteed to complete on a single Worker Deployment Version" ([Temporal](https://docs.temporal.io/production-deployment/worker-deployments/worker-versioning)).
 - Remedy:
@@ -233,7 +233,7 @@ One **High** correctness gap: production replay does not detect drift from uncon
   - Emit a startup warning or metric when `build_id` is empty on a queue that has a policy.
 
 **G6: Low. No workflow-task events in history.**
-- Evidence: the variant list at `autumn-harvest/src/event.rs:86` has no decision-boundary event.
+- Evidence: the variant list at `crates/autumn-harvest/src/event.rs:86` has no decision-boundary event.
 - A history cannot show which build or worker produced each decision. That weakens post-incident drift attribution and per-decision build auditing, which Temporal records.
 - Remedy: add an additive, append-only variant such as `DecisionCommitted { build_id, worker_id }`, written in the same transaction as each decision. Keep it outside matching.
 

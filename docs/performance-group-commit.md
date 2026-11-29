@@ -13,7 +13,7 @@ measures the bench item of the issue.
 
 ## The bench and the host
 
-[`benches/group_commit_bench.rs`](../autumn-harvest/benches/group_commit_bench.rs)
+[`benches/group_commit_bench.rs`](../crates/autumn-harvest/benches/group_commit_bench.rs)
 times a model decision persist, as
 [`decision_fence_bench`](performance-decision-owner-baseline.md#3-the-fence-cost)
 does. Each decision runs the start fence, two appends, one activity task

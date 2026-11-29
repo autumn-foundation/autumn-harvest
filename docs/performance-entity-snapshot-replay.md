@@ -2,8 +2,8 @@
 
 This page profiles the replay of a keyed entity (issue #2259). The loop of
 `Entity::run` records a state snapshot at the start of each run and after
-each op (`autumn-harvest/src/entity.rs:531`, `:571`). A warm decision resumes
-its resident future (`autumn-harvest/src/worker.rs:27022`) and replays
+each op (`crates/autumn-harvest/src/entity.rs:531`, `:571`). A warm decision resumes
+its resident future (`crates/autumn-harvest/src/worker.rs:27022`) and replays
 nothing. A cold decision replays every op since the last checkpoint. That
 happens on a cache miss (`worker.rs:23032`), on an owner disk-cache hit
 (`worker.rs:23100`) and when the resident future declines
@@ -34,7 +34,7 @@ saving of 56.6% of the cart replay.
 
 ## Workload
 
-[`benches/entity_snapshot_replay_profile.rs`](../autumn-harvest/benches/entity_snapshot_replay_profile.rs)
+[`benches/entity_snapshot_replay_profile.rs`](../crates/autumn-harvest/benches/entity_snapshot_replay_profile.rs)
 runs `Entity::from_input(ctx, input).run(handler)` over N ops.
 `ENTITY_SNAPSHOT_REPLAY_PROFILE_SHAPE` picks the state:
 
@@ -57,7 +57,7 @@ so far, so the recording is O(N²). The cart recording at N=800 took about
 five minutes outside valgrind. The measured run reads the file and replays
 it once. Two recordings of each history gave the same file, byte for byte.
 
-The replay calls `executor::run_workflow` (`autumn-harvest/src/executor.rs:1029`)
+The replay calls `executor::run_workflow` (`crates/autumn-harvest/src/executor.rs:1029`)
 through the bench function `replay`. It reaches the same `build_task_context`
 (`executor.rs:2170`) and `drive_workflow` (`executor.rs:2349`) as the cold
 decision above. `WorkflowReplayer::replay_from_events` is not used, because
@@ -112,8 +112,8 @@ The rows are inclusive and nest, so they do not sum.
 | The entity loop (`cart::{closure#0}`, with `run_loop` inlined) | 1 | 2,242,885,110 | 89.88% |
 | `record_snapshot` | 801 | 1,245,373,750 | 49.91% |
 | `to_value` of the live snapshot, in `record_snapshot` (`entity.rs:686`) | 801 | 410,495,879 | 16.45% |
-| `WorkflowContext::record_entity_snapshot` (`autumn-harvest/src/context.rs:5261`) | 801 | 468,876,133 | 18.79% |
-| `Value::clone` in `match_entity_snapshot` (`autumn-harvest/src/replay.rs:6374`) | 801 | 289,965,996 | 11.62% |
+| `WorkflowContext::record_entity_snapshot` (`crates/autumn-harvest/src/context.rs:5261`) | 801 | 468,876,133 | 18.79% |
+| `Value::clone` in `match_entity_snapshot` (`crates/autumn-harvest/src/replay.rs:6374`) | 801 | 289,965,996 | 11.62% |
 | The drop of the unused live snapshot, in `record_entity_snapshot` | 801 | 178,527,319 | 7.15% |
 | `from_value::<EntitySnapshot<Cart>>` (`entity.rs:697`) | 801 | 308,946,990 | 12.38% |
 | The drop of the handler result, which the snapshot replaces | 801 | 56,886,440 | 2.28% |

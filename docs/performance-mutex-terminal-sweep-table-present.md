@@ -12,7 +12,7 @@
 > redundancy this page found is zero in the deployment shape that matters,
 > not merely under 5%.
 
-🎯 **Workload.** `WorkflowContext::mutex` (issue #691, `autumn-harvest/src/mutex.rs`)
+🎯 **Workload.** `WorkflowContext::mutex` (issue #691, `crates/autumn-harvest/src/mutex.rs`)
 is guarded end to end by `table_present()` — an uncached
 `SELECT to_regclass('harvest_mutex_locks') IS NOT NULL` — so that a shard that
 has not yet applied the mutex migration during a staggered rollout no-ops
@@ -68,7 +68,7 @@ triple-check is pure internal redundancy, not defensive coding for a real
 second caller.
 
 📈 **Profile.** Three probes, all against a freshly-migrated fixture (all
-112 `autumn-harvest/migrations/*/up.sql` applied; see
+112 `crates/autumn-harvest/migrations/*/up.sql` applied; see
 `docs/perf-artifacts/mutex-terminal-sweep-table-present/fixture-summary.txt`).
 
 **Probe 1 — cold connection, single call**
@@ -190,7 +190,7 @@ to accumulate): add `shared_preload_libraries = 'pg_stat_statements'` to
 ```sh
 PGPASSWORD=postgres psql -h localhost -U postgres -c \
   "CREATE DATABASE harvest_ledger_probe;"
-cd autumn-harvest/migrations
+cd crates/autumn-harvest/migrations
 for d in $(ls -d */ | sort); do
   [ -f "${d}up.sql" ] && PGPASSWORD=postgres psql -h localhost -U postgres \
     -d harvest_ledger_probe -v ON_ERROR_STOP=1 -f "${d}up.sql"

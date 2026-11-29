@@ -16,7 +16,7 @@
 //! for the pre-fix and post-fix forms of the correlated-subquery threshold
 //! predicate. `load_workflows`, `load_stalled_workflows` and
 //! `load_history_bloat_workflows` use that predicate
-//! (`autumn-harvest-plugin/src/api.rs`).
+//! (`crates/autumn-harvest-plugin/src/api.rs`).
 //!
 //! Usage:
 //!
@@ -395,7 +395,7 @@ fn run_in(ctx: &Ctx, admin: String, out_dir: &Path) -> Result<ExitCode> {
         std::process::id(),
         time::now().timestamp()
     );
-    let migrations = ctx.path("autumn-harvest/migrations");
+    let migrations = ctx.path("crates/autumn-harvest/migrations");
 
     println!("== creating {db_name} ==");
     step!(support::status_to(

@@ -2,7 +2,7 @@
 //! `docs/audits/vantage-label-association.py`.
 //!
 //! This is the form-label association audit for the Vantage dashboard
-//! (`autumn-harvest-plugin/src/ui.rs`).
+//! (`crates/autumn-harvest-plugin/src/ui.rs`).
 //!
 //! The audit is deterministic and reproducible on any checkout. It needs no
 //! server, no browser and no network access.

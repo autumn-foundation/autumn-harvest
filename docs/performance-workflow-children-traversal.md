@@ -1,6 +1,6 @@
 # `GET /workflows/{id}/children?depth=N` — the recursive traversal's N+1
 
-`load_workflow_children_tree_from_shards` (in `autumn-harvest-plugin/src/api.rs`)
+`load_workflow_children_tree_from_shards` (in `crates/autumn-harvest-plugin/src/api.rs`)
 answers `GET /workflows/{id}/children?depth=N`: walk `N` levels of a
 workflow's descendant tree, cross-shard, and return the flattened,
 filtered, paginated result. It did that one **parent at a time** — for
@@ -54,7 +54,7 @@ ranking."
 |:--|:--|
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16 (Ubuntu), default `shared_buffers` |
-| Harness | `autumn-harvest-plugin/tests/workflow_children_traversal_perf.rs` |
+| Harness | `crates/autumn-harvest-plugin/tests/workflow_children_traversal_perf.rs` |
 | Artifacts | `docs/perf-artifacts/workflow-children-traversal/` (committed, this page's source) |
 
 ```bash
@@ -219,7 +219,7 @@ database in; it cannot change which rows end up in the final response.
 
 **In the committed test suite**, a new permanent regression test —
 `depth_traversal_with_branching_frontiers_returns_the_exact_descendant_set`
-(`autumn-harvest-plugin/tests/workflow_children_traversal_perf.rs`) —
+(`crates/autumn-harvest-plugin/tests/workflow_children_traversal_perf.rs`) —
 seeds a genuinely *branching* 3-generation tree (6 gen1 × 3 gen2 × 2
 gen3 = 60 descendants, round-robined across both shards, so every depth
 level has multiple parents contributing to a shared next frontier — the
@@ -236,7 +236,7 @@ code on) and asserts, independent of row order:
 
 This test sits alongside — and does not replace — the **7 pre-existing
 functional-correctness tests** for this endpoint in
-`autumn-harvest-plugin/tests/api_scheduler_integration.rs`
+`crates/autumn-harvest-plugin/tests/api_scheduler_integration.rs`
 (`harvest_api_lists_direct_workflow_children_with_filters`,
 `harvest_api_filters_workflow_children_by_continued_as_new_status`,
 `load_workflow_children_applies_limit_and_cursor_before_returning_rows`,

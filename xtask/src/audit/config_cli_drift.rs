@@ -12,11 +12,11 @@
 //!
 //! The ground truth comes mechanically from source, never from a hand-kept list.
 //!
-//! - `autumn-harvest-plugin/src/config.rs`: the `PartialHarvestRuntimeConfig`
+//! - `crates/autumn-harvest-plugin/src/config.rs`: the `PartialHarvestRuntimeConfig`
 //!   struct tree gives the TOML config-key paths. That tree is what the
 //!   `[harvest]` section of `autumn.toml` deserializes into. The `env.var("...")`
 //!   calls give the `AUTUMN_*` env-var overrides.
-//! - `autumn-harvest-cli/src/**/*.rs`: each `#[arg(...)]` field gives a CLI
+//! - `crates/autumn-harvest-cli/src/**/*.rs`: each `#[arg(...)]` field gives a CLI
 //!   flag. An explicit `long = "..."` wins. Otherwise the flag is the field name
 //!   in kebab case. Each `env = "..."` on such a field gives a CLI env var
 //!   (`HARVEST_*`).
@@ -86,13 +86,13 @@ pub struct Args {
 }
 
 /// The config source, relative to the repository root.
-const CONFIG_RS: &str = "autumn-harvest-plugin/src/config.rs";
+const CONFIG_RS: &str = "crates/autumn-harvest-plugin/src/config.rs";
 
 /// Each CLI source file sits under this directory.
 ///
 /// A subcommand module such as `agent_profile.rs` (issue #2394) declares its
 /// own `#[arg(...)]` fields.
-const CLI_SRC: &str = "autumn-harvest-cli/src";
+const CLI_SRC: &str = "crates/autumn-harvest-cli/src";
 
 /// The fenced-block languages that hold runnable shell content.
 pub const INVOCATION_LANGS: [&str; 6] = ["bash", "sh", "shell", "console", "", "text"];

@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/queue.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/queue.rs`. See `docs/ledger/README.md`.
 
 ["HeldClaim::lock"]
 driver = "per_task"

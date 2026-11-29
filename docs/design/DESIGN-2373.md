@@ -152,7 +152,7 @@ check the engine.
 
 ## Tests
 
-Each test is in `autumn-harvest-agent/tests/skills.rs`, unless the row
+Each test is in `crates/autumn-harvest-agent/tests/skills.rs`, unless the row
 names a file.
 
 | Criterion | Test |

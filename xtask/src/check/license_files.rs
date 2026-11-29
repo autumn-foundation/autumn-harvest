@@ -188,7 +188,7 @@ fn evaluate(
         report.err("");
         report.err("Fix: add the missing root file. In a crate directory, add a relative");
         report.err("symlink to each root license file, for example:");
-        report.err("  ln -s ../LICENSE-MIT autumn-harvest/LICENSE-MIT");
+        report.err("  ln -s ../LICENSE-MIT crates/autumn-harvest/LICENSE-MIT");
         report.err(format!(
             "In {NPM_PACKAGE_DIR}, copy the root license files. Set the crate"
         ));

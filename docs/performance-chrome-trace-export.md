@@ -76,5 +76,5 @@ valgrind --tool=dhat --dhat-out-file=dhat.json "$BIN"
 ```
 
 For the "before" column, check out `2d9be05` and restore
-`autumn-harvest/src/trace_export.rs` from `2d9be05^`. The squash merge holds
+`crates/autumn-harvest/src/trace_export.rs` from `2d9be05^`. The squash merge holds
 the harness and the fix together.

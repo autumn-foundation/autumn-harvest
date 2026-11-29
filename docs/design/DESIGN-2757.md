@@ -53,7 +53,7 @@ change is in test code, a CI workflow and the docs.
 | A `root_` test is not ignored | The same guard fails. The non-root job would run it and fail |
 | `sudo` drops the gate variable | A guard parses `sandbox-kvm.yml`. The root step must set it inside `sudo env` |
 | The root step loses its `root_` filter or `--ignored` | The same guard checks both |
-| The KVM workflow does not run for a change | Its path filter covers `autumn-harvest/src/sandbox/**`. `ready_for_review` runs it for a draft that becomes ready |
+| The KVM workflow does not run for a change | Its path filter covers `crates/autumn-harvest/src/sandbox/**`. `ready_for_review` runs it for a draft that becomes ready |
 | A regression leaks a mount onto the runner | The shared-root test makes `/` private, then shared, so it gets a new peer group |
 | A local root run skips the tests | The docs give the command with `--ignored` |
 

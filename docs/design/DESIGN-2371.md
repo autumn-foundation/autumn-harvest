@@ -15,10 +15,10 @@ so the Ledger gate covers it.
 
 | Layer | Path | Holds |
 |---|---|---|
-| Kernel | `autumn-harvest/src/overlay_log.rs` | `next_overlay_version`, `decide_activate`, the row types. No database. |
+| Kernel | `crates/autumn-harvest/src/overlay_log.rs` | `next_overlay_version`, `decide_activate`, the row types. No database. |
 | Postgres | the same file, under the `db` feature | The five queries on `harvest_agent_overlays` and `harvest_agent_overlay_heads`. |
-| SQLite | `autumn-harvest-sqlite/src/overlay_log.rs` | `SqliteOverlayLog`, the same tables and the same guard. |
-| Typed store | `autumn-harvest-agent/src/agent/overlay_store.rs` | `ProfileOverlayStore` and its three stores. |
+| SQLite | `crates/autumn-harvest-sqlite/src/overlay_log.rs` | `SqliteOverlayLog`, the same tables and the same guard. |
+| Typed store | `crates/autumn-harvest-agent/src/agent/overlay_store.rs` | `ProfileOverlayStore` and its three stores. |
 
 The agent crate keeps no Diesel dependency. Its new `postgres` feature
 turns on `autumn-harvest/db` only.
@@ -172,7 +172,7 @@ head row lock gives. It proves these properties:
 
 ## Tests
 
-`autumn-harvest-agent/tests/overlay_store_suite/mod.rs` holds one suite.
+`crates/autumn-harvest-agent/tests/overlay_store_suite/mod.rs` holds one suite.
 `tests/overlay_store.rs` runs it on the in-memory and SQLite stores.
 `tests/overlay_store_postgres.rs` runs it on Postgres, and shows that
 Postgres refuses an `UPDATE` of a version row and the delete of a head

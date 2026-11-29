@@ -7,7 +7,7 @@
 # fixed with a verified revert-check, plus today's 23-run window census
 
 **Status:** determinism/diagnostic PR against a test (not a flake fix — see
-Diagnosis) — `autumn-harvest-verify/tests/corpus.rs`. Continues the series from
+Diagnosis) — `crates/autumn-harvest-verify/tests/corpus.rs`. Continues the series from
 `docs/rnd/2026-09-17-ci-health-semaphore-list-workflow-runs-nondeterminism.md`.
 
 ## 🎯 Verdict path
@@ -35,7 +35,7 @@ The single failure, `35312881581` (2026-09-18T05:57:54Z, branch
 `claude/pensive-brahmagupta-jafcou`), job-logged in full: 2 failed jobs.
 
 - `Lint` → `Clippy autumn-harvest-sqlite` step: `error: function
-  \`apply_skip_policy_indexed\` is never used` at `autumn-harvest/src/calendar.rs:133:4`
+  \`apply_skip_policy_indexed\` is never used` at `crates/autumn-harvest/src/calendar.rs:133:4`
   (`-D dead-code` implied by `-D warnings`).
 - `Semantic determinism analysis (harvest-verify)` → `Analyzer, corpus and
   boundary tests` step → the test named in this report's title, `FAILED`.
@@ -49,7 +49,7 @@ target directory, and it fails on the identical dead-code warning:
 
 ```
 warning: function `apply_skip_policy_indexed` is never used
-   --> autumn-harvest/src/calendar.rs:133:4
+   --> crates/autumn-harvest/src/calendar.rs:133:4
 ```
 
 promoted to a hard error by the corpus test's own `-D warnings`, distinct
@@ -160,7 +160,7 @@ investigator time on every occurrence.
 
 ## 🔧 Treatment
 
-Fixed `autumn-harvest-verify/tests/corpus.rs`: added
+Fixed `crates/autumn-harvest-verify/tests/corpus.rs`: added
 `rendered_compiler_errors()`, which parses the build's JSON stdout for
 `compiler-message` entries at `level: "error"` and includes their rendered
 text in the panic message, alongside (not instead of) the existing stderr
@@ -188,14 +188,14 @@ that names its own root cause on the first failure, going forward.
   raw job log via the job's signed URL and grepping it by hand.
 - **Revert check (this role's charter, §6):** temporarily reintroduced a real
   dead-code defect (an unused private function appended to
-  `autumn-harvest/src/lib.rs`) and re-ran
+  `crates/autumn-harvest/src/lib.rs`) and re-ran
   `cargo test -p autumn-harvest-verify --test corpus
   seeded_corpus_is_clean_under_the_syntactic_layer -- --nocapture` locally.
   The test failed, and the new panic message's `--- rustc diagnostics ---`
   section printed the actual diagnostic:
   ```
   error: function `semaphore_revert_check_dead_function` is never used
-     --> autumn-harvest/src/lib.rs:928:4
+     --> crates/autumn-harvest/src/lib.rs:928:4
       |
   928 | fn semaphore_revert_check_dead_function(x: u32) -> u32 {
       |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -204,7 +204,7 @@ that names its own root cause on the first failure, going forward.
   ```
   Confirms the test can still fail (not lobotomized) and that the fix
   actually surfaces the failing lint. Reverted the injected defect
-  (`git checkout -- autumn-harvest/src/lib.rs`) and re-ran the same command:
+  (`git checkout -- crates/autumn-harvest/src/lib.rs`) and re-ran the same command:
   clean pass, `test result: ok. 1 passed`.
 - **After, full suite:** `cargo test -p autumn-harvest-verify --test corpus
   -- --nocapture` — all 6 tests pass (`test result: ok. 6 passed; 0 failed`).
@@ -215,7 +215,7 @@ that names its own root cause on the first failure, going forward.
 - **Not run:** `cargo clippy -p autumn-harvest-verify --all-targets -D
   warnings` in this sandbox fails on an unrelated, pre-existing issue —
   `error: unknown lint: \`clippy::unused_async_trait_impl\`` at
-  `autumn-harvest/src/context.rs:15113` — confirmed present with this
+  `crates/autumn-harvest/src/context.rs:15113` — confirmed present with this
   session's changes stashed out too (same error, same line), so it is a
   local clippy/toolchain version mismatch against what `ci.yml` pins, not
   something this change introduced or something this session can fix.
@@ -248,7 +248,7 @@ print(len(new), Counter(r['conclusion'] for r in new))
 # Today's failure, full job log:
 # get_job_logs(run_id=35312881581, failed_only=true, return_content=true)
 # -> Lint job: "error: function `apply_skip_policy_indexed` is never used"
-#    at autumn-harvest/src/calendar.rs:133:4
+#    at crates/autumn-harvest/src/calendar.rs:133:4
 # get_job_logs(job_id=105498394456, return_content=false) -> signed URL, then:
 curl -sS '<signed logs_url>' -o corpus_job.log
 grep -n "never used\|could not compile\|panicked at" corpus_job.log
@@ -273,7 +273,7 @@ grep -n "never used\|could not compile\|panicked at" corpus_job.log
 # The diagnostic-gap mechanism (why the panic message never showed the
 # actual lint): corpus.rs builds with --message-format=json, so diagnostics
 # are JSON records on stdout, not stderr:
-sed -n '323,356p' autumn-harvest-verify/tests/corpus.rs   # (pre-fix line numbers)
+sed -n '323,356p' crates/autumn-harvest-verify/tests/corpus.rs   # (pre-fix line numbers)
 
 # The fix, and its revert-check:
 cd autumn-harvest-verify

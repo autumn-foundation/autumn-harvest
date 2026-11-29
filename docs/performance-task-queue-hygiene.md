@@ -78,7 +78,7 @@ The full output, with every scan node, is in
 A heartbeat changes only `last_heartbeat_at` and `heartbeat_details`. No
 index now uses either column, so a heartbeat update can be HOT. The test
 `a_heartbeat_update_is_hot` in
-`autumn-harvest/tests/integration/terminal_task_gc_tests.rs` proves this.
+`crates/autumn-harvest/tests/integration/terminal_task_gc_tests.rs` proves this.
 On the old schema the same update is not HOT.
 
 ## Method
@@ -125,7 +125,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 | Machine | Linux, 4 logical CPUs (cloud container) |
 | Postgres | 16.14, local, stock config |
 | Profile | `bench` (release) |
-| Harness | `autumn-harvest/benches/task_queue_hygiene_bench.rs` |
+| Harness | `crates/autumn-harvest/benches/task_queue_hygiene_bench.rs` |
 
 ## Limits
 

@@ -7,7 +7,7 @@
 //! the row back. A release matches only a `RUNNING` row, so a later release
 //! changes nothing.
 //!
-//! The copy below proves the kernel in `autumn-harvest/src/queue.rs`. The
+//! The copy below proves the kernel in `crates/autumn-harvest/src/queue.rs`. The
 //! theorem proves that both forms end with the same outcome for every input.
 
 use vstd::prelude::*;
@@ -35,7 +35,7 @@ pub open spec fn spec_recheck_verdict(acquired: bool, released: bool) -> Recheck
     }
 }
 
-// mirror: autumn-harvest/src/queue.rs recheck_verdict
+// mirror: crates/autumn-harvest/src/queue.rs recheck_verdict
 pub fn recheck_verdict(acquired: bool, released: bool) -> (r: RecheckVerdict)
     ensures
         r == spec_recheck_verdict(acquired, released),

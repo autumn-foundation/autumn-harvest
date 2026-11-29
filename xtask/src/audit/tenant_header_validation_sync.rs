@@ -4,8 +4,8 @@
 //! It keeps the tenant-header-validation clone class in step (issue #2341).
 //!
 //! Two functions parse and validate the `x-harvest-tenant` header the same
-//! way: `tenant_key` in `autumn-harvest-plugin/src/authz.rs`, and
-//! `declared_tenant` in `autumn-harvest-plugin/src/tenant.rs`. Each refuses a
+//! way: `tenant_key` in `crates/autumn-harvest-plugin/src/authz.rs`, and
+//! `declared_tenant` in `crates/autumn-harvest-plugin/src/tenant.rs`. Each refuses a
 //! repeated header, trims, then refuses an empty or over-length value. The
 //! two instances are real duplication. The second copied the first when
 //! `tenant.rs` was added (see issue #2341). They fall short of the
@@ -39,12 +39,12 @@ pub struct Args {
 /// Each copy: its path, its function name and its length-constant spelling.
 const TARGETS: [(&str, &str, &str); 2] = [
     (
-        "autumn-harvest-plugin/src/authz.rs",
+        "crates/autumn-harvest-plugin/src/authz.rs",
         "tenant_key",
         "MAX_TENANT_KEY_LEN",
     ),
     (
-        "autumn-harvest-plugin/src/tenant.rs",
+        "crates/autumn-harvest-plugin/src/tenant.rs",
         "declared_tenant",
         "autumn_harvest::tenant::MAX_TENANT_LEN",
     ),

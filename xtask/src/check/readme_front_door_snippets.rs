@@ -32,9 +32,9 @@ pub struct Args {}
 /// Runs `cargo xtask check readme-front-door-snippets`.
 pub fn run(_args: Args) -> Result<ExitCode> {
     let root = util::repo_root();
-    let example = ScratchExample::claim(
-        root.join(format!("autumn-harvest-plugin/examples/{EXAMPLE_NAME}.rs")),
-    );
+    let example = ScratchExample::claim(root.join(format!(
+        "crates/autumn-harvest-plugin/examples/{EXAMPLE_NAME}.rs"
+    )));
     let report = match render(&root) {
         Ok(source) => SnippetCompile {
             cargo_args: &[

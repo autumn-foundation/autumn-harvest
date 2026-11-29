@@ -98,7 +98,7 @@ Each line starts with the task and the virtual time. In task 3 the backup
 result `a2` lands alone, so branch 1 wins. The race then cancels the primary
 `a1`, which records `ActivityFailed a1`. `race_winner:1` names the first race of the run, not its winner.
 
-`autumn-harvest/tests/integration/workflow_sim_tests.rs` holds a version of
+`crates/autumn-harvest/tests/integration/workflow_sim_tests.rs` holds a version of
 this example and the fixed workflow.
 
 ## What a sweep checks

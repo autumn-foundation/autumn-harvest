@@ -98,7 +98,7 @@ Cargo.lock
 *.env
 ```
 
-**Step 5: Write autumn-harvest-macros/Cargo.toml**
+**Step 5: Write crates/autumn-harvest-macros/Cargo.toml**
 
 ```toml
 [package]
@@ -118,7 +118,7 @@ quote = { workspace = true }
 proc-macro2 = { workspace = true }
 ```
 
-**Step 6: Write autumn-harvest/Cargo.toml**
+**Step 6: Write crates/autumn-harvest/Cargo.toml**
 
 ```toml
 [package]
@@ -150,7 +150,7 @@ tokio = { workspace = true, features = ["test-util"] }
 **Step 7: Create stub lib files so workspace builds**
 
 ```rust
-// autumn-harvest-macros/src/lib.rs
+// crates/autumn-harvest-macros/src/lib.rs
 // Stub - populated in Task 12 and 13
 use proc_macro::TokenStream;
 
@@ -162,7 +162,7 @@ pub fn activity(_attr: TokenStream, item: TokenStream) -> TokenStream { item }
 ```
 
 ```rust
-// autumn-harvest/src/lib.rs
+// crates/autumn-harvest/src/lib.rs
 // Stub - populated in subsequent tasks
 ```
 
@@ -185,12 +185,12 @@ git add -A && git commit -m "chore: initialize autumn-harvest workspace"
 ### Task 2: Core identity types
 
 **Files:**
-- Create: `autumn-harvest/src/types.rs`
-- Modify: `autumn-harvest/src/lib.rs`
+- Create: `crates/autumn-harvest/src/types.rs`
+- Modify: `crates/autumn-harvest/src/lib.rs`
 
 **Step 1: Write failing test first**
 
-In `autumn-harvest/src/types.rs`:
+In `crates/autumn-harvest/src/types.rs`:
 
 ```rust
 #[cfg(test)]
@@ -396,7 +396,7 @@ git add -A && git commit -m "feat(types): add WorkflowId, ExecutionId, ActivityE
 ### Task 3: HarvestError and HarvestResult
 
 **Files:**
-- Create: `autumn-harvest/src/error.rs`
+- Create: `crates/autumn-harvest/src/error.rs`
 
 **Step 1: Write failing test**
 
@@ -556,7 +556,7 @@ git add -A && git commit -m "feat(error): add HarvestError, HarvestResult, Timeo
 ### Task 4: RetryPolicy and scheduling types
 
 **Files:**
-- Create: `autumn-harvest/src/policy.rs`
+- Create: `crates/autumn-harvest/src/policy.rs`
 
 **Step 1: Write failing test**
 
@@ -777,7 +777,7 @@ git add -A && git commit -m "feat(policy): add RetryPolicy, TriggerRule, Schedul
 ### Task 5: WorkflowEvent enum (the event-sourcing heart)
 
 **Files:**
-- Create: `autumn-harvest/src/event.rs`
+- Create: `crates/autumn-harvest/src/event.rs`
 
 **Step 1: Write failing test**
 
@@ -983,7 +983,7 @@ git add -A && git commit -m "feat(event): add WorkflowEvent enum with full serde
 ### Task 6: WorkflowInfo and ActivityInfo structs (macro output types)
 
 **Files:**
-- Create: `autumn-harvest/src/info.rs`
+- Create: `crates/autumn-harvest/src/info.rs`
 
 These are the structs that `#[workflow]` and `#[activity]` companion functions return — the bridge between proc macros and the runtime.
 
@@ -1105,7 +1105,7 @@ pub use info::{ActivityHandlerFn, ActivityInfo, WorkflowHandlerFn, WorkflowInfo}
 **Step 5: Create context stub**
 
 ```rust
-// autumn-harvest/src/context.rs
+// crates/autumn-harvest/src/context.rs
 // Populated in Task 7. Stub to satisfy forward reference from info.rs.
 
 /// Context passed to every workflow function during execution and replay.
@@ -1138,7 +1138,7 @@ git add -A && git commit -m "feat(info): add WorkflowInfo, ActivityInfo registra
 ### Task 7: ActivityContext and WorkflowContext skeletons
 
 **Files:**
-- Modify: `autumn-harvest/src/context.rs`
+- Modify: `crates/autumn-harvest/src/context.rs`
 
 This task builds the context structs that activities and workflows receive. Phase 1 focuses on the structure and heartbeat pathway; full replay engine comes in Phase 2.
 
@@ -1291,15 +1291,15 @@ git add -A && git commit -m "feat(context): add WorkflowContext and ActivityCont
 ### Task 8: Diesel migrations (Postgres schema)
 
 **Files:**
-- Create: `autumn-harvest/migrations/00000000000000_harvest_initial/up.sql`
-- Create: `autumn-harvest/migrations/00000000000000_harvest_initial/down.sql`
+- Create: `crates/autumn-harvest/migrations/00000000000000_harvest_initial/up.sql`
+- Create: `crates/autumn-harvest/migrations/00000000000000_harvest_initial/down.sql`
 
 > **Note:** No test in this task — migrations are verified by running them against a live DB in Task 10 (integration test). This task is pure SQL.
 
 **Step 1: Write up.sql**
 
 ```sql
--- autumn-harvest/migrations/00000000000000_harvest_initial/up.sql
+-- crates/autumn-harvest/migrations/00000000000000_harvest_initial/up.sql
 -- Workflow execution tracking and event history for autumn-harvest.
 -- All tables prefixed with harvest_ to avoid collisions with application tables.
 
@@ -1459,7 +1459,7 @@ CREATE TABLE harvest_dead_letters (
 **Step 2: Write down.sql**
 
 ```sql
--- autumn-harvest/migrations/00000000000000_harvest_initial/down.sql
+-- crates/autumn-harvest/migrations/00000000000000_harvest_initial/down.sql
 DROP TABLE IF EXISTS harvest_dead_letters;
 DROP TABLE IF EXISTS harvest_timers;
 DROP TABLE IF EXISTS harvest_signals;
@@ -1481,8 +1481,8 @@ git add -A && git commit -m "feat(migrations): add harvest_* Postgres schema (in
 ### Task 9: Diesel models (schema.rs + models.rs)
 
 **Files:**
-- Create: `autumn-harvest/src/schema.rs`
-- Create: `autumn-harvest/src/models.rs`
+- Create: `crates/autumn-harvest/src/schema.rs`
+- Create: `crates/autumn-harvest/src/models.rs`
 
 `★ Insight ─────────────────────────────────────`
 Diesel normally auto-generates `schema.rs` via `diesel print-schema`, but we write it by hand here because we don't yet have a live DB in the workspace. The schema must match the migration SQL exactly — column order, types, and nullability all matter.
@@ -1491,7 +1491,7 @@ Diesel normally auto-generates `schema.rs` via `diesel print-schema`, but we wri
 **Step 1: Write schema.rs (hand-written to match migration)**
 
 ```rust
-// autumn-harvest/src/schema.rs
+// crates/autumn-harvest/src/schema.rs
 // @generated by diesel — do not edit by hand in production.
 // Keep in sync with migrations/00000000000000_harvest_initial/up.sql.
 
@@ -1647,7 +1647,7 @@ diesel::allow_tables_to_appear_in_same_query!(
 **Step 2: Write models.rs**
 
 ```rust
-// autumn-harvest/src/models.rs
+// crates/autumn-harvest/src/models.rs
 //! Diesel model structs mapping to harvest_* tables.
 //!
 //! Each model has two variants:
@@ -1797,9 +1797,9 @@ git add -A && git commit -m "feat(db): add Diesel schema and Queryable/Insertabl
 ### Task 10: HarvestBuilder fluent API and prelude
 
 **Files:**
-- Create: `autumn-harvest/src/builder.rs`
-- Create: `autumn-harvest/src/prelude.rs`
-- Modify: `autumn-harvest/src/lib.rs`
+- Create: `crates/autumn-harvest/src/builder.rs`
+- Create: `crates/autumn-harvest/src/prelude.rs`
+- Modify: `crates/autumn-harvest/src/lib.rs`
 
 **Step 1: Write failing test**
 
@@ -1947,7 +1947,7 @@ impl WorkerConfig {
 **Step 4: Write prelude**
 
 ```rust
-// autumn-harvest/src/prelude.rs
+// crates/autumn-harvest/src/prelude.rs
 //! Convenient glob import for autumn-harvest users.
 //!
 //! ```rust,no_run
@@ -1971,7 +1971,7 @@ pub use autumn_harvest_macros::{activity, workflow};
 **Step 5: Finalize lib.rs**
 
 ```rust
-// autumn-harvest/src/lib.rs
+// crates/autumn-harvest/src/lib.rs
 //! Durable workflow orchestration engine for the Autumn web framework.
 
 pub mod builder;
@@ -2011,8 +2011,8 @@ git add -A && git commit -m "feat(builder): add HarvestBuilder, WorkerConfig, an
 ### Task 11: `#[workflow]` proc macro
 
 **Files:**
-- Modify: `autumn-harvest-macros/src/lib.rs`
-- Create: `autumn-harvest-macros/src/workflow.rs`
+- Modify: `crates/autumn-harvest-macros/src/lib.rs`
+- Create: `crates/autumn-harvest-macros/src/workflow.rs`
 
 `★ Insight ─────────────────────────────────────`
 The companion function must use `::autumn_harvest::` paths — never `::autumn_web::` or upstream paths directly — because downstream crates won't have those as direct deps. This is the key lesson from the `feedback_macro_paths.md` memory.
@@ -2020,7 +2020,7 @@ The companion function must use `::autumn_harvest::` paths — never `::autumn_w
 
 **Step 1: Write test in autumn-harvest (not macros) — integration via expansion**
 
-Add a test file `autumn-harvest/tests/macros_workflow.rs`:
+Add a test file `crates/autumn-harvest/tests/macros_workflow.rs`:
 
 ```rust
 use autumn_harvest::prelude::*;
@@ -2045,7 +2045,7 @@ cargo test -p autumn-harvest --test macros_workflow
 
 **Step 3: Implement `#[workflow]` macro**
 
-Create `autumn-harvest-macros/src/workflow.rs`:
+Create `crates/autumn-harvest-macros/src/workflow.rs`:
 
 ```rust
 //! `#[workflow]` attribute macro implementation.
@@ -2187,13 +2187,13 @@ git add -A && git commit -m "feat(macros): implement #[workflow] companion funct
 ### Task 12: `#[activity]` proc macro
 
 **Files:**
-- Create: `autumn-harvest-macros/src/activity.rs`
-- Create: `autumn-harvest/tests/macros_activity.rs`
+- Create: `crates/autumn-harvest-macros/src/activity.rs`
+- Create: `crates/autumn-harvest/tests/macros_activity.rs`
 
 **Step 1: Write failing test**
 
 ```rust
-// autumn-harvest/tests/macros_activity.rs
+// crates/autumn-harvest/tests/macros_activity.rs
 use autumn_harvest::prelude::*;
 use std::time::Duration;
 
@@ -2238,7 +2238,7 @@ cargo test -p autumn-harvest --test macros_activity
 **Step 3: Implement `#[activity]` macro**
 
 ```rust
-// autumn-harvest-macros/src/activity.rs
+// crates/autumn-harvest-macros/src/activity.rs
 //! `#[activity]` attribute macro implementation.
 
 use proc_macro2::TokenStream;
@@ -2422,7 +2422,7 @@ pub fn activity_macro(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 ```
 
-**Step 4: Add `task_duration` helper in autumn-harvest/src/lib.rs**
+**Step 4: Add `task_duration` helper in crates/autumn-harvest/src/lib.rs**
 
 ```rust
 /// Parse a human-readable duration string like `"5m"`, `"30s"`, `"1h"`.
@@ -2460,13 +2460,13 @@ git add -A && git commit -m "feat(macros): implement #[activity] with retry/time
 ### Task 13: `workflows![]` and `activities![]` bang macros
 
 **Files:**
-- Create: `autumn-harvest-macros/src/collect.rs`
-- Create: `autumn-harvest/tests/macros_collect.rs`
+- Create: `crates/autumn-harvest-macros/src/collect.rs`
+- Create: `crates/autumn-harvest/tests/macros_collect.rs`
 
 **Step 1: Write failing test**
 
 ```rust
-// autumn-harvest/tests/macros_collect.rs
+// crates/autumn-harvest/tests/macros_collect.rs
 use autumn_harvest::prelude::*;
 use autumn_harvest_macros::{activities, workflows};
 
@@ -2504,7 +2504,7 @@ cargo test -p autumn-harvest --test macros_collect
 **Step 3: Implement collect macros**
 
 ```rust
-// autumn-harvest-macros/src/collect.rs
+// crates/autumn-harvest-macros/src/collect.rs
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::{parse::Parser, punctuated::Punctuated, Ident, Token};
@@ -2640,8 +2640,8 @@ DAG scheduling, Postgres-only, no external brokers.
 
 ## Workspace
 
-- `autumn-harvest/` — core library (traits, event store, context, builder, Diesel models)
-- `autumn-harvest-macros/` — proc macros (`#[workflow]`, `#[activity]`, `workflows![]`, etc.)
+- `crates/autumn-harvest/` — core library (traits, event store, context, builder, Diesel models)
+- `crates/autumn-harvest-macros/` — proc macros (`#[workflow]`, `#[activity]`, `workflows![]`, etc.)
 
 ## Dependency
 
@@ -2650,8 +2650,8 @@ releasing: `autumn-harvest-macros` first, then `autumn-harvest`.
 
 ## Schema
 
-Migrations live in `autumn-harvest/migrations/`. Run with `diesel migration run`.
-Schema is hand-maintained in `autumn-harvest/src/schema.rs` — keep in sync with SQL.
+Migrations live in `crates/autumn-harvest/migrations/`. Run with `diesel migration run`.
+Schema is hand-maintained in `crates/autumn-harvest/src/schema.rs` — keep in sync with SQL.
 
 ## Macro Pattern
 

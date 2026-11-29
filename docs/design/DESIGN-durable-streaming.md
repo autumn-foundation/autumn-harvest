@@ -16,7 +16,7 @@ Inngest Realtime and Temporal Workflow Streams are the references
 **No migration. No new `WorkflowEvent` variant. No `harvest_events` write. No
 management API route.** The feature is one child module,
 `durable_route/stream.rs`, in `autumn-harvest-plugin`. The only core edit
-removes a duplicated match arm in `autumn-harvest/src/event.rs`. That arm
+removes a duplicated match arm in `crates/autumn-harvest/src/event.rs`. That arm
 fails `clippy -D warnings` with Rust 1.99.
 
 ---
@@ -28,10 +28,10 @@ fails `clippy -D warnings` with Rust 1.99.
 | # | Fact | Source |
 |---|------|--------|
 | F1 | `publish_durable_progress` stores each chunk in `harvest_stream_chunks`, in the transaction of its decision cycle. Each chunk has an offset in its execution. | `docs/streaming-progress.md`, `worker.rs` `persist_durable_stream_from_commands` |
-| F2 | `store::load_stream_chunks` reads the chunks above an exclusive offset, in order, one page at a time. | `autumn-harvest/src/store.rs` |
+| F2 | `store::load_stream_chunks` reads the chunks above an exclusive offset, in order, one page at a time. | `crates/autumn-harvest/src/store.rs` |
 | F3 | The store admits only offsets above the highest stored offset, so a reader cursor never misses a late chunk. | issue #2083, `append_stream_chunks_in_tx` |
 | F4 | An append to a terminal or erased run stores nothing. PII erasure deletes the chunks of the run. | `docs/streaming-progress.md` |
-| F5 | `DurableStreamListener` holds one `LISTEN` connection on the channel of one execution. A wake is a hint that the worker sends after the commit. | `autumn-harvest/src/notify.rs` |
+| F5 | `DurableStreamListener` holds one `LISTEN` connection on the channel of one execution. A wake is a hint that the worker sends after the commit. | `crates/autumn-harvest/src/notify.rs` |
 | F6 | The management route `/workflows/{id}/stream/durable` makes the execution id a bearer capability. It checks no scope. | `docs/streaming-progress.md`, `api.rs` |
 | F7 | A workflow-level retry is a new execution with its own offsets. Its row commits in the same transaction that seals the attempt `FAILED`. `retry_of_exec_id` links it, with an index. | `worker.rs` retry start, migration `20260723000000` |
 | F8 | A continue-as-new successor is a new execution with its own offsets. `continued_from_exec_id` links it, with an index. | `worker.rs`, migration `20260710000002` |
@@ -278,10 +278,10 @@ checks of `send()`.
 
 ## 3. Tests and acceptance criteria
 
-Unit tests live in `autumn-harvest-plugin/src/durable_route/stream.rs`.
+Unit tests live in `crates/autumn-harvest-plugin/src/durable_route/stream.rs`.
 Postgres tests live in
-`autumn-harvest-plugin/tests/durable_stream_integration.rs`. Docs guards
-live in `autumn-harvest-plugin/tests/durable_route_docs.rs`.
+`crates/autumn-harvest-plugin/tests/durable_stream_integration.rs`. Docs guards
+live in `crates/autumn-harvest-plugin/tests/durable_route_docs.rs`.
 
 | AC | Criterion | Test |
 |----|-----------|------|

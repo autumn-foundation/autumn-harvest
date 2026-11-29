@@ -162,7 +162,7 @@ guard.
 
 ## Tests
 
-`autumn-harvest-agent/tests/overlay_read_suite/mod.rs` holds one suite of
+`crates/autumn-harvest-agent/tests/overlay_read_suite/mod.rs` holds one suite of
 six tests. `tests/overlay_read.rs` runs it on SQLite with the SQLite
 store. `tests/overlay_read_postgres.rs` runs it on a Postgres worker with
 the Postgres store.

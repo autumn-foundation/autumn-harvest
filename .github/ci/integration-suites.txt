@@ -39,7 +39,7 @@
 # `cargo xtask ci run-suites` (which the `test` job invokes) and cross-checked
 # `manifest_is_sorted_and_unique`, fixed with:
 # are never written here — this is what keeps the `--test-threads=1`-after-`--`
-# by `autumn-harvest/tests/integration/ci_run_coverage.rs`.
+# by `crates/autumn-harvest/tests/integration/ci_run_coverage.rs`.
 # edit for a wired suite. This file is `merge=union` (see `.gitattributes`), so
 # ordering correct by construction.
 # osclass      crate                    target                           features                   filter

@@ -41,13 +41,13 @@ otherwise-identical runs.
 
 `benches/runtime_drive_profile.rs` (new, `harness = false` with its own
 `main()` — no criterion wall-clock loop, mirroring
-`autumn-harvest/benches/replay_profile.rs`'s convention exactly) drives a
+`crates/autumn-harvest/benches/replay_profile.rs`'s convention exactly) drives a
 `sequential_workflow` workflow through `SqliteRuntime::run_until_blocked`
 end-to-end: `open_in_memory` → register → `start_workflow` → repeated
 decision cycles → completion. The workflow calls `ctx.execute_activity_raw`
 `n` times sequentially, each carrying a realistic ~230-byte JSON payload
 (`activity_payload`, an order line item with a nested `items` array —
-copied verbatim from `autumn-harvest/benches/replay_profile_support.rs` so
+copied verbatim from `crates/autumn-harvest/benches/replay_profile_support.rs` so
 the shape matches the existing Postgres-side replay harness) as both the
 scheduled input and the completed output.
 
@@ -267,7 +267,7 @@ full-history clone.
 
 ## Hypothesis (source-confirmed, not inferred from the number alone)
 
-`SqliteRuntime::drive_one_cycle` (`autumn-harvest-sqlite/src/runtime.rs`)
+`SqliteRuntime::drive_one_cycle` (`crates/autumn-harvest-sqlite/src/runtime.rs`)
 begins every decision cycle with:
 
 ```rust
@@ -280,7 +280,7 @@ let (outcome, pending, _span) = run_workflow_with_state_history_policy_and_caps(
 ).await;
 ```
 
-`store::load_history` (`autumn-harvest-sqlite/src/store.rs`) runs
+`store::load_history` (`crates/autumn-harvest-sqlite/src/store.rs`) runs
 `SELECT event_json FROM harvest_events WHERE exec_id = ?1 ORDER BY seq`
 (via `prepare_cached`, so the SQL statement itself is cached) and, for
 **every** row, materializes an owned `String` (`rusqlite::row::Row::get::<_,
@@ -306,7 +306,7 @@ at `n = 80`): the quadratic sum of the `n` work cycles, not the one extra
 cycle, is what dominates at scale. The `.clone()` on top is required
 because `run_workflow_with_state_history_policy_and_caps`'s signature takes
 `history: Vec<WorkflowEvent>` by value (confirmed in
-`autumn-harvest/src/executor.rs`), while `drive_one_cycle` needs the
+`crates/autumn-harvest/src/executor.rs`), while `drive_one_cycle` needs the
 pre-call `history` again in its `WorkflowOutcome::Suspended` branch
 (`drive_suspension` → `apply_commands`/`activity_race_in_flight`/
 `pending_timer_arms`/`history_has_activity_scheduled`, all of which take
@@ -315,7 +315,7 @@ suspension).
 
 **This is not unique to the SQLite backend in isolation.** The core
 executor's by-value `history` parameter forces the identical clone-before-
-consuming-call pattern in the Postgres worker too (`autumn-harvest/src/worker.rs`,
+consuming-call pattern in the Postgres worker too (`crates/autumn-harvest/src/worker.rs`,
 `history_events.clone()` at the equivalent call site) — eliminating the clone
 itself is not a local, SQLite-only fix; it would require a core-crate
 signature change (e.g. `Arc`-wrapping `history`) that ripples across both
@@ -323,7 +323,7 @@ backends, which is exactly the "architectural change: public API shape"
 category this agent must ask before making.
 
 **What the Postgres backend has that this one doesn't** is the *reload*
-mitigation, not the clone-avoidance: issue #235 (`autumn-harvest/src/cache.rs`,
+mitigation, not the clone-avoidance: issue #235 (`crates/autumn-harvest/src/cache.rs`,
 `WorkflowCache`, `store::load_history_since`) lets a same-worker cache hit
 load only the *delta* of new events since the last suspension, rather than
 the full history, on every cycle. The SQLite backend has no equivalent
@@ -479,12 +479,12 @@ here) before deciding whether the complexity is warranted.
 
 Nothing in production code. Only:
 
-- `autumn-harvest-sqlite/benches/runtime_drive_profile.rs` (new) — the
+- `crates/autumn-harvest-sqlite/benches/runtime_drive_profile.rs` (new) — the
   profiling harness described above. Each of the workload's `n` activity
   calls uses a distinct, per-iteration `format!("activity_{i}")` name (with
   one `register_activity_raw` call per name), not a constant string — this
   deliberately mirrors
-  `autumn-harvest/benches/replay_profile_support.rs::sequential_workflow`'s
+  `crates/autumn-harvest/benches/replay_profile_support.rs::sequential_workflow`'s
   identical per-iteration naming exactly, since that is the comparison
   workload this document's "same workload issue #135 budgets for" claim
   rests on. (Caught and fixed during review: an earlier draft used a
@@ -499,7 +499,7 @@ Nothing in production code. Only:
   the workflow's own re-execution — grew both relatively and in absolute
   bytes, if anything strengthening the "a cache shrinks the constant, not
   the complexity class" argument below.)
-- `autumn-harvest-sqlite/Cargo.toml` — registers the new `[[bench]]` target
+- `crates/autumn-harvest-sqlite/Cargo.toml` — registers the new `[[bench]]` target
   (`harness = false`, same convention as every other deterministic profiling
   harness in this repo).
 - This document.
@@ -511,7 +511,7 @@ autumn-harvest-sqlite --all-targets --all-features -- -D warnings` could not
 be run to completion in this sandbox: it fails while compiling the
 unmodified `autumn-harvest` dependency on an unrelated, pre-existing
 `#[cfg_attr(.., allow(clippy::unused_async_trait_impl))]` in
-`autumn-harvest/src/context.rs` that names a lint clippy only recognizes from
+`crates/autumn-harvest/src/context.rs` that names a lint clippy only recognizes from
 1.98 onward, while this sandbox's `stable` toolchain resolves to clippy
 0.1.94 — confirmed identical and reproducible with this PR's changes fully
 reverted (`git stash`), i.e. unrelated to anything in this document.

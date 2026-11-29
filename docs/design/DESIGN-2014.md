@@ -131,5 +131,5 @@ database.** The prototype is a new `wasm_journal` module behind the existing
 | AC | Evidence |
 |----|----------|
 | Spike write-up under `docs/rnd/` | `docs/rnd/agent-code-host-call-journal.md`. |
-| Prototype of one journaled host call | `harvest::host_call` in `autumn-harvest/src/wasm_journal.rs` and its unit tests. |
+| Prototype of one journaled host call | `harvest::host_call` in `crates/autumn-harvest/src/wasm_journal.rs` and its unit tests. |
 | Go / no-go verdict | The verdict section of the write-up, pinned by `agent_code_journal_docs`. |

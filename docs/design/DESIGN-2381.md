@@ -12,7 +12,7 @@ overlay live.
 
 ## Decision
 
-`autumn-harvest-agent/src/refine/gate.rs` holds the gate. `agent_refine`
+`crates/autumn-harvest-agent/src/refine/gate.rs` holds the gate. `agent_refine`
 runs it after its loop, when the loop chose an overlay.
 
 1. The activity `agent_refine_adopt` calls `refine::adopt`. A candidate
@@ -165,6 +165,6 @@ How can the gate put the wrong overlay live? Each failure has a guard.
 
 ## Tests
 
-`autumn-harvest-agent/tests/refine_gate.rs` covers each criterion on
+`crates/autumn-harvest-agent/tests/refine_gate.rs` covers each criterion on
 SQLite. `refine/gate.rs` unit tests and proptests cover the kernel and the
 payload. `agent_profile.rs` tests cover the CLI routes.

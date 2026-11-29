@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/context.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/context.rs`. See `docs/ledger/README.md`.
 
 ["ActivityContext::run_tenant"]
 driver = "per_task"

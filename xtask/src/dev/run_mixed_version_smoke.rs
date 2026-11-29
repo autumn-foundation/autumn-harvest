@@ -351,7 +351,10 @@ impl Smoke {
                     "run",
                 ])
                 .args(["--database-url", &self.database_url])
-                .args(["--include-dir", "autumn-harvest-plugin/migrations/harvest"]),
+                .args([
+                    "--include-dir",
+                    "crates/autumn-harvest-plugin/migrations/harvest",
+                ]),
         )?;
         Ok(())
     }

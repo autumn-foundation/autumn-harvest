@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/timeout.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/timeout.rs`. See `docs/ledger/README.md`.
 
 ["commit_workflow_execution_timeout"]
 driver = "per_tick"
