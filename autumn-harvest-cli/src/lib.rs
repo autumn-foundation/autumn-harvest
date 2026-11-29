@@ -3977,6 +3977,7 @@ mod agent_profile;
 mod agents;
 /// Breaker tape: replay a traffic trace through one circuit-breaker policy.
 pub mod breaker_tape;
+pub mod dag_criticality;
 pub mod debounce_tape;
 pub mod debug;
 pub mod debug_tui;
