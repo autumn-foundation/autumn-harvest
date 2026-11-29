@@ -6429,17 +6429,6 @@ impl HistoryMatcher {
             return HistoryMatch::NoMatch;
         }
 
-        let expected = name.map_or_else(
-            || format!("SideEffectRecorded({})", kind.as_str()),
-            |n| format!("SideEffectRecorded({}:{n})", kind.as_str()),
-        );
-
-        // Legacy compatibility: the old side_effect() lowered to a MarkerRecorded
-        // with name "side_effect:{id}". Only the Custom+named path ever produced it.
-        let legacy_marker_name = name
-            .filter(|_| kind == SideEffectKind::Custom)
-            .map(|n| format!("side_effect:{n}"));
-
         match &self.events[self.cursor] {
             WorkflowEvent::SideEffectRecorded {
                 kind: recorded_kind,
@@ -6454,14 +6443,20 @@ impl HistoryMatcher {
             WorkflowEvent::MarkerRecorded {
                 name: marker_name,
                 details,
-            } if legacy_marker_name.as_deref() == Some(marker_name.as_str()) => {
+            } if kind == SideEffectKind::Custom
+                // Legacy marker: the old `side_effect()` recorded `side_effect:{id}`.
+                && name.is_some_and(|n| marker_name.strip_prefix("side_effect:") == Some(n)) =>
+            {
                 let output = details.clone();
                 self.cursor += 1;
                 self.advance_to_next_unconsumed_event();
                 HistoryMatch::Matched { output }
             }
             other => HistoryMatch::Diverged {
-                expected,
+                expected: name.map_or_else(
+                    || format!("SideEffectRecorded({})", kind.as_str()),
+                    |n| format!("SideEffectRecorded({}:{n})", kind.as_str()),
+                ),
                 actual: Self::actual_event_name(other),
 
                 event_index: i32::try_from(self.cursor).ok(),
