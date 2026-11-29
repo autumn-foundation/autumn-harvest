@@ -7,7 +7,7 @@
 -- silently "already applied" and this table is never created. Core allocates
 -- `<date>000000`/`000001`/`000002`, so a `9xxxxx` slot is unreachable by its
 -- convention. `plugin_and_core_migrations_never_share_a_version` in
--- `crates/autumn-harvest/tests/integration/migration_hygiene.rs` fails CI if a future
+-- `autumn-harvest/tests/integration/migration_hygiene.rs` fails CI if a future
 -- version ever collides anyway.
 --
 -- Deliberately a PLUGIN-owned table, not the engine's `harvest_dead_letters`:

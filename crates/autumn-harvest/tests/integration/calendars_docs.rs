@@ -30,7 +30,7 @@ fn read_normalized(path: &Path) -> String {
 fn doctest_harness_includes_calendars_doc() {
     let source = read_normalized(&repo_root().join("crates/autumn-harvest/src/calendar.rs"));
     let include = source
-        .find("#[doc = include_str!(\"../../docs/calendars.md\")]")
+        .find("#[doc = include_str!(\"../../../docs/calendars.md\")]")
         .expect("calendar.rs must include docs/calendars.md as a doctest");
     let tail = &source[include..];
     let item = tail.lines().nth(1).unwrap_or_default();

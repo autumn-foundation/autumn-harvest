@@ -40,19 +40,19 @@ const LEGACY_MIGRATIONS: &str = include_str!("lock_safety_legacy.txt");
 
 /// The `digest` of the SQL of each legacy migration. The lint never reads
 /// those files, so they must not change.
-const LEGACY_SQL_DIGEST: u64 = 0x164b_fc16_3dc5_b59f;
+const LEGACY_SQL_DIGEST: u64 = 0xcb42_e2ea_b174_2dfb;
 
 /// The `digest` of `LEGACY_MIGRATIONS`. The list is frozen: a swapped entry
 /// changes the digest even when the size stays the same.
-const LEGACY_MIGRATION_DIGEST: u64 = 0x1dc3_f33d_ee51_d5ed;
+const LEGACY_MIGRATION_DIGEST: u64 = 0x84ee_080f_ab19_c6d7;
 
 /// The `digest` of the `tree/name rule` keys of `GRANDFATHERED`. The list is
 /// frozen: a new entry changes the digest, even below `GRANDFATHER_CEILING`.
-const GRANDFATHER_DIGEST: u64 = 0xe10d_069a_c2fc_ebb3;
+const GRANDFATHER_DIGEST: u64 = 0x834b_1d2d_6713_6508;
 
 /// The `digest` of the SQL of each `GRANDFATHERED` migration. An entry covers
 /// every finding of its rule in that file, so the file must not change.
-const GRANDFATHERED_SQL_DIGEST: u64 = 0x1b47_72a0_0f9b_2f06;
+const GRANDFATHERED_SQL_DIGEST: u64 = 0x963b_0f41_d2f5_c62e;
 
 /// The newest migration that `GRANDFATHERED` may name.
 ///

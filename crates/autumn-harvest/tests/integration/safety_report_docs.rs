@@ -789,7 +789,7 @@ fn cargo_test_problems(args: &[&str], root: &Path) -> Vec<String> {
         Ok(command) => command,
         Err(problem) => return vec![problem],
     };
-    let crate_dir = root.join(&command.package);
+    let crate_dir = root.join("crates").join(&command.package);
     let Ok(manifest) = read_lf(&crate_dir.join("Cargo.toml")) else {
         return vec![format!("no crate `{}` in the workspace", command.package)];
     };

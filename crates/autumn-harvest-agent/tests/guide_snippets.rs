@@ -206,7 +206,7 @@ fn the_harness_includes_both_guides() {
     );
 
     for (guide, item) in GUIDES {
-        let include = format!("#[doc = include_str!(\"../../{guide}\")]");
+        let include = format!("#[doc = include_str!(\"../../../{guide}\")]");
         let at = source[module..]
             .find(&include)
             .unwrap_or_else(|| panic!("the harness must include {guide}"));
