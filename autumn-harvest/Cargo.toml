@@ -870,3 +870,12 @@ harness = false
 name = "dag_retry_envelope_profile"
 required-features = ["testing"]
 harness = false
+
+# Deterministic instruction/allocation profiling harness for the side-effect
+# replay match (`HistoryMatcher::match_side_effect_event`). Drive it under
+# `valgrind --tool=callgrind` / `--tool=dhat`. See
+# `benches/side_effect_match_profile.rs`.
+[[bench]]
+name = "side_effect_match_profile"
+required-features = ["testing"]
+harness = false
