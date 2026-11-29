@@ -33,8 +33,8 @@
 //!
 //! The module is pure. It sends no SQL and reads no clock.
 
-use crate::dag::{DagDefinition, DagTask};
-use crate::policy::{MapFailurePolicy, TaskStatus};
+use autumn_harvest::dag::{DagDefinition, DagTask};
+use autumn_harvest::policy::{MapFailurePolicy, TaskStatus};
 
 /// The effect of one activity outage on a DAG run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,8 +167,8 @@ fn fails(task: &DagTask, states: &[TaskStatus], down: Option<&str>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dag::DagBuilder;
-    use crate::policy::TriggerRule;
+    use autumn_harvest::dag::DagBuilder;
+    use autumn_harvest::policy::TriggerRule;
 
     fn extract() {}
     fn transform() {}
