@@ -9,6 +9,12 @@
 - **No update hook and no `PRAGMA data_version` watch.** The writer lock refuses a second writer, and each write of this process is a driver command. A hook or a watch would have nothing to detect.
 - **`harvest.sqlite.tick_ms` changes meaning.** It now sets the wait after a failed pass and the interval of the tenant wake sweep. It no longer bounds how late a due item of an open file fires.
 
+**Measurements.** [`docs/performance-sqlite-driver-idle.md`](../performance-sqlite-driver-idle.md) has the method and each number. The new harness `crates/autumn-harvest-plugin/benches/sqlite_driver_idle_profile.rs` ran on the base commit and on the change.
+
+- An idle pass costs about 151,000 instructions for each parked run (callgrind). With 1,000 parked runs, the idle driver went from 604 million to 31 million instructions each second, and the idle app from 86.9 to 4.7 ms of CPU each second (−95%).
+- Under traffic, a durable timer of one second fired 99.2 ms late on average (p90 197 ms, max 250 ms) before, and 3.3 ms (p90 4 ms, max 5 ms) after.
+- One `next_wake_after` read costs about 3% of an idle pass.
+
 **Invariant notes.** No new `WorkflowEvent` variant, no migration and no new query. `next_wake_after` already has its Ledger profile.
 
 **Tests.** `an_idle_driver_wakes_at_the_next_deadline_not_the_tick` runs a 1-second durable timer under a 60-second tick and expects it to finish within 10 seconds. It failed before the change. Unit tests cover the clean wait, the failed wait and `until_ms` at its extremes. A property test checks that each wait stays within the ceiling, the deadline and, after a failure, the tick.

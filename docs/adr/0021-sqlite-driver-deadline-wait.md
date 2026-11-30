@@ -39,15 +39,20 @@ Accepted.
 
 ## Consequences
 
-- A due item fires at its time, not up to one tick late.
+[The measurements](../performance-sqlite-driver-idle.md) back each claim
+below.
+
+- A due item fires at its time, not up to one tick late. Under traffic, a
+  timer of one second fired 99 ms late on average before, and 3 ms after.
 - An idle driver runs one pass for each deadline, and at least one pass
-  each ceiling. It no longer runs a pass on each tick.
+  each ceiling. It no longer runs a pass on each tick. With 1,000 parked
+  runs, the idle app uses 95% less CPU.
 - `harvest.sqlite.tick_ms` now sets the retry wait of a failed pass and the
   interval of the tenant wake sweep. It no longer sets how late a due item
   of an open file fires.
 - Each idle point sends one more read, `next_wake_after`. It reads the
   running runs through the state index, and the timers and the tasks of
-  each run by key.
+  each run by key. It costs about 3% of an idle pass.
 - A deadline that a pass cannot clear stays at or before `pass_started`.
   The read skips it, so it cannot make the driver spin. A run that fails
   holds such a deadline, and its failed pass waits one tick. A slot of a
