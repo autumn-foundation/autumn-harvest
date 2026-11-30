@@ -145,20 +145,25 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         None,
         Running,
-        "worker.rs",
+        "worker/continue_as_new.rs",
         "persist_workflow_continue_as_new_with_verdict",
     ),
     t(
         None,
         Running,
-        "worker.rs",
+        "worker/child_workflows.rs",
         "persist_all_started_child_workflows",
     ),
-    t(None, Running, "worker.rs", "insert_awaited_child_execution"),
     t(
         None,
         Running,
-        "worker.rs",
+        "worker/child_workflows.rs",
+        "insert_awaited_child_execution",
+    ),
+    t(
+        None,
+        Running,
+        "worker/child_completion.rs",
         "create_detached_child_executions",
     ),
     t(
@@ -173,13 +178,13 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Running),
         Completed,
-        "worker.rs",
+        "worker/execution_state.rs",
         "update_workflow_execution_completed",
     ),
     t(
         Some(Running),
         Failed,
-        "worker.rs",
+        "worker/terminal_persist.rs",
         "update_workflow_execution_failed",
     ),
     t(
@@ -191,7 +196,7 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Paused),
         Failed,
-        "worker.rs",
+        "worker/quarantine.rs",
         "quarantine_workflow_task_timeout_outcome",
     ),
     t(
@@ -296,7 +301,7 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Running),
         ContinuedAsNew,
-        "worker.rs",
+        "worker/continue_as_new.rs",
         "persist_workflow_continue_as_new_with_verdict",
     ),
     // ── Pause and resume ────────────────────────────────────────────────────

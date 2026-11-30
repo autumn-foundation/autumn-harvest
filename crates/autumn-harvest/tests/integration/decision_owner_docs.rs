@@ -176,7 +176,7 @@ const CITED_CODE: &[(&str, &str, &str)] = &[
     ),
     (
         "check_paused_and_park",
-        "crates/autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/terminal_persist.rs",
         "pub async fn check_paused_and_park(",
     ),
     (

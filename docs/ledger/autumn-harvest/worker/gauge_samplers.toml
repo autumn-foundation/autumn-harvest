@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/worker/gauge_samplers.rs`. See `docs/ledger/README.md`.
+
+["sample_active_workflow_counts"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-population-sampler-cadence.md"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"
+
+["sample_history_oversized_counts"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_workflow_executions"]
+measured = "docs/performance-population-sampler-cadence.md"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"

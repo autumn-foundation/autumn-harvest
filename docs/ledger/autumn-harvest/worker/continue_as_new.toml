@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/worker/continue_as_new.rs`. See `docs/ledger/README.md`.
+
+["persist_workflow_continue_as_new_with_verdict"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_signals", "harvest_workflow_executions"]
+measured = "docs/performance-mutex-terminal-sweep-table-present.md"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"
+
+["resolve_successor_slot"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"

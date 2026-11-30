@@ -672,7 +672,7 @@ fn the_guide_matches_the_code() {
 
     let cited = [
         (
-            "crates/autumn-harvest/src/worker.rs",
+            "crates/autumn-harvest/src/worker/tests.rs",
             "fn sim_wake_order_matches_merge_wake_events",
         ),
         (

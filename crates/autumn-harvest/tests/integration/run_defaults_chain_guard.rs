@@ -35,7 +35,7 @@ const ALLOWED_FILES: [&str; 4] = [
 const ALLOWED_LINES: [(&str, &str); 1] = [(
     // The metadata mirror of the completion-trigger path (issue #2511).
     // `resolve_target_run_defaults` applies the override when a start fires.
-    "crates/autumn-harvest/src/worker.rs",
+    "crates/autumn-harvest/src/worker/registry.rs",
     "chain_execution_timeout: w.chain_execution_timeout,",
 )];
 
@@ -180,8 +180,9 @@ fn the_guard_flags_a_bare_read_only() {
     assert_eq!(lines, [1, 4, 6, 7]);
     let wrapped = "cache.apply_chain(name, wf.chain_execution_timeout)\n";
     assert_eq!(unwrapped_reads(wrapped), []);
-    let resolver = std::fs::read_to_string(repo_root().join("crates/autumn-harvest/src/worker.rs"))
-        .expect("read worker.rs");
+    let resolver =
+        std::fs::read_to_string(repo_root().join("crates/autumn-harvest/src/worker/registry.rs"))
+            .expect("read worker/registry.rs");
     assert!(
         resolver.contains("pub fn chain_execution_timeout(&self, workflow_name: &str)"),
         "the resolver must exist"

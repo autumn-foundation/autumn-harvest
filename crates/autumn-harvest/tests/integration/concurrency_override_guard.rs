@@ -40,7 +40,7 @@ const ALLOWED_LINES: [(&str, &str); 3] = [
     // The metadata mirror of the completion-trigger path.
     // `target_concurrency` applies the override when a start fires.
     (
-        "crates/autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/registry.rs",
         "concurrency: w.concurrency,",
     ),
     // The `code_limit` of `GET /admin/concurrency`. `admin_concurrency_limits`
@@ -279,8 +279,9 @@ fn the_guard_flags_a_bare_read_only() {
                        cache,\n\
                    );\n";
     assert_eq!(unwrapped_reads(wrapped), []);
-    let resolver = std::fs::read_to_string(repo_root().join("crates/autumn-harvest/src/worker.rs"))
-        .expect("read worker.rs");
+    let resolver =
+        std::fs::read_to_string(repo_root().join("crates/autumn-harvest/src/worker/registry.rs"))
+            .expect("read worker/registry.rs");
     assert!(
         resolver.contains("pub fn concurrency_policy("),
         "the resolver must exist"
@@ -297,7 +298,9 @@ fn the_scan_covers_every_start_path_file() {
         "crates/autumn-harvest/src/handle.rs",
         "crates/autumn-harvest/src/reset.rs",
         "crates/autumn-harvest/src/scheduler.rs",
-        "crates/autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/child_workflows.rs",
+        "crates/autumn-harvest/src/worker/continue_as_new.rs",
+        "crates/autumn-harvest/src/worker/registry.rs",
         "crates/autumn-harvest-plugin/src/api.rs",
         "crates/autumn-harvest-macros/src/update.rs",
         "crates/autumn-harvest-macros/src/workflow.rs",

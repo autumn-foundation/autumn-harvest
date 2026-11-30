@@ -629,8 +629,53 @@ fn get_some<'a>(value: &'a Value, key: &str) -> Result<Option<&'a Value>> {
 }
 
 /// The row of `path` in the summary, or `None` when it is falsy.
-fn summary_row<'a>(summary: &'a Value, path: &str) -> Result<Option<&'a Value>> {
-    Ok(get(summary.index("files")?, path)?.filter(|row| row.truthy()))
+///
+/// A `path` that ends in `/` names a directory module (issue #2833). Its row
+/// sums the counts of each file under it. A split of a critical file into a
+/// directory therefore keeps its floor.
+fn summary_row(summary: &Value, path: &str) -> Result<Option<Value>> {
+    let files = summary.index("files")?;
+    if !path.ends_with('/') {
+        return Ok(get(files, path)?.filter(|row| row.truthy()).cloned());
+    }
+    let mut counts = [0_usize; 4];
+    let mut found = false;
+    for (file, row) in files.items()? {
+        if !file.starts_with(path) || !row.truthy() {
+            continue;
+        }
+        found = true;
+        let keys = ["lines_hit", "lines_total", "branches_hit", "branches_total"];
+        for (count, key) in counts.iter_mut().zip(keys) {
+            *count += count_of(row.index(key)?)?;
+        }
+    }
+    if !found {
+        return Ok(None);
+    }
+    let [lines_hit, lines_total, branches_hit, branches_total] = counts;
+    Ok(Some(Value::Object(vec![
+        ("lines_hit".to_string(), count_value(lines_hit)),
+        ("lines_total".to_string(), count_value(lines_total)),
+        (
+            "lines_pct".to_string(),
+            pct_value(pct(lines_hit, lines_total)),
+        ),
+        ("branches_hit".to_string(), count_value(branches_hit)),
+        ("branches_total".to_string(), count_value(branches_total)),
+        (
+            "branches_pct".to_string(),
+            pct_value(pct(branches_hit, branches_total)),
+        ),
+    ])))
+}
+
+/// A count of the summary as a `usize`.
+fn count_of(value: &Value) -> Result<usize> {
+    match value {
+        Value::Int(n) => usize::try_from(*n).map_err(|_| anyhow!("ValueError: count {n}")),
+        _ => bail!("TypeError: {} is not a count", value.py_str()),
+    }
 }
 
 /// Returns one message for each critical module below its floor.
@@ -707,7 +752,7 @@ pub fn raised(baseline: &Value, summary: &Value) -> Result<(Value, bool)> {
     for (path, floors) in modules.items_mut()? {
         let row = summary_row(summary, path)?;
         for kind in ["lines", "branches"] {
-            let current = match row {
+            let current = match &row {
                 Some(row) => get_some(row, &format!("{kind}_pct"))?,
                 None => None,
             };
@@ -835,7 +880,7 @@ pub fn ratchet_markdown(
     for (path, floors) in modules {
         let row = summary_row(summary, path)?;
         let current = |kind: &str| -> Result<String> {
-            match row {
+            match &row {
                 Some(row) => fmt_value(get(row, kind)?),
                 None => Ok("n/a".to_string()),
             }

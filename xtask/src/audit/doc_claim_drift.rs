@@ -123,7 +123,7 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
         "the skill tracks the workspace version",
     ),
     (
-        "crates/autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/activity_enqueue.rs",
         r"TODO\(#606 step 9\)",
         "#606 step 9 is wired: build_activity_enqueue_plan pins session tasks",
     ),

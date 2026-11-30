@@ -1,0 +1,743 @@
+//! Row locks, claim epochs and the start events of activity tasks.
+
+use super::attempt_support::FINALIZE_ACQUIRE_ATTEMPTS;
+use super::config::DbPool;
+use super::execution_state::load_workflow_execution;
+use crate::cached_stmt::CachePreparedDsl as _;
+use crate::error::{HarvestError, HarvestResult};
+use crate::event::WorkflowEvent;
+use crate::models::{TaskQueueItem, WorkflowExecution};
+use crate::schema::harvest_workflow_executions;
+use crate::types::{ActivityExecId, ExecutionId, WorkerId};
+use crate::{queue, store};
+use diesel::{OptionalExtension, QueryDsl, SelectableHelper};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use std::collections::HashSet;
+
+fn find_pending_scheduled_activity(
+    history: &[WorkflowEvent],
+    activity_name: &str,
+) -> HarvestResult<ActivityExecId> {
+    let terminal_ids = history
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityCompleted { activity_id, .. }
+            | WorkflowEvent::ActivityFailed { activity_id, .. }
+            | WorkflowEvent::ActivityTimedOut { activity_id, .. } => Some(*activity_id),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+
+    let mut pending = None;
+    for event in history {
+        if let WorkflowEvent::ActivityScheduled {
+            activity_id, name, ..
+        } = event
+            && name == activity_name
+            && !terminal_ids.contains(activity_id)
+        {
+            if pending.is_some() {
+                return Err(HarvestError::non_deterministic_simple(format!(
+                    "multiple pending scheduled activities named '{activity_name}' found in history"
+                )));
+            }
+            pending = Some(*activity_id);
+        }
+    }
+
+    pending.ok_or_else(|| {
+        HarvestError::NotFound(format!(
+            "no pending scheduled activity '{activity_name}' in workflow history"
+        ))
+    })
+}
+
+fn find_pending_scheduled_activity_by_id(
+    history: &[WorkflowEvent],
+    requested_activity_id: ActivityExecId,
+    activity_name: &str,
+) -> HarvestResult<ActivityExecId> {
+    let mut scheduled = false;
+    let mut terminal = false;
+
+    for event in history {
+        match event {
+            WorkflowEvent::ActivityScheduled {
+                activity_id, name, ..
+            } if *activity_id == requested_activity_id => {
+                if name != activity_name {
+                    return Err(HarvestError::non_deterministic_simple(format!(
+                        "activity task id '{}' was scheduled for '{name}', not '{activity_name}'",
+                        requested_activity_id.as_uuid()
+                    )));
+                }
+                scheduled = true;
+            }
+            WorkflowEvent::ActivityCompleted { activity_id, .. }
+            | WorkflowEvent::ActivityFailed { activity_id, .. }
+            | WorkflowEvent::ActivityTimedOut { activity_id, .. }
+                if *activity_id == requested_activity_id =>
+            {
+                terminal = true;
+            }
+            _ => {}
+        }
+    }
+
+    if scheduled && !terminal {
+        Ok(requested_activity_id)
+    } else if terminal {
+        Err(HarvestError::NotFound(format!(
+            "activity '{activity_name}' with id '{}' already has a terminal event",
+            requested_activity_id.as_uuid()
+        )))
+    } else {
+        Err(HarvestError::NotFound(format!(
+            "no scheduled activity '{activity_name}' with id '{}' in workflow history",
+            requested_activity_id.as_uuid()
+        )))
+    }
+}
+
+fn has_activity_terminal_event(history: &[WorkflowEvent], activity_id: ActivityExecId) -> bool {
+    history.iter().any(|event| {
+        matches!(
+            event,
+            WorkflowEvent::ActivityCompleted { activity_id: id, .. }
+                | WorkflowEvent::ActivityFailed { activity_id: id, .. }
+                | WorkflowEvent::ActivityTimedOut { activity_id: id, .. }
+                if *id == activity_id
+        )
+    })
+}
+
+/// `true` if any id in `activity_waits` already has a terminal event in
+/// `history`.
+///
+/// Shared by both of this module's post-park re-checks: issue #950 mixed
+/// suspension batches, and the cancel-race-loser check ahead of them. Each
+/// asks whether anything in a just-parked `join!`/`race()` fan-out resolved
+/// in the window between the history load and the park's own atomic write.
+///
+/// A per-id call to [`has_activity_terminal_event`] would rescan the full
+/// history once per id in `activity_waits`. That is O(`activity_waits.len()`
+/// * `history.len()`). It has no short circuit in the common case: nothing
+/// resolved yet, which is exactly the case this check exists to rule out. A
+/// wide `join!`/`race()` fan-out can put dozens of ids in `activity_waits`
+/// at once. This instead makes one pass over `history`, and only pays an
+/// `activity_waits.len()`-sized membership check on the events that are
+/// actually terminal. That is O(`history.len()` + `terminal_event_count` *
+/// `activity_waits.len()`).
+///
+/// `activity_waits.contains` (a linear scan) rather than a `HashSet`,
+/// deliberately. `activity_waits` is small (a `join!`/`race()` fan-out, not
+/// the full history). A first pass building a hash set of every terminal id
+/// in `history` measurably *lost* to this shape. See the "Rejected
+/// alternative" section of `benches/activity_wait_resolution_profile.rs`'s
+/// own doc comment for the measured numbers. A linear scan over a small
+/// slice costs nothing this history-dominated function's profile can see.
+/// It also allocates zero bytes doing it.
+///
+/// `#[doc(hidden)]`: exposed for the Bolt performance harness
+/// (`benches/activity_wait_resolution_profile.rs`); not a stable API -- same
+/// convention as `WorkflowTaskPersistence::new_for_test` above.
+#[doc(hidden)]
+#[must_use]
+pub fn any_activity_wait_already_resolved(
+    history: &[WorkflowEvent],
+    activity_waits: &[ActivityExecId],
+) -> bool {
+    if activity_waits.is_empty() {
+        return false;
+    }
+    history.iter().any(|event| {
+        matches!(
+            event,
+            WorkflowEvent::ActivityCompleted { activity_id, .. }
+                | WorkflowEvent::ActivityFailed { activity_id, .. }
+                | WorkflowEvent::ActivityTimedOut { activity_id, .. }
+                if activity_waits.contains(activity_id)
+        )
+    })
+}
+
+pub(super) async fn lock_workflow_execution_and_load_history(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    codecs: &crate::payload_codec::PayloadCodecs,
+) -> HarvestResult<store::EventHistory> {
+    Ok(
+        lock_workflow_execution_row_and_load_history(conn, exec_id, codecs)
+            .await?
+            .1,
+    )
+}
+
+/// Like [`lock_workflow_execution_and_load_history`], but also returns the
+/// locked execution row.
+///
+/// The `SELECT ... FOR UPDATE` loads the full row anyway. So a caller that
+/// needs row-current execution metadata under the lock gets it without a
+/// second query. An example is the PAUSED re-check of the retry path (issue
+/// #609).
+pub(super) async fn lock_workflow_execution_row_and_load_history(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    codecs: &crate::payload_codec::PayloadCodecs,
+) -> HarvestResult<(WorkflowExecution, store::EventHistory)> {
+    let execution = harvest_workflow_executions::table
+        .find(exec_id.as_uuid())
+        .for_update()
+        .select(WorkflowExecution::as_select())
+        // A load by primary key has one plan. `first` adds this limit.
+        .limit(1)
+        .cache_prepared()
+        .get_result(conn)
+        .await
+        .optional()
+        .map_err(crate::error::database_error)?
+        .ok_or_else(|| HarvestError::NotFound(format!("workflow execution {exec_id}")))?;
+
+    // Codec-aware, NOT `store::load_history`. The worker writes encode through
+    // the configured registry. So an identity read here raises
+    // `UnknownCodecKey` on the first keyed envelope. On the activity start
+    // path, that means no activity can start at all under a keyed codec.
+    let history = store::load_history_with_codecs(conn, exec_id, codecs).await?;
+    Ok((execution, history))
+}
+
+/// Take the execution row's `FOR UPDATE` lock **without** loading history.
+///
+/// [`lock_workflow_execution_row_and_load_history`] pays a `load_history` the
+/// capability-miss escalation has already preloaded (issue #804). Re-using it
+/// there would put the awaited read back inside the locked commit window, which
+/// the preload keeps it out of. This takes the lock alone.
+///
+/// The lock is taken for its **ordering**, not its row. The documented lock
+/// order of `harvest_task_queue` is **execution row → task row** (see
+/// `timeout.rs`). A caller that must hold the task row across a terminal write
+/// takes this first. It then does not invert against
+/// `enforce_activity_timeout` / `finalize_activity_completion`.
+///
+/// Returns `false` when the execution row is gone, which the caller treats as
+/// "nothing to serialize against" rather than an error.
+pub(super) async fn lock_workflow_execution_row_only(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+) -> HarvestResult<bool> {
+    harvest_workflow_executions::table
+        .find(exec_id.as_uuid())
+        .for_update()
+        .select(harvest_workflow_executions::id)
+        .first::<uuid::Uuid>(conn)
+        .await
+        .optional()
+        .map(|row| row.is_some())
+        .map_err(crate::error::database_error)
+}
+
+/// Lock an activity row under the claim that the `task` snapshot carries.
+///
+/// For an owner write that is not itself a fenced write of the row. A
+/// snapshot with no `worker_id` holds no claim, so it reads as lost.
+pub(super) async fn lock_activity_claim(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+) -> HarvestResult<queue::ClaimLock> {
+    let Some(claim) = queue::TaskClaim::of(task) else {
+        return Ok(queue::ClaimLock::Lost { state: None });
+    };
+    queue::lock_claim_for_update(conn, &claim).await
+}
+
+/// Check the claim epoch of an activity row under its lock (issue #1789).
+///
+/// The guards in [`fail_task_and_execution_with_history`] key on
+/// `(worker_id, crash_strikes)`, and on `attempt` for workflow rows.
+/// A clean release resets `crash_strikes` to 0,
+/// so a later claim by the same worker can pass them. This check locks the
+/// row with the epoch in the same statement. The later guards then read a row
+/// that this transaction holds, so the epoch cannot move under them.
+///
+/// `SKIP LOCKED`, as in [`queue::claim_still_held_for_update`], keeps this
+/// transaction out of a lock cycle.
+pub(super) async fn activity_epoch_check(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+) -> HarvestResult<ActivityEpoch> {
+    let Some(claim) = queue::TaskClaim::of(task) else {
+        return Ok(ActivityEpoch::Unconfirmed);
+    };
+    if queue::claim_held_for_update_skip_locked(conn, &claim).await? {
+        return Ok(ActivityEpoch::Held);
+    }
+    if queue::later_claim_shares_strikes(conn, &claim, task.crash_strikes).await? {
+        return Ok(ActivityEpoch::Reused);
+    }
+    Ok(ActivityEpoch::Unconfirmed)
+}
+
+/// The result of [`activity_epoch_check`].
+pub(super) enum ActivityEpoch {
+    /// The claim is current, and this transaction holds the row lock.
+    Held,
+    /// A later claim of the same worker passes the `crash_strikes` guards.
+    Reused,
+    /// The claim is lost, or another transaction holds the row lock.
+    Unconfirmed,
+}
+
+/// Log a write that a lost claim turned into a no-op (issue #1789).
+pub(super) fn log_lease_lost(task: &TaskQueueItem, write: &str) {
+    tracing::debug!(
+        task_id = %task.id,
+        worker_id = task.worker_id.as_deref().unwrap_or_default(),
+        attempt = task.attempt,
+        write,
+        "activity claim lost; the write is a no-op"
+    );
+}
+
+/// Return the claim that the `task` snapshot carries.
+///
+/// A claimed snapshot always has a `worker_id`, so a missing one is a bug and
+/// returns an error.
+pub(super) fn claim_of_task(task: &TaskQueueItem) -> HarvestResult<queue::TaskClaim> {
+    queue::TaskClaim::of(task).ok_or_else(|| {
+        HarvestError::NotFound(format!("task queue item {} holds no claim", task.id))
+    })
+}
+
+pub(super) fn pending_activity_id_for_task(
+    history: &[WorkflowEvent],
+    task: &TaskQueueItem,
+    activity_name: &str,
+) -> HarvestResult<Option<ActivityExecId>> {
+    if let Some(activity_id) = task.activity_id {
+        let activity_id = ActivityExecId::from_uuid(activity_id);
+        if has_activity_terminal_event(history, activity_id) {
+            return Ok(None);
+        }
+        return find_pending_scheduled_activity_by_id(history, activity_id, activity_name)
+            .map(Some);
+    }
+
+    find_pending_scheduled_activity(history, activity_name).map(Some)
+}
+
+/// The activity id claimed by [`append_activity_started_if_pending`], plus the
+/// owning workflow's identity read off the row that call already locks.
+///
+/// The `SELECT ... FOR UPDATE` behind the append loads the full
+/// [`WorkflowExecution`] row regardless. So `workflow_id` / `workflow_name`
+/// here cost no extra query. With them, `ActivityContext::info()` (issue #783)
+/// reports the identity of the owning workflow without a new dispatch lookup.
+pub(super) struct StartedActivity {
+    pub(super) activity_id: ActivityExecId,
+    pub(super) workflow_id: String,
+    pub(super) workflow_name: String,
+}
+
+/// Whether this claim's `ActivityStarted` committed (issue #1788).
+///
+/// # Errors
+///
+/// A database error from the reads.
+#[doc(hidden)]
+pub async fn lost_start_committed(
+    pool: &DbPool,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    worker_id: &str,
+) -> HarvestResult<bool> {
+    reconcile_lost_start(pool, task, exec_id, activity_name, worker_id)
+        .await
+        .map(|started| started.is_some())
+}
+
+/// Find the start that a lost connection hid (issue #1788).
+///
+/// The server can commit `ActivityStarted` after the client loses the
+/// connection. A release would then let the next claim append a second start.
+/// So read the history again on a new connection.
+///
+/// A read that fails on a transient error runs again, up to
+/// `FINALIZE_ACQUIRE_ATTEMPTS` times. The tries start one pool bound apart, so
+/// they ride out a short outage. After the last try the claim is released. An
+/// outage that long would otherwise leave an activity with no deadline
+/// `RUNNING` for good.
+async fn reconcile_lost_start(
+    pool: &DbPool,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    worker_id: &str,
+) -> HarvestResult<Option<StartedActivity>> {
+    let spacing = crate::pool::retry_spacing(pool);
+    let mut attempt = 1;
+    loop {
+        let started = tokio::time::Instant::now();
+        match read_lost_start(pool, task, exec_id, activity_name, worker_id).await {
+            Err(error)
+                if attempt < FINALIZE_ACQUIRE_ATTEMPTS
+                    && crate::pool::is_transient_db_error(&error) =>
+            {
+                tracing::warn!(
+                    task_id = %task.id,
+                    attempt,
+                    error = %error,
+                    "could not read a lost activity start; trying again"
+                );
+                tokio::time::sleep_until(started + spacing).await;
+                attempt += 1;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Whether a WASM start marker whose connection was lost committed (issue
+/// #1809).
+///
+/// The commit can land before the connection drops. The marker then says
+/// that the handler started, so the guest must run. Otherwise a later
+/// timeout would count a guest that never ran. The read repeats on a
+/// transient error, as [`reconcile_lost_start`] does.
+///
+/// `Ok(true)` means the claim is current and its start is recorded.
+async fn reconcile_lost_marker(pool: &DbPool, claim: &queue::TaskClaim) -> HarvestResult<bool> {
+    let spacing = crate::pool::retry_spacing(pool);
+    let mut attempt = 1;
+    loop {
+        let started = tokio::time::Instant::now();
+        let read = async {
+            let mut conn = crate::pool::acquire_within_pool_bound(pool).await?;
+            queue::claim_handler_started(&mut conn, claim).await
+        }
+        .await;
+        match read {
+            Err(error)
+                if attempt < FINALIZE_ACQUIRE_ATTEMPTS
+                    && crate::pool::is_transient_db_error(&error) =>
+            {
+                tracing::warn!(
+                    task_id = %claim.task_id,
+                    attempt,
+                    error = %error,
+                    "could not read a lost wasm start marker; trying again"
+                );
+                tokio::time::sleep_until(started + spacing).await;
+                attempt += 1;
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// Whether a WASM start marker that lost its connection committed (issue
+/// #1809). A failed read answers `false`, so the guest does not start. The
+/// marker then may stay. A later timeout of this claim then counts as
+/// started, which needs both a lost commit and a failed read.
+#[cfg(feature = "wasm-activities")]
+pub(super) async fn lost_marker_committed(pool: &DbPool, claim: &queue::TaskClaim) -> bool {
+    match reconcile_lost_marker(pool, claim).await {
+        Ok(committed) => committed,
+        Err(error) => {
+            tracing::warn!(
+                task_id = %claim.task_id,
+                error = %error,
+                "could not check whether a lost wasm start marker committed"
+            );
+            false
+        }
+    }
+}
+
+/// Test entry point for [`reconcile_lost_marker`].
+///
+/// # Errors
+///
+/// The read error.
+#[doc(hidden)]
+pub async fn reconcile_lost_marker_for_test(
+    pool: &DbPool,
+    task: &TaskQueueItem,
+) -> HarvestResult<bool> {
+    let claim = claim_of_task(task)?;
+    reconcile_lost_marker(pool, &claim).await
+}
+
+/// One read for [`reconcile_lost_start`].
+///
+/// This claim wrote the start only if an `ActivityStarted` from this worker
+/// has a time at or after the claim's `started_at`. An earlier attempt of the
+/// same worker wrote its start before this claim. The database clock sets both
+/// times: the event row's `DEFAULT NOW()` and the claim's `started_at = NOW()`.
+///
+/// A later claim by the same worker also matches that test. So the task row
+/// must still be `RUNNING` under this claim's `attempt` and `worker_id`. The
+/// row is read after the history. A newer start in that history needs a newer
+/// claim first, and a newer claim has a larger `attempt`.
+///
+/// The read first waits for any transaction that holds the task row lock. A
+/// start whose connection dropped can still be committing, and a plain read
+/// would miss it.
+async fn read_lost_start(
+    pool: &DbPool,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    worker_id: &str,
+) -> HarvestResult<Option<StartedActivity>> {
+    let Some(claimed_at) = task.started_at else {
+        return Ok(None);
+    };
+    let mut conn = crate::pool::acquire_within_pool_bound(pool).await?;
+    // The lost start can still be committing, holding the task row lock. Wait
+    // for it so the history read below sees the outcome. A start with a
+    // handler holds only `FOR NO KEY UPDATE`, which `FOR KEY SHARE` would not
+    // wait for.
+    {
+        use crate::schema::harvest_task_queue::dsl;
+        dsl::harvest_task_queue
+            .find(task.id)
+            .select(dsl::id)
+            .for_share()
+            .first::<uuid::Uuid>(&mut conn)
+            .await
+            .optional()
+            .map_err(crate::error::database_error)?;
+    }
+    let history = store::load_history_with_timestamps(&mut conn, exec_id).await?;
+    let events: Vec<WorkflowEvent> = history.iter().map(|(_, event)| event.clone()).collect();
+    let Some(activity_id) = pending_activity_id_for_task(&events, task, activity_name)? else {
+        return Ok(None);
+    };
+    let ours = history.iter().any(|(at, event)| {
+        *at >= claimed_at
+            && matches!(
+                event,
+                WorkflowEvent::ActivityStarted { activity_id: id, worker_id: by }
+                    if *id == activity_id && by.as_str() == worker_id
+            )
+    });
+    if !ours {
+        return Ok(None);
+    }
+    let claim = queue::TaskClaim::new(task.id, worker_id, task.attempt);
+    if !queue::claim_is_current(&mut conn, &claim).await? {
+        return Ok(None);
+    }
+    let execution = load_workflow_execution(&mut conn, exec_id).await?;
+    Ok(Some(StartedActivity {
+        activity_id,
+        workflow_id: execution.workflow_id,
+        workflow_name: execution.workflow_name,
+    }))
+}
+
+/// Append `ActivityStarted`, and find a start that a lost connection hid
+/// (issue #1788).
+///
+/// A lost connection hides whether the start committed. If it did, the
+/// handler must run. A release would add a second start. Returns the
+/// connection when it is still usable.
+///
+/// `handler_runs` is passed to `append_activity_started_if_pending`. The start
+/// marker commits in the same transaction as the start, so a reconciled start
+/// also has its marker (issue #1809).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn append_start_or_reconcile(
+    pool: &DbPool,
+    mut conn: crate::pool::PooledConn,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    worker_id: &str,
+    codecs: &crate::payload_codec::PayloadCodecs,
+    handler_runs: bool,
+) -> (
+    HarvestResult<Option<StartedActivity>>,
+    Option<crate::pool::PooledConn>,
+) {
+    let started = append_activity_started_if_pending(
+        &mut conn,
+        task,
+        exec_id,
+        activity_name,
+        worker_id,
+        codecs,
+        handler_runs,
+    )
+    .await;
+    match started {
+        Err(error) if crate::pool::is_connection_lost(&error) => {
+            // Return the dead connection first. It holds a pool slot, and the
+            // reconcile read needs one.
+            drop(conn);
+            let found = reconcile_lost_start(pool, task, exec_id, activity_name, worker_id).await;
+            let outcome = match found {
+                Ok(Some(started)) => Ok(Some(started)),
+                Ok(None) => Err(error),
+                Err(reconcile_error) => {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        error = %reconcile_error,
+                        "could not check whether a lost activity start committed"
+                    );
+                    Err(error)
+                }
+            };
+            (outcome, None)
+        }
+        other => (other, Some(conn)),
+    }
+}
+
+/// Whether [`append_start_or_reconcile`] reports this claim's start on `conn`.
+/// Tests use it (issue #1788).
+///
+/// # Errors
+///
+/// The start or reconcile error.
+#[doc(hidden)]
+pub async fn append_start_for_test(
+    pool: &DbPool,
+    conn: crate::pool::PooledConn,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    worker_id: &str,
+) -> HarvestResult<bool> {
+    let (started, _) = append_start_or_reconcile(
+        pool,
+        conn,
+        task,
+        exec_id,
+        activity_name,
+        worker_id,
+        &crate::payload_codec::PayloadCodecs::default(),
+        true,
+    )
+    .await;
+    started.map(|started| started.is_some())
+}
+
+/// Whether [`reconcile_lost_start`] finds this claim's start. Tests use it
+/// (issue #1788).
+///
+/// # Errors
+///
+/// The reconcile error.
+#[doc(hidden)]
+pub async fn reconcile_lost_start_for_test(
+    pool: &DbPool,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    worker_id: &str,
+) -> HarvestResult<bool> {
+    reconcile_lost_start(pool, task, exec_id, activity_name, worker_id)
+        .await
+        .map(|started| started.is_some())
+}
+
+async fn append_activity_started_if_pending(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    worker_id: &str,
+    // Issue #1243: the configured payload-codec registry, so this write
+    // encodes under the same codecs replay decodes with.
+    codecs: &crate::payload_codec::PayloadCodecs,
+    // Whether the handler runs after this start (issue #1809). A fail-fast
+    // short circuit appends `ActivityStarted` but calls no handler.
+    handler_runs: bool,
+) -> HarvestResult<Option<StartedActivity>> {
+    Box::pin(
+        conn.transaction::<Option<StartedActivity>, HarvestError, _>(async |conn| {
+            let (execution, history) =
+                lock_workflow_execution_row_and_load_history(conn, exec_id, codecs).await?;
+            let Some(activity_id) =
+                pending_activity_id_for_task(&history.events, task, activity_name)?
+            else {
+                return Ok(None);
+            };
+            // A fail-fast short circuit runs no handler, so it sets no marker.
+            // Only a marked attempt's timeout feeds the circuit breaker.
+            if handler_runs {
+                let Some(claim) = queue::TaskClaim::of(task) else {
+                    return Ok(None);
+                };
+                if queue::mark_claim_handler_started(conn, &claim).await?
+                    == queue::ClaimWrite::LeaseLost
+                {
+                    return Ok(None);
+                }
+            } else if lock_activity_claim(conn, task).await? != queue::ClaimLock::Held {
+                return Ok(None);
+            }
+
+            let started_event = WorkflowEvent::ActivityStarted {
+                activity_id,
+                worker_id: WorkerId::new(worker_id),
+            };
+            store::append_events_with_codecs(
+                conn,
+                exec_id,
+                &[started_event],
+                history.next_event_id,
+                codecs,
+            )
+            .await?;
+            Ok(Some(StartedActivity {
+                activity_id,
+                workflow_id: execution.workflow_id,
+                workflow_name: execution.workflow_name,
+            }))
+        }),
+    )
+    .await
+}
+
+/// Test seam for the activity start fence (issue #1789).
+///
+/// Returns the started activity id, or `None` when the start is a no-op.
+///
+/// # Errors
+///
+/// Returns the error of the start transaction.
+#[doc(hidden)]
+pub async fn append_activity_started_for_test(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    worker_id: &str,
+    codecs: &crate::payload_codec::PayloadCodecs,
+) -> HarvestResult<Option<ActivityExecId>> {
+    append_activity_started_if_pending(conn, task, exec_id, activity_name, worker_id, codecs, true)
+        .await
+        .map(|started| started.map(|s| s.activity_id))
+}
+
+/// [`append_activity_started_for_test`] for a start that runs no handler.
+///
+/// # Errors
+///
+/// Returns the error of the start transaction.
+#[doc(hidden)]
+pub async fn append_activity_started_without_handler_for_test(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    worker_id: &str,
+    codecs: &crate::payload_codec::PayloadCodecs,
+) -> HarvestResult<Option<ActivityExecId>> {
+    append_activity_started_if_pending(conn, task, exec_id, activity_name, worker_id, codecs, false)
+        .await
+        .map(|started| started.map(|s| s.activity_id))
+}

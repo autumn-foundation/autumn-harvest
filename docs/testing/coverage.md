@@ -60,7 +60,10 @@ for each critical module:
 - `crates/autumn-harvest/src/queue.rs`
 - `crates/autumn-harvest/src/scheduler.rs`
 - `crates/autumn-harvest/src/timeout.rs`
-- `crates/autumn-harvest/src/worker.rs`
+- `crates/autumn-harvest/src/worker/`
+
+A name that ends in `/` is a directory module. Its row sums the counts of
+each file under it, so a file that becomes a directory keeps its floor.
 
 The `report` job fails when one of these conditions is true:
 
