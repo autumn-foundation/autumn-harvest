@@ -27,7 +27,7 @@
       "lines": 93.15,
       "branches": 79.49
     },
-    "crates/autumn-harvest/src/worker.rs": {
+    "crates/autumn-harvest/src/worker/": {
       "lines": 92.02,
       "branches": 75.53
     }

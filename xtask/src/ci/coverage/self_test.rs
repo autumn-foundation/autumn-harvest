@@ -379,6 +379,27 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
         "raised must keep a module tolerance"
     );
 
+    // A directory module sums the rows of its files (issue #2833).
+    let dir = json(
+        r#"{"files": {"d/a.rs": {"lines_hit": 1, "lines_total": 4, "lines_pct": 25.0, "branches_hit": 0, "branches_total": 0, "branches_pct": null}, "d/b.rs": {"lines_hit": 3, "lines_total": 4, "lines_pct": 75.0, "branches_hit": 1, "branches_total": 2, "branches_pct": 50.0}, "e.rs": {"lines_hit": 0, "lines_total": 8, "lines_pct": 0.0, "branches_hit": 0, "branches_total": 0, "branches_pct": null}}}"#,
+    )?;
+    let at_sum = base("d/", r#"{"lines": 50.0, "branches": 50.0}"#, 0.5)?;
+    check_that!(check(&at_sum, &dir)?.is_empty(), "a directory at its floor");
+    let above_sum = base("d/", r#"{"lines": 51.0, "branches": 50.0}"#, 0.5)?;
+    let found = check(&above_sum, &dir)?;
+    check_that!(
+        found.len() == 1 && found[0].contains("lines"),
+        "a directory below its floor: {found:?}"
+    );
+    let missing = check(
+        &base("f/", r#"{"lines": 1.0, "branches": null}"#, 0.5)?,
+        &dir,
+    )?;
+    check_that!(
+        missing.len() == 1 && missing[0].contains("no coverage data"),
+        "an empty directory: {missing:?}"
+    );
+
     // Float error must not move a floor or the tolerance edge.
     check_that!(
         (round_down(37.8) - 37.8).abs() < f64::EPSILON

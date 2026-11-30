@@ -37,7 +37,7 @@ autumn-harvest/                 <- workspace root (each member crate sits under 
       executor.rs        <- Phase 2: workflow executor (replay + suspension)
       queue.rs           <- Phase 2: Postgres task queue (SKIP LOCKED)
       notify.rs          <- Phase 2: LISTEN/NOTIFY wrapper
-      worker.rs          <- Phase 2: worker runtime (poll loop, semaphore dispatch)
+      worker/            <- Phase 2: worker runtime (poll loop, semaphore dispatch)
       heartbeat.rs       <- Phase 2: batched heartbeat flusher
       timeout.rs         <- Phase 2: timeout enforcement scanner
       cache.rs           <- Phase 2: LRU workflow state cache
@@ -444,7 +444,7 @@ An agent loop can spend without limit. A budget caps the LLM tokens or the cost 
 | `queue.rs` | 2 | Postgres task queue: `enqueue`, `claim` (FOR UPDATE SKIP LOCKED), `complete`, `fail` |
 | `notify.rs` | 2 | LISTEN/NOTIFY wrapper: `QueueListener` and the other `*Listener` types (async LISTEN), the `notify_*` functions and the per-pool `NotifySink` (pg_notify), channel naming. `sslmode=require` selects verified TLS (issue #1717). Wakes for appends and enqueues go after commit, from a per-pool sender on its own connection (issue #1796). |
 | `dispatch.rs` | 3.x | Task dispatch channel seam (issue #1312): `TaskDispatch` trait (`publish`/`next`/`ack`/`release`/`maintain`), `DispatchHint` (task id, queue, `scheduled_at`, priority, shard), `DispatchLease`, `DispatchMaintenance`, `DispatchSettings` (`poll_interval`, `reconcile_interval`, `reconcile_batch`, `release_backoff_cap`) and the process-global `install`/`installed`/`uninstall`. The channel carries references to claimable `harvest_task_queue` rows; Postgres stays the source of truth, and a worker still claims the named row with the full claim predicate. It is a latency and throughput optimization, never a durability store: the worker's reconcile sweep republishes every due `PENDING` row the channel does not hold. No new event variant, no migration. The Redis Streams implementation lives in `autumn-harvest-redis`; see [`docs/operations/redis-dispatch.md`](operations/redis-dispatch.md). |
-| `worker.rs` | 2 | Worker runtime: leader poll loop plus `max_concurrent_claims - 1` follower claim loops, semaphore-bounded concurrent dispatch, graceful shutdown. In owner mode, one owner decider per database takes the workflow tasks of its partitions, in claim order (issues #2255, #2308). Where a decider runs, the claim loops claim activities only. A decider runs only where an owner wake task runs. A worker with queue weights, fairness keys or priority ageing runs no decider. |
+| `worker/` | 2 | Worker runtime, one file for each concern (issue #2833). The first line of each file says what it holds. leader poll loop plus `max_concurrent_claims - 1` follower claim loops, semaphore-bounded concurrent dispatch, graceful shutdown. In owner mode, one owner decider per database takes the workflow tasks of its partitions, in claim order (issues #2255, #2308). Where a decider runs, the claim loops claim activities only. A decider runs only where an owner wake task runs. A worker with queue weights, fairness keys or priority ageing runs no decider. |
 | `workers.rs` | 4 | Worker fleet registry: `register_worker`, `heartbeat_worker`, `transition_status`, `list_workers`, `get_worker`, `fleet_health`, `spawn_worker_heartbeat`. Issue #1815: `upsert_worker_task_stats`, `load_live_worker_task_stats` (all cohorts, or one), `worker_cohort`, `prune_worker_task_stats`, `run_outlier_tick` |
 | `worker_outlier.rs` | 4 | Per-worker gray-failure detection (issue #1815): `TaskOutcomeWindow` (rolling task outcomes), `WorkerTaskStats`, `detect_outliers` / `detect_outliers_in_cohorts` / `outlier_dimensions` against the peer median, `OutlierConfig` |
 | `heartbeat.rs` | 2 | Batched heartbeat flusher: debounced channel receiver, last-write-wins timestamp + checkpoint payload DB update. Issue #1788: each flush has a bounded pool acquire; a failed flush keeps its payload for the next tick and increments `harvest.heartbeat.flush_failed`. |
@@ -1998,7 +1998,7 @@ Every replica runs the same scanners and serves the same requests. One bad row c
 | `executor.rs` | Workflow executor (`run_workflow` with replay + suspension) |
 | `queue.rs` | Postgres task queue (SKIP LOCKED) |
 | `notify.rs` | LISTEN/NOTIFY wrapper |
-| `worker.rs` | Worker runtime (leader poll loop and follower claim loops, semaphore-bounded dispatch) |
+| `worker/` | Worker runtime (leader poll loop and follower claim loops, semaphore-bounded dispatch) |
 | `heartbeat.rs` | Batched heartbeat flusher |
 | `timeout.rs` | Timeout enforcement scanner |
 | `cache.rs` | LRU workflow state cache |

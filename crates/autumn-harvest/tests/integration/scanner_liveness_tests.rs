@@ -1068,7 +1068,7 @@ fn every_spawned_loop_registers_ticks_and_deregisters() {
         ("poison_pill.rs", &["PoisonPill"][..]),
         ("retention.rs", &["Retention"][..]),
         ("scheduler.rs", &["Schedule"][..]),
-        ("worker.rs", &["PauseAutoResume"][..]),
+        ("worker/samplers.rs", &["PauseAutoResume"][..]),
         ("audit_export.rs", &["AuditExport"][..]),
         ("rebalance_resume.rs", &["RebalanceResume"][..]),
     ];

@@ -1014,7 +1014,7 @@ fn capability_miss_escalation_is_never_documented_as_dead_lettering() {
         ("src/builder.rs", true),
         // The internal runtime mirror. Terse by convention — it carries no
         // positive rule-out, so only the destination constructions are banned.
-        ("src/worker.rs", false),
+        ("src/worker/config.rs", false),
     ];
 
     for (path, requires_positive_rule_out) in surfaces {
@@ -1147,12 +1147,21 @@ fn capability_miss_fleet_window_is_never_documented_as_the_poison_pill_window() 
 /// ceiling, roughly an order of magnitude more redeliveries.
 #[test]
 fn capable_peer_may_exist_is_never_documented_as_withholding_only_one_bound() {
-    let worker = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/worker.rs"))
-        .expect("failed to read src/worker.rs");
+    let worker_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/worker");
+    let mut worker_files: Vec<_> = fs::read_dir(&worker_dir)
+        .expect("failed to read src/worker")
+        .map(|entry| entry.expect("failed to read a src/worker entry").path())
+        .collect();
+    worker_files.sort();
+    let worker = worker_files
+        .iter()
+        .map(|path| fs::read_to_string(path).expect("failed to read a src/worker file"))
+        .collect::<Vec<_>>()
+        .join("\n");
     let builder = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/builder.rs"))
         .expect("failed to read src/builder.rs");
     let surfaces = [
-        ("worker.rs", worker),
+        ("worker/", worker),
         ("builder.rs", builder),
         (
             "safe-deploy runbook",

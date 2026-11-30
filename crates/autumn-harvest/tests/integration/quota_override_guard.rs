@@ -48,15 +48,15 @@ const ALLOWED_FILES: [&str; 4] = [
 const ALLOWED_LINES: [(&str, &str); 4] = [
     // The registry fingerprint copies the declared caps. It starts no run.
     (
-        "crates/autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/registry.rs",
         "quota.max_active_executions,",
     ),
     (
-        "crates/autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/registry.rs",
         "quota.max_history_bytes,",
     ),
     (
-        "crates/autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/registry.rs",
         "quota.max_dead_letters,",
     ),
     // The fork returns the cap of the policy that `current_quota_policy`

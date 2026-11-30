@@ -1216,7 +1216,7 @@ mod pure_tests {
 
     #[test]
     fn the_grant_has_one_caller_and_it_appends_the_event() {
-        assert_grant_premise(include_str!("mutex.rs"), include_str!("worker.rs"));
+        assert_grant_premise(include_str!("mutex.rs"), &crate::worker_source());
     }
 
     /// The Windows job checks the sources out with CRLF line endings. This
@@ -1225,7 +1225,7 @@ mod pure_tests {
     fn the_grant_premise_check_reads_crlf_sources() {
         let crlf = |source: &str| source.replace("\r\n", "\n").replace('\n', "\r\n");
         let mutex = crlf(include_str!("mutex.rs"));
-        let worker = crlf(include_str!("worker.rs"));
+        let worker = crlf(&crate::worker_source());
         assert!(worker.contains("\r\n"));
         assert_grant_premise(&mutex, &worker);
     }

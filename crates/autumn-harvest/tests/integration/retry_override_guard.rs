@@ -37,15 +37,15 @@ const SCHEDULE_FILES: [(&str, &str); 3] = [
 /// `(file, line)`. Each is a test that reads `max_attempts` back.
 const ALLOWED_DECODES: [(&str, &str); 3] = [
     (
-        "crates/autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/tests.rs",
         "let stored: RetryPolicy = serde_json::from_value(",
     ),
     (
-        "crates/autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/tests.rs",
         r#"serde_json::from_value(under.workflow_retry_policy.expect("policy carried"))"#,
     ),
     (
-        "crates/autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/tests.rs",
         r#"serde_json::from_value(unbounded.workflow_retry_policy.expect("policy carried"))"#,
     ),
 ];
@@ -396,7 +396,9 @@ fn each_allowed_decode_matches_exactly_once() {
 
 #[test]
 fn the_failure_path_resolves_the_override_and_keeps_the_source() {
-    let source = code(&read("crates/autumn-harvest/src/worker.rs"));
+    let source = code(&read(
+        "crates/autumn-harvest/src/worker/terminal_persist.rs",
+    ));
     let body = source
         .split("pub async fn persist_workflow_failure(")
         .nth(1)

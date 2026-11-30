@@ -50,7 +50,7 @@ const CRITICAL: &[&str] = &[
     "crates/autumn-harvest/src/queue.rs",
     "crates/autumn-harvest/src/scheduler.rs",
     "crates/autumn-harvest/src/timeout.rs",
-    "crates/autumn-harvest/src/worker.rs",
+    "crates/autumn-harvest/src/worker/",
 ];
 
 /// The `coverage-lcov-*` artifact prefix that the report job downloads.
@@ -510,8 +510,14 @@ fn baseline_lists_the_critical_modules_with_recorded_floors() {
         "{BASELINE} must list exactly the critical modules of issue #1818"
     );
     for (name, module) in modules {
+        // A name that ends in `/` is a directory module (issue #2833).
+        let exists = if name.ends_with('/') {
+            repo_root().join(name).is_dir()
+        } else {
+            repo_root().join(name).is_file()
+        };
         assert!(
-            repo_root().join(name).is_file(),
+            exists,
             "{BASELINE} names {name}, which does not exist. Move its floor with the file."
         );
         for key in ["lines", "branches"] {

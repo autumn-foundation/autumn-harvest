@@ -274,10 +274,33 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.expect("dir entry").path();
         if path.is_dir() {
             rust_files(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else if path.extension().is_some_and(|ext| ext == "rs") && !is_test_module_file(&path) {
             out.push(path);
         }
     }
+}
+
+/// True for `tests.rs` when the sibling `mod.rs` declares it test-only.
+///
+/// That file is the body of `#[cfg(test)] mod tests;`. The scanner skips
+/// the inline form of that module, so it skips this form too.
+fn is_test_module_file(path: &Path) -> bool {
+    if path.file_name().is_none_or(|name| name != "tests.rs") {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    fs::read_to_string(parent.join("mod.rs"))
+        .is_ok_and(|module| declares_test_module_file(&module.replace("\r\n", "\n")))
+}
+
+/// True when `module` declares `#[cfg(test)] mod tests;` as a file module.
+fn declares_test_module_file(module: &str) -> bool {
+    let lines: Vec<&str> = module.lines().map(str::trim).collect();
+    lines
+        .windows(2)
+        .any(|pair| pair[0] == "#[cfg(test)]" && pair[1] == "mod tests;")
 }
 
 #[test]
@@ -334,6 +357,23 @@ fn scanner_accepts_a_marked_write() {
 fn scanner_skips_the_test_module() {
     let source = "#[cfg(test)]\nmod tests {\n    dsl::scheduled_at.eq(Utc::now());\n}";
     assert_clean(source);
+}
+
+#[test]
+fn a_test_module_file_is_recognised() {
+    assert!(declares_test_module_file(
+        "mod a;\n#[cfg(test)]\nmod tests;\n"
+    ));
+    assert!(!declares_test_module_file("mod a;\nmod tests;\n"));
+    assert!(!declares_test_module_file("#[cfg(test)]\nmod tests {\n}\n"));
+}
+
+#[test]
+fn the_split_worker_tests_file_is_skipped() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/worker/tests.rs");
+    let body = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/worker/mod.rs");
+    assert!(is_test_module_file(&tests));
+    assert!(!is_test_module_file(&body));
 }
 
 #[test]
