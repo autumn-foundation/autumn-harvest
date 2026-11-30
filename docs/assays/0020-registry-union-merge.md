@@ -53,8 +53,9 @@ output is `results.json` in the same directory.
 
 ### Stubs list
 
-1. The file guards are not run on the union outputs. The report reads the
-   guard source instead (see the verdict).
+1. The file guards are not run as tests on the union outputs.
+   `guard_check.py` reimplements the migration guard for the
+   `docs/upgrading/0.5.0.md` pairs only.
 2. A merge with more than one merge base would use the first base. The
    population has 0 such pairs, so this stub does not bind.
 3. A rebased branch, and a merge that was never pushed, are not visible. The
@@ -116,6 +117,18 @@ two versions of a model paragraph.
 (PR #2595) puts two `mod` lines in the other order. Rust does not depend on
 `mod` order.
 
+**Guard diagnostic, added after review, not graded.**
+`guard_check.py` applies the logic of
+`every_release_migration_is_in_the_upgrade_guide` to each union output. It
+takes the migration names from the tree of the merge commit. Of the 12
+`STALE` pairs, 7 fail the guard, because the union output lacks the row of a
+renumbered or new migration. So those 7 are loud. 5 pass the guard, so they
+are silent: PR #1264 `12c9f91a0`, PR #1903 `4f34edc66`, PR #2092 `aeb7c3314`,
+PR #2321 `590ae46fd` and PR #2745 `7cc51880b`. The silent rate is 5 of 68
+(7.4%), which is also above the 5% line. The one `EXTRA` pair (PR #1596
+`a1e89a5db`) fails the guard. The guard run on the five silent pairs reads
+the current guard. A guard that differed at the merge date is not modelled.
+
 **Diagnostic, not graded.** The renumbers cluster before the second-precision
 migration rule of 2026-09-01. From 2026-09-02, `docs/upgrading/0.5.0.md` has
 5 `STALE` pairs of 61 (8.2%). That still exceeds the 5% kill line.
@@ -123,10 +136,11 @@ migration rule of 2026-09-01. From 2026-09-02, `docs/upgrading/0.5.0.md` has
 ## 🏁 Verdict
 
 - **`docs/upgrading/0.5.0.md`: kill.** `STALE` 17.6% against a 5% line.
-  The guard does not catch the residue. `every_release_migration_is_in_the_upgrade_guide`
-  checks that each migration has a row. It reads the rows into a set, so a
-  stale or duplicate row passes. So union would make this table wrong in
-  silence.
+  The guard catches some of the residue, not all of it.
+  `every_release_migration_is_in_the_upgrade_guide` checks that each migration
+  has a row. It reads the rows into a set, so a stale or duplicate row passes
+  on its own. A union output that also lacks a needed row fails. The guard
+  diagnostic below counts both cases.
 - **`docs/testing/formal-methods.md`: kill.** `STALE` 69.2% against a 5% line,
   and agree 30.8% against a 75% line. Its conflicts are row edits, not
   appends.
@@ -160,6 +174,7 @@ Run from the repository root. The full fetch is about 1,900 refs.
 git fetch --unshallow origin trunk-dev
 git fetch origin '+refs/pull/*/head:refs/remotes/pr/*'
 python3 -I docs/assays/apparatus/0020-registry-union-merge/assay.py > results.json
+python3 -I docs/assays/apparatus/0020-registry-union-merge/guard_check.py results.json
 ```
 
 The walk takes about 2.5 minutes. A later fetch adds merges dated after
