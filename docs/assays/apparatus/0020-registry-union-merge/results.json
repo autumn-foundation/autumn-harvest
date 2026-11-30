@@ -1,0 +1,1383 @@
+{
+ "scanned_merges": 713,
+ "rows": [
+  {
+   "pr": 1242,
+   "merge": "d05b694969a0e7664838492382cf02134e36ca99",
+   "date": "2026-08-31",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [
+    "| `20260726000000_harvest_codec_rotation_cursor` | `harvest_codec_rotation_cursor` (`shard_id` PK, `active_key_id`, `last_event_id`, `rows_reencrypted`, `unresolved_rows`, `completed_at`, `updated_at`) -- the durable resume point for the lazy payload-codec re-encryption sweep (#948). One row **per shard**, not per `(shard, key)`: the target key rides as a column so that any change of active key -- rotate, rotate again, or **roll back** -- makes the stored cursor stale and restarts the scan from the beginning of the shard. Keying on the pair would let a rollback resume a pass the rolled-back-to key had completed earlier and skip every row written in between. `unresolved_rows` counts rows a pass could not convert, and a pass ending non-zero resets rather than recording `completed_at`, so \"complete\" means \"converted everything it saw\". The table is **empty until a keyed codec is registered**: the sweep returns without issuing a statement when the registry holds no keys, so a deployment that never adopts rotation carries one empty table and pays nothing. New table only -- no column change to an existing table, no data migration, no `WorkflowEvent` variant, no replay impact. |"
+   ],
+   "missing": [
+    "| `20260727000000_harvest_codec_rotation_cursor` | `harvest_codec_rotation_cursor` (`shard_id` PK, `active_key_id`, `last_event_id`, `rows_reencrypted`, `unresolved_rows`, `completed_at`, `updated_at`) -- the durable resume point for the lazy payload-codec re-encryption sweep (#948). One row **per shard**, not per `(shard, key)`: the target key rides as a column so that any change of active key -- rotate, rotate again, or **roll back** -- makes the stored cursor stale and restarts the scan from the beginning of the shard. Keying on the pair would let a rollback resume a pass the rolled-back-to key had completed earlier and skip every row written in between. `unresolved_rows` counts rows a pass could not convert, and a pass ending non-zero resets rather than recording `completed_at`, so \"complete\" means \"converted everything it saw\". The table is **empty until a keyed codec is registered**: the sweep returns without issuing a statement when the registry holds no keys, so a deployment that never adopts rotation carries one empty table and pays nothing. New table only -- no column change to an existing table, no data migration, no `WorkflowEvent` variant, no replay impact. |"
+   ]
+  },
+  {
+   "pr": 1260,
+   "merge": "60ea01d924873b6fa65600d511ad6859882b1089",
+   "date": "2026-09-01",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [
+    "| `20260728000000_harvest_cross_shard_children` | One new table, `harvest_cross_shard_children`, backing opt-in cross-shard child workflow placement (#956) \u2014 **empty in every deployment that never opts in**, so a parent-pinned (or single-shard) deployment carries one empty relation and pays nothing. Columns: `child_exec_id` PK (the child's `ExecutionId`, which also encodes its target shard and is the primary key on that shard, making a repeated relay a no-op), `parent_exec_id`, `target_shard`, `status` (`PENDING_START` / `STARTED`), `cancel_requested`, `parent_close_policy` (NULL = an awaited child), `workflow_name`, `child_spec` JSONB (every child default already resolved at spawn time on the spawning worker, so the relay never re-derives one), plus `created_at` / `attempts` / `last_error` / `last_attempt_at` for operability. Two PARTIAL indexes matching the relay's two work-list queries: `(target_shard, created_at) WHERE status = 'PENDING_START' OR cancel_requested` for actionable rows, and `(target_shard, last_attempt_at, created_at) WHERE status = 'STARTED' AND NOT cancel_requested` for the rotating poll of in-flight ones. There is deliberately no `parent_exec_id` index: every parent-side lookup is by primary key, so one would be pure write amplification on the 10k-child spawn path. The row is written on the **parent's** shard inside the parent's own decision transaction, so a cross-shard child is promised atomically with the parent's `ChildWorkflowStarted` event and an orphan is impossible. No column change to an existing table, no data migration, **no `WorkflowEvent` variant**, no replay impact. See the *Cross-shard child placement* section of `docs/sharding.md`. |"
+   ],
+   "missing": [
+    "| `20260901130054_harvest_cross_shard_children` | One new table, `harvest_cross_shard_children`, backing opt-in cross-shard child workflow placement (#956) \u2014 **empty in every deployment that never opts in**, so a parent-pinned (or single-shard) deployment carries one empty relation and pays nothing. Columns: `child_exec_id` PK (the child's `ExecutionId`, which also encodes its target shard and is the primary key on that shard, making a repeated relay a no-op), `parent_exec_id`, `target_shard`, `status` (`PENDING_START` / `STARTED`), `cancel_requested`, `parent_close_policy` (NULL = an awaited child), `workflow_name`, `child_spec` JSONB (every child default already resolved at spawn time on the spawning worker, so the relay never re-derives one), plus `created_at` / `attempts` / `last_error` / `last_attempt_at` for operability. Two PARTIAL indexes matching the relay's two work-list queries: `(target_shard, created_at) WHERE status = 'PENDING_START' OR cancel_requested` for actionable rows, and `(target_shard, last_attempt_at, created_at) WHERE status = 'STARTED' AND NOT cancel_requested` for the rotating poll of in-flight ones. There is deliberately no `parent_exec_id` index: every parent-side lookup is by primary key, so one would be pure write amplification on the 10k-child spawn path. The row is written on the **parent's** shard inside the parent's own decision transaction, so a cross-shard child is promised atomically with the parent's `ChildWorkflowStarted` event and an orphan is impossible. No column change to an existing table, no data migration, **no `WorkflowEvent` variant**, no replay impact. See the *Cross-shard child placement* section of `docs/sharding.md`. |"
+   ]
+  },
+  {
+   "pr": 1260,
+   "merge": "0048995d6b46518b40b4af62738713f4c15905e2",
+   "date": "2026-08-31",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [
+    "| `20260727000000_harvest_cross_shard_children` | One new table, `harvest_cross_shard_children`, backing opt-in cross-shard child workflow placement (#956) \u2014 **empty in every deployment that never opts in**, so a parent-pinned (or single-shard) deployment carries one empty relation and pays nothing. Columns: `child_exec_id` PK (the child's `ExecutionId`, which also encodes its target shard and is the primary key on that shard, making a repeated relay a no-op), `parent_exec_id`, `target_shard`, `status` (`PENDING_START` / `STARTED`), `cancel_requested`, `parent_close_policy` (NULL = an awaited child), `workflow_name`, `child_spec` JSONB (every child default already resolved at spawn time on the spawning worker, so the relay never re-derives one), plus `created_at` / `attempts` / `last_error` / `last_attempt_at` for operability. Two indexes: `(target_shard, created_at)` for the relay's work-list and `(parent_exec_id)` for the parent-side cancel and close-cascade lookups. The row is written on the **parent's** shard inside the parent's own decision transaction, so a cross-shard child is promised atomically with the parent's `ChildWorkflowStarted` event and an orphan is impossible. No column change to an existing table, no data migration, **no `WorkflowEvent` variant**, no replay impact. See the *Cross-shard child placement* section of `docs/sharding.md`. |"
+   ],
+   "missing": [
+    "| `20260728000000_harvest_cross_shard_children` | One new table, `harvest_cross_shard_children`, backing opt-in cross-shard child workflow placement (#956) \u2014 **empty in every deployment that never opts in**, so a parent-pinned (or single-shard) deployment carries one empty relation and pays nothing. Columns: `child_exec_id` PK (the child's `ExecutionId`, which also encodes its target shard and is the primary key on that shard, making a repeated relay a no-op), `parent_exec_id`, `target_shard`, `status` (`PENDING_START` / `STARTED`), `cancel_requested`, `parent_close_policy` (NULL = an awaited child), `workflow_name`, `child_spec` JSONB (every child default already resolved at spawn time on the spawning worker, so the relay never re-derives one), plus `created_at` / `attempts` / `last_error` / `last_attempt_at` for operability. Two PARTIAL indexes matching the relay's two work-list queries: `(target_shard, created_at) WHERE status = 'PENDING_START' OR cancel_requested` for actionable rows, and `(target_shard, last_attempt_at, created_at) WHERE status = 'STARTED' AND NOT cancel_requested` for the rotating poll of in-flight ones. There is deliberately no `parent_exec_id` index: every parent-side lookup is by primary key, so one would be pure write amplification on the 10k-child spawn path. The row is written on the **parent's** shard inside the parent's own decision transaction, so a cross-shard child is promised atomically with the parent's `ChildWorkflowStarted` event and an orphan is impossible. No column change to an existing table, no data migration, **no `WorkflowEvent` variant**, no replay impact. See the *Cross-shard child placement* section of `docs/sharding.md`. |"
+   ]
+  },
+  {
+   "pr": 1261,
+   "merge": "98a66aba2cbe762bd42eb30741dcfd237ffce290",
+   "date": "2026-08-31",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [
+    "| `20260727000000_harvest_audit_export` | One additive nullable column plus one new table for off-box audit export to a SIEM sink (#953), **inert until an audit sink is configured**. `harvest_audit_log.export_seq` (`BIGINT NULL`) is the dense, strictly monotonic per-shard export sequence, stamped by the exporter rather than a `BIGSERIAL`: a serial is assigned before commit, so two concurrent audited operations can take 5 and 6 and commit 6-then-5, and a `seq > cursor` exporter would skip 5 forever -- and logical replication does not replicate sequence values, so a promoted standby would re-issue already-exported numbers. Two partial indexes back the two scans (`(occurred_at, id) WHERE export_seq IS NULL` for assignment, `(export_seq) WHERE export_seq IS NOT NULL` for delivery and the redrive lookup); both stay empty when no sink is configured. `harvest_audit_export_cursor` (`shard_id` PK, `last_assigned_seq`, `last_acked_seq`, `claim_epoch`, `lease_until`, `next_attempt_at`, `consecutive_failures`, `last_status`, `last_error`, `last_delivered_at`, `updated_at`) is the per-shard delivery cursor, advancing only after the sink acknowledges a batch. Deliberately **not seeded**, for the same reason as `harvest_shard_generation`: a shard's database cannot know its own shard id, so the exporter provisions the row. No change to any existing table's semantics, no data migration, no `WorkflowEvent` variant, no replay impact. See `docs/audit-export.md`. |"
+   ],
+   "missing": [
+    "| `20260728000000_harvest_audit_export` | One additive nullable column plus one new table for off-box audit export to a SIEM sink (#953), **inert until an audit sink is configured**. `harvest_audit_log.export_seq` (`BIGINT NULL`) is the dense, strictly monotonic per-shard export sequence, stamped by the exporter rather than a `BIGSERIAL`: a serial is assigned before commit, so two concurrent audited operations can take 5 and 6 and commit 6-then-5, and a `seq > cursor` exporter would skip 5 forever -- and logical replication does not replicate sequence values, so a promoted standby would re-issue already-exported numbers. Two partial indexes back the two scans (`(occurred_at, id) WHERE export_seq IS NULL` for assignment, `(export_seq) WHERE export_seq IS NOT NULL` for delivery and the redrive lookup); both stay empty when no sink is configured. `harvest_audit_export_cursor` (`shard_id` PK, `last_assigned_seq`, `last_acked_seq`, `claim_epoch`, `lease_until`, `next_attempt_at`, `consecutive_failures`, `last_status`, `last_error`, `last_delivered_at`, `updated_at`) is the per-shard delivery cursor, advancing only after the sink acknowledges a batch. Deliberately **not seeded**, for the same reason as `harvest_shard_generation`: a shard's database cannot know its own shard id, so the exporter provisions the row. No change to any existing table's semantics, no data migration, no `WorkflowEvent` variant, no replay impact. See `docs/audit-export.md`. |"
+   ]
+  },
+  {
+   "pr": 1264,
+   "merge": "12c9f91a04ca126071f798257dbaa1aaed6ecf0b",
+   "date": "2026-09-01",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [
+    "enforces this for anything dated 2026-08-01 or later; earlier migrations are",
+    "grandfathered and **must not** be renamed, because renaming an applied",
+    "migration makes Diesel re-run it."
+   ],
+   "missing": [
+    "applied migration orphans its `__diesel_schema_migrations` row and makes Diesel",
+    "before it are grandfathered and **must not** be renamed, because renaming an",
+    "enforces this for every migration after `20260728000000`; that one and everything",
+    "re-run it. The rule itself lives in CLAUDE.md under *Name every migration with a",
+    "second-precision UTC timestamp*."
+   ]
+  },
+  {
+   "pr": 1264,
+   "merge": "896f2d18937cf945107ecebd55fc32d8722e805e",
+   "date": "2026-09-01",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [
+    "| `20260728000000_harvest_event_partitioning` | Machinery for the opt-in partitioned `harvest_events` layout (#958), **inert on apply**: an existing deployment keeps its ordinary table and byte-for-byte identical behaviour until an operator runs `harvest partition enable`. Adds `harvest_event_cohort(timestamptz)` (the epoch-floor cohort function, regenerated with the operator's chosen width at enable time), the `cohort` column on `harvest_events` (`TIMESTAMPTZ NOT NULL DEFAULT '-infinity'` -- a **constant** default, so PG11+ applies it as metadata only and the column is added to a ten-million-row table without a rewrite or a maintenance window), and `harvest_events_require_execution()` (the validate-only insert trigger that restores the FK's insert-time half on the partitioned layout, where the FK's `ON DELETE CASCADE` -- the row-by-row delete storm being eliminated -- cannot be kept). The `cohort` column is deliberately absent from `src/schema.rs`: Diesel emits explicit column lists, so no generated statement reads or writes it and every read/write SQL string is identical in both layouts. It builds **no index**: the drop gate's `idx_harvest_we_created_at` on `harvest_workflow_executions (created_at)` is created by `harvest partition enable`, and `CONCURRENTLY` by `harvest partition plan`, because a plain `CREATE INDEX` on that table would hold `SHARE` for the length of the build and stop every execution-state write -- on a deployment that may never opt in. No `WorkflowEvent` variant, no data migration, no replay impact. See `docs/partitioned-events.md`. |"
+   ],
+   "missing": [
+    "",
+    "",
+    "",
+    "",
+    "### Naming a new migration",
+    "Two branches authored on the same day both reach for `YYYYMMDD000000` and",
+    "Use a **full UTC timestamp to the second**, not a date with a zeroed time:",
+    "```",
+    "```bash",
+    "`migration_hygiene::migration_versions_carry_a_time_of_day_not_just_a_date`",
+    "a merge conflict in this guide, or as Diesel ordering becoming ambiguous once",
+    "both migrations are finally in one tree, long after both authors moved on.",
+    "collide \u2014 and the collision does not surface where it was made. It surfaces as",
+    "diesel migration generate --version \"$(date -u +%Y%m%d%H%M%S)\" my_migration",
+    "enforces this for anything dated 2026-08-01 or later; earlier migrations are",
+    "grandfathered and **must not** be renamed, because renaming an applied",
+    "migration makes Diesel re-run it.",
+    "| `20260901115500_harvest_event_partitioning` | Machinery for the opt-in partitioned `harvest_events` layout (#958), **inert on apply**: an existing deployment keeps its ordinary table and byte-for-byte identical behaviour until an operator runs `harvest partition enable`. Adds `harvest_event_cohort(timestamptz)` (the epoch-floor cohort function, regenerated with the operator's chosen width at enable time), the `cohort` column on `harvest_events` (`TIMESTAMPTZ NOT NULL DEFAULT '-infinity'` -- a **constant** default, so PG11+ applies it as metadata only and the column is added to a ten-million-row table without a rewrite or a maintenance window), and `harvest_events_require_execution()` (the validate-only insert trigger that restores the FK's insert-time half on the partitioned layout, where the FK's `ON DELETE CASCADE` -- the row-by-row delete storm being eliminated -- cannot be kept). The `cohort` column is deliberately absent from `src/schema.rs`: Diesel emits explicit column lists, so no generated statement reads or writes it and every read/write SQL string is identical in both layouts. It builds **no index**: the drop gate's `idx_harvest_we_created_at` on `harvest_workflow_executions (created_at)` is created by `harvest partition enable`, and `CONCURRENTLY` by `harvest partition plan`, because a plain `CREATE INDEX` on that table would hold `SHARE` for the length of the build and stop every execution-state write -- on a deployment that may never opt in. No `WorkflowEvent` variant, no data migration, no replay impact. See `docs/partitioned-events.md`. |"
+   ]
+  },
+  {
+   "pr": 1264,
+   "merge": "a2f6dd5c15821b411b888f944c9ba2fc4044e835",
+   "date": "2026-08-31",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [
+    "| `20260727000000_harvest_event_partitioning` | Machinery for the opt-in partitioned `harvest_events` layout (#958), **inert on apply**: an existing deployment keeps its ordinary table and byte-for-byte identical behaviour until an operator runs `harvest partition enable`. Adds `harvest_event_cohort(timestamptz)` (the epoch-floor cohort function, regenerated with the operator's chosen width at enable time), the `cohort` column on `harvest_events` (`TIMESTAMPTZ NOT NULL DEFAULT '-infinity'` -- a **constant** default, so PG11+ applies it as metadata only and the column is added to a ten-million-row table without a rewrite or a maintenance window), `idx_harvest_we_created_at` on `harvest_workflow_executions (created_at)` (backs the sweeper's O(1) drop gate), and `harvest_events_require_execution()` (the validate-only insert trigger that restores the FK's insert-time half on the partitioned layout, where the FK's `ON DELETE CASCADE` -- the row-by-row delete storm being eliminated -- cannot be kept). The `cohort` column is deliberately absent from `src/schema.rs`: Diesel emits explicit column lists, so no generated statement reads or writes it and every read/write SQL string is identical in both layouts. No `WorkflowEvent` variant, no data migration, no replay impact. See `docs/partitioned-events.md`. |"
+   ],
+   "missing": [
+    "| `20260728000000_harvest_event_partitioning` | Machinery for the opt-in partitioned `harvest_events` layout (#958), **inert on apply**: an existing deployment keeps its ordinary table and byte-for-byte identical behaviour until an operator runs `harvest partition enable`. Adds `harvest_event_cohort(timestamptz)` (the epoch-floor cohort function, regenerated with the operator's chosen width at enable time), the `cohort` column on `harvest_events` (`TIMESTAMPTZ NOT NULL DEFAULT '-infinity'` -- a **constant** default, so PG11+ applies it as metadata only and the column is added to a ten-million-row table without a rewrite or a maintenance window), `idx_harvest_we_created_at` on `harvest_workflow_executions (created_at)` (backs the sweeper's O(1) drop gate), and `harvest_events_require_execution()` (the validate-only insert trigger that restores the FK's insert-time half on the partitioned layout, where the FK's `ON DELETE CASCADE` -- the row-by-row delete storm being eliminated -- cannot be kept). The `cohort` column is deliberately absent from `src/schema.rs`: Diesel emits explicit column lists, so no generated statement reads or writes it and every read/write SQL string is identical in both layouts. No `WorkflowEvent` variant, no data migration, no replay impact. See `docs/partitioned-events.md`. |"
+   ]
+  },
+  {
+   "pr": 1305,
+   "merge": "799ef4dfb5429b43a48d2954b37f219b7a2a8758",
+   "date": "2026-09-03",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1381,
+   "merge": "f59746f7d4b9113ec2f8c711fda3b14c643e2ea4",
+   "date": "2026-09-06",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1481,
+   "merge": "43113f0c065cf82e394ec9c58ae708124cedfb97",
+   "date": "2026-09-11",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1497,
+   "merge": "be39dcc9fdaeeff466355b74a67bfe216598e2e5",
+   "date": "2026-09-12",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1596,
+   "merge": "a1e89a5db9d56c256f49ae04cee645a5f30c7f29",
+   "date": "2026-09-20",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXTRA",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": [
+    "| `20260920014641_harvest_staging_vacated_by` | One additive nullable column, `staging_vacated_by UUID NULL`, on `harvest_workflow_executions` (#1317 review, follow-up to #964). An earlier fix recorded which migration vacated a row in a separate write to the SOURCE shard's `harvest_shard_migrations` record, after the TARGET transaction that performed the vacate had already committed -- a cross-database write with no atomicity guarantee, so a retry after that write failed silently overwrote the link with `NULL`. This column instead carries the vacating migration's execution id on the SAME row, in the SAME `UPDATE` statement that performs the vacate and stamps `staging_vacated_state`, so `activate_target` can finalize a row's marker with a direct id match -- no cross-database write, no retry race. Non-NULL exactly when `staging_vacated_state` is. No data migration, no `WorkflowEvent` variant, no new `harvest_events` mutator. |"
+   ]
+  },
+  {
+   "pr": 1681,
+   "merge": "d51866dce8b4bdf1c555bda7f996a2d8e9adad52",
+   "date": "2026-09-22",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1855,
+   "merge": "d997747441d563a22501f765f1e73a26dbaf905c",
+   "date": "2026-10-02",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1859,
+   "merge": "c6e5acadc268c9697f5f591f6752b32d0a72b312",
+   "date": "2026-10-02",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1859,
+   "merge": "8b3d8b286508c91935ab20cdee3470db02a078a5",
+   "date": "2026-10-02",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1866,
+   "merge": "dffb8b4fd3ed6a7f5523e0f5c33854ae411b7df1",
+   "date": "2026-10-04",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1866,
+   "merge": "4c1298f1e5f3a4cd5b2f2ff03782f2ba50b7c284",
+   "date": "2026-10-03",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1866,
+   "merge": "f8d56d15c55b331e6b648ad6a4462217a7b65a29",
+   "date": "2026-10-02",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1866,
+   "merge": "17c0af3f3583e6b000d4495b91e2b59934d7cd06",
+   "date": "2026-10-02",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1872,
+   "merge": "c411b122671d5d60d798b7675738f4a62994980a",
+   "date": "2026-10-02",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1898,
+   "merge": "b9fbbbd3cb8c09e9300b74d240db14a8bfb99dfb",
+   "date": "2026-10-05",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1898,
+   "merge": "a9cc541b03b660d7da149842b01d5face1644274",
+   "date": "2026-10-05",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1898,
+   "merge": "b0611d60bc47153e846d3285ba68562827744abb",
+   "date": "2026-10-04",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1901,
+   "merge": "e7a0b033f9a65b283241b0cb5ae74eb1a8394328",
+   "date": "2026-10-07",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1901,
+   "merge": "b02fcc19a7e81e25836b3db0df8b535836e47570",
+   "date": "2026-10-06",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1901,
+   "merge": "22604d0eb5717f14615163effe8acdad4f189d03",
+   "date": "2026-10-05",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1901,
+   "merge": "06fb6f59678a0a39862ad972833f868ea82db547",
+   "date": "2026-10-05",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1901,
+   "merge": "b799ae3810eb4edb0d37cfabcfc17c14bd2ed8f6",
+   "date": "2026-10-04",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1903,
+   "merge": "1b950bdcb4419cbced18940508eaa9605e43be28",
+   "date": "2026-10-07",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1903,
+   "merge": "67ae1f0979cc0d069e47e2a772fe5cb3ea5b72e0",
+   "date": "2026-10-06",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1903,
+   "merge": "4f34edc66d9954754238fa78fd704db10ca003b7",
+   "date": "2026-10-05",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [
+    "| `20261003212318_harvest_ramp_guard_outcome_index` | One new partial index, `idx_harvest_we_ramp_guard_outcome`, on `harvest_workflow_executions (queue_name, assigned_build_id, created_at) WHERE assigned_build_id IS NOT NULL` (#1814). The build ramp guard counts the runs of one ramp step with it. Each run with an assigned build now updates one more index. On a large table, build the index with `CREATE INDEX CONCURRENTLY` first (see the migration header), then apply. The migration raises an error for a prebuilt index that is invalid or has another definition. No column change, no data migration, no `WorkflowEvent` variant, no replay impact. |"
+   ],
+   "missing": [
+    "| `20261003212318_harvest_ramp_guard_outcome_index` | One new partial index, `idx_harvest_we_ramp_guard_outcome`, on `harvest_workflow_executions (queue_name, assigned_build_id, created_at) WHERE assigned_build_id IS NOT NULL` (#1814). The build ramp guard counts the runs of one ramp step with it. Each run with an assigned build now updates one more index. On a large table, build the index with `CREATE INDEX CONCURRENTLY` first (see the migration header), then apply. The plain build fails after a 5 s lock wait; re-run the migration then. The migration raises an error for a prebuilt index that is invalid or has another definition. No column change, no data migration, no `WorkflowEvent` variant, no replay impact. |"
+   ]
+  },
+  {
+   "pr": 1903,
+   "merge": "0943f0934011dc011238b3fdcff14080594f7f46",
+   "date": "2026-10-05",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1903,
+   "merge": "65aaa538dea7b42a3ec0a727dc895ee3ed30b8ca",
+   "date": "2026-10-04",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 1910,
+   "merge": "1417614ddfb8a902937c83405647786d04f641c6",
+   "date": "2026-10-05",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2042,
+   "merge": "38a2d039c11bdbdc3b8a791d9963dda568ece402",
+   "date": "2026-10-09",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2042,
+   "merge": "f6449ebf03a0763eca2eaeb0720c0c8f756fee38",
+   "date": "2026-10-09",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2051,
+   "merge": "4c296582c4ce9db8e0bf2339bea088ca03aa0caf",
+   "date": "2026-10-12",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2051,
+   "merge": "847829054f21d244dfbcd9975cc1beec037548a7",
+   "date": "2026-10-09",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2051,
+   "merge": "3b8e3c94441558d2cc2cbfa803d9aa8a2f1cb9a4",
+   "date": "2026-10-08",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2053,
+   "merge": "f9161bc0b716ab3b27dcfc3f2db1e1e000dae79e",
+   "date": "2026-10-08",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2072,
+   "merge": "9d4dff18e129dca7d73cb12285b77e11abad7640",
+   "date": "2026-10-20",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2072,
+   "merge": "c27d5c02abad192b02496dbb4953d5e39022268a",
+   "date": "2026-10-09",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2092,
+   "merge": "aeb7c331413fc1b62797886eaf09292d42b3dc7e",
+   "date": "2026-10-12",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [
+    "| `20261009050156_harvest_llm_ledger` | New table `harvest_llm_ledger (workflow_exec_id UUID REFERENCES harvest_workflow_executions ON DELETE CASCADE, event_id INT, call_index INT, activity_name TEXT, model TEXT, input_tokens BIGINT, output_tokens BIGINT, cost_usd_micros BIGINT NULL, latency_ms BIGINT, recorded_at TIMESTAMPTZ, PRIMARY KEY (workflow_exec_id, event_id, call_index))` and the index `harvest_llm_ledger_recorded_at` (#1996). The completion transaction writes one row per LLM call that an activity records. The rows are in clear. `CHECK` constraints bound the model id to a token of at most 200 bytes and bound the counts. The foreign key takes `SHARE ROW EXCLUSIVE` on `harvest_workflow_executions` for the create only. The migration fails after a 5 s lock wait; re-run it then. No data migration, no `WorkflowEvent` variant, no replay impact. See [0.8.0 \u00a71.6](0.8.0.md#16-the-usage-report-carries-the-agent-cost-ledger). |"
+   ],
+   "missing": [
+    "| `20261009050156_harvest_llm_ledger` | New table `harvest_llm_ledger (workflow_exec_id UUID REFERENCES harvest_workflow_executions ON DELETE CASCADE, event_id INT, call_index INT, activity_name TEXT, model TEXT, input_tokens BIGINT, output_tokens BIGINT, cost_usd_micros BIGINT NULL, latency_ms BIGINT, recorded_at TIMESTAMPTZ, PRIMARY KEY (workflow_exec_id, event_id, call_index))` and the index `harvest_llm_ledger_recorded_at` (#1996). The completion transaction writes one row per LLM call that an activity records. The rows are in clear. `CHECK` constraints bound the model id to a token of at most 200 bytes and bound the counts. The foreign key takes `SHARE ROW EXCLUSIVE` on `harvest_workflow_executions` for the create only. The migration fails after a 5 s lock wait; re-run it then. No data migration, no `WorkflowEvent` variant, no replay impact. See [0.8.0 \u00a71.7](0.8.0.md#17-the-usage-report-carries-the-agent-cost-ledger). |"
+   ]
+  },
+  {
+   "pr": 2096,
+   "merge": "cff55c63a0b0d2db6137f4298fcae2f2b36ca2b3",
+   "date": "2026-10-13",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [
+    "| `20261009050206_harvest_llm_ledger` | New side table `harvest_llm_ledger` (#1997). It holds one row for each recorded LLM call: the run, the type, the `quota_key`, the activity, the attempt, the model, the tokens, the cost and the latency. The LLM budgets sum it. Two indexes, both with `INCLUDE`: one by run, and one partial index by `(workflow_name, quota_key, recorded_at)`. **No `WorkflowEvent` variant, no change to `harvest_events`, no replay impact.** The columns are in clear: see [`security-posture.md`](../security-posture.md#the-llm-ledger-is-in-clear-issue-1997). The foreign key to `harvest_workflow_executions` takes a short lock to add. The migration waits at most 5 s for it (`lock_timeout`). If a long transaction holds the table, the migration fails and rolls back. Run it again. Roll the new binary out to every worker before you declare an LLM cap. An old workflow worker does not know the refusal, so it fails the run instead of ending it under `budget_exceeded`. |"
+   ],
+   "missing": [
+    "| `20261013032315_harvest_llm_tenant_index` | One new partial expression index, `idx_harvest_we_llm_tenant`, on `harvest_workflow_executions (workflow_name, quota_key, COALESCE(completed_at, 'infinity')) WHERE quota_key IS NOT NULL` (#1997). A tenant LLM budget sums the agent cost ledger of the runs that are active or ended in its window. The index finds those runs, so a check does not read every run of the tenant. Each write of a keyed run updates one more index. On a large table, build the index with `CREATE INDEX CONCURRENTLY` first (see the migration header), then apply. The migration raises an error for a prebuilt index that is invalid or has another definition. No column change, no data migration, no `WorkflowEvent` variant, no replay impact. |"
+   ]
+  },
+  {
+   "pr": 2096,
+   "merge": "b13d43aa8001b7002060508176fcf78f115d3f00",
+   "date": "2026-10-12",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2107,
+   "merge": "46a3bee42b5c333739e0ba720803af9b45fcd9eb",
+   "date": "2026-10-13",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2107,
+   "merge": "fbb773265c822eaa5c71cc3c076dc062ae0a4acf",
+   "date": "2026-10-12",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2130,
+   "merge": "de21cec387a92aa207e5ce5bbb942ac15bdce588",
+   "date": "2026-10-13",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "The script downloads the pinned Verus release and checks its SHA-256. Pin",
+    "a weekly release, not a rolling one. Verus deletes each rolling release when",
+    "the next one ships. To use a local binary, set `VERUS=/path/to/verus`. The release names the Rust"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2148,
+   "merge": "05d36ec11b5f1837b5641cfd5625d2c6ea6bd676",
+   "date": "2026-10-13",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "The script downloads the pinned Verus release and checks its SHA-256. The",
+    "pin is a weekly release, because Verus deletes the assets of an old rolling",
+    "release. To"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2215,
+   "merge": "f0e75e518340c8c704162fa9e10a71d8a14ead51",
+   "date": "2026-10-20",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2285,
+   "merge": "5c2bb508fe54cdcb4669378f1aae6bbb4152e375",
+   "date": "2026-10-20",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "(issue #2251) has no code yet, so this model is the spec. The model has one"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2305,
+   "merge": "cd38613c3256317857a212fa85009b47f5b12f28",
+   "date": "2026-10-23",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2311,
+   "merge": "8d6faf85c6d13b5871c8ce47fca554d2c060e234",
+   "date": "2026-10-24",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2321,
+   "merge": "590ae46fd263ce5208611d231a5937a5f9ab08c1",
+   "date": "2026-10-25",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `20261023015935_harvest_owner_decider` | One new partial index, `idx_harvest_tq_owner_scan`, on `harvest_task_queue (scheduled_at) WHERE state = 'PENDING' AND task_type = 'workflow'` (#2255, [ADR 0009](../adr/0009-decision-owner.md) decision 13). The owner decider scans the pending workflow rows of its partitions with it. One new function, `harvest_decision_fence`. With a DR pin, an owner-mode decision fences the generation row and the owner row in one statement through it. **Build cost:** a plain `CREATE INDEX` takes `SHARE` on `harvest_task_queue` and blocks each claim until it ends. On a large table, build it first with `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_harvest_tq_owner_scan ON harvest_task_queue (scheduled_at) WHERE state = 'PENDING' AND task_type = 'workflow';`. The migration then accepts the valid index. It rejects an `INVALID` one and a same-named index with another definition. **Grants:** no new table grant. The function runs as the caller and locks the rows that the DR fence and the owner fence already lock. No data moves, no `WorkflowEvent` variant, no replay impact. The migration sets `lock_timeout` to 5 s. |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2323,
+   "merge": "bdaf24b7c132a0855624eb77d20dd33912e9b3c6",
+   "date": "2026-10-25",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2323,
+   "merge": "bdaf24b7c132a0855624eb77d20dd33912e9b3c6",
+   "date": "2026-10-25",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2398,
+   "merge": "866ad036f232ff306580cd9f6732e54c6c39410c",
+   "date": "2026-10-29",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2456,
+   "merge": "1570d5d7fbe4bd09cf11f35b54a51f8d455e5b6e",
+   "date": "2026-11-01",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_overlay.rs` | `merged_bound` and `merged_read_only` in `agent/overlay.rs` of the agent crate | A spec of `apply` uses the two kernels. No result bound is above its ceiling. A result clears `read_only` only when the ceilings allow it. Its model is in the ceilings. The registry and the profile mandate hold an overlay model. Under `Ceilings::from_profile`, no bound rises, `read_only` stays set and the model does not change. A second apply changes no modelled field. `apply` refuses exactly when a rule fails. The model carries each field that an overlay cannot name unchanged, and leaves out the system prompt. The proptests in `overlay.rs` check both on the engine `apply` (issue #2370). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2456,
+   "merge": "5f81136dce174491e0d943fe5f4d2c29bcaabc8e",
+   "date": "2026-10-31",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2456,
+   "merge": "5f81136dce174491e0d943fe5f4d2c29bcaabc8e",
+   "date": "2026-10-31",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2462,
+   "merge": "efa9878a70a73c96fb7962aaf44c8dc7cf6c858b",
+   "date": "2026-11-01",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_overlay.rs` | `merged_bound` and `merged_read_only` in `agent/overlay.rs` of the agent crate | A spec of `apply` uses the two kernels. No result bound is above its ceiling. A result clears `read_only` only when the ceilings allow it. Its model is in the ceilings. The registry and the profile mandate hold an overlay model. Under `Ceilings::from_profile`, no bound rises, `read_only` stays set and the model does not change. A second apply changes no modelled field. `apply` refuses exactly when a rule fails. The model carries each field that an overlay cannot name unchanged, and leaves out the system prompt. The proptests in `overlay.rs` check both on the engine `apply` (issue #2370). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2464,
+   "merge": "e67f3a98838f6834b23ca297eedccfa7ab9cc44d",
+   "date": "2026-11-02",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_overlay.rs` | `merged_bound` and `merged_read_only` in `agent/overlay.rs` of the agent crate | A spec of `apply` uses the two kernels. No result bound is above its ceiling. A result clears `read_only` only when the ceilings allow it. Its model is in the ceilings. The registry and the profile mandate hold an overlay model. The registry holds each guided tool, and no guidance text is over the cap (issue #2375). Under `Ceilings::from_profile`, no bound rises, `read_only` stays set and the model does not change. A second apply changes no modelled field. `apply` refuses exactly when a rule fails. The model carries each field that an overlay cannot name unchanged, and leaves out the system prompt. The proptests in `overlay.rs` check both on the engine `apply` (issue #2370). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2464,
+   "merge": "b5cffc79b9b73b0ee836162b171a83fa261190b9",
+   "date": "2026-11-01",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_overlay.rs` | `merged_bound` and `merged_read_only` in `agent/overlay.rs` of the agent crate | A spec of `apply` uses the two kernels. No result bound is above its ceiling. A result clears `read_only` only when the ceilings allow it. Its model is in the ceilings. The registry and the profile mandate hold an overlay model. Under `Ceilings::from_profile`, no bound rises, `read_only` stays set and the model does not change. A second apply changes no modelled field. `apply` refuses exactly when a rule fails. The model carries each field that an overlay cannot name unchanged, and leaves out the system prompt. The proptests in `overlay.rs` check both on the engine `apply` (issue #2370). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2465,
+   "merge": "0a24a2c2ce305ed64965f3b747045c64390d6c6f",
+   "date": "2026-11-01",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2465,
+   "merge": "0a24a2c2ce305ed64965f3b747045c64390d6c6f",
+   "date": "2026-11-01",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_overlay.rs` | `merged_bound` and `merged_read_only` in `agent/overlay.rs` of the agent crate | A spec of `apply` uses the two kernels. No result bound is above its ceiling. A result clears `read_only` only when the ceilings allow it. Its model is in the ceilings. The registry and the profile mandate hold an overlay model. Under `Ceilings::from_profile`, no bound rises, `read_only` stays set and the model does not change. A second apply changes no modelled field. `apply` refuses exactly when a rule fails. The model carries each field that an overlay cannot name unchanged, and leaves out the system prompt. The proptests in `overlay.rs` check both on the engine `apply` (issue #2370). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2465,
+   "merge": "0a24a2c2ce305ed64965f3b747045c64390d6c6f",
+   "date": "2026-11-01",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2497,
+   "merge": "77fda18f95064d062003bc1c3e934837f6ad6ec1",
+   "date": "2026-11-02",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2497,
+   "merge": "77fda18f95064d062003bc1c3e934837f6ad6ec1",
+   "date": "2026-11-02",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2507,
+   "merge": "5ab7940ffb577a317a958d0535a3a7bbc7bd6824",
+   "date": "2026-11-03",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2507,
+   "merge": "e32f483c4755dfd2aac677154b160e7b0bee5757",
+   "date": "2026-11-03",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2507,
+   "merge": "87448d5da1f0839b1cec9c919fefdd7786f61d8b",
+   "date": "2026-11-02",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2507,
+   "merge": "b9227c74b66591726347cbc3e9f85589143bcd2a",
+   "date": "2026-11-02",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2507,
+   "merge": "b9227c74b66591726347cbc3e9f85589143bcd2a",
+   "date": "2026-11-02",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2515,
+   "merge": "f0f3e72d330a31a9158ea933951d344bfdc56ad4",
+   "date": "2026-11-03",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2515,
+   "merge": "88c4ad84f6ca4b7d9818b9c5c3aa7c801e7170f4",
+   "date": "2026-11-02",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2519,
+   "merge": "573ed19f4867f180fcaa1de0908eb790171c6b14",
+   "date": "2026-11-02",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2534,
+   "merge": "07083e34c92fc926bef5cd18c4e68d1b42b7336c",
+   "date": "2026-11-04",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2534,
+   "merge": "07083e34c92fc926bef5cd18c4e68d1b42b7336c",
+   "date": "2026-11-04",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2538,
+   "merge": "fdbf45a06876ba2f3cf150a2ab9d56031eeeedb3",
+   "date": "2026-11-03",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2538,
+   "merge": "de7ba5f4c81dac124c1648dec7fd0e276b5ea550",
+   "date": "2026-11-03",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2539,
+   "merge": "a6ba0bb47b517de3ed842e550292e8e8f188b3b1",
+   "date": "2026-11-03",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2555,
+   "merge": "6cc03b191f3ef6a0cf19c051a8c3871161f1304e",
+   "date": "2026-11-05",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end` and `sample_step` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). |",
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `answer_retry_cap` and `retry_after_reject` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). |"
+   ],
+   "missing": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `sample_step`, `answer_retry_cap` and `retry_after_reject` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). |"
+   ]
+  },
+  {
+   "pr": 2571,
+   "merge": "a06b179f4d31487043cd45b0abb6ddc9eda2a684",
+   "date": "2026-11-04",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_reset.rs` | `reaches_percent` and `reset_due` in `bounds.rs` of the agent crate | No step overflows. A zero cap never resets. A request over the cap reaches the threshold for every percent, so the check before a request finds a reset due while one is left. A request under the threshold fits the cap. A tool round that passes the cap ends the run before that check. No sequence of requests takes the reset count past `max_resets` (issue #2453). |",
+    "| `agent_reset.rs` | `reaches_percent`, `reset_due` and `full_round_resets` in `bounds.rs` of the agent crate | No step overflows. A zero cap never resets. A request over the cap reaches the threshold for every percent, so the check before a request finds a reset due while one is left. A request under the threshold fits the cap. No sequence of requests takes the reset count past `max_resets` (issue #2453). A tool round over the cap resets only when a reset is left, and its new window, with the notes of that time, fits the cap. No mix of requests and such rounds passes `max_resets` (issue #2461). |"
+   ],
+   "missing": [
+    "| `agent_reset.rs` | `reaches_percent`, `reset_due` and `full_round_resets` in `bounds.rs` of the agent crate | No step overflows. A zero cap never resets. A request over the cap reaches the threshold for every percent, so the check before a request finds a reset due while one is left. A request under the threshold fits the cap. A tool round that passes the cap ends the run before that check. No sequence of requests takes the reset count past `max_resets` (issue #2453). |"
+   ]
+  },
+  {
+   "pr": 2576,
+   "merge": "c1185e5d8f11a3e0d86391e0f52b05037e004e76",
+   "date": "2026-11-05",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end` and `sample_step` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2595,
+   "merge": "c6eae647f30d87aa05d168d1f537f4e92c8dd8ce",
+   "date": "2026-11-08",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2595,
+   "merge": "c6eae647f30d87aa05d168d1f537f4e92c8dd8ce",
+   "date": "2026-11-08",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2595,
+   "merge": "4f747d45c6b95d9c1ad33a331abe4146f2dcef80",
+   "date": "2026-11-06",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `sample_step`, `answer_retry_cap`, `retry_after_reject`, `beam_draws` and `beam_slots` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). A beam run admits `width \u00d7 expansion \u00d7 max_rounds` draws, saturated at `u32::MAX`, and a product of 0 only when a factor is 0. A round keeps at most `width` less the complete beams. In a spec model, a run with at most `width` live beams per round never runs more steps than that product. Verus takes that bound on live beams as a precondition. The unit tests of `beam_rank` and `keep_beams` check that a round keeps no more, and the proptest `a_model_beam_never_runs_more_steps_than_its_draws` checks the engine kernels (issue #2446). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2595,
+   "merge": "c8103b57febfdf7bf39caf6175a37888442ae305",
+   "date": "2026-11-06",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `sample_step`, `answer_retry_cap` and `retry_after_reject` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2598,
+   "merge": "5ab9f301ab21d72cc9d0790b9a75f19447097a1c",
+   "date": "2026-11-06",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `sample_step`, `answer_retry_cap`, `retry_after_reject`, `beam_draws` and `beam_slots` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). A beam run admits `width \u00d7 expansion \u00d7 max_rounds` draws, saturated at `u32::MAX`, and a product of 0 only when a factor is 0. A round keeps at most `width` less the complete beams. In a spec model, a run with at most `width` live beams per round never runs more steps than that product. Verus takes that bound on live beams as a precondition. The unit tests of `beam_rank` and `keep_beams` check that a round keeps no more, and the proptest `a_model_beam_never_runs_more_steps_than_its_draws` checks the engine kernels (issue #2446). |",
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `sample_step`, `cascade_step`, `answer_retry_cap` and `retry_after_reject` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). A cascade step returns the first tier at or after `next` that the mandate allows, and skips each tier between them. With no token left and a tier left, the step is `BudgetExceeded`. In `spec_ran`, a spec model of the run, each tier runs at most once and in order, and each tier that runs is one that the mandate allows. `cascade_order`, the loop of the engine over `cascade_step`, asks exactly the tiers of `spec_ran`. The proptest `a_cascade_step_never_runs_a_forbidden_tier` checks the engine kernel (issue #2445). |"
+   ],
+   "missing": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `sample_step`, `cascade_step`, `answer_retry_cap`, `retry_after_reject`, `beam_draws` and `beam_slots` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). A beam run admits `width \u00d7 expansion \u00d7 max_rounds` draws, saturated at `u32::MAX`, and a product of 0 only when a factor is 0. A round keeps at most `width` less the complete beams. In a spec model, a run with at most `width` live beams per round never runs more steps than that product. Verus takes that bound on live beams as a precondition. The unit tests of `beam_rank` and `keep_beams` check that a round keeps no more, and the proptest `a_model_beam_never_runs_more_steps_than_its_draws` checks the engine kernels (issue #2446). A cascade step returns the first tier at or after `next` that the mandate allows, and skips each tier between them. With no token left and a tier left, the step is `BudgetExceeded`. In `spec_ran`, a spec model of the run, each tier runs at most once and in order, and each tier that runs is one that the mandate allows. `cascade_order`, the loop of the engine over `cascade_step`, asks exactly the tiers of `spec_ran`. The proptest `a_cascade_step_never_runs_a_forbidden_tier` checks the engine kernel (issue #2445). |"
+   ]
+  },
+  {
+   "pr": 2599,
+   "merge": "ef97dbbdfd8cdf25e88176599136df9c7a58cb5d",
+   "date": "2026-11-07",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2599,
+   "merge": "eab06b15096021c7a0d2b1daadb9a7c3aab3e25c",
+   "date": "2026-11-06",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `sample_step`, `answer_retry_cap`, `retry_after_reject`, `beam_draws` and `beam_slots` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). A beam run admits `width \u00d7 expansion \u00d7 max_rounds` draws, saturated at `u32::MAX`, and a product of 0 only when a factor is 0. A round keeps at most `width` less the complete beams. In a spec model, a run with at most `width` live beams per round never runs more steps than that product. Verus takes that bound on live beams as a precondition. The unit tests of `beam_rank` and `keep_beams` check that a round keeps no more, and the proptest `a_model_beam_never_runs_more_steps_than_its_draws` checks the engine kernels (issue #2446). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2599,
+   "merge": "4bb198b0fea6aea7e726a01a0bf71240390c5b38",
+   "date": "2026-11-06",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `sample_step`, `answer_retry_cap` and `retry_after_reject` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2601,
+   "merge": "c6c49d7b5678596319c6c3d540011d03b6873163",
+   "date": "2026-11-06",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `sample_step`, `answer_retry_cap`, `retry_after_reject`, `beam_draws` and `beam_slots` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). A beam run admits `width \u00d7 expansion \u00d7 max_rounds` draws, saturated at `u32::MAX`, and a product of 0 only when a factor is 0. A round keeps at most `width` less the complete beams. In a spec model, a run with at most `width` live beams per round never runs more steps than that product. Verus takes that bound on live beams as a precondition. The unit tests of `beam_rank` and `keep_beams` check that a round keeps no more, and the proptest `a_model_beam_never_runs_more_steps_than_its_draws` checks the engine kernels (issue #2446). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2601,
+   "merge": "114376e873f262ae8734e69ef22468810e2ee4aa",
+   "date": "2026-11-06",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 1,
+   "addonly_hunks": 0,
+   "stale": [
+    "| `agent_sampling.rs` | `draw_plan`, `wave_end`, `sample_step`, `answer_retry_cap` and `retry_after_reject` in `sampling/admit.rs` of the agent crate, and `next_policy_revision` in `agent_policy_log.rs` | An admitted strategy run has from 1 to `max_draws` draws. Its concurrency is from 1 to the cap of the policy, to `MAX_PARALLEL_CHILDREN` and to the draw count. Each wave holds from 1 to `concurrency` draws, and the waves cover each draw once, so no more than `concurrency` draws run at one time. A policy revision moves up by one and never wraps. The proptest `an_admission_never_passes_a_cap` checks the engine kernels (issue #2439). A sample wave holds from 1 to `concurrency` draws, never passes the planned draws, and never holds more draws than tokens are left. So each draw gets a share of at least one token, and the shares sum to the tokens left. With no token left and draws left, the step is `BudgetExceeded`. The proptest `a_sample_step_never_passes_a_bound` checks the engine kernel (issue #2443). An answer check never has more retries than the policy cap or `MAX_ANSWER_RETRIES`. In a spec model of the loop, a run with the cap `c` asks for exactly `c + 1` answers when each answer is rejected. The proptest `the_answers_of_a_run_never_pass_the_cap` links the model to the engine kernels (issue #2442). |"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2606,
+   "merge": "098eb85beb677771f1308f06963ebedff266b112",
+   "date": "2026-11-06",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2669,
+   "merge": "e12e58b99b90495a224d204ca1d8593af349d237",
+   "date": "2026-11-13",
+   "path": "docs/testing/formal-methods.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2669,
+   "merge": "e12e58b99b90495a224d204ca1d8593af349d237",
+   "date": "2026-11-13",
+   "path": "formal/verus/src/lib.rs",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2745,
+   "merge": "7cc51880bc414d4b0d855b68528751a3bd47c61a",
+   "date": "2026-11-20",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "STALE",
+   "hunks": 3,
+   "addonly_hunks": 2,
+   "stale": [
+    "index, a trigger or a function. Up to `20261119233037`, these migrations also"
+   ],
+   "missing": []
+  },
+  {
+   "pr": 2745,
+   "merge": "8106d00f7767070f2df1f00bdbf0069cf84404b9",
+   "date": "2026-11-20",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2746,
+   "merge": "a9fa84c6c972e3b24f4b1f118f33d00540efe000",
+   "date": "2026-11-20",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2746,
+   "merge": "bd3e65238d8aead50c27169c07ca6733595a189b",
+   "date": "2026-11-20",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2746,
+   "merge": "6b56cc0fcf3a1aa08ce28268d878a71842014368",
+   "date": "2026-11-20",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2749,
+   "merge": "8e6e893fed6123689e0a546182a447e92101565d",
+   "date": "2026-11-20",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "REORDER",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  },
+  {
+   "pr": 2769,
+   "merge": "7402b1fb4c1c3ef5542d18ad3dbb32046a3fafb1",
+   "date": "2026-11-20",
+   "path": "docs/upgrading/0.5.0.md",
+   "bases": 1,
+   "class": "EXACT",
+   "hunks": 1,
+   "addonly_hunks": 1,
+   "stale": [],
+   "missing": []
+  }
+ ]
+}
