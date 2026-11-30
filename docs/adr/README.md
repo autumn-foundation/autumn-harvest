@@ -38,3 +38,4 @@ them.
 | [0018](0018-jiff-date-and-time.md) | Dates and times use jiff |
 | [0019](0019-sqlite-drive-path.md) | The SQLite drive path keeps plans, history and one sync fewer |
 | [0020](0020-consolidation-edit-verbs.md) | A consolidation pass can replace and remove facts |
+| [0021](0021-sqlite-driver-deadline-wait.md) | An idle SQLite driver waits for its next deadline |
