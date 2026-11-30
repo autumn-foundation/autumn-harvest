@@ -90,7 +90,7 @@ Start with [Chapter 1 →](01-project-skeleton.md)
   task-oriented guide to `autumn-harvest-sqlite`, a single-writer, no-server
   persistence backend for edge / local-first / single-server deployments (its
   runnable examples live in
-  [`autumn-harvest-sqlite/examples/`](../../autumn-harvest-sqlite/examples/)).
+  [`crates/autumn-harvest-sqlite/examples/`](../../crates/autumn-harvest-sqlite/examples/)).
 - **HarvestPlugin on SQLite.** [`sqlite-plugin.md`](../sqlite-plugin.md) runs
   `HarvestPlugin` in an Autumn app on the SQLite lane, with the `sqlite`
   feature of `autumn-harvest-plugin`: the management API, auth, the outbox,

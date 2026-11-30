@@ -27,7 +27,7 @@ pub open spec fn step(total: int, shard_depth: int, cap: int) -> int {
     capped(capped(total, cap) + capped(shard_depth, cap), cap)
 }
 
-// mirror: autumn-harvest/src/queue.rs add_bounded_depth
+// mirror: crates/autumn-harvest/src/queue.rs add_bounded_depth
 pub fn add_bounded_depth(total: u64, shard_depth: u64, cap: u32) -> (r: u64)
     ensures
         r == step(total as int, shard_depth as int, cap as int),

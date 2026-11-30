@@ -1,6 +1,6 @@
 # `POST /dead-letters/discard` — the per-row delete N+1
 
-`bulk_discard_dead_letters_for_selector` (in `autumn-harvest-plugin/src/
+`bulk_discard_dead_letters_for_selector` (in `crates/autumn-harvest-plugin/src/
 api.rs`) batches its own row selection (`query_dead_letters_for_api_bulk`) up
 to `dlq::MAX_BULK_LIMIT` (1,000) rows in one query, then discarded the
 matches **one row at a time**: a `for row in rows` loop issuing one
@@ -66,7 +66,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 |:--|:--|
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16.13 (Ubuntu), default `shared_buffers`, `pg_stat_statements` preloaded |
-| Harness | `autumn-harvest-plugin/tests/dlq_bulk_discard_perf.rs` |
+| Harness | `crates/autumn-harvest-plugin/tests/dlq_bulk_discard_perf.rs` |
 
 `HARVEST_TEST_DATABASE_URL` is an **admin** URL: a fresh, uniquely-named
 database is created and migrated per run, matching the convention in
@@ -129,7 +129,7 @@ match dlq::discard_dead_letters_batch(conn, &ids).await {
 }
 ```
 
-`dlq::discard_dead_letters_batch` (`autumn-harvest/src/dlq.rs`):
+`dlq::discard_dead_letters_batch` (`crates/autumn-harvest/src/dlq.rs`):
 
 ```rust
 pub async fn discard_dead_letters_batch(
@@ -186,7 +186,7 @@ request's statement list) are committed under
 ## Equivalence
 
 `discard_dead_letters_batch_matches_per_row_delete_loop`
-(`autumn-harvest-plugin/tests/dlq_bulk_discard_perf.rs`) covers two cases in
+(`crates/autumn-harvest-plugin/tests/dlq_bulk_discard_perf.rs`) covers two cases in
 one test:
 
 * **Every id exists.** 25 dead letters inserted, all 25 ids passed to
@@ -290,7 +290,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
   --ignored --exact zz_capture_dlq_bulk_discard_perf_evidence --nocapture
 ```
 
-To reproduce the "before" numbers, revert `autumn-harvest-plugin/src/api.rs`'s
+To reproduce the "before" numbers, revert `crates/autumn-harvest-plugin/src/api.rs`'s
 `bulk_discard_dead_letters_for_selector` to its pre-fix per-row loop (the new
 `dlq::discard_dead_letters_batch` can stay defined — it is simply unused by
 the reverted handler), run the capture with `PERF_LABEL=before`, then

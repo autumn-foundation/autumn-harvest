@@ -167,7 +167,7 @@ shard: it skips the staged `MIGRATING` target copy, and it counts the sealed
 | Replay is unchanged by the ledger | same file |
 | Usage rollup per workflow type and per tenant | same file |
 | Retention cascade and shard-move copy | same file |
-| Plugin merge and JSON fields | `autumn-harvest-plugin/src/usage.rs` unit tests |
+| Plugin merge and JSON fields | `crates/autumn-harvest-plugin/src/usage.rs` unit tests |
 | CLI table columns | `autumn-harvest-cli` usage tests |
-| Agent model turn records one call | `autumn-harvest-agent/tests/engine_activities.rs` |
+| Agent model turn records one call | `crates/autumn-harvest-agent/tests/engine_activities.rs` |
 | Security posture names the clear ledger fields | `llm_ledger.rs` docs guard |

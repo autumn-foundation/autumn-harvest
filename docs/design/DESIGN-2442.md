@@ -123,7 +123,7 @@ kernels.
 
 ## 6. Acceptance criteria
 
-The tests are in `autumn-harvest-agent/tests/answer_check.rs`.
+The tests are in `crates/autumn-harvest-agent/tests/answer_check.rs`.
 
 1. A valid first answer: one model call and one scorer call.
 2. An invalid answer, then a valid one: two model calls. The second request

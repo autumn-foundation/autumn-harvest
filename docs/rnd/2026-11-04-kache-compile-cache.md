@@ -109,7 +109,7 @@ each.
 |---|---|---|
 | Empty target, empty store | 124 s | 130 s |
 | Empty target, warm store, nothing changed | 70.5 s (rust-cache target) | 5.3 s |
-| Empty target, warm store, `autumn-harvest/src/lib.rs` edited | 71.3 s (rust-cache target) | 81.2 s |
+| Empty target, warm store, `crates/autumn-harvest/src/lib.rs` edited | 71.3 s (rust-cache target) | 81.2 s |
 
 An edit to the core crate misses for that crate and every test binary on top
 of it. kache then also hashes and stores each large output, so it costs a

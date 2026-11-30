@@ -690,7 +690,7 @@ pub proof fn theorem_a_cast_order_does_not_change_the_winner(
     }
 }
 
-// mirror: autumn-harvest-agent/src/sampling/vote.rs key_votes
+// mirror: crates/autumn-harvest-agent/src/sampling/vote.rs key_votes
 pub fn key_votes(votes: &[(u32, Option<u32>)], key: u32) -> (r: (u32, u32))
     requires
         votes@.len() <= u32::MAX,
@@ -729,7 +729,7 @@ pub fn key_votes(votes: &[(u32, Option<u32>)], key: u32) -> (r: (u32, u32))
     (count, first)
 }
 
-// mirror: autumn-harvest-agent/src/sampling/vote.rs pick_key
+// mirror: crates/autumn-harvest-agent/src/sampling/vote.rs pick_key
 pub fn pick_key(best: Option<(u32, u32, u32)>, next: (u32, u32, u32)) -> (r: Option<(u32, u32, u32)>)
     ensures
         r == spec_pick_key(best, next),
@@ -749,7 +749,7 @@ pub fn pick_key(best: Option<(u32, u32, u32)>, next: (u32, u32, u32)) -> (r: Opt
     }
 }
 
-// mirror: autumn-harvest-agent/src/sampling/vote.rs vote_winner
+// mirror: crates/autumn-harvest-agent/src/sampling/vote.rs vote_winner
 pub fn vote_winner(votes: &[(u32, Option<u32>)], keys: u32) -> (r: Option<(u32, u32, u32)>)
     requires
         votes@.len() <= u32::MAX,
@@ -772,7 +772,7 @@ pub fn vote_winner(votes: &[(u32, Option<u32>)], keys: u32) -> (r: Option<(u32, 
     best
 }
 
-// mirror: autumn-harvest-agent/src/sampling/vote.rs runner_up
+// mirror: crates/autumn-harvest-agent/src/sampling/vote.rs runner_up
 pub fn runner_up(votes: &[(u32, Option<u32>)], keys: u32, winner: u32) -> (r: u32)
     requires
         votes@.len() <= u32::MAX,
@@ -802,7 +802,7 @@ pub fn runner_up(votes: &[(u32, Option<u32>)], keys: u32, winner: u32) -> (r: u3
     second
 }
 
-// mirror: autumn-harvest-agent/src/sampling/vote.rs vote_settled
+// mirror: crates/autumn-harvest-agent/src/sampling/vote.rs vote_settled
 pub fn vote_settled(lead: u32, second: u32, left: u32) -> (r: bool)
     ensures
         r == (lead as int > second as int + left as int),

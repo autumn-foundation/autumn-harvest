@@ -183,7 +183,7 @@ pub fn point_at_checkout(cargo_toml: &str, repo: &str, autumn_web: Option<&str>)
     let mut text = cargo_toml.to_owned();
     for name in ["autumn-harvest", "autumn-harvest-plugin"] {
         let line = Regex::new(&format!(r#"(?m)^{} = "[^"\n]*""#, regex::escape(name)))?;
-        let path = format!("{name} = {{ path = \"{repo}/{name}\" }}");
+        let path = format!("{name} = {{ path = \"{repo}/crates/{name}\" }}");
         text = line.replace_all(&text, NoExpand(&path)).into_owned();
     }
     if let Some(requirement) = autumn_web {
@@ -194,7 +194,7 @@ pub fn point_at_checkout(cargo_toml: &str, repo: &str, autumn_web: Option<&str>)
     text.push_str("\n[patch.crates-io]\n");
     let _ = writeln!(
         text,
-        "autumn-harvest-macros = {{ path = \"{repo}/autumn-harvest-macros\" }}"
+        "autumn-harvest-macros = {{ path = \"{repo}/crates/autumn-harvest-macros\" }}"
     );
     Ok(text)
 }
@@ -327,7 +327,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
         let manifest = krate.join("Cargo.toml");
         let text =
             std::fs::read_to_string(&manifest).context("cannot read the pasted Cargo.toml")?;
-        let plugin = std::fs::read_to_string(repo.join("autumn-harvest-plugin/Cargo.toml"))
+        let plugin = std::fs::read_to_string(repo.join("crates/autumn-harvest-plugin/Cargo.toml"))
             .context("cannot read the checkout plugin manifest")?;
         let autumn_web = plain_requirement(&plugin, "autumn-web");
         let text = point_at_checkout(&text, &repo.display().to_string(), autumn_web.as_deref())?;
@@ -620,11 +620,11 @@ HarvestPlugin::new()
         assert_eq!(
             text,
             "[dependencies]\n\
-             autumn-harvest = { path = \"/repo/autumn-harvest\" }\n\
-             autumn-harvest-plugin = { path = \"/repo/autumn-harvest-plugin\" } # x\n\
+             autumn-harvest = { path = \"/repo/crates/autumn-harvest\" }\n\
+             autumn-harvest-plugin = { path = \"/repo/crates/autumn-harvest-plugin\" } # x\n\
              autumn-harvest-other = \"0.9\"\n\
              \n[patch.crates-io]\n\
-             autumn-harvest-macros = { path = \"/repo/autumn-harvest-macros\" }\n"
+             autumn-harvest-macros = { path = \"/repo/crates/autumn-harvest-macros\" }\n"
         );
     }
 

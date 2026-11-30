@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/pool.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/pool.rs`. See `docs/ledger/README.md`.
 
 ["with_engine_timeouts"]
 driver = "per_task"

@@ -112,7 +112,7 @@ not `HarvestSqlite`.
 
 - **Its own pool.** The plugin builds a Postgres pool from
   `harvest.database.url`. Each connection follows the DSN's `sslmode`, as
-  in [`pg_tls`](../autumn-harvest/src/pg_tls.rs). Those rules are stricter
+  in [`pg_tls`](../crates/autumn-harvest/src/pg_tls.rs). Those rules are stricter
   than in `autumn-web` and libpq: `sslmode=require` checks the certificate
   chain and the host name, and `sslrootcert` is not read. Point
   `SSL_CERT_FILE` at a private CA. The boot opens one connection and logs
@@ -946,7 +946,7 @@ thresholds and `harvest.outbox.claim_ttl_ms`.
 
 ## Tests
 
-`autumn-harvest-plugin/tests/sqlite_plugin.rs` boots a real app on a temp
+`crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` boots a real app on a temp
 directory, with no Postgres and no Docker:
 
 ```bash

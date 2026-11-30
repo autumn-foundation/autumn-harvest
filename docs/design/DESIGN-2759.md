@@ -2,7 +2,7 @@
 
 ## 1. Problem
 
-`set_aside` in `autumn-harvest-plugin/src/sqlite/replica.rs` moves the
+`set_aside` in `crates/autumn-harvest-plugin/src/sqlite/replica.rs` moves the
 `-wal`, `-shm` and `-journal` sidecars, then the main file. It ignores a
 failed sidecar move, and the main file moves anyway. The next open then
 creates an empty file at `path`, beside the old `-wal`. SQLite replays the

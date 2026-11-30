@@ -16,7 +16,7 @@
 //! The published `OpenAPI` document is generated from `docs/api-contract.json`.
 //! So anything missing there is missing from every generated client. This
 //! audit reads the router and the handlers in
-//! `autumn-harvest-plugin/src/api.rs` and compares them against the
+//! `crates/autumn-harvest-plugin/src/api.rs` and compares them against the
 //! contract.
 //!
 //! For check 1 it collects the `StatusCode::` values each handler can
@@ -751,7 +751,7 @@ fn main() -> Result<ExitCode> {
     // Python read each file with universal newlines, so a CRLF checkout
     // gives the same findings.
     let source = py::universal_newlines(crate::util::read_repo_file(
-        "autumn-harvest-plugin/src/api.rs",
+        "crates/autumn-harvest-plugin/src/api.rs",
     )?);
     let contract_text = crate::util::read_repo_file("docs/api-contract.json")?;
     let contract: Value =
@@ -938,7 +938,7 @@ mod tests {
     #[test]
     fn trusted_deserializers_exist() {
         let source = std::fs::read_to_string(
-            crate::util::repo_root().join("autumn-harvest/src/time/parse.rs"),
+            crate::util::repo_root().join("crates/autumn-harvest/src/time/parse.rs"),
         )
         .expect("read the parse module");
         let results = [

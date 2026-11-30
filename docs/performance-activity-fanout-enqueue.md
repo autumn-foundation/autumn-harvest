@@ -1,7 +1,7 @@
 # The `ScheduleActivity` fan-out enqueue N+1
 
 `persist_scheduled_activities` and `persist_mixed_suspension_batch`
-(`autumn-harvest/src/worker.rs`) both persist a decision's
+(`crates/autumn-harvest/src/worker.rs`) both persist a decision's
 `ScheduleActivity` commands with a `for` loop over `queue::enqueue`. Each
 loop turn is one single-row `INSERT INTO harvest_task_queue` statement. A
 workflow that fans out to `N` parallel activities in one suspension --
@@ -40,7 +40,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 |:--|:--|
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16.15 (Debian), default `shared_buffers`, `pg_stat_statements` preloaded |
-| Harness | `autumn-harvest/tests/integration/activity_enqueue_batch_perf.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/activity_enqueue_batch_perf.rs` |
 
 `HARVEST_TEST_DATABASE_URL` is an admin URL: a fresh, uniquely-named
 database is created and migrated per measurement, matching the convention
@@ -74,7 +74,7 @@ for params in &enqueued {
 let activity_task_ids = queue::enqueue_batch(conn, &enqueued).await?;
 ```
 
-`queue::enqueue_batch` (`autumn-harvest/src/queue.rs`): generates one
+`queue::enqueue_batch` (`crates/autumn-harvest/src/queue.rs`): generates one
 `Uuid` per row up front (so the returned id list needs no `RETURNING`
 order assumption), builds the identical `NewTaskQueueItem` rows
 `enqueue()` built, and inserts them with one
@@ -242,10 +242,10 @@ step is needed to reproduce either side.
 
 ## See also
 
-* `autumn-harvest/src/queue.rs` -- `enqueue()`, `enqueue_batch()`.
-* `autumn-harvest/src/worker.rs` -- both call sites
+* `crates/autumn-harvest/src/queue.rs` -- `enqueue()`, `enqueue_batch()`.
+* `crates/autumn-harvest/src/worker.rs` -- both call sites
   (`persist_scheduled_activities`, `persist_mixed_suspension_batch`).
-* `autumn-harvest/tests/integration/activity_enqueue_batch_perf.rs` -- the
+* `crates/autumn-harvest/tests/integration/activity_enqueue_batch_perf.rs` -- the
   harness and evidence-capture test.
 * `docs/perf-artifacts/activity-fanout-enqueue/` -- committed before/after
   `pg_stat_statements` sweep artifacts.

@@ -124,7 +124,7 @@ send `"jitter_secs": 0`.
 
 Replay determinism for jitter-derived timer durations is covered by
 `replay_jitter_timer_is_exact_and_deterministic` in
-`autumn-harvest/tests/integration/replayer_tests.rs`.
+`crates/autumn-harvest/tests/integration/replayer_tests.rs`.
 
 ## Benchmark success metric
 

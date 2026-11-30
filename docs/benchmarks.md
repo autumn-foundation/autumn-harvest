@@ -523,7 +523,7 @@ Issue #941 measures and publishes; it does not tune, and it gates nothing.
 * **No CI gate.** CI-gated end-to-end regression budgets are explicitly a
   follow-up, once these baselines have stabilised. No CI manifest row runs any
   scenario on this page, and
-  `autumn-harvest/tests/integration/benchmarks_docs.rs` fails the build if one
+  `crates/autumn-harvest/tests/integration/benchmarks_docs.rs` fails the build if one
   ever does.
 * **No engine change.** This slice adds no `WorkflowEvent` variant, no
   migration, and no behaviour or public-API change. Every number is taken from
@@ -556,9 +556,9 @@ To publish a fresh set:
 
 | | |
 |:--|:--|
-| Harness | `autumn-harvest/tests/integration/e2e_bench_support.rs` |
-| Runner | `autumn-harvest/benches/e2e_bench.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/e2e_bench_support.rs` |
+| Runner | `crates/autumn-harvest/benches/e2e_bench.rs` |
 | Topology | `benchmarks/docker-compose.yml` |
 | One command | `cargo xtask bench run` |
-| Docs guard | `autumn-harvest/tests/integration/benchmarks_docs.rs` |
+| Docs guard | `crates/autumn-harvest/tests/integration/benchmarks_docs.rs` |
 | Planning record | `docs/plans/2026-09-01-e2e-benchmark-suite.md` |

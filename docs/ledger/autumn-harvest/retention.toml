@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/retention.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/retention.rs`. See `docs/ledger/README.md`.
 
 ["delete_candidate_execution"]
 driver = "per_tick"

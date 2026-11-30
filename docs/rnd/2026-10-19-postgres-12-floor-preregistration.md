@@ -11,7 +11,7 @@ as its "cheapest evidence to gather first".
 ## 🎯 Question
 
 README "Requirements" claims Postgres 12+. CI runs PG 16 only. At the schema
-layer, do all migrations in `autumn-harvest/migrations` (139 directories at
+layer, do all migrations in `crates/autumn-harvest/migrations` (139 directories at
 registration, `trunk-dev` `0351e0d`) apply without error, in version order, on
 a fresh PG 12 and a fresh PG 14 database, and produce the same set of tables,
 indexes and triggers as PG 16?

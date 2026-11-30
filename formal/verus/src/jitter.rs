@@ -9,7 +9,7 @@ use vstd::prelude::*;
 
 verus! {
 
-// mirror: autumn-harvest/src/policy.rs uniform_inclusive
+// mirror: crates/autumn-harvest/src/policy.rs uniform_inclusive
 pub fn uniform_inclusive(seed: u64, lo: u64, hi: u64) -> (r: u64)
     ensures
         lo <= hi ==> lo <= r && r <= hi,
@@ -23,7 +23,7 @@ pub fn uniform_inclusive(seed: u64, lo: u64, hi: u64) -> (r: u64)
     lo.wrapping_add(offset)
 }
 
-// mirror: autumn-harvest/src/policy.rs full_jitter_nanos
+// mirror: crates/autumn-harvest/src/policy.rs full_jitter_nanos
 pub fn full_jitter_nanos(hi: u64, seed: u64) -> (r: u64)
     ensures
         r <= hi,
@@ -31,7 +31,7 @@ pub fn full_jitter_nanos(hi: u64, seed: u64) -> (r: u64)
     uniform_inclusive(seed, 0, hi)
 }
 
-// mirror: autumn-harvest/src/policy.rs equal_jitter_nanos
+// mirror: crates/autumn-harvest/src/policy.rs equal_jitter_nanos
 pub fn equal_jitter_nanos(hi: u64, seed: u64) -> (r: u64)
     ensures
         hi / 2 <= r && r <= hi,

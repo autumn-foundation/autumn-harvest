@@ -2,7 +2,7 @@
 //! `docs/audits/vantage-dashboard-contrast.py`.
 //!
 //! This is the WCAG 1.4.3 contrast audit for the shared stylesheet of the
-//! Vantage dashboard (`STYLE` in `autumn-harvest-plugin/src/ui.rs`).
+//! Vantage dashboard (`STYLE` in `crates/autumn-harvest-plugin/src/ui.rs`).
 //!
 //! The audit is deterministic and reproducible on any checkout. It needs no
 //! server, no browser and no network access. It extracts each CSS rule from

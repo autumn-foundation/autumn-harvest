@@ -7,7 +7,7 @@
 // a backlog spread round-robin across 4 queues, and a claim-only draw split
 // exactly across claimers. The draw never exceeds a fifth of the seeded backlog.
 // The scenario constants and helpers are ported by value from
-// `autumn-harvest/tests/integration/claim_bench_support.rs`
+// `crates/autumn-harvest/tests/integration/claim_bench_support.rs`
 // (`measured_claims_for`, `claims_for_claimer`, `measured_window`). They are not
 // re-derived from the docs prose, so this apparatus measures the same shape as
 // the table in docs/performance.md. See
@@ -126,7 +126,7 @@ async fn arrive_at_start_gate(gate: &Barrier, deadline: Instant) -> Instant {
 ///
 /// `RedisTaskQueue::claim_inner` checks the given queue list *in order*. It
 /// returns as soon as the first queue yields an entry
-/// (`autumn-harvest-redis/src/redis_queue.rs:416-464`). It does not select
+/// (`crates/autumn-harvest-redis/src/redis_queue.rs:416-464`). It does not select
 /// globally across queues the way the Postgres `queue_name = ANY($2)` does.
 /// With the same fixed `[q0, q1, q2, q3]` order on every call, every claim in
 /// the registered cell comes from `q0` alone. `q0` holds far more than the

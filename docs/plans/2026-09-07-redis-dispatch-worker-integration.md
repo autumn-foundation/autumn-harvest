@@ -153,7 +153,7 @@ duplicates work.
 | Package | Files | Tests first |
 |---------|-------|-------------|
 | Core seam | `dispatch.rs`, `queue.rs` (`claim_task_by_id_on_shard`, probe, reconcile query), `notify.rs`, `execution.rs`, `worker.rs`, `builder.rs` | unit tests for buffering and backoff; DB tests with `MemoryDispatch` |
-| Redis implementation | `autumn-harvest-redis/src/dispatch.rs`, `redis_queue.rs` | Redis tests for dedupe, reschedule, batch read, release, recovery; end-to-end and process-kill tests |
+| Redis implementation | `crates/autumn-harvest-redis/src/dispatch.rs`, `redis_queue.rs` | Redis tests for dedupe, reschedule, batch read, release, recovery; end-to-end and process-kill tests |
 | Operator wiring | plugin `config.rs`, `runner.rs`, plugin feature `redis`, CI steps, docs | config parse and validation tests |
 | Assay #8 | `docs/rnd/...-preregistration.md`, `docs/assays/0006-*.md`, apparatus | pre-registration commit first |
 

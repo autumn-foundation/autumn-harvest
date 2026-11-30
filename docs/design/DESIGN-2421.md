@@ -132,7 +132,7 @@ The operator guide is [`docs/operations/claim-slots.md`](../operations/claim-slo
 
 ## 3. Test plan
 
-Each test is in `autumn-harvest/tests/integration/claim_slot_tests.rs`. Each
+Each test is in `crates/autumn-harvest/tests/integration/claim_slot_tests.rs`. Each
 test owns its database, so tests do not share slots. The red column is the
 run against the config field with no slot code.
 

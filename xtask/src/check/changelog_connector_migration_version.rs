@@ -9,7 +9,7 @@
 //! "the plugin-owned `harvest_connector_dead_letters` table (migration
 //! `20260719000000`)". That version was wrong. It belongs to a core
 //! migration that already shipped,
-//! `autumn-harvest/migrations/20260719000000_harvest_workflow_logs` (issue
+//! `crates/autumn-harvest/migrations/20260719000000_harvest_workflow_logs` (issue
 //! #790). The same `CHANGELOG.md` section cites it correctly two entries
 //! below.
 //!
@@ -35,7 +35,7 @@ use smop::prelude::*;
 use super::support::{self, Report};
 use crate::util;
 
-const MIGRATIONS: &str = "autumn-harvest-plugin/migrations/harvest";
+const MIGRATIONS: &str = "crates/autumn-harvest-plugin/migrations/harvest";
 
 /// Arguments of `cargo xtask check changelog-connector-migration-version`.
 #[derive(Debug, Clone, Copy, Args)]
@@ -92,7 +92,7 @@ fn evaluate(root: &Path) -> Result<Report> {
     let mut report = Report::new();
     let Some(name) = dead_letter_dir(root) else {
         report.err("Could not find a harvest_connector_dead_letters migration directory");
-        report.fail("under autumn-harvest-plugin/migrations/harvest/.");
+        report.fail("under crates/autumn-harvest-plugin/migrations/harvest/.");
         return Ok(report);
     };
     let actual_dir = format!("{MIGRATIONS}/{name}");
@@ -165,7 +165,7 @@ mod tests {
                 .starts_with("CHANGELOG.md cites migration `20260719000000` for\n")
         );
         assert!(report.stderr().contains(
-            "is autumn-harvest-plugin/migrations/harvest/20260719900000_harvest_connector_dead_letters (version 20260719900000)."
+            "is crates/autumn-harvest-plugin/migrations/harvest/20260719900000_harvest_connector_dead_letters (version 20260719900000)."
         ));
     }
 

@@ -2,7 +2,7 @@
 -- baseline-queue-count-preregistration.md, lines 38-48): this assay's
 -- verdict is graded against this file's result, not against
 -- single_queue_any_diagnostic.sql's. Scalar equality is not itself a
--- production code path (autumn-harvest/src/queue.rs:641 always binds
+-- production code path (crates/autumn-harvest/src/queue.rs:641 always binds
 -- queue_name = ANY($2), even for one queue) -- that gap is exactly what
 -- single_queue_any_diagnostic.sql and ledger #7 exist to test separately;
 -- see ledger #6's own report for why that question was spun into its own

@@ -54,7 +54,7 @@ would write, so it replays unchanged on the core `WorkflowReplayer`.
 - You run a **single server** (one writer process, one database file).
 - You want a full runtime in **tests and demos** with zero setup (in-memory).
 
-**Reach for the Postgres core ([`autumn-harvest`](../autumn-harvest)) instead
+**Reach for the Postgres core ([`autumn-harvest`](../crates/autumn-harvest)) instead
 when** you need distributed / multi-worker execution, multi-server crash
 recovery, high throughput, `LISTEN`/`NOTIFY` push wake-ups, DAGs, the full
 management API, worker sessions, or sharding. `HarvestPlugin` serves the core
@@ -392,7 +392,7 @@ build makes large poll frames, so that thread needs room. The Windows main
 thread has 1 MiB, and a durable agent op could overflow it.
 
 The engine builds its large child futures on the heap, with
-[`autumn_harvest::frame::boxed`](../autumn-harvest/src/frame.rs). The
+[`autumn_harvest::frame::boxed`](../crates/autumn-harvest/src/frame.rs). The
 `stack_budget` test of `autumn-harvest-agent` runs each agent workflow on a
 small fixed stack in Linux, macOS and Windows CI.
 
@@ -1250,7 +1250,7 @@ to be idempotent.** `ctx.idempotency_key()` is stable across these re-runs. A
 body that checkpoints with `ctx.heartbeat(..)` resumes from the last stored
 payload through `ctx.heartbeat_details()`.
 
-The [`examples/durability.rs`](../autumn-harvest-sqlite/examples/durability.rs)
+The [`examples/durability.rs`](../crates/autumn-harvest-sqlite/examples/durability.rs)
 example proves resume-vs-restart with side-effect counters: it runs a workflow to
 a signal block, **drops the runtime**, reopens the same file, delivers the signal,
 and finishes — showing the reserve body ran exactly once (session 1; replayed
@@ -1422,13 +1422,13 @@ The `autumn-harvest-conformance` crate runs one corpus of workflows on both
 backends. Each scenario must give the same outcome and a replay-equivalent
 history. Each primitive that this backend rejects must fail loudly, by name.
 A guard fails when a command that this backend accepts has no scenario. See
-[`autumn-harvest-conformance/README.md`](../autumn-harvest-conformance/README.md).
+[`crates/autumn-harvest-conformance/README.md`](../crates/autumn-harvest-conformance/README.md).
 
 ---
 
 ## 13. Runnable examples
 
-- **[`examples/quickstart.rs`](../autumn-harvest-sqlite/examples/quickstart.rs)**
+- **[`examples/quickstart.rs`](../crates/autumn-harvest-sqlite/examples/quickstart.rs)**
   — a complete order-processing workflow: open in-memory → register a workflow +
   two activities → start → `run_until_idle` → print the terminal outcome.
 
@@ -1436,7 +1436,7 @@ A guard fails when a command that this backend accepts has no scenario. See
   cargo run -p autumn-harvest-sqlite --example quickstart
   ```
 
-- **[`examples/durability.rs`](../autumn-harvest-sqlite/examples/durability.rs)**
+- **[`examples/durability.rs`](../crates/autumn-harvest-sqlite/examples/durability.rs)**
   — crash recovery: drive to a signal block, drop the runtime, reopen the same
   file, deliver the signal, resume to completion — proving the run *resumed* (via
   replay) rather than *restarted*.

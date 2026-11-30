@@ -47,7 +47,7 @@ on:
       - rust-toolchain.toml
       - Cargo.lock
       - "**/Cargo.toml"
-      - autumn-harvest-plugin/migrations/harvest/**
+      - crates/autumn-harvest-plugin/migrations/harvest/**
 
 # Read-only by default. Each job that needs more asks for it.
 permissions:
@@ -205,10 +205,10 @@ jobs:
       - name: Write the CycloneDX SBOM
         run: |
           set -euo pipefail
-          cargo cyclonedx --manifest-path autumn-harvest-cli/Cargo.toml \
+          cargo cyclonedx --manifest-path crates/autumn-harvest-cli/Cargo.toml \
             --format json --spec-version 1.5 --target "$TARGET" \
             --override-filename "${NAME}.cdx"
-          mv "autumn-harvest-cli/${NAME}.cdx.json" dist/
+          mv "crates/autumn-harvest-cli/${NAME}.cdx.json" dist/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-${{ matrix.target }}

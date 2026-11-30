@@ -111,7 +111,7 @@ pub struct Answered; // id "answered"
 
 ## 6. Acceptance criteria and their tests
 
-All tests are in `autumn-harvest-agent/tests/sweep_tool.rs`, except where
+All tests are in `crates/autumn-harvest-agent/tests/sweep_tool.rs`, except where
 noted.
 
 | Criterion | Test |

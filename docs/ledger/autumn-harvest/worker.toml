@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/worker.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/worker.rs`. See `docs/ledger/README.md`.
 
 ["AbandonedDispatchPlan::resolve"]
 driver = "per_task"

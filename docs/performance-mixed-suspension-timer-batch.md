@@ -2,7 +2,7 @@
 
 A workflow that arms `N` durable timers in one suspension, for example
 `ctx.race()` over `N` `.timer(..)` branches, reaches
-`persist_mixed_suspension_batch` (`autumn-harvest/src/worker.rs`). That path,
+`persist_mixed_suspension_batch` (`crates/autumn-harvest/src/worker.rs`). That path,
 and the history-cap preflight `suspended_command_event_count` in front of it,
 resolved each `StartTimer` with its own `SELECT ... FROM harvest_timers WHERE
 workflow_exec_id = $1 AND timer_id = $2 AND NOT fired LIMIT 1`. The persist
@@ -36,7 +36,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 | | |
 |:--|:--|
 | Postgres | 16.14, `pg_stat_statements` preloaded, default `shared_buffers` |
-| Harness | `autumn-harvest/tests/integration/mixed_suspension_timer_batch_perf.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/mixed_suspension_timer_batch_perf.rs` |
 | Fixture | 20,000 executions, about 110,000 `harvest_timers` rows, 5% still pending, timers per execution skewed 1 to 10 |
 | Artifacts | `docs/perf-artifacts/mixed-suspension-timer-batch/` (`baseline-*`, `after-*`) |
 

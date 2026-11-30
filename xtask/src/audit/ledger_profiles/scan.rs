@@ -896,8 +896,9 @@ fn skip_char_literal(source: &str, i: usize) -> usize {
 
 /// Maps a source path to its catalog file.
 ///
-/// `autumn-harvest/src/dst/mod.rs` maps to `docs/ledger/autumn-harvest/dst/mod.toml`.
+/// `crates/autumn-harvest/src/dst/mod.rs` maps to `docs/ledger/autumn-harvest/dst/mod.toml`.
 pub fn catalog_path(source_path: &str) -> String {
+    let source_path = source_path.strip_prefix("crates/").unwrap_or(source_path);
     let (krate, rest) = source_path.split_once("/src/").unwrap_or((source_path, ""));
     let mut path = PathBuf::from(CATALOG);
     path.push(krate);
@@ -956,7 +957,7 @@ mod tests {
     #[test]
     fn catalog_path_maps_under_the_crate() {
         assert_eq!(
-            catalog_path("autumn-harvest/src/dst/mod.rs"),
+            catalog_path("crates/autumn-harvest/src/dst/mod.rs"),
             "docs/ledger/autumn-harvest/dst/mod.toml"
         );
         assert_eq!(catalog_path("c/src/queue.rs"), "docs/ledger/c/queue.toml");

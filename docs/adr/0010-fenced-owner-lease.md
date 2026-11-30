@@ -28,7 +28,7 @@ models check it:
   [`formal-methods.md`](../testing/formal-methods.md).
 - `autumn_harvest::dst::owner`, a seeded simulator. See
   [`simulation.md`](../testing/simulation.md).
-- `autumn-harvest/tests/stateright/owner_lease.rs`, with Stateright. See
+- `crates/autumn-harvest/tests/stateright/owner_lease.rs`, with Stateright. See
   [`stateright.md`](../testing/stateright.md).
 
 All three run four nemeses:

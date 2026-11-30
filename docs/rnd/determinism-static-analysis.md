@@ -21,7 +21,7 @@
 **Two toolchains, and the difference between them is itself a result.** The
 checked-in golden MIR fixtures were generated on
 `rustc 1.94.1 (e408947bf 2026-03-25)`, recorded verbatim in
-`autumn-harvest-verify/tests/fixtures/RUSTC_VERSION.txt`, and the parser was
+`crates/autumn-harvest-verify/tests/fixtures/RUSTC_VERSION.txt`, and the parser was
 validated against it. Every *live* number below — the corpus run, the examples
 run, the timings — was measured on the current stable,
 `rustc 1.98.0 (88d9e12ae 2026-08-18)` (`rustc -V`), which is what CI's
@@ -34,11 +34,11 @@ parser result.
 The structural facts in this document are not hand-maintained trivia. The
 boundary table is re-derived from `autumn_harvest_verify::BoundaryKind::ALL` on
 every CI run by a **bidirectional** pair of guards —
-`autumn-harvest/tests/integration/determinism_static_analysis_docs.rs` (no row
-invented) and `autumn-harvest-verify/tests/docs_boundaries.rs` (no boundary
+`crates/autumn-harvest/tests/integration/determinism_static_analysis_docs.rs` (no row
+invented) and `crates/autumn-harvest-verify/tests/docs_boundaries.rs` (no boundary
 undocumented) — the rule-subsumption matrix is checked for all 22 syntactic rule
 IDs, and every metric row must cite a test that exists in
-`autumn-harvest-verify/tests/`. What the guards deliberately do **not** freeze is
+`crates/autumn-harvest-verify/tests/`. What the guards deliberately do **not** freeze is
 stated in their module docs and repeated here: the judgements — the go/no-go
 reasoning, the cost estimates, the scope recommendation. Those are argument, not
 fact, and a guard that froze them would stop this document being revisable.
@@ -142,7 +142,7 @@ isolated behind one module so that swapping it does not touch the taint engine.
 
 ## Taint model
 
-The model lives in `autumn-harvest-verify/harvest-verify.model.toml` — data, not
+The model lives in `crates/autumn-harvest-verify/harvest-verify.model.toml` — data, not
 `match` arms, because AC4 requires the sanctioned set to be extensible without a
 tool release. The file carries a `version` string that is printed with every
 verdict, so an output can always be traced to the rules that produced it.
@@ -206,12 +206,12 @@ hash-ordered iterator.
 
 All **160** public methods of `impl WorkflowContext` are classified, not merely
 the **70** distinct ones this repo's examples happen to call
-(`grep -oh 'ctx\.[a-z_0-9]*' autumn-harvest/examples/*.rs | sort -u | wc -l`):
+(`grep -oh 'ctx\.[a-z_0-9]*' crates/autumn-harvest/examples/*.rs | sort -u | wc -l`):
 an unmodelled ctx method yields
 `unknown("unmodeled-ctx-method: …")`, so leaving the tail unclassified would make
 every workflow that touches one un-verifiable.
 `model_coverage::every_pub_method_on_workflow_context_is_classified` re-derives
-the method list from `autumn-harvest/src/context.rs` with `syn` and fails if any
+the method list from `crates/autumn-harvest/src/context.rs` with `syn` and fails if any
 is missing, so the model cannot silently fall behind a still-growing context.
 Every row count above is `grep -c '^\[\[<table>\]\]' harvest-verify.model.toml`.
 
@@ -219,7 +219,7 @@ Every row count above is `grep -c '^\[\[<table>\]\]' harvest-verify.model.toml`.
 `model_rowfire::every_model_row_either_fires_on_the_corpus_or_is_recorded_as_unfired`
 classifies every call site and declared type in the corpus MIR plus the
 checked-in fixtures against every model row, and compares the unfired set to the
-checked-in `autumn-harvest-verify/tests/model_unfired_rows.txt` (**245 keys**
+checked-in `crates/autumn-harvest-verify/tests/model_unfired_rows.txt` (**245 keys**
 under a 17-line explanatory header). Removing a line is free — that is a row gaining
 coverage; **adding** one requires a comment saying why the row cannot fire here.
 Over 13 `.mir` documents at the audited revision the test prints:
@@ -255,7 +255,7 @@ early under `is_replaying()` / `replay_suppresses_side_effects()` and their
 command never participates in matching: `set_current_details`,
 `publish_progress`, `upsert_search_attrs`, `log_info`, `log_warn`, `log_error`.
 Those six alone account for **26** of the **275** `ctx.` call sites in this
-repo's examples (`grep -o 'ctx\.' autumn-harvest/examples/*.rs | wc -l`).
+repo's examples (`grep -o 'ctx\.' crates/autumn-harvest/examples/*.rs | wc -l`).
 Mis-filing them as sinks would put a tainted argument into a "sink" on a large
 share of the corpus and exhaust the entire 10% allowlist budget on its own.
 
@@ -501,7 +501,7 @@ respectively — even though no corpus case currently pins them. `fixpoint-exhau
 and `unresolved-callback` were added by issue #1296's Codex-review follow-up
 (rounds 6 and 7 on PR #1294) and are likewise unpinned by the corpus — both need
 a generated pathological body, which is what their own unit tests in
-`autumn-harvest-verify/tests/analysis_fixtures.rs` supply instead.
+`crates/autumn-harvest-verify/tests/analysis_fixtures.rs` supply instead.
 
 Four of the fourteen are pinned by corpus workflows asserted to come back
 `unknown` and never `proven-deterministic` — `wf_dyn_unknown_impl`
@@ -563,7 +563,7 @@ approximate, and a reader who quotes a verdict needs them.
   repo that residue is seven rows (`format`, `must_use`, `to_value`,
   `from_value`, `display`, `debug`, `task_duration`), each verified against the
   real callee text and declared types in a dump. The reasoning is recorded at
-  `Analyzer::is_trusted_bodyless` in `autumn-harvest-verify/src/analysis/summary.rs`.
+  `Analyzer::is_trusted_bodyless` in `crates/autumn-harvest-verify/src/analysis/summary.rs`.
 - **Two names that print the same are kept apart, and unified when they cannot
   be.** rustc 1.94-1.98 print a `static` item header, its `allocN (static: ..)`
   footer and an impl body path with the module they sit in (`static b::COUNTER`,
@@ -666,7 +666,7 @@ fixed, not only the list that was.
 ## Seeded corpus
 
 The corpus is five workspace member crates under
-`autumn-harvest-verify/corpus/`: `seeded`, `clean`, `boundary`, plus `helpers`
+`crates/autumn-harvest-verify/corpus/`: `seeded`, `clean`, `boundary`, plus `helpers`
 (one crate deep) and `helpers-deep` (two crates deep) so the transitivity
 requirement is a real crate boundary rather than a module in the same file.
 `corpus/expectations.toml` is the oracle — 46 rows, one per `#[workflow]` fn,
@@ -1070,7 +1070,7 @@ workflow = "my_crate::billing::reconcile_invoices"
 justification = "Reads a process-wide feature-flag cache through a helper; the flag is pinned per deploy and the run is covered by replay fixture fixtures/reconcile-2026-08.json. Tracked in #1234."
 ```
 
-The rules, each with a test in `autumn-harvest-verify/tests/allowlist.rs`:
+The rules, each with a test in `crates/autumn-harvest-verify/tests/allowlist.rs`:
 
 - **A blank or whitespace-only `justification` is a hard error**, not a warning —
   an escape hatch without a justification is an off switch. This mirrors the
@@ -1110,10 +1110,10 @@ worker.
 - **Append-only history is untouched by construction** — the tool has no database
   handle and no write path.
 
-The evidence is the PR diffstat: `autumn-harvest/src/`,
-`autumn-harvest-macros/src/` and `autumn-harvest/migrations/` are unchanged. The
+The evidence is the PR diffstat: `crates/autumn-harvest/src/`,
+`crates/autumn-harvest-macros/src/` and `crates/autumn-harvest/migrations/` are unchanged. The
 **only** addition to the core crate is this report's guard test
-(`autumn-harvest/tests/integration/determinism_static_analysis_docs.rs`) and its
+(`crates/autumn-harvest/tests/integration/determinism_static_analysis_docs.rs`) and its
 `mod` line, which is documentation infrastructure and compiles into no shipped
 artifact.
 
@@ -1138,7 +1138,7 @@ on the `changes` filter exactly like `test`, both draft-skipped:
 
 Both gate runs are wrapped in `time`, so their wall clocks land in the job logs
 rather than in a claim. Their steps are asserted by
-`autumn-harvest-verify/tests/ci_wiring.rs`, so deleting one cannot leave a green,
+`crates/autumn-harvest-verify/tests/ci_wiring.rs`, so deleting one cannot leave a green,
 silent build — the same idiom as `guards_run_on_docs_only_changes`.
 
 One correction to an earlier draft of this section, so the log is not read as

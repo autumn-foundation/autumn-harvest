@@ -15,7 +15,7 @@ tenant cap calls `ActivityContext::check_llm_budget`. That check calls
 Each completed step writes one `harvest_llm_ledger` row.
 
 The harness is
-`autumn-harvest/tests/integration/llm_spend_tenant_window_perf.rs`. Its
+`crates/autumn-harvest/tests/integration/llm_spend_tenant_window_perf.rs`. Its
 capture test seeds a fresh database with a production-shaped fixture:
 
 | Item | Value |

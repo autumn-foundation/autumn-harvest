@@ -5,7 +5,7 @@
 //! database must supersede it, and a failed one must keep it.
 //!
 //! The copies below prove `resolve_target` and `replaced` in
-//! `autumn-harvest-plugin/src/sqlite/replica.rs` for every input. The spec
+//! `crates/autumn-harvest-plugin/src/sqlite/replica.rs` for every input. The spec
 //! below models the target file under any sequence of restores, deletes and
 //! opens. An identity is a `nat`. A new database file gets any identity
 //! other than the current one, so an old identity can come back. Each open
@@ -75,7 +75,7 @@ pub open spec fn spec_resolve<T>(held: Held<T>) -> Resolution<T> {
     }
 }
 
-// mirror: autumn-harvest-plugin/src/sqlite/replica.rs resolve_target
+// mirror: crates/autumn-harvest-plugin/src/sqlite/replica.rs resolve_target
 pub fn resolve_target<T>(held: Held<T>) -> (r: Resolution<T>)
     ensures
         r == spec_resolve(held),
@@ -111,7 +111,7 @@ pub open spec fn spec_replaced<T>(resolution: Resolution<T>, moved: bool) -> boo
     !(resolution is Nothing) || moved
 }
 
-// mirror: autumn-harvest-plugin/src/sqlite/replica.rs replaced
+// mirror: crates/autumn-harvest-plugin/src/sqlite/replica.rs replaced
 pub fn replaced<T>(resolution: &Resolution<T>, moved: bool) -> (r: bool)
     ensures
         r == spec_replaced(*resolution, moved),

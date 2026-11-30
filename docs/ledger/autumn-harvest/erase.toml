@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/erase.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/erase.rs`. See `docs/ledger/README.md`.
 
 ["db::collect_child_ids"]
 driver = "per_request"

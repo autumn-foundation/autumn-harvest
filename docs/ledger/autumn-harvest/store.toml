@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/store.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/store.rs`. See `docs/ledger/README.md`.
 
 ["admit_update_event_with_codecs"]
 driver = "per_request"

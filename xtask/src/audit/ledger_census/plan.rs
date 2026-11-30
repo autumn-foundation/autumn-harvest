@@ -385,7 +385,7 @@ pub fn set_plan_field(text: &str, key: &str, page: &str) -> Result<String> {
 
 /// Maps a catalog file to its source file.
 ///
-/// `docs/ledger/autumn-harvest/queue.toml` maps to `autumn-harvest/src/queue.rs`.
+/// `docs/ledger/autumn-harvest/queue.toml` maps to `crates/autumn-harvest/src/queue.rs`.
 pub fn source_of(catalog: &str) -> Result<String> {
     let rel = Path::new(catalog)
         .strip_prefix(CATALOG)
@@ -403,7 +403,7 @@ pub fn source_of(catalog: &str) -> Result<String> {
         "{catalog} names no source file under {krate}"
     );
     Ok(format!(
-        "{krate}/src/{}",
+        "crates/{krate}/src/{}",
         rest.with_extension("rs").to_string_lossy()
     ))
 }
@@ -470,7 +470,7 @@ pub fn write_index(root: &Path) -> Result<()> {
         }
     }
     // A `Path` sorts by components, as Python's `sorted(Path)` does.
-    // So `autumn-harvest/` sorts before `autumn-harvest-plugin/`.
+    // So `crates/autumn-harvest/` sorts before `crates/autumn-harvest-plugin/`.
     pages.sort();
     let mut lines = vec![
         "# Ledger plans (issue #2366)".to_string(),

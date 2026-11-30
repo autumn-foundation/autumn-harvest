@@ -49,7 +49,7 @@ high, horizontally scaled" row `docs/sqlite-backend.md` carries today.
 ### Shape
 
 One workload, ported **by value** from
-`autumn-harvest/tests/integration/e2e_bench_support.rs` rather than
+`crates/autumn-harvest/tests/integration/e2e_bench_support.rs` rather than
 approximated — ledger #2's failure mode was an apparatus that plausibly
 resembled the control's shape and did not match it:
 

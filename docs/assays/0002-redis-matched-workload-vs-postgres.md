@@ -51,7 +51,7 @@ backlog — does `RedisTaskQueue::claim` sustain claims/sec at least 10x
 ≥290 claims/s?**
 
 **Decision this feeds:** whether the Redis-adapter worker-integration
-follow-up (the transactional-boundary refactor `autumn-harvest-redis/src/lib.rs`
+follow-up (the transactional-boundary refactor `crates/autumn-harvest-redis/src/lib.rs`
 names as a prerequisite, and which ledger #1 found is entirely unbuilt) is
 worth prioritizing on the near-term roadmap, versus staying deferred behind
 other backlog items. A decisive, matched-workload multiplier is evidence
@@ -126,7 +126,7 @@ adapter backlog — same decider as ledger #1.
 - `docs/assays/0001-redis-adapter-throughput-ceiling.md` — the founding assay;
   measured the adapter's standalone ceiling, could not produce a matched
   comparison, and named this exact re-charter.
-- `autumn-harvest/tests/integration/claim_bench_support.rs` — read directly
+- `crates/autumn-harvest/tests/integration/claim_bench_support.rs` — read directly
   for this assay: `headline_scenario()` (backlog 10,000 / claimers 8 / queues
   4 / `ClaimGate::Baseline`), `measured_claims_for` (bounded-fraction draw,
   capped at 800), `claims_for_claimer` (exact per-claimer split),
@@ -135,7 +135,7 @@ adapter backlog — same decider as ledger #1.
 - `docs/performance.md`'s "Claim latency vs backlog depth" table — the
   control, and the exact table this assay's registered cell is matched
   against.
-- `autumn-harvest-redis/src/lib.rs`, `redis_queue.rs`, `envelope.rs` — the
+- `crates/autumn-harvest-redis/src/lib.rs`, `redis_queue.rs`, `envelope.rs` — the
   adapter's public API (`RedisTaskQueue::connect`, `claim(&[String], &str)`,
   `EnqueueParams`); confirms `claim` already accepts a queue-name slice, so
   polling across 4 queues from one claimer needs no new capability.
@@ -153,7 +153,7 @@ real `autumn-harvest-redis` crate. Zero lines of `autumn-harvest-redis` or
 `autumn-harvest` were touched.
 
 Four functions are ported **by value** from
-`autumn-harvest/tests/integration/claim_bench_support.rs` (copied and
+`crates/autumn-harvest/tests/integration/claim_bench_support.rs` (copied and
 credited in a code comment, not re-derived from `docs/performance.md`'s
 prose): `measured_claims_for` (`min(800, backlog / 5)`, floored at 1),
 `claims_for_claimer` (exact split, remainder to the first N claimers),
@@ -186,7 +186,7 @@ warmup call too. `claims_per_sec = total_claimed / wall_secs`.
 > commit).** **P1 — the four queues were not actually being sampled.**
 > `RedisTaskQueue::claim_inner` checks the queue list it's given *in order*
 > and returns as soon as the first queue yields an entry
-> (`autumn-harvest-redis/src/redis_queue.rs:416-464`). The apparatus's first
+> (`crates/autumn-harvest-redis/src/redis_queue.rs:416-464`). The apparatus's first
 > version passed the same fixed `[q0, q1, q2, q3]` order to every claimer on
 > every call; since `q0` alone holds 2,500 entries at the registered cell —
 > far more than the 800-op measured budget — **every measured claim came

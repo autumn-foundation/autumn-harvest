@@ -120,7 +120,7 @@ stays failed on its file.
 
 ## 7. Acceptance criteria and their tests
 
-The tests are in `autumn-harvest-agent/tests/recall.rs`.
+The tests are in `crates/autumn-harvest-agent/tests/recall.rs`.
 
 | Criterion | Test |
 |---|---|

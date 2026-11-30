@@ -293,7 +293,7 @@ input can still print plaintext.
 
 The library gives `UpgradeCheck` and `upgrade_check::run_command`. The
 operator adds one binary to the candidate build. The example
-`autumn-harvest/examples/upgrade_check.rs` shows it.
+`crates/autumn-harvest/examples/upgrade_check.rs` shows it.
 
 ```console
 $ my-worker-upgrade-check \

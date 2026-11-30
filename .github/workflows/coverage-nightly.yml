@@ -23,7 +23,7 @@
 # runs the self-test of `cargo xtask ci coverage` on each PR. A floor-raise PR can start
 # a run by hand.
 #
-# `autumn-harvest/tests/integration/coverage_nightly_wiring.rs` guards this
+# `crates/autumn-harvest/tests/integration/coverage_nightly_wiring.rs` guards this
 # file. `docs/testing/coverage.md` tells how to read the report and how to
 # raise a floor.
 name: Coverage nightly

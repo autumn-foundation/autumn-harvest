@@ -2,7 +2,7 @@
 
 🎯 **Workload.** The worker's timeout loop calls
 `event_batch::fire_due_event_batches_on_conn_shard`
-(`autumn-harvest/src/event_batch.rs`) on each tick. Without a sharded pool,
+(`crates/autumn-harvest/src/event_batch.rs`) on each tick. Without a sharded pool,
 it calls `fire_due_on_conn` once. That function fires one due batch per
 transaction, so that one bad row cannot hold up a healthy one. Each
 transaction reads the next due row:
@@ -31,7 +31,7 @@ due rows pile up when a tick is late: after a worker restart, a slow shard,
 or a burst of keys that open together.
 
 The harness is
-`autumn-harvest/tests/integration/event_batch_fire_scan_perf.rs`. It seeds
+`crates/autumn-harvest/tests/integration/event_batch_fire_scan_perf.rs`. It seeds
 open batches at 1,000, 10,000 and 100,000 rows:
 
 - 20 batched workflow types with a cubic skew.

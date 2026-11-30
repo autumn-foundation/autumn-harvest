@@ -69,7 +69,7 @@ verdict.
 ## 🔍 Diagnosis
 
 Test-vs-product verdict, confirmed independently: **product**, not test.
-`read_across_queues` (`autumn-harvest-redis/src/dispatch.rs:772`) divides
+`read_across_queues` (`crates/autumn-harvest-redis/src/dispatch.rs:772`) divides
 its remaining wait budget by the queues left in the current lap to give
 each queue a fair blocking slice, recomputed every iteration. No slice
 accounts for the Redis round-trip time itself. Over a 20-queue lap the
@@ -174,7 +174,7 @@ done   # -> 6/40 fail (15%), "left: 0, right: 1" at dispatch_redis.rs:1256
 
 # After (PR #1756's core mechanism commit applied):
 git fetch origin claude/beautiful-noether-r28wu2
-git show e24a735 -- autumn-harvest-redis/src/dispatch.rs | git apply -
+git show e24a735 -- crates/autumn-harvest-redis/src/dispatch.rs | git apply -
 cargo build -p autumn-harvest-redis --test dispatch_redis
 for i in $(seq 1 50); do
   redis-cli -p 6399 flushall >/dev/null
@@ -182,7 +182,7 @@ for i in $(seq 1 50); do
     a_queue_near_the_tail_of_a_long_rotation_still_gets_a_blocking_look \
     -- --exact --test-threads=1
 done   # -> 50/50 pass
-git checkout -- autumn-harvest-redis/src/dispatch.rs
+git checkout -- crates/autumn-harvest-redis/src/dispatch.rs
 
 # Return to the ref this recipe started from (it left HEAD detached twice above).
 git checkout "$starting_ref"

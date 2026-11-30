@@ -32,7 +32,7 @@ must be named before 2026-11-12, or the trigger passes with no decision.
   - `DROP DATABASE ... WITH (FORCE)` (PG 13): called only from tests and benches.
   - `NULLS NOT DISTINCT` (PG 15): appears in `partition.rs` only as text matched in
     catalog checks. The partitioned layout already states a PG 14 floor.
-  - `gen_random_uuid()`: `autumn-harvest/src/throttle.rs:639` and the plugin
+  - `gen_random_uuid()`: `crates/autumn-harvest/src/throttle.rs:639` and the plugin
     `api.rs` use it. PG 12 has it only through `pgcrypto`. The initial migration
     creates that extension. It works only when `pgcrypto` sits on the `search_path`.
     The #16 probe error came from a fixture that migrates into an alternate schema.
@@ -61,7 +61,7 @@ is the cheaper alternative, and the deferral record proposed it first.
   with SQLSTATE class `42` or `0A`, or the text `syntax error`, `does not exist` or
   `not supported`. A failure with no server error is **unclassified**.
 - **Excluded from L1 and L2, but reported:**
-  1. Failing SQL that lives in a test or bench fixture, not in `autumn-harvest/src`.
+  1. Failing SQL that lives in a test or bench fixture, not in `crates/autumn-harvest/src`.
   2. On PG 12 only, the modules `event_partitioning_tests`, `partition_archive_tests`
      and `partitioned_events_docs` (PG 14 floor stated in `docs/partitioned-events.md`).
   3. On PG 14 only, a failure whose text names `NULLS NOT DISTINCT`.

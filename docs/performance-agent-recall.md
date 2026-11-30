@@ -7,7 +7,7 @@ can show that it helps. The design is in
 
 ## 1. The method
 
-- **Fixture.** `autumn-harvest-agent/src/recall/fixture.json`. Each item is
+- **Fixture.** `crates/autumn-harvest-agent/src/recall/fixture.json`. Each item is
   original. No third-party dataset is in it. An item states a fact in an
   early op (`Remember: the <key> is <value>.`). It asks for the fact in its
   last op (`What is the <key>?`). The other ops are small talk. Each value
@@ -35,7 +35,7 @@ on another item is a loss, not a broken harness.
 ## 2. The scripted check (CI)
 
 `ReaderModel` answers only from its request. CI runs it in
-`autumn-harvest-agent/tests/recall.rs`. It proves that the harness sees the
+`crates/autumn-harvest-agent/tests/recall.rs`. It proves that the harness sees the
 loss. `ReaderModel` saves each fact and never calls the `memory` tool. So
 `notes` and `episodes` score 1 by construction, and `memory` scores as
 `window`. A real model can score less.

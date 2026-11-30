@@ -15,7 +15,7 @@ crate's DAG bottleneck-analysis API (`crate::critical_path`, re-exported at
 the crate root and consumed by
 `dag_export::export_mermaid_with_critical_path`'s highlighting).
 
-The harness is `autumn-harvest/benches/critical_path_profile.rs`, already
+The harness is `crates/autumn-harvest/benches/critical_path_profile.rs`, already
 committed but never profiled before this pass. It builds a `40×40` dense
 barrier DAG (`CRITICAL_PATH_PROFILE_STAGES` / `_WIDTH`, defaults 40 each) —
 every node in stage *s* depends on every node in stage *s-1*, the shape a
@@ -96,7 +96,7 @@ plumbing the flat profile's `core::slice::index`/`slice::iter::macros`/
 
 ## 🔧 Change
 
-`autumn-harvest/src/critical_path.rs`, `CriticalPathAnalyzer::analyze`:
+`crates/autumn-harvest/src/critical_path.rs`, `CriticalPathAnalyzer::analyze`:
 
 * `is_sink` is allocated before the main per-level loop instead of after it.
 * The main loop's `for &up_idx in &task.upstreams` body gains one line,

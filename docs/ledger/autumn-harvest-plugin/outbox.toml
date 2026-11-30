@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-plugin/src/outbox.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-plugin/src/outbox.rs`. See `docs/ledger/README.md`.
 
 ["claim_due_outbox_rows"]
 driver = "per_tick"

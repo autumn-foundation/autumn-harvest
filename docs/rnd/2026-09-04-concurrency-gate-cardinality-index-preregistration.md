@@ -128,7 +128,7 @@ Local, non-production Postgres 16 (`pg_lsclusters` showed it stopped;
 started for this assay as a local dev service, not shared infra), one
 scratch database created and dropped within the assay, throwaway SQL
 apparatus archived under `docs/assays/apparatus/0003-concurrency-gate-cardinality-index/`
-after the run. No migration is added to `autumn-harvest/migrations/`; no
+after the run. No migration is added to `crates/autumn-harvest/migrations/`; no
 crate code changes. The prototype does not merge regardless of verdict.
 
 ## 💵 Budget / time box
@@ -146,7 +146,7 @@ commit to verdict. No extension without an explicit re-charter.
 - Repo search for the proposed index
   (`(concurrency_key, task_type) WHERE state = 'RUNNING' AND worker_id IS NOT
   NULL`) and for any prior benchmark of it: not present in
-  `autumn-harvest/migrations/` (only `idx_harvest_tq_poll`,
+  `crates/autumn-harvest/migrations/` (only `idx_harvest_tq_poll`,
   `idx_harvest_tq_running` on `(state, last_heartbeat_at) WHERE state =
   'RUNNING'`, `idx_harvest_tq_workflow`, `idx_harvest_tq_sticky_poll` exist),
   not present in `docs/assays/apparatus/`. No existing measurement to close

@@ -20,7 +20,7 @@ soak tool for the functions that eat untrusted bytes or stored data.
 
 ### Where they live
 
-A single external test target, `autumn-harvest/tests/property/` (mirrors the
+A single external test target, `crates/autumn-harvest/tests/property/` (mirrors the
 `tests/integration/` convention — one `mod.rs` entry point), plus a few
 in-crate `#[cfg(test)]` proptests for non-public targets.
 
@@ -294,7 +294,7 @@ harness.
 
 - **C12 — det_check ↔ macro-guardrail differential.** Assert that
   `det_check::check_source` and the proc-macro determinism lint
-  (`autumn-harvest-macros/src/determinism_lint.rs`) agree on which
+  (`crates/autumn-harvest-macros/src/determinism_lint.rs`) agree on which
   `#[workflow]` bodies are flagged. This is the highest-value follow-up given
   the historical parity churn, but it needs a **proc-macro test harness**:
   `determinism_lint` is not an invocable `pub fn`, so the differential must

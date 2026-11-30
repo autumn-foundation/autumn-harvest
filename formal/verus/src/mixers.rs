@@ -176,7 +176,7 @@ pub proof fn theorem_splitmix64_is_a_bijection()
     }
 }
 
-// mirror: autumn-harvest/src/policy.rs mix64
+// mirror: crates/autumn-harvest/src/policy.rs mix64
 pub fn mix64(mut x: u64) -> (r: u64)
     ensures
         r == spec_mix64(x),
@@ -188,7 +188,7 @@ pub fn mix64(mut x: u64) -> (r: u64)
     x ^ (x >> 31)
 }
 
-// mirror: autumn-harvest/src/dlq.rs mix64
+// mirror: crates/autumn-harvest/src/dlq.rs mix64
 pub fn dlq_mix64(seed: u64) -> (r: u64)
     ensures
         r == spec_mix64(seed),
@@ -199,7 +199,7 @@ pub fn dlq_mix64(seed: u64) -> (r: u64)
     z ^ (z >> 31)
 }
 
-// mirror: autumn-harvest/src/chaos.rs splitmix64
+// mirror: crates/autumn-harvest/src/chaos.rs splitmix64
 pub fn splitmix64(seed: u64) -> (r: u64)
     ensures
         r == spec_splitmix64(seed),

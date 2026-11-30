@@ -119,7 +119,7 @@ column.
 
 ## 🔧 Change
 
-`autumn-harvest/src/timeout.rs`: `workflow_history_ceiling_query()` (already
+`crates/autumn-harvest/src/timeout.rs`: `workflow_history_ceiling_query()` (already
 extracted from `enforce_workflow_history_ceiling`'s inline literal by a
 separate harness-only commit) rewritten from the double-subquery form to:
 
@@ -284,7 +284,7 @@ useful.
 
 ## See also
 
-* `autumn-harvest/src/timeout.rs` -- `workflow_history_ceiling_query()`, the
+* `crates/autumn-harvest/src/timeout.rs` -- `workflow_history_ceiling_query()`, the
   query this page measures.
 * `tests/integration/history_ceiling_claim_tests.rs` -- the harness and
   evidence-capture test.

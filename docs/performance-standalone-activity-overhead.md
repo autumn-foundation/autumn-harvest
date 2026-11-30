@@ -153,7 +153,7 @@ preloaded and `fsync=off`.
 |:--|:--|
 | Machine | Linux, 4 logical CPUs |
 | Postgres | 16.15 (Ubuntu), default `shared_buffers`, `pg_stat_statements` preloaded |
-| Harness | `autumn-harvest/tests/integration/standalone_activity_overhead_perf.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/standalone_activity_overhead_perf.rs` |
 | Raw output | [`perf-artifacts/standalone-activity-overhead/`](perf-artifacts/standalone-activity-overhead/): `capture.txt` is the run above; `repeat-1.txt` and `repeat-2.txt` are the other two |
 
 CI runs the structural tests, one per arm. They need only a plain

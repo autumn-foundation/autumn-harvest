@@ -8,8 +8,8 @@
 
 > **Update (2026-10-19).** Assay #15 (`docs/assays/0015-postgres-12-floor.md`) ran
 > part of the evidence this record asked for. All 139 core migrations in
-> `autumn-harvest/migrations` apply on PG 12.22 and PG 14.24, and the schema matches
-> PG 16. The assay does not cover the two migrations in `autumn-harvest-plugin/migrations`
+> `crates/autumn-harvest/migrations` apply on PG 12.22 and PG 14.24, and the schema matches
+> PG 16. The assay does not cover the two migrations in `crates/autumn-harvest-plugin/migrations`
 > or engine query paths. The record still stands: "12+" holds for the core schema and
 > stays untested above it.
 

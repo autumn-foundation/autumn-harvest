@@ -150,7 +150,7 @@ keeps its form.
 
 ## ✅ Gates
 
-`autumn-harvest/tests/integration/keyed_claim_running_counts_tests.rs` is in
+`crates/autumn-harvest/tests/integration/keyed_claim_running_counts_tests.rs` is in
 the CI manifest. It plans the count CTEs with `CLAIM_PLAN_SETTINGS_SQL`.
 `gate-readings.txt` records the local readings.
 
