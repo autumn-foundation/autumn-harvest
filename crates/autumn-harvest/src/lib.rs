@@ -1111,6 +1111,29 @@ pub fn task_duration(s: &str) -> Option<std::time::Duration> {
     Some(std::time::Duration::from_secs(total_secs))
 }
 
+/// Every source file of the `worker` module, joined in file-name order
+/// (issue #2833).
+///
+/// Some source guards read the worker as one text. They count the callers of
+/// a function, or the reads of a loader. The split into files must not narrow
+/// what they scan, so they read this text. It lives here, not in `worker`,
+/// because those guards also run without the `db` feature.
+#[cfg(test)]
+pub(crate) fn worker_source() -> String {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/worker");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read the worker module directory")
+        .map(|entry| entry.expect("read a worker directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("read a worker source file"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::task_duration;

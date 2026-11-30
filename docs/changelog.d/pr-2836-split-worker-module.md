@@ -20,7 +20,7 @@ or signature changes. The other edits are visibility, imports and paths:
   `clippy::items_after_test_module`.
 
 The guards that read the worker as text follow the code. The source scans
-of `codec_rotation.rs` and `mutex.rs` read `worker::joined_source`, every
+of `codec_rotation.rs` and `mutex.rs` read `crate::worker_source`, every
 worker file joined, so they still scan the whole module. The other guards
 name the file that now holds their line. The Ledger catalog moves to
 `docs/ledger/autumn-harvest/worker/`, one TOML file for each source file.

@@ -155,24 +155,3 @@ pub use wake_ingest::{
     ingest_due_timers_and_signals, ingest_wake_events_or_requeue,
     requeue_workflow_task_after_event_id_conflict,
 };
-
-/// Every source file of this module, joined in file-name order (issue #2833).
-///
-/// Some source guards read the worker as one text. They count the callers of
-/// a function, or the reads of a loader. The split into files must not narrow
-/// what they scan, so they read this text.
-#[cfg(test)]
-pub(crate) fn joined_source() -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/worker");
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .expect("read the worker module directory")
-        .map(|entry| entry.expect("read a worker directory entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .collect();
-    files.sort();
-    files
-        .iter()
-        .map(|path| std::fs::read_to_string(path).expect("read a worker source file"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}

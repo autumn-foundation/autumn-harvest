@@ -3739,7 +3739,7 @@ mod tests {
 
         // `store.rs` is excluded: it *defines* the loaders, and its own
         // delegation between them is the thing every other file must not do.
-        let worker = crate::worker::joined_source();
+        let worker = crate::worker_source();
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout.rs", include_str!("timeout.rs")),
@@ -3831,7 +3831,7 @@ mod tests {
         // both free of payload fields.
         const KNOWN_IDENTITY_APPENDS: &[(&str, usize)] = &[("execution.rs", 5), ("reset.rs", 2)];
 
-        let worker = crate::worker::joined_source();
+        let worker = crate::worker_source();
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout.rs", include_str!("timeout.rs")),
@@ -4015,7 +4015,7 @@ mod tests {
         // No engine call may use a plain variant (issue #2043). A pinned
         // count here could only go down.
         const KNOWN_PLAIN_WRITES: &[(&str, &str, usize)] = &[];
-        let worker = crate::worker::joined_source();
+        let worker = crate::worker_source();
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout.rs", include_str!("timeout.rs")),
