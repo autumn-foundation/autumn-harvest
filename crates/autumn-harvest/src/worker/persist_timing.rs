@@ -149,6 +149,9 @@ pub struct PersistPhaseTimer {
 
 impl PersistPhaseTimer {
     /// Start a timer for `phase`, a phase of [`PersistPhase::TIMED`].
+    ///
+    /// Returns `None` when `phase` is not in that list, outside a running
+    /// persist timer, and inside another phase timer.
     pub(crate) fn start(phase: PersistPhase) -> Option<Self> {
         let index = phase.timed_index()?;
         PERSIST_TIMING

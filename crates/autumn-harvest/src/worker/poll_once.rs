@@ -60,7 +60,9 @@ impl Worker {
     }
 
     /// The lean state that a poll passes to its claims: the state of its
-    /// loop, or `None` when [`WorkerRuntimeConfig::claim_lean`] is off.
+    /// loop, or `None` when
+    /// [`WorkerRuntimeConfig::claim_lean`](super::config::WorkerRuntimeConfig::claim_lean)
+    /// is off.
     pub(super) fn poll_lean<'a>(&self, lean: Option<&'a mut LoopLean>) -> Option<&'a mut LoopLean> {
         lean.filter(|_| self.config.claim_lean)
     }
@@ -146,7 +148,7 @@ impl Worker {
         let exclusions = self.claim_exclusions();
         let slots = self.claim_slots();
 
-        // --- Weighted queue selection (issue #515) ---
+        // Weighted queue selection (issue #515).
         //
         // With per-queue weights configured, take a weighted-random
         // permutation of the bound queues. Try a single-queue `claim_task`
@@ -155,7 +157,7 @@ impl Worker {
         // configured weights. Every non-zero-weight queue still makes forward
         // progress (no starvation).
         //
-        // With no weights (the default), fall through to the original single
+        // With no weights (the default), fall through to the single
         // `ANY($2)` claim call.
         if !self.config.queue_weights.is_empty() {
             let pairs = crate::queue_fairness::effective_queue_weights(
@@ -165,11 +167,11 @@ impl Worker {
             let ordered = crate::queue_fairness::weighted_queue_order(&pairs, &mut rand::rng());
 
             for queue_name in &ordered {
-                // `claim_task_on_shard` takes `&[String]`. `ordered` now
-                // borrows its names from `self.config.queues` instead of
-                // cloning all of them up front (issue #515 Bolt follow-up).
-                // Building the one-element slice therefore needs one owned
-                // String here, instead of `std::slice::from_ref`. This only
+                // The claim takes `&[String]`. `ordered` borrows its names
+                // from `self.config.queues`, so it clones none of them up
+                // front (issue #515). Building the one-element slice
+                // therefore needs one owned String here, instead of
+                // `std::slice::from_ref`. This only
                 // allocates for a queue actually tried, not for the whole
                 // permutation. A claim that succeeds on the first
                 // (typically highest-weight) queue never pays for the rest.
@@ -258,7 +260,7 @@ impl Worker {
                 .await;
         }
 
-        // --- Default (unweighted) path: original single ANY($2) query ---
+        // Default (unweighted) path: one `ANY($2)` claim query.
         let claim_started = std::time::Instant::now();
         // The claim gets a copy of the skips of the loop and returns the new
         // ones. A run after a conflict abort starts from the same copy.
@@ -287,7 +289,7 @@ impl Worker {
             })
             .await;
         let claimed = keep_lean_skip(skips, claimed);
-        // A miss returns `false` with no throttle check. The caller then
+        // A slot miss returns `0` with no throttle check. The caller then
         // tries its next claim target.
         let Some(claimed) = self.slotted(shard, claimed) else {
             return 0;
@@ -324,7 +326,7 @@ impl Worker {
     }
 
     /// The permits per kind that one claim may hold. It is the share of the
-    /// free permits, capped at [`WorkerRuntimeConfig::claim_batch_max`]. It
+    /// free permits, capped at the configured [`claim_batch_max`]. It
     /// then rounds down to a batch size of 2, 4 or 8. It is `1` when a claim
     /// must take one row.
     ///
@@ -332,6 +334,8 @@ impl Worker {
     /// permits of a peer loop across its claim. A batch claims 2, 4 or 8
     /// rows, so a share of 5 claims 4. The loop then takes 4 permits, not 5.
     /// A permit that no row can use stays free for the peer loop.
+    ///
+    /// [`claim_batch_max`]: super::config::WorkerRuntimeConfig::claim_batch_max
     pub(super) fn claim_batch_rows(&self, activities_only: bool) -> usize {
         let Some(max) = self.config.claim_batch_max else {
             return 1;
@@ -464,6 +468,11 @@ impl Worker {
     ///
     /// `shard` is the shard that `pool` serves. Its label tags the activity
     /// heartbeat wait, as on the claim path (issue #1815).
+    ///
+    /// `reservation` holds a dispatch-channel slot until the task holds its
+    /// permit (issue #1312). `acked` holds the task's hint for its own row
+    /// until the batch ack of a dispatch read. A task of an unknown kind is
+    /// logged and dropped.
     #[allow(clippy::too_many_lines)]
     pub(super) fn dispatch_task(
         &self,
@@ -474,7 +483,7 @@ impl Worker {
         held_permit: Option<tokio::sync::OwnedSemaphorePermit>,
         acked: Option<tokio::sync::watch::Receiver<bool>>,
     ) {
-        // Debug-only tripwire (issue #548 review). Dispatch must never race
+        // Debug-only tripwire (issue #548). Dispatch must never race
         // ahead of `spawn_monitoring_tasks`, which withholds a tuned
         // semaphore's permits down to the operator's initial target. A
         // dispatch before that withholding would see the full un-withheld
@@ -620,13 +629,11 @@ impl Worker {
         // eligibility, both Postgres timestamps). The other is this
         // host-monotonic local wait (`dispatched_at.elapsed()` = permit wait +
         // setup). So a host/Postgres clock skew never leaks into the sample
-        // (issue #501 review).
+        // (issue #501).
         let dispatched_at = std::time::Instant::now();
 
-        // The task body is bound rather than spawned directly so it can run
-        // inside a dispatch buffering scope (issue #1312). Binding keeps the
-        // body at the same nesting, so this change adds no reindentation to
-        // the hottest file in the repo.
+        // The task body is bound rather than spawned directly, so it can run
+        // inside a dispatch buffering scope (issue #1312).
         let drain_cancel = self.drain_cancel.clone();
         let unstarted = UnstartedClaim::of(&task, &self.registry, &self.dispatched.live);
         let task_body = async move {
@@ -713,7 +720,7 @@ impl Worker {
                     .and_then(|budget| jiff::Timestamp::now().checked_add(budget).ok());
                 // Issue #804: the budget goes to `process_task`, which scopes
                 // it to the decision cycle. It is not wrapped around the call.
-                // A wrap here also bounded the capability-miss
+                // A wrap here would also bound the capability-miss
                 // release/escalation that follows the cycle. Take a workflow
                 // that returned near its deadline and only then tripped the
                 // post-handler preflight. Its blameless cleanup could be
@@ -867,9 +874,10 @@ impl Worker {
                         // aborted transaction wrote nothing, so a retry replays
                         // the same cycle from the same history.
                         //
-                        // Measured with issue #1459's recipe, four copies pinned
-                        // to two CPUs, rounds alternating between builds: 7
-                        // wedges in 16 runs before, 0 in 16 after.
+                        // Measured with issue #1459's recipe: four copies pinned
+                        // to two CPUs, rounds alternating between builds.
+                        // Without this release, 7 of 16 runs wedge. With it, 0
+                        // of 16 wedge.
                         //
                         // The reset is guarded on `state = 'RUNNING' AND
                         // worker_id = <self>`, so it never disturbs a row that a
@@ -896,8 +904,8 @@ impl Worker {
                     }
                     Ok(TaskDispatchOutcome::BodyTimedOut) => {
                         // Release the concurrency slot immediately so other
-                        // tasks can be dispatched while we do recovery I/O
-                        // (metric DB lookup + reset/quarantine).  The decision
+                        // tasks can be dispatched during the recovery I/O
+                        // (metric DB lookup + reset/quarantine). The decision
                         // cycle was already cancelled inside `process_task`,
                         // but `permit` lives in this outer scope and would
                         // otherwise be held until the recovery awaits complete.
@@ -914,10 +922,10 @@ impl Worker {
                             result
                         });
 
-                        // Emit metric tagged by workflow+queue. We attempt a
-                        // best-effort DB lookup for the workflow name; the
-                        // metric is still emitted with "unknown" on failure
-                        // rather than being dropped.
+                        // Emit metric tagged by workflow+queue. The workflow
+                        // name comes from a best-effort DB lookup. On failure,
+                        // the metric still goes out with "unknown" rather than
+                        // being dropped.
                         #[cfg(feature = "db")]
                         let (workflow_name_str, queue_name_str) = {
                             workflow_task_timeout_metric_names(&pool, exec_id_for_timeout).await
@@ -1096,7 +1104,7 @@ impl Worker {
                     // task. It also runs when `with_workflow_task_timeout` is
                     // `Duration::ZERO`. The builder documents that value as a
                     // supported way to disable the wall-clock guard. A workflow
-                    // task on that path met the same abandoned claim, so the
+                    // task on that path meets the same abandoned claim, so the
                     // recovery cannot live only in the timed arm.
                     //
                     // An activity task usually needs nothing here. Its

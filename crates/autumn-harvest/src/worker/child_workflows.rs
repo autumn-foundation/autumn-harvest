@@ -30,6 +30,17 @@ use std::sync::Arc;
 /// are silently skipped. This is the idempotent re-park path: the parent wakes
 /// after one of several parallel children completes while others still run.
 /// Only genuinely new children get rows inserted and tasks enqueued.
+///
+/// A child-quota rejection or an unreachable target shard rolls the
+/// transaction back and requeues the parent task with a backoff. Both return
+/// `Ok(())`.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::HandlerNotRegistered`] when a child has no handler
+/// here, before anything is written. Returns
+/// [`HarvestError::PayloadTooLarge`] for an oversized child quota key, the
+/// error of the decision fence, and any append, codec or database error.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn persist_all_started_child_workflows(
     conn: &mut AsyncPgConnection,
@@ -118,8 +129,8 @@ pub(super) async fn persist_all_started_child_workflows(
         .collect();
     let shard_id = parent_execution.shard_id;
 
-    // Clone telemetry and execute_span before the transaction closure so they
-    // can be used inside the async move block without capturing references.
+    // Clone telemetry and execute_span before the transaction closure, so the
+    // async closure owns them and captures no references.
     let telemetry = registry.telemetry().clone();
     let execute_span = execute_span.clone();
 
@@ -292,7 +303,7 @@ pub(super) async fn persist_all_started_child_workflows(
             )
             .await?;
         }
-        // Issue #1484 review: this transaction can spawn BOTH detached
+        // Issue #1484: this transaction can spawn BOTH detached
         // children (below, via `create_detached_child_executions`) and
         // awaited children (further below, via the `local_new_children`
         // loop). Locking each set in its own separately-sorted pass does not
@@ -458,10 +469,8 @@ pub(super) async fn persist_all_started_child_workflows(
             let child = plan.child;
             // A spawned child is enforced against its OWN declared quota policy
             // (issue #946), resolved and bound-checked above via
-            // `child_quota_key`. Stamping it here, not `None`, keeps the row
-            // correctly tagged for future usage accounting. That holds even on
-            // a re-park path where this child already exists and enforcement
-            // below is skipped.
+            // `child_quota_key`. `build_child_row` stamps that key on the row,
+            // not `None`, so the row stays tagged for usage accounting.
             let child_row = build_child_row(
                 plan,
                 shard_id,
@@ -516,10 +525,10 @@ pub(super) async fn persist_all_started_child_workflows(
             // that decides its admission. That off-by-one could wrongly reject
             // a spawn that should have succeeded. A violation rolls back the
             // WHOLE transaction: this child, any siblings already inserted in
-            // this loop, and any parent-side event appends recorded above. This
-            // function's outer `conn.transaction(...)` call site below catches
-            // it. It parks and wakes the parent task rather than letting it
-            // reach `fail_execution_on_error`. That would terminally fail the
+            // this loop, and any parent-side event appends recorded above. The
+            // `QuotaExceeded` arm after the transaction catches it. That arm
+            // requeues the parent task with a backoff, so the error never
+            // reaches `fail_execution_on_error`. That would terminally fail the
             // parent over an unrelated tenant's quota.
             crate::execution::enforce_quota_admission(
                 conn,
@@ -722,7 +731,7 @@ pub(super) async fn persist_all_started_child_workflows(
         // parent's decision cycle on every poll with no backoff at all. So
         // route through the bounded jittered backoff of
         // `recover_from_child_quota_exceeded`. That helper already serves the
-        // three other `QuotaExceeded` catch sites in this file. Do not
+        // other `QuotaExceeded` catch sites. Do not
         // re-implement the park+wake pattern that its own doc comment warns
         // against.
         Err(error @ HarvestError::QuotaExceeded { .. }) => {
@@ -797,8 +806,8 @@ pub(super) struct ChildWorkflowDefaults {
 /// copy here since each chunker bounds a different row shape.
 pub(super) const POSTGRES_MAX_BIND_PARAMS: usize = 65_535;
 
-/// [`NewWorkflowExecution`]'s field count. Pinned by a regression test
-/// below so an added column is caught, not silently under-counted.
+/// [`NewWorkflowExecution`]'s field count. A regression test in `tests.rs`
+/// pins it, so an added column is caught, not silently under-counted.
 pub(super) const NEW_WORKFLOW_EXECUTION_COLUMNS: usize = 36;
 
 /// Rows per chunk, floored so `ROWS_PER_EXECUTION_INSERT_CHUNK *
@@ -1074,7 +1083,8 @@ pub(super) fn child_target_shard(child_id: ExecutionId, parent_shard_id: i32) ->
 ///
 /// [`HarvestError::PayloadTooLarge`] when the child's resolved quota key
 /// exceeds the key cap — the identical bound-check the same-shard child paths
-/// apply before inserting the row.
+/// apply before inserting the row. A codec error when the parent's stored
+/// `context_headers` do not decode.
 pub(super) fn cross_shard_child_spec(
     registry: &HandlerRegistry,
     parent_execution: &WorkflowExecution,
@@ -1208,6 +1218,12 @@ pub(super) fn effective_placement_router(
     resolved.cloned().or_else(placement_router)
 }
 
+/// Resolves the spawn defaults of a child from the registered `WorkflowInfo`
+/// of `workflow_name`.
+///
+/// An unregistered name gives all-`None` defaults. Operator overrides win
+/// over declared values. The fleet chain ceiling caps the chain timeout.
+/// Absolute deadlines are anchored at the current time, so use them at once.
 pub(super) fn resolve_child_workflow_defaults(
     registry: &HandlerRegistry,
     workflow_name: &str,
@@ -1245,8 +1261,8 @@ pub(super) fn resolve_child_workflow_defaults(
     let chain_execution_timeout = chain_execution_timeout
         .and_then(crate::time::from_std_bounded)
         .map(|d| chain_ceiling.map_or(d, |ceiling| d.min(ceiling)));
-    // `checked_add_signed` guards against `Duration::MAX` overflow (issue
-    // #617): `DateTime + Duration` panics; yield `None` instead.
+    // `checked_add_chrono_range` guards against `Duration::MAX` overflow
+    // (issue #617): `DateTime + Duration` panics; yield `None` instead.
     let chain_deadline_at =
         chain_execution_timeout.and_then(|d| crate::time::checked_add_chrono_range(now, d));
     ChildWorkflowDefaults {
@@ -1269,16 +1285,21 @@ pub(super) fn resolve_child_workflow_defaults(
 /// Insert a single genuinely-new **awaited** child execution row, append its own
 /// `WorkflowStarted` event, and enqueue its workflow task (issue #779).
 ///
-/// This is a self-contained clone of the per-child body of
-/// [`persist_all_started_child_workflows`] scoped to exactly one child. It is a
-/// deliberate *addition* — the plain parallel-child persist path is left
-/// byte-identical for merge safety — used only by [`persist_child_timeout_race`].
-/// The caller appends the parent's own `ChildWorkflowStarted` event, in
-/// command-emission order with the sibling `TimerStarted`. This helper only
-/// touches the child row, the child's history, and the child's task.
-// Long by construction, and longer since #956 added the cross-shard early
-// return. A wide, fully-explicit `NewWorkflowExecution` literal dominates the
-// body, as in its `persist_all_started_child_workflows` twin.
+/// It repeats the per-child body of [`persist_all_started_child_workflows`],
+/// scoped to exactly one child. Its callers are [`persist_child_timeout_race`]
+/// and `persist_mixed_suspension_batch`. The caller appends the parent's own
+/// `ChildWorkflowStarted` event, in command-emission order with its sibling
+/// events. This helper only touches the child row, the child's history, and
+/// the child's task. A cross-shard child gets a relay record instead.
+///
+/// # Errors
+///
+/// Returns a cross-shard preflight error,
+/// [`HarvestError::PayloadTooLarge`] for an oversized quota key, the
+/// `QuotaExceeded` error of quota admission, and any codec or database error.
+// Long by construction: the cross-shard early return (#956), and a wide,
+// fully-explicit `NewWorkflowExecution` literal, as in
+// `build_child_row`.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) async fn insert_awaited_child_execution(
     conn: &mut AsyncPgConnection,
@@ -1430,10 +1451,10 @@ pub(super) async fn insert_awaited_child_execution(
     // (issue #946). `enforce_quota_admission` subtracts 1 from
     // `active_executions` to exclude the row it is called about. Its
     // `history_bytes` check has NO such compensation: it relies on a call
-    // before any event exists for this row. The pre-fix ordering called it
-    // AFTER the append. The child's own just-appended `WorkflowStarted` payload
-    // then counted against the very admission that decides it. That could
-    // wrongly reject a spawn whose usage was truly zero. This mirrors the
+    // before any event exists for this row. A call AFTER the append counts the
+    // child's own `WorkflowStarted` payload against the very admission that
+    // decides it. That can wrongly reject a spawn whose usage was truly zero.
+    // This mirrors the
     // reference ordering in `start_or_load_workflow_execution_collect`
     // (execution.rs): INSERT -> enforce_quota_admission -> append event.
     crate::execution::enforce_quota_admission(
@@ -1478,6 +1499,21 @@ pub(super) async fn insert_awaited_child_execution(
 /// The parent's `ChildWorkflowStarted` is appended **before** `TimerStarted` (the
 /// `StartChildWorkflow` command is emitted first), in one transaction, because
 /// `match_child_or_timer` positionally matches the pair.
+///
+/// A child-quota rejection rolls the transaction back and requeues the parent
+/// task with a backoff, and returns `Ok(())`.
+///
+/// # Errors
+///
+/// - [`HarvestError::HandlerNotRegistered`] when the child has no handler
+///   here.
+/// - [`HarvestError::Config`] for an out-of-range timer duration.
+/// - The error of the decision fence.
+/// - The errors of [`insert_awaited_child_execution`] other than
+///   `QuotaExceeded`.
+/// - Any database error.
+///
+/// [`persist_started_timer`]: super::suspension::persist_started_timer
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
 pub(super) async fn persist_child_timeout_race(

@@ -254,10 +254,24 @@ async fn append_frontier_resolution(
 /// Run a local activity inline, appending durability events to `harvest_events`.
 ///
 /// Retries the handler up to `max_attempts` times (per the retry policy),
-/// sleeping the computed backoff between attempts. Each attempt appends a
-/// `LocalActivityFailed` event; on success a `LocalActivityCompleted` event is
+/// sleeping the computed backoff between attempts. Each failed attempt appends
+/// a `LocalActivityFailed` event. The last failed attempt also appends
+/// `LocalActivityExhausted`. On success a `LocalActivityCompleted` event is
 /// appended. Returns all newly-appended events so the caller can extend its
 /// in-memory replay history and avoid a DB round-trip.
+///
+/// Returns [`LocalActivityInlineOutcome::HistoryCapReached`] with those events
+/// when the history reaches a hard cap, before or between attempts. An
+/// exhausted retry policy still returns
+/// [`LocalActivityInlineOutcome::Complete`], because the failure is in history.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::HandlerNotRegistered`] when this worker has no
+/// handler for the activity. Returns [`HarvestError::Config`] for an activity
+/// that cannot run locally, or on an event count overflow. Returns an
+/// activity failure when history already records every attempt. Returns a
+/// database error when an append fails.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) async fn run_local_activity_inline(
     conn: &mut AsyncPgConnection,
@@ -306,8 +320,8 @@ pub(super) async fn run_local_activity_inline(
     // Issue #804: a local activity runs INLINE on the workflow worker, so a
     // worker without its handler cannot make progress on this *workflow* task.
     // The typed error releases the workflow task for a capable peer and does
-    // not fail the run. The pre-#804 `Config` error went to
-    // `fail_execution_on_error`, which sealed the run terminally.
+    // not fail the run. A `Config` error here would go to
+    // `fail_execution_on_error`, which seals the run terminally.
     //
     // In practice `missing_local_activity_handler` has already raised this a few
     // frames up, before the caller commits the batch's sibling side effects.
@@ -773,9 +787,8 @@ pub(super) async fn run_local_activity_inline(
 
                 // Issue #744 (PR #1140): honor an ActivityFailure::retry_after
                 // hint for local activities too, clamped to the configured
-                // ceiling. Before, this read only the registered RetryPolicy's
-                // own backoff, and silently ignored a downstream-supplied delay
-                // hint.
+                // ceiling. The backoff of the registered RetryPolicy alone would
+                // silently ignore a downstream-supplied delay hint.
                 let policy_delay = local_policy_delay(
                     run.retry_policy.as_ref(),
                     exec_id,

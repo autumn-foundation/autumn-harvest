@@ -17,6 +17,22 @@ use crate::types::{ActivityExecId, ExecutionId};
 use diesel_async::AsyncPgConnection;
 use std::time::Duration;
 
+/// Writes the result of one activity attempt under its claim.
+///
+/// A success completes the activity, unless it breaks the result cap or the
+/// reserved result key. Those cases fail the activity as non-retryable. A
+/// failure requeues the task for a retry while the policy allows one and the
+/// `schedule_to_close` deadline holds. Otherwise it fails the activity. A
+/// value of `0` for `max_result_bytes` turns the cap off.
+///
+/// Returns [`queue::ClaimWrite::LeaseLost`] when a later claim holds the task.
+/// The write then changes nothing.
+///
+/// # Errors
+///
+/// Returns a database error when a write fails. When the retry delay is out
+/// of range, it fails the execution through [`fail_execution_on_error`] and
+/// returns the error.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_activity_result(
@@ -65,8 +81,8 @@ pub(super) async fn handle_activity_result(
         }
         Ok(output) => {
             let observed_bytes = serde_json::to_string(&output).map_or(0, |s| s.len() as u64);
-            // Issue #524: an over-threshold result will be offloaded into a tiny
-            // reference envelope, so it does not trip the #252 result cap.
+            // Issue #524: the offloader moves an over-threshold result into a
+            // small reference envelope, so it does not trip the #252 result cap.
             // Issue #1986: a stored result is already out of line.
             let offload_applies =
                 stored.is_some() || offloader.is_some_and(|o| observed_bytes > o.threshold());
@@ -142,9 +158,9 @@ pub(super) async fn handle_activity_result(
                             return Ok(queue::ClaimWrite::LeaseLost);
                         }
                         // Stale claim-time snapshot: a concurrent pause/resume
-                        // cycle shifted the row's deadline forward (issue #609
-                        // post-review hardening). The attempt still has budget,
-                        // so fall through to the normal requeue below.
+                        // cycle shifted the row's deadline forward (issue
+                        // #609). The attempt still has budget, so fall through
+                        // to the normal requeue below.
                         // ExecutionPaused is the sibling race: a pause
                         // committed after the non-locking gate above and was
                         // caught under the execution row lock. Pause suspends

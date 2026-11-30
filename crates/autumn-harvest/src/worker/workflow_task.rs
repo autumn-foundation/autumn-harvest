@@ -77,6 +77,22 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Runs one claimed workflow task: replay, handler drive, and the persist of
+/// the decision.
+///
+/// The drive loop runs inline local activities and same-shard external ops,
+/// then drives the workflow again. The decision then persists in one
+/// transaction under the decision fence. The cache changes only after that
+/// commit. A cycle that parks, re-pends, or durably fails the run returns
+/// `Ok(())`.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::HandlerNotRegistered`] for a capability miss, with
+/// no change to the run. A transaction conflict and an ambiguous claim
+/// propagate unchanged, so the dispatcher can reset or release the task. A
+/// database error propagates when a read or write fails outside the paths
+/// that durably fail the run.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) async fn process_workflow_task(
     conn: &mut AsyncPgConnection,
@@ -203,7 +219,7 @@ pub(super) async fn process_workflow_task(
             outcome,
         );
     }
-    // Emit cache hit/miss metric now that we know the workflow name.
+    // Emit the cache hit/miss metric, now that the workflow name is known.
     if prepared.was_cache_hit && prepared.disk_outcome.is_none() {
         telemetry
             .metrics
@@ -489,23 +505,6 @@ pub(super) async fn process_workflow_task(
         )
         .await?;
 
-        // Issue #967 (R&D spike, `hot-code-swap` feature): a module-hosted
-        // workflow's handler is the `hot_swap::module_workflow_handler`
-        // trampoline, which resolves the runtime module to run from a
-        // task-scoped binding. Bind it here, around the handler drive and
-        // nowhere wider, so the value in scope is this execution's own build.
-        //
-        // The build id comes from `prepared.execution.assigned_build_id`, the
-        // EXECUTION's build, fixed at start time. It deliberately does NOT come from
-        // `WorkerConfig::build_id`, which `span_meta.build_id` carries and
-        // `ctx.build_id()` reports. Those values differ on purpose (issue #798).
-        // The worker's build is the candidate identity a replay gate asks about.
-        // The execution's build decides which code this run may see. Routing
-        // modules on the worker's build would drag a v1-assigned in-flight
-        // execution onto v2 code once an operator relabels the worker.
-        //
-        // Compiled out entirely without the feature: the `let` below binds the
-        // call's future and is awaited identically in both builds.
         // Issue #1798: the key of this decision's context inputs. A resident
         // workflow resumes only under the key it suspended with.
         let resident_key = can_stay_resident.then(|| {
@@ -610,6 +609,24 @@ pub(super) async fn process_workflow_task(
             )
             .await)
         };
+        // Issue #967 (R&D spike, `hot-code-swap` feature): a module-hosted
+        // workflow's handler is the `hot_swap::module_workflow_handler`
+        // trampoline, which resolves the runtime module to run from a
+        // task-scoped binding. Bind it here, around the handler drive and
+        // nowhere wider, so the value in scope is this execution's own build.
+        //
+        // The build id comes from `prepared.execution.assigned_build_id`, the
+        // EXECUTION's build, fixed at start time. It deliberately does NOT come from
+        // `WorkerConfig::build_id`, which `span_meta.build_id` carries and
+        // `ctx.build_id()` reports. Those values differ on purpose (issue #798).
+        // The worker's build is the candidate identity a replay gate asks about.
+        // The execution's build decides which code this run may see. Routing
+        // modules on the worker's build would drag a v1-assigned in-flight
+        // execution onto v2 code once an operator relabels the worker.
+        //
+        // Compiled out entirely without the feature: the `let` below binds the
+        // call's future and is awaited identically in both builds.
+        //
         // Clone the worker's configured policy — allowlist, queue-override
         // switch, capability grant, decide budget — and stamp the per-execution
         // facts onto the clone. Constructing a fresh `ModuleHost::new` here
@@ -737,10 +754,10 @@ pub(super) async fn process_workflow_task(
             {
                 // Issue #950 (AC8): a local activity co-batched with a DURABLE
                 // sibling wait fails at once with a typed error. The wait can be
-                // an activity, a timer, a child or a signal. Before this, the
-                // sibling commands were silently dropped by
-                // `extract_run_local_activity`, so e.g.
-                // `join!(ctx.local_activity(..), ctx.timer(..))` armed its
+                // an activity, a timer, a child or a signal.
+                // `extract_run_local_activity` cannot persist those siblings.
+                // Without this check, e.g.
+                // `join!(ctx.local_activity(..), ctx.timer(..))` arms its
                 // deadline a whole decision cycle late with no error anywhere.
                 // Raised BEFORE any of the commits below so a rejected batch
                 // leaves no partial durable trace. See
@@ -763,9 +780,9 @@ pub(super) async fn process_workflow_task(
                 // resolves the handler at its top, so raising here behaves the
                 // same: same typed error, same `DuringHandler` phase. The body
                 // began and did not conclude, because it suspended on this local
-                // activity. The one difference: an incapable worker no longer
-                // patches attributes, writes the breadcrumb, appends logs, fires
-                // progress frames, or resolves a mutex release first.
+                // activity. The one difference: an incapable worker does not
+                // first patch attributes, write the breadcrumb, append logs, fire
+                // progress frames, or resolve a mutex release.
                 if let Some(name) = missing_local_activity_handler(registry, &commands) {
                     return Err(HarvestError::HandlerNotRegistered {
                         kind: CapabilityMissKind::Activity.as_str(),
@@ -793,7 +810,7 @@ pub(super) async fn process_workflow_task(
                 }
                 // Fire ephemeral progress chunks (issue #791) — best-effort, before inline run.
                 notify_progress_from_commands(conn, prepared.exec_id, &commands).await;
-                // Issue #691 (FIX-B): resolve any ReleaseMutex bookkeeping (an
+                // Issue #691: resolve any ReleaseMutex bookkeeping (an
                 // early drop(guard)) BEFORE the inline local-activity re-drive.
                 // Then the release is not deferred across the re-drive, and a
                 // contender is granted the freed key while the local activity runs. No-op
@@ -806,7 +823,7 @@ pub(super) async fn process_workflow_task(
                     &prepared.execution.workflow_name,
                 )
                 .await?;
-                // Issue #1247 (FIX-B twin, timer half): delete any
+                // Issue #1247: delete any
                 // harvest_timers row a co-batched CancelTimer targets, BEFORE
                 // the inline local-activity re-drive. Same rationale as the
                 // ReleaseMutex resolution above, applied to a durable timer
@@ -830,7 +847,7 @@ pub(super) async fn process_workflow_task(
                 );
                 let detached_execute_span = execute_span.clone();
                 // Local-activity re-run: drop this iteration's execute span
-                // so the OTel span closes before we start inline execution.
+                // so the OTel span closes before the inline run starts.
                 drop(execute_span);
                 // If the batch also contains SignalExternalWorkflow or
                 // RequestCancelExternalWorkflow commands, write their history events BEFORE
@@ -1141,12 +1158,12 @@ pub(super) async fn process_workflow_task(
                     .any(|c| matches!(c, WorkflowCommand::AcquireMutex { .. })) =>
             {
                 // Only enters this path when every non-bookkeeping command in the
-                // batch is a SignalExternalWorkflow (or RecordMarker). Mixed batches
-                // that also contain ScheduleActivity / StartTimer / etc. fall through
-                // to the regular suspension path so those commands are not dropped.
+                // batch is an external-workflow signal, cancel request or await.
+                // Mixed batches that also contain ScheduleActivity / StartTimer / etc.
+                // take the next arm, so those commands are not dropped.
                 //
                 // Persist bookkeeping commands (update-result events, search-attribute
-                // patches) first, just as the RunLocalActivity path does.
+                // patches) first, as the RunLocalActivity path does.
                 if let Err(e) = persist_update_result_commands(
                     conn,
                     prepared.exec_id,
@@ -1297,8 +1314,8 @@ pub(super) async fn process_workflow_task(
                     return Ok(());
                 }
 
-                // If any signal or cancel in the batch was not resolved inline (remains
-                // pending/suspended), we must break the loop and suspend the workflow task.
+                // If any signal, cancel or await in the batch was not resolved inline,
+                // the loop breaks and the workflow task suspends.
                 let mut all_resolved = true;
                 for item in &items_clone {
                     match item {
@@ -1351,7 +1368,8 @@ pub(super) async fn process_workflow_task(
                         match item {
                             SignalBatchItem::Marker(_) => {
                                 // Already persisted via persist_external_signal_inline.
-                                // Do not reconstruct or re-append to avoid duplicate marker events in history.
+                                // Do not reconstruct or re-append it, so history holds
+                                // no duplicate marker event.
                             }
                             SignalBatchItem::Signal(run) => {
                                 let (dummy_tx, _) = tokio::sync::oneshot::channel();
@@ -1392,8 +1410,9 @@ pub(super) async fn process_workflow_task(
                         }
                     }
 
-                    // Re-acquire a fresh execute_span so persist_workflow_outcome
-                    // (via handle_suspended_workflow) gets a valid span reference.
+                    // The execute span was dropped above. persist_workflow_outcome
+                    // (via handle_suspended_workflow) still takes a span, so pass
+                    // an empty one.
                     let execute_span = tracing::Span::none();
                     // Issue #2007: an external-op batch cannot stay resident.
                     final_resident = final_miss(hot_swapped, ResidentOutcome::Unsupported);
@@ -1407,7 +1426,7 @@ pub(super) async fn process_workflow_task(
                     );
                 }
             }
-            // Mixed batch: contains SignalExternalWorkflow or RequestCancelExternalWorkflow
+            // Mixed batch: contains an external-workflow signal, cancel request or await
             // AND other durable commands (ScheduleActivity, StartTimer, etc.). The "all
             // signals/cancels" guard above did not match. Write external-command events to
             // history FIRST (so drain_early_signals stashes them on the next replay pass),
@@ -1516,11 +1535,11 @@ pub(super) async fn process_workflow_task(
                 }
                 // Fire ephemeral progress chunks (issue #791) — best-effort, never fails the cycle.
                 notify_progress_from_commands(conn, prepared.exec_id, &commands).await;
-                // Issue #691: resolve any ReleaseMutex bookkeeping BEFORE this
-                // all-external-resolved-inline arm re-drives the workflow. Then an
-                // early drop(guard) frees the key (and wakes a contender) and is not
-                // deferred across the inline re-drive. No-op when the batch carries
-                // no ReleaseMutex.
+                // Issue #691: resolve any ReleaseMutex bookkeeping in this
+                // mixed-external arm, before the remaining commands park. Then an
+                // early drop(guard) frees the key and wakes a contender at once. It
+                // does not wait for the sweep in `handle_suspended_workflow`. No-op
+                // when the batch carries no ReleaseMutex.
                 process_mutex_releases_from_commands(
                     conn,
                     &commands,
@@ -1600,9 +1619,9 @@ pub(super) async fn process_workflow_task(
                     }
                     return Ok(());
                 }
-                // Re-acquire a fresh execute_span so persist_workflow_outcome
-                // (via handle_suspended_workflow) gets a valid span reference.
-                // The original span was dropped above.
+                // The execute span was dropped above. persist_workflow_outcome
+                // (via handle_suspended_workflow) still takes a span, so pass
+                // an empty one.
                 let execute_span = tracing::Span::none();
                 // Issue #2007: an external-op batch cannot stay resident.
                 final_resident = final_miss(hot_swapped, ResidentOutcome::Unsupported);
@@ -1673,8 +1692,8 @@ pub(super) async fn process_workflow_task(
             // before parking. A lost claim surfaces as
             // `TerminalWriteClaimAmbiguous` instead of an unconditional park.
             //
-            // This also removes the raced-wake gap the old fast-path park had
-            // (PR #901 review). The execution row lock here serializes with
+            // The lock also closes the raced-wake gap of an unlocked park
+            // (PR #901). The execution row lock here serializes with
             // `resume_workflow_execution`'s own lock. A concurrent resume
             // therefore always commits its own wake after this park commits.
             let still_paused = Box::pin(conn.transaction::<bool, HarvestError, _>(async |conn| {
@@ -1732,7 +1751,7 @@ pub(super) async fn process_workflow_task(
     //
     // The author-Err path is untouched: a workflow body's own `Err(...)`
     // carries `non_deterministic_details: None` and still fails terminally
-    // below, exactly as before.
+    // below.
     if let WorkflowOutcome::Failed {
         error,
         non_deterministic_details: Some(details),
@@ -2039,10 +2058,9 @@ pub(super) async fn process_workflow_task(
             // so. Counting it whenever the batch merely CARRIES an
             // abandoned-dispatch-eligible command false-positive-DLQs the
             // common healthy case. That case is a race/join dispatch
-            // alongside a continuation that actually succeeds, silently
-            // dropping the dispatch exactly as it always did before this
-            // whole issue. See that function's doc for the narrower,
-            // honest gap this still leaves.
+            // alongside a continuation that actually succeeds, which drops
+            // the dispatch silently. See that function's doc for the
+            // narrower, honest gap this still leaves.
             //
             // Resolved against the same dedup persistence applies (issue
             // #952, mirrors the `Failed` arm below). A re-park of an
@@ -2445,7 +2463,7 @@ pub(super) async fn process_workflow_task(
     // `harvest.workflow.*` business signal, like the sibling
     // `record_workflow_completed`/`history_size`/`continue_as_new` gates above.
     //
-    // Issue #1804: the warning is on by default now, so the durable
+    // Issue #1804: the warning is on by default, so the durable
     // `COUNT(*)` below runs only when the prospective count crosses too.
     // That count usually over-counts this decision's appends. A rare batch
     // shape or an append by another writer can make it low. The warning then
@@ -2864,7 +2882,7 @@ pub(super) async fn process_workflow_task(
             // This arm runs only after the persist transaction committed. That is
             // downstream of the #603 ND-block gate (Failed{nd:Some} returns early,
             // before persist). It is also downstream of `check_paused_and_park`: a
-            // claimed-then-paused race returns via the ParkedPaused arm below, never
+            // claimed-then-paused race returns via the ParkedPaused arm above, never
             // here. The map is empty on every non-terminal outcome, so this is a
             // no-op there.
             emit_unhandled_signal_metrics(
@@ -2945,14 +2963,14 @@ pub(super) async fn process_workflow_task(
             // and banks a timeout strike against a workflow whose handler had
             // in fact completed fine. Only the *cleanup* waited on unrelated
             // row contention. So this error, like a capability miss, is
-            // simply propagated here. The caller (`process_task`) performs
+            // propagated here. The caller (`process_task`) performs
             // the release *after* the budgeted cycle has already returned.
             // That mirrors how it already handles `handler_not_registered()`.
             //
             // Otherwise keep per-path error handling. A terminal-with-commands
-            // persist failure durably fails the task and execution. That matches
-            // the prior `fail_execution_on_error` wrapping, which itself passes an
-            // ambiguous-claim error through un-failed. A suspended or
+            // persist failure durably fails the task and execution through
+            // `fail_execution_on_error`, which passes an ambiguous-claim error
+            // through un-failed. A suspended or
             // simple-terminal persist failure (this one included) propagates, so
             // the caller can act on it.
             //
@@ -2997,15 +3015,6 @@ pub(super) async fn process_workflow_task(
     Ok(())
 }
 
-/// Updates the in-process LRU cache after a decision commits.
-///
-/// `suspended` is `Some(true)` for a suspension: the snapshot and the
-/// resident workflow go into the cache. `Some(false)` evicts a terminal run.
-/// `None` means sticky routing is off, so the cache is not used.
-///
-/// An entry that the update displaces drops after the lock is released.
-/// Dropping a resident workflow frees its future, its context and a copy of
-/// the history, which other tasks must not wait for (issue #1798).
 /// The cache update for a persisted cycle (issue #1984).
 ///
 /// A deferred cancel ends a run whose own outcome is `Suspended`. The run is
@@ -3031,6 +3040,16 @@ fn history_not_returned() -> HarvestError {
     HarvestError::Dispatch("the replay did not return the history that the worker lent".to_string())
 }
 
+/// Updates the in-process LRU cache after a decision commits.
+///
+/// `suspended` is `Some(true)` for a suspension: the snapshot and the
+/// resident workflow go into the cache. `Some(false)` evicts a terminal run.
+/// `None` means sticky routing is off, so the cache is not used. A suspension
+/// that `owner` may not cache evicts the entry too.
+///
+/// An entry that the update displaces drops after the lock is released.
+/// Dropping a resident workflow frees its future, its context and a copy of
+/// the history, which other tasks must not wait for (issue #1798).
 #[allow(clippy::too_many_arguments)]
 // Only the disk tier uses `conn`, and it needs it mutably.
 #[cfg_attr(

@@ -20,11 +20,8 @@ use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use jiff_diesel::ToDiesel;
 
-// ---------------------------------------------------------------------------
-// Workflow-task timeout helpers (issue #494)
-// ---------------------------------------------------------------------------
-
-/// Look up the workflow name and queue name for timeout metric labels.
+/// Look up the workflow name and queue name for timeout metric labels
+/// (issue #494).
 ///
 /// Falls back to `("unknown", "default")` on any DB or pool failure so the
 /// metric is always emitted even when the execution row is gone.
@@ -108,6 +105,11 @@ pub async fn quarantine_workflow_task_timeout(
 /// re-pends the task, after the worker unloads the partition from `owned`
 /// and `workflow_cache`. Both return [`ClaimRecovery::ClaimLost`], because
 /// the next owner decides.
+///
+/// Without a fence, it returns the outcome of the quarantine. That is
+/// [`ClaimRecovery::Applied`] on a commit and [`ClaimRecovery::ClaimLost`]
+/// when a peer holds the claim. A failed lookup or transaction gives
+/// [`ClaimRecovery::Failed`].
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub async fn quarantine_workflow_task_timeout_owned(
@@ -368,12 +370,12 @@ async fn quarantine_workflow_task_timeout_outcome(
                     // before this transaction takes the lock. A
                     // `tokio::time::timeout` that races an already-durable side
                     // effect is a well-known hazard. An unconditional append
-                    // used to put a spurious `WorkflowFailed` event onto a run
+                    // would put a spurious `WorkflowFailed` event onto a run
                     // that finished some other way. Issue #605's
                     // completion-callback delivery re-reads the execution row
-                    // in `evaluate_triggers_for_execution`. So it could deliver
-                    // a signed callback that claims `state: failed`. That
-                    // callback took `output`/`completed_at` from the real,
+                    // in `evaluate_triggers_for_execution`. So it would deliver
+                    // a signed callback that claims `state: failed`, with the
+                    // `output`/`completed_at` of the real,
                     // concurrently-committed terminal row.
                     let current_state: Option<String> = exec_dsl::harvest_workflow_executions
                         .find(exec_uuid)
@@ -521,7 +523,7 @@ async fn quarantine_workflow_task_timeout_outcome(
             return ClaimRecovery::ClaimLost;
         }
         Ok(Some((deferred_starts, queue_used, closed_children, pending_cancel_metrics))) => {
-            // issue #1197, item 1: emitted only now that this transaction has
+            // Issue #1197, item 1: emitted only now that this transaction has
             // actually committed.
             crate::execution::emit_start_cancel_metrics(metrics, &pending_cancel_metrics);
             if let Some(q) = queue_used {

@@ -34,8 +34,12 @@ pub(super) struct OwnerGroup<P> {
     pub(super) split: bool,
 }
 
-/// Group the claim `targets` by database. `all` lists every shard of the
-/// process pool, and `same` says whether two shards reach one database.
+/// Groups the claim `targets` by database.
+///
+/// `all` lists every shard of the process pool, and `same` says whether two
+/// shards reach one database. A group takes the pool of its first target.
+/// It is `split` when `all` holds a shard on its database that `targets`
+/// does not.
 pub(super) fn owner_groups<P: Clone>(
     targets: &[(crate::types::ShardId, P)],
     all: &[crate::types::ShardId],
@@ -65,8 +69,11 @@ pub(super) fn owner_groups<P: Clone>(
 
 /// The owner loop of one database, as the run path holds it (issue #2252).
 pub(super) struct OwnerLoopHandle {
+    /// The owner loop. The scan task and the release share it.
     pub(super) state: Arc<tokio::sync::Mutex<crate::decision_owner::OwnerLoop>>,
+    /// Stops the scan task after its current scan.
     pub(super) stop: CancellationToken,
+    /// The scan task. A drop of the handle aborts it.
     pub(super) _task: AbortOnDrop,
 }
 
@@ -145,7 +152,7 @@ pub(super) async fn owner_scan(
     crate::decision_owner::next_scan_wait(next_change, OWNER_SCAN_INTERVAL)
 }
 
-/// Take a pool connection, then the owner-loop lock (issue #2252).
+/// Takes a pool connection, then the owner-loop lock (issue #2252).
 ///
 /// The scan and the release both use this order. A release that took the lock
 /// first could wait for the last connection. A scan could hold that connection
@@ -158,7 +165,7 @@ pub(super) async fn conn_then_loop_lock<C, S>(
     (conn, state.lock().await)
 }
 
-/// Delete the disk file of each partition of `shard` that has no live
+/// Deletes the disk file of each partition of `shard` that has no live
 /// tenure (issue #2258).
 ///
 /// The scan calls this each time, also when the database is out of reach or
@@ -188,7 +195,7 @@ async fn drop_unowned_disk_partitions(
     disk.drop_partitions(&unowned).await;
 }
 
-/// Reconcile the disk cache of `shard` when its interval is due (issue
+/// Reconciles the disk cache of `shard` when its interval is due (issue
 /// #2258).
 ///
 /// The pass purges each cached run that is not `RUNNING`. It is the backstop
@@ -221,7 +228,9 @@ async fn reconcile_disk_cache(
     }
 }
 
-/// Drop the cache entries of each partition of `keys`.
+/// Drops the cache entries of each partition of `keys`.
+///
+/// With the `owner-disk-cache` feature, it also deletes their disk files.
 pub(super) async fn evict_owner_keys(
     cache: &tokio::sync::Mutex<crate::cache::WorkflowCache>,
     keys: &[crate::decision_owner::OwnerKey],
@@ -251,7 +260,7 @@ impl AbortOnDrop {
         Self(handle)
     }
 
-    /// Wait for the task to end on its own.
+    /// Waits for the task to end on its own.
     ///
     /// The handle stays in the guard while `join` waits. If the caller is
     /// cancelled during the wait, the guard still aborts the task. Aborting a

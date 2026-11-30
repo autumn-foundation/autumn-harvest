@@ -9,10 +9,6 @@ use crate::queue;
 use diesel_async::AsyncPgConnection;
 use std::time::Duration;
 
-// ---------------------------------------------------------------------------
-// Capability-miss release / escalate (issue #804)
-// ---------------------------------------------------------------------------
-
 /// Stable, greppable prefix on the terminal error recorded when a task is
 /// escalated after exhausting its capability-miss redelivery budget (issue
 /// #804).
@@ -322,6 +318,8 @@ pub const fn capability_miss_decision(
 /// re-claiming its own release in a hot loop; it is not a fairness mechanism.
 /// Thin wrapper over [`crate::policy::compute_retry_delay`] (1-based
 /// `attempt`), mirroring [`nd_block_backoff`].
+///
+/// [`nd_block_backoff`]: super::strikes::nd_block_backoff
 #[must_use]
 pub fn capability_miss_backoff(misses_before_this_release: i32) -> Duration {
     crate::policy::compute_retry_delay(
@@ -605,6 +603,8 @@ pub(super) enum EscalationCause {
 }
 
 impl EscalationCause {
+    /// Names the cause of an escalation from the inputs of the decision.
+    ///
     /// The pin outranks the config. A session-pinned task escalates on the
     /// first miss even with a generous budget, so raising the budget off `0`
     /// cannot help it. Naming the config there would hand the operator a fix
@@ -1029,9 +1029,9 @@ pub(super) fn continue_as_new_target_capability_miss(
 /// before it reaches the registry lookup in `run_local_activity_inline`. They
 /// are search-attribute patches, the `current_details` breadcrumb, durable
 /// workflow logs (#790), ephemeral progress notifications (#791), and any early
-/// mutex release (#691). Once a miss became *releasable*, an incapable worker
-/// would pay for all five and then hand the task on. The next worker would redo
-/// them, up to once per redelivery.
+/// mutex release (#691). A miss is *releasable*. Without this check, an
+/// incapable worker pays for all five and then hands the task on. The next
+/// worker redoes them, up to once per redelivery.
 ///
 /// None of those five is *corrupted* by the repeat. Logs carry a deterministic
 /// `seq` and insert `ON CONFLICT DO NOTHING`, so a re-drive is a no-op.
@@ -1040,8 +1040,8 @@ pub(super) fn continue_as_new_target_capability_miss(
 /// declared ephemeral and at-least-once, with a `seq` that clients dedup on.
 /// Every other re-drive trigger (#494 timeout, #782 panic containment, #603
 /// ND-block) already re-runs the same frontier through the same commits. So
-/// this is not a correctness fix. It is strictly better: an incapable worker
-/// should discover it cannot run the batch *before* it does work that a
+/// this check is not needed for correctness. It saves work: an incapable
+/// worker discovers that it cannot run the batch *before* it does work that a
 /// capable peer will redo.
 ///
 /// Checks **every** `RunLocalActivity` in the batch, not just the first.
@@ -1050,6 +1050,8 @@ pub(super) fn continue_as_new_target_capability_miss(
 /// cannot finish is one it should not start, whichever command the extractor
 /// picks. The extras it flags are ones a later re-drive of the same batch
 /// would reach anyway.
+///
+/// [`extract_run_local_activity`]: super::extract::extract_run_local_activity
 pub(super) fn missing_local_activity_handler<'a>(
     registry: &HandlerRegistry,
     commands: &'a [WorkflowCommand],
@@ -1128,19 +1130,19 @@ pub struct CapabilityMissResolution {
 /// exhaustive:
 ///
 /// * `reset_committed` — the reset ran in the *same transaction* as the
-///   frontier-resolving append (see [`append_frontier_resolution`]), so the row
+///   frontier-resolving append (see `local_activity::append_frontier_resolution`), so the row
 ///   was written to `(0, [])`. A rolled-back transaction leaves the flag clear.
 /// * otherwise — nothing in this dispatch touched those columns, so the
 ///   snapshot is still exactly what the row holds.
 ///
 /// The `reset_committed` branch is exact and infallible, and deliberately so.
-/// It replaces a *fabricated* clean frontier that an earlier version
-/// substituted when a DB re-read failed. That fabrication bypassed the
-/// storage-ceiling guard. So a row already at `i32::MAX` would be released, and
-/// the `capability_misses + 1` in the release statement would raise
-/// `integer out of range`. That strands a `RUNNING` row under a live worker
-/// that orphan reclamation skips. An in-memory fact about this dispatch has no such
-/// mode, and it stays the first branch for that reason.
+/// Never substitute a *fabricated* clean frontier when a DB re-read fails.
+/// That fabrication bypasses the storage-ceiling guard. So a row already at
+/// `i32::MAX` would be released, and the `capability_misses + 1` in the
+/// release statement would raise `integer out of range`. That strands a
+/// `RUNNING` row under a live worker that orphan reclamation skips. An
+/// in-memory fact about this dispatch has no such failure mode, so it stays
+/// the first branch.
 ///
 /// # The snapshot is not authoritative on its own
 ///
@@ -1245,8 +1247,9 @@ pub(super) async fn current_frontier_miss_state(
 }
 
 /// What re-reading the capability-miss counters found (issue #804).
-/// The three cases decide differently, and collapsing any two of
-/// them reintroduces a terminal failure this issue exists to prevent.
+///
+/// The three cases decide differently. Collapsing any two of them
+/// reintroduces a terminal failure that this issue exists to prevent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum CurrentMissState {
     /// Fresh counters read from a row this worker still holds. Authoritative:

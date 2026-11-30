@@ -197,9 +197,9 @@ impl GaugeSamplerHandles {
 /// `gauge_sample_interval` (issue #2668).
 ///
 /// Each one reads the database on every worker. The fleet-wide samplers read
-/// every shard. On `poll_interval` these
-/// samplers used most of the buffers of a large deployment. Prometheus
-/// scrapes a gauge each 15 to 60 s, so a slower sample loses no reading.
+/// every shard. At `poll_interval`, these samplers use most of the buffers of
+/// a large deployment. Prometheus scrapes a gauge each 15 to 60 s, so a slower
+/// sample loses no reading.
 ///
 /// The schedule-overdue sampler keeps its adaptive cadence, so it detects a
 /// late schedule within its grace. The replication sampler keeps its own
@@ -324,8 +324,8 @@ pub(super) fn spawn_history_oversized_sampler(
     election: crate::gauge_election::GaugeElection,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        // No recorder configured: never issue the sampler SQL (issue #1428,
-        // matching `spawn_queue_depth_sampler`'s guard above).
+        // No recorder configured: never issue the sampler SQL (issue #1428).
+        // `spawn_queue_depth_sampler` has the same guard.
         if !telemetry.metrics.is_enabled() {
             return;
         }
@@ -517,11 +517,11 @@ impl ActiveWorkflowState {
 ///
 /// A pause is **boolean per queue**. So a hold seen on a readable shard is
 /// correct, whatever an unreadable shard would say: the queue is held
-/// somewhere. The cycle once skipped on any read failure. A queue paused on a
-/// healthy shard then never set the gauge to `1`. The dashboard showed
-/// nothing, and `harvest_queue_paused_too_long` could not fire for the whole
-/// outage of an unrelated shard. That broke AC8 in the compound incident where
-/// an operator needs it most (issue #619 review).
+/// somewhere. Do not skip the cycle on a read failure. A queue paused on a
+/// healthy shard would then never set the gauge to `1`. The dashboard would
+/// show nothing, and `harvest_queue_paused_too_long` could not fire for the
+/// whole outage of an unrelated shard. That breaks AC8 of issue #619 in the
+/// compound incident where an operator needs it most.
 ///
 /// This is the opposite call from [`compute_active_gauge_emissions`], on
 /// purpose. That gauge reports a *count*, and a partial fan-out gives a wrong
@@ -540,15 +540,15 @@ pub fn compute_queue_pause_emissions(
     currently_paused: &std::collections::BTreeSet<String>,
     read_failed: bool,
 ) -> (Vec<(String, bool)>, std::collections::BTreeSet<String>) {
-    // Always report what we actually observed.
+    // Always report each hold that this scan saw.
     let mut emissions: Vec<(String, bool)> = currently_paused
         .iter()
         .map(|queue| (queue.clone(), true))
         .collect();
 
     if read_failed {
-        // Union: keep any hold we could not re-observe this cycle so it stays
-        // zero-fillable, without asserting it was released.
+        // Union: keep each hold that this cycle could not observe again. It
+        // stays zero-fillable, and the gauge does not claim a release.
         let mut retained = previously_paused.clone();
         retained.extend(currently_paused.iter().cloned());
         return (emissions, retained);
@@ -731,6 +731,10 @@ fn spawn_workflow_active_sampler(
 /// drops any row with a state outside that set, with a debug log. So the
 /// bounded `state` label never carries a third value. The tests exercise the
 /// Rust guard. No test isolates the SQL predicate.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
 pub async fn sample_active_workflow_counts(
     conn: &mut diesel_async::AsyncPgConnection,
 ) -> crate::error::HarvestResult<Vec<(String, ActiveWorkflowState, u64)>> {

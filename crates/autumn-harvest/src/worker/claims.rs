@@ -181,6 +181,10 @@ impl Worker {
     /// The claim path calls this, so `harvest.db.pool.wait_duration` shows
     /// pool pressure where it costs throughput. A failed or timed-out wait is
     /// recorded too, because the caller waited for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the acquire, a pool-acquire timeout included.
     pub(super) async fn acquire_timed(
         &self,
         pool: &DbPool,
@@ -264,6 +268,11 @@ impl Worker {
     /// Each claim function opens and commits its own transaction. A
     /// rolled-back claim leaves its row `PENDING`, so a re-run is safe.
     /// See [`crate::tx_retry`] (issue #1822).
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the last claim attempt. That is the conflict
+    /// error when the attempts run out.
     pub(super) async fn claim_with_conflict_retry<T, F>(
         &self,
         conn: &mut AsyncPgConnection,
@@ -306,6 +315,8 @@ impl Worker {
 
     /// The claim's fairness mode, from [`WorkerRuntimeConfig::fairness_keys`]
     /// (issue #1976).
+    ///
+    /// [`WorkerRuntimeConfig::fairness_keys`]: super::config::WorkerRuntimeConfig::fairness_keys
     pub(super) const fn claim_fairness(&self) -> queue::ClaimFairness {
         if self.config.fairness_keys {
             queue::ClaimFairness::Keys
@@ -461,9 +472,10 @@ impl Worker {
     /// Run `max_concurrent_claims - 1` follower claim loops beside the leader.
     ///
     /// Assay #14 measured claim-loop occupancy at 0.94, which fits one claim
-    /// in flight. That loop capped throughput. A follower adds a claim in flight only while claims return
-    /// work. The leader alone still guarantees progress, so a follower needs
-    /// no timer and no listener. See `docs/design/DESIGN-claim-concurrency.md`.
+    /// in flight. That loop capped throughput. A follower adds a claim in
+    /// flight only while claims return work. The leader alone still
+    /// guarantees progress, so a follower needs no timer and no listener. See
+    /// `docs/design/DESIGN-claim-concurrency.md`.
     ///
     /// The caller joins this future with the leader. The drain therefore
     /// starts only after every claim loop returns.
@@ -593,6 +605,8 @@ impl Worker {
     /// The decider holds execution ids only. It acknowledges nothing, so a
     /// lost hint costs latency, not work (restate#4566). With owner mode off
     /// on its database, it waits and sends no query.
+    ///
+    /// [`OWNER_SCAN_SAFETY_MIN`]: super::poll::OWNER_SCAN_SAFETY_MIN
     // too_many_lines: one loop arms the wakes, starts the scans and takes, and
     // waits. Split, the arming and the wait would sit apart from each other.
     #[allow(clippy::too_many_lines)]

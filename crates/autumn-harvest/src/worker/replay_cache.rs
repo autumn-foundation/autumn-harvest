@@ -16,6 +16,12 @@ use diesel_async::AsyncPgConnection;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Loads the full history of a cache miss, ingests due wakes, then loads the
+/// history again with its stored byte count.
+///
+/// Returns `(history, history bytes, fired timers, delivered signals)`.
+/// `None` means that the ingest re-pended the task. A failed load fails the
+/// run through `fail_execution_on_error` and returns its error.
 async fn load_workflow_replay_state(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,
@@ -86,8 +92,10 @@ pub(super) const fn resident_outcome_before_drive(
 }
 
 /// The resident state of a suspension that cannot stay resident (issue
-/// #2007). A hot-swap module wins over `reason`, because it binds around
-/// every drive.
+/// #2007).
+///
+/// A hot-swap module wins over `reason`, because it binds around every
+/// drive.
 pub(super) const fn final_miss(
     hot_swapped: bool,
     reason: ResidentOutcome,
@@ -122,7 +130,7 @@ type DiskCacheEntry = (
     Option<crate::decision_owner::OwnerKey>,
 );
 
-/// Read the disk entry of a memory miss (issue #2258).
+/// Reads the disk entry of a memory miss (issue #2258).
 ///
 /// Only a decision with a pinned tenure reads the disk. Returns the entry,
 /// the Postgres delta after it and the outcome label. The label is `None`
@@ -165,7 +173,7 @@ async fn read_disk_entry(
     (entry, delta, Some(read.outcome))
 }
 
-/// Write the disk entry of a committed decision, or purge it (issue #2258).
+/// Writes the disk entry of a committed decision, or purges it (issue #2258).
 ///
 /// A suspension of a held tenure writes. Any other outcome purges. Returns
 /// the state for the memory cache, or `None` when the write task died.
@@ -205,7 +213,7 @@ pub(super) async fn write_disk_entry(
     }
 }
 
-/// Delete the disk entry of `exec_uuid`, if any (issue #2258).
+/// Deletes the disk entry of `exec_uuid`, if any (issue #2258).
 #[cfg(feature = "owner-disk-cache")]
 async fn purge_disk_entry(
     workflow_cache: &tokio::sync::Mutex<crate::cache::WorkflowCache>,
@@ -218,7 +226,7 @@ async fn purge_disk_entry(
     }
 }
 
-/// Delete the disk file of each partition in `keys` (issue #2258).
+/// Deletes the disk file of each partition in `keys` (issue #2258).
 ///
 /// Call it after the tenure set drops the tenures. A disk write checks the
 /// tenure under the partition lock, so no write lands after the delete.
@@ -280,23 +288,37 @@ async fn put_back_cache_entry(
 /// runs under the cache lock, so it cannot race the unload's eviction.
 #[derive(Clone, Copy)]
 pub(super) struct CacheOwner<'a> {
+    /// The partition of the execution.
     pub(super) key: crate::decision_owner::OwnerKey,
+    /// The epoch of the tenure that the decision pinned. `None` when it
+    /// pinned no tenure.
     pub(super) pinned: Option<crate::decision_owner::OwnerEpoch>,
+    /// The owner tenures of this worker.
     pub(super) owned: &'a Arc<crate::decision_owner::OwnedPartitions>,
 }
 
 impl CacheOwner<'_> {
+    /// Whether the decision may still cache its state.
+    ///
+    /// With a pin, the live tenure of `key` must still have the pinned epoch.
+    /// With no pin, the shard must not be in owner mode.
     pub(super) fn may_cache(&self) -> bool {
         self.owned.may_cache(self.key, self.pinned)
     }
 }
 
-/// Pin the owner tenure of an execution for its decision (issue #2251).
+/// Pins the owner tenure of an execution for its decision (issue #2251).
 ///
 /// With a tenure, each history write of the decision fences it. With owner
 /// mode on and no tenure, the decision must not write, so this fails closed
 /// with [`HarvestError::OwnershipLost`]. With owner mode off, it pins
-/// nothing and the decision runs as before.
+/// nothing and the decision runs unfenced.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::OwnershipLost`] when owner mode is on and this
+/// worker holds no tenure for the partition. It also returns that error when
+/// a held tenure cannot be pinned, because no decision scope is open.
 pub(super) fn pin_owner_tenure(
     owned: &crate::decision_owner::OwnedPartitions,
     owner_shard: crate::types::ShardId,
@@ -330,18 +352,17 @@ pub(super) fn pin_owner_tenure(
     }
 }
 
-/// Prepare the workflow task, checking the in-process LRU cache first.
+/// Prepares the workflow task, and checks the in-process LRU cache first.
 ///
-/// On a cache **hit** the worker already holds the event history snapshot from
-/// the previous suspension in its local `WorkflowCache`.  Only delta events
-/// (timer firings and signals appended since the last suspension) are loaded
-/// from Postgres, and the full history is reconstructed as
-/// `cached_events + delta_events`.  This cuts Postgres event-store reads from
-/// `O(history_size)` to `O(new_events)` on warm executions.
+/// On a cache **hit**, the worker already holds the event history snapshot
+/// from the previous suspension in its local `WorkflowCache`. Only delta
+/// events (timer firings and signals appended since the last suspension) come
+/// from Postgres. The full history is `cached_events + delta_events`. So a
+/// warm execution reads `O(new_events)` from the event store, not
+/// `O(history_size)`.
 ///
 /// On a cache **miss** (first task, evicted entry, or cache disabled when
-/// `sticky_timeout == 0`) the function falls back to the full `load_history`
-/// path.
+/// `sticky_timeout == 0`), the function loads the full history.
 ///
 /// A hit takes the entry out of the cache (issue #1798). Only a committed
 /// suspension or an ingest re-drive puts it back. An entry therefore never
@@ -355,6 +376,16 @@ pub(super) fn pin_owner_tenure(
 /// such as a pause (issue #2253). It also replays cold when its entry has
 /// another owner key. A foreign writer made that change. The owner wake was
 /// lost, or it came while a decision held the entry.
+///
+/// `None` means that the task re-pends or re-drives, and this cycle does
+/// nothing more.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`] when the task has no `workflow_exec_id`,
+/// after it fails the task. Returns [`HarvestError::OwnershipLost`] from
+/// [`pin_owner_tenure`]. A failed history load fails the run and returns its
+/// error. Other database failures return a database error.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) async fn prepare_workflow_task_with_cache(
     conn: &mut AsyncPgConnection,
@@ -401,7 +432,7 @@ pub(super) async fn prepare_workflow_task_with_cache(
     pin_owner_tenure(owned, owner_shard, &execution.workflow_id)?;
     let key = crate::decision_owner::OwnerKey::of(owner_shard, &execution.workflow_id);
     // Issue #2253: in owner mode, a foreign writer can leave an entry stale.
-    // With owner mode off, a hit behaves as before.
+    // With owner mode off, the owner key does not filter a hit.
     let owner_mode = owned.owner_mode(owner_shard);
     // An entry of another database is stale. The run moved.
     let cached =

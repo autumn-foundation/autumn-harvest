@@ -17,6 +17,13 @@ use std::time::Duration;
 pub(super) const MAX_ACTIVITY_DURATION: jiff::SignedDuration =
     jiff::SignedDuration::from_millis(i64::MAX);
 
+/// Converts `duration` to a [`jiff::SignedDuration`] within
+/// [`MAX_ACTIVITY_DURATION`].
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`], naming `field_name`, when `duration` is
+/// over [`MAX_ACTIVITY_DURATION`].
 pub(super) fn bounded_duration_from_std(
     duration: Duration,
     field_name: &str,
@@ -69,6 +76,13 @@ pub(super) fn wasm_effective_deadline(
         .or(default_start_to_close)
 }
 
+/// Parses the retry policy stored on the task row. `None` means the row has
+/// no policy.
+///
+/// # Errors
+///
+/// Returns a serialization error when the stored JSON is not a
+/// [`RetryPolicy`].
 pub(super) fn configured_retry_policy(task: &TaskQueueItem) -> HarvestResult<Option<RetryPolicy>> {
     task.retry_policy
         .clone()
@@ -77,14 +91,18 @@ pub(super) fn configured_retry_policy(task: &TaskQueueItem) -> HarvestResult<Opt
         .map_err(HarvestError::from)
 }
 
-/// 1-based attempt counter for event recording. `pub(crate)` so
-/// `timeout::force_fail_activity` (issue #765) fills the forced
-/// `ActivityFailed` event's `attempt` field the exact same way the worker's
-/// own `finalize_activity_failure` does.
+/// The 1-based attempt number for event recording. A stored attempt below 1
+/// reads as 1.
+///
+/// `timeout::force_fail_activity` (issue #765) also uses it. The forced
+/// `ActivityFailed` event then gets the same `attempt` as one that the worker
+/// finalizes itself.
 pub fn task_attempt(task: &TaskQueueItem) -> u32 {
     u32::try_from(task.attempt.max(1)).unwrap_or(1)
 }
 
+/// The retry jitter seed of a queued activity, from its execution and
+/// activity ids.
 pub(super) fn retry_stream_seed(task: &TaskQueueItem) -> u64 {
     retry_stream_seed_from_ids(task.workflow_exec_id, task.activity_id)
 }
@@ -107,6 +125,8 @@ pub(super) fn local_policy_delay(
     policy?.next_delay_with_seed(attempt, local_retry_stream_seed(exec_id, activity_id))
 }
 
+/// Hashes the ids into a jitter seed with the FNV-1a 64-bit offset basis and
+/// prime, one 8-byte word at a time. A missing id adds nothing.
 #[allow(clippy::missing_const_for_fn)]
 fn retry_stream_seed_from_ids(exec_id: Option<uuid::Uuid>, activity_id: Option<uuid::Uuid>) -> u64 {
     let mut seed = 0xcbf2_9ce4_8422_2325_u64;
@@ -150,12 +170,16 @@ pub(super) const TIMER_LOOKUP_ID_CHUNK: usize = TIMER_POSTGRES_MAX_BIND_PARAMS -
 /// Loads the un-fired `harvest_timers` rows for `timer_ids` on one execution,
 /// keyed by `timer_id`, in one statement.
 ///
-/// The mixed-batch paths used to issue one `LIMIT 1` lookup per `StartTimer`.
-/// `harvest_timers` has no `(workflow_exec_id, timer_id)` index, so each of
-/// those lookups scanned the pending-timer index. One `eq_any` lookup scans it
-/// once. The table has no unique index either, so a duplicate un-fired row for
-/// one `timer_id` is possible in principle. The earliest `fires_at` wins, with
-/// `id` as the tiebreaker, which makes the choice deterministic.
+/// `harvest_timers` has no `(workflow_exec_id, timer_id)` index, so a lookup
+/// scans the pending-timer index. One `eq_any` lookup per chunk scans it once,
+/// not once per `StartTimer` of a mixed batch. The table has no unique index
+/// either, so a duplicate un-fired row for one `timer_id` is possible in
+/// principle. The earliest `fires_at` wins, with `id` as the tiebreaker, which
+/// makes the choice deterministic.
+///
+/// # Errors
+///
+/// Returns a database error when a query fails.
 pub(super) async fn load_unfired_timers_by_id(
     conn: &mut AsyncPgConnection,
     exec_id: uuid::Uuid,
@@ -186,6 +210,13 @@ pub(super) async fn load_unfired_timers_by_id(
 /// Timer due-ness checks and the signal `received_at` column default both use
 /// Postgres `NOW()`. Deadlines from this clock stay comparable to them, even
 /// with worker clock skew.
+///
+/// `NOW()` is the start time of the current transaction. Inside a long
+/// transaction, `queue::db_clock_now` reads the wall clock instead.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
 pub(super) async fn db_clock_now(conn: &mut AsyncPgConnection) -> HarvestResult<jiff::Timestamp> {
     diesel::select(crate::cached_stmt::pg_now())
         .get_result::<crate::time::sql::SqlTimestamp>(conn)
@@ -194,6 +225,13 @@ pub(super) async fn db_clock_now(conn: &mut AsyncPgConnection) -> HarvestResult<
         .map_err(crate::error::database_error)
 }
 
+/// Converts a whole number of seconds to a [`jiff::SignedDuration`] within
+/// [`MAX_ACTIVITY_DURATION`].
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`], naming `field_name`, when `seconds` is
+/// over `i64::MAX` or the duration is over [`MAX_ACTIVITY_DURATION`].
 pub fn signed_duration_from_secs(
     seconds: u64,
     field_name: &str,
@@ -208,6 +246,18 @@ pub fn signed_duration_from_secs(
         })
 }
 
+/// The delay before the retry of a failed activity attempt. `None` means the
+/// failure is terminal.
+///
+/// A non-retryable error and an exhausted attempt cap are terminal. Without a
+/// policy, the task retries up to its `max_attempts` with full jitter over one
+/// second. A positive `retry_after` hint in the error replaces the policy
+/// delay, capped at `retry_after_ceiling`.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`] when the delay is over
+/// [`MAX_ACTIVITY_DURATION`].
 pub(super) fn next_retry_delay(
     task: &TaskQueueItem,
     error: &str,

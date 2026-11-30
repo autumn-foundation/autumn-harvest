@@ -12,13 +12,17 @@ use crate::types::{ActivityExecId, ExecutionId};
 use std::collections::HashSet;
 use std::time::Duration;
 
+/// Maps the one non-bookkeeping command of `commands` with `extractor`.
+///
+/// Returns `None` when the batch has no such command, has more than one, or
+/// `extractor` rejects it.
 fn extract_single_command<T>(
     commands: &[WorkflowCommand],
     extractor: impl Fn(&WorkflowCommand) -> Option<T>,
 ) -> Option<T> {
-    // RecordUpdateResult, RecordMarker, UpsertSearchAttributes, SetCurrentDetails
-    // and SpawnDetachedChildWorkflow are bookkeeping or fire-and-forget commands.
-    // Other code processes them, so they do not count toward the suspension type.
+    // Bookkeeping and fire-and-forget commands, such as markers, search
+    // attributes, timer arms and detached spawns, are processed elsewhere.
+    // So they do not count toward the suspension type.
     let mut iter = commands.iter().filter(|cmd| {
         !matches!(
             cmd,
@@ -40,15 +44,19 @@ fn extract_single_command<T>(
 
     let first_cmd = iter.next()?;
 
-    // Original behavior: return None if there is more than one non-marker command.
+    // A second non-bookkeeping command makes this a batch of many commands.
     if iter.next().is_some() {
         return None;
     }
 
-    // Original behavior: extractor(cmd)? means we return None if the extractor yields None.
     extractor(first_cmd)
 }
 
+/// Returns every `ScheduleActivity` of a batch that holds only those and
+/// bookkeeping, in command order.
+///
+/// Returns `None` for a batch with no `ScheduleActivity` or with any other
+/// command kind.
 pub(super) fn extract_all_scheduled_activities(
     commands: &[WorkflowCommand],
 ) -> Option<Vec<ScheduledActivityCommand>> {
@@ -106,6 +114,10 @@ pub(super) fn extract_all_scheduled_activities(
     }
 }
 
+/// Returns the activity ids of a batch that holds only `WaitForActivity`
+/// commands and bookkeeping, in command order.
+///
+/// Returns `None` for a batch with no wait or with any other command kind.
 pub(super) fn extract_all_activity_waits(
     commands: &[WorkflowCommand],
 ) -> Option<Vec<ActivityExecId>> {
@@ -138,10 +150,15 @@ pub(super) fn extract_all_activity_waits(
     }
 }
 
+/// Returns the one `StartTimer` of a batch that a single-timer suspension can
+/// persist.
+///
+/// The other commands may be signal waits, external-workflow commands and
+/// bookkeeping. Returns `None` for no timer, for two or more timers, and for
+/// any other command kind.
 pub(super) fn extract_started_timer_for_suspension(
     commands: &[WorkflowCommand],
 ) -> Option<StartedTimerCommand> {
-    // Find all StartTimer commands.
     let mut timers = commands.iter().filter_map(|cmd| {
         if let WorkflowCommand::StartTimer {
             timer_id,
@@ -165,7 +182,7 @@ pub(super) fn extract_started_timer_for_suspension(
         return None;
     }
 
-    // Now verify that all other commands in the batch are either bookkeeping OR signal waits.
+    // Every other command must be bookkeeping, a signal wait or an external-workflow command.
     let is_valid = commands.iter().all(|cmd| {
         matches!(
             cmd,
@@ -194,9 +211,11 @@ pub(super) fn extract_started_timer_for_suspension(
 }
 
 /// Extract all `StartChildWorkflow` commands when every non-bookkeeping command is
-/// a child-workflow start.  Returns `Some(children)` (may have length > 1 for
-/// parallel spawns) or `None` if any non-bookkeeping command is of a different type.
-/// `RecordMarker` and `RecordUpdateResult` are considered bookkeeping and ignored.
+/// a child-workflow start.
+///
+/// Returns `Some(children)`, with more than one child for parallel spawns. Returns
+/// `None` for a bookkeeping-only batch, or when any non-bookkeeping command is of
+/// another kind. Bookkeeping is the same set that `extract_single_command` skips.
 pub(super) fn extract_all_started_child_workflows(
     commands: &[WorkflowCommand],
 ) -> Option<Vec<StartedChildWorkflowCommand>> {
@@ -269,6 +288,9 @@ pub(super) fn extract_all_started_child_workflows(
 /// current-details breadcrumbs, and `CancelRaceLosers` from a prior sequential
 /// race. It is *additive* on purpose: it does not touch
 /// [`extract_started_timer_for_suspension`] or [`extract_all_started_child_workflows`].
+///
+/// [`persist_mixed_suspension_batch`]: super::suspension::persist_mixed_suspension_batch
+/// [`build_suspension_events`]: super::commands::build_suspension_events
 pub(super) fn extract_child_timeout_race(
     commands: &[WorkflowCommand],
 ) -> Option<(StartedChildWorkflowCommand, StartedTimerCommand)> {
@@ -354,8 +376,6 @@ pub(super) fn extract_child_timeout_race(
     }
 }
 
-// ── Mixed-kind suspension batches (issue #950) ──────────────────────────────
-
 /// A **heterogeneous** suspension batch (issue #950).
 ///
 /// It holds any combination of the four ctx-managed durable awaitables:
@@ -365,6 +385,8 @@ pub(super) fn extract_child_timeout_race(
 ///
 /// Produced by [`extract_mixed_suspension_batch`] and persisted by
 /// [`persist_mixed_suspension_batch`] in a single transaction.
+///
+/// [`persist_mixed_suspension_batch`]: super::suspension::persist_mixed_suspension_batch
 #[derive(Debug, Default)]
 pub(super) struct MixedSuspensionBatch {
     /// Fresh `ScheduleActivity` dispatches, in command-emission order.
@@ -383,7 +405,9 @@ pub(super) struct MixedSuspensionBatch {
 
 impl MixedSuspensionBatch {
     /// `true` when the batch carries no durable wait/dispatch command at all —
-    /// pure bookkeeping, which [`only_bookkeeping_commands`] owns.
+    /// pure bookkeeping, which
+    /// [`only_bookkeeping_commands`](super::commands::only_bookkeeping_commands)
+    /// owns.
     const fn is_empty(&self) -> bool {
         self.scheduled_activities.is_empty()
             && self.activity_waits.is_empty()
@@ -409,8 +433,8 @@ impl MixedSuspensionBatch {
 /// `__child_timeout:` child+timer race, N children, N signal waits, one
 /// external activity and a solo mutex acquire. Each is claimed by its own arm
 /// *before* control reaches here. So those persist byte-for-byte as they
-/// always have (AC6), and this function never shadows them. Before this issue,
-/// a batch that reaches here terminally failed the workflow. So accepting it
+/// always have (AC6), and this function never shadows them. Without this arm,
+/// a batch that reaches here fails the workflow terminally. So accepting it
 /// is strictly an improvement, and no "at least two distinct kinds" guard is
 /// needed.
 /// `legacy_suspension_shapes_are_still_claimed_by_their_own_arms` pins that
@@ -437,6 +461,8 @@ impl MixedSuspensionBatch {
 ///   `AwaitExternalWorkflow` — `split_mixed_signal_batch` strips them from the
 ///   batch before `handle_suspended_workflow` runs. A residual one here means
 ///   an unexpected path, so fail loud.
+///
+/// [`handle_suspended_workflow`]: super::suspended::handle_suspended_workflow
 pub(super) fn extract_mixed_suspension_batch(
     commands: &[WorkflowCommand],
 ) -> Option<MixedSuspensionBatch> {
@@ -556,8 +582,8 @@ pub(super) fn duplicate_start_timer_id(commands: &[WorkflowCommand]) -> Option<S
 
 /// Report a `child_id` carried by **two or more** `StartChildWorkflow` commands
 /// in the same batch (issue #950). See the call site in
-/// [`persist_mixed_suspension_batch`] for why this is a loud rejection rather
-/// than a dedupe.
+/// [`persist_mixed_suspension_batch`](super::suspension::persist_mixed_suspension_batch)
+/// for why this is a loud rejection rather than a dedupe.
 pub(super) fn duplicate_child_id(children: &[StartedChildWorkflowCommand]) -> Option<ExecutionId> {
     let mut seen: HashSet<uuid::Uuid> = HashSet::new();
     for child in children {
@@ -591,18 +617,18 @@ pub fn suspension_batch_is_persistable(commands: &[WorkflowCommand]) -> bool {
 /// AC8 (issue #950): report a `RunLocalActivity` co-batched with a sibling
 /// durable wait/dispatch command.
 ///
-/// Before this issue, [`extract_run_local_activity`] silently ignored every
-/// sibling command (`_ => {}`). So a
-/// `join!(ctx.local_activity(..), ctx.timer(..))` ran the local activity and
-/// **dropped** the `StartTimer`. The deadline was then armed a whole decision
-/// cycle late, with no error anywhere. An inline local activity resolves within
-/// the decision cycle and appends its own terminal events. So it cannot share a
-/// durable suspension park. Joining the two correctly would mean re-entering
+/// [`extract_run_local_activity`] cannot persist a durable sibling command.
+/// Without this check, a `join!(ctx.local_activity(..), ctx.timer(..))` runs
+/// the local activity and **drops** the `StartTimer`. The deadline is then
+/// armed a whole decision cycle late, with no error anywhere. An inline local
+/// activity resolves within the decision cycle and appends its own terminal
+/// events. So it cannot share a durable suspension park. Joining the two correctly would mean re-entering
 /// the workflow body mid-batch.
 ///
 /// The chosen contract is therefore **immediate typed rejection**: returns
 /// `Some(message)` naming the dropped sibling command kinds, which the caller
-/// surfaces as [`HarvestError::Config`]. Returns `None` for a local activity
+/// surfaces as [`HarvestError::Config`](crate::error::HarvestError::Config).
+/// Returns `None` for a local activity
 /// alone or alongside pure bookkeeping (the supported shape), and for a batch
 /// with no `RunLocalActivity` at all.
 ///
@@ -670,6 +696,8 @@ pub(super) fn local_activity_batch_conflict(commands: &[WorkflowCommand]) -> Opt
     ))
 }
 
+/// Returns the `ScheduleExternalActivity` of a batch whose only
+/// non-bookkeeping command it is, and `None` otherwise.
 pub(super) fn extract_single_schedule_external_activity(
     commands: &[WorkflowCommand],
 ) -> Option<ScheduledExternalActivityCommand> {
@@ -698,8 +726,7 @@ pub(super) fn extract_single_schedule_external_activity(
     })
 }
 
-// ── Local activity support ──────────────────────────────────────────────────
-
+/// One `RunLocalActivity` command, without its result channel.
 pub(super) struct LocalActivityRun {
     pub(super) activity_id: crate::types::ActivityExecId,
     pub(super) name: String,
@@ -721,25 +748,39 @@ pub(super) struct LocalActivityRun {
     pub(super) last_error: Option<String>,
 }
 
+/// A local-activity batch, split around its one `RunLocalActivity` command.
 pub(super) struct LocalActivityCommandBatch {
+    /// The events of the commands before the local activity, in order.
     pub(super) pre_schedule_events: Vec<WorkflowEvent>,
+    /// The events of the commands after the local activity, in order.
     pub(super) post_schedule_events: Vec<WorkflowEvent>,
+    /// The `SpawnDetachedChildWorkflow` commands, for the caller to create.
     pub(super) detached_commands: Vec<WorkflowCommand>,
     /// Raw `CancelRaceLosers` commands from the batch (issue #1247). Resolved
     /// by [`run_local_activity_inline`] inside its own event-append
-    /// transaction, not here — see the field's use site for why.
+    /// transaction, not here. The cancellations must commit with the winner
+    /// marker and the `LocalActivityScheduled` event of the batch.
+    ///
+    /// [`run_local_activity_inline`]: super::local_activity::run_local_activity_inline
     pub(super) race_loser_commands: Vec<WorkflowCommand>,
     pub(super) run: LocalActivityRun,
 }
 
+/// How an inline local-activity run ended. Each variant holds the events
+/// that the run appended.
 pub(super) enum LocalActivityInlineOutcome {
+    /// The run reached a terminal event.
     Complete(Vec<WorkflowEvent>),
+    /// The history reached its event or byte cap. The caller fails the run.
     HistoryCapReached {
         events: Vec<WorkflowEvent>,
         breach: HistoryCapBreach,
     },
 }
 
+/// The event-cap breach when `next_event_id` has reached `cap`.
+///
+/// Returns `None` when there is no cap or the history is below it.
 pub(super) fn local_activity_history_cap_reached(
     next_event_id: i32,
     cap: Option<u64>,
@@ -757,17 +798,21 @@ pub(super) fn local_activity_history_cap_reached(
 /// command is dropped immediately. The executor dropped the workflow
 /// coroutine when it suspended the cycle, so nobody listens on the other end.
 ///
-/// Issue #1247: before this fix, the original four kinds
-/// (`RecordMarker`, `RecordSideEffect`, `SpawnDetachedChildWorkflow`,
-/// `RunLocalActivity`) were the only ones handled. Every other command hit a
-/// `_ => {}` catch-all and was silently dropped. A co-batched `CancelTimer`
-/// lost its durable row delete and its `TimerCancelled` event. A co-batched
-/// `RecordUpdateResult` lost its `UpdateCompleted`/`UpdateFailed` event
-/// outright. No later cycle ever re-emits it.
+/// Keep the match below exhaustive (issue #1247). A `_ => {}` catch-all drops
+/// a command silently. A co-batched `CancelTimer` then loses its durable row
+/// delete and its `TimerCancelled` event. A co-batched `RecordUpdateResult`
+/// loses its `UpdateCompleted`/`UpdateFailed` event outright. No later cycle
+/// ever re-emits it.
 ///
-/// The match below is now exhaustive. Every `WorkflowCommand` variant either
-/// gets handled, is a documented no-op the caller already handles, or is
-/// provably unreachable and panics if it ever arrives.
+/// Every `WorkflowCommand` variant either gets handled, is a documented no-op
+/// the caller already handles, or is provably unreachable and panics if it
+/// ever arrives.
+///
+/// # Panics
+///
+/// Panics when `commands` holds no `RunLocalActivity`, or holds a durable
+/// awaitable, a terminal or an external-workflow command. The callers reject
+/// both shapes first.
 #[allow(clippy::too_many_lines)]
 #[expect(
     clippy::expect_used,
@@ -785,7 +830,7 @@ pub(super) fn extract_run_local_activity(
     // is the actual backstop if that guard is ever loosened.
     let (mut timer_events, _armed_indices) = plan_timer_lifecycle_pure(&commands);
 
-    // ⚡ Bolt: Pre-allocate vector capacity to avoid intermediate allocations
+    // At most one event per command, so this vector never grows.
     let mut pre_schedule_events = Vec::with_capacity(commands.len());
     let mut post_schedule_events = Vec::new();
     let mut detached_commands = Vec::new();
@@ -917,8 +962,8 @@ pub(super) fn extract_run_local_activity(
             // this function runs.
             //
             // No `_` arm on purpose. A new WorkflowCommand variant must fail
-            // to compile here, not fall through and be silently dropped
-            // again — the defect this issue fixes.
+            // to compile here, not fall through and be silently dropped. That
+            // drop is the defect of issue #1247.
             other @ (WorkflowCommand::ScheduleActivity { .. }
             | WorkflowCommand::WaitForActivity { .. }
             | WorkflowCommand::ScheduleExternalActivity { .. }

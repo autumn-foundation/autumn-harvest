@@ -14,6 +14,11 @@ use diesel::{OptionalExtension, QueryDsl, SelectableHelper};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use std::collections::HashSet;
 
+/// Returns the one `ActivityScheduled` id named `activity_name` that has no
+/// terminal event yet.
+///
+/// Two such ids are ambiguous and give a non-determinism error. No such id
+/// gives [`HarvestError::NotFound`].
 fn find_pending_scheduled_activity(
     history: &[WorkflowEvent],
     activity_name: &str,
@@ -52,6 +57,11 @@ fn find_pending_scheduled_activity(
     })
 }
 
+/// Returns `requested_activity_id` when history schedules it as
+/// `activity_name` and records no terminal event for it.
+///
+/// A schedule under another name gives a non-determinism error. A terminal
+/// event, or no schedule at all, gives [`HarvestError::NotFound`].
 fn find_pending_scheduled_activity_by_id(
     history: &[WorkflowEvent],
     requested_activity_id: ActivityExecId,
@@ -114,8 +124,8 @@ fn has_activity_terminal_event(history: &[WorkflowEvent], activity_id: ActivityE
 /// `true` if any id in `activity_waits` already has a terminal event in
 /// `history`.
 ///
-/// Shared by both of this module's post-park re-checks: issue #950 mixed
-/// suspension batches, and the cancel-race-loser check ahead of them. Each
+/// Shared by both post-park re-checks: issue #950 mixed suspension batches
+/// (`suspension.rs`), and the cancel-race-loser check (`park.rs`). Each
 /// asks whether anything in a just-parked `join!`/`race()` fan-out resolved
 /// in the window between the history load and the park's own atomic write.
 ///
@@ -140,7 +150,7 @@ fn has_activity_terminal_event(history: &[WorkflowEvent], activity_id: ActivityE
 ///
 /// `#[doc(hidden)]`: exposed for the Bolt performance harness
 /// (`benches/activity_wait_resolution_profile.rs`); not a stable API -- same
-/// convention as `WorkflowTaskPersistence::new_for_test` above.
+/// convention as `WorkflowTaskPersistence::new_for_test`.
 #[doc(hidden)]
 #[must_use]
 pub fn any_activity_wait_already_resolved(
@@ -161,6 +171,13 @@ pub fn any_activity_wait_already_resolved(
     })
 }
 
+/// Locks the execution row `FOR UPDATE` and loads its decoded history.
+///
+/// The caller must run inside a transaction, so the lock outlives this call.
+///
+/// # Errors
+///
+/// The errors of [`lock_workflow_execution_row_and_load_history`].
 pub(super) async fn lock_workflow_execution_and_load_history(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -180,6 +197,11 @@ pub(super) async fn lock_workflow_execution_and_load_history(
 /// needs row-current execution metadata under the lock gets it without a
 /// second query. An example is the PAUSED re-check of the retry path (issue
 /// #609).
+///
+/// # Errors
+///
+/// Returns [`HarvestError::NotFound`] when the execution row is gone, and a
+/// database or codec error when the lock or the history read fails.
 pub(super) async fn lock_workflow_execution_row_and_load_history(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -221,6 +243,10 @@ pub(super) async fn lock_workflow_execution_row_and_load_history(
 ///
 /// Returns `false` when the execution row is gone, which the caller treats as
 /// "nothing to serialize against" rather than an error.
+///
+/// # Errors
+///
+/// Returns a database error when the lock query fails.
 pub(super) async fn lock_workflow_execution_row_only(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -240,6 +266,10 @@ pub(super) async fn lock_workflow_execution_row_only(
 ///
 /// For an owner write that is not itself a fenced write of the row. A
 /// snapshot with no `worker_id` holds no claim, so it reads as lost.
+///
+/// # Errors
+///
+/// Returns a database error when the lock query fails.
 pub(super) async fn lock_activity_claim(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,
@@ -261,6 +291,12 @@ pub(super) async fn lock_activity_claim(
 ///
 /// `SKIP LOCKED`, as in [`queue::claim_still_held_for_update`], keeps this
 /// transaction out of a lock cycle.
+///
+/// # Errors
+///
+/// Returns a database error when a claim query fails.
+///
+/// [`fail_task_and_execution_with_history`]: super::finalize::fail_task_and_execution_with_history
 pub(super) async fn activity_epoch_check(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,
@@ -302,12 +338,27 @@ pub(super) fn log_lease_lost(task: &TaskQueueItem, write: &str) {
 ///
 /// A claimed snapshot always has a `worker_id`, so a missing one is a bug and
 /// returns an error.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::NotFound`] when the snapshot has no `worker_id`.
 pub(super) fn claim_of_task(task: &TaskQueueItem) -> HarvestResult<queue::TaskClaim> {
     queue::TaskClaim::of(task).ok_or_else(|| {
         HarvestError::NotFound(format!("task queue item {} holds no claim", task.id))
     })
 }
 
+/// Returns the scheduled activity id that `task` starts, or `None` when the
+/// row names an activity id that already has a terminal event.
+///
+/// A task row with an `activity_id` matches by id. A row without one matches
+/// the one pending schedule named `activity_name`.
+///
+/// # Errors
+///
+/// Returns a non-determinism error when the name does not match the recorded
+/// schedule, or the name alone is ambiguous. Returns
+/// [`HarvestError::NotFound`] when history has no pending schedule to match.
 pub(super) fn pending_activity_id_for_task(
     history: &[WorkflowEvent],
     task: &TaskQueueItem,
@@ -547,6 +598,9 @@ async fn read_lost_start(
 /// `handler_runs` is passed to `append_activity_started_if_pending`. The start
 /// marker commits in the same transaction as the start, so a reconciled start
 /// also has its marker (issue #1809).
+///
+/// A lost connection gives back `None` for the connection. Its result is the
+/// reconciled start, or the original error when no committed start is found.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn append_start_or_reconcile(
     pool: &DbPool,
@@ -643,6 +697,11 @@ pub async fn reconcile_lost_start_for_test(
         .map(|started| started.is_some())
 }
 
+/// Appends `ActivityStarted` for the pending activity of `task`, under the
+/// execution row lock and the task claim.
+///
+/// Returns `None`, with nothing written, when the activity is no longer
+/// pending or the claim is lost.
 async fn append_activity_started_if_pending(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,

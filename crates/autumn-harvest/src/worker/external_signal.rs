@@ -9,10 +9,8 @@ use crate::types::ExecutionId;
 use crate::{signal, store};
 use diesel_async::{AsyncConnection, AsyncPgConnection};
 
-// ---------------------------------------------------------------------------
-// SignalExternalWorkflow inline dispatch (same-shard)
-// ---------------------------------------------------------------------------
-
+/// One `SignalExternalWorkflow` command, ready for same-shard inline
+/// delivery.
 #[derive(Clone)]
 pub(super) struct SignalExternalWorkflowRun {
     pub(super) signal_id: crate::types::ExternalSignalId,
@@ -32,6 +30,8 @@ pub(super) struct SignalExternalWorkflowRun {
     pub(super) idempotency_key: Option<String>,
 }
 
+/// One `RequestCancelExternalWorkflow` command, ready for same-shard inline
+/// delivery.
 #[derive(Clone)]
 pub(super) struct CancelExternalWorkflowRun {
     pub(super) cancel_id: crate::types::ExternalCancelId,
@@ -39,13 +39,19 @@ pub(super) struct CancelExternalWorkflowRun {
     /// business key resolved to the current run at delivery time (issue
     /// #751).
     pub(super) target: crate::types::ExternalTarget,
+    /// `true` when `ExternalCancelRequested` is already durable, so the
+    /// request is not appended again.
     pub(super) already_requested: bool,
 }
 
+/// One `AwaitExternalWorkflow` command, ready for a same-shard inline read
+/// of the target outcome.
 #[derive(Clone)]
 pub(super) struct AwaitExternalWorkflowRun {
     pub(super) await_id: crate::types::ExternalAwaitId,
     pub(super) target: ExecutionId,
+    /// `true` when `ExternalAwaitRequested` is already durable, so the
+    /// request is not appended again.
     pub(super) already_requested: bool,
 }
 
@@ -61,13 +67,13 @@ pub(super) enum SignalBatchItem {
     Await(AwaitExternalWorkflowRun),
 }
 
-/// Extract `SignalExternalWorkflow` and `RecordMarker` commands in emission
-/// order.
+/// Extract the external signal, cancel and await commands, and the
+/// `RecordMarker` and `RecordSideEffect` commands, in emission order.
 ///
 /// `result_tx` channels are dropped immediately — the workflow coroutine is
-/// not awaiting them during inline dispatch. `RecordUpdateResult` and
-/// `UpsertSearchAttributes` commands are intentionally skipped here because
-/// they were already persisted by the caller before this function is invoked.
+/// not awaiting them during inline dispatch. Every other command is dropped.
+/// The caller already persisted `RecordUpdateResult` and
+/// `UpsertSearchAttributes` before this call.
 pub(super) fn extract_signal_external_workflow(
     commands: Vec<WorkflowCommand>,
 ) -> Vec<SignalBatchItem> {
@@ -146,16 +152,17 @@ pub(super) fn extract_signal_external_workflow(
 /// resolves the `ExternalSignalDelivered`/`ExternalCancelDelivered` terminal
 /// synchronously and returns it in `new_events`. The remaining `StartTimer`
 /// command then parks the task at `fires_at` (up to an hour away). This value
-/// carries the ids resolved THIS cycle down to [`persist_started_timer`]. That
+/// carries the ids resolved THIS cycle down to
+/// [`persist_started_timer`](super::suspension::persist_started_timer). That
 /// function marks the parked row wakeable and self-wakes at once, and does not
 /// sleep out the timer.
 ///
 /// Only terminals appended this cycle fill it, never a blanket history scan.
 /// So a pure `ctx.timer()` sleep never false-wakes in a workflow that did an
 /// earlier, fully observed external op. See the correctness note in
-/// [`persist_started_timer`]. Every suspension path other than the mixed
-/// timer + external arm passes [`ResolvedExternalIds::default`] (empty). So
-/// their behaviour is byte-for-byte unchanged.
+/// [`persist_started_timer`](super::suspension::persist_started_timer). Every
+/// suspension path other than the mixed timer + external arm passes
+/// [`ResolvedExternalIds::default`] (empty).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 #[allow(clippy::struct_field_names)]
 pub(super) struct ResolvedExternalIds {
@@ -165,13 +172,14 @@ pub(super) struct ResolvedExternalIds {
 }
 
 impl ResolvedExternalIds {
+    /// `true` when no external op resolved inline this cycle.
     pub(super) const fn is_empty(&self) -> bool {
         self.signal_ids.is_empty() && self.cancel_ids.is_empty() && self.await_ids.is_empty()
     }
 }
 
 /// Find an already-recorded terminal (`ExternalAwaitResolved`/`ExternalAwaitFailed`)
-/// for `await_id` in `events` (issue #757 review).
+/// for `await_id` in `events` (issue #757).
 ///
 /// [`persist_external_signal_inline`] calls it inside its awaiter-row-locked
 /// transaction. It detects that a concurrent outbox sweep already resolved this
@@ -231,8 +239,9 @@ pub(super) fn resolved_external_ids(new_events: &[WorkflowEvent]) -> ResolvedExt
 /// to history inline first; the remaining commands are passed to
 /// `handle_suspended_workflow` for normal suspension.
 ///
-/// `RecordUpdateResult` and `UpsertSearchAttributes` commands are dropped because
-/// the caller persists them before invoking this function.
+/// `RecordUpdateResult`, `UpsertSearchAttributes`, `SetCurrentDetails`,
+/// `PublishProgress`, `PublishDurableProgress` and `RecordLog` commands are
+/// dropped. The caller persists them before it calls this function.
 pub(super) fn split_mixed_signal_batch(
     commands: Vec<WorkflowCommand>,
 ) -> (Vec<SignalBatchItem>, Vec<WorkflowCommand>) {
@@ -297,25 +306,16 @@ pub(super) fn split_mixed_signal_batch(
     (signal_items, remaining)
 }
 
-/// Deliver all `SignalExternalWorkflow` commands inline and append durability events.
+/// What the inline transaction of [`persist_external_signal_inline`] returns.
 ///
-/// Same-shard delivery: writes directly to `harvest_signals` and wakes the
-/// target task. Cross-shard delivery requires the plugin's outbox and is
-/// outside the scope of this function — cross-shard targets are reported as
-/// `target_unknown`.
+/// The fields, in order:
 ///
-/// Processes each item in command-emission order so the replay cursor advances
-/// correctly. Returns all newly-appended events in emission order so the caller
-/// can extend its in-memory replay history without a DB round-trip.
-///
-/// Crash-recovery re-delivery is deduplicated when the request carried an
-/// `idempotency_key`. The partial unique index on `harvest_signals` rejects the
-/// duplicate row. The recorded key is reused verbatim from history, so a
-/// re-dispatch cannot diverge from the original delivery.
-///
-/// Returned tuple: (new history events, next event id, deferred trigger starts
-/// to spawn after commit, (`workflow_name`, `queue_name`) of targets newly
-/// cancelled inline for terminal metrics).
+/// 1. the new history events;
+/// 2. the next event id;
+/// 3. the trigger starts to spawn after commit;
+/// 4. the (`workflow_name`, `queue_name`) of each target cancelled inline, for
+///    terminal metrics;
+/// 5. the executions to check for unfinished handlers after commit.
 type InlinePersistResult = (
     Vec<WorkflowEvent>,
     i32,
@@ -324,6 +324,31 @@ type InlinePersistResult = (
     Vec<(ExecutionId, String)>,
 );
 
+/// Deliver the signal, cancel and await items inline and append their events.
+///
+/// Same-shard delivery writes directly to `harvest_signals` or cancels the
+/// target in this transaction. An item that cannot be proven same-shard keeps
+/// only its `Requested` event. The background outbox resolves it later, with
+/// placement-aware cross-shard resolution (issue #1146).
+///
+/// Processes each item in command-emission order so the replay cursor
+/// advances correctly. Returns the new events in emission order, so the caller
+/// can extend its in-memory replay history without a DB round-trip. For an
+/// await that the outbox already resolved, the list holds that recorded
+/// terminal, which this call does not append again. On success,
+/// `next_event_id` moves past the appended events.
+///
+/// Crash-recovery re-delivery is deduplicated when the request carried an
+/// `idempotency_key`. The partial unique index on `harvest_signals` rejects the
+/// duplicate row. The recorded key is reused verbatim from history, so a
+/// re-dispatch cannot diverge from the original delivery.
+///
+/// # Errors
+///
+/// Returns a database error when a write fails or a deadlock outlasts the
+/// retries. Returns an owner-fence error when this process no longer owns
+/// the decision. A delivery that the target refuses is a terminal event, not an
+/// error.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn persist_external_signal_inline(
     conn: &mut AsyncPgConnection,
@@ -348,10 +373,10 @@ pub(super) async fn persist_external_signal_inline(
     // external outbox takes that lock before it appends a terminal. Taking it
     // always would make the cancel arm hold caller-row + target-row, because
     // `cancel_workflow_execution_collect` locks the TARGET row. That adds a
-    // mutual-cancel lock-ordering cycle (A locks A then B; B locks B then A)
-    // that does not exist today. The await arm reads its target with a plain
-    // SELECT (no target lock), so caller-lock + target-read has no cycle. A pure
-    // signal/cancel batch is thus byte-for-byte unchanged (no lock, no reload).
+    // mutual-cancel lock-ordering cycle (A locks A then B; B locks B then A).
+    // The await arm reads its target with a plain SELECT (no target lock), so
+    // caller-lock + target-read has no cycle. A pure signal/cancel batch takes
+    // no lock and does no reload.
     let has_await = items
         .iter()
         .any(|item| matches!(item, SignalBatchItem::Await(_)));

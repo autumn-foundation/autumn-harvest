@@ -73,6 +73,9 @@ pub struct CapabilityMissPolicy {
     /// [`worker_stale_secs`]. This window is applied to *peers*. So it must
     /// carry the fleet-wide floor that keeps a slower-but-healthy peer visible
     /// to a fast-heartbeating claimant.
+    ///
+    /// [`capability_miss_fleet_stale_secs`]: super::capability_miss_fleet_stale_secs
+    /// [`worker_stale_secs`]: super::worker_stale_secs
     pub worker_stale_secs: i64,
 }
 
@@ -85,11 +88,10 @@ pub struct CapabilityMissPolicy {
 /// state is read on both sides of the fleet read. The two must agree
 /// before any evidence-derived bound may fire.
 ///
-/// This exists as a shared constructor because a hand-written copy of the
-/// sequence at the commit boundary once dropped the bracket. That reintroduced
-/// the registration race the bracket closes. Both the decision and
-/// its revalidation now take their `(fleet, confidence)` pair from here, so the
-/// two cannot drift apart again.
+/// A hand-written copy of the sequence at the commit boundary can drop the
+/// bracket. That reopens the registration race the bracket closes. So both
+/// the decision and its revalidation take their `(fleet, confidence)` pair
+/// from [`observe_miss_and_fleet`], and the two cannot drift apart.
 struct BracketedMissObservation {
     before: CurrentMissState,
     after: CurrentMissState,
@@ -97,6 +99,8 @@ struct BracketedMissObservation {
     confidence: MissEvidenceConfidence,
 }
 
+/// Reads the miss state of `frontier`, then the live fleet, then the miss
+/// state again. See [`BracketedMissObservation`].
 async fn observe_miss_and_fleet(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,
@@ -132,8 +136,8 @@ async fn observe_miss_and_fleet(
 /// see it. An empty set is the conservative direction. It cannot contain
 /// the claiming worker, so [`fleet_capability_evidence`] reports
 /// [`FleetCapabilityEvidence::Unavailable`]. That withholds the
-/// registry-derived configured-total bound, which fires only on a confirmed
-/// [`FleetCapabilityEvidence::AllLiveWorkersMissed`]. The distinct bound
+/// registry-derived configured-total bound, which fires only on confirmed
+/// [`AllLiveWorkersMissed`] evidence. The distinct bound
 /// and the absolute ceiling stay in force, so AC3 still holds. It also
 /// makes the escalation reason say out loud that the fleet was not
 /// confirmed.
@@ -145,6 +149,10 @@ async fn observe_miss_and_fleet(
 ///
 /// Only ever called on the miss path, which is rare by construction, so the
 /// happy path never pays for this query.
+///
+/// [`fleet_capability_evidence`]: super::fleet_capability_evidence
+/// [`FleetCapabilityEvidence::Unavailable`]: super::FleetCapabilityEvidence::Unavailable
+/// [`AllLiveWorkersMissed`]: super::FleetCapabilityEvidence::AllLiveWorkersMissed
 async fn read_live_fleet_or_degrade(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,
@@ -299,17 +307,24 @@ pub async fn refund_capability_miss_rate_limit_token(
 /// Release a claim taken by a worker with no handler for the task's type, or
 /// escalate it once the redelivery budget is exhausted (issue #804).
 ///
-/// Returns `Ok(())` on a release. The task is back at `PENDING` with a
-/// backoff, and the poll loop sees a clean no-op: the worker did nothing
-/// wrong. On escalation it routes through the ordinary terminal-failure path
-/// and returns the error. That path is `fail_task_and_execution`, which
-/// appends `WorkflowFailed` and moves the task to the DLQ like any other
-/// terminal failure. So the terminal contract does not change. Only its
-/// *reason* string and the delay before reaching it change.
+/// Returns [`TaskDispatchOutcome::Released`] on a release. The task is back
+/// at `PENDING` with a backoff, and the poll loop sees a clean no-op: the
+/// worker did nothing wrong. A lost claim returns the same outcome and
+/// writes nothing. On escalation it routes through the ordinary
+/// terminal-failure path and returns the error. That path is
+/// [`commit_terminal_failure_if_still_claimed`], which appends
+/// `WorkflowFailed` and moves the task to the DLQ like any other terminal
+/// failure. So the terminal contract does not change. Only its *reason*
+/// string and the delay before reaching it change.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::HandlerNotRegistered`] when the escalation
+/// commits. Returns a database error when the release or the terminal write
+/// fails.
 // Issue #1243: the codec registry pushed this one past the pedantic
 // limit. A struct for the existing parameters is a wider refactor than
-// routing codecs warrants. worker.rs already carries this allow on more
-// than a dozen siblings.
+// routing codecs warrants.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_capability_miss(
     conn: &mut AsyncPgConnection,
@@ -318,8 +333,9 @@ pub(super) async fn handle_capability_miss(
     metrics: &dyn crate::telemetry::MetricsRecorder,
     missing: MissingHandler<'_>,
     policy: CapabilityMissPolicy,
-    // Issue #804: did this dispatch commit a frontier
-    // reset? See `frontier_miss_state` for why this replaces a DB re-read.
+    // Issue #804: whether this dispatch committed a frontier reset. See
+    // `capability_miss::frontier_miss_state` for why this replaces a DB
+    // re-read.
     frontier_reset_committed: bool,
     // Issue #1243: configured codecs, so this write encodes under the
     // same registry replay decodes with.
@@ -508,7 +524,7 @@ async fn release_capability_miss(
             let Some(durable_distinct_workers) = released else {
                 // A concurrent poison-pill reclaim (or an operator action) took
                 // the row out from under this claim. Nothing to do and nothing
-                // to count: the row is no longer ours to release.
+                // to count: this claim no longer holds the row.
                 tracing::debug!(
                     task_id = %task.id,
                     "capability-miss release matched no row; the claim was already taken"
@@ -567,10 +583,10 @@ pub enum EscalationRevalidation {
     Withdrawn(&'static str),
 }
 
-/// The rule that decides it.
+/// Decides whether an escalation still stands at the commit boundary.
 ///
-/// A decision may become a terminal write only if the claim is still ours
-/// *and* a re-run against freshly-read evidence reaches the same answer.
+/// A decision may become a terminal write only if this worker still holds
+/// the claim *and* a re-run against freshly-read evidence reaches the same answer.
 /// Both inputs are re-read immediately before this call, so `Stands`
 /// means "no awaited read separates this conclusion from its commit".
 ///
@@ -601,7 +617,7 @@ pub(super) const fn revalidate_escalation(
             },
             // Unreachable in practice: `decidable_counters` returns `None` only
             // for `ClaimLost`, which the arm above already took. Withdrawing is
-            // the safe direction for a state we cannot re-decide from.
+            // the safe direction for a state with no counters to re-decide from.
             None => EscalationRevalidation::Withdrawn("evidence_unavailable"),
         },
     }
@@ -609,10 +625,10 @@ pub(super) const fn revalidate_escalation(
 
 /// Pay the escalation's expensive read, then re-validate it (issue #804).
 ///
-/// `fail_task_and_execution` used to load the workflow's history *after* the
-/// last evidence check. So the window in which a capable peer could go live
-/// unnoticed held an awaited read whose cost grows with the history. It was
-/// not "a few microseconds of in-memory work". The read is paid here
+/// The history load must not run *after* the last evidence check. It is an
+/// awaited read whose cost grows with the history. So it would widen the
+/// window in which a capable peer can go live unnoticed. That window must
+/// stay "a few microseconds of in-memory work". The read is paid here
 /// first. The committing call *consumes* the returned
 /// [`PreloadedFailureHistory`]. So the ordering is a compile-time property,
 /// not a comment that can drift.
@@ -776,8 +792,8 @@ async fn revalidate_escalation_evidence(
 ///   persisted set is the pre-claim count, matching `completed_releases` and the
 ///   reason string on the same line.
 ///
-/// The two sources also have different Rust types (`i32` vs `usize`), which is
-/// part of why swapping them compiled silently — `tracing` accepts either. The
+/// The two sources also have different Rust types (`i32` vs `usize`), and
+/// `tracing` accepts either, so a swap compiles silently. The
 /// helper normalises to one type so the choice is a deliberate argument rather
 /// than an incidental field name.
 pub(super) fn reported_distinct_workers(
@@ -936,7 +952,7 @@ pub enum TerminalWriteOutcome {
 /// another worker.
 ///
 /// **The claim, not just the worker.** The guard matches `crash_strikes` as
-/// well as `worker_id`. [`crate::poison_pill::requeue_orphan`] hands a
+/// well as `worker_id`. `poison_pill::requeue_orphan` hands a
 /// reclaimed row back to the pool with the *same* `worker_id` still eligible
 /// to re-claim it. A `(state, worker_id)`-only guard would pass for the new
 /// claim. This stale escalation would then terminally fail work that had
@@ -983,13 +999,13 @@ pub enum TerminalWriteOutcome {
 ///
 /// # Errors
 ///
-/// Propagates any database error; the transaction rolls back, so a failed
-/// terminal write never leaves a partially-failed run.
+/// Returns an error when the owner fence fails, and propagates any database
+/// error. The transaction rolls back, so a failed terminal write never leaves
+/// a partially-failed run.
 #[doc(hidden)]
 // Issue #1243: the codec registry pushed this one past the pedantic
 // limit. A struct for the existing parameters is a wider refactor than
-// routing codecs warrants. worker.rs already carries this allow on more
-// than a dozen siblings.
+// routing codecs warrants.
 #[allow(clippy::too_many_arguments)]
 pub async fn commit_terminal_failure_if_still_claimed<F>(
     conn: &mut AsyncPgConnection,
@@ -1053,7 +1069,7 @@ where
             {
                 return Ok(TerminalWriteOutcome::ClaimLost);
             }
-            // The claim is ours and pinned. Re-decide the escalation from
+            // This worker holds the claim under the lock. Re-decide the escalation from
             // evidence read UNDER that lock. Ownership does not move when a
             // peer re-registers. So the guard above cannot see a peer that
             // cleared itself from `capability_miss_workers` between the
@@ -1095,6 +1111,12 @@ where
 ///
 /// Returns `Ok(None)` when the escalation is withdrawn at the commit boundary;
 /// the caller then falls through to the release path.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::HandlerNotRegistered`] when the terminal failure
+/// commits. Returns the error of
+/// [`commit_terminal_failure_if_still_claimed`] when the write fails.
 async fn escalate_capability_miss(
     conn: &mut AsyncPgConnection,
     ctx: CapabilityMissCtx<'_>,
@@ -1155,7 +1177,8 @@ async fn escalate_capability_miss(
         task.session_id,
         escalation,
     );
-    // Recorded BEFORE the terminal write, deliberately. The page-severity
+    // The `before_write` closure below records the counter BEFORE the
+    // terminal write, deliberately. The page-severity
     // `harvest_no_capable_worker` rule selects on this counter. The terminal
     // write can fail transiently, and that case most needs the page. A failed
     // `fail_task_and_execution` leaves the row `RUNNING` under a *live* worker.

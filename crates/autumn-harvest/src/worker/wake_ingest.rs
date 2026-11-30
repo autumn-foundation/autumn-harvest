@@ -56,7 +56,15 @@ pub(super) fn merge_wake_events(
 /// single atomic batch, appending events in chronological occurrence order
 /// (see [`merge_wake_events`]).
 ///
-/// Returns the fired timer IDs and delivered signal names.
+/// Returns the fired timer IDs and delivered signal names. With no due timer
+/// and no pending signal, it writes nothing and returns two empty lists.
+///
+/// # Errors
+///
+/// Returns an error when a read fails, a signal payload does not decode, the
+/// owner fence fails, or a write fails. An append that loses an event-id race
+/// returns an error for which [`HarvestError::is_event_id_unique_violation`]
+/// is true.
 #[doc(hidden)] // exposed for the #779 transient-conflict integration test; not a stable API
 pub async fn ingest_due_timers_and_signals(
     conn: &mut AsyncPgConnection,
@@ -200,6 +208,10 @@ async fn requeue_parent_on_transient_ingest_conflict(
 /// The park is fenced on this handler's claim. A handler that outlived its
 /// task timeout can hit the conflict after a peer took the row. A lost claim
 /// is a no-op, so the peer keeps its ownership.
+///
+/// # Errors
+///
+/// Returns a database error when the claim lock, the park or the wake fails.
 #[doc(hidden)] // exposed for its integration test; not a stable API
 pub async fn requeue_workflow_task_after_event_id_conflict(
     conn: &mut AsyncPgConnection,
@@ -243,8 +255,8 @@ pub async fn requeue_workflow_task_after_event_id_conflict(
 /// - `Ok(None)` — a transient event-id conflict was detected. The parent task
 ///   has been re-pended for immediate re-claim, and the caller must abandon
 ///   this cycle without failing the run.
-/// - `Err(_)` — a genuine (non-conflict) error; the caller fails the execution
-///   exactly as before.
+/// - `Err(_)` — a genuine (non-conflict) error, or a failed re-drive. The
+///   caller fails the execution.
 ///
 /// The classification is scoped to the ingest boundary and is precise: only a
 /// UNIQUE violation on the `harvest_events (workflow_exec_id, event_id)`
@@ -294,6 +306,12 @@ pub async fn ingest_wake_events_or_requeue(
     }
 }
 
+/// Fails the task row `task_id` with `error`, with no claim check.
+///
+/// # Errors
+///
+/// Returns the error of [`queue::fail_task`]: `NotFound` when the row is not
+/// `PENDING` or `RUNNING`, and a database error when the update fails.
 pub(super) async fn fail_task_only(
     conn: &mut AsyncPgConnection,
     task_id: uuid::Uuid,
@@ -302,6 +320,16 @@ pub(super) async fn fail_task_only(
     queue::fail_task(conn, task_id, error).await
 }
 
+/// Fails `task` and its execution with `error`, under the claim of `worker_id`.
+///
+/// It loads the history first, so the failure can append its event. When that
+/// load fails, it updates the rows without an event. See
+/// [`fail_task_and_execution_with_history`].
+///
+/// # Errors
+///
+/// Returns the error of [`fail_task_and_execution_with_history`], such as a
+/// failed owner fence, an ambiguous claim or a database error.
 pub(super) async fn fail_task_and_execution(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,

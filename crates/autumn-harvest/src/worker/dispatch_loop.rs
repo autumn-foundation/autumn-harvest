@@ -66,8 +66,8 @@ pub(super) fn build_dispatch_semaphore(
 /// nothing shows that it targets a given shard's database. A pool override
 /// (`HarvestRunnerResources::with_sharded_pool`) can leave it aimed at the
 /// original `harvest_pool`. Without that argument, a wrong-database listener
-/// is unrepresentable here, not guarded by a heuristic (issue #522 review;
-/// re-affirmed by the issue #961 review).
+/// is unrepresentable here, not guarded by a heuristic (issues #522 and
+/// #961).
 ///
 /// `None` means poll-only for this shard — a latency cost, never a correctness
 /// one, since claiming always runs against the shard's own pool.
@@ -101,9 +101,7 @@ pub(super) fn audit_index_build_dsn<'a>(
     shard.map_or(global, |shard| multi_shard_listener_url(per_shard, shard))
 }
 
-// ---------------------------------------------------------------------------
-// Dispatch channel consume path (issue #1312)
-// ---------------------------------------------------------------------------
+// Dispatch channel consume path (issue #1312).
 
 /// Largest number of references one dispatch read asks for.
 pub(super) const DISPATCH_READ_MAX: usize = 64;
@@ -140,6 +138,11 @@ pub(super) const DISPATCH_PARKED_ROW_RELEASES: u32 = 3;
 pub(super) const DISPATCH_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Run one channel call under [`DISPATCH_CALL_TIMEOUT`].
+///
+/// # Errors
+///
+/// Returns the error of `call`, or [`HarvestError::Dispatch`] when it does
+/// not answer in time.
 pub(super) async fn dispatch_call<T>(
     call: impl std::future::Future<Output = HarvestResult<T>>,
     what: &'static str,
@@ -162,6 +165,11 @@ pub(super) async fn dispatch_call<T>(
 /// Scaling the deadline by the distinct queue count keeps a single-queue
 /// call's timeout unchanged and gives a multi-queue call the same budget
 /// per queue.
+///
+/// # Errors
+///
+/// Returns the error of `call`, or [`HarvestError::Dispatch`] when it does
+/// not answer within `timeout`.
 pub(super) async fn dispatch_call_with_timeout<T>(
     call: impl std::future::Future<Output = HarvestResult<T>>,
     what: &'static str,
@@ -258,13 +266,12 @@ pub(super) const fn dispatch_read_block(shard_count: usize, poll_interval: Durat
 ///
 /// `run_poll_loop_multi` awaits each shard's whole turn sequentially, not
 /// only its read. `dispatch_read_block` already bounds the read half, at
-/// [`MULTI_SHARD_DISPATCH_READ_BLOCK`]. `maintain` and the reconcile
-/// sweep's publish still ran under the flat five-second
-/// [`DISPATCH_CALL_TIMEOUT`]. That bound is sized for a single-shard
-/// worker with no sibling shard waiting its turn. One stalled shard's
-/// `maintain` or publish call could still park every other shard's turn
-/// behind it, for up to five seconds. That held whenever that shard's own
-/// maintenance or reconcile interval came due. Five hundred milliseconds
+/// [`MULTI_SHARD_DISPATCH_READ_BLOCK`]. The flat five-second
+/// [`DISPATCH_CALL_TIMEOUT`] is sized for a single-shard worker with no
+/// sibling shard waiting its turn. Under it, one stalled shard's `maintain`
+/// or publish call can park every other shard's turn behind it, for up to
+/// five seconds. That holds whenever that shard's own maintenance or
+/// reconcile interval comes due. Five hundred milliseconds
 /// bounds that blast radius across a fleet of shards. It stays long
 /// enough that an ordinary Redis round trip under load never spuriously
 /// trips it.
@@ -332,9 +339,9 @@ pub(super) fn dispatch_reconcile_publish_timeout(
 ///
 /// `shard_count` bounds it further to a fair share of what is free (issue
 /// #1429). `run_poll_loop_multi`'s round-robin calls this once
-/// per shard per scan. An uncapped read let the first shard visited claim
-/// the worker's entire free-permit budget in one call, starving every
-/// sibling shard until those tasks finished. `1` (single shard) divides by
+/// per shard per scan. An uncapped read lets the first shard visited claim
+/// the worker's entire free-permit budget in one call. That starves every
+/// sibling shard until those tasks finish. `1` (single shard) divides by
 /// one and changes nothing, so the pre-#1429 behaviour is unchanged there.
 pub(super) const fn dispatch_read_size(
     free_workflow: usize,
@@ -515,10 +522,13 @@ impl DispatchLoopState {
 /// drops it as soon as it holds the permit. A claim that fails drops it at once.
 /// The Postgres poll path holds a real permit instead (issue #1787). See
 /// [`PollPermits`].
+///
+/// [`PollPermits`]: super::poll::PollPermits
 #[derive(Debug)]
 pub(super) struct DispatchReservation(Arc<AtomicUsize>);
 
 impl DispatchReservation {
+    /// Reserves one permit in `counter` until the guard drops.
     pub(super) fn new(counter: &Arc<AtomicUsize>) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
         Self(Arc::clone(counter))
@@ -591,6 +601,7 @@ pub(super) struct LiveClaim {
 }
 
 impl LiveClaim {
+    /// Adds `key` to the live set. A `None` key tracks nothing.
     pub(super) fn new(
         claims: &LiveClaims,
         key: Option<ClaimKey>,
@@ -643,6 +654,9 @@ pub(super) struct UnstartedClaim {
 }
 
 impl UnstartedClaim {
+    /// Captures what a release of `task` needs.
+    ///
+    /// The refund key is set only when the claim debited a rate-limit token.
     pub(super) fn of(
         task: &TaskQueueItem,
         registry: &HandlerRegistry,
@@ -677,6 +691,8 @@ impl UnstartedClaim {
     /// The acquire retries as a result write does, so a short pool incident
     /// does not drop the release or the refund. The body stays live
     /// meanwhile, so the lease keeper does not release this claim too.
+    ///
+    /// [`refund_capability_miss_rate_limit_token`]: super::escalation::refund_capability_miss_rate_limit_token
     pub(super) async fn release(self, pool: &DbPool) {
         let Some(worker_id) = self.claim.as_ref().map(|claim| claim.worker_id.clone()) else {
             return;

@@ -75,12 +75,12 @@ pub fn shard_metric_label(shard: crate::types::ShardId) -> u16 {
 /// `fire_due_debounced_starts`, `fire_due_throttled_starts`,
 /// `fire_due_event_batches`, `fire_due_completion_deliveries`,
 /// `sweep_expired_start_idempotency`, and the three external outboxes.
-/// Passing every checker the **full** list therefore made an N-shard worker do
-/// N x N pool acquisitions and table scans every poll interval. It also
-/// coupled the shards together. `fire_due_event_batches` propagates a
-/// pool-acquisition error with `?`. So one unreachable shard aborted the rest
-/// of the pass of *every* healthy shard. Completion-callback delivery and the
-/// idempotency sweep run after it.
+/// Passing every checker the **full** list makes an N-shard worker do N x N
+/// pool acquisitions and table scans every poll interval. It also couples the
+/// shards. `fire_due_event_batches` propagates a pool-acquisition error with
+/// `?`. So one unreachable shard aborts the rest of the pass of *every*
+/// healthy shard. Completion-callback delivery and the idempotency sweep run
+/// after it.
 ///
 /// Narrowing each monitor to its own shard makes the union across the N
 /// monitors cover every shard exactly once, O(N) total. The failure of a shard
@@ -150,7 +150,7 @@ pub const MIN_SHARD_ACQUIRE_BOUND: Duration = Duration::from_secs(5);
 /// The cost is amortized, not free. A shard whose pool stays unavailable is
 /// probed again once per rotation, so the loop pays the bound each time round.
 /// That degrades throughput for the remaining shards, but never strands them.
-/// That property is what this fix is for. A cooldown that skips a known-bad
+/// That property is the purpose of the bound. A cooldown that skips a known-bad
 /// shard, or concurrent shard polls, would remove even that cost. Either needs
 /// `poll_once` to tell "acquisition timed out" from "no work". Today it does
 /// not, on purpose.
@@ -168,8 +168,8 @@ pub const fn shard_acquire_bound(multi_shard: bool, poll_interval: Duration) -> 
     // not to police normal contention. Tests use a 50ms `poll_interval`, and a
     // latency-sensitive deployment may too. That is far below a healthy
     // acquisition from a bounded pool that is busy dispatching. Used directly,
-    // it made the bound fire constantly. It starved a shard that merely had a
-    // deep backlog.
+    // it makes the bound fire constantly. It then starves a shard that merely
+    // has a deep backlog.
     if poll_interval.as_nanos() > MIN_SHARD_ACQUIRE_BOUND.as_nanos() {
         Some(poll_interval)
     } else {
@@ -189,6 +189,14 @@ pub const fn shard_acquire_bound(multi_shard: bool, poll_interval: Duration) -> 
 /// over: the pending-flag retry, or the next poll iteration. No peer shard is
 /// affected. A timeout is [`HarvestError::PoolAcquireTimeout`], so a caller
 /// can count it.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::PoolAcquireTimeout`] when no connection arrives
+/// within the bound, and the pool or fence error of
+/// [`crate::replication::fenced_acquire`] otherwise.
+///
+/// [`HarvestError::PoolAcquireTimeout`]: crate::error::HarvestError::PoolAcquireTimeout
 pub(super) async fn acquire_shard_conn(
     pool: &DbPool,
     acquire_bound: Option<Duration>,

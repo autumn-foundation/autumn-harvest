@@ -22,6 +22,22 @@ use diesel::{OptionalExtension, QueryDsl};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use std::time::Duration;
 
+/// Dead-letters `task` and fails its run at a history hard cap, in one
+/// transaction.
+///
+/// The transaction takes the owner fence, locks the execution row, then
+/// rechecks the claim of `worker_id`. It writes the DLQ entry and
+/// `WorkflowFailed`, fails the open tasks of the run, applies the
+/// parent-close cascade, evaluates completion triggers and wakes the parent.
+///
+/// Returns the deferred trigger starts, the closed children with their
+/// reasons, and the start-cancel metrics to emit after the commit.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::TerminalWriteClaimAmbiguous`] when the claim is no
+/// longer held. Returns an error when the owner fence fails, and a database
+/// error when a write fails. Each error rolls the whole transaction back.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn move_workflow_to_dlq_for_history_cap(
@@ -90,10 +106,10 @@ async fn dead_letter_for_history_cap(
             crate::notify::coalesced(conn, async |conn| {
                 use crate::schema::harvest_workflow_executions::dsl as exec_dsl;
                 let reason = reason.clone();
-                // Issue #1184: this transaction had no ownership recheck at all.
-                // A stale dispatcher whose claim had already moved could still
-                // DLQ and terminally fail a run its new owner was actively
-                // driving. Lock the execution row FIRST, before the task-row claim
+                // Issue #1184: the transaction needs an ownership recheck.
+                // Without it, a stale dispatcher whose claim moved can DLQ
+                // and terminally fail a run that its new owner drives.
+                // Lock the execution row FIRST, before the task-row claim
                 // check. That follows the documented `harvest_task_queue` convention
                 // (see the doc comment of `lock_workflow_execution_row_only`), and the
                 // later `update_workflow_execution_failed` write of this function goes
@@ -208,6 +224,10 @@ async fn dead_letter_for_history_cap(
 /// no production caller. It exists solely as a fast, DB-free pin of the
 /// decision shape that the hand-rolled loop below must match, hence
 /// `#[cfg(test)]`.
+///
+/// # Panics
+///
+/// Panics when `attempts` is empty.
 #[cfg(test)]
 pub(super) fn resolve_retry_attempts<T, E>(attempts: Vec<Result<T, E>>) -> Result<T, E> {
     let mut last_err = None;
@@ -252,6 +272,10 @@ pub(super) fn resolve_retry_attempts<T, E>(attempts: Vec<Result<T, E>>) -> Resul
 /// the first success, else surface the last failure) as a lazy loop. See
 /// that doc comment for why this is hand-rolled rather than calling it
 /// directly.
+///
+/// # Errors
+///
+/// Returns the error of the last of three attempts when every attempt fails.
 #[expect(clippy::expect_used, reason = "the retry loop runs at least once")]
 pub(super) async fn count_history_events_with_retries(
     conn: &mut AsyncPgConnection,
@@ -291,7 +315,9 @@ pub(super) async fn count_history_events_with_retries(
 /// fraction=0.75 -> 7.5). A truncating cast would round DOWN to 7 and fire at
 /// the 7th event (70% of the cap). The first integer count that actually
 /// reaches 75% is the 8th event (80%). The fraction's whole point is to warn
-/// at-or-past the configured percentage, never noticeably before it.
+/// at-or-past the configured percentage, never noticeably before it. The
+/// threshold is then clamped to `cap - 1`, so a warning can fire before the
+/// hard cap.
 ///
 /// This is a pure function of its four inputs. It performs no I/O. It does not
 /// know the execution's identity, the outcome shape, or whether the caller is a
@@ -440,6 +466,20 @@ async fn cancel_deferred_at_history_cap(
     Ok(Some(starts))
 }
 
+/// Ends a run whose history reached a hard cap, and emits its terminal metrics.
+///
+/// An accepted deferred cancel wins over the cap, and the run ends cancelled.
+/// Otherwise the run fails and its task goes to the DLQ, through
+/// [`dead_letter_for_history_cap`]. The metrics and the history-bloat warning
+/// are emitted only after that transaction commits.
+///
+/// Returns the deferred completion-trigger starts for the caller to run.
+///
+/// # Errors
+///
+/// Returns the error of the deferred cancel or of the dead-letter
+/// transaction. A lost claim gives
+/// [`HarvestError::TerminalWriteClaimAmbiguous`].
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn fail_workflow_for_history_cap(
     conn: &mut AsyncPgConnection,
@@ -516,7 +556,7 @@ pub(super) async fn fail_workflow_for_history_cap(
 
     // Issue #1184: capture the duration here, before the DLQ transaction below.
     // `record_workflow_completed` defines this value as handler runtime. A read
-    // after `move_workflow_to_dlq_for_history_cap` returns would fold in that
+    // after `dead_letter_for_history_cap` returns would fold in that
     // call's own persistence latency (row locks, the DLQ and cascade writes).
     // That inflates `harvest.workflow.duration` for hard-cap failures whenever
     // that transaction is slow. The metric is still emitted only after the
@@ -547,17 +587,16 @@ pub(super) async fn fail_workflow_for_history_cap(
     // counts this workflow task as a failure, not as a success.
     cycle_failure.failed_terminally();
 
-    // Issue #1184: emitted only now that
-    // `move_workflow_to_dlq_for_history_cap`'s transaction has actually
-    // committed. That transaction has an ownership guard, so it can roll back
-    // for a blameless claim-ambiguity reason, not just a genuine DB error.
-    // Emitting these before the call meant a rolled-back attempt still
-    // counted a decision that was never durably persisted. The eventual real
-    // attempt then counts it again. `emit_pending_workflow_metrics` fixes the
+    // Issue #1184: emitted only now that the transaction of
+    // `dead_letter_for_history_cap` has committed. That transaction has an
+    // ownership guard, so it can roll back for a blameless claim-ambiguity
+    // reason, not just a genuine DB error. An emit before the call counts a
+    // rolled-back attempt, whose decision never became durable. The eventual
+    // real attempt then counts it again. `emit_pending_workflow_metrics` fixes the
     // identical class of bug for the ordinary terminal-outcome path. This
     // path has the same failure mode, so it gets the same fix.
     //
-    // issue #1197, item 1: the same discipline now also covers the
+    // Issue #1197, item 1: the same discipline also covers the
     // completion-trigger latest-wins supersede counters this call's inline
     // same-shard trigger start may have collected.
     crate::execution::emit_start_cancel_metrics(&*telemetry.metrics, &pending_cancel_metrics);
@@ -583,18 +622,18 @@ pub(super) async fn fail_workflow_for_history_cap(
     );
 
     // Issue #704 (PR #1139 review): emit and stamp the crossing only after
-    // `move_workflow_to_dlq_for_history_cap` above returns `Ok`, never before.
+    // `dead_letter_for_history_cap` above returns `Ok`, never before.
     // Until that transaction commits, `terminal_count` is only a prediction of
     // what next_event_id becomes once `WorkflowFailed` lands, not a durable fact.
     //
-    // The previous ordering emitted and stamped ahead of that commit. That left a
-    // crash or transaction-failure window between the two steps. That window can
-    // mark `history_bloat_warned_at` off a crossing that never became durable. The
-    // `?` above propagates the error, and the execution stays RUNNING at its true,
-    // uncrossed count. But `execution.history_bloat_warned_at` is already committed
-    // as set. A retry of this decision cycle, or a later cycle on the hard-cap
-    // path, then sees `already_warned`. It can never correct the false crossing, so a signal that
-    // never fired stays silent for good.
+    // An emit and stamp ahead of that commit leave a crash or
+    // transaction-failure window between the two steps. That window can mark
+    // `history_bloat_warned_at` off a crossing that never became durable. The
+    // `?` above propagates the error, and the execution stays RUNNING at its
+    // true, uncrossed count. But `execution.history_bloat_warned_at` is already
+    // committed as set. A retry of this decision cycle, or a later cycle on the
+    // hard-cap path, then sees `already_warned`. It can never correct the false
+    // crossing, so a signal that never fired stays silent for good.
     //
     // An emit after the terminal transition commits makes `terminal_count`
     // exactly what history durably records. So the delivery semantics documented
@@ -679,6 +718,10 @@ pub(super) fn incremental_history_bytes_base(
 /// The caller passes plain values, not `&PreparedWorkflowTask`. That struct
 /// holds a resident workflow, which is not `Sync`. A reference to it across
 /// an `.await` would make the decision future not `Send`.
+///
+/// # Errors
+///
+/// Returns a database error when a byte sum fails.
 pub(super) async fn measure_history_bytes(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,

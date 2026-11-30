@@ -12,6 +12,19 @@ use crate::types::ExecutionId;
 use crate::{external_task, queue, store};
 use diesel_async::{AsyncConnection, AsyncPgConnection};
 
+/// Persist a decision cycle that parks on an external activity, then park the
+/// workflow task.
+///
+/// A new token appends `ActivityAwaitingExternal` with the bookkeeping events
+/// of the batch, and records the external task row. A token that is already
+/// recorded appends only the bookkeeping events. It wakes the workflow when
+/// the external task is no longer `PENDING`. Both paths wake the workflow
+/// again when a wake landed on the claimed row before the park.
+///
+/// # Errors
+///
+/// Returns the error of the decision fence, and any append, codec or
+/// database error. Nothing commits on an error.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) async fn persist_scheduled_external_activity(
     conn: &mut AsyncPgConnection,
@@ -85,7 +98,7 @@ pub(super) async fn persist_scheduled_external_activity(
             // ever moves parked rows.
             //
             // `had_wake_requested` closes a residual race that the `locked` check
-            // above cannot cover (PR #901 review). Some external-task completion or
+            // above cannot cover (PR #901). Some external-task completion or
             // timeout path does not share the row lock of `find_by_token_locked`.
             // An example is a distinct token whose event targets this same workflow
             // task. If such a path races between that check and the atomic UPDATE of
@@ -108,7 +121,7 @@ pub(super) async fn persist_scheduled_external_activity(
     }
 
     // `had_wake_requested` closes a race that no other check in this
-    // new-token branch covers (PR #901 review). A signal or admitted update
+    // new-token branch covers (PR #901). A signal or admitted update
     // can land while this transaction still records the external task,
     // before the atomic UPDATE of this park. Without the flag, the wake is
     // only captured as `wake_requested = TRUE` on the still-claimed row. It
@@ -180,10 +193,21 @@ pub(super) async fn persist_scheduled_external_activity(
     Ok(())
 }
 
+/// Persist the bookkeeping events of a batch with no wait command, then park
+/// the workflow task.
+///
+/// A batch that armed a durable timer reschedules the task to that deadline.
+/// Any other batch, or a wake that landed before the park, wakes the
+/// workflow at once.
+///
+/// # Errors
+///
+/// Returns the error of the decision fence, and any append, codec or
+/// database error. Nothing commits on an error.
 // Issue #1243: the codec registry pushed this one past the pedantic
 // limit. A struct for the existing parameters is a wider refactor than
-// routing codecs warrants. worker.rs already carries this allow on more
-// than a dozen siblings.
+// routing codecs warrants. Many sibling persist functions carry the same
+// allow.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_bookkeeping_and_requeue_workflow(
     conn: &mut AsyncPgConnection,

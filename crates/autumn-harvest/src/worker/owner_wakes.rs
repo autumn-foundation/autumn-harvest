@@ -25,6 +25,7 @@ pub(super) struct OwnerWakes {
     pub(super) shard: crate::types::ShardId,
     pub(super) owned: Arc<crate::decision_owner::OwnedPartitions>,
     pub(super) workflow_cache: Arc<tokio::sync::Mutex<crate::cache::WorkflowCache>>,
+    /// Wakes the poll loop when no owner decider takes the woken run.
     pub(super) woken: Arc<tokio::sync::Notify>,
     /// The hints of the owner decider of `shard` (issue #2255).
     pub(super) hints: Arc<OwnerHints>,
@@ -32,6 +33,8 @@ pub(super) struct OwnerWakes {
     pub(super) deciders: bool,
     pub(super) metrics: Arc<dyn crate::telemetry::MetricsRecorder>,
     pub(super) shutdown: CancellationToken,
+    /// The owner keys that the listener listens on, shared by every shard
+    /// task of the worker. Tests read it.
     pub(super) listening:
         Arc<std::sync::Mutex<std::collections::BTreeSet<crate::decision_owner::OwnerKey>>>,
 }
@@ -248,6 +251,14 @@ async fn sync_owner_channels(
 /// cache entry of the partition unless a newer tenure holds it. A new
 /// tenure then starts cold. The task goes back to `PENDING` under its
 /// claim, so the new owner can take it. A stale claim writes nothing.
+///
+/// Returns [`TaskDispatchOutcome::Fenced`] when the task goes back to
+/// `PENDING`. Returns [`TaskDispatchOutcome::ClaimLostAfterFailure`] when
+/// `task` carries no claim or the claim is lost.
+///
+/// # Errors
+///
+/// Returns a database error when the requeue fails.
 pub(super) async fn unload_fenced_partition(
     conn: &mut AsyncPgConnection,
     registry: &HandlerRegistry,

@@ -41,15 +41,16 @@ impl Worker {
     /// several shards from parking behind one idle shard's full
     /// `poll_interval`. It also stops one busy shard from claiming every
     /// sibling's fair share of free permits. `1` (single shard) leaves both
-    /// unbounded, byte-for-byte the pre-#1429 behaviour.
+    /// unbounded.
     ///
     /// `shard_count` also bounds `maintain` and the reconcile sweep's
     /// publish through [`dispatch_maintenance_timeout`] (issue #1429
-    /// follow-up). The read bound alone left this turn's
-    /// other two channel calls under the flat, single-shard-sized
-    /// [`DISPATCH_CALL_TIMEOUT`]. One stalled shard's maintenance or
-    /// reconcile call could then still park every sibling shard's turn
-    /// behind it, for up to five seconds.
+    /// follow-up). Without that bound, this turn's other two channel calls
+    /// stay under the flat, single-shard-sized [`DISPATCH_CALL_TIMEOUT`]. One
+    /// stalled shard's maintenance or reconcile call could then park every
+    /// sibling shard's turn behind it, for up to five seconds.
+    ///
+    /// [`DISPATCH_CALL_TIMEOUT`]: super::dispatch_loop::DISPATCH_CALL_TIMEOUT
     pub(super) async fn run_dispatch_iteration(
         &self,
         pool: &DbPool,
@@ -112,10 +113,9 @@ impl Worker {
             // Both pools are full. A reference read now would sit in this
             // worker's hands until a permit frees, which keeps it from a peer
             // that has one. Wait for a permit to free, capped at one poll
-            // interval (issue #1429). A bare sleep here held every claim on
-            // this worker idle for the whole interval. That happened even
-            // when a running task finished and freed a permit a moment
-            // later. Acquiring and immediately dropping a permit only
+            // interval (issue #1429). A bare sleep here would hold every claim
+            // on this worker idle for the whole interval. That holds even when
+            // a running task frees a permit a moment later. Acquiring and immediately dropping a permit only
             // detects that one is free. It never withholds it from a peer
             // or from this same call's own `dispatch_kind_admitted` check on
             // the next iteration.
@@ -191,9 +191,9 @@ impl Worker {
 
     /// Claim and dispatch each lease from one dispatch-channel read.
     ///
-    /// Returns how many were actually dispatched (issue #1429; extracted
-    /// from [`Self::run_dispatch_iteration`] to keep that function's line
-    /// count under clippy's `too_many_lines` threshold).
+    /// Returns how many were actually dispatched (issue #1429). Leases it
+    /// cannot start go back to the channel. Before it returns, it settles the
+    /// batch with one ack and one release call.
     pub(super) async fn dispatch_leases(
         &self,
         pool: &DbPool,
@@ -213,9 +213,8 @@ impl Worker {
         let mut to_release: Vec<(crate::dispatch::DispatchLease, Duration)> = Vec::new();
         // Leases `consume_reference` claimed and dispatched, or found already
         // terminal. One `ack_many` call replaces one `ack` call per such
-        // lease (issue #1429). A normal batch used to pay up to
-        // `DISPATCH_READ_MAX` separate acknowledgement round trips, despite
-        // `ack_many` already existing on the trait.
+        // lease (issue #1429). Per-lease acks would cost a normal batch up to
+        // `DISPATCH_READ_MAX` separate acknowledgement round trips.
         let mut to_ack: Vec<crate::dispatch::DispatchLease> = Vec::new();
         // Opens after the batch ack. A task of this batch holds a hint for
         // its own row until then. See [`DISPATCH_HINT_ACK_WAIT`].
@@ -287,13 +286,12 @@ impl Worker {
                     );
                     dispatched += 1;
                     // Only a reference this shard actually dispatched spends
-                    // its share of the pool (issue #1429). A
-                    // stale, gated, or otherwise unclaimable reference used
-                    // to spend it too, before `consume_reference` ever ran.
-                    // That could exhaust the share on references this shard
-                    // never ran. Every later claimable lease of the same
-                    // kind in this batch would then go back to
-                    // `to_release`, even with ready capacity left.
+                    // its share of the pool (issue #1429). Do not count before
+                    // `consume_reference` runs. A stale, gated, or otherwise
+                    // unclaimable reference would then exhaust the share on
+                    // references this shard never ran. Every later claimable
+                    // lease of the same kind in this batch would then go back
+                    // to `to_release`, even with ready capacity left.
                     match kind {
                         Some(crate::dispatch::DispatchKind::Workflow) => claimed_workflow += 1,
                         Some(crate::dispatch::DispatchKind::Activity) => claimed_activity += 1,
@@ -323,10 +321,10 @@ impl Worker {
     ///
     /// The batch gives such a reference straight back, so a peer with a
     /// permit can read it. The other pool can still have free permits, so
-    /// the next read still runs. Without this wait, the reader read the same
-    /// reference again at once and gave it back again. That loop made
+    /// the next read still runs. Without this wait, the reader reads the same
+    /// reference again at once and gives it back again. That loop makes
     /// thousands of channel calls per second. A channel call that completes
-    /// without a yield then starved the tasks of this worker.
+    /// without a yield then starves the tasks of this worker.
     pub(super) async fn wait_for_refused_permit(&self, refused: RefusedPools, wait: Duration) {
         if !refused.workflow && !refused.activity {
             return;
@@ -352,6 +350,8 @@ impl Worker {
     /// Settle one batch of [`Self::dispatch_leases`] in one `ack_many` and one
     /// `release_many` call (issue #1429). The ack opens `acked` for the tasks
     /// of the batch. See [`DISPATCH_HINT_ACK_WAIT`].
+    ///
+    /// [`DISPATCH_HINT_ACK_WAIT`]: super::poll::DISPATCH_HINT_ACK_WAIT
     async fn settle_leases(
         &self,
         state: &mut DispatchLoopState,
@@ -362,15 +362,12 @@ impl Worker {
     ) {
         // A failed batched call is still self-healing. A stuck ack costs one
         // redelivery; a stuck release costs one visibility-timeout wait. So
-        // neither error changes what this call returns. But swallowing it
-        // silently, with no log at all, was strictly worse than the
-        // per-lease path it replaced (issue #1429). An ACL
-        // may permit reads but deny writes, or one queue's key may carry
-        // the wrong type. Either would then stay invisible until an
-        // operator noticed the redelivery rate. `log_dispatch_error`
-        // restores that visibility,
-        // throttled the same way a read/maintain/reconcile failure already
-        // is.
+        // neither error changes what this call returns. But the error still
+        // gets a log (issue #1429). An ACL may permit reads but deny writes,
+        // or one queue's key may carry the wrong type. Without a log, either
+        // stays invisible until an operator notices the redelivery rate.
+        // `log_dispatch_error` throttles it the same way as a
+        // read/maintain/reconcile failure.
         if !to_ack.is_empty() {
             let queues: HashSet<&str> = to_ack.iter().map(|l| l.queue_name.as_str()).collect();
             // Two round trips per queue for the pipelined path
@@ -438,16 +435,14 @@ impl Worker {
     /// starve every later shard's turn. That holds for as long as that
     /// backlog kept it busy, which the closing-wait cap alone does not
     /// prevent. `1` (single shard) keeps draining the whole backlog before
-    /// its wait, unchanged.
+    /// its wait.
     ///
     /// The closing wait only runs when the loop exits idle, not when a
     /// multi-shard turn exits after its one claim (issue #1429 follow-up).
-    /// Waiting after a successful claim capped a
-    /// continuously-backlogged shard's throughput at one claim per
-    /// `dispatch_read_block`. Its current low multi-shard bound gives
-    /// roughly a hundred claims per second per worker, far below the
-    /// uncapped rate the pre-multi-shard fallback drained at. Returning
-    /// immediately after a claim instead lets the round-robin revisit this
+    /// A wait after a successful claim would cap a continuously backlogged
+    /// shard at one claim per `dispatch_read_block`. With the low multi-shard
+    /// bound, that is roughly a hundred claims per second per worker.
+    /// Returning immediately after a claim lets the round-robin revisit this
     /// shard on its very next turn, with no artificial pace on real work.
     ///
     /// Returns how many tasks were dispatched.
@@ -478,12 +473,11 @@ impl Worker {
                 break;
             }
         }
-        // The wait only paces an idle poll (issue #1429 review). A
-        // multi-shard turn that just claimed a row returns immediately
-        // instead. The round-robin can then rotate to the next shard,
-        // rather than sitting out `dispatch_read_block` with backlog
-        // still waiting. Single-shard mode only ever exits this loop
-        // idle, so it always waits, unchanged.
+        // The wait only paces an idle poll (issue #1429). A multi-shard turn
+        // that just claimed a row returns immediately instead. The
+        // round-robin can then rotate to the next shard, rather than sitting
+        // out `dispatch_read_block` with backlog still waiting. Single-shard
+        // mode only ever exits this loop idle, so it always waits.
         if idle {
             let wait = dispatch_read_block(shard_count, self.config.poll_interval);
             // A full pool also wakes on a released permit (issue #1787). A
@@ -515,15 +509,14 @@ impl Worker {
         dispatched
     }
 
-    /// Emit [`Metrics::record_shard_dispatched`] once per dispatched task
-    /// (issue #1429).
+    /// Emit `MetricsRecorder::record_shard_dispatched` once per dispatched
+    /// task (issue #1429).
     ///
     /// A batched dispatch-channel read can claim several leases in one
-    /// `run_dispatch_iteration` call. Emitting the counter once per call
-    /// regardless of the batch size under-reported by up to
-    /// `DISPATCH_READ_MAX`. So the per-shard dispatch-rate dashboard no
-    /// longer matched the counter's documented meaning. A no-op for `count
-    /// == 0`.
+    /// `run_dispatch_iteration` call. One emit per call would under-report by
+    /// up to `DISPATCH_READ_MAX`. The per-shard dispatch-rate dashboard would
+    /// then not match the counter's documented meaning. A no-op for
+    /// `count == 0`.
     pub(super) fn record_shard_dispatched_many(&self, shard: crate::types::ShardId, count: u32) {
         let label = shard_metric_label(shard);
         for _ in 0..count {
@@ -623,7 +616,7 @@ impl Worker {
                 // ack. The ack is a round trip to the channel. Holding a
                 // connection across it would keep one connection busy per
                 // in-flight reference, for a call the database has no part
-                // in (issue #1312 review).
+                // in (issue #1312).
                 drop(conn);
                 chaos_point!(DISPATCH_AFTER_CLAIM_BEFORE_ACK);
                 tracing::debug!(
@@ -806,7 +799,8 @@ impl Worker {
         .await;
     }
 
-    /// Log a channel error at most once per [`DISPATCH_ERROR_LOG_INTERVAL`].
+    /// Log a channel error at most once per
+    /// [`DISPATCH_ERROR_LOG_INTERVAL`](super::dispatch_loop::DISPATCH_ERROR_LOG_INTERVAL).
     ///
     /// A channel that is down fails on every iteration, so an unthrottled log
     /// would bury the rest of the worker's output.

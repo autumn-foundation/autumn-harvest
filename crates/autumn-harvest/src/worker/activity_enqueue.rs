@@ -32,12 +32,14 @@ pub(super) fn scheduled_activity_ids(
 /// holds the dynamic per-key rate-limit buckets (issue #699) to register
 /// lazily inside the enqueue transaction.
 ///
-/// Extracted verbatim from [`persist_scheduled_activities`] (issue #950). So
-/// the generalized mixed-batch path ([`persist_mixed_suspension_batch`])
-/// resolves an activity dispatch through the *same* code, not a drifting
+/// [`persist_scheduled_activities`] and the mixed-batch path
+/// ([`persist_mixed_suspension_batch`]) both build it (issue #950). So both
+/// resolve an activity dispatch through the *same* code, not a drifting
 /// second copy. That code covers queue/retry/timeout defaults, the #620
 /// builder floor, session pinning, concurrency and rate-limit keys, and the
 /// producer span.
+///
+/// [`persist_mixed_suspension_batch`]: super::suspension::persist_mixed_suspension_batch
 pub(super) struct ActivityEnqueuePlan {
     pub(super) activity_events: Vec<WorkflowEvent>,
     pub(super) enqueued: Vec<queue::EnqueueParams>,
@@ -98,6 +100,21 @@ pub(super) fn task_writes_result(
         })
 }
 
+/// Resolves each scheduled activity into its event, its queue row and its
+/// rate-limit buckets.
+///
+/// It reads no database. The row inherits the priority, tenant, build id and
+/// context headers of the workflow task. A `schedule_to_close` deadline is
+/// absolute, so it counts from the host clock at this call.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::HandlerNotRegistered`] when this worker has no
+/// handler for an activity, so a capable peer can take the decision. Returns
+/// [`HarvestError::Config`] for bad activity requirements or an out-of-range
+/// retry cap or timeout. It also returns it for a dynamic rate-limit key
+/// without `rps`, and for a static key with a reserved prefix. Returns a codec or serialization error when a
+/// payload or header does not encode or decode.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn build_activity_enqueue_plan(
     registry: &HandlerRegistry,
@@ -110,8 +127,9 @@ pub(super) fn build_activity_enqueue_plan(
     context_headers: Option<&serde_json::Value>,
     workflow_input: &serde_json::Value,
 ) -> HarvestResult<ActivityEnqueuePlan> {
-    // activity_events is built in scheduled_activities order (= ScheduleActivity command order).
-    // After the loop we interleave them with marker/detached-spawn events in full command order.
+    // `activity_events` follows `scheduled_activities`, which is the order of
+    // the `ScheduleActivity` commands. The caller interleaves them with the
+    // marker and detached-spawn events in full command order.
     let mut activity_events: Vec<WorkflowEvent> = Vec::with_capacity(scheduled_activities.len());
     let mut enqueued = Vec::with_capacity(scheduled_activities.len());
     let mut decoded_input: Option<serde_json::Value> = None;
@@ -188,9 +206,8 @@ pub(super) fn build_activity_enqueue_plan(
         // engine-internal machinery. schedule_to_start /
         // SessionOptions::acquisition_timeout bound them, NOT a user
         // retry/timeout floor. So they must NOT inherit the builder-level
-        // default. They keep the pre-feature resolution (call-site override →
-        // activity default), so an operator's floor never governs session
-        // acquire/release.
+        // default. They resolve call-site override → activity default only,
+        // so an operator's floor never governs session acquire/release.
         let builder_retry_default = if is_reserved {
             None
         } else {
@@ -279,17 +296,16 @@ pub(super) fn build_activity_enqueue_plan(
 
         if let Some(expr) = activity.rate_limit_key_expr {
             // A dynamic per-key rate limit requires an `rps` to derive its
-            // bucket refill rate from. `HarvestBuilder::try_build` AND the
-            // worker-startup gate (`crate::builder::validate_activity_rate_limits`,
-            // now run from `Worker::new`) both reject a dynamic key without one
-            // (RateLimitKeyExprWithoutCap). This schedule-time guard STAYS as
-            // defense-in-depth. The startup validation is the primary
-            // comprehensive gate (issue #699). Fail the schedule transaction
-            // loudly here rather than silently enqueuing the activity with NO
-            // rate limit. Without this guard the `if let Some(refill_rate)`
-            // block below is skipped entirely. Both `params.rate_limit_key` and
-            // `dynamic_rate_buckets` then stay unset, so the activity runs
-            // unrated. That is the exact failure a rate-limiting feature exists
+            // bucket refill rate from. `HarvestBuilder::try_build` rejects a
+            // dynamic key without one (RateLimitKeyExprWithoutCap). So does
+            // the worker-startup gate `crate::builder::validate_activity_rate_limits`,
+            // which `Worker::new` runs. That startup gate is the primary one
+            // (issue #699). This schedule-time guard STAYS as defense-in-depth.
+            // Fail the schedule transaction loudly here rather than silently
+            // enqueuing the activity with NO rate limit. Without this guard,
+            // the `if let Some(refill_rate)` block below is skipped entirely.
+            // Both `params.rate_limit_key` and `dynamic_rate_buckets` then
+            // stay unset, so the activity runs unrated. That is the exact failure a rate-limiting feature exists
             // to prevent.
             let Some(refill_rate) = activity.rate_limit_rps else {
                 return Err(HarvestError::Config(format!(
@@ -307,10 +323,10 @@ pub(super) fn build_activity_enqueue_plan(
             // `dyn-rate:{expr}:U` bucket so the execution is still bounded, not
             // unbounded. That bucket stays DISTINCT from a legitimately-resolved
             // empty-string tenant `Some("")`, which buckets under `L0:`. So the
-            // two never cross-throttle (issue #699). This code deliberately does NOT call
-            // `.unwrap_or_default()`, which would collapse both onto the same
-            // `L0:` bucket. Takes priority over the static
-            // `rate_limit_key` path entirely.
+            // two never cross-throttle (issue #699). This code deliberately
+            // does NOT call `.unwrap_or_default()`, which would collapse both
+            // onto the same `L0:` bucket. This path takes priority over the
+            // static `rate_limit_key` path entirely.
             // The input can be a stored envelope (issue #1979). Decode it
             // once, on first use, so a key resolves against the plaintext.
             if decoded_input.is_none() {
@@ -438,6 +454,22 @@ pub(super) fn build_activity_enqueue_plan(
     })
 }
 
+/// Persists a decision that suspends on activities, and parks the workflow
+/// task.
+///
+/// In one transaction, it appends the events in command order, writes the
+/// timer and detached-spawn changes and the rate-limit buckets, and enqueues
+/// the activity rows. It also cancels race losers, serves a fork from its
+/// record, and fails members of broken sessions. Inside a caller transaction,
+/// it opens a savepoint only when [`suspension_needs_savepoint`] says so.
+/// After the commit, it starts the deferred child runs. It wakes the workflow
+/// when a wake raced the park or the body settled an outcome itself.
+///
+/// # Errors
+///
+/// Returns the errors of [`build_activity_enqueue_plan`], an owner-fence
+/// error when this process no longer owns the decision, and a database error
+/// when a write fails.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) async fn persist_scheduled_activities(
     conn: &mut AsyncPgConnection,
@@ -477,7 +509,7 @@ pub(super) async fn persist_scheduled_activities(
 
     let offloader = registry.payload_offloader();
     // `had_wake_requested` closes a race that no other check in this function
-    // covers (PR #901 review). A signal or admitted update can land while this
+    // covers (PR #901). A signal or admitted update can land while this
     // transaction still appends events or enqueues activities, before the
     // park's own atomic UPDATE. It is then captured only as `wake_requested =
     // TRUE` on the still-claimed row, and would be silently discarded. This is
@@ -529,12 +561,10 @@ pub(super) async fn persist_scheduled_activities(
         for (bucket_key, refill_rate, burst) in &dynamic_rate_buckets {
             queue::ensure_rate_limit_bucket(conn, bucket_key, *refill_rate, *burst).await?;
         }
-        // One multi-row INSERT for the whole fan-out, not one per
-        // activity (Ledger perf pass). A decision that schedules N
-        // activities in one suspension used to cost N single-row
-        // INSERT statements here. See `queue::enqueue_batch`'s doc
-        // comment for the mechanism and the rare sticky-pin
-        // follow-up it still issues per row.
+        // One multi-row INSERT for the whole fan-out, not one INSERT per
+        // activity. A decision that schedules N activities then costs one
+        // statement, not N. The doc of `queue::enqueue_batch` explains the
+        // mechanism and the rare sticky-pin follow-up it still sends per row.
         let activity_task_ids = queue::enqueue_batch(conn, &enqueued).await?;
         let mut race_next_event_id = next_event_id.saturating_add(events_len);
         let (deferred, _race_loser_events) = apply_race_loser_cancellations(
@@ -618,8 +648,8 @@ pub(super) async fn persist_scheduled_activities(
 /// them: a detached child spawn, and the cancel of a losing child of a race.
 /// The cancel of a child on a moving shard raises the shard error. A fork
 /// reads the history of its source here. The savepoint stays for a fork, so
-/// a new error path in that read stays safe. The savepoint discards the events that the body
-/// appended before such an error. Every other error rolls back the whole
+/// a new error path in that read stays safe. The savepoint discards the
+/// events that the body appended before such an error. Every other error rolls back the whole
 /// persist transaction, so it needs no savepoint.
 pub(super) fn suspension_needs_savepoint(commands: &[WorkflowCommand], is_fork: bool) -> bool {
     is_fork

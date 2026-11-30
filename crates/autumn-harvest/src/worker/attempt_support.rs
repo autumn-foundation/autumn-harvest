@@ -13,9 +13,11 @@ use diesel_async::AsyncPgConnection;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-/// Register the static rate-limit buckets of `registry`'s activities.
+/// Registers the static rate-limit buckets of the activities of `registry`.
 ///
-/// See `Worker::register_rate_limit_buckets`, which this backs.
+/// Returns `false` when a bucket may be missing, so the caller retries. An
+/// invalid declaration is logged and counts as done. `Worker::register_rate_limit_buckets`
+/// wraps this.
 pub(super) async fn register_static_rate_limit_buckets(
     pool: &DbPool,
     acquire_bound: Option<Duration>,
@@ -29,7 +31,7 @@ pub(super) async fn register_static_rate_limit_buckets(
                 // A dynamic rate_limit(key = ...) with no rps is an invalid
                 // declaration that `HarvestBuilder::try_build` rejects. A
                 // worker built via a direct `HandlerRegistry` bypasses that
-                // validation. Surface it loudly at startup rather than run the
+                // validation. Log it as an error at startup rather than run the
                 // activity unrated (issue #699). The enqueue path also fails the
                 // schedule transaction (see `persist_scheduled_activities`).
                 if activity.rate_limit_key_expr.is_some() && activity.rate_limit_rps.is_none() {
@@ -57,15 +59,15 @@ pub(super) async fn register_static_rate_limit_buckets(
                 // reject and `HarvestBuilder::try_build`, and collides with the
                 // generated buckets. Both this registration and the lazy
                 // enqueue registration use `ON CONFLICT DO NOTHING`. So the
-                // bucket's rate/burst would depend on insertion order. Since
-                // issue #1127 it is worse. The idle-bucket GC collects those
+                // rate and burst of the bucket would depend on insertion order.
+                // Issue #1127 makes it worse. The idle-bucket GC collects those
                 // namespaces on the guarantee that everything in them
                 // re-registers with the work that needs it. A static key does
-                // not. Skip it loudly here, as the dynamic-no-rps guard above
-                // does (issue #699). The enqueue path also fails the schedule
+                // not. Skip it with an error log, as the dynamic-no-rps guard
+                // above does (issue #699). The enqueue path also fails the schedule
                 // transaction (see `persist_scheduled_activities`).
-                // The EFFECTIVE key, since `rate_limit_key` falls back to
-                // the activity name below and that is what gets registered
+                // Check the EFFECTIVE key. `rate_limit_key` falls back to the
+                // activity name below, and that name is what gets registered
                 // (issue #1127).
                 let static_key = activity.rate_limit_key.unwrap_or(activity.name);
                 if let Some(prefix) = crate::builder::RESERVED_RATE_LIMIT_KEY_PREFIXES
@@ -116,7 +118,7 @@ pub(super) async fn register_static_rate_limit_buckets(
     }
 }
 
-/// Run `attempt` every `interval` until it returns `true` or `cancel` fires.
+/// Runs `attempt` every `interval` until it returns `true` or `cancel` fires.
 ///
 /// The first run comes one `interval` after the call. A cancel also stops a
 /// run that is in progress.
@@ -145,7 +147,7 @@ pub(super) async fn retry_until_done<F, Fut>(
     }
 }
 
-/// Hand an execution's timeout strikes to a quarantine (issue #1788).
+/// Hands the timeout strikes of an execution to a quarantine (issue #1788).
 ///
 /// The count becomes 0, so a concurrent reclaim does not quarantine twice.
 /// The 0 also marks the entry as untouched. Every dispatch that clears the
@@ -157,7 +159,7 @@ pub(super) fn begin_quarantine_strikes(
     strikes.insert(exec_id, 0);
 }
 
-/// Settle an execution's strikes after its quarantine (issue #1788).
+/// Settles the strikes of an execution after its quarantine (issue #1788).
 ///
 /// A committed quarantine ends the streak. A quarantine that did not commit
 /// gets its strikes back, so the next timeout quarantines at once. It does so
@@ -179,15 +181,15 @@ pub(super) fn settle_quarantine_strikes(
     }
 }
 
-/// Tries for an executed activity's result write: pool acquires, and repeats
-/// after a session timeout.
+/// Tries for the result write of an executed activity: pool acquires, and
+/// repeats after a session timeout.
 ///
 /// Each acquire waits up to the pool bound. Ten tries ride out a short pool
 /// incident. A pool that stays full longer leaves the task to its heartbeat
-/// or `start_to_close` timeout, as before.
+/// or `start_to_close` timeout.
 pub(super) const FINALIZE_ACQUIRE_ATTEMPTS: u32 = 10;
 
-/// Emit `harvest.activity.panic` once if `result` is a contained handler panic
+/// Emits `harvest.activity.panic` once if `result` is a contained handler panic
 /// (issue #782).
 ///
 /// A contained panic carries the typed `HandlerPanic` error type in its
@@ -207,7 +209,7 @@ pub(super) fn record_activity_panic_once(
     }
 }
 
-/// Refund the rate-limit token this dispatch debited, if any (issue #1788).
+/// Refunds the rate-limit token that this dispatch debited, if any (issue #1788).
 ///
 /// Use it when setup fails after the debit and before the handler runs. A
 /// refund that fails is logged; the bucket refills on its own.
@@ -223,10 +225,11 @@ pub(super) async fn refund_debited_token(conn: &mut AsyncPgConnection, debited_k
     }
 }
 
-/// Refund the token that a failed activity start debited.
+/// Refunds the token that a failed activity start debited.
 ///
 /// The handler did not run, so the token goes back. A lost connection cannot
-/// run the refund (issue #1788). The refund then uses a new connection.
+/// run the refund (issue #1788). The refund then uses a new connection. It
+/// does nothing when `debited_key` is `None`. A failure is logged.
 #[doc(hidden)]
 pub async fn refund_after_start_error(
     pool: &DbPool,
@@ -257,7 +260,7 @@ pub async fn refund_after_start_error(
     refund_debited_token(&mut conn, debited_key).await;
 }
 
-/// Release the dispatch `token`, then return `error` unchanged.
+/// Releases the dispatch `token`, then returns `error` unchanged.
 ///
 /// Use it on each setup error after `on_dispatch` admitted the attempt and
 /// before the handler runs. A half-open probe that is not released keeps
@@ -282,6 +285,10 @@ pub(super) fn release_probe_on_error(
 /// An error here skips that step, so it releases the dispatch `token` first.
 /// A half-open probe that is not released short-circuits every later
 /// dispatch, even after the database recovers.
+///
+/// # Errors
+///
+/// Returns the error of [`retry_policy_or_fail_task`].
 pub(super) async fn finalization_retry_policy(
     pool: &DbPool,
     task: &TaskQueueItem,
@@ -296,7 +303,7 @@ pub(super) async fn finalization_retry_policy(
         .map_err(|error| release_probe_on_error(circuit_breakers, activity_name, token, error))
 }
 
-/// Parse the task's retry policy. A policy that does not parse fails the task.
+/// Parses the retry policy of the task. A policy that does not parse fails the task.
 ///
 /// The handler can already have run, so the failure write must not be lost
 /// (issue #1788). A session timeout rolls the write back, so the write runs
@@ -307,7 +314,8 @@ pub(super) async fn finalization_retry_policy(
 /// # Errors
 ///
 /// Returns the parse error after the task fails, or the write error when the
-/// write does not commit.
+/// write does not commit. Returns a pool error when no connection comes within
+/// `FINALIZE_ACQUIRE_ATTEMPTS` acquires.
 #[doc(hidden)]
 pub async fn retry_policy_or_fail_task(
     pool: &DbPool,
@@ -383,22 +391,21 @@ pub(super) const SITE_CLAIM: &str = "claim";
 /// (issue #961).
 ///
 /// `run_with_listener` registers, heartbeats and polls exactly the one `pool`
-/// it is handed. It attributes every dispatch to `shard_assignments[0]`. That
-/// was consistent while the default assignment was a literal
-/// `[ShardId::new(0)]`. Auto-resolution (this issue) widens an
-/// otherwise-unconfigured worker to **every pool shard**. A direct embedder can
-/// call this public entrypoint with a multi-shard pool. It would then register
-/// a fleet row that advertises N shards while it drains exactly one.
+/// it is handed. It attributes every dispatch to `shard_assignments[0]`.
+/// Auto-resolution (issue #961) widens a worker with no configured assignment
+/// to **every pool shard**. A direct embedder can call this public entrypoint
+/// with a multi-shard pool. It would then register a fleet row that
+/// advertises N shards while it drains exactly one.
 ///
 /// That is worse than lost throughput. A worker that falsely advertises
-/// coverage suppresses the stranded-shard signals this issue shipped
-/// (`harvest.shard.stranded_pending`, shard health's `no_live_worker`
-/// readiness gate). So the undrained shards would be invisible as well as idle.
+/// coverage suppresses the stranded-shard signals of issue #961
+/// (`harvest.shard.stranded_pending`, the `no_live_worker` readiness gate of
+/// shard health). So the undrained shards would be invisible as well as idle.
 ///
-/// Refusing to start mirrors the fail-closed posture `run()` already takes for
-/// `missing_assigned_shard_pools`: better a loud non-start than silent partial
-/// coverage. Callers that genuinely want multi-shard use `Worker::run`, which
-/// routes to `run_multi_shard` with a per-shard listener each.
+/// The refusal matches the fail-closed posture of `run()` for
+/// `missing_assigned_shard_pools`. A loud non-start is better than silent
+/// partial coverage. A caller that wants multi-shard uses `Worker::run`. It
+/// routes to `run_multi_shard`, with one listener for each shard.
 ///
 /// # Why a sharded pool is required for the rejection
 ///
@@ -416,9 +423,9 @@ pub(super) const SITE_CLAIM: &str = "claim";
 /// The residual cost in that shape is fidelity, not stranding: every dispatch is
 /// attributed to `shard_assignments[0]`, so `harvest.shard.dispatched{shard}`
 /// under-reports the other logical shards. `harvest.shard.stranded_pending` is
-/// unaffected. The worker's fleet row advertises both shards, and the worker
-/// polls the database that holds them. So no coverage alarm is suppressed. This
-/// matches the pre-#961 behaviour for the same configuration.
+/// unaffected. The fleet row of the worker advertises both shards, and the
+/// worker polls the database that holds them. So no coverage alarm is
+/// suppressed. The same configuration behaved this way before issue #961.
 #[must_use]
 pub const fn single_pool_entrypoint_rejects(
     resolved_assignments: usize,
@@ -474,52 +481,42 @@ pub(super) fn late_install_binding(
     Ok(Some(live))
 }
 
-/// Captures each of `assignments`' own per-shard dispatch channel, for
-/// [`Worker::new`] to hold for the rest of the worker's life. Reports in
-/// the same pass whether every assigned shard was covered (issue #1429).
+/// Captures the per-shard dispatch channel of each of `assignments`, for
+/// [`super::Worker::new`] to hold for the rest of the worker's life. Reports
+/// in the same pass whether every assigned shard was covered (issue #1429).
 ///
-/// `Worker::run` used to decide this multi-shard span's channels itself, by
-/// re-reading `dispatch::installed_for_shard` right before spawning the
-/// poll loop. That read ran inside a `tokio::spawn`ed task, scheduled
-/// after `Worker::new`'s own coverage validation, not synchronously with
-/// it. A second `HarvestRunner::start` for an overlapping shard set could
-/// install its own topology in that gap. This worker's poll loop would
-/// then hold the *other* runner's channels, for shards it was never
-/// validated against. That pairs the other runner's Redis endpoints with
-/// this runner's own database pools, for the rest of this worker's life.
-/// Calling this here instead, synchronously with construction's own
-/// coverage check, closed *that* gap.
+/// The capture runs synchronously with the coverage check of construction.
+/// Keep it there. A read in the spawned poll task runs after that check. A
+/// second `HarvestRunner::start` for an overlapping shard set can install its
+/// own topology in that gap. This worker would then hold the channels of the
+/// *other* runner, for shards it was never validated against. That pairs the
+/// Redis endpoints of the other runner with the database pools of this one.
 ///
-/// It reopened a narrower one one level up. `HarvestRunner::start` installs
-/// this runtime's own topology, then does further fallible work — at
-/// least one `.await` — before it ever reaches `Worker::new`. A second,
-/// overlapping `start` call can still install its own topology in *that*
-/// gap, ahead of this call.
+/// A narrower gap remains one level up. `HarvestRunner::start` installs the
+/// topology of this runtime, then does more fallible work before it reaches
+/// `Worker::new`. That work has at least one `.await`. A second, overlapping
+/// `start` call can install its own topology in *that* gap, ahead of this
+/// call.
 ///
-/// `expected_generations` closes it. Pass the generations
-/// `dispatch::install_shards` returned to that install call. Each shard's
-/// capture here is only accepted while its live channel still carries
-/// exactly that generation. A later, unrelated install mints a new
-/// generation from the shared counter. So a mismatch can only mean a
-/// stranger's install landed in the gap. That shard is left out of the
-/// map, same as if nothing were installed for it, rather than silently
-/// captured from the stranger.
+/// `expected_generations` closes it. Pass the generations that
+/// `dispatch::install_shards` returned to that install call. The capture of a
+/// shard is accepted only while its live channel still carries exactly that
+/// generation. A later, unrelated install mints a new generation from the
+/// shared counter. So a mismatch means that a foreign install landed in the
+/// gap. That shard is left out of the map, as if nothing were installed for
+/// it. It is never captured from the foreign install.
 ///
-/// `expected_generations = None` is the direct-embedder path. There is no
-/// separate install call's return value to compare against. So this
-/// simply captures whatever is live right now, as it always did before
-/// the race above was found.
+/// `expected_generations = None` is the direct-embedder path. It has no
+/// install return value to compare against. So it captures whatever is live
+/// now.
 ///
 /// Coverage and capture read the same value for each shard, in one pass,
-/// via [`crate::dispatch::installed_for_shards`]. So there is no
-/// separate window between "checked covered" and "captured" for a
-/// racing install to land in either. The capture itself has no such
-/// gap between one shard's own read and the next either (issue #1429).
-/// Every shard's entry here comes from one `INSTALLED_BY_SHARD` snapshot, not a fresh
-/// read per shard that a concurrent [`crate::dispatch::install_shards`]
-/// call could interleave with. An empty `assignments` (the
-/// unsharded/default span) is never covered here. It has no shard
-/// identity to look up, so it needs the
+/// through [`crate::dispatch::installed_for_shards`]. So a racing install
+/// cannot land between "checked covered" and "captured" (issue #1429). Every
+/// entry comes from one `INSTALLED_BY_SHARD` snapshot. A concurrent
+/// [`crate::dispatch::install_shards`] call cannot interleave with a read per
+/// shard. An empty `assignments` (the unsharded or default span) is never
+/// covered here. It has no shard identity to look up, so it needs the
 /// single-shard channel (`dispatch::install`), not this path.
 #[must_use]
 pub(super) fn capture_shard_dispatch(
@@ -534,8 +531,8 @@ pub(super) fn capture_shard_dispatch(
     (map, covered)
 }
 
-/// Whether a shard's poll loop may claim tasks, given that shard's pending
-/// fleet-registration state (issue #804).
+/// Whether the poll loop of a shard may claim tasks, given the pending
+/// fleet-registration state of that shard (issue #804).
 ///
 /// A worker whose atomic register+invalidate pair has not committed is **not a
 /// fleet member**, and claiming while unregistered is actively harmful in two
@@ -559,8 +556,8 @@ pub(super) fn capture_shard_dispatch(
 ///    fail to help. Each repeated claim of work it cannot hold manufactures
 ///    the very terminal failures issue #804 exists to prevent.
 ///
-/// Together those refute the argument for letting it keep polling ("it might
-/// be capable and rescue the task"). It cannot reliably rescue anything, and
+/// Together those refute the case for letting it keep polling ("it might be
+/// capable and rescue the task"). It cannot reliably rescue anything, and
 /// each attempt burns a strike toward a terminal quarantine.
 ///
 /// Only the **claim** is gated, never the worker. The heartbeat task keeps

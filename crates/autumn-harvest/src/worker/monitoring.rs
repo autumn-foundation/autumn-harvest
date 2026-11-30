@@ -32,7 +32,8 @@ impl Worker {
     ///
     /// `owner_shard` keys the tenures of the database. `refuse` keeps owner
     /// mode off for this worker there, for a split colocated group (ADR 0009
-    /// decision 10). The loop scans every [`OWNER_SCAN_INTERVAL`], or sooner
+    /// decision 10). The loop scans every
+    /// [`OWNER_SCAN_INTERVAL`](super::owner_loop::OWNER_SCAN_INTERVAL), or sooner
     /// when a foreign lease ends first (issue #2254). It stops at shutdown.
     /// [`Self::release_owner_partitions`] then releases its partitions after
     /// the drain.
@@ -295,6 +296,13 @@ impl Worker {
         dr_fence_targets(&self.config, fallback_pool)
     }
 
+    /// Start the background scanners, samplers and the slot tuner of this
+    /// worker.
+    ///
+    /// Per-shard monitors run once per assigned shard pool, or once on `pool`
+    /// without a sharded pool. A configured slot tuner starts on the first
+    /// call only. A later call returns fixed slot targets instead. The
+    /// returned handles own every spawned task.
     // significant_drop_tightening: `workflow_runtime`/`activity_runtime`
     // each hold withheld `OwnedSemaphorePermit`s, a "significant drop" type.
     // Each is constructed, read via `live_target_cell()`, and then moved into
@@ -304,7 +312,7 @@ impl Worker {
     // its withheld permits back into the semaphore. That is exactly the bug
     // this withholding scheme exists to prevent. The lint is a false positive
     // here: both bindings genuinely have two uses.
-    // `pressure_pools` (issue #548 review): the slot tuner's pool-pressure
+    // `pressure_pools` (issue #548): the slot tuner's pool-pressure
     // signal must observe every pool this worker dispatches tasks against,
     // not just `pool`. On the single-shard path, `pool` is the only pool, so
     // callers pass a one-element slice with it. `run_multi_shard` passes
@@ -319,7 +327,7 @@ impl Worker {
         dr_targets: Option<Vec<(crate::types::ShardId, DbPool)>>,
     ) -> WorkerMonitoringHandles {
         // Pools the queue-depth/age, concurrency, rate-limit, and history-
-        // oversized samplers aggregate over (issue #522 review). With a
+        // oversized samplers aggregate over (issue #522). With a
         // ShardedDbPool, sample every shard. These fleet-wide gauges then show
         // backlog and throttling on non-default shards too. Otherwise use the
         // single default pool (legacy behavior). All workers aggregate the
@@ -464,9 +472,9 @@ impl Worker {
         // Each checker gets the full `sharded_pool`, to *route* a started
         // follow-up to its target shard. But it gets only **its own** shard in
         // the assignment list. The cross-shard helpers in each pass iterate
-        // that list. The full list on all N checkers made the pass O(N^2). It
-        // also let one unreachable shard abort every healthy shard's remaining
-        // work. See `monitor_shard_scope`.
+        // that list. The full list on all N checkers would make the pass
+        // O(N^2). It would also let one unreachable shard abort every healthy
+        // shard's remaining work. See `monitor_shard_scope`.
         let timeout_checkers: Vec<_> = shard_pools_for_monitors
             .iter()
             .map(|(shard_pool, shard)| {
@@ -608,13 +616,12 @@ impl Worker {
         #[cfg(not(feature = "db"))]
         let rebalance_resumers: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         // One dedicated audit-export task per assigned shard (issue #1269).
-        // `enforce_timeouts_once` used to drive `fire_due_audit_exports`
-        // inline on this same cadence. Splitting it out ends the permanent
-        // self-deadlock a one-connection shard pool used to hit. The task
-        // also never holds its pooled connection across the network
-        // delivery (`audit_export::export_once_via_pool`, PR #1520 review).
-        // A slow sink no longer blocks the timeout checker for the
-        // duration of a delivery either.
+        // Keep `fire_due_audit_exports` out of `enforce_timeouts_once`.
+        // Inline there, it deadlocks a one-connection shard pool for good.
+        // The task never holds its pooled connection across the network
+        // delivery (`audit_export::export_once_via_pool`, PR #1520). So a
+        // slow sink does not block the timeout checker for the duration of a
+        // delivery either.
         let mut orphaned_audit_export_scanners: Vec<crate::scanner_health::ScannerOwner> =
             Vec::new();
         let audit_export_checkers: Vec<_> = shard_pools_for_monitors
@@ -759,7 +766,7 @@ impl Worker {
                     .clone()
                     .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
                 // Owned so the closure can move it. Sample every pool this
-                // worker dispatches against (issue #548 review), not just
+                // worker dispatches against (issue #548), not just
                 // `pool`. So pressure on any one shard's pool can still
                 // trigger a shrink for a multi-shard worker.
                 let pools_for_pressure: Vec<DbPool> = if pressure_pools.is_empty() {
@@ -866,14 +873,15 @@ impl Worker {
         // simply has no metrics sink.
         #[cfg(feature = "db")]
         let replication_sampler = dr_targets.map(|targets| {
-            // Every deployment shape, not just sharded ones. A gate on
-            // `sharded_pool.is_some()` broke the DOCUMENTED single-database
-            // configuration, `.with_dr_fencing(true)` and nothing else. It
-            // kept the claim gate and the persist assert. It had no watermark
-            // beat, so the RPO read `unknown` forever. It had no self-fence
-            // check, so a fenced worker never stopped. It kept heartbeating
-            // fleet coverage and polled while it silently claimed nothing.
-            // This sampler's docs say that state must never exist.
+            // Every deployment shape, not just sharded ones. Do not gate this
+            // on `sharded_pool.is_some()`. That gate breaks the DOCUMENTED
+            // single-database configuration, `.with_dr_fencing(true)` and
+            // nothing else. That worker keeps the claim gate and the persist
+            // assert. It has no watermark beat, so the RPO reads `unknown`
+            // forever. It has no self-fence check, so a fenced worker never
+            // stops. It keeps heartbeating fleet coverage and polling while it
+            // silently claims nothing. This sampler's docs say that state must
+            // never exist.
             // `dr_targets` is what `pin_dr_generations` fenced, so the sampler
             // watches exactly the pinned shards (issue #1823).
             spawn_replication_sampler(
@@ -939,13 +947,15 @@ impl Worker {
         }
     }
 
-    // `workflow_slot_target`/`activity_slot_target` come from
-    // `spawn_monitoring_tasks`'s `WorkerMonitoringHandles` (issue #548
-    // review). The heartbeat's in-flight count must track the dispatch
-    // semaphores' *current* tuned target, not the static `max_concurrent_*`
-    // config value. A tuner can resize away from that value at any time.
-    // Untuned workers pass an atomic fixed at the configured max. So
-    // `compute_in_flight` counts exactly as before this field existed.
+    /// Start the fleet heartbeat of this worker on `pool`.
+    ///
+    /// `workflow_slot_target` and `activity_slot_target` come from the
+    /// `WorkerMonitoringHandles` of `spawn_monitoring_tasks` (issue #548). The
+    /// heartbeat's in-flight count must track the dispatch semaphores'
+    /// *current* tuned target, not the static `max_concurrent_*` config value.
+    /// A tuner can resize away from that value at any time. An untuned worker
+    /// passes an atomic fixed at the configured max.
+    ///
     /// `registration_pending` is this **pool's own** flag, returned by
     /// `register_in_fleet` for this same pool. It is deliberately not a field
     /// on `Worker`, because `run_multi_shard` spawns one heartbeat per shard. A

@@ -8,12 +8,6 @@ use crate::store;
 use crate::types::ExecutionId;
 use diesel_async::{AsyncConnection, AsyncPgConnection};
 
-/// Append `UpdateCompleted` or `UpdateFailed` events for each
-/// `RecordUpdateResult` command in `commands`, in order.
-///
-/// Used to durably record in-flight update results before the terminal workflow
-/// event (`WorkflowCompleted`, `WorkflowFailed`, or a suspension side-effect).
-/// `next_event_id` is advanced by the number of events written.
 /// Builds the `UpdateCompleted` / `UpdateFailed` events that
 /// [`persist_update_result_commands`] appends for `commands`.
 ///
@@ -39,6 +33,19 @@ pub(super) fn update_result_events(commands: &[WorkflowCommand]) -> Vec<Workflow
         .collect()
 }
 
+/// Append `UpdateCompleted` or `UpdateFailed` events for each
+/// `RecordUpdateResult` command in `commands`, in order.
+///
+/// Used to durably record in-flight update results before the terminal workflow
+/// event (`WorkflowCompleted`, `WorkflowFailed`, or a suspension side-effect).
+/// `next_event_id` is advanced by the number of events written. With no such
+/// command, it writes nothing.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Database`] when `next_event_id` would overflow, and
+/// the error of the append when it fails. On an error, `next_event_id` does
+/// not change.
 pub(super) async fn persist_update_result_commands(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -311,7 +318,7 @@ pub(super) fn apply_search_attrs_patch_in_memory(
     base: Option<serde_json::Value>,
     commands: &[WorkflowCommand],
 ) -> Option<serde_json::Value> {
-    // ⚡ Bolt: Check for patches first to avoid unnecessary allocations
+    // Return before any allocation when no command patches the attributes.
     let has_patches = commands
         .iter()
         .any(|cmd| matches!(cmd, WorkflowCommand::UpsertSearchAttributes { .. }));
@@ -319,7 +326,7 @@ pub(super) fn apply_search_attrs_patch_in_memory(
         return base;
     }
 
-    // ⚡ Bolt: Apply patches directly to the JSON object instead of building an intermediate HashMap
+    // Patch the JSON object in place, with no intermediate map.
     let mut obj = base
         .and_then(|v| {
             if let serde_json::Value::Object(m) = v {
@@ -373,7 +380,8 @@ pub(super) fn apply_search_attrs_patch_in_memory(
 /// removals, none of its keys can exist inside a scalar/array value. So
 /// applying it is a no-op by definition: return `base` UNCHANGED rather than
 /// silently discard it into a fresh empty object. Every current caller passes
-/// that shape: the six-key diagnostic strip of [`nd_search_attrs_clear_patch`].
+/// that shape: the six-key diagnostic strip of
+/// [`nd_search_attrs_clear_patch`](super::nd_search_attrs_clear_patch).
 /// The rerun (#777) and reset-fork (#148/#538) clones and the #603 recovery
 /// clear use it. Only a patch with at least one INSERTION coerces a non-object
 /// base to a map. New key/value data requires an object shape, and there is no
@@ -413,13 +421,18 @@ pub fn apply_raw_search_attrs_patch_in_memory(
 ///
 /// Multiple `UpsertSearchAttributes` commands are merged left-to-right before
 /// the single DB update. So the cycle costs one round-trip, however many
-/// `upsert_search_attrs` calls the workflow made.
+/// `upsert_search_attrs` calls the workflow made. With no patch, it writes
+/// nothing. A pinned decision writes under its owner fence.
+///
+/// # Errors
+///
+/// Returns an error when the owner fence fails or the update fails.
 pub(super) async fn persist_search_attrs_from_commands(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
     commands: &[WorkflowCommand],
 ) -> HarvestResult<()> {
-    // ⚡ Bolt: Lazily allocate the merged map only if there are patch commands
+    // Allocate the merged map only when a patch command exists.
     let mut merged: Option<std::collections::HashMap<String, Option<serde_json::Value>>> = None;
 
     for cmd in commands {
@@ -511,6 +524,11 @@ pub(super) fn latest_current_details_update(
 /// (issue #593). Does nothing when no `SetCurrentDetails` command is present.
 /// Also does nothing when an extreme cap truncated the last value down to
 /// empty without an explicit clear (see [`latest_current_details_update`]).
+/// A pinned decision writes under its owner fence.
+///
+/// # Errors
+///
+/// Returns an error when the owner fence fails or the update fails.
 pub(super) async fn persist_current_details_from_commands(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -705,6 +723,11 @@ fn collect_durable_stream_chunks(commands: &[WorkflowCommand]) -> Vec<store::Dur
 /// The wake is one note per cycle. The post-commit sender sends it after the
 /// write commits, so a full `NOTIFY` queue cannot fail the write (issue
 /// #1796). A reader treats the wake as a hint and reads the table.
+///
+/// # Errors
+///
+/// Returns an error when the owner fence, the chunk write or the staging of
+/// the wake fails.
 pub(super) async fn persist_durable_stream_from_commands(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
