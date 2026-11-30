@@ -305,11 +305,18 @@ impl RetryBudgetRegistry {
     ) -> Option<T> {
         let policy = self.config.policy_for(activity_name)?;
         let mut buckets = self.lock();
-        // Look up first, so the common path does not allocate a key.
-        if !buckets.contains_key(activity_name) {
-            buckets.insert(activity_name.to_owned(), Bucket::full(&policy, now));
-        }
-        let bucket = buckets.get_mut(activity_name)?;
+        // Look up once. The common path then hashes the name one time and
+        // allocates no key.
+        #[allow(
+            clippy::option_if_let_else,
+            reason = "map_or_else would borrow the map twice"
+        )]
+        let bucket = match buckets.get_mut(activity_name) {
+            Some(bucket) => bucket,
+            None => buckets
+                .entry(activity_name.to_owned())
+                .or_insert_with(|| Bucket::full(&policy, now)),
+        };
         bucket.refill(&policy, now);
         // A cancelled slot that has passed can never become the tail again.
         // Each access drops such slots, so the list holds only live ones.

@@ -30,7 +30,7 @@ fn main() {
         outage_start: Duration::from_secs(10),
         outage_end: Duration::from_secs(40),
         bucket: Duration::from_secs(1),
-        horizon: Duration::from_secs(900),
+        horizon: Duration::from_mins(15),
     };
     let policy = RetryPolicy::exponential(6, Duration::from_millis(500));
     let budget = RetryBudgetPolicy::new(0.1, 10.0, 1.0);
