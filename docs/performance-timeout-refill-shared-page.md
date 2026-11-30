@@ -36,7 +36,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 | | |
 |:--|:--|
 | Postgres | 16, `pg_stat_statements` preloaded, `work_mem = 4MB`, default JIT settings |
-| Harness | `autumn-harvest/tests/integration/timeout_refill_shared_page_perf.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/timeout_refill_shared_page_perf.rs` |
 | Fixture | `N` live rows (30% `RUNNING`, 70% `PENDING`) and `2N` terminal rows. 1% of the live rows miss start-to-close, 1% miss schedule-to-start. Fixed seed. |
 | Workload | 8 passes of `find_timed_out_tasks_batch` at the default batch of 500, from a new cursor |
 | Artifacts | `docs/perf-artifacts/timeout-refill-shared-page/` (`before-*`, `after-*`) |

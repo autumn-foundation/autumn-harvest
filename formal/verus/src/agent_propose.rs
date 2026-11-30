@@ -41,7 +41,7 @@ pub open spec fn step_of(attempt: int, max: int, verdict: Verdict) -> Step {
     }
 }
 
-// mirror: autumn-harvest-agent/src/refine/propose.rs next_step
+// mirror: crates/autumn-harvest-agent/src/refine/propose.rs next_step
 pub fn next_step(attempt: u32, max: u32, verdict: Verdict) -> (r: Step)
     ensures
         r == step_of(attempt as int, max as int, verdict),

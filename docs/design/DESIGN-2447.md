@@ -117,7 +117,7 @@ impl Comparison {
 
 ## 6. Acceptance criteria and their tests
 
-All tests are in `autumn-harvest-agent/tests/eval.rs`.
+All tests are in `crates/autumn-harvest-agent/tests/eval.rs`.
 
 | Criterion | Test |
 |---|---|

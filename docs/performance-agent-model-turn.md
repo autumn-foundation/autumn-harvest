@@ -8,7 +8,7 @@ On Postgres, the `agent_model_turn` activity calls `model_turn_timed_in` at
 (`workflow.rs:832`), once per pass at `workflow.rs:710`. `AgentTask::new`
 turns the delta form on (`types.rs:220`), so a new run sends a `PrefixRef`
 and the added messages from its second turn on. The public
-[`model_turn`](../autumn-harvest-agent/src/harness.rs) (`harness.rs:583`)
+[`model_turn`](../crates/autumn-harvest-agent/src/harness.rs) (`harness.rs:583`)
 runs the same body with no live sink.
 
 Every number below is a deterministic instruction count
@@ -21,13 +21,13 @@ The suspicion holds. In the delta form, one turn costs O(W) instructions in
 the window size W, so a run of T turns costs O(T²). The prefix check in
 `window` (`harness.rs:433`) hashes the whole held window again on every
 turn. At T=200 it is 82.9% of all instructions. The module doc of
-[`transcript.rs`](../autumn-harvest-agent/src/transcript.rs) says that the
+[`transcript.rs`](../crates/autumn-harvest-agent/src/transcript.rs) says that the
 workflow hashes each message once. That holds, but the activity hashes the
 whole prefix again on each turn.
 
 ## Workload
 
-[`benches/agent_model_turn_profile.rs`](../autumn-harvest-agent/benches/agent_model_turn_profile.rs)
+[`benches/agent_model_turn_profile.rs`](../crates/autumn-harvest-agent/benches/agent_model_turn_profile.rs)
 runs one conversation of T model turns through `model_turn`:
 
 - The window starts with a system prompt and a task of 1,024 bytes of text

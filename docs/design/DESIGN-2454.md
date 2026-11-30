@@ -162,7 +162,7 @@ store has none either. The trait is the extension point, as for
 
 ## 6. Acceptance criteria and their tests
 
-The tests are in `autumn-harvest-agent/tests/episodes.rs` unless noted.
+The tests are in `crates/autumn-harvest-agent/tests/episodes.rs` unless noted.
 
 | Criterion | Test |
 |---|---|
@@ -175,7 +175,7 @@ The tests are in `autumn-harvest-agent/tests/episodes.rs` unless noted.
 | A store with no label support refuses the write | `a_store_without_labels_refuses_a_labelled_fact` |
 | A run budget of 0 stops the pass before the model call | `a_zero_budget_stops_the_pass_before_its_model_call` (unit, `consolidate.rs`, with the engine `check_llm_budget` and a `QuotaPolicy` of 0) and `a_refused_turn_ends_the_pass_as_budget_exceeded` |
 | The pass tokens are in the ledger under the pass run | `the_pass_tokens_are_in_the_ledger_under_its_run` |
-| Erase removes episodes and facts, with matching counts | `a_memory_reset_removes_episodes_and_facts_and_counts_them`; `the_report_counts_the_erased_episodes_and_facts` in `autumn-harvest-cli/src/agents.rs`; `erase_also_erases_each_scheduled_pass_of_the_agent` in `autumn-harvest-cli/tests/integration/agents_cli.rs` |
+| Erase removes episodes and facts, with matching counts | `a_memory_reset_removes_episodes_and_facts_and_counts_them`; `the_report_counts_the_erased_episodes_and_facts` in `crates/autumn-harvest-cli/src/agents.rs`; `erase_also_erases_each_scheduled_pass_of_the_agent` in `crates/autumn-harvest-cli/tests/integration/agents_cli.rs` |
 | `max_episodes = 2`: a third episode evicts the oldest, and the next pass counts it | `a_third_episode_evicts_the_oldest_and_the_next_pass_counts_it` |
 | The operator picks the pass model | `a_pass_runs_on_the_model_that_the_operator_names`, `a_pass_never_runs_on_a_model_that_the_mandate_forbids` |
 | A pass obeys the mesh budget and counts toward it | `a_pass_counts_toward_its_mesh_and_obeys_its_budget` |

@@ -9,7 +9,7 @@ edit. The edit must never go past what the operator allows.
 
 ## Decision
 
-`autumn-harvest-agent/src/agent/overlay.rs` holds the types below and the
+`crates/autumn-harvest-agent/src/agent/overlay.rs` holds the types below and the
 kernel `apply`.
 
 - `ProfileOverlay` holds the fields that a model may set: `system`,

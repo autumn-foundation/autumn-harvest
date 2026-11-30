@@ -13,7 +13,7 @@ target side of a shard migration (`docs/sharding.md`): it hashes a decoded
 event history down to one string an operator can compare, so a migration can
 say not only *that* the copy verified but *what* it agreed on.
 
-The harness is `autumn-harvest/benches/history_fingerprint_profile.rs`,
+The harness is `crates/autumn-harvest/benches/history_fingerprint_profile.rs`,
 newly added by this change. It reuses `replay_profile_support.rs`'s
 `build_history` — the exact issue #135 history shape (`ActivityScheduled`/
 `ActivityCompleted` pairs, each carrying a ~230-byte realistic JSON payload)
@@ -121,7 +121,7 @@ one matching free) per event.
 
 ## 🔧 Change
 
-`autumn-harvest/src/shard_rebalance.rs`, `history_fingerprint`, step 1 only:
+`crates/autumn-harvest/src/shard_rebalance.rs`, `history_fingerprint`, step 1 only:
 
 * One `Vec<u8>` (`canonical`) is allocated before the loop.
 * Each iteration `clear()`s it, `serde_json::to_writer`s the event into it,

@@ -185,7 +185,7 @@ Monitor the **hit ratio** (`cache_hit / (cache_hit + cache_miss)`) per worker. W
 
 ## Decision cost
 
-Sticky routing makes the history load of a warm decision `O(new_events)`. A cold decision replays the workflow from the top, so its CPU cost grows linearly with history length. A resident decision does not replay, so its cost stays roughly constant. The `decision_cost`, `decision_wall` and `decision_cost_warm` groups in `autumn-harvest/benches/replay_bench.rs` measure this at 1k, 5k and 10k events:
+Sticky routing makes the history load of a warm decision `O(new_events)`. A cold decision replays the workflow from the top, so its CPU cost grows linearly with history length. A resident decision does not replay, so its cost stays roughly constant. The `decision_cost`, `decision_wall` and `decision_cost_warm` groups in `crates/autumn-harvest/benches/replay_bench.rs` measure this at 1k, 5k and 10k events:
 
 ```sh
 cargo bench -p autumn-harvest --no-default-features --features testing \

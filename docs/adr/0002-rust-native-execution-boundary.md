@@ -172,9 +172,9 @@ worker protocols are neither proof nor test; they are a maintenance mortgage.
 
 ## References
 
-- `autumn-harvest/src/context.rs` - `ScheduleExternalActivity` command and
+- `crates/autumn-harvest/src/context.rs` - `ScheduleExternalActivity` command and
   workflow/activity execution boundary.
-- `autumn-harvest/src/external_task.rs` - durable task-token completion.
-- `autumn-harvest/src/worker.rs` - worker runtime, task claiming, dispatch,
+- `crates/autumn-harvest/src/external_task.rs` - durable task-token completion.
+- `crates/autumn-harvest/src/worker.rs` - worker runtime, task claiming, dispatch,
   timeout, retry, and wakeup semantics.
 - `README.md` - external completion, worker fleet, and architecture summary.

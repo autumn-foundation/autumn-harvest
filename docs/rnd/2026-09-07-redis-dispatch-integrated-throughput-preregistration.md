@@ -92,7 +92,7 @@ suite. All are recorded again in the report's stubs list.
 - `docs/assays/0001-redis-adapter-throughput-ceiling.md` and
   `docs/assays/0002-redis-matched-workload-vs-postgres.md`: the standalone
   numbers and the re-charter this assay discharges.
-- `docs/benchmarks.md` and `autumn-harvest/benches/e2e_bench.rs`: the pool
+- `docs/benchmarks.md` and `crates/autumn-harvest/benches/e2e_bench.rs`: the pool
   shape and the "idle box" rule (check the replay control drift before
   comparing).
 - `docs/performance.md`: the Postgres claim-path numbers that explain any

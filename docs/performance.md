@@ -178,7 +178,7 @@ back).
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16.13 (Ubuntu), default `shared_buffers` |
 | Profile | `bench` (release). Debug was measured too — see [profile](#profile-does-not-matter) |
-| Harness | `autumn-harvest/tests/integration/claim_bench_support.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/claim_bench_support.rs` |
 
 `HARVEST_TEST_DATABASE_URL` is treated as an **admin** URL, not a target
 database: the role it names **must be able to `CREATE DATABASE`**, because a
@@ -2771,7 +2771,7 @@ standalone note rather than part of the claim-path attribution table above:
   — batching the N+1 in `GET /workflows/{id}/children?depth=N` (issue #786-adjacent).
 * [`docs/performance-history-bloat-filter.md`](performance-history-bloat-filter.md)
   — the `min_history_events` and `history_bloat_min_events` filters of three
-  `autumn-harvest-plugin/src/api.rs` queries. `COUNT(*) >= N` counted every
+  `crates/autumn-harvest-plugin/src/api.rs` queries. `COUNT(*) >= N` counted every
   event of a run. A bounded `EXISTS (... OFFSET N-1 LIMIT 1)` reads at most N
   rows (buffers 3,976 → 94 on a 448,175-event run, -97.6%). Shipped.
 * [`docs/performance-schedule-overdue-aux.md`](performance-schedule-overdue-aux.md)

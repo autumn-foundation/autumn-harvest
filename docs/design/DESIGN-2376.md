@@ -112,7 +112,7 @@ pub struct AnonymisedReport {
 
 ## 6. Acceptance criteria and their tests
 
-All tests are in `autumn-harvest-agent/tests/eval.rs` unless named.
+All tests are in `crates/autumn-harvest-agent/tests/eval.rs` unless named.
 
 | Criterion | Test |
 |---|---|

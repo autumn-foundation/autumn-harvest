@@ -1,7 +1,7 @@
 # The mutex terminal sweep scanned every waiter row
 
 🎯 **Workload.** Each workflow terminal transition runs
-`mutex::sweep_terminal_holder_and_wake` (`autumn-harvest/src/mutex.rs`).
+`mutex::sweep_terminal_holder_and_wake` (`crates/autumn-harvest/src/mutex.rs`).
 The completion-trigger evaluator, continue-as-new sealing and reset call it.
 [The `table_present` page](performance-mutex-terminal-sweep-table-present.md)
 lists the exact paths. The first statement of the sweep is
@@ -30,7 +30,7 @@ A deployment that serializes work on a few hot keys can queue thousands of
 runs.
 
 The harness is
-`autumn-harvest/tests/integration/mutex_waiter_holder_scan_perf.rs`. It seeds
+`crates/autumn-harvest/tests/integration/mutex_waiter_holder_scan_perf.rs`. It seeds
 [`fixture.sql`](perf-artifacts/mutex-waiter-holder-scan/fixture.sql) at
 1,000, 10,000 and 100,000 waiter rows. The rows stand for other runs on the
 shard:

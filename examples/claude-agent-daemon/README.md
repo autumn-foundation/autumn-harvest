@@ -1,7 +1,7 @@
 # claude-agent-daemon
 
 A **local daemon** that runs Claude agent sessions as **durable workflows**, on
-the embedded [`autumn-harvest-sqlite`](../../autumn-harvest-sqlite) backend.
+the embedded [`autumn-harvest-sqlite`](../../crates/autumn-harvest-sqlite) backend.
 No database server, no Docker, no message broker — one binary and one file.
 
 The point of the example: an agent loop is exactly the workload that *cannot*
@@ -288,7 +288,7 @@ approval by hand from a trimmed view is still yours to do.
 └────────────────────────────────────────────┘
 ```
 
-- **[`autumn-harvest-agent`](../../autumn-harvest-agent)** — the agent
+- **[`autumn-harvest-agent`](../../crates/autumn-harvest-agent)** — the agent
   adapter (issue #1973). The daemon takes its approval signal names
   (`approval_signal`, `approval_call_id`) and its payload-cap checks from it.
   The daemon keeps its own Anthropic-native turn, because it replays thinking
@@ -515,7 +515,7 @@ Honest limits, so nothing here reads as a promise:
 
 - [`docs/sqlite-backend.md`](../../docs/sqlite-backend.md) — the task-oriented
   guide to this backend: the drive model, signals, and crash recovery.
-- [`autumn-harvest-sqlite`](../../autumn-harvest-sqlite) — the backend crate,
+- [`autumn-harvest-sqlite`](../../crates/autumn-harvest-sqlite) — the backend crate,
   including the two smaller examples (`quickstart`, `durability`).
 - [`examples/standalone-runner`](../standalone-runner) — the same engine on the
   Postgres core, with a worker fleet and the management API.

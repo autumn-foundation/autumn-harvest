@@ -110,7 +110,7 @@ double-digit-percent reduction in both instructions and allocation counts.
 
 ## Change
 
-`autumn-harvest/src/info.rs`: `validate_node`'s `ptr: &str` parameter is
+`crates/autumn-harvest/src/info.rs`: `validate_node`'s `ptr: &str` parameter is
 replaced with `path: &JsonPointerPath<'_>`, a new private enum:
 
 ```rust

@@ -10,7 +10,7 @@
 //! database, no Docker, and nothing to configure" or "only the Rust toolchain
 //! installed". Neither used to mention that PostgreSQL refuses to run as
 //! `root`. So `cargo dev` refuses too, deliberately, per the doc comment of
-//! `autumn-harvest-plugin/src/dev/postgres.rs`.
+//! `crates/autumn-harvest-plugin/src/dev/postgres.rs`.
 //!
 //! That is not a corner case. Docker devcontainers, many CI base images and
 //! some cloud sandboxes default to a root shell. A newcomer who follows
@@ -59,7 +59,8 @@ fn evaluate(root: &Path) -> Report {
     report.err(missing.join("\n"));
     report.err("");
     report.err("Fix: document that PostgreSQL — and so `cargo dev` — refuses to run");
-    report.err("as root (autumn-harvest-plugin/src/dev/postgres.rs, refuse_to_run_as_root),");
+    report
+        .err("as root (crates/autumn-harvest-plugin/src/dev/postgres.rs, refuse_to_run_as_root),");
     report.err("and point to the Postgres-in-its-own-container alternatives that are");
     report.fail("unaffected (examples/quickstart, the bring-your-own-Postgres path).");
     report

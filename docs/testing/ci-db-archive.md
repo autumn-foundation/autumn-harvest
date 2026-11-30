@@ -89,7 +89,7 @@ each command.
 
 ## Guards
 
-`autumn-harvest/tests/integration/ci_nextest_archive.rs` runs the runner
+`crates/autumn-harvest/tests/integration/ci_nextest_archive.rs` runs the runner
 (`xtask/src/ci/run_suites.rs`) with `DRY_RUN=1`. It checks that the archive
 holds every crate, target and feature of a live-DB row. It checks that
 each row gives one term of the filterset, and that the shard index maps to

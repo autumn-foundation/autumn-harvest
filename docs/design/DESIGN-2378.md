@@ -94,8 +94,8 @@ child runs. A search attribute is not part of the recorded input.
 
 ## Test plan
 
-`autumn-harvest-agent/tests/live_probe_postgres.rs` runs on a Postgres
-worker. `autumn-harvest-agent/tests/live_probe.rs` runs on SQLite. Its test
+`crates/autumn-harvest-agent/tests/live_probe_postgres.rs` runs on a Postgres
+worker. `crates/autumn-harvest-agent/tests/live_probe.rs` runs on SQLite. Its test
 `the_tool_call_activity_runs_only_the_probe_effects` covers the gate
 order. `eval::probe` unit tests cover the probe input.
 `fork::tests` and `fork_tests.rs` cover `LiveQuiet`.

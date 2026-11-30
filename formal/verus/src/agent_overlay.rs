@@ -45,7 +45,7 @@ pub open spec fn spec_merged_bound(current: Option<u32>, set: Option<u32>, ceili
     }
 }
 
-// mirror: autumn-harvest-agent/src/agent/overlay.rs merged_bound
+// mirror: crates/autumn-harvest-agent/src/agent/overlay.rs merged_bound
 pub fn merged_bound(current: Option<u32>, set: Option<u32>, ceiling: Option<u32>) -> (r: Result<
     Option<u32>,
     (),
@@ -85,7 +85,7 @@ pub open spec fn spec_merged_read_only(current: bool, set: Option<bool>, allow_c
     }
 }
 
-// mirror: autumn-harvest-agent/src/agent/overlay.rs merged_read_only
+// mirror: crates/autumn-harvest-agent/src/agent/overlay.rs merged_read_only
 pub fn merged_read_only(current: bool, set: Option<bool>, allow_clear: bool) -> (r: Option<bool>)
     ensures
         r == spec_merged_read_only(current, set, allow_clear),

@@ -108,7 +108,7 @@ decorative one.
 
 This runs offline: no database, no server, no `db` feature.
 
-`autumn-harvest/examples/schema_workflow.rs` is a working reference — run it
+`crates/autumn-harvest/examples/schema_workflow.rs` is a working reference — run it
 with `--emit-contract` to see the generator in action.
 
 ### Activities and side effects
@@ -750,7 +750,7 @@ fi
 ## Regression tests
 
 Three guards keep this artifact honest, all in
-`autumn-harvest/tests/integration/workflow_schema_contract_tests.rs`, which
+`crates/autumn-harvest/tests/integration/workflow_schema_contract_tests.rs`, which
 pulls the file in with `include_str!` so a hand-edit cannot slip past:
 
 | Test | Guards |

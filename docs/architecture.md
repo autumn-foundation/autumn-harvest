@@ -16,8 +16,8 @@ back at the sections below.
 ## Workspace Structure
 
 ```
-autumn-harvest/          <- workspace root
-  autumn-harvest/        <- core library crate
+autumn-harvest/                 <- workspace root (each member crate sits under crates/)
+  crates/autumn-harvest/        <- core library crate
     src/
       lib.rs
       types.rs           <- Phase 1
@@ -63,20 +63,20 @@ autumn-harvest/          <- workspace root
       macros_*.rs        <- proc-macro integration tests
     tests/{property,dst,stateright}/ <- the other [[test]] targets in Cargo.toml
     tests/*.rs           <- one test target per file (Cargo autotests)
-  autumn-harvest-macros/ <- proc-macro crate
+  crates/autumn-harvest-macros/ <- proc-macro crate
     src/
       lib.rs
       workflow.rs
       activity.rs
       collect.rs
-  autumn-harvest-plugin/ <- Autumn integration: HarvestPlugin, management API, runtime lifecycle
-  autumn-harvest-cli/    <- `harvest` operator CLI over the management API
-  autumn-harvest-redis/  <- optional Redis Streams dispatch channel (issue #1312)
-  autumn-harvest-sqlite/ <- optional SQLite storage backend
-  autumn-harvest-conformance/ <- test-only: one corpus on Postgres and SQLite (issue #2030)
-  autumn-harvest-agent/  <- durable agent loop: model and tool calls as activities (issue #1973)
-  autumn-harvest-verify/ <- semantic (MIR-level) determinism analyzer (issue #962)
-  autumn-harvest-sandbox-guest/ <- guest agent: process 1 of each sandbox microVM
+  crates/autumn-harvest-plugin/ <- Autumn integration: HarvestPlugin, management API, runtime lifecycle
+  crates/autumn-harvest-cli/    <- `harvest` operator CLI over the management API
+  crates/autumn-harvest-redis/  <- optional Redis Streams dispatch channel (issue #1312)
+  crates/autumn-harvest-sqlite/ <- optional SQLite storage backend
+  crates/autumn-harvest-conformance/ <- test-only: one corpus on Postgres and SQLite (issue #2030)
+  crates/autumn-harvest-agent/  <- durable agent loop: model and tool calls as activities (issue #1973)
+  crates/autumn-harvest-verify/ <- semantic (MIR-level) determinism analyzer (issue #962)
+  crates/autumn-harvest-sandbox-guest/ <- guest agent: process 1 of each sandbox microVM
 ```
 
 `autumn-harvest` is the public library and `autumn-harvest-macros` is a separate proc-macro crate consumed by `autumn-harvest` via `prelude.rs`. `autumn-harvest-plugin` is the Autumn integration. The other crates in the list are optional. The list above omits `examples/`, whose members are illustrations rather than published crates.
@@ -184,7 +184,7 @@ Single-param workflows/activities: input is passed as a single JSON value and de
 
 **8. Two boot paths, one set of startup steps**
 
-`HarvestPlugin` boots Harvest inside an autumn-web app. `HarvestEmbedding` (`embedding.rs`, issue #1613) boots it on any Axum server. Both call the shared steps in `autumn-harvest-plugin/src/boot.rs`: the limit mirror, the boot gate load, the admission globals, the gate refresh and the teardown. Add a new startup step there, not to one path only. [`embedding.md`](embedding.md) documents the standalone path for embedders.
+`HarvestPlugin` boots Harvest inside an autumn-web app. `HarvestEmbedding` (`embedding.rs`, issue #1613) boots it on any Axum server. Both call the shared steps in `crates/autumn-harvest-plugin/src/boot.rs`: the limit mirror, the boot gate load, the admission globals, the gate refresh and the teardown. Add a new startup step there, not to one path only. [`embedding.md`](embedding.md) documents the standalone path for embedders.
 
 The order is load-bearing. The gate cache loads before any worker spawns. The orphan gate runs before any admission global is published. The storage pool is installed before the API runtime. On stop, the admission globals are cleared only after the runner stops.
 
@@ -460,7 +460,7 @@ An agent loop can spend without limit. A budget caps the LLM tokens or the cost 
 | `dlq.rs` | 2 | Dead letter queue: `DeadLetterEntry` builder, move-to-DLQ on retry exhaustion |
 | `durable_promise.rs` | 3.x | Durable promises (issue #1985): `PromiseId` (token `<execution-id>/<key>`), `PromiseSettlement`, `PromiseRejected`, `DurablePromise` (`wait`, `wait_timeout`); DB-gated `resolve`/`reject`. A promise is a signal named `harvest.promise:<key>`, with the same string as its idempotency key, so the first settlement wins. `ctx.promise`/`ctx.new_promise` record the token in a `SideEffectRecorded` event. No new event variant, no migration. See [`durable-promises.md`](durable-promises.md). |
 | `pool.rs` | 2 | Separate DB pool config: web pool + worker pool with shared ceiling, minimum guarantees. Issue #1788: `engine_pool` / `with_engine_timeouts` set deadpool timeouts and per-role (`DbRole`) Postgres session timeouts; `acquire` is a bounded acquire that returns `HarvestError::PoolAcquireTimeout`. See [`docs/operations/postgres-timeouts.md`](operations/postgres-timeouts.md). |
-| `entity.rs` | 3.x | Keyed entity (issue #1975, [ADR 0006](adr/0006-keyed-entity.md)): `Entity::new(ctx, checkpoint).run(handler)`, `EntityMessage`, `EntityCheckpoint`, `EntityStats`. Sugar over a workflow: the key is the `workflow_id`, an operation is a `harvest.entity.op` signal, and the queries `harvest.entity.state` / `harvest.entity.stats` read committed state. One loop runs one handler at a time. Each checkpoint decision is a recorded side effect, so replay takes it at the same op. Waiting ops ride in the continue-as-new input while it fits the workflow input cap. The crate-private `WorkflowContext::history_policy`, `continue_as_new_input_budget` and `loaded_history_bytes` feed that decision. Issue #2259 adds a snapshot event, `SideEffectKind::EntityState`, after each op and at the start of each run; replay adopts it. Issue #2266 adds `Entity::run_with_wakes(handler, wake)`: a hook gives a `Wake { at, op }`, a due wake runs before a waiting op, and otherwise the loop races the op signal against a durable timer; `run` reads no clock and starts no timer. Issue #2658 adds `Entity::run_with_wakes_and_checkpoints(handler, wake, take)`: after each op, before the snapshot, `take` can ask for a checkpoint, and the request stays until the checkpoint happens. `autumn-harvest-agent/examples/agent_session_entity.rs` runs an agent session on the durable `Agent` (issue #2263). |
+| `entity.rs` | 3.x | Keyed entity (issue #1975, [ADR 0006](adr/0006-keyed-entity.md)): `Entity::new(ctx, checkpoint).run(handler)`, `EntityMessage`, `EntityCheckpoint`, `EntityStats`. Sugar over a workflow: the key is the `workflow_id`, an operation is a `harvest.entity.op` signal, and the queries `harvest.entity.state` / `harvest.entity.stats` read committed state. One loop runs one handler at a time. Each checkpoint decision is a recorded side effect, so replay takes it at the same op. Waiting ops ride in the continue-as-new input while it fits the workflow input cap. The crate-private `WorkflowContext::history_policy`, `continue_as_new_input_budget` and `loaded_history_bytes` feed that decision. Issue #2259 adds a snapshot event, `SideEffectKind::EntityState`, after each op and at the start of each run; replay adopts it. Issue #2266 adds `Entity::run_with_wakes(handler, wake)`: a hook gives a `Wake { at, op }`, a due wake runs before a waiting op, and otherwise the loop races the op signal against a durable timer; `run` reads no clock and starts no timer. Issue #2658 adds `Entity::run_with_wakes_and_checkpoints(handler, wake, take)`: after each op, before the snapshot, `take` can ask for a checkpoint, and the request stays until the checkpoint happens. `crates/autumn-harvest-agent/examples/agent_session_entity.rs` runs an agent session on the durable `Agent` (issue #2263). |
 | `entity_state.rs` | 3.x | Keyed-entity state projection (issue #2259): `read`, `read_for_execution`, `list` and `answer_query` on `harvest_entity_state`; `ProjectedSnapshot` (`Current`, `Erased`, `Offloaded`); the trigger identity that the partition layout changes reinstall. The HTTP and in-process entity queries read it before they replay. |
 | `external_outbox.rs` | 2 | The pending table of the external outbox (issue #2724): `harvest_external_outbox_pending` holds one row for each unresolved signal, cancel or await request. The trigger identity that the migration and the partition layout changes install. The three outbox claims in `timeout.rs` read the table, so an idle claim does not read the request history. |
 | `history_shape.rs` | 3.x | Pure history fingerprints: a type histogram, a stable FNV-1a fingerprint of the ordered event type names, and the index where two histories first differ. A payload change does not move the fingerprint. No SQL and no event. |
@@ -1043,7 +1043,7 @@ async fn subscription(ctx: &WorkflowContext, tier: String) -> Result<String, Str
 
 Registration is **idempotent** — calling with the same `name` multiple times (e.g. on every replay cycle) is a no-op after the first call.
 
-See `autumn-harvest/examples/signal_handlers_subscription.rs` for a complete subscription workflow reacting to `cancel`/`pause`/`upgrade` signals mid-run. Out of scope for this slice: `#[signal]` macro sugar for handler-side registration (client-stub-only for now), signal validators/rejection (that's `update`'s job), and any change to signal delivery/idempotency-key dedupe (#521) or the `harvest_signals` wire format.
+See `crates/autumn-harvest/examples/signal_handlers_subscription.rs` for a complete subscription workflow reacting to `cancel`/`pause`/`upgrade` signals mid-run. Out of scope for this slice: `#[signal]` macro sugar for handler-side registration (client-stub-only for now), signal validators/rejection (that's `update`'s job), and any change to signal delivery/idempotency-key dedupe (#521) or the `harvest_signals` wire format.
 
 ### Fan-out / Parallel Activities
 
@@ -1110,7 +1110,7 @@ The `_windowed` variants add a `max_in_flight: usize` (`W`) argument to each of 
 - **Trade-off — convoy effect**: this is a chunked-wave scheduler, not a true sliding window. A wave does not refill until *every* activity in it completes, so one slow activity in a wave stalls that wave's remaining slots until it finishes (throughput is bounded by the slowest activity per wave, not per slot). For most fan-outs of similar-cost activities this is a non-issue; for highly heterogeneous latencies a smaller `W` or a true streaming primitive would keep more slots busy.
 - The two `try_join_all` known limitations of the unbounded fan-out (documented in the fan-out sections above) carry over **per-wave** — narrowed to a single wave's width, not widened.
 
-See `autumn-harvest/examples/fanout_batch.rs` for a complete end-to-end example covering all shapes (static N, dynamic N from a prior activity, collect-all with partial failure, and a windowed fan-out over a collection larger than the window).
+See `crates/autumn-harvest/examples/fanout_batch.rs` for a complete end-to-end example covering all shapes (static N, dynamic N from a prior activity, collect-all with partial failure, and a windowed fan-out over a collection larger than the window).
 
 #### Failure tolerance and result writer (issue #1986)
 
@@ -1230,7 +1230,7 @@ let c_total = match ctx.await_external_workflow::<LegResult>(leg_c).await {
 - **Unknown target** still unknown after the configured grace window → `HarvestError::ExternalAwaitFailed { reason_code: "target_unknown" }` (transport failure, distinct from the terminal-cause outcomes above; `err.external_await_reason_code()` reads it).
 - **Observe-only**: awaiting NEVER establishes parent/child linkage, cancels, triggers `ParentClosePolicy`, or has any lifecycle effect on the target.
 
-**Determinism**: the resolved value/error is frozen into the AWAITER's own history via the three new append-only events `ExternalAwaitRequested` / `ExternalAwaitResolved { output }` / `ExternalAwaitFailed { reason_code, message?, error_type?, details?, non_retryable? }` (at the END of the enum — pre-upgrade histories deserialize/replay unchanged). `HistoryMatcher::match_external_await(target)` matches them (`Matched { output }` carries the real output value); a divergent target surfaces as `HarvestError::NonDeterministic` / `NonDeterminismKind::ExternalAwaitMismatch`. Implementation mirrors the cancel primitive: `ExternalAwaitId` newtype, `WorkflowCommand::AwaitExternalWorkflow` via `SignalBatchItem::Await`, `persist_external_signal_inline` Await arm (same-shard inline via `execution::read_external_await_outcome`, which follows a `CONTINUED_AS_NEW` chain to the true terminal), and `timeout::enforce_external_awaits_outbox` (cross-shard + still-running resolution). See `autumn-harvest/examples/await_external_workflow.rs`.
+**Determinism**: the resolved value/error is frozen into the AWAITER's own history via the three new append-only events `ExternalAwaitRequested` / `ExternalAwaitResolved { output }` / `ExternalAwaitFailed { reason_code, message?, error_type?, details?, non_retryable? }` (at the END of the enum — pre-upgrade histories deserialize/replay unchanged). `HistoryMatcher::match_external_await(target)` matches them (`Matched { output }` carries the real output value); a divergent target surfaces as `HarvestError::NonDeterministic` / `NonDeterminismKind::ExternalAwaitMismatch`. Implementation mirrors the cancel primitive: `ExternalAwaitId` newtype, `WorkflowCommand::AwaitExternalWorkflow` via `SignalBatchItem::Await`, `persist_external_signal_inline` Await arm (same-shard inline via `execution::read_external_await_outcome`, which follows a `CONTINUED_AS_NEW` chain to the true terminal), and `timeout::enforce_external_awaits_outbox` (cross-shard + still-running resolution). See `crates/autumn-harvest/examples/await_external_workflow.rs`.
 
 ### Fan-out / Parallel Child Workflows
 
@@ -1285,7 +1285,7 @@ let results = ctx.spawn_child_workflow_fan_out_raw(vec![
 
 No engine changes were needed to ship this — the worker's `extract_all_started_child_workflows`/`persist_all_started_child_workflows` path already accepted a suspension batch of N `StartChildWorkflow` commands (proven end-to-end by the pre-existing `worker_completes_parent_workflow_with_parallel_child_workflows` test using a hand-rolled `tokio::join!`), and `HistoryMatcher::match_child_workflow`'s out-of-order terminal scan already tolerated child completions arriving in any order. Fan-out for child workflows is purely a `WorkflowContext` convenience layer over those existing primitives, mirroring `fan_out_raw_impl`/`fan_out_collect_raw_impl` exactly.
 
-See `autumn-harvest/examples/fanout_child_workflows.rs` for a complete end-to-end example covering all three shapes (static N, dynamic N from a prior activity, and collect-all with partial failure).
+See `crates/autumn-harvest/examples/fanout_child_workflows.rs` for a complete end-to-end example covering all three shapes (static N, dynamic N from a prior activity, and collect-all with partial failure).
 
 ### Deterministic Primitives (issue #384)
 
@@ -1320,11 +1320,11 @@ async fn notify(ctx: &WorkflowContext, event: Event) -> Result<(), String> {
 }
 ```
 
-All six lower onto the single append-only `WorkflowEvent::SideEffectRecorded { kind, name, value }` variant (`kind: SideEffectKind` ∈ `Now`/`Uuid`/`Random`/`Custom`). The `HistoryMatcher` matches them in command order; a divergence (reorder/insert/remove/rename across a code change) is surfaced by `WorkflowReplayer` as `NonDeterminismKind::SideEffectDrift`. `side_effect`/`random_uuid` recorded under the pre-#384 engine (as `MarkerRecorded`) still replay correctly. Randomness is **not** cryptographically secure — for security-grade entropy, use a regular activity. See `autumn-harvest/examples/deterministic_primitives.rs`.
+All six lower onto the single append-only `WorkflowEvent::SideEffectRecorded { kind, name, value }` variant (`kind: SideEffectKind` ∈ `Now`/`Uuid`/`Random`/`Custom`). The `HistoryMatcher` matches them in command order; a divergence (reorder/insert/remove/rename across a code change) is surfaced by `WorkflowReplayer` as `NonDeterminismKind::SideEffectDrift`. `side_effect`/`random_uuid` recorded under the pre-#384 engine (as `MarkerRecorded`) still replay correctly. Randomness is **not** cryptographically secure — for security-grade entropy, use a regular activity. See `crates/autumn-harvest/examples/deterministic_primitives.rs`.
 
 #### Absolute-deadline timer — `ctx.sleep_until` (issue #749)
 
-`ctx.sleep_until(timer_id, deadline)` is the absolute-instant companion to the relative, whole-second `ctx.timer(timer_id, secs)` — durably wait *until* a `jiff::Timestamp`, then resolve. It is the blessed, replay-safe form of the hand-rolled `ctx.timer(id, deadline.duration_since(ctx.system_now()).as_secs() as u64)` pattern, with both foot-guns closed inside the engine: the wall clock is captured **once** via the deterministic `system_now` (frozen into history as a `SideEffectRecorded { kind: Now }` event — an **existing** variant, **no new event variant, no migration**), so every replay recomputes the identical remaining duration and resolves at the same instant on every worker; and a `deadline` at or before the captured "now" clamps the remaining duration to **zero** (fires on the next poll — never a wrapped multi-year sleep from an `as u64` underflow). Any positive sub-second remainder rounds **up** to the engine's whole-second timer granularity (nanosecond-precise, matching `wait_for_signal_timeout`), so the wait never resolves *before* `deadline`. It lowers onto the existing `TimerStarted`/`TimerFired` events and suspension path — a `sleep_until` timer is byte-identical to a `ctx.timer` timer of the same computed duration, so a non-deterministic author-supplied `deadline` surfaces as ordinary timer non-determinism (not a panic), and like `ctx.timer` exactly one timer suspends per call and it cannot share a suspension batch with activity/child-workflow/signal commands. Derive `deadline` from deterministic state (a workflow input, a prior activity output, or `ctx.system_now()`) — never `jiff::Timestamp::now()` directly; prefer `ctx.timer(id, secs)` for a purely *relative* wait (it skips the redundant `system_now()` capture); and note that in `WorkflowTestEnv` the internal `system_now()` reads the real wall clock rather than the virtual `ctx.now()`. See `autumn-harvest/examples/sleep_until_renewal_reminder.rs`.
+`ctx.sleep_until(timer_id, deadline)` is the absolute-instant companion to the relative, whole-second `ctx.timer(timer_id, secs)` — durably wait *until* a `jiff::Timestamp`, then resolve. It is the blessed, replay-safe form of the hand-rolled `ctx.timer(id, deadline.duration_since(ctx.system_now()).as_secs() as u64)` pattern, with both foot-guns closed inside the engine: the wall clock is captured **once** via the deterministic `system_now` (frozen into history as a `SideEffectRecorded { kind: Now }` event — an **existing** variant, **no new event variant, no migration**), so every replay recomputes the identical remaining duration and resolves at the same instant on every worker; and a `deadline` at or before the captured "now" clamps the remaining duration to **zero** (fires on the next poll — never a wrapped multi-year sleep from an `as u64` underflow). Any positive sub-second remainder rounds **up** to the engine's whole-second timer granularity (nanosecond-precise, matching `wait_for_signal_timeout`), so the wait never resolves *before* `deadline`. It lowers onto the existing `TimerStarted`/`TimerFired` events and suspension path — a `sleep_until` timer is byte-identical to a `ctx.timer` timer of the same computed duration, so a non-deterministic author-supplied `deadline` surfaces as ordinary timer non-determinism (not a panic), and like `ctx.timer` exactly one timer suspends per call and it cannot share a suspension batch with activity/child-workflow/signal commands. Derive `deadline` from deterministic state (a workflow input, a prior activity output, or `ctx.system_now()`) — never `jiff::Timestamp::now()` directly; prefer `ctx.timer(id, secs)` for a purely *relative* wait (it skips the redundant `system_now()` capture); and note that in `WorkflowTestEnv` the internal `system_now()` reads the real wall clock rather than the virtual `ctx.now()`. See `crates/autumn-harvest/examples/sleep_until_renewal_reminder.rs`.
 
 #### Business-day timer — `ctx.timer_business_days` (issue #806)
 
@@ -1340,7 +1340,7 @@ All six lower onto the single append-only `WorkflowEvent::SideEffectRecorded { k
 
 **Two error classes.** *Prologue* errors record **zero** commands: invalid `n` (over `MAX_BUSINESS_DAYS` = 3650) and a timer-id collision with a live `ctx.start_timer` handle (checked only on the timer-arming entry point; `business_days_from_now` arms no timer and uses a disjoint namespace). Both are pure functions of the arguments and this execution's own state, so they fire identically on every worker and every replay — fixing the call and redeploying is enough. *Frozen* errors are recorded and replay identically forever, recoverable only by workflow reset: **calendar unavailable on this worker** (no `BusinessCalendars` registered, or the name absent from the snapshot) → `HarvestError::NotFound`, and coverage exhausted → `Config`. Calendar availability is **worker-local deployment state**, so it must be frozen: returning early looks retryable but is not — a workflow that propagates the error is sealed **terminally** (`process_workflow_task` treats an author `Err` as terminal), and one that *catches* it and records anything afterwards **diverges** on replay once the calendar is registered, which issue #603 turns into a non-terminal block that clears only by rolling *back* the fix. Freezing makes both shapes replay-stable at the documented cost that an already-frozen run needs a reset; the strictly better answer is a capability-miss release that re-pends the task without recording (the issue #804 pattern), which needs a new executor/worker outcome channel and is a follow-up. **Register calendars before deploying workflows that name them.** **`BusinessCalendars::builtin()` carries a dated liability**: its declared horizon (2026-12-31) means that once wall-clock time nears it, every `builtin()`-backed resolution freezes a coverage rejection fleet-wide, and extending the arrays later does not recover already-frozen executions — treat the built-ins as demo/test data and register an operator-owned DB-loaded calendar in production.
 
-**Composition.** Sequential composition works (arm, await, arm the next — each with its own timer id; the second window anchors at the wall clock of the decision cycle that dispatches it, which is at or after the first deadline — so a continuation that crosses UTC midnight can land one business day later than a naive "anchored exactly at the first deadline" reading; the test harness's virtual clock does anchor exactly there). Racing a business-day timer against `receive_signal_timeout` in a **single** suspension is not supported — the engine allows one `StartTimer` per suspension batch and rejects the mixed batch loudly. Business-day timers are fire-once, like `ctx.timer`/`ctx.sleep_until`; there is no cancellable variant today. In `WorkflowTestEnv`, `with_business_calendars(..)` + `with_frozen_anchor(..)` fire them deterministically without real sleeping. See `autumn-harvest/examples/business_day_escalation.rs` and `docs/getting-started/03-durable-timers.md`.
+**Composition.** Sequential composition works (arm, await, arm the next — each with its own timer id; the second window anchors at the wall clock of the decision cycle that dispatches it, which is at or after the first deadline — so a continuation that crosses UTC midnight can land one business day later than a naive "anchored exactly at the first deadline" reading; the test harness's virtual clock does anchor exactly there). Racing a business-day timer against `receive_signal_timeout` in a **single** suspension is not supported — the engine allows one `StartTimer` per suspension batch and rejects the mixed batch loudly. Business-day timers are fire-once, like `ctx.timer`/`ctx.sleep_until`; there is no cancellable variant today. In `WorkflowTestEnv`, `with_business_calendars(..)` + `with_frozen_anchor(..)` fire them deterministically without real sleeping. See `crates/autumn-harvest/examples/business_day_escalation.rs` and `docs/getting-started/03-durable-timers.md`.
 
 ### Run metadata — `ctx.info()` (issue #698)
 
@@ -1367,7 +1367,7 @@ async fn checkout(ctx: &WorkflowContext, cart: Cart) -> Result<(), String> {
 
 `execution_id` is the exact identifier the management API path (`/api/harvest/workflows/{exec_id}/...`), the DLQ, reset/pause/cancel, and the ADR-0001 `execution.id` span attribute all use — so a log line carrying `ctx.info().execution_id` opens that run with **zero** directory lookups. `parent_execution_id` is `None` for a top-level run and the spawning parent's id for a child (threaded by the worker from the execution row's `parent_id`). Two sibling `const fn` accessors also exist: `ctx.start_time()` (the **raw** frozen `WorkflowStarted` timestamp — deliberately **not** the advancing virtual clock that `ctx.now()` moves under the test harness) and `ctx.parent_execution_id()`.
 
-**Guarantees:** every field derives from already-recorded state (the `WorkflowStarted` event + the execution row the executor already loads), so `info()` is **replay-deterministic** (byte-identical on every worker and every replay pass) and **leaves zero footprint** — it appends no `harvest_events` and emits no `WorkflowCommand`, the same leave-no-trace property as a query handler. Usable from any `#[workflow]` body with **no feature flag**. **No new `WorkflowEvent` variant, no migration.** One exception to the byte-identical/branch-safe claim: `is_replaying` is **observability-only** — it intentionally differs live-vs-replay (it *is* the replay indicator), so do not branch command-affecting logic on it or include it in an activity input (doing so records different commands live vs replay → non-determinism). See `autumn-harvest/examples/ctx_info.rs`. The activity-side counterpart is `ActivityContext::info()` — see "Activity run metadata and deadline" below (issue #783).
+**Guarantees:** every field derives from already-recorded state (the `WorkflowStarted` event + the execution row the executor already loads), so `info()` is **replay-deterministic** (byte-identical on every worker and every replay pass) and **leaves zero footprint** — it appends no `harvest_events` and emits no `WorkflowCommand`, the same leave-no-trace property as a query handler. Usable from any `#[workflow]` body with **no feature flag**. **No new `WorkflowEvent` variant, no migration.** One exception to the byte-identical/branch-safe claim: `is_replaying` is **observability-only** — it intentionally differs live-vs-replay (it *is* the replay indicator), so do not branch command-affecting logic on it or include it in an activity input (doing so records different commands live vs replay → non-determinism). See `crates/autumn-harvest/examples/ctx_info.rs`. The activity-side counterpart is `ActivityContext::info()` — see "Activity run metadata and deadline" below (issue #783).
 
 ### Cross-type continue-as-new — multi-phase entities (issue #803)
 
@@ -1436,7 +1436,7 @@ A schedule with `OverlapPolicy::Skip` therefore no longer fires again while the 
 
 **Scope.** Root-only, exactly as before (`reject_child_continue_as_new` is unchanged — a child cannot cross-type continue either). Out of scope per the issue: cross-shard relocation, DAG continue-as-new, and re-validating the successor input against the target's `input_schema` (#373).
 
-**Invariants.** The transition rides the **existing** `WorkflowContinuedAsNew` event via one additive optional field `new_workflow_type: Option<String>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`) — **no new `WorkflowEvent` variant, no migration**; pre-#803 histories deserialize to `None` and replay identically. `HistoryMatcher::match_continue_as_new` compares the recorded target type **before** the input, so a code change that redirects an already-recorded transition surfaces as `HarvestError::NonDeterministic` / `NonDeterminismKind::ContinueAsNewMismatch` rather than silently retargeting a live entity. See `autumn-harvest/examples/entity_phase_transition.rs`.
+**Invariants.** The transition rides the **existing** `WorkflowContinuedAsNew` event via one additive optional field `new_workflow_type: Option<String>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`) — **no new `WorkflowEvent` variant, no migration**; pre-#803 histories deserialize to `None` and replay identically. `HistoryMatcher::match_continue_as_new` compares the recorded target type **before** the input, so a code change that redirects an already-recorded transition surfaces as `HarvestError::NonDeterministic` / `NonDeterminismKind::ContinueAsNewMismatch` rather than silently retargeting a live entity. See `crates/autumn-harvest/examples/entity_phase_transition.rs`.
 
 ### Patched / Code Evolution (issue #687)
 
@@ -1472,7 +1472,7 @@ let out: Quote = winner.decode()?;       // winner.index tells you which branch 
 
 **Determinism contract**: the winning branch is recorded via the *existing* `MarkerRecorded` event (mirrors `execute_activity_fan_out`'s count marker — no new `WorkflowEvent` variant). Every later replay of the same history *verifies* the previously recorded winner rather than re-deriving it, so a code change that would flip the outcome is rejected as `HarvestError::NonDeterministic`. If multiple branches are already resolved by the time the race is (re-)evaluated (e.g. two activities both finished before the workflow noticed), the **lowest-indexed** resolved branch wins — a documented, deterministic tie-break.
 
-**Cancellation**: losing branches are durably torn down in the *same* transaction that persists the winner marker — a still-open losing activity's task row is cancelled and a synthetic `ActivityFailed { error: "lost race to a sibling branch" }` is recorded (reusing the existing event variant, so no future replay observes it stuck in-progress); a losing child workflow is cancelled via the same primitive `ctx.request_cancel_external_workflow` uses (issue #492); a losing timer's row is deleted. A cancelled loser never triggers the workflow-level cancellation path or Saga compensation — only the loser itself is cancelled. See `autumn-harvest/examples/race_hedged_call.rs`.
+**Cancellation**: losing branches are durably torn down in the *same* transaction that persists the winner marker — a still-open losing activity's task row is cancelled and a synthetic `ActivityFailed { error: "lost race to a sibling branch" }` is recorded (reusing the existing event variant, so no future replay observes it stuck in-progress); a losing child workflow is cancelled via the same primitive `ctx.request_cancel_external_workflow` uses (issue #492); a losing timer's row is deleted. A cancelled loser never triggers the workflow-level cancellation path or Saga compensation — only the loser itself is cancelled. See `crates/autumn-harvest/examples/race_hedged_call.rs`.
 
 ### Cancellation Scopes (issue #1984)
 
@@ -1609,7 +1609,7 @@ async fn import_rows(ctx: &ActivityContext, req: ImportRequest) -> Result<u32, S
 
 Size the reserve above the ~1 s flusher interval plus the cost of one unit of work. Local activities cannot heartbeat, so this pattern is regular-activity-only; a local activity's `deadline()` is still reported (from the worker cap) and is useful for bailing out early.
 
-See `autumn-harvest/examples/activity_ctx_info.rs`. **No new `WorkflowEvent` variant, no migration** — every field is already-resolved dispatch state.
+See `crates/autumn-harvest/examples/activity_ctx_info.rs`. **No new `WorkflowEvent` variant, no migration** — every field is already-resolved dispatch state.
 
 ### Worker Sessions (issue #606)
 
@@ -1662,7 +1662,7 @@ Adoption cost is exactly **one builder call** (`WorkerConfig::with_max_concurren
 
 Out of scope (per issue #606): cross-worker session migration/failover, a built-in file-transfer or GPU-scheduling API, changes to the claim-check design, reserving heterogeneous hardware classes, or fairness/priority among competing session requests.
 
-See `autumn-harvest/examples/worker_session_pipeline.rs` for a complete download-transcode-upload example.
+See `crates/autumn-harvest/examples/worker_session_pipeline.rs` for a complete download-transcode-upload example.
 
 ### Durable Mutex — ctx.mutex (issue #691)
 
@@ -1706,7 +1706,7 @@ The guard is a `#[must_use]` RAII handle. It releases the lock on **any** of: dr
 - **No mixed suspension batch.** `acquire()` is its own suspension shape; `tokio::join!(ctx.mutex(k).acquire(), <other await>)` (racing an acquire against another durable await in one decision cycle) is **rejected** — the worker fails the mixed suspension batch loud rather than silently corrupting. Acquire the lock in its own suspension, then do the other work.
 - **`ctx.race()` interop (fixed in #1126).** Calling `ctx.mutex(k).acquire()` — or **any** follow-on durable command (a plain activity, a timer, ...) — in the **same decision cycle** immediately after `ctx.race()` resolves cleanly, even when a losing branch is still in-flight at resolution. Previously such a follow-on nd-blocked: a losing activity branch's `ActivityStarted` was left unconsumed at the `HistoryMatcher` cursor (its synthetic `ActivityFailed` is appended only at persist time, invisible to the resolving cycle), so the next positional `match_*` diverged. `settle_race` now consumes the loser branches' in-flight progress-frontier events in the resolving cycle (matcher-side only — no event mutation, no new `WorkflowEvent` variant), so no interposing state-consulting call is needed and no rewrite of "acquire in a prior cycle" is required.
 
-Author-facing primitive only: exclusive-only, no reentrancy/upgrade/downgrade, and no operator force-release route (all out of scope per the issue). See `autumn-harvest/examples/mutex_ledger.rs` for a complete two-workflow serialized-ledger example.
+Author-facing primitive only: exclusive-only, no reentrancy/upgrade/downgrade, and no operator force-release route (all out of scope per the issue). See `crates/autumn-harvest/examples/mutex_ledger.rs` for a complete two-workflow serialized-ledger example.
 
 ### Latest-Wins Concurrency — `on_conflict = "cancel_running"` (issue #811)
 
@@ -1874,7 +1874,7 @@ curl -X POST /api/harvest/workflows/onboarding/start \
   -d '{"input": {"user_id": "not_an_int"}}'
 ```
 
-See `autumn-harvest/examples/schema_workflow.rs` for a full working demonstration.
+See `crates/autumn-harvest/examples/schema_workflow.rs` for a full working demonstration.
 
 ---
 
@@ -1912,7 +1912,7 @@ cargo fmt
 cd autumn-harvest && diesel migration run
 ```
 
-The `testing` feature in `autumn-harvest/Cargo.toml` gates `WorkflowContext::new_test()` and `ActivityContext::new_test()` for use outside `#[cfg(test)]` blocks (e.g., in integration test binaries).
+The `testing` feature in `crates/autumn-harvest/Cargo.toml` gates `WorkflowContext::new_test()` and `ActivityContext::new_test()` for use outside `#[cfg(test)]` blocks (e.g., in integration test binaries).
 
 ### Panic policy (issue #1821)
 

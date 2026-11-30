@@ -102,11 +102,11 @@ Copied verbatim from
   numbers land in.
 - [`docs/performance.md`](../performance.md) — the Postgres claim-path numbers
   that explain the size of the control arm's collapse.
-- `autumn-harvest-redis/tests/worker_dispatch_e2e.rs` — read directly for the
+- `crates/autumn-harvest-redis/tests/worker_dispatch_e2e.rs` — read directly for the
   worker construction, the handler registry shape, the side-effect table and
   the Redis drain probe. The apparatus reuses all four.
-- `autumn-harvest/benches/e2e_bench.rs` and
-  `autumn-harvest/tests/integration/e2e_bench_support.rs` — read for the
+- `crates/autumn-harvest/benches/e2e_bench.rs` and
+  `crates/autumn-harvest/tests/integration/e2e_bench_support.rs` — read for the
   dispatch-latency definition and the paced-start discipline.
 
 ## 🧪 Apparatus
@@ -156,7 +156,7 @@ population from Postgres.
 is written as "row `created_at` to `started_at`". The apparatus measures
 `started_at - GREATEST(COALESCE(created_at, scheduled_at), scheduled_at)`.
 That expression is not an invention: it is the engine's own eligibility
-floor, documented at `autumn-harvest/src/queue.rs:44` for the
+floor, documented at `crates/autumn-harvest/src/queue.rs:44` for the
 schedule-to-start SLI, and `created_at` is nullable for pre-upgrade rows.
 `benches/e2e_bench.rs` uses a different pair — the row's `created_at` against
 an *in-process* observation of the activity handler's start — because it also
@@ -281,7 +281,7 @@ WHERE wf.state IN ('RUNNING', 'SUSPENDED')
 GROUP BY wf.workflow_name
 ```
 
-That is `sample_history_oversized_counts` in `autumn-harvest/src/worker.rs`.
+That is `sample_history_oversized_counts` in `crates/autumn-harvest/src/worker.rs`.
 `Worker::run` spawns it, and seven sibling samplers, on `self.config.poll_interval`
 — 25 ms here, so 40 passes per second per worker, 160 across the pool. Each
 pass runs a correlated subquery over every `RUNNING` execution, and at this

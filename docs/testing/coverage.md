@@ -54,13 +54,13 @@ affected.
 `.github/ci/coverage-baseline.json` records a line floor and a branch floor
 for each critical module:
 
-- `autumn-harvest/src/codec_rotation.rs`
-- `autumn-harvest/src/erase.rs`
-- `autumn-harvest/src/poison_pill.rs`
-- `autumn-harvest/src/queue.rs`
-- `autumn-harvest/src/scheduler.rs`
-- `autumn-harvest/src/timeout.rs`
-- `autumn-harvest/src/worker.rs`
+- `crates/autumn-harvest/src/codec_rotation.rs`
+- `crates/autumn-harvest/src/erase.rs`
+- `crates/autumn-harvest/src/poison_pill.rs`
+- `crates/autumn-harvest/src/queue.rs`
+- `crates/autumn-harvest/src/scheduler.rs`
+- `crates/autumn-harvest/src/timeout.rs`
+- `crates/autumn-harvest/src/worker.rs`
 
 The `report` job fails when one of these conditions is true:
 
@@ -167,7 +167,7 @@ Run `cargo xtask ci coverage --self-test` after you change
 
 ## Guards
 
-`autumn-harvest/tests/integration/coverage_nightly_wiring.rs` checks the
+`crates/autumn-harvest/tests/integration/coverage_nightly_wiring.rs` checks the
 workflow and the baseline. It runs with the no-DB tests. It requires a
 recorded floor for each critical module, the toolchain pin of
 `fuzz-nightly.yml`, and the shard count of `test-db-linux`.

@@ -20,7 +20,7 @@ Verbatim output of the run, rendered by the 0.7.0 harness.
 | Logical CPUs | 4 |
 | OS | linux / x86_64 |
 | Profile | `bench` (release) |
-| Harness | `autumn-harvest/tests/integration/e2e_bench_support.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/e2e_bench_support.rs` |
 | Workers | 1 per shard, 8 concurrent workflows, 16 concurrent activities |
 | Poll interval | 25 ms (LISTEN/NOTIFY wired per shard) |
 | Pool size | 32 per shard |

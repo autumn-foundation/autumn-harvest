@@ -72,7 +72,7 @@ pub open spec fn spec_cap(max_concurrent: u32) -> int {
     }
 }
 
-// mirror: autumn-harvest-agent/src/sampling/admit.rs draw_plan
+// mirror: crates/autumn-harvest-agent/src/sampling/admit.rs draw_plan
 pub fn draw_plan(max_draws: u32, max_concurrent: u32, draws: u32, asked: u32) -> (r: DrawPlan)
     ensures
         draws == 0 <==> r is NoDraws,
@@ -123,7 +123,7 @@ pub open spec fn spec_wave_end(draws: int, concurrency: int, start: int) -> int 
     }
 }
 
-// mirror: autumn-harvest-agent/src/sampling/admit.rs wave_end
+// mirror: crates/autumn-harvest-agent/src/sampling/admit.rs wave_end
 pub fn wave_end(draws: u32, concurrency: u32, start: u32) -> (r: u32)
     ensures
         r == spec_wave_end(draws as int, concurrency as int, start as int),
@@ -183,7 +183,7 @@ pub enum SampleStep {
     BudgetExceeded,
 }
 
-// mirror: autumn-harvest-agent/src/sampling/admit.rs sample_step
+// mirror: crates/autumn-harvest-agent/src/sampling/admit.rs sample_step
 pub fn sample_step(draws: u32, started: u32, concurrency: u32, budgeted: bool, tokens_left: u32) -> (r: SampleStep)
     ensures
         r is Done <==> started >= draws,
@@ -249,7 +249,7 @@ pub open spec fn spec_first_allowed(allowed: Seq<bool>, next: int) -> int
     }
 }
 
-// mirror: autumn-harvest-agent/src/sampling/admit.rs cascade_step
+// mirror: crates/autumn-harvest-agent/src/sampling/admit.rs cascade_step
 pub fn cascade_step(allowed: &[bool], next: usize, budgeted: bool, tokens_left: u32) -> (r: CascadeStep)
     ensures
         r is Done <==> spec_first_allowed(allowed@, next as int) >= allowed@.len(),
@@ -420,7 +420,7 @@ pub open spec fn spec_next_policy_revision(current: u64) -> Option<u64> {
     }
 }
 
-// mirror: autumn-harvest/src/agent_policy_log.rs next_policy_revision
+// mirror: crates/autumn-harvest/src/agent_policy_log.rs next_policy_revision
 pub fn next_policy_revision(current: u64) -> (r: Option<u64>)
     ensures
         r == spec_next_policy_revision(current),
@@ -435,7 +435,7 @@ pub fn next_policy_revision(current: u64) -> (r: Option<u64>)
     }
 }
 
-// mirror: autumn-harvest-agent/src/sampling/admit.rs answer_retry_cap
+// mirror: crates/autumn-harvest-agent/src/sampling/admit.rs answer_retry_cap
 pub fn answer_retry_cap(policy_max: u32, asked: u32) -> (r: Option<u32>)
     ensures
         r.is_some() ==> r.unwrap() == asked,
@@ -452,7 +452,7 @@ pub fn answer_retry_cap(policy_max: u32, asked: u32) -> (r: Option<u32>)
     Some(asked)
 }
 
-// mirror: autumn-harvest-agent/src/sampling/admit.rs retry_after_reject
+// mirror: crates/autumn-harvest-agent/src/sampling/admit.rs retry_after_reject
 pub fn retry_after_reject(rejections: u32, cap: u32) -> (r: bool)
     ensures
         r == (rejections <= cap),
@@ -497,7 +497,7 @@ pub open spec fn spec_beam_draws(width: int, expansion: int, max_rounds: int) ->
     saturate32(width * expansion * max_rounds)
 }
 
-// mirror: autumn-harvest-agent/src/sampling/admit.rs beam_draws
+// mirror: crates/autumn-harvest-agent/src/sampling/admit.rs beam_draws
 pub fn beam_draws(width: u32, expansion: u32, max_rounds: u32) -> (r: u32)
     ensures
         r == spec_beam_draws(width as int, expansion as int, max_rounds as int),
@@ -524,7 +524,7 @@ pub fn beam_draws(width: u32, expansion: u32, max_rounds: u32) -> (r: u32)
     width.saturating_mul(expansion).saturating_mul(max_rounds)
 }
 
-// mirror: autumn-harvest-agent/src/sampling/admit.rs beam_slots
+// mirror: crates/autumn-harvest-agent/src/sampling/admit.rs beam_slots
 pub fn beam_slots(width: u32, complete: u32) -> (r: u32)
     ensures
         r <= width,

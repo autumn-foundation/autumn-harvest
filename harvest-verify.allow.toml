@@ -6,7 +6,7 @@
 # because AC7 forbids any macro-path change — see
 # `docs/rnd/determinism-static-analysis.md` §Escape hatch.
 #
-# Rules (each enforced by a test in `autumn-harvest-verify/tests/allowlist.rs`):
+# Rules (each enforced by a test in `crates/autumn-harvest-verify/tests/allowlist.rs`):
 #
 #   * `workflow` is the fully-qualified path (`crate::module::fn`), matched
 #     EXACTLY. No globs: a pattern that silently widens is how an allowlist
@@ -47,7 +47,7 @@ This one is replay-safe, and the example says why — the poll order is fixed \
 (the signal future first, the deadline second) and the losing future is kept \
 alive across loop iterations by `&mut timer_res`, so no already-started future \
 is ever dropped and restarted. The very same call already carries a reviewed \
-`harvest-suppress: DET011` in autumn-harvest/examples/collect_approvals.rs for \
+`harvest-suppress: DET011` in crates/autumn-harvest/examples/collect_approvals.rs for \
 exactly that reason; this entry is the semantic layer recording that decision, \
 not a second opinion on it. Remove it if the example stops racing futures, or \
 when the model can verify a fixed-order select instead of reporting every one."""

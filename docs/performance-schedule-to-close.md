@@ -146,7 +146,7 @@ text was the whole story. In production this column is set once at initial
 enqueue (`NOW() + schedule_to_close`, issue #378) when a caller declares a
 total-attempt deadline, and left `NULL` (unbounded) otherwise.
 
-`autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_schedule_to_close_claim_evidence`
+`crates/autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_schedule_to_close_claim_evidence`
 mirrors `zz_capture_capability_labels_claim_evidence` exactly in shape:
 `queue::claim_task_query()` is unmodified end to end (there is no query-shape
 fix to try for a plain column test), and every EXPLAIN /
@@ -910,7 +910,7 @@ a correctness difference.
 
 ## What shipped
 
-- `autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_schedule_to_close_claim_evidence`
+- `crates/autumn-harvest/tests/integration/claim_budget_tests.rs::zz_capture_schedule_to_close_claim_evidence`
   -- an `#[ignore]`d evidence-capture test (not a CI-gated assertion) that
   seeds both data states at all three `BACKLOG_SWEEP` depths, captures
   `EXPLAIN (ANALYZE, BUFFERS, VERBOSE, SETTINGS, TIMING OFF)` for each,

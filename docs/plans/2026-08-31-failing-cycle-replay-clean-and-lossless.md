@@ -8,7 +8,7 @@ A workflow's *failing* decision cycle is second-class in two places.
 
 ### Seam 1 — the matcher diverges on a terminal `WorkflowFailed`
 
-`HistoryMatcher::new` (`autumn-harvest/src/replay.rs`) pre-marks pause/resume
+`HistoryMatcher::new` (`crates/autumn-harvest/src/replay.rs`) pre-marks pause/resume
 events transparent (#383) and, for DLQ redrive (#510), the `WorkflowFailed`
 *immediately preceding* a `WorkflowRedriven`. A **bare trailing**
 `WorkflowFailed` is deliberately left opaque, so any `match_*` call whose cursor

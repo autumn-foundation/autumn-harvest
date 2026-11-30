@@ -5,7 +5,7 @@
 //! owed. No NOTIFY cuts the rest. So a fleet polls a bounded number of times
 //! per settle, whatever the NOTIFY rate.
 //!
-//! The copies below prove the kernel in `autumn-harvest/src/notify.rs`. The
+//! The copies below prove the kernel in `crates/autumn-harvest/src/notify.rs`. The
 //! trace theorem proves the bound for every sequence of leader events.
 
 use vstd::prelude::*;
@@ -49,7 +49,7 @@ pub open spec fn spec_after_notify_cut<T>(plan: SettlePlan<T>, end: T) -> Option
     }
 }
 
-// mirror: autumn-harvest/src/notify.rs take_settle
+// mirror: crates/autumn-harvest/src/notify.rs take_settle
 pub fn take_settle<T>(state: SettleState<T>) -> (r: SettlePlan<T>)
     ensures
         r == spec_take_settle(state),
@@ -64,7 +64,7 @@ pub fn take_settle<T>(state: SettleState<T>) -> (r: SettlePlan<T>)
     }
 }
 
-// mirror: autumn-harvest/src/notify.rs after_notify_cut
+// mirror: crates/autumn-harvest/src/notify.rs after_notify_cut
 pub fn after_notify_cut<T>(plan: SettlePlan<T>, end: T) -> (r: Option<SettleState<T>>)
     ensures
         r == spec_after_notify_cut(plan, end),
@@ -89,7 +89,7 @@ pub open spec fn spec_after_settle<T>(plan: SettlePlan<T>, queued: bool) -> Sett
     }
 }
 
-// mirror: autumn-harvest/src/notify.rs after_settle
+// mirror: crates/autumn-harvest/src/notify.rs after_settle
 pub fn after_settle<T: Copy>(plan: SettlePlan<T>, queued: bool) -> (r: SettleState<T>)
     ensures
         r == spec_after_settle(plan, queued),

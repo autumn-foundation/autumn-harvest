@@ -1,7 +1,7 @@
 # Open-timer lookups of a long run (issue #2643)
 
 Each workflow decision reads the open timers of its run from
-`harvest_timers`. Three functions in `autumn-harvest/src/worker.rs` send these
+`harvest_timers`. Three functions in `crates/autumn-harvest/src/worker.rs` send these
 reads:
 
 | Function | Read | When |
@@ -62,7 +62,7 @@ of each fire update by about 35%. It was rejected.
 
 ### Worker-driven capture
 
-`autumn-harvest/tests/integration/timer_pending_exec_lookup_perf.rs` seeds the
+`crates/autumn-harvest/tests/integration/timer_pending_exec_lookup_perf.rs` seeds the
 fixture below. It then starts one `timer_loop` run through
 `start_or_load_workflow_execution`. The run fires `n` zero-second timers in a
 row, one decision each. The worker drives the run to completion. The capture

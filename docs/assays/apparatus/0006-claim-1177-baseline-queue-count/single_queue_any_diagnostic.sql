@@ -2,7 +2,7 @@
 -- cardinality-preregistration.md) -- not graded as part of ledger #6
 -- (see single_queue_diagnostic.sql, ledger #6's own arm, and ledger #6's
 -- report for why this question was spun into its own re-charter). The
--- production claim path (autumn-harvest/src/queue.rs:641) always binds
+-- production claim path (crates/autumn-harvest/src/queue.rs:641) always binds
 -- queue_name = ANY($2), even for a worker polling exactly one queue --
 -- there is no scalar-equality code path -- so this file, not
 -- single_queue_diagnostic.sql, is the production-representative shape.

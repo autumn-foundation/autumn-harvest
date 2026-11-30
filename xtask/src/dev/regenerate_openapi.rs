@@ -3,7 +3,7 @@
 //!
 //! This is the port of the old `scripts/regenerate-openapi.sh`.
 //!
-//! - `autumn-harvest-plugin/openapi.json` is compact. The crate compiles it
+//! - `crates/autumn-harvest-plugin/openapi.json` is compact. The crate compiles it
 //!   in and serves it.
 //! - `docs/openapi.json` is pretty-printed, for reading.
 //!
@@ -24,7 +24,7 @@ const CONTRACT: &str = "docs/api-contract.json";
 const PRETTY: &str = "docs/openapi.json";
 
 /// The compact copy that the crate compiles in.
-const COMPACT: &str = "autumn-harvest-plugin/openapi.json";
+const COMPACT: &str = "crates/autumn-harvest-plugin/openapi.json";
 
 /// Arguments of `cargo xtask dev regenerate-openapi`.
 #[derive(Debug, Clone, Copy, Args)]
@@ -186,7 +186,7 @@ mod tests {
         let dir = fs::temp_dir().unwrap();
         let root = dir.path();
         fs::create_dir_all(root.join("docs")).unwrap();
-        fs::create_dir_all(root.join("autumn-harvest-plugin")).unwrap();
+        fs::create_dir_all(root.join("crates/autumn-harvest-plugin")).unwrap();
         fs::write_string(root.join(PRETTY), "pretty\n").unwrap();
         let out = with_tmp_suffix(&root.join(PRETTY));
         let error = emit_to(Path::new("false"), root, &[], &out).unwrap_err();

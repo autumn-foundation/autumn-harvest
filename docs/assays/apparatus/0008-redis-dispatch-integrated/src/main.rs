@@ -12,7 +12,7 @@
 // from `docs/rnd/2026-09-07-redis-dispatch-integrated-throughput-preregistration.md`.
 // The worker construction, the handler registry, the side-effect table and
 // the Redis drain probe follow
-// `autumn-harvest-redis/tests/worker_dispatch_e2e.rs`.
+// `crates/autumn-harvest-redis/tests/worker_dispatch_e2e.rs`.
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};

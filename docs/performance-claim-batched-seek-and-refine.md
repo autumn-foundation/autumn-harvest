@@ -166,6 +166,6 @@ about its gaps, carried forward rather than re-litigated:
 - `docs/assays/0005-claim-batched-seek-and-refine.md` -- the prototype this
   implementation corrects and builds on (per-candidate authoritative
   recheck, four-column keyset cursor with an `id` tiebreak).
-- `autumn-harvest/src/queue.rs`'s module doc above
+- `crates/autumn-harvest/src/queue.rs`'s module doc above
   `claim_task_batched_candidates_query` -- scope, mechanism, and what a
   reviewer needs to sign off before this becomes the default claim path.

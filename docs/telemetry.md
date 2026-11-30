@@ -88,7 +88,7 @@ escape hatch below instead — a fresh `HarvestBuilder::telemetry(...)` call
 (or a second `HarvestPlugin` that never calls `.with_metrics_scrape()`)
 overrides nothing else in your app.
 
-See `autumn-harvest-plugin/examples/metrics_scrape_quickstart.rs` for a
+See `crates/autumn-harvest-plugin/examples/metrics_scrape_quickstart.rs` for a
 complete runnable example: `cargo run`, `curl .../actuator/prometheus`, see
 all nine metrics after a single workflow run.
 
@@ -715,5 +715,5 @@ constant in `telemetry.rs`, plus the literal-named concurrency gauges) ships
 at `docs/dashboards/starter-pack-v0.1.0.json`, with import instructions,
 prerequisites, and the alert-rule ↔ panel mapping table in
 `docs/dashboards/README.md`. Coverage is CI-enforced by
-`autumn-harvest/tests/integration/dashboard_pack_docs.rs`: a new `METRIC_*`
+`crates/autumn-harvest/tests/integration/dashboard_pack_docs.rs`: a new `METRIC_*`
 constant with no dashboard panel turns the test red.

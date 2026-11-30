@@ -8,7 +8,7 @@ unrun. It waits for a go-ahead, so this assay takes a different question.
 
 ## 🎯 Question
 
-Can the build derive `autumn-harvest-plugin/openapi.json` from a multi-line copy
+Can the build derive `crates/autumn-harvest-plugin/openapi.json` from a multi-line copy
 inside the crate, so that all three hold?
 
 1. The served bytes are byte-identical to the committed compact file, at every
@@ -83,7 +83,7 @@ L4. A miss on L1, L2 or L3 is a kill.
 - `cargo 1.99.1`, the toolchain of `rust-toolchain.toml`. Linux x86_64. Debug
   profile.
 - History: `trunk-dev` unshallowed, every commit in `git log` that touches
-  `autumn-harvest-plugin/openapi.json` and at which `docs/openapi.json` also
+  `crates/autumn-harvest-plugin/openapi.json` and at which `docs/openapi.json` also
   exists. Every commit is graded. None is dropped.
 - Build time: the build script's own run time from cargo's `--timings` data, or
   a wall-clock wrapper in the script. 10 runs, each forced by `touch build.rs`.

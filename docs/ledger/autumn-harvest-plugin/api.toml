@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-plugin/src/api.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api.rs`. See `docs/ledger/README.md`.
 
 ["batch_reset_workflows"]
 driver = "per_request"

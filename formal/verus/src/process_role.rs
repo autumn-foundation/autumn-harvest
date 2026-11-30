@@ -128,7 +128,7 @@ pub open spec fn spec_old_retention(
     }
 }
 
-// mirror: autumn-harvest-plugin/src/process_role.rs switch_value
+// mirror: crates/autumn-harvest-plugin/src/process_role.rs switch_value
 pub fn switch_value(explicit: Option<bool>, default: bool) -> (r: bool)
     ensures
         r == spec_switch_value(explicit, default),
@@ -139,7 +139,7 @@ pub fn switch_value(explicit: Option<bool>, default: bool) -> (r: bool)
     }
 }
 
-// mirror: autumn-harvest-plugin/src/process_role.rs contradicts_role
+// mirror: crates/autumn-harvest-plugin/src/process_role.rs contradicts_role
 pub fn contradicts_role(explicit: Option<bool>, role_default: Option<bool>) -> (r: bool)
     ensures
         r == spec_contradicts(explicit, role_default),
@@ -150,7 +150,7 @@ pub fn contradicts_role(explicit: Option<bool>, role_default: Option<bool>) -> (
     }
 }
 
-// mirror: autumn-harvest-plugin/src/process_role.rs resolve_switch
+// mirror: crates/autumn-harvest-plugin/src/process_role.rs resolve_switch
 pub fn resolve_switch(explicit: Option<bool>, role_default: Option<bool>) -> (r: (bool, bool))
     ensures
         r.0 == spec_switch_value(explicit, spec_default(role_default)),
@@ -164,7 +164,7 @@ pub fn resolve_switch(explicit: Option<bool>, role_default: Option<bool>) -> (r:
     (enabled, contradicts_role(explicit, role_default))
 }
 
-// mirror: autumn-harvest-plugin/src/process_role.rs retention_switch
+// mirror: crates/autumn-harvest-plugin/src/process_role.rs retention_switch
 pub fn retention_switch(enabled: bool, run_on: RetentionRunOn, scheduler: Option<bool>) -> (r:
     Option<bool>)
     ensures

@@ -16,7 +16,7 @@ use super::{
 
 /// The first shard of the merge fixture.
 pub const SHARD_A: &str = "TN:
-SF:/w/r/autumn-harvest/src/queue.rs
+SF:/w/r/crates/autumn-harvest/src/queue.rs
 FN:3,f
 FNDA:1,f
 DA:3,1
@@ -28,7 +28,7 @@ BRH:1
 LF:2
 LH:1
 end_of_record
-SF:/w/r/autumn-harvest/src/erase.rs
+SF:/w/r/crates/autumn-harvest/src/erase.rs
 DA:1,0
 LF:1
 LH:0
@@ -36,7 +36,7 @@ end_of_record
 ";
 
 /// The second shard of the merge fixture.
-pub const SHARD_B: &str = "SF:/w/r/autumn-harvest/src/queue.rs
+pub const SHARD_B: &str = "SF:/w/r/crates/autumn-harvest/src/queue.rs
 DA:4,2
 DA:5,0
 BRDA:4,0,0,-
@@ -56,7 +56,7 @@ end_of_record
 pub const EXPORT: &str = r#"{
   "type": "llvm.coverage.json.export",
   "data": [{"files": [{
-    "filename": "/w/r/autumn-harvest/src/timeout.rs",
+    "filename": "/w/r/crates/autumn-harvest/src/timeout.rs",
     "segments": [
       [1, 1, 5, true, true, false], [1, 10, 0, false, false, false],
       [3, 1, 2, true, true, false], [3, 5, 7, true, true, false],
@@ -71,7 +71,7 @@ pub const EXPORT: &str = r#"{
     "branches": [[3, 5, 3, 8, 2, 0, 0, 0, 4], [3, 5, 3, 8, 1, 1, 0, 0, 4]],
     "expansions": [{
       "source_region": [6, 3, 6, 20, 1, 0, 1, 1],
-      "filenames": ["/w/r/autumn-harvest/src/timeout.rs", "/w/r/m.rs", "/w/r/n.rs"],
+      "filenames": ["/w/r/crates/autumn-harvest/src/timeout.rs", "/w/r/m.rs", "/w/r/n.rs"],
       "branches": [
         [40, 9, 40, 14, 1, 0, 1, 0, 4], [40, 9, 40, 14, 0, 2, 2, 0, 4],
         [40, 9, 40, 14, 4, 0, 1, 0, 4]
@@ -133,7 +133,7 @@ fn export_rules() -> Result<()> {
     let doc: serde_json::Value = serde_json::from_str(EXPORT)?;
     let records = from_export(&doc, "/w/r")?;
     let timeout = records
-        .get("autumn-harvest/src/timeout.rs")
+        .get("crates/autumn-harvest/src/timeout.rs")
         .ok_or_else(|| anyhow!("the export has no timeout.rs"))?;
     // Lines 2 and 4 follow a segment with no count. Line 6 follows a counted
     // region. Line 8 starts a skipped region. Line 10 starts with a gap, so
@@ -184,18 +184,24 @@ fn merge_rules() -> Result<BTreeMap<String, FileRow>> {
     let b = parse_lcov(SHARD_B, "/w/r/")?;
     let keys: Vec<&str> = a.keys().map(String::as_str).collect();
     check_that!(
-        keys == ["autumn-harvest/src/erase.rs", "autumn-harvest/src/queue.rs"],
+        keys == [
+            "crates/autumn-harvest/src/erase.rs",
+            "crates/autumn-harvest/src/queue.rs"
+        ],
         "{keys:?}"
     );
     for root in ["", "/other"] {
         let parsed = parse_lcov(SHARD_B, root)?;
         let keys: Vec<&str> = parsed.keys().map(String::as_str).collect();
-        check_that!(keys == ["/w/r/autumn-harvest/src/queue.rs"], "{keys:?}");
+        check_that!(
+            keys == ["/w/r/crates/autumn-harvest/src/queue.rs"],
+            "{keys:?}"
+        );
     }
 
     let merged = merge(&[a.clone(), b]);
     let queue = merged
-        .get("autumn-harvest/src/queue.rs")
+        .get("crates/autumn-harvest/src/queue.rs")
         .ok_or_else(|| anyhow!("the merge has no queue.rs"))?;
     check_that!(
         queue.lines == lines(&[(3, 1), (4, 2), (5, 0)]),
@@ -209,7 +215,7 @@ fn merge_rules() -> Result<BTreeMap<String, FileRow>> {
     );
     let twice = merge(&[a.clone(), a]);
     let twice_lines = twice
-        .get("autumn-harvest/src/queue.rs")
+        .get("crates/autumn-harvest/src/queue.rs")
         .map(|d| d.lines.clone())
         .unwrap_or_default();
     check_that!(twice_lines == lines(&[(3, 2), (4, 0)]), "{twice_lines:?}");
@@ -219,7 +225,7 @@ fn merge_rules() -> Result<BTreeMap<String, FileRow>> {
 
     let files = summarize(&merged);
     let queue = files
-        .get("autumn-harvest/src/queue.rs")
+        .get("crates/autumn-harvest/src/queue.rs")
         .copied()
         .ok_or_else(|| anyhow!("the summary has no queue.rs"))?;
     check_that!(
@@ -235,7 +241,7 @@ fn merge_rules() -> Result<BTreeMap<String, FileRow>> {
         "{queue:?}"
     );
     let erase = files
-        .get("autumn-harvest/src/erase.rs")
+        .get("crates/autumn-harvest/src/erase.rs")
         .copied()
         .ok_or_else(|| anyhow!("the summary has no erase.rs"))?;
     check_that!(
@@ -248,7 +254,7 @@ fn merge_rules() -> Result<BTreeMap<String, FileRow>> {
 /// The ratchet: the floor check, the floor raise and the Markdown.
 #[allow(clippy::too_many_lines)]
 fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
-    const QUEUE: &str = "autumn-harvest/src/queue.rs";
+    const QUEUE: &str = "crates/autumn-harvest/src/queue.rs";
     let summary = summary_value(files);
     let queue_floor = r#"{"lines": 66.0, "branches": 100.0}"#;
 
@@ -268,7 +274,7 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
         "{found:?}"
     );
     let found = check(
-        &base("autumn-harvest/src/gone.rs", queue_floor, 0.5)?,
+        &base("crates/autumn-harvest/src/gone.rs", queue_floor, 0.5)?,
         &summary,
     )?;
     check_that!(
@@ -277,7 +283,7 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
     );
     let erase_floor = r#"{"lines": 0.0, "branches": 10.0}"#;
     let found = check(
-        &base("autumn-harvest/src/erase.rs", erase_floor, 0.5)?,
+        &base("crates/autumn-harvest/src/erase.rs", erase_floor, 0.5)?,
         &summary,
     )?;
     check_that!(
@@ -306,7 +312,9 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
 
     let text = ratchet_markdown(&low, &summary, &check(&low, &summary)?, false)?;
     check_that!(
-        text.contains("| `autumn-harvest/src/queue.rs` | 66.67% | 50.00% | 100.00% | 100.00% |"),
+        text.contains(
+            "| `crates/autumn-harvest/src/queue.rs` | 66.67% | 50.00% | 100.00% | 100.00% |"
+        ),
         "{text}"
     );
     check_that!(
@@ -315,7 +323,8 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
     );
     let text = ratchet_markdown(&high, &summary, &check(&high, &summary)?, false)?;
     check_that!(
-        text.contains("- FAIL: autumn-harvest/src/queue.rs: lines") && !text.contains("can rise"),
+        text.contains("- FAIL: crates/autumn-harvest/src/queue.rs: lines")
+            && !text.contains("can rise"),
         "{text}"
     );
     let text = files_markdown(files);
@@ -324,11 +333,11 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
         "{text}"
     );
     check_that!(
-        text.contains("| `autumn-harvest/src/erase.rs` | 0.00% (0/1) | n/a (0/0) |"),
+        text.contains("| `crates/autumn-harvest/src/erase.rs` | 0.00% (0/1) | n/a (0/0) |"),
         "{text}"
     );
     let erase = files
-        .get("autumn-harvest/src/erase.rs")
+        .get("crates/autumn-harvest/src/erase.rs")
         .copied()
         .ok_or_else(|| anyhow!("the summary has no erase.rs"))?;
     let root_crate = BTreeMap::from([("src/lib.rs".to_string(), erase)]);

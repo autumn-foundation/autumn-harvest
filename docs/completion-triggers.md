@@ -138,7 +138,7 @@ deterministic id `completion-trigger-{trigger_id}-E` and input equal to the inge
 `summary` field. If `etl_ingest` instead FAILS, nothing starts (the trigger only matches
 `Completed`). Wiring this dependency touched **neither** `etl_ingest`'s nor `daily_report`'s
 body — it is a single declarative registration. See
-[`examples/completion_triggers.rs`](../autumn-harvest/examples/completion_triggers.rs) for a
+[`examples/completion_triggers.rs`](../crates/autumn-harvest/examples/completion_triggers.rs) for a
 runnable version.
 
 ---

@@ -76,7 +76,7 @@ The legal-hold read uses `.limit(1).get_result`, the same SQL that
 `first` sends. No statement text changes. No bind changes. There is no
 migration.
 
-The three rules of [`cached_stmt`](../autumn-harvest/src/cached_stmt.rs)
+The three rules of [`cached_stmt`](../crates/autumn-harvest/src/cached_stmt.rs)
 hold for each statement:
 
 1. **Constant text.** Each text is a constant, or a DSL statement of a

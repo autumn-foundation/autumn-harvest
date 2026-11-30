@@ -3,7 +3,7 @@
 //!
 //! This is the full-page-load status-message announcement audit for the
 //! degraded-state banners of the Vantage dashboard
-//! (`autumn-harvest-plugin/src/ui.rs`).
+//! (`crates/autumn-harvest-plugin/src/ui.rs`).
 //!
 //! The audit is deterministic and reproducible on any checkout. It needs no
 //! server, no browser and no network access. It is the `div.degraded-banner`

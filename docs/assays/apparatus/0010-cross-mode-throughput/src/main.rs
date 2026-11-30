@@ -12,7 +12,7 @@
 // The pool construction and the Redis probe follow
 // `docs/assays/apparatus/0008-redis-dispatch-integrated/src/main.rs`. The
 // workload constants are ported by value from
-// `autumn-harvest/tests/integration/e2e_bench_support.rs`. Ledger #2 failed
+// `crates/autumn-harvest/tests/integration/e2e_bench_support.rs`. Ledger #2 failed
 // twice on an apparatus that only resembled its control. A port by value is
 // what stops that failure here.
 

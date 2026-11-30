@@ -1,20 +1,20 @@
 [workspace]
 members = [
-    "autumn-harvest",
-    "autumn-harvest-plugin",
-    "autumn-harvest-agent",
-    "autumn-harvest-macros",
-    "autumn-harvest-cli",
-    "autumn-harvest-redis",
-    "autumn-harvest-sandbox-guest",
-    "autumn-harvest-sqlite",
-    "autumn-harvest-conformance",
-    "autumn-harvest-verify",
-    "autumn-harvest-verify/corpus/seeded",
-    "autumn-harvest-verify/corpus/clean",
-    "autumn-harvest-verify/corpus/boundary",
-    "autumn-harvest-verify/corpus/helpers",
-    "autumn-harvest-verify/corpus/helpers-deep",
+    "crates/autumn-harvest",
+    "crates/autumn-harvest-plugin",
+    "crates/autumn-harvest-agent",
+    "crates/autumn-harvest-macros",
+    "crates/autumn-harvest-cli",
+    "crates/autumn-harvest-redis",
+    "crates/autumn-harvest-sandbox-guest",
+    "crates/autumn-harvest-sqlite",
+    "crates/autumn-harvest-conformance",
+    "crates/autumn-harvest-verify",
+    "crates/autumn-harvest-verify/corpus/seeded",
+    "crates/autumn-harvest-verify/corpus/clean",
+    "crates/autumn-harvest-verify/corpus/boundary",
+    "crates/autumn-harvest-verify/corpus/helpers",
+    "crates/autumn-harvest-verify/corpus/helpers-deep",
     "examples/agent-loop-hit-rate",
     "examples/agent-mesh",
     "examples/agent-strategies",
@@ -94,11 +94,11 @@ proptest = "1.12.0"
 
 [workspace.lints.rust]
 # `loom` is a custom cfg set only by `RUSTFLAGS="--cfg loom"` for the loom
-# model-checking target (autumn-harvest/tests/loom_models.rs). Registering it
+# model-checking target (crates/autumn-harvest/tests/loom_models.rs). Registering it
 # here stops `unexpected_cfgs` from firing on the `#[cfg(loom)]` shim in
-# `autumn-harvest/src/loom_sync.rs` under normal (`-D warnings`) builds.
+# `crates/autumn-harvest/src/loom_sync.rs` under normal (`-D warnings`) builds.
 # `shuttle` is the same kind of cfg for the Shuttle target
-# (autumn-harvest/tests/shuttle_models.rs, issue #1800).
+# (crates/autumn-harvest/tests/shuttle_models.rs, issue #1800).
 # `kani` is set by `cargo kani` for the proof harnesses (issue #1819).
 # `harvest_light` is set by `cargo sandbox-test`. It drops the heavy
 # dev-dependencies of the core crate (issue #2487).

@@ -5,7 +5,7 @@
 //! `key=value` instead of the `key:value` separator of the API.
 //!
 //! Mechanism this guards against: `parse_workflow_filters` in
-//! `autumn-harvest-plugin/src/api.rs` parses each `search_attr` query value
+//! `crates/autumn-harvest-plugin/src/api.rs` parses each `search_attr` query value
 //! with `value.split_once(':')`. With no colon it answers 400 with
 //! `invalid search_attr '...'; expected 'key:value'`.
 //! `strict_query::decode_or_autumn_error` percent-decodes that value before

@@ -33,7 +33,7 @@ pub open spec fn spec_next_floor(floor: int, next_in_above: bool) -> int {
     }
 }
 
-// mirror: autumn-harvest-agent/src/agent/dedupe.rs is_new
+// mirror: crates/autumn-harvest-agent/src/agent/dedupe.rs is_new
 pub fn is_new(floor: u64, seq: u64, in_above: bool) -> (r: bool)
     ensures
         r == spec_is_new(floor as int, seq as int, in_above),
@@ -43,7 +43,7 @@ pub fn is_new(floor: u64, seq: u64, in_above: bool) -> (r: bool)
     seq > floor && !in_above
 }
 
-// mirror: autumn-harvest-agent/src/agent/dedupe.rs next_floor
+// mirror: crates/autumn-harvest-agent/src/agent/dedupe.rs next_floor
 pub fn next_floor(floor: u64, next_in_above: bool) -> (r: u64)
     ensures
         r == spec_next_floor(floor as int, next_in_above),

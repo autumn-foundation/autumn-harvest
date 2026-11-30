@@ -35,7 +35,7 @@ pub open spec fn started(due: int, max: int) -> int {
     }
 }
 
-// mirror: autumn-harvest-agent/src/bounds.rs dispatch_passes
+// mirror: crates/autumn-harvest-agent/src/bounds.rs dispatch_passes
 pub fn dispatch_passes(due: u64, max: u32) -> (r: u64)
     ensures
         r == started(due as int, max as int),
