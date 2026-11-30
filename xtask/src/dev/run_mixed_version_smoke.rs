@@ -374,6 +374,13 @@ impl Smoke {
         )?;
         // Use the dependency versions that this tree shipped with.
         copy(&tree.join("Cargo.lock"), &src.join("Cargo.lock"))?;
+        // A release before issue #2822 keeps its crates at the tree root.
+        let manifest = src.join("Cargo.toml");
+        let text = std::fs::read_to_string(&manifest)
+            .with_context(|| format!("cannot read {}", manifest.display()))?;
+        let text = manifest_for_layout(&text, tree.join("crates").is_dir());
+        std::fs::write(&manifest, text)
+            .with_context(|| format!("cannot write {}", manifest.display()))?;
         println!("building {label} from {}", tree.display());
         let mut build = self.command("cargo");
         build
@@ -673,9 +680,31 @@ fn shell_code(status: ExitStatus) -> u8 {
     1
 }
 
+/// Points the smoke manifest at the crates of a tree with this layout.
+///
+/// The manifest names `../../crates/<crate>`. A tree without `crates/` is a
+/// release before issue #2822, so its crates sit at `../../<crate>`.
+fn manifest_for_layout(manifest: &str, has_crates_dir: bool) -> String {
+    if has_crates_dir {
+        manifest.to_owned()
+    } else {
+        manifest.replace("path = \"../../crates/", "path = \"../../")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_tree_reads_its_crates_from_the_root() {
+        let manifest = "a = { path = \"../../crates/autumn-harvest\" }\n";
+        assert_eq!(manifest_for_layout(manifest, true), manifest);
+        assert_eq!(
+            manifest_for_layout(manifest, false),
+            "a = { path = \"../../autumn-harvest\" }\n"
+        );
+    }
 
     const TAGS: [&str; 8] = [
         "v0.5.9",
