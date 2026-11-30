@@ -61,9 +61,9 @@ release from crates.io. That release needs `autumn-web = "0.11"` too.
 
 ```toml
 [dependencies]
-autumn-harvest = { version = "0.11.0", path = "../autumn-harvest/autumn-harvest" }
+autumn-harvest = { version = "0.11.0", path = "../crates/autumn-harvest/autumn-harvest" }
 # `metrics` adds the Prometheus recorder. `webhooks` adds webhook receivers.
-autumn-harvest-plugin = { version = "0.11.0", path = "../autumn-harvest/autumn-harvest-plugin", features = ["metrics", "webhooks"] }
+autumn-harvest-plugin = { version = "0.11.0", path = "../crates/autumn-harvest/autumn-harvest-plugin", features = ["metrics", "webhooks"] }
 autumn-web = "0.11"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```

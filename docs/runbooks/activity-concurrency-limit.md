@@ -15,7 +15,7 @@ The limit is opt-in. Without configuration, no activity type is limited and
 the worker behaves as before.
 
 A runnable demo is in
-[`autumn-harvest/examples/adaptive_concurrency_limit.rs`](../../autumn-harvest/examples/adaptive_concurrency_limit.rs).
+[`crates/autumn-harvest/examples/adaptive_concurrency_limit.rs`](../../crates/autumn-harvest/examples/adaptive_concurrency_limit.rs).
 It drives the real limiter against a simulated dependency and prints the cap:
 
 ```sh

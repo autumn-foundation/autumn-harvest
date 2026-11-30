@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/poison_pill.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/poison_pill.rs`. See `docs/ledger/README.md`.
 
 ["scanner::fail_owning_workflow"]
 driver = "per_tick"

@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-plugin/src/ui.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-plugin/src/ui.rs`. See `docs/ledger/README.md`.
 
 ["count_dead_letters_for_ui"]
 driver = "per_request"

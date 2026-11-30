@@ -2057,7 +2057,7 @@ and the edit lands once. No store and no edit key are involved.
 - `AgentMemory::Store` keeps the `MemoryStore` of the harness for an agent
   that shares memory with other runs.
 
-`autumn-harvest-agent/examples/agent_session_entity.rs` runs a chat session
+`crates/autumn-harvest-agent/examples/agent_session_entity.rs` runs a chat session
 as an agent.
 
 ### Progress notes (issue #2453)
@@ -2674,7 +2674,7 @@ ceilings too. It checks each reply with
   worker holds the stage until its 2-hour `start_to_close` ends.
 
 The default templates adapt Harness² text under Apache-2.0. See
-`autumn-harvest-agent/NOTICE`. The design is in
+`crates/autumn-harvest-agent/NOTICE`. The design is in
 [`DESIGN-2379.md`](design/DESIGN-2379.md).
 
 ## 17. Score a run (issue #2441)
@@ -3601,7 +3601,7 @@ records the policy rule.
 cargo run -p autumn-harvest-agent --features sqlite,eval --example agent_refine
 ```
 
-`autumn-harvest-agent/examples/agent_refine.rs` runs the loop on SQLite
+`crates/autumn-harvest-agent/examples/agent_refine.rs` runs the loop on SQLite
 with scripted models. It needs no API key and no network. The refine
 workflow needs the `eval` feature.
 

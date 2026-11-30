@@ -1,18 +1,18 @@
 # `agent_loop` replay: the workflow side of the agent loop
 
 This page profiles the replay of a recorded `agent_loop` run (issue #1973).
-`agent_loop` (`autumn-harvest-agent/src/workflow.rs:429`) is the workflow of
+`agent_loop` (`crates/autumn-harvest-agent/src/workflow.rs:429`) is the workflow of
 one agent run. `workflows()` registers it for a `HarvestBuilder`
 (`workflow.rs:2519`), and `sqlite::register` registers it on the SQLite
-runtime (`autumn-harvest-agent/src/sqlite.rs:52`). Each model turn and each
+runtime (`crates/autumn-harvest-agent/src/sqlite.rs:52`). Each model turn and each
 tool call is an activity, and each completed activity wakes the run for a
 new decision. So a run of N tool rounds makes more than 2N decisions. On
 SQLite, every decision replays the whole history.
-`drive_one_cycle_inner` (`autumn-harvest-sqlite/src/runtime.rs:3033`) loads
+`drive_one_cycle_inner` (`crates/autumn-harvest-sqlite/src/runtime.rs:3033`) loads
 it (`runtime.rs:3114`) and runs it through
 `run_workflow_with_state_history_policy_and_caps` (`runtime.rs:3178`). On
 Postgres, a warm decision resumes its resident future
-(`autumn-harvest/src/worker.rs:27022`) and replays nothing. A cold decision
+(`crates/autumn-harvest/src/worker.rs:27022`) and replays nothing. A cold decision
 builds its context with `build_task_context` (`worker.rs:27042`) and replays
 the whole history with `drive_workflow_keep` (`worker.rs:27077`). Each
 replayed turn runs the per-turn code of `run_segment` (`workflow.rs:665`)
@@ -34,7 +34,7 @@ and it costs 15,904,592,945 `Ir`.
 
 ## Workload
 
-[`benches/agent_loop_replay_profile.rs`](../autumn-harvest-agent/benches/agent_loop_replay_profile.rs)
+[`benches/agent_loop_replay_profile.rs`](../crates/autumn-harvest-agent/benches/agent_loop_replay_profile.rs)
 records one `agent_loop` run of N tool rounds, then replays it. Each round is
 one model turn with a short narration and one call of the tool
 `search_orders`. Each tool result holds 1,024 bytes of text, and each round

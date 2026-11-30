@@ -15,7 +15,7 @@ The connector lives in `autumn-harvest-plugin`, behind Cargo features. The
 cargo tree -p autumn-harvest --all-features | grep -E 'rdkafka|aws-sdk-sqs'   # empty
 ```
 
-That is not a convention — `autumn-harvest-plugin/tests/connector_dependency_graph.rs`
+That is not a convention — `crates/autumn-harvest-plugin/tests/connector_dependency_graph.rs`
 runs exactly that query in CI and fails the build if a broker client ever
 reaches the engine's graph. Everything the engine contributes is
 dependency-free: four `harvest.connector.*` metric constants with no-op
@@ -80,7 +80,7 @@ async fn main() {
 }
 ```
 
-Runnable: [`examples/kafka_connector_quickstart.rs`](../../autumn-harvest-plugin/examples/kafka_connector_quickstart.rs).
+Runnable: [`examples/kafka_connector_quickstart.rs`](../../crates/autumn-harvest-plugin/examples/kafka_connector_quickstart.rs).
 
 `SourceBinding::starts(binding_name, stream, workflow)` says *what* a message
 maps to; `KafkaSource` is the adapter that feeds it. The mapping function is
@@ -125,7 +125,7 @@ broker seed list canonicalized, since it is a seed list rather than an address.
 
 The default dead-letter destination is `harvest_connector_dead_letters`, a
 **plugin**-owned table shipped in
-`autumn-harvest-plugin/migrations/harvest/`. It is applied to the **harvest**
+`crates/autumn-harvest-plugin/migrations/harvest/`. It is applied to the **harvest**
 database (the same one the core `harvest_*` tables live in), so under
 `harvest.mode = split` or `external` it lands where the connector actually
 writes, not in your application database.
@@ -148,7 +148,7 @@ autumn migrate
 # split / external: the harvest database is a separate one. `autumn migrate`
 # does NOT apply this table there -- name the plugin's set explicitly.
 export HARVEST_DATABASE_URL=postgres://…   # == harvest.database.url
-harvest migrate run --include-dir autumn-harvest-plugin/migrations/harvest
+harvest migrate run --include-dir crates/autumn-harvest-plugin/migrations/harvest
 ```
 
 The `--include-dir` set rides along with Harvest's own embedded migrations, so
@@ -229,7 +229,7 @@ let source = Arc::new(
 );
 ```
 
-Runnable: [`examples/sqs_connector_quickstart.rs`](../../autumn-harvest-plugin/examples/sqs_connector_quickstart.rs).
+Runnable: [`examples/sqs_connector_quickstart.rs`](../../crates/autumn-harvest-plugin/examples/sqs_connector_quickstart.rs).
 
 Size `visibility_timeout_secs` above your worst-case dispatch latency, or SQS
 will redeliver a message that is still in flight. (Redelivery is *safe* — see
@@ -635,7 +635,7 @@ that is reserved for the poison path, where fast redelivery is the point.
 
 `max_in_flight` (default `16`) bounds concurrently-dispatched messages per
 binding. It composes with the start throttle (issue #607 — see
-`autumn-harvest/examples/throttle_fanout.rs`): a throttled start returns `202` with no
+`crates/autumn-harvest/examples/throttle_fanout.rs`): a throttled start returns `202` with no
 execution id, and the connector treats that as a **successful** dispatch and
 acks. Busy-retrying a deferred start would defeat the throttle and stampede the
 admission path; the throttle already owns the pacing and will fire the start
@@ -991,7 +991,7 @@ let binding = SourceBinding::starts("orders", "orders.placed", "order_flow")
 ```
 
 The `HarvestApiState` is the fiddly part; copy the `api_state(...)` helper from
-[`connector_integration.rs`](../../autumn-harvest-plugin/tests/connector_integration.rs),
+[`connector_integration.rs`](../../crates/autumn-harvest-plugin/tests/connector_integration.rs),
 which builds one over a test Postgres in about a dozen lines. That file is also
 the acceptance-criteria suite, including the soak test that pushes 10,000
 messages with 5% forced redeliveries and 10 poison messages and asserts exactly

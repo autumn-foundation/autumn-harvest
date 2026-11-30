@@ -4,7 +4,7 @@
 
 Harvest can spread workflow state across N independent Postgres databases (shards). A single workflow's event log, task queue rows, timers, signals, and DLQ entries all live on the same shard, so per-workflow ACID guarantees are preserved without cross-shard transactions.
 
-For the full sharding architecture, see [`docs/architecture.md`](architecture.md#sharding) §Sharding and `autumn-harvest/src/shard.rs`.
+For the full sharding architecture, see [`docs/architecture.md`](architecture.md#sharding) §Sharding and `crates/autumn-harvest/src/shard.rs`.
 
 **When should you shard?** [`performance.md`](performance.md) publishes measured
 task-claim latency against pending-backlog depth. Since issue #1971, the default

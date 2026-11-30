@@ -8,7 +8,7 @@
 # open one. A clean scheduled run closes it. A pull request that changes the
 # scan runs it too, with no issue write and no token. The logic is in
 # `cargo xtask ci advisory-scan` (xtask/src/ci/advisory_scan.rs). The
-# supply_chain_ci tests in autumn-harvest/tests/integration run it against a
+# supply_chain_ci tests in crates/autumn-harvest/tests/integration run it against a
 # stub `gh`.
 name: Advisory scan
 

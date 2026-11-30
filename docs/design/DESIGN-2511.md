@@ -25,8 +25,8 @@ Two start paths ignore the run defaults:
   outbox row has no column for timeouts.
 - The generated `start` and `signal_with_start` stubs already call
   `client.apply_run_defaults` and `client.apply_chain_run_default`.
-- `run_defaults_chain_guard` scans `autumn-harvest/src` and
-  `autumn-harvest-macros/src`. Both files are in the scan already. The guard
+- `run_defaults_chain_guard` scans `crates/autumn-harvest/src` and
+  `crates/autumn-harvest-macros/src`. Both files are in the scan already. The guard
   misses a read through `Self::info()`, because it finds no receiver name.
 
 ## Brainstorm

@@ -196,7 +196,7 @@ retry run. The fleet poll drives it once `start_at` passes.
 
 ## 6. Tests
 
-One test file per primitive under `autumn-harvest-sqlite/tests/integration/`.
+One test file per primitive under `crates/autumn-harvest-sqlite/tests/integration/`.
 Each test runs a workflow that sealed `UnsupportedFeature` or panicked
 before. Each asserts that the run now completes, and replays its history on
 `WorkflowReplayer`.

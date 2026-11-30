@@ -17,7 +17,7 @@ defect. The fix rewrites that query and moves every database gauge sampler to
 | `spawn_queue_pause_sampler` | `paused_queue_names` |
 | `spawn_stranded_work_sampler` | `claimable_pending_demand_by_queue` |
 
-`autumn-harvest/tests/integration/worker_sampler_cadence_perf.rs` replays 20
+`crates/autumn-harvest/tests/integration/worker_sampler_cadence_perf.rs` replays 20
 poll ticks of two workers. One tick runs the seven statements and one claim
 with its completion. The fixture reuses the backlog of `queue_age_gauge_perf`:
 20 queues with a cubic skew, concurrency-capped and rate-limited rows, and

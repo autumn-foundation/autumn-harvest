@@ -3,7 +3,7 @@
 set -u
 STRIP=$1; MODE=${2:-lf}
 total=0; same=0; diff=0; skipped=0
-for c in $(git log --format=%H origin/trunk-dev -- autumn-harvest-plugin/openapi.json); do
+for c in $(git log --format=%H origin/trunk-dev -- crates/autumn-harvest-plugin/openapi.json); do
   if ! git cat-file -e "$c:autumn-harvest-plugin/openapi.json" 2>/dev/null || ! git cat-file -e "$c:docs/openapi.json" 2>/dev/null; then
     echo "$c SKIP(missing copy)"; skipped=$((skipped+1)); continue; fi
   total=$((total+1))

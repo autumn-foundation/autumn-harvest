@@ -141,7 +141,7 @@ literally.
 ## 2. Module map
 
 ```
-autumn-harvest-plugin/src/dev/
+crates/autumn-harvest-plugin/src/dev/
   mod.rs        DevRuntime / DevRuntimeConfig — orchestration
   safety.rs     DSN classification + the refusal gate       (pure)
   discovery.rs  Postgres binary resolution across platforms (pure over a probe fn)

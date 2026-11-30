@@ -2,7 +2,7 @@
 //! `docs/audits/vantage-flash-live-region.py`.
 //!
 //! This is the full-page-load status-message announcement audit for the
-//! Vantage dashboard's flash messages (`autumn-harvest-plugin/src/ui.rs`).
+//! Vantage dashboard's flash messages (`crates/autumn-harvest-plugin/src/ui.rs`).
 //!
 //! The audit is deterministic and reproducible on any checkout. It needs no
 //! server, no browser and no network access. Every mutating operator action
@@ -69,7 +69,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
 
 /// The path of the Vantage dashboard source that each Vantage audit reads.
 pub(super) fn ui_rs() -> PathBuf {
-    repo_path("autumn-harvest-plugin/src/ui.rs")
+    repo_path("crates/autumn-harvest-plugin/src/ui.rs")
 }
 
 /// Returns true for a character that the Python class `[\w-]` matches.

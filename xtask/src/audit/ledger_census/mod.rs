@@ -6,7 +6,7 @@
 //! sends SQL. Most profiles say `measured = "unmeasured"`. This command
 //! measures them in bulk, in two steps.
 //!
-//! `attribute` reads the raw census that `autumn-harvest/src/ledger_census.rs`
+//! `attribute` reads the raw census that `crates/autumn-harvest/src/ledger_census.rs`
 //! writes while the DB suites run. Each line holds one statement and the source
 //! frames of its call stack. The command maps the innermost frame that falls in
 //! a profiled function to that profile. It writes the result to [`STATEMENTS`],
@@ -68,7 +68,7 @@ const USAGE: &str = "Measure the access path of each Ledger-profiled query (issu
 sends SQL. Most profiles say `measured = \"unmeasured\"`. This command measures
 them in bulk, in two steps.
 
-`attribute` reads the raw census that `autumn-harvest/src/ledger_census.rs`
+`attribute` reads the raw census that `crates/autumn-harvest/src/ledger_census.rs`
 writes while the DB suites run. Each line holds one statement and the source
 frames of its call stack. The command maps the innermost frame that falls in a
 profiled function to that profile. It writes the result to STATEMENTS, which
@@ -99,7 +99,7 @@ Usage:
     cargo xtask audit ledger-census --self-test
 
 Leave `HARVEST_TEST_DATABASE_URL` unset, so that each suite boots a migrated
-container. The plan database needs every migration in `autumn-harvest/migrations`.
+container. The plan database needs every migration in `crates/autumn-harvest/migrations`.
 ";
 
 /// Arguments of `cargo xtask audit ledger-census`.

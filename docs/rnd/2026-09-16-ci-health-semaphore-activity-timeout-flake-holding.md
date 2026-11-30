@@ -374,7 +374,7 @@ runs named:
 | `34986559913` | `cargo fmt` diff (`resolve_fixtures.rs`) |
 | `34988937190` | clippy `doc_markdown` (`analysis_fixtures.rs`) |
 | `35034267335` | `cargo fmt` diff (`shard_rebalance_db_tests.rs`, `workflow_rerun_integration.rs`) |
-| `35045856467` | `cargo fmt` diff (`shard_rebalance_db_tests.rs`, `autumn-harvest-cli/src/lib.rs`, `workflow_filter_integration.rs`) |
+| `35045856467` | `cargo fmt` diff (`shard_rebalance_db_tests.rs`, `crates/autumn-harvest-cli/src/lib.rs`, `workflow_filter_integration.rs`) |
 | `35060937048` | clippy `map_unwrap_or` (`analyze_profile.rs`) |
 | `35063499036` | `migration_hygiene::every_release_migration_is_in_the_upgrade_guide` (missing inventory row) on `Test (macos/windows/ubuntu-latest)` — **correction (post-review):** this run has 12 failed jobs total, not 1. `Lint` itself succeeded on this run — of the 15 explicit failures across this whole report, 13 failed inside `lint` (the other 10 rows in this table, plus the 3 `sqlite_feasibility_docs` rows under item 2), leaving only this run and item 3's `35034838493` where `lint` succeeded and `test-db-linux` actually got to execute. Here, 8 of its shards (including shard 8) then failed on the unrelated missing-column defect from the cancelled-run audit below, confirmed by direct log inspection of shard 8. Counted once here for `migration_hygiene` (the `lint`-adjacent `Test (<os>)` jobs' signature); the missing-column failures on this same run are the same defect as `35072771791`'s, not a new signature |
 
@@ -727,7 +727,7 @@ grep -n "panicked at" /tmp/run35063499036_shard8.log | \
 # -> integration_e2e.rs:729:10 (the shared reload helper), same for
 #    35072771791's shard8.log. Compare against the assertion's own
 #    location and catch-all arm:
-sed -n '3560,3588p' autumn-harvest/tests/integration/integration_e2e.rs
+sed -n '3560,3588p' crates/autumn-harvest/tests/integration/integration_e2e.rs
 # -> the match starts at 3567, the catch-all panic arm is at 3587-3588 --
 #    both occurrences panicked at 729, well before reaching 3567, so
 #    neither had the opportunity to hit 3587. Only 35034838493's shard 8

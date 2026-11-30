@@ -6,7 +6,7 @@ confirmatory measurement. This is an explicit re-charter spawned by
 edit to it — per that assay's own pre-registration, "single-queue" there
 meant scalar equality (`queue_name = 'bench-q-0'`), a literal criterion
 that measurement satisfied. A Codex review finding on the PR (verified
-against `autumn-harvest/src/queue.rs:641`) correctly noted that scalar
+against `crates/autumn-harvest/src/queue.rs:641`) correctly noted that scalar
 equality is not a shape any production code path takes — the claim path
 always binds `queue_name = ANY($2)`, even for a worker polling exactly one
 queue — so ledger #6's confirmed verdict, while accurate to its own
@@ -90,5 +90,5 @@ migration, no crate code change. Prototype does not merge.
 
 Ledger #6's own report and pre-registration, and the Codex review finding
 on PR #1418 that prompted this re-charter (verified directly against
-`autumn-harvest/src/queue.rs:641` before this record was written, not
+`crates/autumn-harvest/src/queue.rs:641` before this record was written, not
 taken on faith).

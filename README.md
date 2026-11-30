@@ -188,7 +188,7 @@ HarvestBuilder::new()
     .queries(queries![approval_status]);
 ```
 
-See [`autumn-harvest/examples/approval_workflow.rs`](autumn-harvest/examples/approval_workflow.rs)
+See [`crates/autumn-harvest/examples/approval_workflow.rs`](crates/autumn-harvest/examples/approval_workflow.rs)
 for a complete working example including a validator and `drain_admitted_updates`.
 
 ### Imperative style (supported for advanced cases)
@@ -307,7 +307,7 @@ Harvest emits `harvest.workflow.history_size` for terminal executions and
 `harvest.workflow.continue_as_new` when a workflow rotates. Both metrics use
 only the workflow type label to keep cardinality boring in the useful way.
 
-See [`autumn-harvest/examples/long_running.rs`](autumn-harvest/examples/long_running.rs)
+See [`crates/autumn-harvest/examples/long_running.rs`](crates/autumn-harvest/examples/long_running.rs)
 for a compile-checked polling loop that works with and without the `db` feature.
 
 ## What you get
@@ -352,16 +352,16 @@ for a compile-checked polling loop that works with and without the `db` feature.
 
 | Crate | Purpose |
 |-------|---------|
-| [`autumn-harvest`](autumn-harvest/) | Core engine — types, executor, replay, queue, worker runtime |
-| [`autumn-harvest-plugin`](autumn-harvest-plugin/) | `HarvestPlugin` — wires the engine into an Autumn `AppBuilder`, mounts the management API, owns the runtime lifecycle |
-| [`autumn-harvest-macros`](autumn-harvest-macros/) | `#[workflow]`, `#[activity]`, `#[dag]`, `workflows![]`, `activities![]` proc macros |
-| [`autumn-harvest-cli`](autumn-harvest-cli/) | `harvest` CLI: thin operator client for the management API |
-| [`autumn-harvest-redis`](autumn-harvest-redis/) | Optional Redis Streams dispatch channel — carries references to claimable rows; Postgres stays the source of truth |
-| [`autumn-harvest-sqlite`](autumn-harvest-sqlite/) | Optional SQLite storage backend for single-process and embedded deployments |
-| [`autumn-harvest-agent`](autumn-harvest-agent/) | Optional durable agent loop: model and tool calls as activities, approvals as durable waits ([guide](docs/agent-adapter.md)) |
-| [`autumn-harvest-verify`](autumn-harvest-verify/) | `cargo-harvest-verify`: opt-in semantic (MIR-level) determinism verifier for `#[workflow]` functions. R&D prototype, not published ([guide](docs/harvest-verify.md)) |
-| [`autumn-harvest-sandbox-guest`](autumn-harvest-sandbox-guest/) | `harvest-guest-agent`: process 1 of each Firecracker microVM for sandboxed code activities ([guide](docs/sandbox-activities.md)) |
-| [`autumn-harvest-conformance`](autumn-harvest-conformance/) | Test only: runs one workflow corpus on Postgres and on SQLite and compares the results. Not published |
+| [`autumn-harvest`](crates/autumn-harvest/) | Core engine — types, executor, replay, queue, worker runtime |
+| [`autumn-harvest-plugin`](crates/autumn-harvest-plugin/) | `HarvestPlugin` — wires the engine into an Autumn `AppBuilder`, mounts the management API, owns the runtime lifecycle |
+| [`autumn-harvest-macros`](crates/autumn-harvest-macros/) | `#[workflow]`, `#[activity]`, `#[dag]`, `workflows![]`, `activities![]` proc macros |
+| [`autumn-harvest-cli`](crates/autumn-harvest-cli/) | `harvest` CLI: thin operator client for the management API |
+| [`autumn-harvest-redis`](crates/autumn-harvest-redis/) | Optional Redis Streams dispatch channel — carries references to claimable rows; Postgres stays the source of truth |
+| [`autumn-harvest-sqlite`](crates/autumn-harvest-sqlite/) | Optional SQLite storage backend for single-process and embedded deployments |
+| [`autumn-harvest-agent`](crates/autumn-harvest-agent/) | Optional durable agent loop: model and tool calls as activities, approvals as durable waits ([guide](docs/agent-adapter.md)) |
+| [`autumn-harvest-verify`](crates/autumn-harvest-verify/) | `cargo-harvest-verify`: opt-in semantic (MIR-level) determinism verifier for `#[workflow]` functions. R&D prototype, not published ([guide](docs/harvest-verify.md)) |
+| [`autumn-harvest-sandbox-guest`](crates/autumn-harvest-sandbox-guest/) | `harvest-guest-agent`: process 1 of each Firecracker microVM for sandboxed code activities ([guide](docs/sandbox-activities.md)) |
+| [`autumn-harvest-conformance`](crates/autumn-harvest-conformance/) | Test only: runs one workflow corpus on Postgres and on SQLite and compares the results. Not published |
 
 Use `autumn-harvest-plugin` if you're building an Autumn app. For a non-web
 context — a worker or CLI process with no HTTP surface at all — use the bare
@@ -463,7 +463,7 @@ harvest migrate run --dry-run   # print the plan, change nothing
 
 # Sets the binary does not embed — the plugin's connector dead-letter table,
 # or your application's own — ride along:
-harvest migrate run --include-dir autumn-harvest-plugin/migrations/harvest
+harvest migrate run --include-dir crates/autumn-harvest-plugin/migrations/harvest
 
 # One invocation per shard database. Pass each DSN through the environment,
 # not `--database-url`: a command line is visible host-wide (`ps`, /proc) for

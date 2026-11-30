@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-plugin/src/sqlite/outbox.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-plugin/src/sqlite/outbox.rs`. See `docs/ledger/README.md`.
 # Each query is diesel on a SQLite app database (issue #2470). The scan reads
 # diesel as Postgres, so `backend` lists both.
 

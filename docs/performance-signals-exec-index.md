@@ -111,9 +111,9 @@ by about 1% between runs, and an index size by about 5%. Load
 `pg_stat_statements` in `shared_preload_libraries` first.
 
 ```sh
-new=autumn-harvest/migrations/20261030182800_harvest_signals_exec_index
+new=crates/autumn-harvest/migrations/20261030182800_harvest_signals_exec_index
 createdb sig_before
-for dir in autumn-harvest/migrations/*/; do
+for dir in crates/autumn-harvest/migrations/*/; do
   [ "${dir%/}" = "$new" ] && break
   psql -d sig_before -1 -f "$dir/up.sql"
 done

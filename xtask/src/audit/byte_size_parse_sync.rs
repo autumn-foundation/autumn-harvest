@@ -4,9 +4,9 @@
 //!
 //! Two crates each parse a human-readable byte-size string (`KiB`, `KB`,
 //! `MiB`, `MB`, `GiB`, `GB`, or plain bytes): `autumn_harvest::parse_byte_size`
-//! in `autumn-harvest/src/lib.rs`, and
+//! in `crates/autumn-harvest/src/lib.rs`, and
 //! `autumn_harvest_macros::parse_byte_size_macro` in
-//! `autumn-harvest-macros/src/lib.rs`. `autumn-harvest-macros` is a
+//! `crates/autumn-harvest-macros/src/lib.rs`. `autumn-harvest-macros` is a
 //! `proc-macro` crate. Its manifest depends on `syn`, `quote` and
 //! `proc-macro2` only, never on `autumn-harvest`. A proc-macro crate
 //! expands into the very crate that would then need to depend on it.
@@ -45,8 +45,8 @@ const ISSUE: &str = "#2625";
 static ISSUE_RE: LazyLock<Regex> =
     LazyLock::new(|| compile(&format!(r"{}\b", regex::escape(ISSUE))));
 
-const TARGET_RUNTIME: &str = "autumn-harvest/src/lib.rs";
-const TARGET_MACRO: &str = "autumn-harvest-macros/src/lib.rs";
+const TARGET_RUNTIME: &str = "crates/autumn-harvest/src/lib.rs";
+const TARGET_MACRO: &str = "crates/autumn-harvest-macros/src/lib.rs";
 const TARGETS: [&str; 2] = [TARGET_RUNTIME, TARGET_MACRO];
 
 // Both targets are named `lib.rs`, so the sibling comment names the

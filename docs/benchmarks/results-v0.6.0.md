@@ -1,7 +1,7 @@
 # Harvest end-to-end benchmark results — v0.6.0
 
 Reference numbers for release **0.6.0**, produced by
-`autumn-harvest/benches/e2e_bench.rs`. This file is a snapshot: it is **not**
+`crates/autumn-harvest/benches/e2e_bench.rs`. This file is a snapshot: it is **not**
 updated when a later release re-measures. See
 [`../benchmarks.md`](../benchmarks.md) for the methodology, the honesty framing,
 and how to reproduce any number here.
@@ -23,7 +23,7 @@ and how to reproduce any number here.
 | Poll interval | 25 ms, with LISTEN/NOTIFY wired per shard |
 | Pool size | 32 connections per shard |
 | Load | closed loop, 32 workflows in flight per shard (4x the workflow slots) |
-| Harness | `autumn-harvest/tests/integration/e2e_bench_support.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/e2e_bench_support.rs` |
 | Measured | 2026-09-02, on an otherwise **idle** box (see below) |
 
 **Container caveat.** These figures come from native Postgres clusters. The
@@ -150,7 +150,7 @@ Verbatim output of the run, rendered by the harness rather than typed by hand.
 | Logical CPUs | 4 |
 | OS | linux / x86_64 |
 | Profile | `bench` (release) |
-| Harness | `autumn-harvest/tests/integration/e2e_bench_support.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/e2e_bench_support.rs` |
 | Workers | 1 per shard, 8 concurrent workflows, 16 concurrent activities |
 | Poll interval | 25 ms (LISTEN/NOTIFY wired per shard) |
 | Pool size | 32 per shard |

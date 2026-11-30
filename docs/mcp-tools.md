@@ -195,7 +195,7 @@ An already-terminal run yields the result frame immediately.
   survives daemon restarts, the agent does not need to stay connected for
   activities to run or durable timers to fire, and a new process on the same
   database resumes it (integration-tested in
-  `autumn-harvest-plugin/tests/mcp_tools_integration.rs`).
+  `crates/autumn-harvest-plugin/tests/mcp_tools_integration.rs`).
 - MCP exposure is strictly an HTTP-edge concern. The `mcp` flag is never
   consulted by core execution: no new `WorkflowEvent` variant, no migration,
   no replay surface. Nothing about MCP runs inside the deterministic workflow
@@ -410,11 +410,11 @@ in [Remote MCP and A2A tasks](remote-tasks.md).
 
 ## Testing
 
-- No-DB JSON-RPC surface tests: `autumn-harvest-plugin/tests/mcp_tools_http_tests.rs`.
+- No-DB JSON-RPC surface tests: `crates/autumn-harvest-plugin/tests/mcp_tools_http_tests.rs`.
 - Full agent flow + restart survival (Docker/testcontainers):
-  `autumn-harvest-plugin/tests/mcp_tools_integration.rs`.
-- No-DB MCP Tasks route tests: `autumn-harvest-plugin/tests/mcp_tasks_http_tests.rs`.
+  `crates/autumn-harvest-plugin/tests/mcp_tools_integration.rs`.
+- No-DB MCP Tasks route tests: `crates/autumn-harvest-plugin/tests/mcp_tasks_http_tests.rs`.
 - MCP Tasks lifecycle (Docker/testcontainers):
-  `autumn-harvest-plugin/tests/mcp_tasks_integration.rs`.
-- Example: `autumn-harvest-plugin/examples/mcp_tools_quickstart.rs`
+  `crates/autumn-harvest-plugin/tests/mcp_tasks_integration.rs`.
+- Example: `crates/autumn-harvest-plugin/examples/mcp_tools_quickstart.rs`
   (`cargo run -p autumn-harvest-plugin --example mcp_tools_quickstart --features mcp`).

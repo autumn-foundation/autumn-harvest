@@ -15,7 +15,7 @@
 #   each target for 60 seconds. That checks the wiring, the corpus cycle and
 #   the replayer before the merge.
 #
-# `autumn-harvest/tests/integration/fuzz_nightly_wiring.rs` guards this
+# `crates/autumn-harvest/tests/integration/fuzz_nightly_wiring.rs` guards this
 # file. `docs/testing/property-and-fuzz.md` tells how to reproduce a crash.
 name: Fuzz nightly
 
@@ -41,9 +41,9 @@ on:
       # the root lockfile.
       - "Cargo.toml"
       - "Cargo.lock"
-      - "autumn-harvest/Cargo.toml"
-      - "autumn-harvest/src/**"
-      - "autumn-harvest-macros/**"
+      - "crates/autumn-harvest/Cargo.toml"
+      - "crates/autumn-harvest/src/**"
+      - "crates/autumn-harvest-macros/**"
       - "rust-toolchain.toml"
 
 concurrency:

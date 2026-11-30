@@ -66,7 +66,7 @@ cannot stop on another one first.
 A counter-example row also guards itself. If a change makes it pass, the
 runner fails, so a counter-example cannot rot.
 
-The guard suite `autumn-harvest/tests/integration/formal_models_coverage.rs`
+The guard suite `crates/autumn-harvest/tests/integration/formal_models_coverage.rs`
 fails in these cases:
 
 - A spec or a config has no row.
@@ -624,7 +624,7 @@ The chaos suite records when `HARVEST_TLA_TRACE_DIR` is set. Two triggers
 copy each committed write to `harvest_task_queue`, and each activity or
 terminal event in `harvest_events`, into the `harvest_tla_trace` table. A
 trigger row rolls back with its transaction, so the log holds committed
-steps only. The recorder is in `autumn-harvest/tests/integration/tla_trace.rs`.
+steps only. The recorder is in `crates/autumn-harvest/tests/integration/tla_trace.rs`.
 Its unit tests run in every build, so each PR checks the exporter.
 
 At the end of each case, the suite writes one NDJSON file for each task row:
@@ -923,11 +923,11 @@ The command fails when Verus reports an error, or when it verifies nothing.
 
 Verus cannot compile the engine crate, so each proof checks a copy of an
 engine function in `formal/verus/src/`. A `// mirror: <path> <fn>` line
-marks each copy. A mirror can copy a function of `autumn-harvest/src`,
-`autumn-harvest-agent/src` or `autumn-harvest-plugin/src`. A model of a
+marks each copy. A mirror can copy a function of `crates/autumn-harvest/src`,
+`crates/autumn-harvest-agent/src` or `crates/autumn-harvest-plugin/src`. A model of a
 function that does I/O has no mirror. A proptest checks the real function
 against the model instead. The guard suite
-`autumn-harvest/tests/integration/verus_proofs_coverage.rs` removes
+`crates/autumn-harvest/tests/integration/verus_proofs_coverage.rs` removes
 comments, whitespace and `proof { }` blocks from both bodies. The bodies
 must then be equal. A `proof { }` block is ghost code. Verus erases it, so
 it cannot change what the copy computes.

@@ -199,5 +199,5 @@ that are making normal progress but happen to be polled between
 ## See also
 
 - `docs/runbooks/harvest-alerts.md` — alert pack reference
-- `autumn-harvest/src/context.rs` — `should_continue_as_new`, `continue_as_new`
-- `autumn-harvest/src/builder.rs` — `max_workflow_history_events`, `history_continue_as_new_threshold`
+- `crates/autumn-harvest/src/context.rs` — `should_continue_as_new`, `continue_as_new`
+- `crates/autumn-harvest/src/builder.rs` — `max_workflow_history_events`, `history_continue_as_new_threshold`

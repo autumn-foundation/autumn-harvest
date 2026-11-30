@@ -842,7 +842,7 @@ pub fn struct_index(source: &str, module: &str, crate_name: &str) -> StructIndex
 
 /// The `.rs` files under a crate's `src`, sorted by path.
 fn crate_files(crate_dir: &str) -> Vec<(PathBuf, PathBuf)> {
-    let root = crate::util::repo_path(crate_dir).join("src");
+    let root = crate::util::repo_path("crates").join(crate_dir).join("src");
     let mut files: Vec<PathBuf> = walkdir::WalkDir::new(&root)
         .into_iter()
         .filter_map(Result::ok)

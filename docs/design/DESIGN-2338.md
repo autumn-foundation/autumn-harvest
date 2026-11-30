@@ -1,7 +1,7 @@
 # Design — Issue #2338: the remaining O(N²) matcher scans
 
 Issue #2330 indexed the activity terminal scan of `HistoryMatcher`. Its
-review found other scans in `autumn-harvest/src/replay.rs` that still walk
+review found other scans in `crates/autumn-harvest/src/replay.rs` that still walk
 history one event at a time. In a fan-out, a walk per call makes a replay
 cost O(N²).
 

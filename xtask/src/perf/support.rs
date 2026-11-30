@@ -459,7 +459,7 @@ pub fn run_capture(ctx: &Ctx, capture: &Capture) -> Result<ExitCode> {
 }
 
 /// The production file that a toggled capture reverts for its "before" half.
-pub const QUEUE_RS: &str = "autumn-harvest/src/queue.rs";
+pub const QUEUE_RS: &str = "crates/autumn-harvest/src/queue.rs";
 
 /// One evidence-capture test that runs twice: on the tree as checked out, then
 /// on `queue.rs` without the fix.
@@ -591,9 +591,46 @@ pub fn toggle_half(ctx: &Ctx, toggle: &Toggle, label: &str) -> Result<ExitCode> 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PreFix {
     /// The newest commit whose `queue.rs` lacks the fix marker.
-    Found(String),
+    Found(Revision),
     /// Every commit that touches `queue.rs` already holds the marker.
     NotFound,
+}
+
+/// One revision of `queue.rs`: a commit and the path of the file in it.
+///
+/// The path is part of the revision, because `--follow` crosses renames. Before
+/// issue #2822 the file sat at `autumn-harvest/src/queue.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revision {
+    /// The commit.
+    pub sha: String,
+    /// The path of `queue.rs` in that commit.
+    pub path: String,
+}
+
+impl Revision {
+    /// Returns the `<commit>:<path>` object name that `git show` reads.
+    pub fn object(&self) -> String {
+        format!("{}:{}", self.sha, self.path)
+    }
+}
+
+/// Reads `git log --follow --name-only --format=%H` output into revisions.
+///
+/// Each commit prints its hash, then the path of the file in that commit.
+pub fn parse_follow_log(log: &str) -> Vec<Revision> {
+    let mut revisions = Vec::new();
+    let mut sha: Option<&str> = None;
+    for line in log.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        match sha.take() {
+            None => sha = Some(line),
+            Some(hash) => revisions.push(Revision {
+                sha: hash.to_owned(),
+                path: line.to_owned(),
+            }),
+        }
+    }
+    revisions
 }
 
 /// Walks `git log` for `queue.rs` to the newest commit without the fix marker.
@@ -610,19 +647,27 @@ pub fn find_pre_fix_commit(
     // the exit status of `git log`. A failed walk finds no commit instead.
     let (_, log) = capture(
         Command::new("git")
-            .args(["log", "--format=%H", "--", QUEUE_RS])
+            .args([
+                "log",
+                "--follow",
+                "--name-only",
+                "--format=%H",
+                "--",
+                QUEUE_RS,
+            ])
             .current_dir(&ctx.root),
     )?;
-    for sha in log.lines() {
+    for revision in parse_follow_log(&log) {
+        let object = revision.object();
         let (status, content) = capture_merged(
             Command::new("git")
                 .arg("show")
-                .arg(format!("{sha}:{QUEUE_RS}"))
+                .arg(&object)
                 .current_dir(&ctx.root),
         )?;
         if !status.success() {
             return Ok(Err(format!(
-                "FATAL: 'git show {sha}:{QUEUE_RS}' failed -- cannot walk history to find a \
+                "FATAL: 'git show {object}' failed -- cannot walk history to find a \
                  pre-fix revision:\n{content}"
             )));
         }
@@ -632,7 +677,7 @@ pub fn find_pre_fix_commit(
         // match into a failure. A substring test has no second process, so
         // nothing can race.
         if !content.contains(fix_marker) {
-            return Ok(Ok(PreFix::Found(sha.to_string())));
+            return Ok(Ok(PreFix::Found(revision)));
         }
     }
     Ok(Ok(PreFix::NotFound))
@@ -662,7 +707,7 @@ pub fn run_toggle(ctx: &Ctx, toggle: &Toggle) -> Result<ExitCode> {
             toggle.fix_marker
         );
         let pre_fix = match find_pre_fix_commit(ctx, toggle.fix_marker)? {
-            Ok(PreFix::Found(sha)) => sha,
+            Ok(PreFix::Found(revision)) => revision.object(),
             Ok(PreFix::NotFound) => {
                 eprintln!(
                     "FATAL: every commit touching {QUEUE_RS} in this history already contains \
@@ -689,13 +734,13 @@ pub fn run_toggle(ctx: &Ctx, toggle: &Toggle) -> Result<ExitCode> {
         let shown = status_to(
             Command::new("git")
                 .arg("show")
-                .arg(format!("{pre_fix}:{QUEUE_RS}"))
+                .arg(&pre_fix)
                 .current_dir(&ctx.root),
             file,
         )?;
         if !shown.success() {
             eprintln!(
-                "FATAL: 'git show {pre_fix}:{QUEUE_RS}' failed on the materializing redirect, \
+                "FATAL: 'git show {pre_fix}' failed on the materializing redirect, \
                  despite succeeding moments earlier during the search above -- transient \
                  error; restoring {QUEUE_RS} and aborting."
             );
@@ -886,7 +931,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = fs::temp_dir().unwrap();
         let root = dir.path().join("repo");
-        fs::create_dir_all(root.join("autumn-harvest/src")).unwrap();
+        fs::create_dir_all(root.join("crates/autumn-harvest/src")).unwrap();
         git(&root, &["init", "-q"]);
         git(&root, &["config", "user.name", "xtask"]);
         git(&root, &["config", "user.email", "xtask@example.invalid"]);
@@ -900,8 +945,8 @@ mod tests {
         fs::write_string(
             &stub,
             "#!/bin/sh\n\
-             if grep -q MARKER autumn-harvest/src/queue.rs; then label=after; else label=before; fi\n\
-             cp autumn-harvest/src/queue.rs \"../seen-$label\"\n\
+             if grep -q MARKER crates/autumn-harvest/src/queue.rs; then label=after; else label=before; fi\n\
+             cp crates/autumn-harvest/src/queue.rs \"../seen-$label\"\n\
              if [ $label = before ] && [ -e ../fail-before ]; then exit 7; fi\n\
              echo \"== capture complete: label=$label, ok\"\n",
         )
@@ -957,7 +1002,7 @@ mod tests {
         );
         assert_eq!(
             git(&ctx.root, &["status", "--porcelain"]),
-            "MM autumn-harvest/src/queue.rs\n"
+            "MM crates/autumn-harvest/src/queue.rs\n"
         );
         assert_eq!(
             git(&ctx.root, &["show", &format!(":{QUEUE_RS}")]),
@@ -984,7 +1029,7 @@ mod tests {
         );
         assert_eq!(
             git(&ctx.root, &["status", "--porcelain"]),
-            "M  autumn-harvest/src/queue.rs\n"
+            "M  crates/autumn-harvest/src/queue.rs\n"
         );
     }
 
@@ -997,6 +1042,58 @@ mod tests {
         assert_eq!(code, ExitCode::from(7));
         assert_eq!(fs::read_string(ctx.path(QUEUE_RS)).unwrap(), "MARKER v1\n");
         assert_eq!(git(&ctx.root, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn parse_follow_log_pairs_each_commit_with_its_path() {
+        let log = "aaa\n\ncrates/autumn-harvest/src/queue.rs\nbbb\n\nautumn-harvest/src/queue.rs\n";
+        assert_eq!(
+            parse_follow_log(log),
+            vec![
+                Revision {
+                    sha: "aaa".into(),
+                    path: "crates/autumn-harvest/src/queue.rs".into(),
+                },
+                Revision {
+                    sha: "bbb".into(),
+                    path: "autumn-harvest/src/queue.rs".into(),
+                },
+            ]
+        );
+        assert_eq!(parse_follow_log(""), Vec::<Revision>::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pre_fix_search_follows_the_move_into_crates() {
+        // Issue #2822 moved the file. The pre-fix revision sits at the old path.
+        let (dir, ctx, toggle) = scratch_repo(&[]);
+        let old = "autumn-harvest/src/queue.rs";
+        fs::create_dir_all(ctx.path("autumn-harvest/src")).unwrap();
+        fs::write_string(ctx.path(old), "pre-fix query\n").unwrap();
+        git(&ctx.root, &["add", "-A"]);
+        git(&ctx.root, &["commit", "-q", "-m", "pre-fix"]);
+        let pre_fix = git(&ctx.root, &["rev-parse", "HEAD"]).trim().to_owned();
+        fs::write_string(ctx.path(old), "MARKER pre-fix query\n").unwrap();
+        git(&ctx.root, &["commit", "-q", "-am", "fix"]);
+        git(&ctx.root, &["mv", old, QUEUE_RS]);
+        git(&ctx.root, &["commit", "-q", "-m", "move"]);
+        assert_eq!(
+            find_pre_fix_commit(&ctx, toggle.fix_marker).unwrap(),
+            Ok(PreFix::Found(Revision {
+                sha: pre_fix,
+                path: old.to_owned(),
+            }))
+        );
+        assert_eq!(run_toggle(&ctx, &toggle).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(
+            fs::read_string(dir.path().join("seen-before")).unwrap(),
+            "pre-fix query\n"
+        );
+        assert_eq!(
+            fs::read_string(ctx.path(QUEUE_RS)).unwrap(),
+            "MARKER pre-fix query\n"
+        );
     }
 
     #[cfg(unix)]

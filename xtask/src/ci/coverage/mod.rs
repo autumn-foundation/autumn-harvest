@@ -744,7 +744,8 @@ fn fmt_value(value: Option<&Value>) -> Result<String> {
 /// The crate of a source path: the part before `/src/`, or its first part.
 fn crate_of(path: &str) -> &str {
     if path.contains("/src/") {
-        path.split("/src/").next().unwrap_or(path)
+        let dir = path.split("/src/").next().unwrap_or(path);
+        dir.strip_prefix("crates/").unwrap_or(dir)
     } else if path.starts_with("src/") {
         "."
     } else {
@@ -1047,7 +1048,10 @@ mod tests {
 
     #[test]
     fn crate_of_reads_the_source_layout() {
-        assert_eq!(crate_of("autumn-harvest/src/queue.rs"), "autumn-harvest");
+        assert_eq!(
+            crate_of("crates/autumn-harvest/src/queue.rs"),
+            "autumn-harvest"
+        );
         assert_eq!(crate_of("src/lib.rs"), ".");
         assert_eq!(crate_of("tests/a.rs"), "tests");
     }

@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-sqlite/src/external_task.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/external_task.rs`. See `docs/ledger/README.md`.
 
 ["cancel_pending"]
 driver = "per_task"

@@ -101,7 +101,7 @@ The database fork in #2000 stays open as its own work.
 
 ## 1. Change
 
-- `autumn-harvest-agent/src/eval.rs`, behind the `eval` feature:
+- `crates/autumn-harvest-agent/src/eval.rs`, behind the `eval` feature:
   - `Candidate`: the candidate harness and an optional system prompt.
   - `evaluate(history, &candidate) -> Result<Evaluation, EvalError>`.
   - `Evaluation`: one `TurnDiff` per model turn, the first divergence, both

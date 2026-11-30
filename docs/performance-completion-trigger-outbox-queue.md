@@ -1,6 +1,6 @@
 # The completion-trigger outbox relay's per-row `harvest_schedules` lookup
 
-`enforce_completion_triggers_outbox` (`autumn-harvest/src/completion_trigger.rs`)
+`enforce_completion_triggers_outbox` (`crates/autumn-harvest/src/completion_trigger.rs`)
 is the scanner that relays a batch of up to `OUTBOX_CLAIM_BATCH_LIMIT` (50)
 cross-shard completion-trigger targets on every poll tick (`timeout.rs`'s
 periodic sweep calls it). For each task whose `queue_name` column is `NULL`,
@@ -61,7 +61,7 @@ HARVEST_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
 |:--|:--|
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16.13 (Ubuntu), default `shared_buffers`, `pg_stat_statements` preloaded |
-| Harness | `autumn-harvest/tests/integration/completion_trigger_outbox_queue_perf.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/completion_trigger_outbox_queue_perf.rs` |
 
 `HARVEST_TEST_DATABASE_URL` is an admin URL: two fresh, uniquely-named
 databases (one standing in for the default shard, one for the cross-shard
@@ -304,9 +304,9 @@ picking a different label at the same commit.
 
 ## See also
 
-* `autumn-harvest/src/completion_trigger.rs` -- `resolve_target_queue`,
+* `crates/autumn-harvest/src/completion_trigger.rs` -- `resolve_target_queue`,
   `resolve_target_queues_batch`, `enforce_completion_triggers_outbox`.
-* `autumn-harvest/tests/integration/completion_trigger_outbox_queue_perf.rs`
+* `crates/autumn-harvest/tests/integration/completion_trigger_outbox_queue_perf.rs`
   -- the harness and evidence-capture test.
 * `docs/perf-artifacts/completion-trigger-outbox-queue/` -- committed
   before/after `pg_stat_statements` sweeps, profile dumps, and `EXPLAIN`

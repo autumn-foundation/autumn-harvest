@@ -15,7 +15,7 @@ far: it fires on literally every event of every execution, not only when an
 operator opts into a feature (`queue_fairness`, issue #515) or once per UI
 request (`timeline`, issue #739).
 
-The harness is `autumn-harvest/benches/payload_codec_profile.rs`, newly
+The harness is `crates/autumn-harvest/benches/payload_codec_profile.rs`, newly
 added by this change. It builds a fixed, realistic 2,270-event mixed
 history for one long-running execution — a `WorkflowStarted` carrying a
 scheduled-carryover `last_completion_result` (issue #488), regular
@@ -96,7 +96,7 @@ measures that change.
 
 ## 🔧 Change
 
-`autumn-harvest/src/payload_codec.rs`:
+`crates/autumn-harvest/src/payload_codec.rs`:
 
 * New private `encode_payload_owned`/`decode_payload_owned`, identical to
   the existing public `encode_payload`/`decode_payload` except they take

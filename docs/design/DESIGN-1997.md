@@ -161,4 +161,4 @@ register the workflow type passes the check and logs one warning.
 | Pure rules | `quota::tests` and `llm_budget::tests` |
 | Macro keys | `macros_workflow` and the `quota_llm_zero_window` compile-fail case |
 | Agent check budget | `harness::tests` on `check_budget` |
-| Agent stop | `autumn-harvest-agent/tests/llm_budget.rs` |
+| Agent stop | `crates/autumn-harvest-agent/tests/llm_budget.rs` |

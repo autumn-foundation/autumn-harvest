@@ -2041,10 +2041,10 @@ is present in `ALL_MUTATION_ROUTES` but missing from `CLASSIFIED_ROUTES`.
 
 When adding a new management route:
 
-1. Register it in `harvest_api_router` (`autumn-harvest-plugin/src/api.rs`).
-2. Add it to `ALL_MUTATION_ROUTES` (`autumn-harvest/src/audit.rs`) with the
+1. Register it in `harvest_api_router` (`crates/autumn-harvest-plugin/src/api.rs`).
+2. Add it to `ALL_MUTATION_ROUTES` (`crates/autumn-harvest/src/audit.rs`) with the
    appropriate audit operation or `None`.
-3. Add it to `CLASSIFIED_ROUTES` (`autumn-harvest/src/audit.rs`) with the
+3. Add it to `CLASSIFIED_ROUTES` (`crates/autumn-harvest/src/audit.rs`) with the
    correct `RouteClass` (`PublicSafe`, `ReadOnly`, or `Mutating`).
 4. If it is `Mutating`, either wire an audit record in the handler or add an
    explicit entry to `EXCLUDED_ROUTES` with a justification comment.

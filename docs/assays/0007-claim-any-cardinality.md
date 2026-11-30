@@ -7,7 +7,7 @@ spawned rather than folded into it, after a Codex review round correctly
 found that ledger #6's confirmed verdict — scalar equality gets the cheap
 plan a 4-queue `ANY()` doesn't — says nothing about what a *real*
 single-queue deployment's plan looks like, because
-`autumn-harvest/src/queue.rs:641` always binds `queue_name = ANY($2)`,
+`crates/autumn-harvest/src/queue.rs:641` always binds `queue_name = ANY($2)`,
 never scalar equality, regardless of how many queues a worker polls.
 
 **Falsifiable question:** holding everything ledger #6 held constant,
@@ -59,7 +59,7 @@ new seed parameter. See the assay section below for its result.
 
 Ledger #6's own report and pre-registration, and the Codex review finding
 on PR #1418 that prompted this re-charter — verified directly against
-`autumn-harvest/src/queue.rs:641` (confirmed: `WHERE queue_name = ANY($2)`
+`crates/autumn-harvest/src/queue.rs:641` (confirmed: `WHERE queue_name = ANY($2)`
 in both the `concurrency_pending_keys` and `candidate` CTEs of
 `claim_task_query()`) before this record was written, not taken on faith.
 

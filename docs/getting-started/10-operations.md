@@ -172,7 +172,7 @@ the target database:
   before you enable a [broker connector](13-broker-connectors.md):
 
   ```bash
-  harvest migrate run --include-dir autumn-harvest-plugin/migrations/harvest
+  harvest migrate run --include-dir crates/autumn-harvest-plugin/migrations/harvest
   ```
 
   To gate a deploy without applying anything, `harvest migrate status --check`
@@ -183,7 +183,7 @@ the target database:
 
   ```bash
   harvest migrate status --check \
-    --include-dir autumn-harvest-plugin/migrations/harvest
+    --include-dir crates/autumn-harvest-plugin/migrations/harvest
   ```
 
   Do not roll replicas if any command fails.

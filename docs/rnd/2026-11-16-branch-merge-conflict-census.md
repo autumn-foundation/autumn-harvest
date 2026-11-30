@@ -41,15 +41,15 @@ Top conflict sources in the whole window, by conflicted merges:
 | Conflicted merges | PRs | Share of 485 | Path | Shape |
 |---:|---:|---:|---|---|
 | 120 | 51 | 24.7% | `docs/rnd/sqlite-feasibility.md` | live count in prose. 0 since 2026-11-01. |
-| 71 | 30 | 14.6% | `autumn-harvest-plugin/openapi.json` | generated, one 498 KB line |
+| 71 | 30 | 14.6% | `crates/autumn-harvest-plugin/openapi.json` | generated, one 498 KB line |
 | 61 | 35 | 12.6% | `docs/upgrading/0.5.0.md` | migration table. 60 of 61 hunks add rows only. |
-| 37 | 24 | 7.6% | `autumn-harvest/src/worker.rs` | source |
+| 37 | 24 | 7.6% | `crates/autumn-harvest/src/worker.rs` | source |
 | 26 | 19 | 5.4% | `docs/testing/formal-methods.md` | proof table, guarded by `formal_models_coverage` |
-| 14 | 12 | 2.9% | `autumn-harvest-plugin/src/api.rs` | source |
+| 14 | 12 | 2.9% | `crates/autumn-harvest-plugin/src/api.rs` | source |
 
 Since 2026-11-01, the top sources are `docs/testing/formal-methods.md`
 (21 merges, 15 PRs), `docs/agent-adapter.md` (14, 10),
-`autumn-harvest-plugin/openapi.json` (14, 8) and the `mod` list in
+`crates/autumn-harvest-plugin/openapi.json` (14, 8) and the `mod` list in
 `formal/verus/src/lib.rs` (9, 8). The agent crate files of epic #2438 follow.
 Those are parallel PRs on the same new files, which is inherent to the work.
 
@@ -59,14 +59,14 @@ Those are parallel PRs on the same new files, which is inherent to the work.
 `docs/api-contract.json`:
 
 - `docs/openapi.json`, pretty-printed, 15,450 lines.
-- `autumn-harvest-plugin/openapi.json`, compact, one line of 498,349 bytes.
+- `crates/autumn-harvest-plugin/openapi.json`, compact, one line of 498,349 bytes.
   `openapi.rs` compiles it in with `include_str!`.
 
 Both copies changed in the same 56 commits in the window. The results differ:
 
 | File | Conflicted merges |
 |---|---:|
-| `autumn-harvest-plugin/openapi.json` (one line) | 71 |
+| `crates/autumn-harvest-plugin/openapi.json` (one line) | 71 |
 | `docs/openapi.json` (pretty) | 0 |
 | `docs/api-contract.json` (the source) | 1 of those 71 |
 
@@ -138,7 +138,7 @@ For finding 2, the repository already has two remedies:
 
 ## Success metric
 
-Conflicted merges on `autumn-harvest-plugin/openapi.json`: 71 in the window,
+Conflicted merges on `crates/autumn-harvest-plugin/openapi.json`: 71 in the window,
 14 since 2026-11-01. A fix should take it to 0 within a month. Re-run the
 census below on or before 2027-02-16 to check.
 

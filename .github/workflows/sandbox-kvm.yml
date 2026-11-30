@@ -21,9 +21,9 @@ on:
     # `ready_for_review` runs the job when a draft becomes ready.
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
-      - "autumn-harvest/src/sandbox/**"
-      - "autumn-harvest/Cargo.toml"
-      - "autumn-harvest-sandbox-guest/**"
+      - "crates/autumn-harvest/src/sandbox/**"
+      - "crates/autumn-harvest/Cargo.toml"
+      - "crates/autumn-harvest-sandbox-guest/**"
       - "xtask/src/sandbox/**"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -31,9 +31,9 @@ on:
   push:
     branches: [trunk-dev]
     paths:
-      - "autumn-harvest/src/sandbox/**"
-      - "autumn-harvest/Cargo.toml"
-      - "autumn-harvest-sandbox-guest/**"
+      - "crates/autumn-harvest/src/sandbox/**"
+      - "crates/autumn-harvest/Cargo.toml"
+      - "crates/autumn-harvest-sandbox-guest/**"
       - "xtask/src/sandbox/**"
       - "Cargo.lock"
       - "rust-toolchain.toml"

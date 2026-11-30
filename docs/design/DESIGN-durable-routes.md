@@ -29,7 +29,7 @@ the start-idempotency claim (issue #808).
 | F4 | Autumn's `.idempotent()` layer caches every 2xx and 3xx answer, a `202` too. It has no per-route opt-out. | `autumn-web-0.8.0/src/idempotency.rs`, `handle_idempotent_request` |
 | F5 | That layer puts `IdempotencyContext` into the request extensions before any extractor runs. | `idempotency.rs`, `prepare_idempotency_request` |
 | F6 | `IdempotencyContext::scoped_key` binds a session-id digest only. It leaves out bearer tokens, and it changes when the session rotates. | `idempotency.rs`, storage-key derivation |
-| F7 | `start_workflow_transactional` with a key probes a committed claim first. On a duplicate it returns the original run and its `workflow_id`. | `autumn-harvest/src/handle.rs` |
+| F7 | `start_workflow_transactional` with a key probes a committed claim first. On a duplicate it returns the original run and its `workflow_id`. | `crates/autumn-harvest/src/handle.rs` |
 | F8 | Same-key starts race on one primary-key upsert. Exactly one run results. | `start_idempotency.rs` |
 | F9 | Harvest does not compare the input of a duplicate keyed start. | `api.rs`, `extract_start_idempotency_header_key` |
 | F10 | `result_snapshot_with_wait` returns `Ok(None)` for a run that is still live at the deadline. It treats `CONTINUED_AS_NEW` as terminal. | `handle.rs` |
@@ -315,11 +315,11 @@ advise against the layer in such an app.
 
 ## 3. Tests and acceptance criteria
 
-Unit tests live in `autumn-harvest-plugin/src/durable_route.rs`. Postgres tests
-live in `autumn-harvest-plugin/tests/durable_route_integration.rs`. The dispatch
+Unit tests live in `crates/autumn-harvest-plugin/src/durable_route.rs`. Postgres tests
+live in `crates/autumn-harvest-plugin/tests/durable_route_integration.rs`. The dispatch
 test installs a process-global channel, so it lives in its own binary,
-`autumn-harvest-plugin/tests/durable_route_dispatch.rs`. Docs guards live in
-`autumn-harvest-plugin/tests/durable_route_docs.rs`.
+`crates/autumn-harvest-plugin/tests/durable_route_dispatch.rs`. Docs guards live in
+`crates/autumn-harvest-plugin/tests/durable_route_docs.rs`.
 
 | AC | Criterion | Test |
 |----|-----------|------|

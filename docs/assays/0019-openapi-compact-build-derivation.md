@@ -7,7 +7,7 @@
 
 ## 🎯 Question
 
-Can the build derive `autumn-harvest-plugin/openapi.json` from a multi-line copy
+Can the build derive `crates/autumn-harvest-plugin/openapi.json` from a multi-line copy
 inside the crate, with byte-identical served bytes, unchanged `cargo package`
 behavior and no material build time?
 
@@ -138,7 +138,7 @@ $A/walk.sh /tmp/naive19        # negative control, expect 57 differing
 git worktree add --detach ../wt19 a3e5ed1 && cd ../wt19
 cp ../autumn-harvest/$A/build.rs autumn-harvest-plugin/build.rs
 cp docs/openapi.json autumn-harvest-plugin/openapi.pretty.json
-git rm autumn-harvest-plugin/openapi.json
+git rm crates/autumn-harvest-plugin/openapi.json
 git apply ../autumn-harvest/$A/include.patch
 cargo package -p autumn-harvest-plugin --list --allow-dirty
 cargo package -p autumn-harvest-plugin --no-verify --allow-dirty
