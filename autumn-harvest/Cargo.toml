@@ -887,3 +887,10 @@ harness = false
 name = "side_effect_match_profile"
 required-features = ["testing"]
 harness = false
+
+# Deterministic (non-criterion) instruction/allocation-count harness for
+# `retry_storm::simulate`. Drive it under `valgrind --tool=callgrind` /
+# `--tool=dhat`.
+[[bench]]
+name = "retry_storm_profile"
+harness = false
