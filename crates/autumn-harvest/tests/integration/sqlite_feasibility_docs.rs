@@ -66,6 +66,37 @@ fn read_normalized(path: &Path) -> String {
         .replace("\r\n", "\n")
 }
 
+/// Reads the source of one core module.
+///
+/// A file module is one file. A directory module is every `.rs` file under
+/// it, joined in name order. So coupling in a submodule counts for its
+/// parent module.
+fn read_module(path: &Path) -> String {
+    if !path.is_dir() {
+        return read_normalized(path);
+    }
+    let mut stack = vec![path.to_path_buf()];
+    let mut files = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
+        for entry in entries {
+            let child = entry.expect("readable dir entry").path();
+            if child.is_dir() {
+                stack.push(child);
+            } else if child.extension().and_then(|e| e.to_str()) == Some("rs") {
+                files.push(child);
+            }
+        }
+    }
+    files.sort();
+    files
+        .iter()
+        .map(|file| read_normalized(file))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn read_report() -> String {
     let path = report_path();
     let body = std::fs::read_to_string(&path).unwrap_or_else(|err| {
@@ -259,12 +290,15 @@ const SKIPPED_SUBDIRS: &[&str] = &["dst", "sandbox", "testing", "time"];
 /// the inventory.
 const SPIKE_SUBDIRS: &[(&str, &str)] = &[("atomicity", "atomicity-spike")];
 
-/// Every auditable core `.rs` module directly under `crates/autumn-harvest/src`, as
+/// Every auditable core module directly under `crates/autumn-harvest/src`, as
 /// `(module name, path)`.
+///
+/// A module is a `.rs` file, or a directory with a `mod.rs`. A directory
+/// module has its directory as its path.
 ///
 /// The single source of truth for "core module". The coupling detector and the
 /// derived-totals denominator share it, so the two never disagree about scope.
-/// It asserts the tree is still flat (a nested module could carry coupling the
+/// It refuses any other subdirectory (a nested module could carry coupling the
 /// inventory never sees). It applies the documented test-only exclusions.
 fn core_module_files() -> Vec<(String, PathBuf)> {
     let src = repo_root().join("crates/autumn-harvest/src");
@@ -286,10 +320,18 @@ fn core_module_files() -> Vec<(String, PathBuf)> {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_string();
-            if name != "bin"
-                && !SKIPPED_SUBDIRS.contains(&name.as_str())
-                && !SPIKE_SUBDIRS.iter().any(|(dir, _)| *dir == name)
+            if name == "bin"
+                || SKIPPED_SUBDIRS.contains(&name.as_str())
+                || SPIKE_SUBDIRS.iter().any(|(dir, _)| *dir == name)
             {
+                continue;
+            }
+            // A directory with `mod.rs` is one module, split over files.
+            // It keeps its name (`worker/` -> `worker`), so the inventory
+            // does not change. `read_module` reads all of its files.
+            if path.join("mod.rs").is_file() {
+                files.push((name, path));
+            } else {
                 subdirs.push(name);
             }
             continue;
@@ -328,7 +370,7 @@ fn core_module_files() -> Vec<(String, PathBuf)> {
 fn detect_coupled_modules() -> BTreeMap<String, BTreeSet<&'static str>> {
     let mut found: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     for (module, path) in core_module_files() {
-        let body = read_normalized(&path);
+        let body = read_module(&path);
 
         let mut mechanisms = BTreeSet::new();
         for (label, tokens) in MECHANISMS {
