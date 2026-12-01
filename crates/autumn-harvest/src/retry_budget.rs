@@ -305,23 +305,37 @@ impl RetryBudgetRegistry {
     ) -> Option<T> {
         let policy = self.config.policy_for(activity_name)?;
         let mut buckets = self.lock();
-        // Look up first, so the common path does not allocate a key.
-        if !buckets.contains_key(activity_name) {
-            buckets.insert(activity_name.to_owned(), Bucket::full(&policy, now));
+        // A hit hashes the name once. Only the first call of a type allocates
+        // a key and hashes again.
+        if let Some(bucket) = buckets.get_mut(activity_name) {
+            return Some(self.run_on(bucket, activity_name, &policy, now, f));
         }
+        buckets.insert(activity_name.to_owned(), Bucket::full(&policy, now));
         let bucket = buckets.get_mut(activity_name)?;
-        bucket.refill(&policy, now);
+        Some(self.run_on(bucket, activity_name, &policy, now, f))
+    }
+
+    /// Refill `bucket`, run `f` on it and publish the token level. The caller
+    /// holds the lock that guards `bucket` until this returns.
+    fn run_on<T>(
+        &self,
+        bucket: &mut Bucket,
+        activity_name: &str,
+        policy: &RetryBudgetPolicy,
+        now: Instant,
+        f: impl FnOnce(&mut Bucket, &RetryBudgetPolicy) -> T,
+    ) -> T {
+        bucket.refill(policy, now);
         // A cancelled slot that has passed can never become the tail again.
         // Each access drops such slots, so the list holds only live ones.
         bucket.cancelled.retain(|r| r.slot > now);
-        let out = f(bucket, &policy);
+        let out = f(bucket, policy);
         // Publish under the lock, so the samples follow the mutation order.
         // A sample sent after the unlock could overwrite a newer one.
         if let Some(metrics) = &self.metrics {
             metrics.record_retry_budget_available(activity_name, bucket.tokens);
         }
-        drop(buckets);
-        Some(out)
+        out
     }
 
     /// Decide whether an attempt of `activity_name` may run at `now`.
