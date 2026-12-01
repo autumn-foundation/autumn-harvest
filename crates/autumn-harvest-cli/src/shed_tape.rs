@@ -220,7 +220,8 @@ pub fn replay(
         });
     }
     next.for_each(|sample| tracker.apply(sample));
-    report.episodes = tracker.finish();
+    let tape_end = report.starts.last().map(|step| step.at);
+    report.episodes = tracker.finish(tape_end);
     report
 }
 
@@ -283,7 +284,18 @@ impl Tracker {
     }
 
     /// The episodes in time order, with any open episode last.
-    fn finish(mut self) -> Vec<Episode> {
+    ///
+    /// A start after the stale bound of the last sample sees a failed-open
+    /// gate. So the open episode then ends at that bound, with no new sample.
+    fn finish(mut self, tape_end: Option<Duration>) -> Vec<Episode> {
+        let stale_at = self
+            .last_sample
+            .map(|last| last.saturating_add(self.stale_after));
+        if let (Some(end), Some(stale_at)) = (tape_end, stale_at)
+            && end > stale_at
+        {
+            self.close(end);
+        }
         self.episodes.extend(self.open);
         self.episodes
     }
@@ -431,6 +443,19 @@ mod tests {
         let report = replay(policy(60, 20), s(5), &samples, &[]);
         assert_eq!(report.episodes[0].end, EpisodeEnd::FailedOpen);
         assert_eq!(report.episodes[0].ended_at, Some(s(20)));
+    }
+
+    #[test]
+    fn a_start_past_the_last_stale_bound_closes_the_episode() {
+        let samples = [Sample::new(Duration::ZERO, s(90))];
+        let report = replay(policy(60, 20), s(5), &samples, &[s(10), s(30)]);
+        assert_eq!(report.leaked(), 1);
+        assert_eq!(report.episodes[0].end, EpisodeEnd::FailedOpen);
+        assert_eq!(report.episodes[0].ended_at, Some(s(20)));
+        assert_eq!(report.shedding_time(), s(20));
+        // A start inside the stale bound leaves the episode open.
+        let fresh = replay(policy(60, 20), s(5), &samples, &[s(20)]);
+        assert_eq!(fresh.episodes[0].end, EpisodeEnd::Open);
     }
 
     #[test]

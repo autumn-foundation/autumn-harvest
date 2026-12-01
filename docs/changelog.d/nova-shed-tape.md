@@ -14,7 +14,7 @@ operator can pick a band from a real backlog trace. The module lives in the
 CLI crate, not in core, and uses only the public load-shed API. It is pure and
 in-memory. It adds no event, no migration and no query.
 
-Eleven unit tests and one doctest in `shed_tape.rs` cover an empty tape, a
+Twelve unit tests and one doctest in `shed_tape.rs` cover an empty tape, a
 spike, the hysteresis band, the inclusive thresholds, a flapping band, a
 sample gap that fails open, a late clear, a start at a tripping sample,
 unsorted input, the interval clamp and the sample builder.
