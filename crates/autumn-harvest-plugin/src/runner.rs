@@ -1158,7 +1158,7 @@ async fn run_worker_until(worker: Arc<Worker>, pool: DbPool, stop: CancellationT
 /// it here (`HarvestRunner::start` only spawns this when `!worker_enabled`).
 ///
 /// An API-only or scheduler-only process spawns no timeout checker at all,
-/// though it can still read and write codec-bearing payloads. `api.rs`'s
+/// though it can still read and write codec-bearing payloads. `api/`'s
 /// `force_fail_activity` handler is one such path. Left unrefreshed, that
 /// process's `PayloadCodecs` would stay pinned to whichever key was active
 /// at startup, forever.

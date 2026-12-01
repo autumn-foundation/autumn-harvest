@@ -860,12 +860,12 @@ impl ShardRouter {
     /// applies (a keyed start still creates a brand-new workflow, so it must
     /// land on a writable shard).
     ///
-    /// The caller (`api.rs`) only routes here when the `workflow_id` was
+    /// The caller (`api/`) only routes here when the `workflow_id` was
     /// auto-generated; an explicit `workflow_id` routes by `workflow_id`
     /// instead. That split resolves the tension between key dedup and the
     /// reuse policy. Routing *all* keyed starts by the key would break the
     /// reuse-policy matrix for explicit-`workflow_id` starts (see the routing
-    /// comment in `api.rs` and `docs/getting-started/06-idempotency.md`).
+    /// comment in `api/` and `docs/getting-started/06-idempotency.md`).
     ///
     /// KNOWN LIMITATION (issue #808): this reuses `pick_writable` verbatim.
     /// So keyed dedup inherits the *exact* shard-drain behavior of

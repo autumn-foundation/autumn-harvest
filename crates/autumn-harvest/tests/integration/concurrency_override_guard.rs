@@ -46,7 +46,7 @@ const ALLOWED_LINES: [(&str, &str); 3] = [
     // The `code_limit` of `GET /admin/concurrency`. `admin_concurrency_limits`
     // applies the override for the `effective_limit` next to it.
     (
-        "crates/autumn-harvest-plugin/src/api.rs",
+        "crates/autumn-harvest-plugin/src/api/concurrency.rs",
         ".and_then(|info| info.concurrency);",
     ),
     // A unit test of the canary workflow declaration.
@@ -301,7 +301,10 @@ fn the_scan_covers_every_start_path_file() {
         "crates/autumn-harvest/src/worker/child_workflows.rs",
         "crates/autumn-harvest/src/worker/continue_as_new.rs",
         "crates/autumn-harvest/src/worker/registry.rs",
-        "crates/autumn-harvest-plugin/src/api.rs",
+        "crates/autumn-harvest-plugin/src/api/batch_start.rs",
+        "crates/autumn-harvest-plugin/src/api/signal_with_start.rs",
+        "crates/autumn-harvest-plugin/src/api/start.rs",
+        "crates/autumn-harvest-plugin/src/api/update_with_start.rs",
         "crates/autumn-harvest-macros/src/update.rs",
         "crates/autumn-harvest-macros/src/workflow.rs",
     ] {

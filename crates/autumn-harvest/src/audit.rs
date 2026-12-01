@@ -3080,7 +3080,7 @@ mod tests {
     fn completion_delivery_routes_are_classified() {
         // Issue #605: the completion-callback delivery list and redrive routes
         // shipped registered in the router (management_api_routes in
-        // crates/autumn-harvest-plugin/src/api.rs). They were absent from
+        // crates/autumn-harvest-plugin/src/api/contract.rs). They were absent from
         // CLASSIFIED_ROUTES/AUDITED_OPERATIONS/ALL_MUTATION_ROUTES entirely.
         // Issues #544/#601 each hit the same gap and had to patch it later. The
         // general exhaustiveness guards below only cross-check these lists

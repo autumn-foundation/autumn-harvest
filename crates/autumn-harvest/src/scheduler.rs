@@ -6372,7 +6372,7 @@ pub async fn schedule_running_basis_batch(
 /// below). That can hide a genuinely overdue wedge. A caller whose
 /// exclusions load failed must skip this function and fall back to the raw
 /// anchor. It must not pass `&[]` instead. See
-/// `load_schedule_overdue_aux_by_shard` in `crates/autumn-harvest-plugin/src/api.rs`
+/// `load_schedule_overdue_aux_by_shard` in `crates/autumn-harvest-plugin/src/api/schedule_create.rs`
 /// for the pattern (`Option<HashMap<..>>`, `None` on failure, short-circuits
 /// before this function is ever called).
 #[must_use]
@@ -6514,7 +6514,7 @@ fn calendar_names_needing_exclusions(schedules: &[HarvestSchedule]) -> Vec<&str>
 /// sampler interval (issue #696) and is gathered here to avoid a second
 /// schedule load.
 ///
-/// This mirrors the batching that `crates/autumn-harvest-plugin/src/api.rs`'s
+/// This mirrors the batching that `crates/autumn-harvest-plugin/src/api/schedule_create.rs`'s
 /// `load_schedule_overdue_aux_by_shard` applies to the same three lookups
 /// for `GET /admin/schedules` (issue #696, Ledger perf pass). That
 /// investigation named this sampler as the identical N+1 shape on a
@@ -8171,7 +8171,7 @@ mod tests {
 
     /// Pins a hazard for a failed batched `calendar::load_exclusions_for_calendars`.
     ///
-    /// `load_schedule_overdue_aux_by_shard` (in `crates/autumn-harvest-plugin/src/api.rs`)
+    /// `load_schedule_overdue_aux_by_shard` (in `crates/autumn-harvest-plugin/src/api/schedule_create.rs`)
     /// must avoid it. `exclude_weekends` is a pure name check
     /// (`calendar_name == "weekends-off"`), independent of the exclusions query.
     /// So an EMPTY `excluded` slice is **not** a safe stand-in for "the query

@@ -2771,7 +2771,7 @@ standalone note rather than part of the claim-path attribution table above:
   — batching the N+1 in `GET /workflows/{id}/children?depth=N` (issue #786-adjacent).
 * [`docs/performance-history-bloat-filter.md`](performance-history-bloat-filter.md)
   — the `min_history_events` and `history_bloat_min_events` filters of three
-  `crates/autumn-harvest-plugin/src/api.rs` queries. `COUNT(*) >= N` counted every
+  `crates/autumn-harvest-plugin/src/api/` queries. `COUNT(*) >= N` counted every
   event of a run. A bounded `EXISTS (... OFFSET N-1 LIMIT 1)` reads at most N
   rows (buffers 3,976 → 94 on a 448,175-event run, -97.6%). Shipped.
 * [`docs/performance-schedule-overdue-aux.md`](performance-schedule-overdue-aux.md)

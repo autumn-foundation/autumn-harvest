@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api/dlq_bulk.rs`. See `docs/ledger/README.md`.
+
+["count_api_bulk_filter_matches"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_dead_letters"]
+measured = "docs/performance-dlq-bulk-discard.md"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["query_dead_letters_for_api_bulk"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_dead_letters"]
+measured = "docs/performance-dlq-bulk-discard.md"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
