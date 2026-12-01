@@ -3980,6 +3980,7 @@ pub mod breaker_tape;
 pub mod debounce_tape;
 pub mod debug;
 pub mod debug_tui;
+pub mod shed_tape;
 pub mod tui;
 
 /// Run the CLI, print successful response data to stdout, and return errors.
