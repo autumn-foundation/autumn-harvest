@@ -13,8 +13,8 @@ use diesel::{OptionalExtension, QueryDsl};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use std::time::Duration;
 
-/// Poll the task queue row until `claim` is no longer current. The caller
-/// then treats the activity as cancelled.
+/// Polls the task queue row every 500 ms until `claim` is no longer current.
+/// The caller then treats the activity as cancelled.
 ///
 /// A lost claim also resolves the future (issue #1789). After an orphan
 /// reclaim, the row is `RUNNING` again under a later claim. A state check
@@ -45,9 +45,10 @@ pub async fn observe_task_cancellation(pool: &DbPool, claim: &queue::TaskClaim) 
 /// Returns `true` when the cross-retry wall-clock deadline would be exceeded
 /// before the next retry attempt could start (issue #378).
 ///
-/// Pure so both the claim-time snapshot check and the in-transaction fresh
-/// re-check (issue #609 post-review hardening) share one decision rule. The
-/// timeout enforcer uses it too (issue #1809).
+/// The function is pure, so the claim-time snapshot check and the fresh
+/// re-check inside the transaction (issue #609) share one decision rule. The
+/// timeout enforcer uses it too (issue #1809). A `None` deadline is never
+/// exceeded.
 pub fn deadline_would_be_exceeded(
     deadline: Option<jiff::Timestamp>,
     now: jiff::Timestamp,
@@ -93,7 +94,8 @@ pub(super) async fn schedule_to_close_deadline_exceeded(
 
 /// Non-locking read of whether the owning execution is currently `PAUSED`.
 ///
-/// Gates the retry path's `schedule_to_close` deadline check (issue #609, AC5).
+/// Gates the `schedule_to_close` deadline check of the retry path (issue #609,
+/// AC5). A missing execution row reads as not paused.
 /// Pause suspends the cross-retry deadline clock. So a failing activity of a
 /// paused execution is requeued normally instead of deadline-failed. Resume
 /// shifts `schedule_to_close_at` forward by the pause span, and the requeued
@@ -105,6 +107,10 @@ pub(super) async fn schedule_to_close_deadline_exceeded(
 /// `pause_workflow_execution`'s own lock. So the race window this unlocked read
 /// leaves open is closed there. Scoped: this extra indexed read runs only when
 /// the task carries a deadline *and* that deadline check already failed.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
 pub(super) async fn owning_execution_is_paused(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -120,8 +126,8 @@ pub(super) async fn owning_execution_is_paused(
     Ok(state.as_deref() == Some("PAUSED"))
 }
 
-/// Outcome of the retry path's `schedule_to_close` deadline enforcement
-/// attempt (issue #609 post-review hardening).
+/// Outcome of the `schedule_to_close` deadline enforcement on the retry path
+/// (issue #609).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScheduleToCloseTimeoutOutcome {
     /// The timeout was recorded — or the task was concurrently resolved by
@@ -148,7 +154,7 @@ pub(super) enum ScheduleToCloseTimeoutOutcome {
 
 /// Pure decision rule for the re-check
 /// [`record_schedule_to_close_activity_timeout`] performs under the execution
-/// row lock (issue #609 post-review hardening). `Some(outcome)` means bail
+/// row lock (issue #609). `Some(outcome)` means bail
 /// out without mutating anything; `None` means the deadline enforcement
 /// proceeds (append `ActivityTimedOut { ScheduleToClose }` + fail the task).
 ///
@@ -235,6 +241,13 @@ async fn task_state_and_deadline_for_update(
 /// function then returns [`ScheduleToCloseTimeoutOutcome::ExecutionPaused`]
 /// without mutating anything, so the caller requeues normally. The whole decision is the pure
 /// [`schedule_to_close_recheck_outcome`].
+///
+/// # Errors
+///
+/// Returns [`HarvestError::NotFound`] when `task` holds no claim, or when the
+/// fail write finds the claim lost. Returns the error of
+/// [`lock_workflow_execution_row_and_load_history`] when the lock or the
+/// history load fails, and a database error when a query fails.
 pub(super) async fn record_schedule_to_close_activity_timeout(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,

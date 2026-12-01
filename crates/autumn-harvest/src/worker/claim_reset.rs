@@ -51,12 +51,12 @@ pub(super) fn releases_activity_claim(error: &HarvestError) -> bool {
 /// retries (issue #1459).
 ///
 /// Ten attempts, sleeping 0ms then rising to an 8s cap, sum to about 32
-/// seconds of budget. The previous four-attempt, 2.7-second budget could
-/// exhaust under real contention. A 2026-09-09 CI-health investigation
+/// seconds of budget. Do not shrink it. A four-attempt, 2.7-second budget
+/// exhausts under real contention. A 2026-09-09 CI-health investigation
 /// reproduced this. A controlled experiment pinned four concurrent copies
 /// to two CPUs. It hit the exhausted-budget signature in five of twelve
 /// runs. The orphan reclaimer only rescues a task owned by a dead worker.
-/// A row wedged here on a still-live worker had no other backstop.
+/// A row wedged here on a still-live worker has no other backstop.
 ///
 /// The retry only delays reclaiming one already-timed-out row. The caller
 /// drops the dispatch concurrency permit before this call runs, so a
@@ -65,14 +65,6 @@ pub(super) fn releases_activity_claim(error: &HarvestError) -> bool {
 const RESET_POOL_RETRY_BACKOFF_MS: &[u64] =
     &[0, 100, 250, 500, 1_000, 2_000, 4_000, 8_000, 8_000, 8_000];
 
-/// Whether this claim's own write failed its workflow task (issue #1815).
-///
-/// An early error path can fail the task and its run before it returns the
-/// error. The dispatcher's reset then finds no running row and reports a lost
-/// claim. A terminal write keeps the row's `worker_id`, `attempt` and
-/// `crash_strikes`, so a failed row under this claim's fence is this claim's
-/// failure. A peer's claim carries another fence. A failed read answers
-/// `false`, so the window never counts a failure it cannot confirm.
 /// Release a workflow task whose dispatch returned an error, and say how the
 /// failure settled (issue #1815).
 ///
@@ -100,6 +92,14 @@ pub(super) async fn reset_failed_workflow_task(
     }
 }
 
+/// Whether this claim's own write failed its workflow task (issue #1815).
+///
+/// An early error path can fail the task and its run before it returns the
+/// error. The dispatcher's reset then finds no running row and reports a lost
+/// claim. A terminal write keeps the row's `worker_id`, `attempt` and
+/// `crash_strikes`, so a failed row under this claim's fence is this claim's
+/// failure. A peer's claim carries another fence. A failed read answers
+/// `false`, so the window never counts a failure it cannot confirm.
 #[cfg(feature = "db")]
 async fn claim_failed_its_task(
     pool: &DbPool,
@@ -137,12 +137,15 @@ async fn claim_failed_its_task(
 /// The reset applies to any task row. It also releases an activity claim
 /// after a pool acquire timeout (issue #1788).
 ///
-/// Uses an optimistic `WHERE state = 'RUNNING' AND worker_id = …` guard so a
-/// concurrent reclaim or a different worker that somehow picked it up does not
-/// get its state overwritten.
+/// The write matches `state = 'RUNNING'` and the claim fence: `worker_id`,
+/// `crash_strikes` and `attempt`. So it never overwrites a concurrent reclaim
+/// or a later claim of the same row.
 ///
+/// Returns [`ClaimRecovery::Applied`] when the row goes back to `PENDING`.
 /// Returns [`ClaimRecovery::ClaimLost`] when the guard matches no row, so the
 /// caller can leave the attempt out of its outlier window (issue #1815).
+/// Returns [`ClaimRecovery::Failed`] when every pool acquire or write retry in
+/// `RESET_POOL_RETRY_BACKOFF_MS` fails.
 pub async fn reset_timed_out_workflow_task(
     pool: &DbPool,
     task_id: uuid::Uuid,
@@ -296,9 +299,8 @@ async fn log_claim_reset_outcome(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Chaos drive helpers (issue #940) — test-only, `chaos` feature.
-// ---------------------------------------------------------------------------
+// Chaos drive helpers (issue #940). They are test-only, behind the `chaos`
+// feature.
 
 /// Drive exactly one already-claimed workflow task through the production
 /// [`process_workflow_task`] decision cycle on its own dedicated connection.
@@ -332,6 +334,11 @@ async fn log_claim_reset_outcome(
 /// Returns the [`tokio::task::JoinError`] when the driven cycle panics — the
 /// chaos `Kill` path. The inner `HarvestResult<()>` is `process_workflow_task`'s
 /// own result on every non-panic path.
+///
+/// # Panics
+///
+/// The spawned task panics when the connection to `db_url` fails. The panic
+/// comes back as the `JoinError`.
 #[cfg(feature = "chaos")]
 #[expect(
     clippy::expect_used,
@@ -388,7 +395,7 @@ pub async fn chaos_drive_one_workflow_task(
 /// letting it run to completion.
 ///
 /// Drops the cycle the instant it reaches `hold`'s rendezvous. Mirrors the
-/// drop [`run_under_workflow_body_budget`] performs when
+/// drop `task_dispatch::run_under_workflow_body_budget` performs when
 /// `workflow_task_timeout` elapses mid-cycle: the cycle future is
 /// abandoned while parked on an `.await`, never polled again. A `Hold`
 /// rendezvous fires only once its chaos point is reached. So every
@@ -400,6 +407,11 @@ pub async fn chaos_drive_one_workflow_task(
 /// non-vacuity guard. A `false` result means the workload never reaches
 /// the hold's chaos point, so the caller's race assertion would
 /// otherwise pass vacuously.
+///
+/// # Panics
+///
+/// Panics when the connection to `db_url` fails, or when the drive task
+/// panics.
 #[cfg(feature = "chaos")]
 #[expect(
     clippy::expect_used,

@@ -32,6 +32,7 @@ type ReadyKey = (std::cmp::Reverse<i32>, jiff::Timestamp);
 // An enum of their product would have more states than the loop can reach.
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct DeciderState {
+    /// The poll interval. It is the base of the take backoff and the scan gap.
     poll: Duration,
     /// Owner mode is on, and the decider runs.
     pub(super) active: bool,

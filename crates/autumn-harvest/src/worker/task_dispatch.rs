@@ -57,9 +57,9 @@ pub(super) enum TaskDispatchOutcome {
     ///
     /// It is an outcome, not an error, because the dispatch site owns the
     /// recovery: the consecutive-timeout strike, the `harvest.workflow.task_timeout`
-    /// metric, and the requeue-or-quarantine decision. It exists at all because
-    /// the budget now lives *inside* `process_task`, wrapped around the
-    /// decision cycle alone — see [`run_under_workflow_body_budget`]
+    /// metric, and the requeue-or-quarantine decision. It exists because the
+    /// budget lives *inside* `process_task`, wrapped around the decision
+    /// cycle alone — see [`run_under_workflow_body_budget`]
     /// (issue #804).
     BodyTimedOut,
     /// The cycle failed the workflow task and re-pended it, after a deadlock
@@ -163,8 +163,9 @@ impl DeferredActivityFailure {
 /// capability-miss release/escalation runs after the decision cycle
 /// returns. It is DB I/O: a rate-limit refund, a fleet/compatibility read,
 /// and the release or escalation statement. Inside the budget, that cleanup
-/// could be cancelled mid-flight. That happens to a workflow that returns near its deadline and
-/// only then trips the post-handler preflight. The cancel banks an issue #494
+/// could be cancelled mid-flight. That happens to a workflow that returns
+/// near its deadline and only then trips the post-handler preflight. The
+/// cancel banks an issue #494
 /// timeout strike and emits the wrong metric. At `poison_pill_threshold`
 /// strikes it terminally fails an execution whose body had in fact completed.
 /// The correct outcome was a blameless release.
@@ -282,6 +283,20 @@ async fn handle_ambiguous_terminal_write_claim(
     }))
 }
 
+/// Run one claimed task, and resolve a capability miss or an ambiguous claim
+/// that the run raised.
+///
+/// A workflow task runs its decision cycle under `workflow_body_timeout`.
+/// An activity task runs with no connection held. After the run, and outside
+/// the budget, this function unloads a fenced partition, releases an
+/// ambiguous claim, or releases or escalates a capability miss. The returned
+/// outcome tells the dispatch site what to record.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`] for an unknown task type, and a pool
+/// acquire error. Also returns the run's own error when no interception
+/// applies, and the error of a release or an escalation.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) async fn process_task(
     pool: &DbPool,
@@ -343,8 +358,7 @@ pub(super) async fn process_task(
     let (mut conn, outcome) = match ClaimedTaskKind::from_db(&task.task_type)? {
         ClaimedTaskKind::Workflow => {
             // The connection is acquired *inside* the budget. So a pool stall still
-            // counts against the decision cycle, as it did when the dispatch site
-            // owned the timeout.
+            // counts against the decision cycle.
             // Boxed so `process_task`'s own future does not grow by the whole
             // decision cycle's state (clippy::large_futures).
             let cycle = Box::pin(async {
@@ -384,8 +398,7 @@ pub(super) async fn process_task(
             });
             let Some(finished) = run_under_workflow_body_budget(workflow_body_timeout, cycle).await
             else {
-                // Dropping `cycle` already returned the connection to the pool,
-                // exactly as cancelling the whole of `process_task` used to.
+                // Dropping `cycle` already returned the connection to the pool.
                 // Never reuse it: the cancelled cycle may have left a
                 // transaction open on it.
                 return Ok(TaskDispatchOutcome::BodyTimedOut);

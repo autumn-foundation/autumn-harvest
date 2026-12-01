@@ -11,9 +11,9 @@ impl Worker {
     /// The single-pool poll loop.
     ///
     /// `dispatch_allowed` is the run-start decision of
-    /// [`dispatch_allowed_for_span`], gating the single global dispatch
-    /// slot. A per-shard channel installed for `shard` overrides it (issue
-    /// #1429 review). This loop always polls exactly one shard (or none),
+    /// [`dispatch_allowed_for_span`](super::attempt_support::dispatch_allowed_for_span),
+    /// gating the single global dispatch slot. A per-shard channel installed
+    /// for `shard` overrides it (issue #1429). This loop always polls exactly one shard (or none),
     /// so a channel already scoped to that shard is unambiguous. That holds
     /// regardless of how many other shards the worker's `ShardedDbPool`
     /// has. The multi-shard loop (`run_poll_loop_multi`) has its own,
@@ -31,8 +31,8 @@ impl Worker {
     /// endpoint this worker's own database pool was never validated
     /// against.
     ///
-    /// `global_dispatch_binding`, a few lines below, binds the global
-    /// fallback once too (issue #1429). A late install binds at the run
+    /// `global_dispatch_binding` binds the global fallback once too (issue
+    /// #1429). A late install binds at the run
     /// boundary (issue #1431). A live `dispatch::installed()` read here
     /// could pick up a replacement runner's own global-slot install. This
     /// worker's own database pool was never validated against that
@@ -50,8 +50,8 @@ impl Worker {
         more_work: &tokio::sync::Notify,
     ) {
         let _poller = self.poller_guard();
-        // Dispatch-channel state for this loop (issue #1312). All three are
-        // inert when no channel is installed.
+        // Dispatch-channel state for this loop (issue #1312). Both are inert
+        // when no channel is installed.
         let mut dispatch_state = DispatchLoopState::new();
         // A channel this loop refuses is logged once, not once per iteration.
         let mut dispatch_refusal_logged = false;
@@ -85,7 +85,7 @@ impl Worker {
             // permutation still governs the `poll_once` fallback.
             //
             // Prefer a per-shard channel installed for exactly this loop's
-            // one polled shard (issue #1429 review). `dispatch_allowed`
+            // one polled shard (issue #1429). `dispatch_allowed`
             // gates only the single global slot. It refuses a worker
             // spanning more than one *pool* shard, because that slot cannot
             // tell which shard a reference belongs to. A per-shard channel
@@ -94,9 +94,9 @@ impl Worker {
             // in the same `ShardedDbPool` this worker was never assigned
             // also has an installed channel. Without this, a worker
             // assigned to exactly one shard of a multi-shard pool silently
-            // fell back to Postgres. That happened despite a matching
+            // falls back to Postgres. It does so despite a matching
             // per-shard channel sitting installed and unused, while
-            // `/admin/config` still reported dispatch as installed.
+            // `/admin/config` still reports dispatch as installed.
             let per_shard_installed =
                 shard.and_then(|shard| self.shard_dispatch.get(&shard).cloned());
             let dispatch_allowed = per_shard_installed.is_some() || dispatch_allowed;
@@ -145,13 +145,13 @@ impl Worker {
                 // uniform series across deployment shapes whenever the worker
                 // knows which shard it is draining.
                 //
-                // `None` = a legacy worker with no shard assignments and no
-                // sharded pool. Its plain `DbPool` carries no shard number, so
-                // nothing names the shard of the dispatch. Emitting
-                // `{shard="0"}` there would fabricate an identity. It is wrong
-                // for any deployment whose single shard has another number
-                // (issue #961 review). For the same reason, the worker now
-                // registers an empty `shard_assignments` on that path. Such a
+                // `None` = a worker with no shard assignments and no sharded
+                // pool. Its plain `DbPool` carries no shard number, so nothing
+                // names the shard of the dispatch. Emitting `{shard="0"}`
+                // there would fabricate an identity. It is wrong for any
+                // deployment whose single shard has another number (issue
+                // #961). For the same reason, the worker registers an empty
+                // `shard_assignments` on that path. Such a
                 // deployment has exactly one shard, so it has no split to
                 // observe. Its dispatch stays visible on
                 // `harvest.queue.dispatched{queue}` (issue #515).
@@ -246,8 +246,8 @@ impl Worker {
     /// poll then settles, and the loop polls again after it. So a row that a
     /// host clock stamped ahead of the database still gets its margin.
     ///
-    /// Before, every NOTIFY slept the settle before its first poll. A signal
-    /// to an idle worker waited 50 ms at least.
+    /// A settle before the first poll would make a signal to an idle worker
+    /// wait 50 ms at least.
     ///
     /// `notify` resolves at a NOTIFY. It can cut a fresh settle.
     pub(super) async fn settle_if_pending(
@@ -285,7 +285,7 @@ impl Worker {
     ///
     /// Without the cut, two claim loops drain the workflow backlog and then
     /// both go idle. Each activity committed in the settle waits for it, so
-    /// the dispatch p50 rose from 13 ms to 66 ms.
+    /// the dispatch p50 rises from 13 ms to 66 ms.
     ///
     /// A NOTIFY or an owner wake cuts a fresh settle, and the rest stays
     /// owed. Without that cut, a start, a signal or a completion that lands

@@ -32,7 +32,14 @@ use std::collections::HashSet;
 /// must spawn **after** its outer transaction commits. This mirrors the
 /// external-cancel delivery pattern of issue #492. Never spawn them before,
 /// so a rolled-back cancellation cannot have already started trigger
-/// workflows.
+/// workflows. The second vector holds every event that this call appended.
+///
+/// # Errors
+///
+/// Returns a database error when a cancel, a delete, the history reload or
+/// the event append fails. A child cancellation error other than
+/// [`HarvestError::NotFound`] or [`HarvestError::Config`] also propagates. The
+/// caller then rolls back the whole transaction.
 #[doc(hidden)] // exposed for the #779 event-id-accounting integration test; not a stable API
 pub async fn apply_race_loser_cancellations(
     conn: &mut AsyncPgConnection,
@@ -117,14 +124,13 @@ pub async fn apply_race_loser_cancellations(
             //
             // The gate on an ACTUALLY cross-shard child is not a micro-optimisation.
             // This is the race-loser path for every child in the engine. An
-            // unconditional query of `harvest_cross_shard_children` made a
-            // shard-agnostic path hard-depend on a table this feature introduced.
+            // unconditional query of `harvest_cross_shard_children` would make a
+            // shard-agnostic path depend on a table that issue #956 added.
             // Code can run ahead of its migrations in the ordinary rolling-upgrade
             // window. Such a deployment would fail EVERY race-loser cancellation
             // with `relation ... does not exist`, not only the cross-shard ones.
             // The error propagates out of the decision cycle of the parent. A
-            // same-shard child is cancelled inline as before this feature, and it
-            // touches no new table.
+            // same-shard child is cancelled inline and touches no new table.
             if crate::worker::parent_is_on_another_shard(conn, exec_id, *child_id).await?
                 && crate::cross_shard_child::request_cross_shard_cancel(
                     conn,
@@ -174,7 +180,7 @@ pub async fn apply_race_loser_cancellations(
                 Err(HarvestError::NotFound(_) | HarvestError::Config(_)) => {
                     // Benign no-op: the child is already gone, or already reached
                     // some other terminal state on its own (it also finished,
-                    // just was not the winner). There is nothing to durably
+                    // but did not win). There is nothing to durably
                     // cancel, and no event was appended to this workflow's history.
                 }
                 Err(err) => {
@@ -235,6 +241,12 @@ pub async fn apply_race_loser_cancellations(
 /// function entry and at loop-end is exactly the events those
 /// cancellations appended. Synthetic activity-loser events are appended
 /// separately, after this call. They are excluded by construction.
+///
+/// Returns those events in history order, or none when the delta is 0.
+///
+/// # Errors
+///
+/// Returns a database or codec error when the history load fails.
 async fn reload_race_loser_events(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -558,8 +570,8 @@ pub(super) fn plan_timer_lifecycle_pure(
 /// and performs the row upserts and deletes. The caller then merges those
 /// events into the single position-ordered suspension event batch via
 /// [`build_suspension_events`]. So a `TimerStarted` lands at the emission
-/// position of its `ArmTimer` command. Forcing it to the end of the batch was
-/// a replay bug.
+/// position of its `ArmTimer` command. Forcing it to the end of the batch
+/// breaks replay.
 ///
 /// - `ArmTimer { for_await: false }` (a **fresh arm**, from `start_timer` /
 ///   `reset`) emits a positional `TimerStarted` event. [`arm_timer_events`]
@@ -603,6 +615,14 @@ pub(super) fn plan_timer_lifecycle_pure(
 ///   reschedule the workflow task to that instant. It is `None` when no arm set
 ///   a deadline. That is the case on every path except `await_fire`, and also
 ///   when every awaited arm was cancelled in the same batch.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`] when a live cancellable arm and a classic
+/// `StartTimer` share an id in the batch. An arm duration out of range gives
+/// the same error. Returns a database error when a timer read, insert or delete fails.
+///
+/// [`build_suspension_events`]: super::commands::build_suspension_events
 pub(super) async fn plan_timer_lifecycle(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -722,6 +742,13 @@ pub(super) async fn plan_timer_lifecycle(
 /// `TimerCancelled` **events** for the same commands. This function owns
 /// only the DB side, mirroring how [`process_mutex_releases_from_commands`]
 /// is called separately from the event extraction for `ReleaseMutex`.
+///
+/// # Errors
+///
+/// Returns a database error when a delete fails.
+///
+/// [`extract_run_local_activity`]: super::extract::extract_run_local_activity
+/// [`process_mutex_releases_from_commands`]: super::park::process_mutex_releases_from_commands
 pub(super) async fn delete_local_activity_cancelled_timers(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,

@@ -183,8 +183,8 @@ pub(super) const fn claim_may_be_lost(was_cancelled: bool, has_heartbeat_timeout
 /// Whether an attempt timed out (issue #1836). See [`timeout_check`].
 ///
 /// For [`TimeoutCheck::ReadRow`] and [`TimeoutCheck::RecheckDeadline`],
-/// the function reads the task row. `None` means the read failed, so the
-/// answer is unknown and the attempt gives no sample.
+/// the function reads the task row. `None` means the acquire or the read
+/// failed, so the answer is unknown and the attempt gives no sample.
 ///
 /// `past_deadline` tells whether the attempt ended past the deadline that
 /// a given `schedule_to_close_at` sets.
@@ -369,7 +369,11 @@ pub(super) fn ineligible_activities(
 /// A kind with no free permit takes no part, since the claim does not admit
 /// it. The batch must fit every admitted kind, so the result is the smallest
 /// share, capped at `max`. `formal/verus/src/claim_batch.rs` proves that each
-/// loop takes at most its share.
+/// loop takes at most its share. Change that mirror with this function.
+///
+/// A share is the free permits of a kind divided by `loops`, rounded up. A
+/// `loops` of 0 counts as 1. With no free permit of either kind, or a `max`
+/// of 0, the result is 1.
 pub(super) const fn claim_batch_share(
     workflow: usize,
     activity: usize,
@@ -495,6 +499,7 @@ impl<'a> BudgetReleaseGuard<'a> {
         }
     }
 
+    /// Holds `ticket` until [`Self::commit`] or the drop.
     pub(super) const fn hold(&mut self, ticket: Option<crate::retry_budget::BudgetTicket>) {
         self.ticket = ticket;
     }
@@ -539,6 +544,11 @@ impl Drop for BudgetReleaseGuard<'_> {
 /// replaced by a new one in `reservation`.
 ///
 /// Returns `false` when the lease was lost, so the write changed nothing.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::NotFound`] when `task` holds no claim, and a
+/// database error when the write fails.
 pub(super) async fn defer_retry_for_budget(
     conn: &mut AsyncPgConnection,
     budgets: &crate::retry_budget::RetryBudgetRegistry,
@@ -581,6 +591,11 @@ async fn defer_for_adaptive_limit(
 /// [`defer_for_adaptive_limit`] on a pooled connection (issue #1815). The
 /// acquire and the write give one result, so the caller counts a failure of
 /// either as a failed setup step.
+///
+/// # Errors
+///
+/// Returns a pool error when the acquire fails, [`HarvestError::NotFound`]
+/// when `task` holds no claim, and a database error when the write fails.
 pub(super) async fn defer_adaptive_limited_task(
     pool: &DbPool,
     task: &TaskQueueItem,
@@ -595,6 +610,11 @@ pub(super) async fn defer_adaptive_limited_task(
 /// pooled connection (issues #1809, #1815). The acquire and the write give
 /// one result, so the caller counts a failure of either as a failed setup
 /// step.
+///
+/// # Errors
+///
+/// Returns a pool error when the acquire fails, [`HarvestError::NotFound`]
+/// when `task` holds no claim, and a database error when the write fails.
 pub(super) async fn defer_open_circuit_task(
     pool: &DbPool,
     task: &TaskQueueItem,
@@ -607,7 +627,13 @@ pub(super) async fn defer_open_circuit_task(
 /// Put a claimed activity that did not start back to `PENDING`, `delay`
 /// past the database clock. See `queue::defer_claimed_retry_for_budget`.
 ///
-/// Returns `false` when the lease was lost, so the write changed nothing.
+/// Returns `false` when the lease was lost, so the write changed nothing. A
+/// `delay` too large for a signed duration becomes 1 s.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::NotFound`] when `task` holds no claim, and a
+/// database error when the write fails.
 pub(super) async fn defer_unstarted_claim(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,

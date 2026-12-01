@@ -27,6 +27,8 @@ use std::collections::HashSet;
 /// is still running. The suspension path answers the same question the same
 /// way, by the presence of the child execution row. So this mirrors the
 /// `existing_child_ids` of [`persist_all_started_child_workflows`].
+///
+/// [`persist_all_started_child_workflows`]: super::child_workflows::persist_all_started_child_workflows
 #[derive(Debug, Default, Clone)]
 pub struct AbandonedDispatchPlan {
     /// Child ids that already have an execution row: skip them.
@@ -90,7 +92,14 @@ impl AbandonedDispatchPlan {
         }
     }
 
-    /// Resolve the dedup set for a failing cycle's batch.
+    /// Resolves the dedup set for the batch of a failing cycle.
+    ///
+    /// One query finds which `StartChildWorkflow` ids already have an execution
+    /// row. A batch with no child dispatch sends no query.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error when the query fails.
     #[cfg(feature = "db")]
     pub(super) async fn resolve(
         conn: &mut AsyncPgConnection,
@@ -168,6 +177,8 @@ pub(super) const fn records_abandoned_dispatches(outcome: &WorkflowOutcome) -> b
 /// does not extend there. `resolved_abandoned_dispatch_event_count` is the
 /// caller's pre-dedup upper bound (see [`terminal_history_event_count`]'s
 /// doc): nonzero here means the batch has at least one such command.
+///
+/// [`terminal_history_event_count`]: super::outcome::terminal_history_event_count
 pub(super) const fn continue_as_new_exempt_from_history_cap(
     outcome: &WorkflowOutcome,
     resolved_abandoned_dispatch_event_count: u64,
@@ -190,6 +201,8 @@ pub(super) const fn continue_as_new_exempt_from_history_cap(
 /// No metric is emitted: nothing was enqueued and nothing ran. Counting an
 /// activity or child failure here would inflate failure rates with work that
 /// never existed.
+///
+/// [`apply_race_loser_cancellations`]: super::timer_lifecycle::apply_race_loser_cancellations
 pub(super) fn abandoned_dispatch_events(
     cmd: &WorkflowCommand,
     plan: &AbandonedDispatchPlan,
@@ -237,9 +250,10 @@ pub(super) fn abandoned_dispatch_events(
             // the `HistoryMatch::NoMatch` arm of `execute_activity`, and the
             // `is_new` branch of the `ctx.race()` dispatcher. An activity
             // scheduled in an earlier cycle re-parks with `WaitForActivity`
-            // (classified `NoRecord` above). The history check below makes that
-            // mechanical, not an argument. A future emitter that re-emits a
-            // recorded dispatch cannot double-write its `ActivityScheduled`.
+            // (classified `NoRecord` by `terminal_command_policy`). The history
+            // check below makes that mechanical, not an argument. A future
+            // emitter that re-emits a recorded dispatch cannot double-write its
+            // `ActivityScheduled`.
             if plan.recorded.activity_ids.contains(activity_id) {
                 return Vec::new();
             }
@@ -327,6 +341,10 @@ pub(super) fn abandoned_dispatch_event_count(commands: &[WorkflowCommand]) -> u6
 /// can start a child in between, so that dedup set can only be a superset of
 /// this one. The count stays an upper bound, but of what is written, not of
 /// the whole batch.
+///
+/// # Errors
+///
+/// Returns a database error when the child-row query fails.
 #[cfg(feature = "db")]
 pub(super) async fn abandoned_dispatch_event_count_resolved(
     conn: &mut AsyncPgConnection,
@@ -359,6 +377,8 @@ pub(super) fn abandoned_dispatch_event_count_for_plan(
 /// It serves suspension paths with no branch-specific events (signal-wait park,
 /// activity-wait park). `timer_events` is the DB-mutation plan from
 /// [`plan_timer_lifecycle`].
+///
+/// [`plan_timer_lifecycle`]: super::timer_lifecycle::plan_timer_lifecycle
 pub(super) fn pre_suspension_events_from_commands(
     commands: &[WorkflowCommand],
     timer_events: &mut [Option<WorkflowEvent>],

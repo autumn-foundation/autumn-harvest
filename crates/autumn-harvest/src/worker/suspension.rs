@@ -33,6 +33,23 @@ use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use std::collections::HashSet;
 
+/// Parks a workflow task on one `StartTimer` and persists the rest of its
+/// batch in one transaction.
+///
+/// The transaction appends the batch events in command order, persists the
+/// detached spawns and race-loser cancellations, and inserts the timer row if
+/// none is pending. It then reschedules the task to the timer deadline. A
+/// batch that also waits on a signal or an external op stamps the row
+/// `mixed_signal_suspension`, so another wake can pull it forward.
+///
+/// After commit, it wakes the task when a wake raced the park, or when a
+/// signal the batch waits on is already pending.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::ShardFenced`] or [`HarvestError::OwnershipLost`]
+/// when the decision fence fails. Returns [`HarvestError::Config`] for a timer
+/// duration out of range, and a database error when a query fails.
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_started_timer(
@@ -49,8 +66,8 @@ pub(super) async fn persist_started_timer(
     // same-shard external shape, a select!-style race whose external branch
     // already resolved. When non-empty, this function force-marks the parked
     // row `mixed_signal_suspension`, the STAMP only. The arm-level self-wake in
-    // `persist_workflow_outcome` (#1034) then re-pends it via the primary
-    // re-pend query. The wake itself no longer happens here. A pure timer sleep
+    // `persist_workflow_outcome` (#1034) then re-pends it through the primary
+    // re-pend query. This function does not wake for it. A pure timer sleep
     // passes the empty default: no stamp, no false wake, and never a blanket
     // history scan.
     resolved_inline_external: &ResolvedExternalIds,
@@ -294,16 +311,16 @@ pub(super) async fn persist_started_timer(
         }
     }
 
-    // Issue #1034: the inline-resolved external self-wake now runs UNIFORMLY at
-    // the `Suspended` arm of persist_workflow_outcome, not here. It runs once,
-    // for every suspension shape. This function still force-marks the parked
-    // row `mixed_signal_suspension` above, via the `resolved_inline_external`
-    // stamp. The arm-level wake's primary re-pend query then re-pends the
-    // timer's PENDING row. Only the redundant wake CALL moved.
+    // Issue #1034: the self-wake for an inline-resolved external op runs at
+    // the `Suspended` arm of `persist_workflow_outcome`, once for every
+    // suspension shape. Do not add a second wake call here. This function only
+    // force-marks the parked row `mixed_signal_suspension` above, through the
+    // `resolved_inline_external` stamp. The primary re-pend query of the
+    // arm-level wake then re-pends the PENDING row of the timer.
     Ok(())
 }
 
-/// Persist a **heterogeneous** suspension batch in ONE transaction (issue
+/// Persists a **heterogeneous** suspension batch in ONE transaction (issue
 /// #950).
 ///
 /// Activity enqueues, durable timer rows, signal waits and child starts all
@@ -367,6 +384,21 @@ pub(super) async fn persist_started_timer(
 /// **non-locking** reads performed *after* the transaction. Taking child
 /// execution row locks while holding the parent's would invert the
 /// child-completion path's own child → parent lock order.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`] for a timer id or child id that the batch
+/// starts twice, before any write. Returns
+/// [`HarvestError::HandlerNotRegistered`] when this worker misses a child or
+/// activity handler, before any write. Returns the error of a failed fence,
+/// enqueue plan or query. A child quota refusal is not an error: it re-pends
+/// the task with backoff and returns `Ok(())`.
+///
+/// [`persist_scheduled_activities`]: super::activity_enqueue::persist_scheduled_activities
+/// [`persist_all_started_child_workflows`]: super::child_workflows::persist_all_started_child_workflows
+/// [`persist_signal_wait_park`]: super::park::persist_signal_wait_park
+/// [`persist_activity_wait_park`]: super::park::persist_activity_wait_park
+/// [`persist_child_timeout_race`]: super::child_workflows::persist_child_timeout_race
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) async fn persist_mixed_suspension_batch(
     conn: &mut AsyncPgConnection,
@@ -554,7 +586,7 @@ pub(super) async fn persist_mixed_suspension_batch(
             local
         };
 
-        // Issue #1484 review: this batch can carry BOTH `StartChildWorkflow`
+        // Issue #1484: this batch can carry BOTH `StartChildWorkflow`
         // (awaited, below) and `SpawnDetachedChildWorkflow` (detached, resolved
         // by `detached_spawns.persist` further below) commands together. Two
         // separately-sorted lock passes, one per kind, do not prevent an ABBA
@@ -564,8 +596,8 @@ pub(super) async fn persist_mixed_suspension_batch(
         // on the other's second-phase key. Union both sets instead, and
         // lock them in ONE sorted pass, before EITHER insertion phase runs.
         // No transaction here can then ever hold a key another is waiting on.
-        // This mirrors how issue #946 and issue #1228 Finding 2 each closed
-        // the identical hazard within a single phase.
+        // Issue #946 and issue #1228 Finding 2 close the same hazard within a
+        // single phase.
         let mut quota_lock_keys =
             detached_child_quota_lock_keys(conn, registry, parent_execution, commands).await?;
         for child in &batch.children {
@@ -689,9 +721,9 @@ pub(super) async fn persist_mixed_suspension_batch(
             }
         }
 
-        // Issue #1484 review: already locked above. That combined pre-lock
-        // step ran jointly with the detached-child keys, before
-        // `detached_spawns.persist`. See its comment for why a separate pass
+        // Issue #1484: the quota keys of these children are already locked
+        // above, together with the detached-child keys, before
+        // `detached_spawns.persist`. See that comment for why a separate pass
         // here would not be safe.
         //
         // Insert the row + enqueue the task for each genuinely new child. Use
@@ -748,7 +780,7 @@ pub(super) async fn persist_mixed_suspension_batch(
         .await?;
         let synthesized_broken_session_failure = broken_session_failure || fork.served;
 
-        // ── park ────────────────────────────────────────────────────────────
+        // Park the task.
         let deadline = timer_fire_instants
             .iter()
             .copied()
@@ -795,9 +827,8 @@ pub(super) async fn persist_mixed_suspension_batch(
             // `PENDING @ armed_fires_at` without rewriting the column. Any
             // unrelated wake would then pull it forward early. That is the
             // exact hazard `requeue_workflow_task_nd_blocked` clears it for
-            // (issue #603). `persist_started_timer` already writes `None` here
-            // when its batch is not mixed. This keeps the generalized path
-            // equally hygienic.
+            // (issue #603). `persist_started_timer` also writes `None` when its
+            // batch is not mixed.
             diesel::update(queue_dsl::harvest_task_queue.find(task_id))
                 .set(queue_dsl::activity_name.eq(None::<String>))
                 .cache_prepared()
@@ -821,14 +852,10 @@ pub(super) async fn persist_mixed_suspension_batch(
         // key, never a genuine failure of THIS parent. The whole transaction
         // above rolled back (no child rows, no timer rows, no events).
         //
-        // Issue #1227 (follow-up sweep): the original fix named only the
-        // two OTHER child-persist paths as "mirrored" here. A park
-        // immediately followed by an unconditional wake is the same
-        // zero-delay retry loop that those two paths were rewritten to
-        // avoid. So this third site gets the identical fix. It routes
-        // through the bounded jittered backoff of
-        // `recover_from_child_quota_exceeded` and does not re-implement
-        // the anti-pattern.
+        // Issue #1227: a park followed at once by an unconditional wake is a
+        // zero-delay retry loop. The two other child-persist paths avoid it,
+        // and so does this one. It routes through the bounded jittered
+        // backoff of `recover_from_child_quota_exceeded`.
         Err(error @ HarvestError::QuotaExceeded { .. }) => {
             recover_from_child_quota_exceeded(conn, task_id, exec_id, &error).await?;
             return Ok(());
@@ -849,7 +876,7 @@ pub(super) async fn persist_mixed_suspension_batch(
             .record_timer_started(duration_secs);
     }
 
-    // ── post-commit self-wake re-checks ─────────────────────────────────────
+    // Post-commit self-wake re-checks.
     //
     // Each mirrors the equivalent check on the single-shape path it
     // generalizes. A branch can resolve between this cycle's history load and

@@ -28,10 +28,6 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-// ---------------------------------------------------------------------------
-// Worker
-// ---------------------------------------------------------------------------
-
 /// The worker runtime that polls the task queue and dispatches work.
 #[derive(Debug)]
 pub struct Worker {
@@ -39,7 +35,8 @@ pub struct Worker {
     pub config: WorkerRuntimeConfig,
     /// Shared handler registry.
     pub registry: Arc<HandlerRegistry>,
-    /// Set of activities that this worker cannot run because of unsatisfied requirements (issue #382).
+    /// The activities that this worker cannot run, because these worker labels
+    /// do not meet their requirements (issue #382).
     pub ineligible_activities: Vec<String>,
     /// Bounds concurrent workflow task executions.
     pub(super) workflow_semaphore: Arc<Semaphore>,
@@ -76,16 +73,24 @@ pub struct Worker {
     pub(super) activity_permit_wait_micros: Option<Arc<AtomicU64>>,
     /// Workflow tasks claimed through the dispatch channel that do not hold
     /// their permit yet (issue #1312). See [`DispatchReservation`].
+    ///
+    /// [`DispatchReservation`]: super::dispatch_loop::DispatchReservation
     pub(super) dispatch_reserved_workflow: Arc<AtomicUsize>,
     /// Activity tasks claimed through the dispatch channel that do not hold
     /// their permit yet (issue #1312). See [`DispatchReservation`].
+    ///
+    /// [`DispatchReservation`]: super::dispatch_loop::DispatchReservation
     pub(super) dispatch_reserved_activity: Arc<AtomicUsize>,
     /// The permits that polls hold across their claims (issue #1787). The
     /// slot gauges, the slot tuner and the heartbeat take them off the slots
     /// in use. See [`PollPermits`].
+    ///
+    /// [`PollPermits`]: super::poll::PollPermits
     pub(super) poll_held: crate::slot_tuner::PollHeldPermits,
     /// Wakes a saturated poll loop when a task releases its permit (issue
     /// #1787). See [`CapacityPermit`].
+    ///
+    /// [`CapacityPermit`]: super::poll::CapacityPermit
     pub(super) capacity_freed: Arc<tokio::sync::Notify>,
     /// Wakes every idle wait when a task deferred at its adaptive limit is
     /// due (issue #1836). Unlike `capacity_freed`, no gate holds it back.
@@ -144,8 +149,8 @@ pub struct Worker {
     /// never arms a wait that starts after it.
     pub(super) refusal_recorded: tokio::sync::Notify,
     /// Set the first time `spawn_monitoring_tasks` runs to completion (issue
-    /// #548 review). It guards against a hypothetical second invocation, e.g.
-    /// a future caller that wraps `run`/`run_with_listener` in a retry loop.
+    /// #548). It guards against a second invocation, for example from a
+    /// future caller that wraps `run`/`run_with_listener` in a retry loop.
     /// That call would build a second `TunedSlotRuntime` over the same
     /// semaphore. It would race the first tuner-loop task over the same
     /// withheld permits. It would corrupt both the effective concurrency band
@@ -161,13 +166,13 @@ pub struct Worker {
     pub(super) drain_cancel: CancellationToken,
     /// Every dispatch body and its claim (issue #1813).
     pub(super) dispatched: Dispatched,
-    /// Set (and refreshed on every heartbeat) by the heartbeat task while the
-    /// worker is draining.  Holds the absolute deadline from the operator's
-    /// `drain_deadline_at` so that `drain_in_flight` can honour an extended
-    /// window even after it has already started waiting.
+    /// Set, and refreshed on every heartbeat, by the heartbeat task while the
+    /// worker is draining. Holds the absolute deadline from the
+    /// `drain_deadline_at` of the operator, so that `drain_in_flight` can
+    /// honour an extended window after it has started waiting.
     pub(super) remote_drain_deadline: Arc<Mutex<Option<std::time::Instant>>>,
     /// Maximum `drain_deadline_at` value applied to `remote_drain_deadline` so far,
-    /// shared across the per-shard heartbeat tasks (issue #522 review). A
+    /// shared across the per-shard heartbeat tasks (issue #522). A
     /// multi-shard worker runs one heartbeat per assigned shard, and all share
     /// this value. `sync_drain_deadline` rejects any observed deadline that is
     /// not strictly greater than this maximum. So a lagging shard cannot revert
@@ -175,10 +180,10 @@ pub struct Worker {
     pub(super) drain_deadline_max: Arc<Mutex<Option<jiff::Timestamp>>>,
     /// Per-worker in-process LRU cache for suspended workflow event histories.
     ///
-    /// Populated after each suspension; consulted at the start of each workflow
-    /// task to decide whether a delta load or a full history load is needed.
-    /// Wrapped in `Arc<tokio::sync::Mutex<_>>` so it can be shared across
-    /// concurrently-running task handler futures without cloning the events.
+    /// Filled after each suspension. The start of each workflow task reads it
+    /// to choose between a delta load and a full history load. The
+    /// `Arc<tokio::sync::Mutex<_>>` shares it across concurrent task handler
+    /// futures without a clone of the events.
     pub(super) workflow_cache: Arc<tokio::sync::Mutex<crate::cache::WorkflowCache>>,
     /// The shard that keys the owner tenures of each claim target (issue
     /// #2252). Colocated shards share one database, so they share one key.
@@ -260,10 +265,10 @@ pub struct Worker {
     pub(super) task_outcomes: Arc<crate::worker_outlier::TaskOutcomeWindow>,
     /// The peer rows that this worker's shard heartbeats read (issue #1815).
     pub(super) outlier_peers: Arc<crate::workers::ShardPeerViews>,
-    /// Each assigned shard's per-shard dispatch channel, captured once at
+    /// The per-shard dispatch channel of each assigned shard, captured once at
     /// construction (issue #1429 follow-up). See the capture site in
-    /// [`Worker::new`] for why this is decided here rather than later, at
-    /// `run` time.
+    /// [`Worker::new_with_expected_shard_generations`] for why construction
+    /// decides it, and `run` does not.
     pub(super) shard_dispatch:
         std::collections::HashMap<crate::types::ShardId, crate::dispatch::InstalledDispatch>,
     /// The single-shard global dispatch channel, bound once (issue #1429
@@ -277,6 +282,9 @@ pub struct Worker {
     pub(super) global_dispatch: std::sync::OnceLock<Option<crate::dispatch::InstalledDispatch>>,
 }
 
+/// The handles of the background monitoring tasks of one run.
+///
+/// `spawn_monitoring_tasks` builds it, and the shutdown path stops each task.
 pub(super) struct WorkerMonitoringHandles {
     pub(super) queue_depth_sampler: tokio::task::JoinHandle<()>,
     pub(super) concurrency_sampler: tokio::task::JoinHandle<()>,
@@ -292,7 +300,7 @@ pub(super) struct WorkerMonitoringHandles {
     /// shard, mirroring `timeout_checkers`.
     pub(super) audit_export_checkers: Vec<tokio::task::JoinHandle<()>>,
     /// `scanner_liveness` registrations for a shard skipped because
-    /// `ShardedDbPool` had no exact pool entry for it (PR #1520 review). No
+    /// `ShardedDbPool` had no exact pool entry for it (PR #1520). No
     /// task owns these. There is nothing to join, but each must still be
     /// deregistered at shutdown. Otherwise it outlives this worker, reporting
     /// a configuration failure that no longer exists.
@@ -304,8 +312,8 @@ pub(super) struct WorkerMonitoringHandles {
     /// disabled.
     pub(super) quota_key_reconcilers: Vec<tokio::task::JoinHandle<()>>,
     pub(super) history_oversized_sampler: tokio::task::JoinHandle<()>,
-    /// Active-workflow population gauge sampler (issue #770). The task self-
-    /// no-ops when metrics are disabled.
+    /// Active-workflow population gauge sampler (issue #770). The task does
+    /// nothing when metrics are disabled.
     pub(super) workflow_active_sampler: tokio::task::JoinHandle<()>,
     pub(super) worker_slot_sampler: Option<tokio::task::JoinHandle<()>>,
     /// DB-pool gauge sampler (issue #1815). Started only with metrics on.
@@ -327,7 +335,7 @@ pub(super) struct WorkerMonitoringHandles {
     /// Adaptive slot-tuner control loops (issue #548). Empty when no tuner
     /// is configured.
     pub(super) slot_tuners: Vec<tokio::task::JoinHandle<()>>,
-    /// The live dispatch-slot target for each semaphore (issue #548 review).
+    /// The live dispatch-slot target for each semaphore (issue #548).
     /// With a tuner, it is the current resize target of the tuner. Otherwise it
     /// is a fixed atomic that holds the configured max. It goes into
     /// `spawn_heartbeat_task`, so fleet in-flight accounting tracks the
@@ -335,6 +343,7 @@ pub(super) struct WorkerMonitoringHandles {
     /// config value would silently diverge from reality once the tuner resizes
     /// away from its initial target.
     pub(super) workflow_slot_target: Arc<AtomicUsize>,
+    /// The live activity dispatch-slot target. See `workflow_slot_target`.
     pub(super) activity_slot_target: Arc<AtomicUsize>,
 }
 
@@ -403,7 +412,8 @@ impl Worker {
     ///
     /// # Errors
     ///
-    /// Returns [`HarvestError::Config`] if the config fails validation.
+    /// Returns the errors of [`Worker::new_with_expected_shard_generations`],
+    /// which this calls with no expected generations.
     pub fn new(config: WorkerRuntimeConfig, registry: Arc<HandlerRegistry>) -> HarvestResult<Self> {
         Self::new_with_expected_shard_generations(config, registry, None)
     }
@@ -428,7 +438,7 @@ impl Worker {
     ///
     /// Most callers, including every test in this crate, are a direct
     /// embedder with no separate install call to compare against. They
-    /// have nothing to pass here. Call [`Worker::new`] instead. That is
+    /// have nothing to pass here. They call [`Worker::new`], which is
     /// exactly this with `expected_shard_generations: None`.
     ///
     /// # Errors
@@ -437,6 +447,19 @@ impl Worker {
     /// returns it if a dispatch channel is installed but a multi-shard span
     /// it needs does not have full per-shard coverage. That includes a
     /// shard whose channel a racing install has since replaced.
+    ///
+    /// Also returns [`HarvestError::Config`] in these cases:
+    ///
+    /// - `max_workflow_history_events` is not above the continue-as-new
+    ///   threshold of the registry.
+    /// - An activity rate-limit declaration is invalid.
+    /// - An installed channel cannot address a configured queue name.
+    /// - An activity requirement is invalid.
+    /// - An owner disk cache directory is set on a build without the
+    ///   `owner-disk-cache` feature.
+    /// - The owner entity SQL projection is on with no disk cache directory.
+    ///
+    /// The open of the owner disk cache can also fail.
     #[allow(clippy::too_many_lines)]
     pub fn new_with_expected_shard_generations(
         config: WorkerRuntimeConfig,
@@ -1015,7 +1038,7 @@ impl Worker {
     /// shards it cannot poll or heartbeat. Their work would then silently stay
     /// unclaimed. So a caller treats a non-empty result as a startup error. It
     /// refuses to run, rather than serve part of the configured set (issue
-    /// #522 review).
+    /// #522).
     ///
     /// Always empty when there is no `sharded_pool`. Those paths map every
     /// assignment to the default pool, so nothing is missing.

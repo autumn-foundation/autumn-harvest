@@ -14,6 +14,7 @@ use crate::types::{ActivityExecId, ExecutionId, ExternalActivityToken, TimerId};
 use diesel_async::AsyncPgConnection;
 use std::time::Duration;
 
+/// The kind of a claimed task-queue row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ClaimedTaskKind {
     Workflow,
@@ -21,6 +22,12 @@ pub(super) enum ClaimedTaskKind {
 }
 
 impl ClaimedTaskKind {
+    /// Parses the `task_type` column of a queue row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarvestError::Config`] for a type that is not a workflow or
+    /// an activity.
     pub(super) fn from_db(task_type: &str) -> HarvestResult<Self> {
         match task_type {
             task_type if task_type == TaskType::Workflow.as_str() => Ok(Self::Workflow),
@@ -32,6 +39,7 @@ impl ClaimedTaskKind {
     }
 }
 
+/// The variant name of `command`, for log and error messages.
 pub(super) const fn workflow_command_name(command: &WorkflowCommand) -> &'static str {
     match command {
         WorkflowCommand::ScheduleActivity { .. } => "ScheduleActivity",
@@ -59,14 +67,18 @@ pub(super) const fn workflow_command_name(command: &WorkflowCommand) -> &'static
         WorkflowCommand::CancelRaceLosers { .. } => "CancelRaceLosers",
         WorkflowCommand::ArmTimer { .. } => "ArmTimer",
         WorkflowCommand::CancelTimer { .. } => "CancelTimer",
-        // Issue #691: durable mutex acquire (SOLO suspension park) / release
-        // (event-less bookkeeping). Dispatched via `should_handle_mutex_acquire`
-        // + `persist_mutex_acquire_park` / `process_mutex_releases_from_commands`.
+        // Issue #691: a durable mutex acquire is a SOLO suspension park, and a
+        // release is event-less bookkeeping. `should_handle_mutex_acquire`,
+        // `persist_mutex_acquire_park` and `process_mutex_releases_from_commands`
+        // dispatch them.
         WorkflowCommand::AcquireMutex { .. } => "AcquireMutex",
         WorkflowCommand::ReleaseMutex { .. } => "ReleaseMutex",
     }
 }
 
+/// The error message for a suspension batch that no persist path supports.
+///
+/// The message names each command of the batch.
 pub(super) fn suspended_workflow_error(commands: &[WorkflowCommand]) -> String {
     if commands.is_empty() {
         return "workflow suspended without emitted commands; resumption is not implemented yet"
@@ -91,6 +103,10 @@ pub(super) fn all_commands_wait_for_signal(commands: &[WorkflowCommand]) -> bool
             .all(|cmd| matches!(cmd, WorkflowCommand::WaitForSignal { .. }))
 }
 
+/// Whether a suspension batch parks as a signal wait.
+///
+/// The batch must hold at least one `WaitForSignal` or external-workflow op.
+/// Every other command must be bookkeeping that parks no wait.
 pub(super) fn should_requeue_signal_wait(commands: &[WorkflowCommand]) -> bool {
     if commands.is_empty() {
         return false;
@@ -132,6 +148,8 @@ pub(super) fn should_requeue_signal_wait(commands: &[WorkflowCommand]) -> bool {
     has_wait && only_wait_or_bookkeeping
 }
 
+/// Whether `commands` is non-empty and holds only bookkeeping commands, which
+/// park no wait.
 pub(super) fn only_bookkeeping_commands(commands: &[WorkflowCommand]) -> bool {
     !commands.is_empty()
         && commands.iter().all(|cmd| {
@@ -155,8 +173,8 @@ pub(super) fn only_bookkeeping_commands(commands: &[WorkflowCommand]) -> bool {
 }
 
 /// Whether this suspension batch is a durable mutex acquire (issue #691):
-/// exactly one `AcquireMutex` command, with every other command being pure
-/// event-less bookkeeping (`ReleaseMutex`/`RecordMarker`/side-effect/etc.).
+/// exactly one `AcquireMutex` command. Every other command is bookkeeping
+/// that parks no wait, such as `ReleaseMutex`, `RecordMarker` or a side effect.
 ///
 /// `AcquireMutex` is deliberately in NO extractor ignore-list. So a mixed
 /// `AcquireMutex` + activity/timer/child/signal batch fails loud. It never
@@ -188,6 +206,7 @@ pub(super) fn should_handle_mutex_acquire(commands: &[WorkflowCommand]) -> bool 
     acquire_count == 1
 }
 
+/// One `ScheduleActivity` command of a suspension batch, ready to enqueue.
 #[derive(Debug, Clone)]
 pub(super) struct ScheduledActivityCommand {
     pub(super) activity_id: ActivityExecId,
@@ -217,12 +236,14 @@ pub(super) struct ScheduledActivityCommand {
     pub(super) result_writer: bool,
 }
 
+/// The `StartTimer` command that a timer suspension parks on.
 #[derive(Debug, Clone)]
 pub(super) struct StartedTimerCommand {
     pub(super) timer_id: TimerId,
     pub(super) duration_secs: u64,
 }
 
+/// One awaited `StartChildWorkflow` command of a suspension batch.
 #[derive(Debug, Clone)]
 pub(super) struct StartedChildWorkflowCommand {
     pub(super) child_id: ExecutionId,
@@ -230,6 +251,7 @@ pub(super) struct StartedChildWorkflowCommand {
     pub(super) input: serde_json::Value,
 }
 
+/// The `ScheduleExternalActivity` command of an external-activity suspension.
 #[derive(Debug, Clone)]
 pub(super) struct ScheduledExternalActivityCommand {
     pub(super) activity_id: ActivityExecId,
@@ -240,6 +262,10 @@ pub(super) struct ScheduledExternalActivityCommand {
     pub(super) schedule_to_close_secs: u64,
 }
 
+/// A claimed workflow task with its execution and full replay history loaded.
+///
+/// `prepare_workflow_task_with_cache` builds it from a cache hit or a cold
+/// load.
 #[derive(Debug)]
 pub(super) struct PreparedWorkflowTask {
     pub(super) execution: WorkflowExecution,
@@ -269,10 +295,15 @@ pub(super) struct PreparedWorkflowTask {
     pub(super) disk_outcome: Option<&'static str>,
 }
 
-/// `#[doc(hidden)]`: test-support-reachable, not semver-stable surface --
-/// pub only so [`WorkflowTaskPersistence::new_for_test`] can be named from an
-/// integration test that drives [`persist_workflow_continue_as_new`] directly
-/// (issue #1184).
+/// What the persist of one workflow task needs: the task, the worker, the
+/// next event id, sticky routing and the scheduled-run carryover.
+///
+/// `#[doc(hidden)]`: test support, not a semver-stable surface. It is `pub`
+/// only so that an integration test can name
+/// [`WorkflowTaskPersistence::new_for_test`]. That test drives
+/// [`persist_workflow_continue_as_new`] directly (issue #1184).
+///
+/// [`persist_workflow_continue_as_new`]: super::persist_workflow_continue_as_new
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct WorkflowTaskPersistence<'a> {
@@ -280,28 +311,38 @@ pub struct WorkflowTaskPersistence<'a> {
     pub(super) worker_id: &'a str,
     pub(super) exec_id: ExecutionId,
     pub(super) next_event_id: i32,
-    /// Grace window for pinning follow-up tasks to this worker's LRU cache.
-    /// Zero disables sticky routing entirely.
+    /// Grace window for pinning follow-up tasks to the LRU cache of this
+    /// worker. Zero disables sticky routing.
     pub(super) sticky_timeout: Duration,
-    /// Decoded scheduled-carryover values frozen in this execution's `WorkflowStarted`
-    /// event (issue #488). Propagated verbatim to a `continue_as_new` continuation so
-    /// `ctx.last_completion_result()` / `ctx.last_error()` survive the fork (the
-    /// continuation is the same logical scheduled run). `None`/`None` for non-scheduled
-    /// runs. Plaintext here because it comes from the already-decoded replay history.
+    /// Decoded scheduled-carryover result from the `WorkflowStarted` event of
+    /// this execution (issue #488).
+    ///
+    /// A `continue_as_new` continuation gets it verbatim, so
+    /// `ctx.last_completion_result()` and `ctx.last_error()` survive the fork.
+    /// The continuation is the same logical scheduled run. `None` for a run
+    /// that is not scheduled. It is plaintext, because it comes from the
+    /// decoded replay history.
     pub(super) carryover_result: Option<serde_json::Value>,
+    /// The carryover error, with the same rules as `carryover_result`.
     pub(super) carryover_error: Option<String>,
-    /// Nominal scheduled fire-time frozen in this execution's `WorkflowStarted` event
-    /// (issue #508). Propagated verbatim to a `continue_as_new` continuation so
-    /// `ctx.scheduled_time()` survives the fork. `None` for non-scheduled runs.
+    /// Nominal scheduled fire time from the `WorkflowStarted` event of this
+    /// execution (issue #508). A `continue_as_new` continuation gets it
+    /// verbatim, so `ctx.scheduled_time()` survives the fork. `None` for a run
+    /// that is not scheduled.
     pub(super) carryover_scheduled_time: Option<jiff::Timestamp>,
 }
 
 impl<'a> WorkflowTaskPersistence<'a> {
-    /// Test-only constructor so an integration test can drive
-    /// [`persist_workflow_continue_as_new`] directly without reconstructing
-    /// this crate's full dispatch cycle. `#[doc(hidden)]`: test-support, not
-    /// semver-stable surface -- same convention as [`preload_failure_history`]
-    /// and the other `#[doc(hidden)] pub` items in this module.
+    /// Test-only constructor, so an integration test can drive
+    /// [`persist_workflow_continue_as_new`] without the full dispatch cycle of
+    /// this crate.
+    ///
+    /// `#[doc(hidden)]`: test support, not a semver-stable surface. It follows
+    /// the convention of [`preload_failure_history`] and the other
+    /// `#[doc(hidden)] pub` items of the `worker` module.
+    ///
+    /// [`persist_workflow_continue_as_new`]: super::persist_workflow_continue_as_new
+    /// [`preload_failure_history`]: super::preload_failure_history
     #[doc(hidden)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -327,7 +368,7 @@ impl<'a> WorkflowTaskPersistence<'a> {
         }
     }
 
-    /// Build a sticky hint bound to this worker, or `None` when sticky routing
+    /// Builds a sticky hint bound to this worker, or `None` when sticky routing
     /// is disabled (timeout == 0).
     pub(super) const fn sticky_hint(&self) -> Option<queue::StickyHint<'a>> {
         if self.sticky_timeout.is_zero() {
@@ -338,6 +379,7 @@ impl<'a> WorkflowTaskPersistence<'a> {
     }
 }
 
+/// What the persist of a suspension needs beyond the commands themselves.
 #[derive(Debug, Clone)]
 pub(super) struct SuspendedWorkflowContext<'a> {
     pub(super) execution: &'a WorkflowExecution,
@@ -352,25 +394,35 @@ pub(super) struct SuspendedWorkflowContext<'a> {
     /// INLINE this decision cycle. It is empty for a pure suspension. The
     /// arm-level self-wake in the `Suspended` arm of [`persist_workflow_outcome`]
     /// consumes it to re-pend the parked task at once (#1034). The timer shape
-    /// still passes it to [`persist_started_timer`]. There it only sets the
-    /// `mixed_signal_suspension` stamp that the arm-level wake re-pends. It no
-    /// longer self-wakes there.
+    /// also passes it to [`persist_started_timer`]. There it only sets the
+    /// `mixed_signal_suspension` stamp that the arm-level wake re-pends. It
+    /// does not self-wake there.
+    ///
+    /// [`persist_workflow_outcome`]: super::outcome::persist_workflow_outcome
+    /// [`persist_started_timer`]: super::suspension::persist_started_timer
     pub(super) resolved_inline_external: ResolvedExternalIds,
 }
 
+/// What the persist of the detached child spawns of a batch needs.
 #[derive(Clone, Copy)]
 pub(super) struct DetachedSpawnPersistence<'a> {
     pub(super) registry: &'a HandlerRegistry,
     pub(super) parent_execution: &'a WorkflowExecution,
     pub(super) execute_span: &'a tracing::Span,
-    // The parent task's fairness key (issue #1976).
+    /// The fairness key of the parent task (issue #1976).
     pub(super) parent_fairness_key: Option<&'a str>,
-    // The EXPLICIT context-local router this placement was resolved against,
-    // if any (issue #1263 items 11/15/17) — see `effective_placement_router`.
+    /// The EXPLICIT context-local router this placement was resolved against,
+    /// if any (issue #1263 items 11/15/17). See `effective_placement_router`.
     pub(super) resolved_router: Option<&'a crate::shard::ShardRouter>,
 }
 
 impl DetachedSpawnPersistence<'_> {
+    /// Creates the child execution of each `SpawnDetachedChildWorkflow` in
+    /// `commands`, inside the transaction of `conn`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `create_detached_child_executions`.
     pub(super) async fn persist(
         self,
         conn: &mut AsyncPgConnection,
@@ -471,8 +523,8 @@ where
             // emission position of the `ArmTimer` / `CancelTimer` command, like
             // `ChildWorkflowSpawnedDetached` above. So the strictly positional
             // `match_timer_arm` of `replay` sees the order the live cycle
-            // emitted. Appending these at the END of the batch nd-blocked a
-            // `start_timer` + `side_effect` same-cycle run.
+            // emitted. Do not append these at the END of the batch. That
+            // order ND-blocks a `start_timer` + `side_effect` same-cycle run.
             WorkflowCommand::ArmTimer { .. } | WorkflowCommand::CancelTimer { .. } => timer_events
                 .get_mut(i)
                 .and_then(Option::take)
@@ -486,13 +538,14 @@ where
 /// What [`persist_terminal_outcome_commands`] does with one command drained in a
 /// **terminal** decision cycle (issue #952).
 ///
-/// The terminal persist path used to work off a hand-maintained allowlist.
-/// Three command kinds became events, and seven went through side paths. Every
-/// other kind, `StartChildWorkflow` and `ScheduleActivity` included, fell
-/// through a `filter_map`. It vanished with no event, no row and no log line.
-/// This enum replaces that silence with an **exhaustive** classification. A new
-/// `WorkflowCommand` variant is a compile error here until someone states what a
-/// terminal cycle does with it.
+/// The classification is **exhaustive**. A hand-kept allowlist drops each
+/// command kind that it does not name, such as `StartChildWorkflow` or
+/// `ScheduleActivity`. That command vanishes with no event, no row and no log
+/// line (issue #952). A new
+/// `WorkflowCommand` variant is a compile error here until someone states what
+/// a terminal cycle does with it.
+///
+/// [`persist_terminal_outcome_commands`]: super::outcome::persist_terminal_outcome_commands
 ///
 /// | Policy | Meaning |
 /// | --- | --- |
@@ -506,6 +559,8 @@ pub enum TerminalCommandPolicy {
     /// Turned into a `harvest_events` row by
     /// [`terminal_pre_outcome_events_from_commands`], at the command's own
     /// emission position.
+    ///
+    /// [`terminal_pre_outcome_events_from_commands`]: super::abandoned_dispatch::terminal_pre_outcome_events_from_commands
     PreTerminalEvent,
     /// Durably persisted somewhere other than `harvest_events`; the `&str` names
     /// the function that owns it.
@@ -515,10 +570,12 @@ pub enum TerminalCommandPolicy {
     /// [`abandoned_dispatch_events`] as the `*Started`/`*Scheduled` event the
     /// suspension path would have written, immediately followed by a synthetic
     /// terminal carrying [`crate::event::ABANDONED_DISPATCH_REASON`].
+    ///
+    /// [`abandoned_dispatch_events`]: super::abandoned_dispatch::abandoned_dispatch_events
     AbandonedDispatch,
     /// Nothing is recorded, for the stated reason. Every entry here records
     /// nothing on the **suspension** path either, or has no durable footprint to
-    /// reconstruct — never "we forgot".
+    /// reconstruct. No entry is an oversight.
     NoRecord(&'static str),
     /// Cannot appear in a drained terminal batch, for the stated reason.
     Unreachable(&'static str),
@@ -624,7 +681,7 @@ pub(super) fn discard_drop_release_for_dedicated_shape(
     }
 }
 
-/// The terminal-cycle policy for `cmd` — see [`TerminalCommandPolicy`].
+/// The terminal-cycle policy for `cmd`. See [`TerminalCommandPolicy`].
 ///
 /// Exhaustive by construction (no `_` arm): this is the AC4 audit of issue #952
 /// as a compile-time invariant rather than a comment that can rot.
@@ -639,14 +696,14 @@ pub fn terminal_command_policy(cmd: &WorkflowCommand) -> TerminalCommandPolicy {
         );
     }
     match cmd {
-        // ── Recorded as pre-terminal events, in command-emission order ──────
+        // Recorded as pre-terminal events, in command-emission order.
         WorkflowCommand::RecordMarker { .. }
         | WorkflowCommand::RecordSideEffect { .. }
         | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
         | WorkflowCommand::ArmTimer { .. }
         | WorkflowCommand::CancelTimer { .. } => TerminalCommandPolicy::PreTerminalEvent,
 
-        // ── Dispatched work abandoned by the failing cycle (issue #952) ─────
+        // Dispatched work abandoned by the failing cycle (issue #952).
         // Each is real work. Had the cycle suspended, other subsystems would
         // see it as a child execution row or a task-queue row. Recording them
         // keeps the audit trail honest about what the code did.
@@ -654,7 +711,7 @@ pub fn terminal_command_policy(cmd: &WorkflowCommand) -> TerminalCommandPolicy {
             TerminalCommandPolicy::AbandonedDispatch
         }
 
-        // ── Persisted outside `harvest_events` ──────────────────────────────
+        // Persisted outside `harvest_events`.
         WorkflowCommand::RecordUpdateResult { .. } => {
             TerminalCommandPolicy::SidePath("persist_update_result_commands")
         }
@@ -685,7 +742,7 @@ pub fn terminal_command_policy(cmd: &WorkflowCommand) -> TerminalCommandPolicy {
             TerminalCommandPolicy::SidePath("mutex::sweep_terminal_holder_and_wake")
         }
 
-        // ── Deliberately unrecorded ─────────────────────────────────────────
+        // Deliberately unrecorded.
         WorkflowCommand::WaitForActivity { .. } => TerminalCommandPolicy::NoRecord(
             "a re-park of an activity already recorded (and already running): its \
              ActivityScheduled is in history and its terminal will be appended by the \
@@ -727,7 +784,7 @@ pub fn terminal_command_policy(cmd: &WorkflowCommand) -> TerminalCommandPolicy {
              acquire granted nothing and enqueued nothing",
         ),
 
-        // ── Never present in a drained terminal batch ───────────────────────
+        // Never present in a drained terminal batch.
         WorkflowCommand::Complete { .. } | WorkflowCommand::Fail { .. } => {
             TerminalCommandPolicy::Unreachable(
                 "the context never pushes these: a workflow's return value reaches the \

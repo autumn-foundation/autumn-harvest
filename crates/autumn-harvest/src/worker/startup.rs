@@ -3,11 +3,11 @@
 use super::config::{DbPool, WorkerRuntimeConfig};
 use super::keeper::{KeeperFence, keeper_fence};
 
-/// Run one startup write for `shard` under its fence barrier (issue #1823).
+/// Runs one startup write for `shard` under its fence barrier (issue #1823).
 ///
 /// `None` means the write did not run, or stopped: the shard is held or
 /// fenced, or the barrier was lost. The caller then retries later, under the
-/// fence again. With no pin, the write runs as before.
+/// fence again. With no DR pin, the write runs without a fence.
 pub(super) async fn fenced_startup_write<T>(
     pool: &DbPool,
     shard: crate::types::ShardId,
@@ -20,8 +20,11 @@ pub(super) async fn fenced_startup_write<T>(
 }
 
 /// Whether a shutdown write must be skipped because this process lost write
-/// authority (issue #1823). Another region owns the rows now, and may reuse
-/// this worker id. The new region's orphan reclaim recovers the claims.
+/// authority (issue #1823).
+///
+/// Another region owns the rows now, and may reuse this worker id. The orphan
+/// reclaim of the new region recovers the claims. Logs a warning when it
+/// returns `true`. `what` names the write in that warning.
 pub(super) fn skip_fenced_shutdown_write(worker_id: &str, what: &str) -> bool {
     let fenced = crate::replication::FenceRegistry::is_fenced_out();
     if fenced {
@@ -34,7 +37,7 @@ pub(super) fn skip_fenced_shutdown_write(worker_id: &str, what: &str) -> bool {
     fenced
 }
 
-/// Run one shutdown write under the shard's live fence (issue #1823).
+/// Runs one shutdown write under the live fence of the shard (issue #1823).
 ///
 /// The fenced-out flag alone is not enough. The sampler stops with the
 /// worker, so a bump during shutdown never sets it. The guard holds the
@@ -65,10 +68,6 @@ pub(super) async fn fenced_shutdown_write<T>(
         .ok()
 }
 
-// ---------------------------------------------------------------------------
-// Tests (unit, no DB)
-// ---------------------------------------------------------------------------
-
 /// A physical shard pool this process has provisioned below what it needs.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PoolShortfall {
@@ -85,12 +84,12 @@ pub struct PoolShortfall {
 /// Which of this worker's shard pools cannot serve their own scanners *and* a
 /// peer's cross-shard read.
 ///
-/// Grouped by **physical** pool, not by logical shard, and that is the whole
-/// point. `ShardedDbPool::pool_for` hands back the same `DbPool` for every
-/// logical shard aliased onto one database. But `spawn_monitoring_tasks`
-/// spawns one timeout checker per logical *assignment*. So a colocated
-/// topology puts N scanners on one pool, each holding a connection for its
-/// whole pass. Counting per logical shard therefore under-counts demand by
+/// The result groups shards by **physical** pool, not by logical shard. That
+/// grouping is the purpose of this function. `ShardedDbPool::pool_for` hands
+/// back the same `DbPool` for every logical shard aliased onto one database.
+/// But `spawn_monitoring_tasks` spawns one timeout checker per logical
+/// *assignment*. So a colocated topology puts N scanners on one pool, each
+/// holding a connection for its whole pass. Counting per logical shard therefore under-counts demand by
 /// exactly the aliasing factor. Shards 0 and 1 sharing a pool at
 /// `max_size = 2` look fine twice over. But between them they can hold both
 /// connections. A third shard's checker is then unable to probe that database

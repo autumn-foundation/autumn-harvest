@@ -49,6 +49,21 @@ use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use std::collections::HashSet;
 
+/// Persists `outcome` on the connection of the caller, with no transaction
+/// of its own.
+///
+/// A completion or failure of an awaited child also wakes its parent. A
+/// detached child or a root run wakes no parent. A `Suspended` outcome goes to
+/// `handle_suspended_workflow`. A `ContinuedAsNew` outcome starts its
+/// successor, or redirects to a terminal failure.
+///
+/// Returns whether a workflow retry was scheduled, and the executions whose
+/// unfinished handlers the caller checks after the commit.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Dispatch`] for a `TaskFailed` outcome, which has no
+/// persistence path. Returns the error of the persist function that runs.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) async fn persist_workflow_outcome(
     conn: &mut AsyncPgConnection,
@@ -69,7 +84,7 @@ pub(super) async fn persist_workflow_outcome(
     // `SuspendedWorkflowContext`. Empty for every non-suspension outcome and
     // for a pure suspension.
     resolved_inline_external: ResolvedExternalIds,
-    // issue #1197, item 1: threaded straight through to whichever leaf
+    // Issue #1197, item 1: threaded straight through to whichever leaf
     // persist function below actually runs. The CALLER emits them only after
     // its own outermost transaction commits. See
     // `persist_workflow_completion`'s identical parameter doc for why this
@@ -239,14 +254,15 @@ pub(super) async fn persist_workflow_outcome(
         (WorkflowOutcome::Suspended { commands }, _) => {
             // Issue #1034: one arm-level self-wake when a same-shard external op
             // resolved INLINE this cycle. `persist_external_signal_inline` records
-            // such ops in `resolved_inline_external`. This replaces the timer-only
-            // special case in `persist_started_timer` (#678). The `!is_empty()` gate
+            // such ops in `resolved_inline_external`. It covers the timer shape of
+            // #678 too. The `!is_empty()` gate
             // means a pure suspension / outbox-routed / already-observed cycle never
             // false-wakes. Every re-pend-eligible park shape below is covered
             // (RUNNING-park, or `mixed_signal_suspension`-stamped for the timer
             // shape), so one wake re-pends the task via the primary re-pend query.
-            // Inside the enclosing persist txn → park + re-pend commit atomically,
-            // NOTIFY defers to the outer commit; no crash window. The changelog
+            // The wake runs inside the enclosing persist transaction. So the park
+            // and the re-pend commit atomically, and the NOTIFY waits for the
+            // outer commit. No crash window opens. The changelog
             // fragment docs/changelog.d/pr-1034-inline-external-nontimer-wake.md
             // gives the full scope and the one known limitation: it does not cover
             // the #768 armed cancellable-timer `await_fire` remainder.
@@ -287,8 +303,8 @@ pub(super) async fn persist_workflow_outcome(
             let workflow_name = execution.workflow_name.clone();
             // Issue #1409: use the pre-resolved verdict when the caller
             // already needed one, so the abandoned-dispatch decision and
-            // this write agree. Resolve fresh otherwise -- this arm's own
-            // only caller, `persist_terminal_outcome_commands`.
+            // this write agree. Resolve fresh otherwise. The plain persist
+            // path of `process_workflow_task` passes `None`.
             let verdict = match continue_as_new_verdict {
                 Some(verdict) => verdict,
                 None => {
@@ -322,16 +338,18 @@ pub(super) async fn persist_workflow_outcome(
     }
 }
 
-/// This cycle's terminal-metrics facts, captured in
-/// [`process_workflow_task`] before its outcome moves into the persist
-/// transaction. They are emitted only from that transaction's `Persisted` arm
-/// (issue #1184). See `emit_pending_workflow_metrics`'s doc comment for why.
+/// This cycle's terminal-metrics facts, captured in [`process_workflow_task`]
+/// before its outcome moves into the persist transaction. They are emitted
+/// only from that transaction's `Persisted` arm (issue #1184). See
+/// `emit_pending_workflow_metrics`'s doc comment for why.
+///
+/// [`process_workflow_task`]: super::workflow_task::process_workflow_task
 pub(super) struct PendingWorkflowMetrics {
     pub(super) status: WorkflowStatus,
     pub(super) is_canary: bool,
     pub(super) canary_shard: u16,
-    /// `Some` only when this cycle is neither a canary nor `Suspended` --
-    /// mirrors the original `!is_canary` / `!matches!(Suspended)` gates.
+    /// `Some` only when this cycle is neither a canary nor `Suspended`. It
+    /// matches the `!is_canary` / `!matches!(Suspended)` gates.
     pub(super) history_size: Option<u64>,
     pub(super) is_continued_as_new: bool,
     pub(super) terminal: TerminalMetricsKind,
@@ -362,15 +380,15 @@ pub(super) enum TerminalMetricsKind {
 }
 
 /// Emit the `harvest.workflow.*`/`harvest.canary.*` terminal metrics
-/// [`process_workflow_task`] computed for this cycle, from `pending`.
+/// that `process_workflow_task` computed for this cycle, from `pending`.
 ///
-/// Issue #1184: these calls used to run BEFORE the persist transaction. Two
-/// things inside that transaction can discard the decision. One is a
-/// claim-ambiguity rollback (this issue's own guards, or #1182's
+/// Issue #1184: these calls must not run BEFORE the persist transaction
+/// commits. Two things inside that transaction can discard the decision. One
+/// is a claim-ambiguity rollback (this issue's own guards, or #1182's
 /// `SuspendedClaimAmbiguous`). The other is an operator pause caught by
-/// `check_paused_and_park`. Either way the metrics still counted a decision
-/// that was never durably persisted. The eventual real attempt then counts it
-/// again. A canary could even report SUCCESS for a discarded decision.
+/// `check_paused_and_park`. Either way an early emit counts a decision that
+/// never became durable. The eventual real attempt then counts it again. A
+/// canary could even report SUCCESS for a discarded decision.
 /// Callers must call this ONLY after the persist transaction has actually
 /// committed (the `Persisted` arm), never speculatively. This mirrors the
 /// discipline that issue #684 already established for
@@ -491,7 +509,7 @@ pub(super) fn emit_pending_workflow_metrics(
 }
 
 /// Outcome of the pause-guarded persistence transaction in
-/// [`process_workflow_task`].
+/// [`process_workflow_task`](super::workflow_task::process_workflow_task).
 pub(super) enum WorkflowPersistFlow {
     /// The execution was observed `PAUSED` under the row lock. The task was
     /// re-parked inside the same transaction, and the pending decision was
@@ -624,6 +642,16 @@ pub(super) enum TerminalSeal<'a> {
 /// `FOR UPDATE` pause guard, in a single transaction (issue #383). Schedule
 /// counters are deferred to the caller via [`run_deferred_schedule_counter`]
 /// and run only after that outer transaction commits.
+///
+/// Returns whether a workflow retry was scheduled, the executions whose
+/// unfinished handlers the caller checks, and the race-loser trigger starts.
+/// The caller spawns those starts only after its transaction commits.
+///
+/// # Errors
+///
+/// Returns the error of the first write that fails, and
+/// [`HarvestError::Database`] when the next event id would overflow. The
+/// caller rolls the whole transaction back.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) async fn persist_terminal_outcome_commands(
     conn: &mut AsyncPgConnection,
@@ -636,7 +664,7 @@ pub(super) async fn persist_terminal_outcome_commands(
     // abandoned-dispatch record can never duplicate one.
     recorded_dispatches: &RecordedDispatchIds,
     execute_span: &tracing::Span,
-    // issue #1197, item 1: threaded straight through to
+    // Issue #1197, item 1: threaded straight through to
     // `persist_workflow_outcome` — see its identical parameter doc.
     pending_cancel_metrics: &mut Vec<crate::execution::StartCancelledRun>,
     // Issue #1161: threaded straight through to `persist_workflow_outcome` —
@@ -704,10 +732,9 @@ pub(super) async fn persist_terminal_outcome_commands(
     // deciding whether to record this cycle's abandoned dispatches below —
     // see `resolve_continue_as_new_verdict_for_outcome`'s doc.
     //
-    // This now runs BEFORE `apply_race_loser_cancellations` and
-    // `create_detached_child_executions` further down, whereas the
-    // pre-#1409 shape ran this check only at the very end, after both. That
-    // is safe: neither can create a competing occupant of the
+    // This runs BEFORE `apply_race_loser_cancellations` and
+    // `create_detached_child_executions` further down. That order is safe:
+    // neither can create a competing occupant of the
     // `(target_type, execution.workflow_id)` slot `resolve_successor_slot`
     // locks on. A race-loser cancellation appends terminal events to
     // ALREADY-existing rows; it never inserts a fresh
@@ -733,7 +760,7 @@ pub(super) async fn persist_terminal_outcome_commands(
     // `ScheduleActivity` and lies about what the code did. Scoped to
     // `Failed`, or, issue #1409, a `ContinuedAsNew` redirected to one above.
     // See `AbandonedDispatchPlan::disabled` for why a genuinely completed or
-    // continued cycle keeps its pre-#952 behaviour exactly.
+    // continued cycle records no abandoned dispatch.
     let abandoned_dispatches = if records_abandoned_dispatches(&outcome) || will_redirect_to_failure
     {
         AbandonedDispatchPlan::resolve(conn, pending_cmds, recorded_dispatches.clone()).await?
@@ -850,6 +877,8 @@ pub(super) async fn persist_terminal_outcome_commands(
     Ok((retry_scheduled, deferred_checks, race_deferred_triggers))
 }
 
+/// The number of `UpdateCompleted` or `UpdateFailed` events that `commands`
+/// append: one per `RecordUpdateResult`.
 pub(super) fn pending_update_result_event_count(commands: &[WorkflowCommand]) -> u64 {
     u64::try_from(
         commands
@@ -860,6 +889,11 @@ pub(super) fn pending_update_result_event_count(commands: &[WorkflowCommand]) ->
     .unwrap_or(u64::MAX)
 }
 
+/// The history size that a terminal batch reaches, for the `history_size`
+/// gauge.
+///
+/// It adds the update results, the abandoned-dispatch records and the
+/// terminal event itself to `next_event_id`.
 pub(super) fn terminal_history_event_count(
     next_event_id: i32,
     pending_cmds: &[WorkflowCommand],
@@ -884,6 +918,12 @@ pub(super) fn terminal_history_event_count(
         .saturating_add(1)
 }
 
+/// Upper bound on the bookkeeping events that `commands` append before a
+/// suspension, for the history hard-cap preflight.
+///
+/// It counts markers, side effects, detached children, race-loser
+/// cancellations and timer lifecycle events. It needs no database read, so
+/// it can overcount but never undercounts.
 pub(super) fn pre_suspension_event_count(commands: &[WorkflowCommand]) -> u64 {
     let simple_events = commands
         .iter()
@@ -966,6 +1006,8 @@ pub(super) fn timer_lifecycle_event_count(commands: &[WorkflowCommand]) -> usize
         .count()
 }
 
+/// The detached children in `commands` whose parent-close policy appends a
+/// cascade event when this run closes.
 fn pending_detached_parent_close_cascade_event_count(commands: &[WorkflowCommand]) -> u64 {
     u64::try_from(
         commands
@@ -985,6 +1027,12 @@ fn pending_detached_parent_close_cascade_event_count(commands: &[WorkflowCommand
     .unwrap_or(u64::MAX)
 }
 
+/// The parent-close cascade events that a terminal decision of `exec_id`
+/// appends: those of its stored children plus those of `pending_cmds`.
+///
+/// # Errors
+///
+/// Returns a database error when the read of the stored children fails.
 pub(super) async fn terminal_parent_close_cascade_event_count(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -998,6 +1046,8 @@ pub(super) async fn terminal_parent_close_cascade_event_count(
     )
 }
 
+/// The number of `children` with no execution row yet. Each one appends a
+/// `ChildWorkflowStarted`.
 async fn new_child_workflow_event_count(
     conn: &mut AsyncPgConnection,
     children: &[StartedChildWorkflowCommand],
@@ -1023,6 +1073,17 @@ async fn new_child_workflow_event_count(
     Ok(requested.saturating_sub(existing))
 }
 
+/// Predicts the events that a `Suspended` outcome with `commands` appends,
+/// for the history hard-cap preflight.
+///
+/// Each suspension shape is checked in the order of the dispatch chain. A row
+/// that already exists appends nothing, so the timer and child arms read the
+/// database. With no `workflow_exec_id`, every timer counts as new. A shape
+/// that no arm matches counts its update results plus one.
+///
+/// # Errors
+///
+/// Returns a database error when a timer, child or external-task read fails.
 pub(super) async fn suspended_command_event_count(
     conn: &mut AsyncPgConnection,
     workflow_exec_id: Option<uuid::Uuid>,
@@ -1116,16 +1177,16 @@ pub(super) async fn suspended_command_event_count(
     // claims events that this decision will not append. It does so on every
     // cycle for the life of the park, not once. Every sibling arm already pays
     // for this resolution, because over-counting a hard cap is not a safe
-    // direction to be wrong in. This arm was the only one that did not.
+    // direction to be wrong in.
     //
-    // Honest note on evidence: this is a consistency fix, not one backed by a
-    // reproducing test. The magnitude of the over-count is bounded by roughly
-    // the real history size, because each re-emitted branch also has a recorded
-    // dispatch event behind it. So a cap that the true history stays under is
+    // No reproducing test backs this rule. It is a consistency rule. The
+    // magnitude of the over-count is bounded by roughly the real history size,
+    // because each re-emitted branch also has a recorded dispatch event behind
+    // it. So a cap that the true history stays under is
     // one that the inflated count generally also stays under. No
     // cleanly-constructible `event_hard_cap` value separates the two for the
-    // shapes reachable today. The fix stands on correctness and on matching the
-    // sibling arms.
+    // shapes reachable today. The rule stands on correctness and on matching
+    // the sibling arms.
     if let Some(mixed) = extract_mixed_suspension_batch(commands) {
         // A fresh `ScheduleActivity` always appends its `ActivityScheduled`.
         let mut branch_events = u64::try_from(mixed.scheduled_activities.len()).unwrap_or(u64::MAX);

@@ -20,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Append `ActivityTimedOut { ScheduleToStart }` and fail a session-acquire
 /// task whose `SessionOptions::acquisition_timeout` has elapsed (issue
-/// #606). Mirrors [`record_schedule_to_close_activity_timeout`]'s shape.
+/// #606). Mirrors the shape of
+/// `activity_timeout::record_schedule_to_close_activity_timeout`.
 /// Reaches `WorkflowContext::create_session`'s existing
 /// `HarvestError::Timeout { timeout_type: ScheduleToStart, .. }` mapping
 /// arm, surfacing `HarvestError::SessionAcquireTimeout` to the workflow.
@@ -89,7 +90,8 @@ fn session_id_of_input(
 }
 
 /// Handle the internal session-acquire activity (issue #606) -- see the
-/// interception in [`process_activity_task`].
+/// interception in
+/// [`process_activity_task`](super::activity_task::process_activity_task).
 ///
 /// On winning the in-process slot race, it writes a `harvest_sessions` `ACTIVE`
 /// row. It completes the task with the host worker id as output, which
@@ -98,15 +100,21 @@ fn session_id_of_input(
 /// sessions are disabled), it reschedules the task with a randomized backoff. A
 /// different worker with a free slot can then claim it, and no retry attempt is
 /// consumed.
-// Issue #1243: the codec registry pushed this one past the pedantic argument
-// limit. Bundling the existing parameters into a struct is a wider refactor
-// than routing codecs warrants. This file already carries this allow on
-// thirteen siblings.
+///
+/// Returns `Ok(Some(_))` with the claim write of the completion. Returns
+/// `Ok(None)` when the task is deferred, failed or timed out instead.
+///
+/// # Errors
+///
+/// Returns an error when no pool connection is free, or when a write fails.
+/// An input that is not a session id fails the task and the run, then
+/// returns [`HarvestError::Config`]. A failed record of the session returns
+/// its error. A transient one first settles the slot from the stored row.
+/// Another one first fails the task and the run.
+// Issue #1243: the codec registry pushed this function past the pedantic
+// argument and line limits. Bundling the existing parameters into a struct is
+// a wider refactor than routing codecs warrants.
 #[allow(clippy::too_many_arguments)]
-// Issue #1243: the codec registry pushed this one past the pedantic limit.
-// Bundling the existing parameters into a struct is a wider refactor than
-// routing codecs warrants. This file already carries this allow on more than a
-// dozen siblings.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn handle_session_acquire(
     pool: &DbPool,
@@ -161,7 +169,7 @@ pub(super) async fn handle_session_acquire(
     // workers with the default `max_concurrent_sessions = 0`.
     let eligible_since = task.created_at.unwrap_or(task.scheduled_at);
     let acquisition_timeout_exceeded = task.schedule_to_start.is_some_and(|budget| {
-        // A due time past the jiff range is never reached, as under chrono.
+        // A due time past the jiff range is never reached.
         eligible_since
             .checked_add(budget)
             .is_ok_and(|due| jiff::Timestamp::now() >= due)
@@ -350,6 +358,18 @@ const SESSION_DROP_RELEASE_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// still `PENDING` or `RUNNING`. If one exists, the release goes back to the
 /// queue for [`SESSION_DROP_RELEASE_RETRY_DELAY`] and the session keeps its
 /// slot (issue #2193). It returns `Ok(None)`, as any deferral does.
+///
+/// A drop release is best-effort. A permanent error fails its task only and
+/// returns `Ok(None)`, so a failed cleanup cannot fail a healthy run.
+///
+/// # Errors
+///
+/// Returns an error when no pool connection is free, when a write fails, or
+/// when a transient database error stops the release. The dispatch error path then releases
+/// the claim for a retry. For a release that `complete()` awaits, an input
+/// that is not a session id fails the task and the run, then returns
+/// [`HarvestError::Config`]. A permanent failure of the session write fails
+/// the task and the run, then returns its error.
 pub(super) async fn handle_session_release(
     pool: &DbPool,
     task: &TaskQueueItem,
@@ -561,6 +581,8 @@ struct SlotActivity {
 /// in one process keep separate entries.
 type SlotKey = (usize, crate::types::SessionId);
 
+/// The acquires and re-checks in progress, per slot of each worker in the
+/// process.
 static SESSION_SLOT_ACTIVITY: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<SlotKey, SlotActivity>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -662,6 +684,7 @@ impl Drop for SessionAcquireHold {
 pub(super) struct RecheckedSessionSlot(SlotKey);
 
 impl RecheckedSessionSlot {
+    /// Marks the slot of `session_id` in `registry` as in re-check.
     pub(super) fn mark(
         registry: &crate::sessions::SessionSlotRegistry,
         session_id: crate::types::SessionId,
@@ -678,9 +701,6 @@ impl Drop for RecheckedSessionSlot {
     }
 }
 
-/// One round of [`settle_session_slot_after_transient_error`]: up to
-/// `FINALIZE_ACQUIRE_ATTEMPTS` reads, one pool bound apart. Returns whether a
-/// read succeeded and the slot is settled.
 /// Read the host and state of `row`'s session once no insert of it runs
 /// (issue #1788).
 ///
@@ -735,6 +755,9 @@ async fn read_session_after_inserts(
         .map_err(crate::error::database_error)
 }
 
+/// One round of [`settle_session_slot_after_transient_error`]: up to
+/// `FINALIZE_ACQUIRE_ATTEMPTS` reads, one pool bound apart. Returns whether a
+/// read succeeded and the slot is settled.
 async fn settle_session_slot_once(
     pool: &DbPool,
     registry: &crate::sessions::SessionSlotRegistry,

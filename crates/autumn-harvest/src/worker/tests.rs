@@ -678,11 +678,7 @@ use crate::types::ParentClosePolicy;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-// slot_occupancy (issue #531) moved to crate::slot_tuner; its unit tests
-// now live in slot_tuner.rs's test module alongside the tuner logic that
-// consumes it.
-
-// ── Operator early-warning for workflow history bloat (issue #704) ───────
+// Operator early-warning for workflow history bloat (issue #704)
 
 #[test]
 fn history_bytes_breach_fires_at_and_above_the_cap() {
@@ -798,11 +794,10 @@ fn history_bloat_threshold_crossed_negative_fraction_is_also_disabled() {
 
 #[test]
 fn history_bloat_threshold_crossed_fraction_one_still_leaves_one_event_of_room_below_the_cap() {
-    // PR #1139 review (Nth round): a raw `ceil(cap * fraction)` of
-    // `1.0` used to require reaching the FULL cap (threshold == cap
-    // exactly, zero warning room). The threshold is now always clamped
-    // to `cap - 1`, so even a fraction of `1.0` still leaves the
-    // promised one-event window before the hard cap fires.
+    // Issue #704 (PR #1139): a raw `ceil(cap * fraction)` of `1.0`
+    // requires the FULL cap (threshold == cap exactly, zero warning room).
+    // The threshold clamps to `cap - 1`, so even a fraction of `1.0`
+    // leaves the promised one-event window before the hard cap fires.
     assert!(!history_bloat_threshold_crossed(98, 100, 1.0, false));
     assert!(history_bloat_threshold_crossed(99, 100, 1.0, false));
     assert!(history_bloat_threshold_crossed(100, 100, 1.0, false));
@@ -810,21 +805,21 @@ fn history_bloat_threshold_crossed_fraction_one_still_leaves_one_event_of_room_b
 
 #[test]
 fn history_bloat_threshold_crossed_small_cap_at_the_builder_ceiling_still_leaves_room() {
-    // The concrete regression this clamp fixes. At the PUBLIC builder
+    // The concrete regression the clamp fixes. At the PUBLIC builder
     // ceiling (`MAX_HISTORY_BLOAT_WARN_FRACTION` = 0.999), a cap below
-    // 1000 collapsed the threshold onto the cap itself. For cap=100:
-    // `ceil(100 * 0.999) = ceil(99.9) = 100 == cap`. The soft warning
-    // then fired on the EXACT SAME decision cycle as the hard cap, with
-    // zero intervention window. The threshold must now be strictly below
-    // `cap`, however small `cap` is.
+    // 1000 collapses an unclamped threshold onto the cap itself. For
+    // cap=100: `ceil(100 * 0.999) = ceil(99.9) = 100 == cap`. The soft
+    // warning then fires on the EXACT SAME decision cycle as the hard cap,
+    // with zero intervention window. The threshold must stay strictly
+    // below `cap`, however small `cap` is.
     let fraction = crate::context::MAX_HISTORY_BLOAT_WARN_FRACTION;
     assert!(!history_bloat_threshold_crossed(98, 100, fraction, false));
     assert!(history_bloat_threshold_crossed(99, 100, fraction, false));
     assert!(history_bloat_threshold_crossed(100, 100, fraction, false));
 
-    // A pathologically small cap (10) at the same ceiling: `ceil(10 *
-    // 0.999) = ceil(9.99) = 10 == cap` before the fix; must still stay
-    // below `cap` after it.
+    // A pathologically small cap (10) at the same ceiling. Unclamped,
+    // `ceil(10 * 0.999) = ceil(9.99) = 10 == cap`. The clamp keeps the
+    // threshold below `cap`.
     assert!(!history_bloat_threshold_crossed(8, 10, fraction, false));
     assert!(history_bloat_threshold_crossed(9, 10, fraction, false));
     assert!(history_bloat_threshold_crossed(10, 10, fraction, false));
@@ -832,7 +827,7 @@ fn history_bloat_threshold_crossed_small_cap_at_the_builder_ceiling_still_leaves
 
 #[test]
 fn history_bloat_threshold_crossed_rounds_a_non_integral_product_up_not_down() {
-    // PR #1139 review: cap=10, fraction=0.75 -> the exact product is
+    // Issue #704 (PR #1139): cap=10, fraction=0.75 -> the exact product is
     // 7.5, non-integral. A truncating cast would floor to 7 and fire at
     // 70% of the cap. The correct threshold is the smallest integer >=
     // 7.5, i.e. 8 (80%). That is the first count that meets or exceeds
@@ -867,7 +862,7 @@ fn history_bloat_threshold_crossed_zero_cap_fires_immediately_when_enabled() {
     assert!(history_bloat_threshold_crossed(1, 0, 0.75, false));
 }
 
-// ── Bounded retry decision (issue #704, PR #1139 review) ─────────────────
+// Bounded retry decision (issue #704, PR #1139)
 // `resolve_retry_attempts` is pure and DB-free. These tests exercise the
 // semantic that the hand-rolled lazy loop in
 // `count_history_events_with_retries` mirrors. They need no Postgres
@@ -902,7 +897,7 @@ fn resolve_retry_attempts_a_single_failure_surfaces_it() {
     assert_eq!(resolve_retry_attempts(attempts), Err("boom"));
 }
 
-// ── Active-workflow population gauge (issue #770) ────────────────────────
+// Active-workflow population gauge (issue #770)
 
 #[test]
 fn active_workflow_state_maps_only_active_db_states() {
@@ -1103,7 +1098,7 @@ fn merge_active_shard_counts_sums_same_key_across_shards() {
     assert_eq!(merged, expected);
 }
 
-// ── WASM effective start-to-close resolution (issue #965, AC1) ───────────
+// WASM effective start-to-close resolution (issue #965, AC1)
 //
 // Proves the WASM dispatch seam honors a per-task `start_to_close` override
 // (DAG / race calls) exactly like native dispatch. It falls back to the
@@ -1150,7 +1145,7 @@ fn wasm_effective_deadline_falls_back_to_default() {
     assert_eq!(wasm_effective_deadline(None, None), None);
 }
 
-// ── Adaptive overdue sampler interval (issue #696) ─────────
+// Adaptive overdue sampler interval (issue #696)
 
 #[test]
 fn overdue_interval_no_active_cadence_uses_ceiling() {
@@ -1208,7 +1203,7 @@ fn overdue_interval_large_poll_interval_never_inverts_clamp() {
     );
 }
 
-// ── Disappeared gauge-label cleanup (issue #696) ─────────
+// Disappeared gauge-label cleanup (issue #696)
 
 fn key(kind: &str, name: &str) -> ScheduleGaugeKey {
     (kind.to_string(), name.to_string())
@@ -1290,23 +1285,22 @@ fn sized_pool(max_size: usize) -> DbPool {
         .expect("pool builds without connecting")
 }
 
-// ── Issue #1428: metrics-disabled samplers must never touch the pool ────
+// Metrics-disabled samplers never touch the pool (issue #1428)
 //
 // Four samplers issued their SQL with no `metrics.is_enabled()` guard.
 // Their six siblings all check it first (`spawn_queue_depth_sampler`
-// above sets the pattern).
+// sets the pattern).
 //
 // One exception: `spawn_concurrency_sampler`'s guard also stays open
-// for a DEBUG subscriber. PR #1468 review found this gap.
-// Its own touch count depends on the ambient tracing level too, not on
-// `is_enabled()` alone. The tests below cover both halves separately.
+// for a DEBUG subscriber (PR #1468). Its own touch count depends on the
+// ambient tracing level too, not on `is_enabled()` alone. The tests below
+// cover both halves separately.
 //
-// Evidence: a first version of this harness counted pool touches via
-// a `tracing::debug!` message each sampler's failure branch emits. PR
-// #1468 review found that vacuous. Filtering the
-// subscriber to INFO, to model "no DEBUG subscriber," also suppresses
-// the DEBUG event the counter relied on. The count then reads zero
-// whether or not the guard actually works. `AcceptCountingListener`
+// Do not count pool touches through a `tracing::debug!` message of each
+// sampler's failure branch. That count is vacuous (PR #1468). Filtering
+// the subscriber to INFO, to model "no DEBUG subscriber," also suppresses
+// the DEBUG event the counter relies on. The count then reads zero
+// whether or not the guard works. `AcceptCountingListener`
 // below counts real TCP `accept()`s on a loopback listener instead. No
 // tracing level can silence that channel. "Zero touches" then only
 // holds when the guard genuinely never reaches `pool.get()`.
@@ -1338,6 +1332,11 @@ impl AcceptCountingListener {
     }
 }
 
+/// Binds an ephemeral loopback port and returns a one-connection pool aimed
+/// at it.
+///
+/// A background task accepts and drops every connection and counts it, so
+/// [`AcceptCountingListener`] reports how often the pool tried to connect.
 async fn accept_counting_pool() -> AcceptCountingListener {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1499,7 +1498,7 @@ async fn zz_capture_metrics_sampler_guard_pool_touch_evidence() {
 /// (`spawn_queue_depth_sampler` and friends). It counts real accepted
 /// connections (`AcceptCountingListener`), not a tracing event. A
 /// subscriber filtered to hide the count cannot pass this test
-/// vacuously. PR #1468 review found that gap.
+/// vacuously (PR #1468).
 #[tokio::test(start_paused = true)]
 async fn metrics_disabled_samplers_never_touch_the_pool() {
     let interval = Duration::from_millis(50);
@@ -1523,10 +1522,9 @@ async fn metrics_disabled_samplers_never_touch_the_pool() {
     );
 }
 
-/// PR #1468 review found a gap: a blanket
-/// `is_enabled()`-only guard on `spawn_concurrency_sampler` would
-/// silence its documented saturation trace. That happens for a
-/// deployment that runs with DEBUG tracing but no metrics recorder.
+/// A blanket `is_enabled()`-only guard on `spawn_concurrency_sampler`
+/// silences its documented saturation trace (PR #1468). That happens for
+/// a deployment that runs with DEBUG tracing but no metrics recorder.
 /// Pins the fix: with metrics disabled but DEBUG enabled, the sampler
 /// still reaches `pool.get()`. Its three siblings keep no such tracing
 /// exception.
@@ -1575,7 +1573,7 @@ async fn concurrency_sampler_stays_active_for_its_saturation_trace_under_debug_t
     );
 }
 
-// ── Issue #2668: the database gauge samplers use their own interval ───
+// The database gauge samplers use their own interval (issue #2668)
 //
 // Each gauge sampler reads the database on every worker. On
 // `poll_interval` the two population samplers used 77% of the buffers at
@@ -1831,6 +1829,11 @@ fn an_aliased_pool_sized_for_its_scanners_is_not_flagged() {
     assert_eq!(under_provisioned_shard_pools(&targets), Vec::new());
 }
 
+/// A valid runtime config with every field set by hand: one `default`
+/// queue, shard 0, no sharded pool and no slot tuner.
+///
+/// The literal has no `..` rest, so a new `WorkerRuntimeConfig` field
+/// fails to compile here until a test picks a value for it.
 fn default_runtime_config() -> WorkerRuntimeConfig {
     WorkerRuntimeConfig {
         dr: crate::replication::DrConfig::default(),
@@ -2000,7 +2003,7 @@ fn runtime_config_validate_rejects_zero_max_slots() {
     let mut cfg = default_runtime_config();
     cfg.slot_tuner = Some(crate::slot_tuner::SlotTunerConfig::new(0, 0));
     // max_slots == 0 makes the dispatch semaphore permanently empty. So
-    // it is a hard startup error, not a warning (issue #548 review). A
+    // it is a hard startup error, not a warning (issue #548). A
     // worker that can never dispatch a task must never look healthy.
     let err = cfg.validate().unwrap_err();
     assert!(err.to_string().contains("max_slots is 0"));
@@ -2035,13 +2038,13 @@ fn runtime_config_validate_rejects_zero_min_slots() {
     cfg.slot_tuner = Some(crate::slot_tuner::SlotTunerConfig::new(0, 10));
     // min_slots == 0 lets the tuner shrink to 0 slots under pool
     // pressure and stay stuck there. No task can then dispatch to give
-    // the permit-wait signal that a grow decision requires (issue #548
-    // review). Hard error, matching max_slots == 0.
+    // the permit-wait signal that a grow decision requires (issue
+    // #548). Hard error, matching max_slots == 0.
     let err = cfg.validate().unwrap_err();
     assert!(err.to_string().contains("min_slots is 0"));
 }
 
-// ── Workflow-task timeout tests (issue #494) ──────────────────────────
+// Workflow-task timeout tests (issue #494)
 
 #[test]
 fn runtime_config_workflow_task_timeout_propagated() {
@@ -2058,7 +2061,7 @@ fn runtime_config_workflow_task_timeout_zero_disables() {
     assert!(cfg.workflow_task_timeout.is_zero());
 }
 
-// ── current_details empty-string-clears tests (issue #593) ────────────
+// current_details empty-string-clears tests (issue #593)
 //
 // `latest_current_details_update` is the pure decision function behind
 // `persist_current_details_from_commands`: it scans a command list for
@@ -2184,8 +2187,7 @@ fn latest_current_details_update_ignores_other_command_types() {
     );
 }
 
-// ── Truncated-to-empty vs. explicit clear (post-review hardening,
-//    issue #593 / PR #894) ────────────────────────────────────────────
+// Truncated-to-empty vs. explicit clear (issue #593, PR #894)
 //
 // A non-empty status can truncate down to an empty `value` when
 // `current_details_cap` is 0 (or smaller than the input's first UTF-8
@@ -2208,7 +2210,7 @@ fn latest_current_details_update_truncated_to_empty_without_explicit_clear_is_no
     );
 }
 
-// ── Durable workflow logs (issue #790) ────────────────────────────
+// Durable workflow logs (issue #790)
 
 #[test]
 fn collect_log_lines_preserves_emission_order_and_levels() {
@@ -2267,10 +2269,11 @@ fn collect_log_lines_saturates_rather_than_colliding_with_the_truncation_marker(
 
 #[test]
 fn record_log_is_pure_bookkeeping_for_every_worker_classifier() {
-    // The 11 non-compile-enforced classifiers in this file fail SILENTLY at
-    // runtime if a new bookkeeping command is missed (a stalled workflow,
-    // not a build break). These are the highest-blast-radius ones: assert
-    // RecordLog is treated exactly like the SetCurrentDetails precedent.
+    // Some worker classifiers are not compile-enforced. A missed new
+    // bookkeeping command fails them SILENTLY at runtime: a stalled
+    // workflow, not a build break. These are the highest-blast-radius
+    // ones: assert RecordLog is treated exactly like the SetCurrentDetails
+    // precedent.
     let log = || WorkflowCommand::RecordLog {
         seq: 1,
         level: crate::context::WorkflowLogLevel::Info,
@@ -2637,7 +2640,7 @@ async fn healthy_dispatch_proceeds_while_slot_is_timed_out() {
     );
 }
 
-// ── merge_wake_events (issue #476 review) ─────────────────────────────
+// merge_wake_events (issue #476)
 
 /// The workflow simulation orders an ingest with its own model (issue
 /// #2033). This differential test ties that model to the worker.
@@ -2906,7 +2909,6 @@ fn worker_config_from_builder() {
         runtime_cfg.unknown_target_grace_window,
         Duration::from_secs(5)
     );
-    // worker_id should be a valid UUID
     assert!(uuid::Uuid::parse_str(&runtime_cfg.worker_id).is_ok());
 }
 
@@ -3250,7 +3252,7 @@ fn handler_registry_indexes_by_name() {
     assert!(!registry.workflows.contains_key("nonexistent"));
 }
 
-// ── Worker sessions (issue #606) ────────────────────────────────────────
+// Worker sessions (issue #606)
 
 #[test]
 fn handler_registry_always_registers_reserved_session_activities() {
@@ -4002,6 +4004,7 @@ async fn a_quarantine_without_a_connection_reports_failure() {
     );
 }
 
+/// Counts each `record_activity_panic` call.
 #[derive(Default)]
 struct PanicSink(std::sync::Mutex<u32>);
 
@@ -4137,6 +4140,7 @@ fn an_upload_turns_off_result_write_repeats() {
     assert!(!repeats_result_write(1, true));
 }
 
+/// Records the site of each `record_db_pool_acquire_timeout` call.
 #[derive(Default)]
 struct AcquireTimeoutSink(std::sync::Mutex<Vec<String>>);
 
@@ -4840,7 +4844,7 @@ fn should_requeue_signal_wait_rejects_marker_only() {
     assert!(!should_requeue_signal_wait(&commands));
 }
 
-// ── resolved_external_ids (issue #678) ──────────────────────────────────
+// resolved_external_ids (issue #678)
 //
 // Pure, no-DB scan of the external-op terminals a decision cycle appended
 // INLINE (in `new_events`). The mixed timer + external arm feeds the result
@@ -4984,7 +4988,7 @@ fn resolved_external_ids_counts_await_terminals() {
     );
 }
 
-// ── inline-vs-outbox await terminal de-duplication (issue #757 review, P1) ──
+// Inline-vs-outbox await terminal de-duplication (issue #757)
 
 #[test]
 fn existing_external_await_terminal_finds_recorded_resolved() {
@@ -5063,7 +5067,7 @@ fn existing_external_await_terminal_ignores_other_ids_and_bare_request() {
     );
 }
 
-// ── cancellable-timer event interleaving (issue #768, FINDING 1) ────────
+// Cancellable-timer event interleaving (issue #768)
 
 /// Issue #768: a fresh `ArmTimer { for_await: false }`
 /// (from `start_timer`/`reset`) emits a `TimerStarted` event for positional
@@ -5651,7 +5655,7 @@ fn build_suspension_events_interleaves_reset_cancel_then_arm_in_position() {
     );
 }
 
-// ── ctx.race() bookkeeping ignore-lists (issue #600) ────────────────────
+// ctx.race() bookkeeping ignore-lists (issue #600)
 
 #[test]
 fn only_bookkeeping_commands_accepts_race_winner_plus_cancel_losers() {
@@ -5759,7 +5763,7 @@ fn workflow_command_name_covers_cancel_race_losers() {
     assert_eq!(workflow_command_name(&cmd), "CancelRaceLosers");
 }
 
-// ── extract_child_timeout_race (issue #779) ──────────────────────────────
+// extract_child_timeout_race (issue #779)
 
 /// Build the canonical child-timeout suspension batch: exactly one
 /// `StartChildWorkflow` followed by exactly one `StartTimer` — the shape
@@ -5940,7 +5944,7 @@ fn extract_child_timeout_race_requires_reserved_timer_prefix() {
     );
 }
 
-// ── the savepoint of the suspension persist ─────────────────────────────
+// The savepoint of the suspension persist
 
 #[test]
 fn a_plain_fan_out_needs_no_savepoint() {
@@ -6006,7 +6010,7 @@ fn only_the_aborted_transaction_reply_counts_as_aborted() {
     )));
 }
 
-// ── extract_mixed_suspension_batch (issue #950) ──────────────────────────
+// extract_mixed_suspension_batch (issue #950)
 
 fn mixed_schedule_activity(name: &str) -> WorkflowCommand {
     WorkflowCommand::ScheduleActivity {
@@ -6604,9 +6608,9 @@ fn local_activity_beside_an_awaited_cancellable_timer_is_rejected() {
              local activity"
     );
 
-    // Same defect class, found while fixing the above: `AwaitExternalWorkflow`
-    // suspends the caller too, reaches this arm unguarded, and was equally
-    // unlisted. Dropped silently it is worse than a late deadline — no
+    // The same defect class: `AwaitExternalWorkflow` suspends the caller
+    // too, and reaches this arm unguarded unless it is listed. Dropped
+    // silently it is worse than a late deadline — no
     // `ExternalAwaitRequested` is appended, so the caller parks on an await it
     // never registered.
     let external = vec![
@@ -6754,7 +6758,7 @@ fn extract_run_local_activity_preserves_detached_before_local_command() {
 }
 
 /// Issue #1247: a `CancelTimer` co-batched with a local activity must keep
-/// its `TimerCancelled` event, not be dropped by the old `_ => {}` catch-all.
+/// its `TimerCancelled` event, not be dropped by a `_ => {}` catch-all.
 #[test]
 fn extract_run_local_activity_preserves_cancel_timer_before_local_command() {
     let commands = vec![
@@ -6883,8 +6887,9 @@ fn extract_run_local_activity_preserves_fresh_timer_arm_after_local_command() {
 }
 
 /// Issue #1247: `RecordUpdateResult` co-batched with a local activity must
-/// keep its `UpdateCompleted`/`UpdateFailed` event. Before this fix it was
-/// the most severe drop of the eight, since no later cycle ever re-emits it.
+/// keep its `UpdateCompleted`/`UpdateFailed` event. Of the eight commands
+/// that a catch-all dropped, it is the most severe drop, since no later
+/// cycle ever re-emits it.
 #[test]
 fn extract_run_local_activity_preserves_record_update_result_success_and_failure() {
     let ok_id = crate::types::UpdateId::new();
@@ -7069,9 +7074,7 @@ fn test_worker_ineligible_activities() {
     assert_eq!(worker.ineligible_activities, vec!["act_cpu".to_string()]);
 }
 
-// -----------------------------------------------------------------------
 // Non-terminal replay-non-determinism block (issue #603)
-// -----------------------------------------------------------------------
 
 #[test]
 fn nd_block_backoff_starts_at_base_and_doubles() {
@@ -7153,9 +7156,7 @@ fn test_task(n: u64) -> TaskQueueItem {
     }
 }
 
-// -----------------------------------------------------------------------
 // Capability-miss release / escalate (issue #804)
-// -----------------------------------------------------------------------
 
 #[test]
 fn capability_miss_decision_releases_under_the_bound() {
@@ -7368,9 +7369,9 @@ fn configured_total_bound_requires_confirmed_fleet_coverage() {
 #[test]
 fn small_fleet_budget_exhaustion_reports_the_budget_not_the_ceiling() {
     // The reason string an operator reads must name the bound that actually
-    // tripped. Before the fix this shape could only ever reach the ceiling.
-    // Now it must resolve to BudgetExhausted with the fleet-wide conclusion
-    // substantiated, because the registry confirmed the coverage.
+    // tripped. Without the configured total bound, this shape reaches only
+    // the ceiling. It must resolve to BudgetExhausted with the fleet-wide
+    // conclusion substantiated, because the registry confirmed the coverage.
     let budget = 5_u32;
     let escalation = CapabilityMissEscalation {
         distinct_after: 1,
@@ -7940,9 +7941,7 @@ fn distinct_bound_exhaustion_reports_real_releases_not_the_budget() {
     );
 }
 
-// -----------------------------------------------------------------------
 // Fleet-gated redelivery budget (issue #804)
-// -----------------------------------------------------------------------
 
 fn ids(names: &[&str]) -> Vec<String> {
     names.iter().map(|s| (*s).to_string()).collect()
@@ -8031,7 +8030,7 @@ fn claim_ineligible_workers_are_excluded_from_the_live_fleet() {
 ///
 /// The unparseable-`required_capabilities` case above already follows the
 /// same doctrine: "an unreadable requirement falls back to keeping the
-/// worker". The compat read was simply never held to it.
+/// worker". The compat read must follow it too.
 #[test]
 fn unknown_compat_keeps_a_declared_peer_instead_of_fabricating_a_fleet_conclusion() {
     // The task was started on build "v1".
@@ -9681,7 +9680,7 @@ fn the_frontier_key_separates_the_two_handler_namespaces() {
     );
 }
 
-// -- Issue #804: ownership, staleness, and read coherence --------
+// Issue #804: ownership, staleness, and read coherence
 
 /// A re-read that matches no owned row is POSITIVE evidence that the claim
 /// is gone, not merely an absence of fresh data. It must not fall back to
@@ -9894,9 +9893,7 @@ fn the_unconfidenced_form_still_means_current() {
     );
 }
 
-// -----------------------------------------------------------------------
 // Issue #804: an escalation is revalidated at the commit boundary.
-// -----------------------------------------------------------------------
 
 /// A resolution carrying `action`, with the counts/evidence a fully
 /// fleet-confirmed budget exhaustion would have.
@@ -9915,7 +9912,7 @@ fn fresh(action: CapabilityMissAction) -> CapabilityMissResolution {
 #[test]
 fn a_lost_claim_withdraws_the_escalation_at_the_commit_boundary() {
     // The escalation write is not ownership-guarded. A row can change hands
-    // during the (now hoisted) history load. The dispatcher that lost it
+    // during the history load. The dispatcher that lost it
     // must not fail it, even though its own decision said escalate.
     assert_eq!(
         revalidate_escalation(
@@ -10342,7 +10339,7 @@ fn missing_handler_phase_reaches_the_timeout_strike_decision() {
 /// write the column.
 #[test]
 fn capability_miss_decision_escalates_at_the_storage_ceiling() {
-    // The exact shape flagged in review: a budget at or above the column's
+    // The exact shape of the bug: a budget at or above the column's
     // maximum cannot bound a saturated counter by comparison alone.
     assert_eq!(
         capability_miss_decision(i32::MAX, i32::MAX, i32::MAX.cast_unsigned(), ALL_MISSED),
@@ -10378,9 +10375,7 @@ fn capability_miss_decision_escalates_at_the_storage_ceiling() {
     );
 }
 
-// -----------------------------------------------------------------------
 // Contained workflow handler-panic retry (issue #782)
-// -----------------------------------------------------------------------
 
 #[test]
 fn panic_retry_backoff_starts_at_base_and_doubles() {
@@ -10916,7 +10911,7 @@ fn schedule_counter_action_asserts_if_nd_carrying_failed_ever_reaches_it() {
     let _ = schedule_counter_action(&outcome);
 }
 
-// ── schedule_to_close retry-path deadline decision (issues #378 × #609) ─
+// schedule_to_close retry-path deadline decision (issues #378 × #609)
 
 #[test]
 fn deadline_would_be_exceeded_none_is_unbounded() {
@@ -10962,7 +10957,7 @@ fn deadline_would_be_exceeded_false_after_a_resume_shift() {
     assert!(!deadline_would_be_exceeded(shifted_fresh, now, delay));
 }
 
-// ── schedule_to_close in-transaction re-check (issue #609) ─────
+// schedule_to_close in-transaction re-check (issue #609)
 
 #[test]
 fn recheck_missing_task_row_is_handled() {
@@ -10995,8 +10990,8 @@ fn recheck_concurrently_resolved_task_is_handled_even_when_paused() {
 
 #[test]
 fn recheck_paused_execution_wins_over_an_exceeded_row_deadline() {
-    // The P2 race this round closes: a pause committing after the
-    // caller's non-locking gate but before this transaction's lock.
+    // Issue #609: a pause commits after the caller's non-locking gate
+    // but before this transaction's lock.
     // Both the snapshot and the row-current deadline are exceeded, so
     // only the locked PAUSED re-check can save the task from being
     // deadline-failed mid-pause.
@@ -11052,7 +11047,7 @@ fn recheck_running_with_exceeded_deadline_proceeds_to_enforce() {
     );
 }
 
-// ── collect_update_result_metrics (issue #684) ────────────────────────
+// collect_update_result_metrics (issue #684)
 
 fn admitted(update_id: crate::types::UpdateId, name: &str) -> WorkflowEvent {
     WorkflowEvent::UpdateAdmitted {
@@ -11277,7 +11272,7 @@ fn is_unregistered_update_failure_matches_exact_not_found_error_only() {
     ));
 }
 
-// ── update admit→terminal latency histogram (issue #781) ──────────────
+// update admit→terminal latency histogram (issue #781)
 
 #[test]
 fn update_admit_duration_secs_none_when_admit_missing() {
@@ -11307,7 +11302,7 @@ fn update_admit_duration_secs_clamps_negative_skew_to_zero() {
 
 #[test]
 fn collect_update_result_metrics_carries_admit_timestamp() {
-    // Issue #781: collect now also carries the admit timestamp so emit can
+    // Issue #781: collect also carries the admit timestamp so emit can
     // compute admit→terminal latency. A resolved admit carries Some(ts); an
     // unresolved one carries None (name "unknown", no histogram sample).
     let ok_id = crate::types::UpdateId::new();
@@ -11334,7 +11329,7 @@ fn collect_update_result_metrics_carries_admit_timestamp() {
     assert_eq!(out[1], ("unknown".to_owned(), true, None));
 }
 
-// ── signal.unhandled post-commit collection (issue #684) ───────────────
+// signal.unhandled post-commit collection (issue #684)
 
 /// A recording sink capturing every `record_signal_unhandled` call so
 /// `emit_unhandled_signal_metrics` can be asserted directly. The signal name
@@ -11424,7 +11419,7 @@ fn emit_unhandled_signal_metrics_is_a_noop_for_the_empty_collected_map() {
     assert!(sink.calls.lock().unwrap().is_empty());
 }
 
-// ── Issue #744 — `next_retry_delay` pure unit tests ──────────────────────
+// Pure unit tests of `next_retry_delay` (issue #744)
 //
 // Without these tests, AC2-AC5 are covered only indirectly. The DB-backed
 // tests in `tests/integration/retry_after_tests.rs` are slow and
@@ -11435,6 +11430,11 @@ fn emit_unhandled_signal_metrics_is_a_noop_for_the_empty_collected_map() {
 
 use crate::failure::{ActivityFailure, IntoActivityErrorString as _};
 
+/// A `RUNNING` activity task for `call_api` on `default`, at `attempt` of
+/// `max_attempts`.
+///
+/// It has no retry policy, so a retry decision takes the `retry_policy:
+/// None` fallback unless a test sets one. Every other field is empty.
 fn retry_after_test_task(attempt: i32, max_attempts: i32) -> TaskQueueItem {
     TaskQueueItem {
         id: uuid::Uuid::nil(),
@@ -11487,7 +11487,7 @@ fn retry_after_test_task(attempt: i32, max_attempts: i32) -> TaskQueueItem {
     }
 }
 
-// ── Timeout retries and open-circuit deferral (issue #1809) ────────
+// Timeout retries and open-circuit deferral (issue #1809)
 
 #[test]
 fn timeout_retry_delay_retries_under_the_attempt_cap() {
@@ -11772,13 +11772,13 @@ fn next_retry_delay_no_policy_retry_after_overrides_one_second_fallback() {
     assert_eq!(delay, jiff::SignedDuration::from_millis(250));
 }
 
-// ── local activities must honor retry_after too (issue #744, PR #1140) ──
+// Local activities honor retry_after too (issue #744, PR #1140)
 //
 // `run_local_activity_inline`'s non-terminal-retry sleep is a code path
 // entirely separate from `next_retry_delay` above. Local activities never
 // get a `harvest_task_queue` row: their retry loop runs inline in the
-// workflow task. Before this fix it read only
-// `run.retry_policy.next_delay(attempt)`, ignoring both
+// workflow task. A loop that reads only
+// `run.retry_policy.next_delay(attempt)` ignores both
 // `ActivityFailure::retry_after` and the configured ceiling. These tests
 // exercise the extracted pure helper `local_retry_delay` directly, mirroring
 // the `next_retry_delay_*` suite above exactly.
@@ -11852,7 +11852,7 @@ fn local_retry_delay_ceiling_zero_clamps_a_positive_hint_to_an_immediate_retry()
     assert_eq!(delay, Some(Duration::ZERO));
 }
 
-// ── Cross-type continue-as-new (issue #803) ─────────────────────────────
+// Cross-type continue-as-new (issue #803)
 
 /// Minimal registered workflow type for the #803 target-resolution tests.
 fn can803_wf_info(name: &'static str) -> WorkflowInfo {
@@ -12758,7 +12758,7 @@ fn can1308_an_unoccupied_divergent_target_is_allowed() {
 
 /// [`indeterminate_is_from_the_held_connection`] must flag exactly the
 /// held/predecessor shard's own failure, never an unrelated peer's (issue
-/// #1308 review finding). The two must not be treated alike: the held
+/// #1308). The two must not be treated alike: the held
 /// one means the whole transaction is already aborted.
 #[test]
 fn can1308_held_connection_failure_is_distinguished_from_a_peers() {
@@ -12827,7 +12827,7 @@ fn can1308_an_indeterminate_shard_fails_closed() {
 
     // The uninspected shard (3) deliberately differs from the routed one
     // (2). The rejection must name the shard the fan-out actually could
-    // not check, not the hash-predicted one (issue #1308 review finding).
+    // not check, not the hash-predicted one (issue #1308).
     let error = render_cross_shard_continue_as_new_result(
         "paid_subscription",
         "sub-42",
@@ -12870,7 +12870,7 @@ fn can803_cross_type_non_positive_sla_is_dropped() {
     );
 }
 
-// ── Issue #952: terminal-cycle command audit + abandoned dispatches ─────
+// Terminal-cycle command audit and abandoned dispatches (issue #952)
 
 /// One constructed value per `WorkflowCommand` variant, with the policy
 /// `terminal_command_policy` must report for it.
@@ -13946,9 +13946,7 @@ async fn a_failing_cycle_history_replays_cleanly() {
     );
 }
 
-// -----------------------------------------------------------------------
 // Dispatch reference outcome table (issue #1312)
-// -----------------------------------------------------------------------
 
 fn dispatch_settings() -> crate::dispatch::DispatchSettings {
     crate::dispatch::DispatchSettings {
@@ -13959,6 +13957,7 @@ fn dispatch_settings() -> crate::dispatch::DispatchSettings {
     }
 }
 
+/// A probe of a row in `state`. Only a `RUNNING` row has a worker.
 fn probe(state: &str, scheduled_at: jiff::Timestamp) -> crate::queue::DispatchProbe {
     crate::queue::DispatchProbe {
         state: state.to_string(),
@@ -16162,7 +16161,7 @@ async fn a_multi_shard_drain_leaves_the_capacity_wake_to_the_round() {
 }
 
 /// A slot tuner shrink cannot take the permit a poll holds for its claim
-/// (issue #1787 review). The claim stamps `started_at`. A stolen permit
+/// (issue #1787). The claim stamps `started_at`. A stolen permit
 /// would start the timeout clock of a task that cannot run.
 #[allow(clippy::significant_drop_tightening)]
 #[tokio::test]
@@ -16439,8 +16438,8 @@ async fn dispatch_call_with_timeout_still_bounds_a_stuck_call() {
     );
 }
 
-/// A channel installed after the
-/// worker was built must not put a multi-shard loop on the dispatch path.
+/// A channel installed after the worker was built must not put a
+/// multi-shard loop on the dispatch path.
 #[test]
 fn dispatch_is_allowed_only_on_a_single_shard_span() {
     assert!(dispatch_allowed_for_span(1, 1), "one shard, one pool");
@@ -16506,8 +16505,8 @@ fn per_shard_dispatch_requires_full_coverage() {
     crate::dispatch::uninstall_all_shards();
 }
 
-/// A full page means the walk may
-/// have more rows below it, so the next sweep continues from the cursor.
+/// A full page means the walk may have more rows below it, so the next
+/// sweep continues from the cursor.
 #[test]
 fn a_full_reconcile_page_keeps_the_cursor() {
     let cursor = crate::queue::DispatchCursor {
@@ -16543,8 +16542,8 @@ fn a_short_reconcile_page_wraps_the_cursor() {
     );
 }
 
-/// The cooldown starts at the
-/// poll interval, doubles per consecutive failure and stops at the cap.
+/// The cooldown starts at the poll interval, doubles per consecutive
+/// failure and stops at the cap.
 #[test]
 fn the_degraded_cooldown_doubles_and_then_caps() {
     let base = Duration::from_millis(100);
@@ -17136,6 +17135,10 @@ impl Drop for DropSignal {
     }
 }
 
+/// Spawns a task that waits forever, and returns its handle and a receiver.
+///
+/// The receiver resolves when the task's future is dropped, so a test can
+/// tell a cancelled task from a detached one.
 fn parked_task() -> (
     tokio::task::JoinHandle<()>,
     tokio::sync::oneshot::Receiver<()>,

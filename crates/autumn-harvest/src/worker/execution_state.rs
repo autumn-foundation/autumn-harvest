@@ -11,6 +11,12 @@ use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use jiff_diesel::ToDiesel;
 
+/// Loads the execution row `exec_id`.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::NotFound`] when no row has this id, and a database
+/// error when the query fails.
 pub(super) async fn load_workflow_execution(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -28,6 +34,12 @@ pub(super) async fn load_workflow_execution(
         .ok_or_else(|| HarvestError::NotFound(format!("workflow execution {exec_id}")))
 }
 
+/// The error for a transition out of `RUNNING` that found the row in `state`.
+///
+/// A `CANCELLED` row gives [`HarvestError::Cancelled`] with the stored
+/// `error`, or a default message when the row has none. A row that is still
+/// `RUNNING` did not match the update for another reason. That case and every
+/// other terminal state give [`HarvestError::Config`].
 pub(super) fn terminal_execution_transition_error(
     exec_id: ExecutionId,
     state: &str,
@@ -47,6 +59,16 @@ pub(super) fn terminal_execution_transition_error(
     }
 }
 
+/// Reads the state of row `exec_id` and returns the error for a failed
+/// transition out of `RUNNING`.
+///
+/// The error is the return value. A missing row gives
+/// [`HarvestError::NotFound`]. [`terminal_execution_transition_error`] maps
+/// the other states.
+///
+/// # Errors
+///
+/// Returns a database error when the read fails.
 pub(super) async fn workflow_execution_transition_error(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -115,6 +137,14 @@ type RetryPayload = (
 /// form. The caller encodes it with [`PayloadCodecs::encode_column`]
 /// (issue #1979).
 ///
+/// It also clears the non-determinism block marker and, when the row was
+/// blocked, its `search_attrs` diagnostic.
+///
+/// # Errors
+///
+/// Returns the error of [`workflow_execution_transition_error`] when the row
+/// is not `RUNNING`, and a database error when a query fails.
+///
 /// [`PayloadCodecs::encode_column`]: crate::payload_codec::PayloadCodecs::encode_column
 pub(super) async fn update_workflow_execution_completed(
     conn: &mut AsyncPgConnection,
@@ -124,11 +154,11 @@ pub(super) async fn update_workflow_execution_completed(
 ) -> HarvestResult<()> {
     use crate::schema::harvest_workflow_executions::dsl;
 
-    // Issue #603: read the pre-update block state, so the search_attrs clear
-    // below can be gated on it. A best-effort, unlocked read is fine here. A
-    // race against a concurrent (re-)block is harmless. The block path stamps
-    // its own diagnostic independently. The next terminal transition, or
-    // `clear_nd_block`'s own guarded path, catches a missed clear here.
+    // Issue #603: read the block state before the update, so the
+    // `search_attrs` clear below can depend on it. The read takes no lock. A
+    // race against a concurrent block is harmless. The block path stamps its
+    // own diagnostic. The next terminal transition, or the guarded path of
+    // `clear_nd_block`, catches a missed clear.
     let was_nd_blocked = dsl::harvest_workflow_executions
         .find(exec_id.as_uuid())
         .select(dsl::nd_blocked_at.is_not_null())
@@ -149,9 +179,9 @@ pub(super) async fn update_workflow_execution_completed(
         dsl::error.eq(None::<String>),
         dsl::sticky_worker_id.eq(Some(worker_id.to_string())),
         dsl::completed_at.eq(Some(jiff::Timestamp::now()).to_diesel()),
-        // Belt-and-braces ND-block reset (issue #603). Some terminal paths
-        // bypass the pause-guarded persist transaction and its clear hook.
-        // They must not leave a stale block marker on a closed run.
+        // A second ND-block reset (issue #603). Some terminal paths bypass
+        // the pause-guarded persist transaction and its clear hook. They must
+        // not leave a stale block marker on a closed run.
         dsl::nd_blocked_at.eq(None::<crate::time::sql::SqlTimestamp>),
         SetExt(harvest_workflow_executions_ext::nd_block_reason.eq(None::<String>)),
         dsl::nd_block_count.eq(0),
@@ -165,14 +195,13 @@ pub(super) async fn update_workflow_execution_completed(
         return Err(workflow_execution_transition_error(conn, exec_id).await?);
     }
 
-    // Issue #603: the column reset above only clears the marker. The
-    // search_attrs diagnostic must be cleared too. Otherwise a blocked
-    // execution can complete on a path that bypasses the `clear_nd_block`
-    // hook of the pause-guarded transaction. It then leaves a phantom
-    // `failure_cause=non_determinism` on a run that completed fine.
-    // Gated on `was_nd_blocked`: an unconditional clear here would silently
-    // delete user search_attrs of the same name. Rows created before these
-    // keys became reserved can hold them.
+    // Issue #603: the column reset above clears only the marker. The
+    // `search_attrs` diagnostic needs its own clear. Otherwise a blocked
+    // execution that completes on a path around the `clear_nd_block` hook
+    // keeps a false `failure_cause=non_determinism`.
+    // Only a blocked row is cleared. An unconditional clear would delete user
+    // `search_attrs` of the same name. Rows from before these keys became
+    // reserved can hold them.
     if was_nd_blocked {
         crate::store::update_search_attrs(conn, exec_id, &nd_search_attrs_clear_patch()).await?;
     }

@@ -28,10 +28,10 @@ use jiff_diesel::ToDiesel;
 /// other orphans the `ChildWorkflow*` waiter of the parent. Neither has a sound
 /// default in Phase 1. Callers from a child workflow get an explicit failure
 /// instead.
-// Issue #1409: write-only now. `resolve_continue_as_new_verdict` makes the
-// decision. A child execution's `parent_id` is enough for that; no DB read
-// is needed. This runs only from the write step, once the verdict already
-// says `ChildUnsupported`.
+// Issue #1409: this function only writes. `resolve_continue_as_new_verdict`
+// makes the decision. The `parent_id` of a child execution is enough for
+// that, so it needs no DB read. This runs only from the write step, once the
+// verdict already says `ChildUnsupported`.
 async fn reject_child_continue_as_new(
     conn: &mut AsyncPgConnection,
     persistence: &WorkflowTaskPersistence<'_>,
@@ -96,7 +96,8 @@ pub(super) enum ContinueAsNewTypeCheck<'a> {
     /// path. Every lifecycle column is carried forward verbatim.
     SameType,
     /// A cross-type continuation into a type that *is* registered here. The
-    /// successor's lifecycle defaults come from this [`WorkflowInfo`].
+    /// successor's lifecycle defaults come from this
+    /// [`WorkflowInfo`](crate::info::WorkflowInfo).
     CrossType(&'a crate::info::WorkflowInfo),
 }
 
@@ -115,12 +116,15 @@ pub(super) enum ContinueAsNewTypeCheck<'a> {
 /// *transition*. A new phase handler has to reach the whole fleet before code
 /// that continues into it does.
 ///
-/// The **unregistered-target** case no longer normally reaches here. The
-/// persist gate of issue #804 ([`continue_as_new_target_capability_miss`]) runs
+/// The **unregistered-target** case normally does not reach here. The
+/// persist gate of issue #804 (`continue_as_new_target_capability_miss`) runs
 /// earlier in `process_workflow_task`. It releases the claim for a capable
 /// peer, because that case is a transient fleet condition rather than a fault.
-/// The arm below is kept as the fail-closed backstop for the narrow window
-/// where the target is *deregistered* between that gate and this call.
+/// The arm below is the fail-closed backstop for the narrow window where the
+/// target is *deregistered* between that gate and this call.
+///
+/// `Ok(Err(msg))` is a rejection for the caller to record as a terminal
+/// failure. On a cross-type success, it writes the resolved slot to `slot`.
 async fn check_continue_as_new_type<'a>(
     conn: &mut AsyncPgConnection,
     registry: &'a HandlerRegistry,
@@ -196,6 +200,8 @@ async fn check_continue_as_new_type<'a>(
 /// cycle. It is a cheap, infallible re-read, and it avoids threading a
 /// lifetime through [`persist_workflow_outcome`] for a value that function
 /// never inspects itself.
+///
+/// [`persist_workflow_outcome`]: super::outcome::persist_workflow_outcome
 pub(super) enum ContinueAsNewVerdict {
     /// Redirect to a terminal failure instead of continuing.
     Redirect(ContinueAsNewRedirect),
@@ -227,10 +233,18 @@ pub(super) enum ContinueAsNewRedirect {
 /// redirect gets the SAME abandoned-dispatch treatment as any other failing
 /// cycle. The verdict is threaded to
 /// [`persist_workflow_continue_as_new_with_verdict`], which performs the
-/// write this decides but never re-validates.
+/// write this decides but never re-validates. The reason:
 /// [`check_continue_as_new_type`]'s cross-shard occupancy read talks to
 /// another shard's live state. A second call could answer differently, and
 /// desync the synthetic-dispatch decision from the actual write.
+///
+/// # Errors
+///
+/// Returns a database error when a slot or occupancy query fails. A failed
+/// occupancy query on the held connection is an error too, because Postgres
+/// has already aborted the transaction.
+///
+/// [`persist_terminal_outcome_commands`]: super::outcome::persist_terminal_outcome_commands
 pub(super) async fn resolve_continue_as_new_verdict(
     conn: &mut AsyncPgConnection,
     registry: &HandlerRegistry,
@@ -418,6 +432,10 @@ pub(super) fn continue_as_new_certainly_redirects(
 /// rule is keyed on the outcome that actually gets persisted, not the one
 /// the executor reported.
 ///
+/// # Errors
+///
+/// Returns the errors of [`resolve_continue_as_new_verdict`].
+///
 /// `persist_terminal_outcome_commands` calls this before deciding whether
 /// to record this cycle's abandoned dispatches. It threads the result to
 /// `persist_workflow_outcome`, so the eventual write never re-validates.
@@ -463,8 +481,8 @@ pub(super) enum SuccessorSlot {
 }
 
 /// Reject a cross-type continuation whose target key is genuinely occupied by
-/// a live run on another shard (issue #803; occupancy check added for issue
-/// #1308).
+/// a live run on another shard (issue #803). The occupancy check is issue
+/// #1308.
 ///
 /// Rendezvous routing hashes the **pair** `(workflow_name, workflow_id)`. So
 /// changing the type changes the shard the key resolves to. Empirically that
@@ -477,31 +495,27 @@ pub(super) enum SuccessorSlot {
 /// only see the predecessor's shard. A **live** run of the target type on the
 /// routed shard is invisible to it. The successor would be created alongside
 /// it — two live runs sharing one key. So this checks the routed shard for
-/// real, via [`external_target_location::check_cross_shard_occupancy`]
+/// real, via `external_target_location::check_cross_shard_occupancy`
 /// (issue #1146's observation-based fan-out), instead of refusing on the hash
 /// mismatch alone. A residency-pinned target (issue #697) whose key hashes
-/// elsewhere, but is not actually occupied there, may now proceed.
+/// elsewhere, but is not actually occupied there, can proceed.
 ///
-/// Issue #1146 also removed the second reason this guard used to carry.
-/// By-id signal/cancel (issue #751) resolved its target by hashing the new
-/// pair. That would report the relocated successor as `target_unknown`.
-/// Delivery now finds a run wherever it lives, so reachability was never at
-/// stake for this check either.
+/// Reachability is not at stake here. By-id signal/cancel (issue #751) finds a
+/// run wherever it lives (issue #1146). So it does not report a relocated
+/// successor as `target_unknown`.
 ///
 /// # Fail-closed cases (issue #1308)
 ///
 /// The occupancy fan-out is a **read**, not a lock. A live run can still be
 /// created on the routed shard between the check and the successor insert.
-/// This narrows the pre-#1308 race window rather than closing it. The
-/// pre-#1308 window was the *entire* transition, unconditionally refused.
-/// Closing the window needs a cross-shard reservation this change does not
-/// add.
+/// So the check narrows the race window, but does not close it. Closing it
+/// needs a cross-shard reservation, which does not exist.
 ///
 /// A shard that cannot be inspected reports
-/// [`external_target_location::CrossShardOccupancy::Indeterminate`]. This
+/// `external_target_location::CrossShardOccupancy::Indeterminate`. This
 /// handler must decide now. It has no retry queue, unlike the outbox
 /// scanners. So an indeterminate answer is rejected exactly like a confirmed
-/// occupant. This matches the pre-#1308 posture for every divergent target.
+/// occupant.
 ///
 /// One indeterminate case is not a business rejection at all: a failed query
 /// on the **held** (predecessor's own) connection. Postgres has already
@@ -646,11 +660,9 @@ pub(super) fn classify_cross_shard_continue_as_new(
 /// Run [`reject_cross_shard_continue_as_new`]'s occupancy fan-out, reusing the
 /// predecessor's own connection for its own shard (issue #1308).
 ///
-/// Reports [`external_target_location::CrossShardOccupancy::Indeterminate`]
-/// with no uninspected shards when no sharded pool is configured. That
-/// matches the fail-closed posture the pre-#1308 hash rejection took for
-/// every divergent target. So an embedder that never wires one up sees no
-/// behavior change.
+/// Reports `CrossShardOccupancy::Indeterminate` with no uninspected shards
+/// when no sharded pool is configured. That is fail-closed: without a sharded
+/// pool, a continuation into a divergent target is refused.
 async fn cross_shard_continue_as_new_occupancy(
     conn: &mut AsyncPgConnection,
     target: &str,
@@ -844,12 +856,12 @@ pub(super) fn classify_successor_slot(
         // such as `churned -> trial -> churned`. It can also be the separate run
         // that an external caller started by naming the old type.
         //
-        // An earlier cut RELEASED the slot by rewriting the state of that run to
-        // `CONTINUED_AS_NEW`. It reasoned that the seal of the predecessor does the
-        // same. It does not. The predecessor did continue into the successor, and
-        // it records a `WorkflowContinuedAsNew` event that says so. This occupant
-        // is an UNRELATED completed run. PR #1159 rejected the cut for two
-        // reasons:
+        // Do not RELEASE the slot by rewriting the state of that run to
+        // `CONTINUED_AS_NEW`. The seal of the predecessor looks like the same
+        // move, but it is not. The predecessor did continue into the successor,
+        // and it records a `WorkflowContinuedAsNew` event that says so. This
+        // occupant is an UNRELATED completed run. PR #1159 rejects a release
+        // for two reasons:
         //
         // 1. `CONTINUED_AS_NEW` is read as a LINK, not a terminal.
         //    `execution::read_external_await_terminal` walks history for the
@@ -955,10 +967,9 @@ pub(super) struct ContinueAsNewSuccessorDefaults<'a> {
 
 /// Decide the successor's lifecycle defaults for a continue-as-new (issue #803).
 ///
-/// **Presence decides.** `target_info == None` is a same-type continuation and
-/// is byte-identical to the pre-#803 behavior. Every column is carried
-/// verbatim from the predecessor row, and only the two per-run deadlines are
-/// re-anchored to `now`. `Some(info)` is a cross-type continuation. It
+/// **Presence decides.** `target_info == None` is a same-type continuation.
+/// Every column is carried verbatim from the predecessor row, and only the two
+/// per-run deadlines are re-anchored to `now`. `Some(info)` is a cross-type continuation. It
 /// resolves from the declared defaults of *that type*, exactly as a spawned
 /// child resolves its own. So the timeout, SLA, retry policy and on-call
 /// ownership of a phase follow the phase. They are not inherited from the
@@ -1036,9 +1047,10 @@ pub(super) fn resolve_continue_as_new_successor_defaults<'a>(
         .filter(|sla| crate::time::checked_add_chrono_range(now, *sla).is_some());
     ContinueAsNewSuccessorDefaults {
         execution_timeout,
-        // `checked_add_signed` here (unlike the verbatim arm above): these are
-        // freshly converted `WorkflowInfo` durations that no start path has
-        // range-checked, and `DateTime + Duration` panics on overflow.
+        // A checked add: these are freshly converted `WorkflowInfo` durations
+        // that no start path has range-checked. A sum past the `chrono` range
+        // gives no deadline. `classify_successor_deadline_representable`
+        // refuses that case for the hard timeout before this runs.
         deadline_at: execution_timeout.and_then(|d| crate::time::checked_add_chrono_range(now, d)),
         sla,
         sla_deadline_at: sla.and_then(|d| crate::time::checked_add_chrono_range(now, d)),
@@ -1110,6 +1122,14 @@ pub(super) fn resolve_cross_type_max_input_bytes(
 /// `WorkflowId`, a new `ExecutionId`, and an empty event history. Pending
 /// unconsumed signals on the old execution are reassigned to the new one so
 /// that signals delivered during the transition window are not lost.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::TerminalWriteClaimAmbiguous`] when this worker no
+/// longer holds the task claim. Returns an owner-fence error when this process
+/// no longer owns the decision. Returns the error of
+/// `workflow_execution_transition_error` when the predecessor is not
+/// `RUNNING`, and a database or codec error when a write fails.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn persist_workflow_continue_as_new_with_verdict(
     conn: &mut AsyncPgConnection,
@@ -1171,7 +1191,7 @@ pub(super) async fn persist_workflow_continue_as_new_with_verdict(
     let carried_lcr_ref = raw_carryover
         .as_ref()
         .and_then(crate::payload_store::extract_offload_ref);
-    // Issue #1243 review (P1): the generic codec boundary stays
+    // Issue #1243: the generic codec boundary stays
     // unconditional for every ordinary payload field. An offload reference
     // is patched into the successor raw, after the write below. It never
     // goes through `encode_payload`. `raw_carryover` is otherwise the
@@ -1224,8 +1244,8 @@ pub(super) async fn persist_workflow_continue_as_new_with_verdict(
         },
         last_error: persistence.carryover_error.clone(),
         // Preserve the nominal scheduled slot across the fork (issue #508): a continued
-        // run is the same logical scheduled run and must see the same slot. The row
-        // already copies `scheduled_for` at the NewWorkflowExecution level (L4950).
+        // run is the same logical scheduled run and must see the same slot. The
+        // `NewWorkflowExecution` row below also copies `scheduled_for`.
         scheduled_time: persistence.carryover_scheduled_time,
     };
     let continued_event = WorkflowEvent::WorkflowContinuedAsNew {
@@ -1391,10 +1411,9 @@ pub(super) async fn persist_workflow_continue_as_new_with_verdict(
         // Issue #2251: the owner fence comes first.
         crate::replication::assert_decision_fence(conn).await?;
         // Issue #1184: this transaction seals the predecessor
-        // (CONTINUED_AS_NEW) and completes its task row. The issue does not name
-        // this ordinary terminal write. It has the same shape as the gap in
-        // `persist_workflow_completion`, found while auditing this call chain.
-        // Guard it the same way before anything is written.
+        // (CONTINUED_AS_NEW) and completes its task row. That terminal write has
+        // the same claim gap as `persist_workflow_completion`. So it takes the
+        // same guard before anything is written.
         if !queue::claim_still_held_for_update(conn, task_id, worker_id, crash_strikes, attempt)
             .await?
         {
@@ -1410,8 +1429,8 @@ pub(super) async fn persist_workflow_continue_as_new_with_verdict(
         )
         .await?;
 
-        // Seal the old execution. The CHECK constraint allows this state
-        // value as of the continue-as-new migration. The partial unique
+        // Seal the old execution. The state CHECK constraint admits
+        // `CONTINUED_AS_NEW`. The partial unique
         // index on (workflow_name, workflow_id) excludes CONTINUED_AS_NEW,
         // so the new row below can reuse the same logical identity.
         let updated = diesel::update(harvest_workflow_executions::table.find(exec_id.as_uuid()))
@@ -1452,7 +1471,7 @@ pub(super) async fn persist_workflow_continue_as_new_with_verdict(
             .await
             .map_err(crate::error::database_error)?;
 
-        // Issue #1243 review (P1): a carried offload reference must reach the
+        // Issue #1243: a carried offload reference must reach the
         // successor's `WorkflowStarted` byte-identical to the predecessor's
         // copy. It is a blob pointer, not ciphertext, so it never goes through
         // `encode_payload`. The patch places it in the encoded row before the
@@ -1529,6 +1548,11 @@ pub(super) async fn persist_workflow_continue_as_new_with_verdict(
 /// this. It resolves the verdict itself, earlier, so the abandoned-dispatch
 /// decision that depends on it runs first. See
 /// [`resolve_continue_as_new_verdict`]'s doc for why.
+///
+/// # Errors
+///
+/// Returns the errors of [`resolve_continue_as_new_verdict`] and
+/// [`persist_workflow_continue_as_new_with_verdict`].
 #[doc(hidden)]
 pub async fn persist_workflow_continue_as_new(
     conn: &mut AsyncPgConnection,

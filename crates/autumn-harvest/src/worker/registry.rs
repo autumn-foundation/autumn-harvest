@@ -16,10 +16,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-// ---------------------------------------------------------------------------
-// HandlerRegistry
-// ---------------------------------------------------------------------------
-
 /// Stub dispatch fn for the internal worker-session acquire/release
 /// activities (issue #606). `process_activity_task` always intercepts these
 /// reserved names before it reads `registry.activities`. So this body is
@@ -192,17 +188,17 @@ pub struct HandlerRegistry {
     #[cfg(feature = "wasm-activities")]
     wasm_activities: HashMap<String, crate::wasm_store::WasmBinding>,
     /// The module-hosting policy for this worker (issue #967). `None` (the
-    /// default) means no module hosting is configured and the workflow dispatch
-    /// path is byte-for-byte what it was.
+    /// default) means no module hosting is configured, and the workflow
+    /// dispatch path binds no host.
     ///
     /// A whole [`ModuleHost`](crate::hot_swap::ModuleHost), not only the
     /// registry, because the host carries the guest *policy*. That policy is
     /// the activity allowlist, the queue-override switch, the capability grant
     /// and the decide budget. Dispatch must apply the operator policy, not a
-    /// default one. With only the registry, the dispatch seam built a fresh
-    /// `ModuleHost::new` per task. That discarded every restriction configured
-    /// through `allowing_activities`. Production guests could then schedule
-    /// any activity the worker knows.
+    /// default one. A fresh `ModuleHost::new` per task, built from the registry
+    /// alone, discards every restriction configured through
+    /// `allowing_activities`. Production guests could then schedule any
+    /// activity the worker knows.
     /// Dispatch clones this prototype and stamps the execution's build id and
     /// resolved module onto the clone.
     #[cfg(feature = "hot-code-swap")]
@@ -219,8 +215,7 @@ pub struct HandlerRegistry {
     #[cfg(feature = "wasm-activities")]
     wasm_module_registrations: Vec<(String, Vec<u8>, Option<String>)>,
     /// Builder-level default activity retry policy (issue #620). `None` = no
-    /// floor configured; the schedule-time resolution is a pure no-op preserving
-    /// today's behaviour byte-for-byte.
+    /// floor configured; the schedule-time resolution is then a pure no-op.
     default_activity_retry_policy: Option<crate::policy::RetryPolicy>,
     /// Builder-level default activity `start_to_close` (issue #620). `None` = no
     /// floor configured. `WorkerConfig` sets 10 minutes (issue #1808).
@@ -301,6 +296,12 @@ impl HandlerRegistry {
     /// instrumentation inherits whatever the application configured. Callers
     /// that do not care about telemetry should prefer [`Self::with_state`],
     /// which installs safe no-op defaults.
+    ///
+    /// Side effect: it rewrites the process-global mirrors in
+    /// `crate::completion_trigger` that the completion-trigger path reads. It
+    /// sets the workflow metadata and the run-default cache, and resets the
+    /// fleet ceilings to `None`. The ceiling setters then write the real
+    /// values.
     // too_many_lines: the struct literal sets every registry field, one per
     // line. Splitting it would hide a missed field from the compiler.
     #[allow(clippy::too_many_lines)]
@@ -487,6 +488,9 @@ impl HandlerRegistry {
     }
 
     /// Set the payload size caps propagated from [`crate::builder::BuiltHarvest`].
+    ///
+    /// It also writes the workflow input cap to the process-global mirror that
+    /// the completion-trigger path reads.
     #[must_use]
     pub fn with_payload_caps(
         mut self,
@@ -526,6 +530,9 @@ impl HandlerRegistry {
     }
 
     /// Set the server-side ceiling on `workflow_attempt` (issue #523).
+    ///
+    /// The setter also writes the mirror that the completion-trigger path
+    /// reads (issue #2409).
     #[must_use]
     pub fn with_max_workflow_attempts_ceiling(mut self, ceiling: Option<u32>) -> Self {
         self.max_workflow_attempts_ceiling = ceiling;
@@ -556,7 +563,7 @@ impl HandlerRegistry {
     }
 
     /// Set the server-side ceiling on the per-run `execution_timeout`
-    /// (issue #743 review). Applied to scheduler-tick, buffered-drain, and
+    /// (issue #743). Applied to scheduler-tick, buffered-drain, and
     /// manual DAG trigger starts so a fleet-wide cap configured via
     /// `HarvestBuilder::max_workflow_execution_timeout` reaches
     /// scheduler-initiated starts identically to manual/HTTP starts.
@@ -799,8 +806,8 @@ impl HandlerRegistry {
     ///
     /// Present = this worker hosts module-backed workflows, and the workflow
     /// dispatch path binds a [`ModuleHost`](crate::hot_swap::ModuleHost) around
-    /// each handler drive. Absent (the default) = the dispatch path is
-    /// byte-for-byte what it was.
+    /// each handler drive. Absent (the default) = the dispatch path binds no
+    /// host.
     ///
     /// Use [`with_module_host`](Self::with_module_host) to restrict what the
     /// guest may do: "no allowlist" means a guest may schedule **any** activity
@@ -1234,7 +1241,12 @@ impl HandlerRegistry {
     /// Open the owner-local disk cache once, and share it (issue #2258).
     ///
     /// The open wipes the directory. A second worker on this registry gets
-    /// the same cache.
+    /// the same cache. Returns `None` when no directory is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of [`crate::owner_disk_cache::OwnerDiskCache::open`]
+    /// when the first open fails.
     #[cfg(feature = "owner-disk-cache")]
     pub(super) fn open_owner_disk_cache(
         &self,
@@ -1326,11 +1338,11 @@ impl HandlerRegistry {
     /// DAG's shadow `WorkflowInfo` name (`DagInfo::as_workflow_info`
     /// registers a DAG under its own name). One lookup covers both kinds.
     ///
-    /// Returns raw declared values. This function clamps nothing. A caller
+    /// Returns the declared values, after any operator override of the run
+    /// defaults (issue #2387). This function clamps nothing. A caller
     /// applies the ceiling to `execution_timeout` itself. A caller also
-    /// clamps `sla` to `execution_timeout` itself, when needed. Behavior
-    /// does not change from before this extraction. This function
-    /// centralizes the lookup only, not the downstream policy.
+    /// clamps `sla` to `execution_timeout` itself, when needed. This
+    /// function centralizes the lookup only, not the downstream policy.
     ///
     /// Every field is `None` when `name` is not registered and the
     /// registry declares no fleet-wide ceiling.
@@ -1364,8 +1376,11 @@ impl HandlerRegistry {
 /// mismatched field name fails to compile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DispatchDeadline {
+    /// The declared or overridden per-run timeout, not clamped.
     pub execution_timeout: Option<jiff::SignedDuration>,
+    /// The declared or overridden SLA, not clamped.
     pub sla: Option<jiff::SignedDuration>,
+    /// The fleet-wide `execution_timeout` ceiling of the registry.
     pub max_execution_timeout_ceiling: Option<jiff::SignedDuration>,
 }
 
@@ -1551,8 +1566,7 @@ mod resolve_dispatch_deadline_tests {
     #[test]
     fn ceiling_is_never_applied_to_the_declared_value_here() {
         // resolve_dispatch_deadline returns raw declared values; clamping
-        // against the ceiling is each call site's own concern, unchanged
-        // from before this extraction (issue #1412).
+        // against the ceiling is each call site's own concern (issue #1412).
         let registry = HandlerRegistry::new(
             vec![deadline_info_fixture(
                 "wf",

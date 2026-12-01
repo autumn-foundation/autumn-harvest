@@ -20,13 +20,15 @@ use diesel_async::{AsyncConnection, AsyncPgConnection};
 /// terminal write (issue #804).
 ///
 /// Loading a workflow's history is an *awaited database read* whose cost grows
-/// with the history. It used to sit between a capability-miss escalation's last
-/// evidence check and its terminal write. So a capable peer could go live
-/// unnoticed in a window that was neither small nor bounded. Hoisting the read
+/// with the history. Between a capability-miss escalation's last evidence
+/// check and its terminal write, that read opens a window that is neither small
+/// nor bounded. A capable peer can go live unnoticed in it. Hoisting the read
 /// into a value the committing call *consumes* makes that ordering a
 /// compile-time property rather than a comment. An escalation cannot reach the
 /// write without having already paid the read. So its final revalidation is the
 /// last thing before the commit.
+///
+/// [`fail_task_and_execution`]: super::wake_ingest::fail_task_and_execution
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
 pub enum PreloadedFailureHistory {
@@ -56,6 +58,11 @@ impl PreloadedFailureHistory {
     }
 }
 
+/// Read the next event id of the execution that `task` belongs to, for a
+/// later terminal failure write.
+///
+/// A read error does not fail the call. It gives
+/// [`PreloadedFailureHistory::Unavailable`] and logs a warning.
 #[doc(hidden)]
 pub async fn preload_failure_history(
     conn: &mut AsyncPgConnection,
@@ -88,6 +95,20 @@ pub async fn preload_failure_history(
     }
 }
 
+/// Fail `task` and its execution terminally with `error`, under the claim that
+/// `task` carries.
+///
+/// One transaction checks the decision fence, locks the execution row before
+/// the task row, and rechecks the claim. `Loaded` appends `WorkflowFailed`
+/// through `persist_workflow_failure`. `Unavailable` fails the rows with no
+/// event. `NoExecution` fails the task row only. A reused activity claim is a
+/// lost lease and writes nothing.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::TerminalWriteClaimAmbiguous`] when the claim is not
+/// confirmed, the error of the decision fence, and any append, update or
+/// database error.
 #[doc(hidden)]
 pub async fn fail_task_and_execution_with_history(
     conn: &mut AsyncPgConnection,
@@ -117,8 +138,8 @@ pub async fn fail_task_and_execution_with_history(
         // directly here or via `persist_workflow_failure` below. Some callers
         // open no transaction and so hold no prior lock at all. Notably, these
         // are the session-acquire/session-release paths of
-        // `fail_task_and_execution` (worker.rs
-        // `handle_session_acquire`/`handle_session_release`). A task-row claim
+        // `fail_task_and_execution` (`handle_session_acquire` and
+        // `handle_session_release` in `sessions.rs`). A task-row claim
         // check FIRST there would lock the task row before the execution row.
         // That inverts the documented `harvest_task_queue` convention:
         // execution row first, see the doc comment of
@@ -255,6 +276,13 @@ pub async fn finalize_activity_completion(
 /// `stored` is the result writer's reference (issue #1986). When it is set,
 /// history records it in place of `output`, and the transaction adds its
 /// `harvest_payload_refs` row.
+///
+/// # Errors
+///
+/// Returns a codec error when the row output does not encode. Also returns
+/// the non-determinism and not-found errors of [`pending_activity_id_for_task`],
+/// and any append, ledger, session or database error. Nothing commits on an
+/// error.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn finalize_activity_completion_write(
     conn: &mut AsyncPgConnection,
@@ -408,6 +436,12 @@ pub async fn finalize_activity_failure(
 /// [`finalize_activity_failure`], and whether the failure applied (issue
 /// #1815). A lost claim or an activity that is no longer pending gives
 /// [`queue::ClaimWrite::LeaseLost`].
+///
+/// # Errors
+///
+/// Returns the non-determinism and not-found errors of
+/// [`pending_activity_id_for_task`], and any append or database error.
+/// Nothing commits on an error.
 pub(super) async fn finalize_activity_failure_write(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,

@@ -40,6 +40,19 @@ use crate::{queue, store};
 use diesel_async::AsyncPgConnection;
 use std::time::Duration;
 
+/// Persist the outcome of a decision cycle that suspended the workflow.
+///
+/// It first writes the side effects of the batch: update results, search
+/// attributes, current details, stream chunks, logs, progress and mutex
+/// releases. It then routes the batch to the persist function of its shape.
+/// A shape that no arm persists fails the run, while this worker still holds
+/// the claim. A child-spawn admission error requeues the task with a backoff.
+/// Any other error goes through [`fail_execution_on_error`].
+///
+/// # Errors
+///
+/// Returns the errors that [`fail_execution_on_error`] passes through, the
+/// error of its own failure write, and the error of a backoff requeue.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn handle_suspended_workflow(
     conn: &mut AsyncPgConnection,
@@ -311,9 +324,9 @@ pub(super) async fn handle_suspended_workflow(
         // Issue #950: the generalized HETEROGENEOUS batch — any combination of
         // activities, durable timers, signal waits and child workflows from one
         // `join!`/`try_join!`/`ctx.race()`. This is deliberately the LAST arm before
-        // the fail-loud path. Every shape above still takes its own dedicated persist
-        // function, so existing histories are byte-for-byte unchanged (AC6). This arm
-        // only claims batches that terminally failed the workflow before this issue.
+        // the fail-loud path. Every shape above keeps its own dedicated persist
+        // function, so the histories of those shapes do not change (AC6). This arm
+        // claims only the batches that no arm above persists.
         persist_mixed_suspension_batch(
             conn,
             registry,
@@ -391,6 +404,10 @@ pub(super) fn decision_boundary_reserve(registry: &HandlerRegistry, appends: boo
 /// follows only when a row exists at or past `decision_start`. A decision
 /// that writes none gets no boundary, even when another writer appended
 /// meanwhile.
+///
+/// # Errors
+///
+/// Returns the error of the boundary append.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn record_decision_boundary(
     conn: &mut AsyncPgConnection,
@@ -425,6 +442,18 @@ pub(super) async fn record_decision_boundary(
     Ok(())
 }
 
+/// Pass `result` through, or fail the task and its run terminally with its
+/// error.
+///
+/// Blameless errors pass through with no write: a capability miss, a fenced
+/// decision, an ambiguous claim and a transaction conflict. The dispatcher
+/// releases or resets the task for them. Every other error fails the run and
+/// is returned.
+///
+/// # Errors
+///
+/// Returns the original error. When the failure write fails, returns that
+/// error instead, unless it only reports an aborted transaction.
 #[doc(hidden)]
 pub async fn fail_execution_on_error<T>(
     conn: &mut AsyncPgConnection,
@@ -508,7 +537,7 @@ pub(super) fn is_aborted_transaction(error: &HarvestError) -> bool {
 ///
 /// It is a congestion signal like worker capacity, not a worker-crash or
 /// divergent-build signal. So this uses a fixed (non-growing) jittered window,
-/// not the unbounded exponential ramp of [`nd_block_backoff`]. Quota capacity
+/// not the unbounded exponential ramp of `nd_block_backoff`. Quota capacity
 /// should free up on an ordinary timescale, with no deploy rollback. Examples
 /// are a sibling execution of the target type that completes, or an operator
 /// who clears DLQ entries. Reuses [`crate::sessions::acquire_retry_backoff`],
@@ -525,6 +554,7 @@ pub(super) fn is_aborted_transaction(error: &HarvestError) -> bool {
 /// seconds of margin for that poll-interval + dispatch overhead. It still
 /// comfortably avoids a hot loop, which is the actual bug this backoff fixes.
 const QUOTA_RETRY_BACKOFF_MIN: Duration = Duration::from_millis(500);
+/// Upper bound of the quota retry backoff. See [`QUOTA_RETRY_BACKOFF_MIN`].
 const QUOTA_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(3);
 
 /// Defer a child-spawn **admission** failure with a bounded jittered backoff
@@ -541,6 +571,10 @@ const QUOTA_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(3);
 /// hot-spin at poll cadence forever, burning a workflow slot and a connection
 /// per iteration. `requeue_workflow_task_for_quota_retry` is durably
 /// scheduled and survives a worker restart.
+///
+/// # Errors
+///
+/// Returns the error of the requeue.
 pub(super) async fn requeue_child_spawn_admission_error(
     conn: &mut AsyncPgConnection,
     task_id: uuid::Uuid,
@@ -615,7 +649,12 @@ pub(super) async fn requeue_child_spawn_admission_error(
 /// Returns `Ok(true)` when `error` was a quota rejection and the backoff
 /// requeue succeeded. The caller then returns `Ok(())`, because the error is
 /// already handled. Returns `Ok(false)` when the caller should fall through
-/// to its own error handling.
+/// to its own error handling. A `ShardUnavailable` error is requeued the same
+/// way, and also returns `Ok(true)`.
+///
+/// # Errors
+///
+/// Returns the error of the requeue.
 pub(super) async fn recover_from_child_quota_exceeded(
     conn: &mut AsyncPgConnection,
     task_id: uuid::Uuid,
@@ -678,12 +717,12 @@ pub(super) async fn recover_from_child_quota_exceeded(
 /// Zero progress is an empty command set, or a command combination that this
 /// worker does not know how to persist.
 ///
-/// [`handle_suspended_workflow`]'s catch-all branch used to reach straight for
-/// [`persist_workflow_failure`], with no ownership recheck at all. Under the
-/// old 100 ms suspension timer (removed by issue #1797), a live dispatch
-/// could suspend empty-handed while it was still mid-flight on other I/O. It
-/// was then failed terminally under the **stale** `worker_id`. The row could
-/// already belong to someone else. Examples are a poison-pill reclaim, an
+/// Without an ownership recheck, the catch-all branch of
+/// [`handle_suspended_workflow`] would call `persist_workflow_failure` under a
+/// possibly **stale** `worker_id`. A dispatch that suspends empty-handed then
+/// fails a run whose row can already belong to someone else. Issue #1797
+/// removed the 100 ms suspension timer that once produced such dispatches.
+/// Examples of a new owner are a poison-pill reclaim, an
 /// operator action, or the claim-theft race of issue #804. Issue #804 guards
 /// the `AfterHandler` capability-miss branch against that race. That guard
 /// covers only the path through [`persist_scheduled_activities`]. A handler
@@ -711,7 +750,7 @@ pub(super) async fn recover_from_child_quota_exceeded(
 /// **The release itself does not happen here.** This function is called
 /// from inside the persistence transaction of `process_workflow_task`. That
 /// transaction holds the lock of the *execution* row for its whole duration
-/// (the `FOR UPDATE` of [`check_paused_and_park`]).
+/// (the `FOR UPDATE` of `check_paused_and_park`).
 /// `commit_terminal_failure_if_still_claimed` opens its own transaction
 /// internally. One is already open here, so Diesel issues a `SAVEPOINT`
 /// rather than a fresh `BEGIN`. Postgres does **not** release a lock held by
@@ -734,6 +773,11 @@ pub(super) async fn recover_from_child_quota_exceeded(
 /// no other lock held. A genuine transfer updates nothing: the new owner keeps
 /// the row, unchanged. A spurious skip-locked miss is released back to
 /// `PENDING` for a fresh dispatch attempt.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::SuspendedClaimAmbiguous`] when the claim is lost
+/// or the evidence changed, and the error of the failure commit.
 #[doc(hidden)]
 pub async fn fail_suspended_workflow_if_still_claimed(
     conn: &mut AsyncPgConnection,
@@ -785,6 +829,12 @@ pub async fn fail_suspended_workflow_if_still_claimed(
 /// is non-terminal: `fail_execution_on_error` passes it through, so the
 /// dispatch path can release the task. So it is not evidence that the body
 /// stopped panicking. See [`failure_clears_panic_strike`].
+///
+/// # Errors
+///
+/// The errors of [`fail_execution_on_error`].
+///
+/// [`failure_clears_panic_strike`]: super::strikes::failure_clears_panic_strike
 pub(super) async fn fail_workflow_execution_clearing_strikes<T>(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,
@@ -804,6 +854,12 @@ pub(super) async fn fail_workflow_execution_clearing_strikes<T>(
 ///
 /// Issue #2251: with owner mode on, a failed load can only re-pend the task.
 /// See [`load_failure_fails_task`]. `Ok(None)` is that re-pend.
+///
+/// # Errors
+///
+/// Returns the load error after it fails the task. Returns it with no write
+/// when an owner-mode task snapshot holds no claim. Returns the error of the
+/// fail write or the re-pend.
 pub(super) async fn load_task_execution(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,

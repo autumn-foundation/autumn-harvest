@@ -69,10 +69,10 @@ impl Worker {
             .iter()
             .map(|s| s.as_i32())
             .collect();
-        // Advertise the tuned ceiling (max_slots), not the static config
-        // value. So it never diverges from the tuned in_flight_count the
-        // heartbeat reports (issue #548 review). With no tuner, these fields
-        // equal the static config values, so nothing changes.
+        // Advertise the tuned ceiling (`max_slots`), not the static config
+        // value. So it never diverges from the tuned `in_flight_count` that
+        // the heartbeat reports (issue #548). With no tuner, these fields
+        // equal the static config values.
         let max_concurrency =
             i32::try_from(self.workflow_permit_total + self.activity_permit_total)
                 .unwrap_or(i32::MAX);
@@ -196,7 +196,8 @@ impl Worker {
         (registration_pending_per_shard, bucket_retries)
     }
 
-    /// Auto-upsert rate-limiting buckets for activities registered on this worker.
+    /// Upserts the static rate-limit buckets of the activities registered on
+    /// this worker.
     ///
     /// Returns `false` when a bucket may be missing: the acquire failed, or a
     /// bucket write failed. The claim gate fails closed on a missing bucket,
@@ -353,7 +354,10 @@ impl Worker {
         self.close_workflow_cache().await;
     }
 
-    /// Transition this worker's status in the fleet table.
+    /// Sets the status of this worker in the fleet table.
+    ///
+    /// Best effort: a failure is logged. The write runs under the live shard
+    /// fence, and a process that lost DR write authority skips it.
     ///
     /// `acquire_bound` follows `shard_acquire_bound`. `None` on the
     /// single-shard path uses the pool's own bound (issue #1788). `Some(_)`
@@ -401,9 +405,10 @@ impl Worker {
         .await;
     }
 
-    /// Emit rate-limit throttle metrics for all bound queues.
+    /// Emits rate-limit throttle metrics for all bound queues.
     ///
-    /// The weighted and unweighted poll paths share it.
+    /// The weighted and unweighted poll paths share it. A failed read emits
+    /// nothing.
     pub(super) async fn emit_throttle_metrics(&self, conn: &mut AsyncPgConnection) {
         // `check_throttled_keys` returns bounded activity names, not raw bucket
         // keys. So these labels on the throttle counter are cardinality-safe

@@ -15,10 +15,22 @@ use crate::{queue, signal, store};
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 
-// Issue #1243: the codec registry pushed this one past the pedantic
-// argument limit. Bundling the existing parameters into a struct is a
-// wider refactor than routing codecs warrants. worker.rs already carries
-// this allow on thirteen siblings.
+/// Persist a decision that waits for a signal or an external op, and park
+/// the workflow task.
+///
+/// One transaction appends the bookkeeping events, writes the timer and
+/// detached-spawn changes, cancels race losers and parks the row. After the
+/// commit, it starts the deferred child runs. It then self-wakes when a wake
+/// raced the park, a signal is already pending, or an awaited external op
+/// already has its terminal.
+///
+/// # Errors
+///
+/// Returns an owner-fence error when this process no longer owns the
+/// decision, and a database or codec error when a read or write fails.
+// Issue #1243: the codec registry parameter takes this function past the
+// pedantic argument limit. A parameter struct is a wider refactor than
+// routing codecs warrants.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_signal_wait_park(
     conn: &mut AsyncPgConnection,
@@ -88,9 +100,9 @@ pub(super) async fn persist_signal_wait_park(
     }
 
     // A signal may have arrived while this task was actively running (before the
-    // park above).  `send_signal` would have called `wake_workflow_task` at that
-    // point but found no parked task to wake.  Re-check now that we are parked
-    // and self-wake if any unconsumed signals are waiting.
+    // park above). `send_signal` then called `wake_workflow_task` but found no
+    // parked task to wake. Re-check now that the task is parked, and self-wake
+    // if any unconsumed signals are waiting.
     //
     // Safety: if a new signal arrives *after* this check returns empty, its
     // `send_signal` caller calls `wake_workflow_task` and finds this
@@ -247,11 +259,16 @@ pub(super) async fn process_mutex_releases_from_commands(
 ///   next cycle replays and `match_mutex_granted` resolves the grant inline.
 /// - `Enqueued` → park capturing `had_wake_requested`; post-commit self-wake if a
 ///   racing releaser's wake was captured OR the caller is now grantable-head.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`] when `commands` holds no `AcquireMutex`.
+/// Returns an owner-fence error when this process no longer owns the
+/// decision, and a database or codec error when a write fails.
 #[allow(clippy::too_many_lines)]
-// Issue #1243: the codec registry pushed this one past the pedantic
-// argument limit. Bundling the existing parameters into a struct is a
-// wider refactor than routing codecs warrants. worker.rs already carries
-// this allow on thirteen siblings.
+// Issue #1243: the codec registry parameter takes this function past the
+// pedantic argument limit. A parameter struct is a wider refactor than
+// routing codecs warrants.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn persist_mutex_acquire_park(
     conn: &mut AsyncPgConnection,
@@ -402,6 +419,19 @@ pub(super) async fn persist_mutex_acquire_park(
     Ok(())
 }
 
+/// Persist a decision that waits on activities that are already scheduled,
+/// and park the workflow task.
+///
+/// The transaction locks the execution row, appends the bookkeeping events,
+/// cancels race losers and parks the row. It wakes the workflow at once when
+/// one of `activity_ids` already has a terminal event, or when a wake raced
+/// the park.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::NotFound`] when the execution row is missing. Returns
+/// an owner-fence error when this process no longer owns the decision, and a
+/// database or codec error when a read or write fails.
 pub(super) async fn persist_activity_wait_park(
     conn: &mut AsyncPgConnection,
     detached_spawns: DetachedSpawnPersistence<'_>,
@@ -490,11 +520,18 @@ pub(super) async fn persist_activity_wait_park(
 /// Returns `true` when at least one failure was synthesized — the caller must
 /// then wake the workflow unconditionally, since nothing external will.
 ///
-/// Extracted from [`persist_scheduled_activities`] (issue #950) so the
-/// generalized mixed-batch path enforces the identical guarantee.
+/// [`persist_scheduled_activities`] and the mixed-batch path both call it
+/// (issue #950), so both enforce the identical guarantee.
 ///
 /// The check skips each activity in `settled`. A fork record settled it, so
-/// no host runs it (issue #2000).
+/// no host runs it (issue #2000). A drop release (issue #2193) of a broken
+/// session fails its task row only, with no event, so it does not count.
+///
+/// # Errors
+///
+/// Returns a database or codec error when a read or write fails.
+///
+/// [`persist_scheduled_activities`]: super::activity_enqueue::persist_scheduled_activities
 pub(super) async fn fail_activities_for_broken_sessions(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,

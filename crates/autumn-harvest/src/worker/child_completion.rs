@@ -60,6 +60,16 @@ use std::collections::HashSet;
 /// events for the same timer. When no `__child_timeout` deadline is due (a
 /// plain child-await, or a child that beat its deadline), this returns `0` and
 /// appends nothing. That is byte-identical to the pre-#779 wake path.
+///
+/// Returns the count of `TimerFired` events appended. A missing parent row
+/// gives `0`.
+///
+/// # Errors
+///
+/// Returns a database error when a lock, read or update fails, and the
+/// error of the `TimerFired` append.
+///
+/// [`ingest_due_timers_and_signals`]: super::wake_ingest::ingest_due_timers_and_signals
 #[doc(hidden)] // exposed for the #779 integration tests; not a stable API
 pub async fn materialize_due_child_timeout_deadlines(
     conn: &mut AsyncPgConnection,
@@ -247,7 +257,7 @@ pub async fn parent_is_on_another_shard(
 /// Append `ChildWorkflowCompleted` and wake the parent's workflow task.
 ///
 /// Delegates to [`wake_parent_for_child_completion_with_codecs`] under the
-/// identity registry (issue #1243 review, P2). A payload-bearing call site
+/// identity registry (issue #1243). A payload-bearing call site
 /// should use the `_with_codecs` sibling instead. This wrapper keeps the
 /// pre-#1243 public signature for an out-of-tree caller.
 ///
@@ -313,6 +323,17 @@ pub async fn wake_parent_for_child_completion_with_codecs(
     queue::wake_workflow_task(conn, parent_exec_id).await
 }
 
+/// Append `ChildWorkflowFailed` and wake the parent's workflow task.
+///
+/// `error` is the raw failure string of the child. A typed failure envelope
+/// fills `error_type`, `details` and `non_retryable` of the event. A due child
+/// deadline lands first, as in [`wake_parent_for_child_completion_with_codecs`].
+/// A cross-shard parent gets no append here: the relay delivers that wake.
+///
+/// # Errors
+///
+/// Returns the error of the shard check, the deadline materializer, the
+/// append or the wake. A missing parent row gives [`HarvestError::NotFound`].
 #[doc(hidden)] // exposed for the #779 integration tests; not a stable API
 pub async fn wake_parent_for_child_failure(
     conn: &mut AsyncPgConnection,
@@ -347,6 +368,22 @@ pub async fn wake_parent_for_child_failure(
     queue::wake_workflow_task(conn, parent_exec_id).await
 }
 
+/// Persist the completion of a child workflow and wake its parent, in one
+/// transaction.
+///
+/// The transaction checks the decision fence and the task claim. It appends
+/// `WorkflowCompleted` and closes the row and the task. It runs the
+/// parent-close cascade and the completion triggers. It then appends
+/// `ChildWorkflowCompleted` to the parent. After the commit it spawns the
+/// deferred starts and reports unfinished handlers of the closed children.
+///
+/// Returns `(exec_id, None)`.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::TerminalWriteClaimAmbiguous`] when the claim is no
+/// longer held. Also returns the error of the decision fence, and any append,
+/// update, codec or database error inside the transaction.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn persist_child_workflow_completion(
@@ -434,6 +471,20 @@ pub async fn persist_child_workflow_completion(
     Ok((exec_id, None))
 }
 
+/// Persist the failure of a child workflow and wake its parent, in one
+/// transaction.
+///
+/// The failure counterpart of [`persist_child_workflow_completion`]. The child
+/// row stores the decoded message. The parent receives the raw `error`, so its
+/// `ChildWorkflowFailed` keeps the typed fields.
+///
+/// Returns `(exec_id, None)`.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::TerminalWriteClaimAmbiguous`] when the claim is no
+/// longer held. Also returns the error of the decision fence, and any append,
+/// update or database error inside the transaction.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn persist_child_workflow_failure(
@@ -523,12 +574,12 @@ pub async fn persist_child_workflow_failure(
 
 /// Compute the distinct `(workflow_name, quota_key)` pairs a batch of
 /// `SpawnDetachedChildWorkflow` commands needs locked, without acquiring any
-/// lock (issue #1228, Finding 2; issue #1484 review).
+/// lock (issue #1228, Finding 2; issue #1484).
 ///
 /// [`create_detached_child_executions`] calls this and locks the result
 /// itself for a caller that spawns ONLY detached children in a transaction.
 /// A caller that ALSO spawns awaited children in the same transaction needs
-/// more (issue #1484 review: `persist_all_started_child_workflows` and
+/// more (issue #1484: `persist_all_started_child_workflows` and
 /// `persist_mixed_suspension_batch`). Such a caller unions this set with its
 /// own awaited-child key set instead. It locks the combined result in one
 /// sorted pass, before either insertion phase runs. Splitting the
@@ -542,6 +593,10 @@ pub async fn persist_child_workflow_failure(
 /// So it can miss an in-batch duplicate `child_id`. The insertion loop's own
 /// fresh per-child check still catches that case. Missing one here only
 /// means one harmless extra lock stays held for the rest of the transaction.
+///
+/// # Errors
+///
+/// Returns a database error when the existing-row query fails.
 pub(super) async fn detached_child_quota_lock_keys(
     conn: &mut AsyncPgConnection,
     registry: &HandlerRegistry,
@@ -620,8 +675,16 @@ pub(super) async fn detached_child_quota_lock_keys(
 /// Re-locks whatever [`detached_child_quota_lock_keys`] reports for this
 /// batch. `pg_advisory_xact_lock` is re-entrant per transaction (issue
 /// #1228, Finding 2). So a caller that already locked this exact set up
-/// front (issue #1484 review) pays only a harmless repeat acquisition. It
+/// front (issue #1484) pays only a harmless repeat acquisition. It
 /// never takes a second, distinct lock.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::HandlerNotRegistered`] when a detached child has
+/// no handler here, which leaves nothing inserted. Returns
+/// [`HarvestError::PayloadTooLarge`] for an oversized quota key, the
+/// `QuotaExceeded` error of quota admission, a cross-shard preflight error,
+/// and any codec or database error.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn create_detached_child_executions(
     conn: &mut AsyncPgConnection,
@@ -654,11 +717,11 @@ pub(super) async fn create_detached_child_executions(
     // Issue #1228, Finding 2: pre-acquire every distinct quota advisory lock
     // this batch of detached children will need. Acquire them in one
     // deterministic (sorted) order, BEFORE inserting any child row below.
-    // This mirrors the fix issue #946 already applied to the awaited-child
-    // fan-out (`persist_all_started_child_workflows`) for the identical
-    // hazard. The loop below used to lock each child's key one at a time,
-    // in raw command order. Two concurrent parents can spawn detached
-    // children under the same keys in OPPOSITE command order. Each could
+    // The awaited-child fan-out (`persist_all_started_child_workflows`) does
+    // the same for the identical hazard (issue #946). Do not lock each
+    // child's key one at a time, in raw command order. Two concurrent
+    // parents can spawn detached children under the same keys in OPPOSITE
+    // command order. Each could
     // then hold one key while it waits on the other. That is a classic
     // ABBA wait-for cycle. Postgres resolves it by aborting one transaction
     // with a raw `deadlock_detected` error. That error is not
@@ -667,7 +730,7 @@ pub(super) async fn create_detached_child_executions(
     // breach. Sorting the lock order removes the cycle. Every transaction
     // reaching this fan-out locks the SAME keys in the SAME order.
     //
-    // Issue #1484 review: the key computation itself lives in
+    // Issue #1484: the key computation itself lives in
     // `detached_child_quota_lock_keys`. A caller that ALSO spawns awaited
     // children in this same transaction can then union both sets. It locks
     // them together, before either insertion phase. Locking here always
@@ -766,8 +829,8 @@ pub(super) async fn create_detached_child_executions(
                 )
             });
         // Clamp the detached child's retry policy by the server-side ceiling (issue #523).
-        // Detached children bypass StartWorkflowParams where the ceiling is normally applied,
-        // so we apply it here before serializing the policy to the execution row.
+        // Detached children bypass `StartWorkflowParams`, which applies the ceiling
+        // elsewhere. So this clamp runs before the policy goes to the execution row.
         let detached_retry_policy = detached_retry_policy.map(|mut p| {
             if let Some(ceiling) = registry.max_workflow_attempts_ceiling {
                 p.max_attempts = p.max_attempts.min(ceiling);
@@ -896,7 +959,6 @@ pub(super) async fn create_detached_child_executions(
         )
         .await?;
 
-        // Enqueue child task.
         let mut params = queue::EnqueueParams::new(
             parent_execution.queue_name.clone(),
             TaskType::Workflow,

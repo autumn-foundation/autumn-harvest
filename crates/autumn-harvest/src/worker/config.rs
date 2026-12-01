@@ -8,14 +8,10 @@ use std::time::Duration;
 /// (issue #1796).
 pub(super) const NOTIFY_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Type alias for the deadpool-managed async Diesel connection pool.
+/// The deadpool pool of async Diesel Postgres connections.
 pub type DbPool = deadpool::managed::Pool<
     diesel_async::pooled_connection::AsyncDieselConnectionManager<diesel_async::AsyncPgConnection>,
 >;
-
-// ---------------------------------------------------------------------------
-// WorkerRuntimeConfig
-// ---------------------------------------------------------------------------
 
 /// Default interval between queue poll attempts when a worker is idle.
 ///
@@ -106,10 +102,11 @@ pub struct WorkerRuntimeConfig {
     pub worker_id: String,
     /// Queue names this worker polls.
     pub queues: Vec<String>,
-    /// Optional per-queue dispatch weights (issue #515). Empty = default unchanged behaviour.
+    /// Optional per-queue dispatch weights (issue #515). A queue absent from
+    /// the map has weight 1, so an empty map weights every queue equally.
     pub queue_weights: std::collections::HashMap<String, u32>,
-    /// Rotate claims across fairness keys (issue #1976). `false` = the
-    /// unchanged claim statement.
+    /// Rotate claims across fairness keys (issue #1976). `false` keeps the
+    /// claim statement that ignores fairness keys.
     pub fairness_keys: bool,
     /// Optional Postgres URL for LISTEN/NOTIFY wakeups.
     pub notification_database_url: Option<String>,
@@ -130,7 +127,8 @@ pub struct WorkerRuntimeConfig {
     pub claim_slots_per_shard: Option<std::num::NonZeroU16>,
     /// The most rows that one claim statement takes. `None` takes one. The
     /// conversion from [`crate::builder::WorkerConfig`] carries its value,
-    /// which is [`DEFAULT_CLAIM_BATCH_MAX`] by default. A struct literal
+    /// which is [`DEFAULT_CLAIM_BATCH_MAX`](crate::builder::DEFAULT_CLAIM_BATCH_MAX)
+    /// by default. A struct literal
     /// names its own value. See
     /// [`crate::builder::WorkerConfig::with_claim_batch_max`].
     pub claim_batch_max: Option<std::num::NonZeroU8>,
@@ -204,8 +202,8 @@ pub struct WorkerRuntimeConfig {
     pub sharded_pool: Option<crate::shard::ShardedDbPool>,
     /// Hard ceiling on durable event count per execution (issue #493). `None` = no ceiling.
     pub max_workflow_history_events: Option<u64>,
-    /// Opt-in adaptive dispatch-slot tuner (issue #548). `None` = today's
-    /// fixed-concurrency semaphore behaviour, byte-for-byte unchanged.
+    /// Opt-in adaptive dispatch-slot tuner (issue #548). `None` keeps the
+    /// fixed-concurrency dispatch semaphores.
     pub slot_tuner: Option<crate::slot_tuner::SlotTunerConfig>,
     /// Advertised worker-session capacity (issue #606). `0` (the default)
     /// means sessions are disabled on this worker.
@@ -230,12 +228,11 @@ pub struct WorkerRuntimeConfig {
     /// while `effective_config` still advertised the configured one.
     ///
     /// So the whole [`DrConfig`], not only `fencing`, travels with the
-    /// conversion that produced it (finding 6). An earlier revision carried
-    /// only `fencing` on the struct, on the theory that racing the other
-    /// three fields "only changes sampler timing". Finding 6 disproved that
-    /// once `slot_prefix` joined them. The prefix decides which walsenders
-    /// count as this deployment's DR replication at all, so racing it can
-    /// silently change *what* is sampled, not merely *when*.
+    /// conversion that produced it. Do not carry only `fencing` here on the
+    /// theory that a race on the other fields "only changes sampler timing".
+    /// `slot_prefix` decides which walsenders count as the DR replication of
+    /// this deployment. So a race on it can silently change *what* is sampled,
+    /// not merely *when*.
     ///
     /// [`DrConfig`]: crate::replication::DrConfig
     pub dr: crate::replication::DrConfig,
@@ -256,10 +253,11 @@ impl WorkerRuntimeConfig {
     /// from". See `shard_fanout::worker_covers_shard` and issue #1150.
     ///
     /// **Idempotent by construction**: a non-empty list is left untouched,
-    /// whether configured or already auto-resolved. So [`Worker::new`] and
-    /// `runner.rs` can both call it without drift or double application.
+    /// whether configured or already auto-resolved. So
+    /// [`Worker::new`](crate::worker::Worker::new) and `runner.rs` can both
+    /// call it without drift or double application.
     ///
-    /// It is also why `From<WorkerConfig>` must **not** call it. A runner
+    /// `From<WorkerConfig>` must **not** call it. A runner
     /// assigns [`sharded_pool`](Self::sharded_pool) onto the runtime config
     /// *after* the conversion. Resolving during the conversion would see no
     /// pool and do nothing. Resolve only where the pool is final: in
@@ -295,10 +293,17 @@ impl WorkerRuntimeConfig {
     ///
     /// Returns [`HarvestError::Config`] if `queues` is empty, if
     /// `max_concurrent_claims` is 0, if `claim_slots_per_shard` exceeds
-    /// [`crate::builder::MAX_CLAIM_SLOTS_PER_SHARD`], or if
-    /// `cancellation_grace_period` exceeds [`MAX_CANCELLATION_GRACE_PERIOD`].
-    /// With `fairness_keys` on, it also rejects a queue name that the weight
-    /// API does not accept.
+    /// [`crate::builder::MAX_CLAIM_SLOTS_PER_SHARD`], if
+    /// `gauge_sample_interval` is zero, or if `cancellation_grace_period`
+    /// exceeds [`MAX_CANCELLATION_GRACE_PERIOD`]. A `slot_tuner` with
+    /// `max_slots` or `min_slots` of 0 gives the same error. With
+    /// `fairness_keys` on, it also rejects a queue name that the weight API
+    /// does not accept.
+    ///
+    /// Some other mistakes only log a warning. One is a `queue_weights` key for
+    /// a queue that the worker does not poll. Another is `fairness_keys` with
+    /// priority ageing. The last is a slot-tuner band with `min_slots` over
+    /// `max_slots`, or one that excludes a concurrency limit.
     pub fn validate(&self) -> HarvestResult<()> {
         if self.queues.is_empty() {
             return Err(HarvestError::Config(
@@ -421,14 +426,13 @@ impl From<WorkerConfig> for WorkerRuntimeConfig {
         // `start_idempotency::set_purge_window_secs`, which threads a duration
         // knob without a new field on every call site.
         crate::mutex::set_mutex_lease_ttl(cfg.mutex_lease_ttl);
-        // Also published to the process-global `DrConfig` the persist-assert
-        // and admin-introspection paths read (issue #954). `Self.dr` below
-        // carries the SAME value directly, rather than a later
-        // `Worker::new` reading it back off this global (finding 6). A
-        // `WorkerRuntimeConfig` can be built and stored long before
-        // `Worker::new` consumes it. An unrelated conversion in between
-        // would otherwise overwrite the last-writer-wins global underneath
-        // it.
+        // Publish the DR config to the process-global `DrConfig` too. The
+        // persist-assert and admin-introspection paths read it (issue #954).
+        // `Self.dr` below carries the SAME value directly. `Worker::new` must
+        // not read it back from this global. A `WorkerRuntimeConfig` can be
+        // built and stored long before `Worker::new` consumes it. An
+        // unrelated conversion in between would overwrite the
+        // last-writer-wins global underneath it.
         let dr = crate::replication::DrConfig {
             fencing: cfg.dr_fencing,
             sample_interval: cfg.replication_sample_interval,

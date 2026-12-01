@@ -153,6 +153,22 @@ async fn fail_attempt_before_handler(
     finalized.map(|_| ())
 }
 
+/// Runs one claimed activity task, from its gates to its recorded outcome.
+///
+/// The reserved session activities go to their own handlers. Every other
+/// task passes the circuit breaker, the adaptive limit, the retry budget and
+/// the dispatch-time rate limit, in that order. A gate that defers the task
+/// returns `Ok(())` before `ActivityStarted`, so it appends no event. A
+/// started attempt runs its handler, then writes its result under its claim.
+/// Each attempt reports to the outlier window in `task_outcomes`, or to
+/// `deferred_failure` when the dispatch loop releases its claim.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::HandlerNotRegistered`] when this worker has no
+/// handler for the activity, so the dispatch path releases the claim. Returns
+/// a transient database error unchanged for the same reason. Returns a
+/// database error when a setup write or the result write fails.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) async fn process_activity_task(
     pool: &DbPool,
@@ -239,7 +255,7 @@ pub(super) async fn process_activity_task(
     }
 
     let Some(activity) = registry.activities.get(activity_name) else {
-        // Issue #804 (AC2): mirror of the workflow path above. Return the typed
+        // Issue #804 (AC2): as on the workflow path. Return the typed
         // capability-miss error un-failed, so the dispatch path can release
         // this claim for a capable peer. It does not terminally fail the owning
         // execution over a transient fleet-capability skew.
@@ -254,7 +270,7 @@ pub(super) async fn process_activity_task(
 
     // Circuit breaker (issue #369): consult the breaker before doing anything
     // durable. `on_dispatch` is a pure in-process decision (it may admit the
-    // half-open probe), so it is safe to run before we append ActivityStarted.
+    // half-open probe), so it is safe to run before the ActivityStarted append.
     let circuit_breakers = registry.circuit_breakers();
     let dispatch_decision = circuit_breakers.on_dispatch(activity_name, std::time::Instant::now());
     // The dispatch token is threaded into `on_result` below so the breaker can
@@ -610,8 +626,8 @@ pub(super) async fn process_activity_task(
     // has genuinely started (ActivityStarted appended). This is *past* the
     // dispatch-time no-op gates. The rate-limit defer
     // (`defer_rate_limited_task`) and the already-terminal/cancelled no-op
-    // above both return before this point. So a deferred task no longer
-    // inflates the started-task count and depresses the p99 capacity SLI during
+    // above both return before this point. So a deferred task does not
+    // inflate the started-task count and depresses the p99 capacity SLI during
     // throttling. The circuit-breaker short-circuit path falls through here
     // too. It is a genuine start that fails fast with CircuitOpen, so it is
     // correctly counted. `schedule_to_start_secs` measures from task
@@ -846,12 +862,11 @@ pub(super) async fn process_activity_task(
     // differs from a poll-phase panic.
     // Issue #680: build the activity execution future through the configured
     // interceptor chain. With no interceptors registered,
-    // `dispatch_with_interceptors` is a zero-allocation direct call to the same
-    // `(activity.handler)(&ctx, input)` terminal as before. It constructs a
-    // stack `ActivityInvocation` + slice borrow but boxes nothing extra. So the
-    // dispatch path is functionally unchanged for the default (no-interceptor)
-    // case. The whole chain, interceptors and handler alike, is constructed
-    // inside `catch_construct` and polled inside `catch_unwind`. So a panic in
+    // `dispatch_with_interceptors` is a zero-allocation direct call to
+    // `(activity.handler)(&ctx, input)`. It constructs a stack
+    // `ActivityInvocation` + slice borrow but boxes nothing extra. The whole
+    // chain, interceptors and handler alike, is constructed inside
+    // `catch_construct` and polled inside `catch_unwind`. So a panic in
     // an interceptor or the handler is contained on the identical retryable
     // HandlerPanic path (issue #782). Interceptors run AFTER the
     // circuit-breaker admit gate above, so a circuit-open short-circuit never
@@ -869,7 +884,7 @@ pub(super) async fn process_activity_task(
     // circuit-breaker, metrics, and DLQ behavior are identical. A pool-checkout
     // failure during resolution maps to a RETRYABLE typed failure, so the row
     // leaves RUNNING and can retry. A raw `?` would strand it. A non-WASM
-    // activity takes the native path below byte-for-byte unchanged.
+    // activity takes the native path below.
     #[cfg(feature = "wasm-activities")]
     let wasm_dispatch: Option<crate::wasm_store::WasmDispatch> = match (
         registry.wasm_binding(activity_name),
@@ -1425,7 +1440,7 @@ pub(super) async fn process_activity_task(
     // cannot un-commit the sealed outcome. So any result/error transform it
     // applied after `next.run` is ignored. When that transform turned the
     // committed success into an `Err`, surface the misuse with a single clear
-    // warning (mirroring the previous finalize-path warning).
+    // warning.
     if committed_transactionally {
         if activity_result.is_err() {
             tracing::warn!(
@@ -1562,7 +1577,9 @@ pub(super) async fn process_activity_task(
 /// Count a failed activity setup step in the outlier window (issue #1815).
 ///
 /// A setup step that loses its database write is a failed attempt, as a lost
-/// finalization is. A capability miss is a release, so it is not counted.
+/// finalization is. A capability miss is a release, so it is not counted. An
+/// ambiguous terminal-write claim is not counted either, because the dispatch
+/// path releases it.
 /// The sample keeps the time since `started`, so a slow failing setup shows
 /// in the p99.
 pub(super) fn count_setup_failure<T>(
@@ -1603,7 +1620,9 @@ pub(super) fn record_activity_outcome(
 pub(super) struct FinishedAttempt<'a> {
     pub(super) status: ActivityStatus,
     pub(super) was_cancelled: bool,
+    /// The result of the result write.
     pub(super) finalized: &'a HarvestResult<queue::ClaimWrite>,
+    /// A timeout took the claim of the attempt.
     pub(super) lost_to_timeout: bool,
 }
 
@@ -1655,8 +1674,8 @@ pub(super) const fn finalize_write_for_outcome(
 /// `result` is `Ok(None)` when the task left without a finalize of its own.
 /// Examples are a capacity deferral, a schedule-to-start timeout, a session
 /// broken elsewhere and a malformed task. Those say nothing about the worker,
-/// so they are skipped, and so is a lost claim. An applied finalize is a success, and an
-/// error is a failure.
+/// so they are skipped, and so is a lost claim. An applied finalize is a
+/// success, and an error is a failure.
 pub(super) const fn session_task_outcome(
     result: &HarvestResult<Option<queue::ClaimWrite>>,
 ) -> Option<bool> {
@@ -1727,10 +1746,16 @@ struct ActivityAttempt<'a> {
 /// non-retryable `Err`. So the cap passed to `handle_activity_result` is 0,
 /// which skips a second check.
 ///
-/// Returns `true` when this claim wrote the result, as `handle_activity_result`
-/// does (issue #1809). A repeat that finds an earlier try already committed
-/// returns `false`. The breaker then sees a lost claim and only releases a
-/// probe slot. So a repeat can drop one breaker count, but it never adds one.
+/// Returns [`queue::ClaimWrite::Applied`] when this claim wrote the result, as
+/// `handle_activity_result` does (issue #1809). A repeat that finds an earlier
+/// try already committed returns [`queue::ClaimWrite::LeaseLost`]. The breaker
+/// then sees a lost claim and only releases a probe slot. So a repeat can drop
+/// one breaker count, but it never adds one.
+///
+/// # Errors
+///
+/// Returns an error when every pool acquire fails, or when the upload of a
+/// writer result fails. Returns the error of a write that it does not repeat.
 async fn write_activity_result(
     pool: &DbPool,
     registry: &HandlerRegistry,

@@ -12,6 +12,10 @@ use super::startup::skip_fenced_shutdown_write;
 use std::sync::Arc;
 use std::time::Duration;
 impl Worker {
+    /// Waits for the heartbeat task and every monitoring task to end.
+    ///
+    /// A task that failed or panicked gets a warning and nothing more. The
+    /// orphaned audit-export scanners leave the scanner health registry.
     // A long, flat run of "drain this monitor handle and warn on failure"
     // blocks, one per `WorkerMonitoringHandles` field. It is repetitive, not
     // complex. A split would only move the lines into an equally plain helper.
@@ -256,7 +260,7 @@ impl Worker {
             // Every dispatch body has ended, including one that gives back a
             // claim with no permit (issue #1813).
             self.dispatched.tracker.wait().await;
-            // Try to acquire ALL permits — when we can, all in-flight tasks are done.
+            // Acquire ALL permits. A full acquire means every in-flight task is done.
             let _wf = self
                 .workflow_semaphore
                 .acquire_many(
@@ -335,9 +339,10 @@ impl Worker {
     /// The lease therefore lasts only while a claim of this instance is
     /// current. A body whose claim is lost, for example to `start_to_close`,
     /// drops its handler after the grace period, see
-    /// [`observe_task_cancellation`]. Two live instances with the same worker
-    /// id share one lease row, so each hides the other while both run. That
-    /// is true of the normal heartbeat too.
+    /// [`observe_task_cancellation`](super::observe_task_cancellation). Two
+    /// live instances with the same worker id share one lease row, so each
+    /// hides the other while both run. That is true of the normal heartbeat
+    /// too.
     pub(super) fn keep_lease_while_handlers_run(
         &self,
         pools: Vec<(Option<crate::types::ShardId>, DbPool)>,
@@ -469,6 +474,9 @@ impl Worker {
     }
 
     /// Request graceful shutdown of this worker.
+    ///
+    /// It only cancels the shutdown token and returns at once. It does not
+    /// wait for the drain.
     pub fn shutdown(&self) {
         self.shutdown.cancel();
     }

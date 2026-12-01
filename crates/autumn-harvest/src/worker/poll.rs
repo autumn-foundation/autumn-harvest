@@ -84,7 +84,7 @@ impl LoopLean {
     }
 }
 
-/// Store the lean-claim skips that one claim returned (issue #2680).
+/// Stores the lean-claim skips that one claim returned (issue #2680).
 ///
 /// A claim runs inside the conflict retry, which may run it again. So the
 /// claim works on a copy of the skips of its loop and returns the new skips
@@ -146,14 +146,17 @@ pub(super) struct ClaimTarget<'a> {
     /// Set while this shard's registration is not verified.
     pub(super) registration_pending: &'a AtomicBool,
     /// The pool acquisition bound. See [`shard_acquire_bound`].
+    ///
+    /// [`shard_acquire_bound`]: super::shard_metrics::shard_acquire_bound
     pub(super) acquire_bound: Option<Duration>,
     /// Whether the global dispatch channel may serve this target. Only the
     /// single-pool loop allows it.
     pub(super) global_dispatch: bool,
 }
 
-/// One database of an owner decider (issue #2255). The decider idles while
-/// owner mode is off there.
+/// One database of an owner decider (issue #2255).
+///
+/// The decider idles while owner mode is off there.
 ///
 /// See [`Worker::run_owner_decider`].
 pub(super) struct DeciderTarget<'a> {
@@ -164,6 +167,8 @@ pub(super) struct DeciderTarget<'a> {
     /// Set while this shard's registration is not verified.
     pub(super) registration_pending: &'a AtomicBool,
     /// The pool acquisition bound. See [`shard_acquire_bound`].
+    ///
+    /// [`shard_acquire_bound`]: super::shard_metrics::shard_acquire_bound
     pub(super) acquire_bound: Option<Duration>,
 }
 
@@ -255,7 +260,7 @@ pub(super) struct PollPermits {
 }
 
 impl PollPermits {
-    /// Take one free permit of each kind that `admission` allows.
+    /// Takes one free permit of each kind that `admission` allows.
     #[cfg(test)]
     pub(super) fn acquire(
         admission: PollAdmission,
@@ -266,7 +271,7 @@ impl PollPermits {
         Self::acquire_up_to(admission, workflow, activity, 1, &held)
     }
 
-    /// Take up to `per_kind` free permits of each kind that `admission`
+    /// Takes up to `per_kind` free permits of each kind that `admission`
     /// allows. `held` counts them until this value hands them on.
     ///
     /// The count goes up by `per_kind` before the first permit is taken, and
@@ -307,7 +312,7 @@ impl PollPermits {
         }
     }
 
-    /// Take the one workflow permit of an owner take (issue #2255). `None`
+    /// Takes the one workflow permit of an owner take (issue #2255). `None`
     /// when the workflow pool has no free permit.
     pub(super) fn for_owner_take(
         workflow: &Arc<Semaphore>,
@@ -336,7 +341,7 @@ impl PollPermits {
         }
     }
 
-    /// Drop every held permit. Returns how many of each kind went back.
+    /// Drops every held permit. Returns how many of each kind went back.
     ///
     /// The permits go back before the count goes down, so the count is
     /// never below the permits that this poll holds.
@@ -349,8 +354,9 @@ impl PollPermits {
         returned
     }
 
-    /// Take the permit for the `task_type` of a claimed row. The task then
-    /// holds it, so it is a slot in use.
+    /// Takes the permit for the `task_type` of a claimed row. The task then
+    /// holds it, so it is a slot in use. `None` when no permit of that kind
+    /// is held, or the type is unknown.
     pub(super) fn take(&mut self, task_type: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
         use crate::queue::TaskType;
         let (permit, slot_type) = if task_type == TaskType::Workflow.as_str() {
@@ -391,6 +397,8 @@ pub(super) struct CapacityPermit {
 }
 
 impl CapacityPermit {
+    /// Wraps `permit`. Its drop notifies `freed`, and wakes no decider or
+    /// leader until a builder method sets one.
     pub(super) fn new(
         permit: tokio::sync::OwnedSemaphorePermit,
         freed: &Arc<tokio::sync::Notify>,
@@ -440,13 +448,14 @@ impl Drop for CapacityPermit {
 /// back. After that refusal, the wait acts like a bound wait.
 pub(super) struct CapacityWait<'a> {
     pub(super) worker: &'a Worker,
+    /// Whether a release alone ends the wait, with no refusal first.
     pub(super) bound: bool,
     /// Created before `bound` is read. See [`Worker::capacity_wait`].
     pub(super) refused: tokio::sync::futures::Notified<'a>,
 }
 
 impl CapacityWait<'_> {
-    /// Resolve on a released permit or a freed limit slot. An unbound wait
+    /// Resolves on a released permit or a freed limit slot. An unbound wait
     /// first waits for a refusal after its snapshot. The wake clears both
     /// refusal flags, and the loop then polls again.
     ///
@@ -488,6 +497,8 @@ pub(super) struct GateRefused {
 ///
 /// `None` is a reference of unknown type. It has no kind-specific pool to
 /// exhaust, so it is always within share.
+///
+/// [`dispatch_read_size`]: super::dispatch_loop::dispatch_read_size
 pub(super) const fn dispatch_kind_within_share(
     kind: Option<crate::dispatch::DispatchKind>,
     claimed_workflow: usize,
@@ -527,7 +538,7 @@ pub(super) enum ReferenceOutcome {
     Release(Duration),
 }
 
-/// Decide what to do with a reference whose by-id claim returned `None`.
+/// Decides what to do with a reference whose by-id claim returned `None`.
 ///
 /// Split out from the loop so the outcome table in
 /// `docs/plans/2026-09-07-redis-dispatch-worker-integration.md` is testable
@@ -626,7 +637,7 @@ pub(super) struct RefusedPools {
 }
 
 impl RefusedPools {
-    /// Note a reference that went back with no claim attempt.
+    /// Notes a reference that went back with no claim attempt.
     pub(super) const fn note(&mut self, kind: Option<crate::dispatch::DispatchKind>) {
         match kind {
             Some(crate::dispatch::DispatchKind::Workflow) => self.workflow = true,
@@ -651,6 +662,8 @@ pub(super) const DISPATCH_REFUSED_WAIT: Duration = Duration::from_millis(10);
 #[derive(Debug)]
 pub(super) struct ClaimedReference {
     pub(super) task: TaskQueueItem,
+    /// The slot reservation of the claim. The spawned task drops it once it
+    /// holds its permit.
     pub(super) reservation: Option<DispatchReservation>,
 }
 
@@ -660,9 +673,9 @@ pub(super) struct ClaimedReference {
 /// A channel drops a publish for a reference that it has leased out. A task
 /// can put its own row back to `PENDING` within milliseconds. An activity
 /// that fails fast and retries does this. So does one that a limit defers.
-/// The batch acks its references after its last claim. A hint that the task
-/// published before that ack was lost, and the row waited for the reconcile
-/// sweep. A healthy ack takes milliseconds. The bound keeps a stalled
+/// The batch acks its references after its last claim. Without the gate, the
+/// channel drops a hint that the task publishes before that ack. The row then
+/// waits for the reconcile sweep. A healthy ack takes milliseconds. The bound keeps a stalled
 /// channel from holding the hint for the whole batch timeout. The task never
 /// waits, so it cannot hold a pooled connection that the batch needs.
 const DISPATCH_HINT_ACK_WAIT: Duration = Duration::from_secs(1);
@@ -674,8 +687,11 @@ const DISPATCH_HINT_ACK_WAIT: Duration = Duration::from_secs(1);
 /// and every other call, goes straight to the inner channel.
 #[derive(Debug)]
 pub(super) struct AckGatedChannel {
+    /// The channel that every call goes to.
     pub(super) inner: Arc<dyn crate::dispatch::TaskDispatch>,
+    /// The task id of the claimed row.
     pub(super) own_row: uuid::Uuid,
+    /// Becomes `true` when the batch acks the reference of the task.
     pub(super) acked: tokio::sync::watch::Receiver<bool>,
 }
 

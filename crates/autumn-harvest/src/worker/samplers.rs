@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 /// `bounded_queue_depths` reads up to `QUEUE_DEPTH_CAP` index entries per
 /// queue. `oldest_pending_ages` runs correlated concurrency / rate-limit checks.
 /// Both feed gauges that are discarded by the no-op recorder, so issuing them
-/// would be pure waste (issue #501 review).
+/// would be pure waste (issue #501).
 ///
 /// Stops when the cancellation token fires. Queues with zero pending rows are
 /// also reported (as depth 0) so gauges reset cleanly after drains.
@@ -33,7 +33,7 @@ pub(super) fn spawn_queue_depth_sampler(
     // One pool per shard to aggregate over. Single-shard deployments pass a
     // one-element vec. Multi-shard workers pass every shard in the
     // ShardedDbPool, so the gauges reflect fleet-wide backlog and not the
-    // default shard only (issue #522 review). Every worker aggregates the
+    // default shard only (issue #522). Every worker aggregates the
     // same full set, so all workers emit a consistent
     // `harvest.queue.depth{queue}` value.
     pools: Vec<GaugeShard>,
@@ -79,9 +79,7 @@ pub(super) fn spawn_queue_depth_sampler(
             // is misleading, because a down shard looks like zero backlog. A
             // zero-fill on a total outage would clear the gauges and silence
             // autoscaling and alerts. So on ANY failure, skip the emit entirely and
-            // let the gauges hold their last value. That matches the
-            // pre-aggregation single-pool path, which skipped the sample on read
-            // failure (#522).
+            // let the gauges hold their last value (#522).
             let mut read_failed = false;
             for (shard, slot) in pools.iter().zip(slots.iter_mut()) {
                 // Selected against `cancel` (issue #1426), mirroring
@@ -193,11 +191,11 @@ pub(super) fn spawn_concurrency_sampler(
         // saturation trace below either: skip the sampler SQL entirely
         // (issue #1428). Unlike its three siblings, this sampler's
         // saturation trace is a metrics-independent operator signal (see
-        // the doc comment above). The PR #1468 review found that a
-        // blanket `is_enabled()`-only guard would silence it. That happens
-        // for a deployment with no metrics recorder but with DEBUG tracing
-        // on. `tracing::enabled!` keeps that deployment's sampler active,
-        // at zero extra cost for one with neither configured.
+        // the doc comment above). A blanket `is_enabled()`-only guard would
+        // silence it (PR #1468). That happens for a deployment with no
+        // metrics recorder but with DEBUG tracing on. `tracing::enabled!`
+        // keeps that deployment's sampler active, at zero extra cost for one
+        // with neither configured.
         if !telemetry.metrics.is_enabled()
             && !tracing::enabled!(target: "autumn_harvest::worker", tracing::Level::DEBUG)
         {
@@ -316,8 +314,9 @@ pub(super) fn spawn_concurrency_sampler(
     })
 }
 
-/// Periodically sample rate limit buckets from the `harvest_rate_limit_buckets` table
-/// and forward available tokens and refill rates to the configured [`MetricsRecorder`](crate::telemetry::MetricsRecorder).
+/// Periodically sample rate limit buckets from the `harvest_rate_limit_buckets`
+/// table and forward available tokens and refill rates to the configured
+/// [`MetricsRecorder`](crate::telemetry::MetricsRecorder).
 ///
 /// Stops when the cancellation token fires.
 pub(super) fn spawn_rate_limit_sampler(
@@ -351,7 +350,7 @@ pub(super) fn spawn_rate_limit_sampler(
             // rate is the max: it is configured identically per shard, so
             // max == any present value.
             //
-            // Cardinality rule (issue #699 review, #1 / ADR-0001 §7): the sampler
+            // Cardinality rule (issue #699, ADR-0001 §7): the sampler
             // query excludes unbounded per-tenant key families
             // (`dyn-rate:`/`start-throttle:`). Here `key` is a metric LABEL, so a
             // label from a caller-resolved key would create one time-series per
@@ -450,10 +449,9 @@ pub(super) fn spawn_rate_limit_sampler(
 /// The count is exact, and its read does not grow with the DLQ. See
 /// [`crate::dlq::DLQ_DEPTH_SQL`].
 ///
-/// Runs on the same cadence as the queue-depth sampler. For sharded
-/// deployments the caller should spawn one instance per shard, passing the
-/// shard-specific pool; single-shard deployments pass their single pool and
-/// `shard_id = 0`.
+/// Runs on the same cadence as the queue-depth sampler. A sharded deployment
+/// spawns one instance per shard, each with its shard pool. A single-pool
+/// deployment passes its one pool as shard 0.
 ///
 /// Stops when the cancellation token fires.
 pub(super) fn spawn_dlq_depth_sampler(
@@ -650,9 +648,9 @@ pub(super) fn spawn_queue_pause_sampler(
 /// `pub`, not worker-private: the dispatch background publisher installs
 /// unconditionally at startup (issue #1312), including in an API-only
 /// process with `worker_enabled = false`. Such a process still needs this
-/// sampler. A caller with no [`Worker`] at all (`autumn-harvest-plugin`'s
-/// `HarvestRunner`) spawns it directly rather than through
-/// [`Worker::spawn_monitoring_tasks`], which only runs once a `Worker`
+/// sampler. A caller with no [`Worker`](super::Worker) at all
+/// (`autumn-harvest-plugin`'s `HarvestRunner`) spawns it directly rather than
+/// through `Worker::spawn_monitoring_tasks`, which only runs once a `Worker`
 /// exists.
 #[must_use]
 pub fn spawn_dispatch_metrics_sampler(
@@ -841,8 +839,7 @@ pub(super) fn spawn_schedule_overdue_sampler(
 /// configured.
 ///
 /// `*_slot_target` is always present (issue #548). Without a slot tuner, it
-/// equals the static `max_concurrent_*` and never changes. So the output of
-/// this sampler is byte-identical to before the tuner existed.
+/// equals the static `max_concurrent_*` and never changes.
 /// `Semaphore::available_permits()` already excludes any tuner-withheld
 /// permits, because they are genuinely acquired and held, not merely
 /// reserved. So `crate::slot_tuner::slot_occupancy` computes occupancy
@@ -873,8 +870,8 @@ pub(super) fn spawn_worker_slot_sampler(
                 () = tokio::time::sleep(interval) => {}
             }
 
-            // UFCS avoids ambiguity with `RunQueryDsl::load` (in scope in this
-            // module), which also matches a by-value `.load(...)` call.
+            // UFCS form, so a diesel `RunQueryDsl::load` import can never
+            // shadow `AtomicUsize::load` here.
             let wf_target = AtomicUsize::load(&workflow_slot_target, Ordering::Relaxed);
             let (wf_free, wf_held) = poll_held.reading(SlotType::Workflow, || {
                 workflow_semaphore.available_permits()
@@ -1035,13 +1032,9 @@ enum ShardSample {
 
 /// One shard's DR sample: self-fence check, watermark beat, gauges.
 ///
-/// Split out of the sampler loop only because that loop outgrew the line
-/// budget. The ordering commentary that matters lives here, with the steps
-/// it describes.
-///
-/// The cancel-aware acquisition added for issue #1426 pushed this function
-/// itself past the same line limit. The ordering commentary above still
-/// argues against splitting it further.
+/// The ordering commentary that matters lives here, with the steps it
+/// describes. That is why the function stays whole, past the line limit,
+/// with the cancel-aware acquisition of issue #1426.
 #[cfg(feature = "db")]
 #[allow(clippy::too_many_lines)]
 async fn sample_one_shard(
@@ -1134,19 +1127,16 @@ async fn sample_one_shard(
     match crate::replication::query_replication_status(&mut conn, shard_id, slot_prefix).await {
         Ok(crate::replication::ReplicationStatus::Unavailable { reason }) => {
             // The views could not be read — almost always a missing
-            // `GRANT pg_monitor`. Emit NOTHING. Zero standbys here
-            // would page on-call with "replication is down" for a
-            // configuration gap. The topology doc promises that this
-            // degrades the signal, not the engine.
-            // A stale series is the honest representation of "we
-            // cannot see".
+            // `GRANT pg_monitor`. Emit no RPO or standby gauge. Zero
+            // standbys here would page on-call with "replication is
+            // down" for a configuration gap. The topology doc promises
+            // that this degrades the signal, not the engine.
             // A Prometheus gauge keeps exporting its last value
             // until it is changed. So a skipped emit of the RPO and
             // standby gauges does NOT make them stale. It freezes
             // them at the last healthy reading, and the shard goes on
-            // looking fine. The availability signal is what breaks
-            // that: the others stay withheld (emitting `0` standbys
-            // would page for a missing GRANT), and this says why.
+            // looking fine. The availability gauge below breaks that
+            // freeze, and the warning says why.
             telemetry
                 .metrics
                 .record_replication_observable(shard_u16, false);
@@ -1182,7 +1172,7 @@ async fn sample_one_shard(
                     .record_replication_lag_seconds(shard_u16, seconds);
             }
             // Emitted every tick the views are readable, `known = false`
-            // included (issue #954, finding 2). A Prometheus gauge keeps
+            // included (issue #954). A Prometheus gauge keeps
             // exporting its last value. Merely skipping the lag gauge above
             // when the RPO is unknown does not make the dashboard stale. It
             // instead freezes the dashboard at the last healthy reading.

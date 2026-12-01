@@ -89,8 +89,11 @@ pub(super) struct SampledPool {
 /// One sampler event on one pool (issue #1815).
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PoolGaugeChange {
+    /// A sampler starts to read the pool. It emits nothing.
     Join,
+    /// A sampler read the pool's connection counts.
     Sample { in_use: u64, idle: u64 },
+    /// A sampler stops. The last one to leave removes the pool from the sum.
     Leave,
 }
 
@@ -201,6 +204,7 @@ pub(super) struct PollerGuard {
 }
 
 impl PollerGuard {
+    /// Counts one loop on each distinct queue in `queues` and emits the counts.
     pub(super) fn new(
         queues: &[String],
         metrics: &Arc<dyn crate::telemetry::MetricsRecorder>,

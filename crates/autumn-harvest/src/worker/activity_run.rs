@@ -32,6 +32,13 @@ const DRAIN_BEFORE_START_ERROR: &str = "the handler never started";
 /// polled, and the debit is still out.
 ///
 /// Returns whether the release applied under this claim (issue #1809).
+///
+/// # Errors
+///
+/// Returns [`HarvestError::NotFound`] when `task` holds no claim, and a
+/// database error when the requeue fails. A failed refund only logs a warning.
+///
+/// [`HarvestError::NotFound`]: crate::error::HarvestError::NotFound
 pub(super) async fn release_drained_activity(
     conn: &mut AsyncPgConnection,
     task: &TaskQueueItem,
@@ -76,6 +83,7 @@ pub(super) async fn release_drained_activity(
 
 /// How a running activity's handler ended (issue #1813).
 pub(super) struct ActivityRun {
+    /// The handler result, or the error of a cancel or a drain.
     pub(super) result: Result<serde_json::Value, String>,
     /// The drain cancelled the handler, and the handler then returned.
     pub(super) drained: bool,
@@ -119,6 +127,15 @@ async fn unwind_cancelled_activity(
         })
 }
 
+/// Runs one activity handler until it returns, a cancellation arrives, or the
+/// drain cancels it.
+///
+/// A fire of `cancellation_observer` cancels `cancel` and gives the handler
+/// `cancellation_grace_period` to unwind. After that, the handler is dropped
+/// with a cancellation error. A drain also cancels `cancel`. A drain before
+/// the first poll returns [`DRAIN_BEFORE_START_ERROR`] with `started: false`.
+/// A drain after it waits for the handler and polls `keep_alive` meanwhile. A later cancellation
+/// still unwinds the handler. The whole run is instrumented with `span`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_activity_future_with_cancellation(
     activity_name: &str,
@@ -214,8 +231,11 @@ pub(super) struct CircuitProbeGuard<'a> {
 }
 
 impl<'a> CircuitProbeGuard<'a> {
-    /// Also registers the claim as in flight, so the timeout enforcer can
-    /// mark it (issue #1809). The drop ends the claim on every exit.
+    /// Creates the guard for the probe of `token`, if any.
+    ///
+    /// With a token, it also registers the claim as in flight, so the timeout
+    /// enforcer can mark it (issue #1809). The drop ends the claim on every
+    /// exit.
     pub(super) fn new(
         breakers: &'a crate::circuit_breaker::CircuitBreakerRegistry,
         activity_name: &'a str,
@@ -264,6 +284,7 @@ pub(super) struct AttemptMetrics<'a> {
     pub(super) status: ActivityStatus,
     /// The error type and the non-retryable flag of a failed attempt.
     pub(super) failure: Option<(String, bool)>,
+    /// The timeout enforcer counts this attempt, so the drop records nothing.
     pub(super) counted_by_enforcer: bool,
 }
 
@@ -368,7 +389,7 @@ pub struct SettledAttempt {
 ///
 /// When the worker dies first, an orphan reclaim can end the claim instead.
 /// Then no path counts the attempt. That undercounts by one and never counts
-/// twice. A failed read counts as a lost claim, as before.
+/// twice. A failed read counts as a lost claim.
 pub(super) async fn settle_attempt(
     pool: &DbPool,
     task: &TaskQueueItem,

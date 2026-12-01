@@ -26,8 +26,11 @@ impl Worker {
     ///
     /// When the worker has a `sharded_pool` with more than one shard,
     /// it drains all assigned shards via `run_poll_loop_multi` (issue #522).
-    /// Otherwise it falls through to the existing single-shard path
-    /// (`run_with_listener`) byte-for-byte unchanged.
+    /// Otherwise it takes the single-shard path, `run_with_listener_bound`.
+    ///
+    /// The worker refuses to start, and logs an error, when an assigned shard
+    /// has no pool or a WASM module seed fails. It also refuses when the DR
+    /// fence cannot be resolved.
     pub async fn run(&self, pool: &DbPool) {
         self.register_notify_pools(pool);
         // Bind the global dispatch channel at the run boundary (issue #1431).
@@ -42,7 +45,7 @@ impl Worker {
     #[allow(clippy::too_many_lines)]
     async fn run_bound(&self, pool: &DbPool) {
         // Defense-in-depth: refuse to start if ANY assigned shard is missing an
-        // exact pool entry (issue #522 review). The authoritative check runs in
+        // exact pool entry (issue #522). The authoritative check runs in
         // `HarvestRunner::start` and fails the process before this task spawns.
         // This guard remains for a direct `Worker::run` caller that bypasses
         // the runner. It still fails closed and does not advertise coverage for
@@ -89,7 +92,7 @@ impl Worker {
                             // The missing-shard guard at run() entry ensures
                             // an exact pool entry for every assigned shard. So
                             // this never falls back to the default pool under
-                            // the wrong shard label (issue #522 review).
+                            // the wrong shard label (issue #522).
                             #[expect(
                                 clippy::expect_used,
                                 reason = "`run` checks every shard pool first"
@@ -113,7 +116,7 @@ impl Worker {
             .collect();
 
         // More than one distinct shard target → multi-shard loop.
-        // One or zero targets (or single-pool fallback) → existing path.
+        // One or zero targets (or single-pool fallback) → single-shard path.
         // Computed here, ahead of the WASM seed block below. Seeding then
         // applies the same per-call-site acquisition bound the multi-shard
         // path already uses (issue #1212).
@@ -133,12 +136,12 @@ impl Worker {
         // starts the worker then gets a working WASM activity, with no manual
         // publish. This SEEDS (activate-only-if-absent). It does NOT publish. A
         // restarted older worker that embeds v1 must not flip a shard the DB has
-        // already hot-swapped to v2 back to v1 (issue #965 review). The embedded
+        // already hot-swapped to v2 back to v1 (issue #965). The embedded
         // bytes are always fetchable by hash, so in-flight pinned attempts and
         // this worker can run them. They become *active* only when no active
         // version exists yet. Idempotent, and per-shard.
         //
-        // Fail closed (issue #965 review). The worker may fail to seed its
+        // Fail closed (issue #965). The worker may fail to seed its
         // advertised WASM modules on an assigned shard. The connection can be
         // unavailable, or the seed can error (transient DB, migration or
         // validation failure). Then refuse to start, and do not enter the poll
@@ -147,7 +150,7 @@ impl Worker {
         // indefinitely. This mirrors the missing-shard-pool guard at `run()`
         // entry.
         //
-        // Bounded on multi-shard. Issue #1212, Finding 2.
+        // Bounded on multi-shard (issue #1212).
         // This loop is sequential. One exhausted or unreachable shard pool
         // can park it forever. No shard then reaches registration or
         // polling. A bounded acquisition still fails closed on that shard.
@@ -166,9 +169,9 @@ impl Worker {
                 // builder-registered WASM module is inserted. Every WASM
                 // activity then resolves to a non-retryable
                 // `WasmModuleUnavailable` in the common single-shard config
-                // (issue #965 review, Finding 24). With explicit shard
-                // assignments, seed each shard's pool as before. One list keeps
-                // seeding and polling in agreement.
+                // (issue #965). With explicit shard assignments, seed each
+                // shard's pool. One list keeps seeding and polling in
+                // agreement.
                 let seed_targets: Vec<(Option<crate::types::ShardId>, &DbPool)> =
                     if shard_targets.is_empty() {
                         vec![(None, pool)]
@@ -255,7 +258,7 @@ impl Worker {
             // global URL may then point at a different database, where a
             // NOTIFY never wakes this worker. So an absent per-shard URL means
             // poll-only for this shard, not a wrong-database listener (issue
-            // #522 review).
+            // #522).
             #[cfg(feature = "db")]
             let global_safe = match (shard_targets.as_slice(), self.config.sharded_pool.as_ref()) {
                 ([(shard, _), ..], Some(sp)) => {
@@ -334,8 +337,7 @@ impl Worker {
     /// would not establish that identity. The single-shard `global_safe` gate
     /// documents the same call for real multi-shard routing. An absent
     /// per-shard URL means **poll-only** for that shard, not a listener on the
-    /// wrong database (issue #522 review; re-affirmed by the issue #961
-    /// review).
+    /// wrong database (issues #522 and #961).
     ///
     /// Consequence: take a deployment that auto-widens onto the multi-shard
     /// path (issue #961) with no `shard_notification_database_urls`. It falls
@@ -358,7 +360,7 @@ impl Worker {
             );
         }
 
-        // Bounded. Issue #1212, Finding 1.
+        // Bounded (issue #1212).
         // This loop is sequential. It runs before the poll loop starts.
         // An unreachable notification host can stall the TCP connect step.
         // That stall can take minutes, or run forever behind a silent
@@ -482,15 +484,14 @@ impl Worker {
 
         // Fence FIRST: pinning must precede fleet registration and the first
         // poll, so a DR-enabled worker is never briefly unfenced (issue
-        // #954). This used to run AFTER the registration loop below,
-        // contradicting this exact comment and the single-shard path's
-        // ordering (finding 4). A worker in that window could not claim or
-        // persist — the claim/persist gates are structural and unaffected.
-        // But it could appear as a live worker in `harvest_workers`. It
-        // could also mutate rate-limit buckets on a shard whose generation
-        // it had not yet pinned. A subsequent `pin_dr_generations` failure
-        // then left those registrations behind, with no heartbeat started
-        // to clean them up.
+        // #954). The single-shard path has the same order. Do not move this
+        // after the registration loop below. A worker in that window cannot
+        // claim or persist, because the claim and persist gates are
+        // structural. But it can appear as a live worker in
+        // `harvest_workers`. It can also mutate rate-limit buckets on a shard
+        // whose generation it has not yet pinned. A later
+        // `pin_dr_generations` failure then leaves those registrations
+        // behind, with no heartbeat started to clean them up.
         let Ok((dr_targets, held)) = self.pin_dr_generations(default_pool).await else {
             self.shutdown.cancel();
             return;
@@ -522,7 +523,7 @@ impl Worker {
         // monitors. The stranded-work sampler (added in
         // spawn_monitoring_tasks) uses the full ShardedDbPool, so it observes
         // every shard. The slot tuner's pool-pressure signal also gets every
-        // shard's own pool (issue #548 review). This multi-shard path
+        // shard's own pool (issue #548). This multi-shard path
         // dispatches tasks against those pools. So pressure on a non-default
         // shard can still trigger a shrink, not only pressure on
         // `default_pool`.
@@ -687,7 +688,7 @@ impl Worker {
         let _poller = self.poller_guard();
         let n = shard_targets.len();
         // Rotating start index prevents the first shard from being permanently
-        // favoured when multiple shards have work (fix #4).
+        // favoured when multiple shards have work (issue #522).
         let mut start_idx = 0usize;
         // One dispatch-loop state per shard (issue #1429), inert for a shard
         // with no channel installed. Persisted across iterations, unlike
@@ -786,7 +787,7 @@ impl Worker {
             }
 
             // All shards idle — poll all per-shard listeners in round-robin
-            // with a short per-listener timeout (fix #6). Notifications are
+            // with a short per-listener timeout (issue #522). Notifications are
             // buffered in each listener's channel so no wake-up is lost.
             // Sequential round-robin avoids borrow-checker issues with
             // select_all over &mut references while still letting any listener
@@ -805,8 +806,8 @@ impl Worker {
         }
     }
 
-    /// Wait for one `poll_interval` when no shard has a listener (extracted
-    /// from [`Self::run_poll_loop_multi`]).
+    /// Wait for one `poll_interval` when no shard has a listener. Used by
+    /// [`Self::run_poll_loop_multi`].
     ///
     /// Any local wake ends the wait early. A cut settle still owes its poll
     /// here (issue #2418). Returns `true` on shutdown.
@@ -823,9 +824,11 @@ impl Worker {
     }
 
     /// Wait on every per-shard listener in round-robin, for up to one
-    /// `poll_interval` (extracted from [`Self::run_poll_loop_multi`]).
+    /// `poll_interval`. Used by [`Self::run_poll_loop_multi`].
     ///
-    /// `capacity` can also end the wait (issue #1787).
+    /// `capacity`, a due deferral, a local decision, an owed poll and an owner
+    /// wake can also end the wait (issue #1787). A NOTIFY or an owner wake
+    /// marks a settle as due.
     async fn wait_on_shard_listeners(
         &self,
         shard_listeners: &mut [Option<crate::notify::QueueListener>],
@@ -940,7 +943,8 @@ impl Worker {
         std::future::pending::<()>().await;
     }
 
-    /// Clean up monitoring task handles (extracted for the multi-shard path).
+    /// Join every monitoring task of the multi-shard path, and log each one
+    /// that failed.
     async fn shutdown_and_cleanup_monitors(&self, monitors: WorkerMonitoringHandles) {
         for handle in monitors.timeout_checkers {
             if let Err(error) = handle.await {
@@ -1106,11 +1110,11 @@ impl Worker {
         );
 
         // Fail closed on a multi-shard config reaching this single-pool
-        // entrypoint (issue #961 review). This registers, heartbeats and polls
+        // entrypoint (issue #961). This registers, heartbeats and polls
         // exactly `pool`. It attributes every dispatch to
         // `shard_assignments[0]`. With auto-resolved multi-shard assignments,
         // it would advertise fleet coverage for shards it never drains. That
-        // suppresses the very stranded-shard signals this issue shipped.
+        // suppresses the stranded-shard signals of issue #961.
         // `Worker::run` routes a genuine multi-shard config to
         // `run_multi_shard`. Its internal call reaches here only when
         // `use_multi_shard` is false. So this guard fires only for a direct

@@ -21,7 +21,7 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use jiff_diesel::ToDiesel;
 use std::time::Duration;
 
-/// Build the search-attrs diagnostic patch stamped on an execution when the
+/// Builds the search-attrs diagnostic patch stamped on an execution when the
 /// engine records a replay divergence (issues #480/#603).
 ///
 /// The patch holds `failure_cause`, plus whichever of
@@ -63,8 +63,8 @@ pub(super) fn nd_search_attrs_patch(
 ///
 /// Three cases apply it. A previously ND-blocked execution replays cleanly
 /// (rollback recovery). A terminal transition closes out a previously-blocked
-/// execution (belt-and-braces reset). A reset-from-history fork is created
-/// from a currently-blocked source (`reset.rs`, hence `pub(crate)`). So no
+/// execution (a second reset). A reset-from-history fork is created from a
+/// currently-blocked source (`reset.rs`, hence the `pub(crate)` re-export). So no
 /// stale divergence diagnostic survives on a healthy, terminal, or forked run.
 pub fn nd_search_attrs_clear_patch() -> std::collections::HashMap<String, Option<serde_json::Value>>
 {
@@ -81,6 +81,16 @@ pub fn nd_search_attrs_clear_patch() -> std::collections::HashMap<String, Option
     .collect()
 }
 
+/// Moves the execution row `exec_id` from `RUNNING` to `FAILED` with `error`.
+///
+/// It clears the ND-block marker. With `nd_details`, it stamps the divergence
+/// diagnostic into `search_attrs`. Without them, it clears a stale diagnostic
+/// of a row that was blocked.
+///
+/// # Errors
+///
+/// Returns the error of [`workflow_execution_transition_error`] when the row
+/// is not `RUNNING`, and a database error when a query fails.
 pub(super) async fn update_workflow_execution_failed(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -114,8 +124,8 @@ pub(super) async fn update_workflow_execution_failed(
         dsl::error.eq(Some(error.to_string())),
         dsl::sticky_worker_id.eq(Some(worker_id.to_string())),
         dsl::completed_at.eq(Some(jiff::Timestamp::now()).to_diesel()),
-        // Belt-and-braces ND-block reset (issue #603). An author failure (or
-        // history-cap/dispatch-error terminal) closes the run. A stale block
+        // A second ND-block reset (issue #603). An author failure (or a
+        // history-cap or dispatch-error terminal) closes the run. A stale block
         // marker must not survive on a terminal row.
         dsl::nd_blocked_at.eq(None::<crate::time::sql::SqlTimestamp>),
         SetExt(harvest_workflow_executions_ext::nd_block_reason.eq(None::<String>)),
@@ -160,13 +170,12 @@ pub(super) async fn update_workflow_execution_failed(
 /// lock (serialising with `pause_workflow_execution`'s own lock), and if so,
 /// re-park `task_id` under that same lock.
 ///
-/// Three call sites share this guard. `process_workflow_task`'s own
-/// pause-guarded persistence transaction is one.
-/// [`block_workflow_for_non_determinism`] is another (issue #603 code-review
-/// fix — both originally duplicated this shape).
-/// `process_workflow_task`'s early, non-locking pause fast path is the third
-/// (issue #1347). That path used to call [`queue::park_workflow_task`]
-/// directly, with no ownership guard.
+/// Three call sites share this guard. The pause-guarded persistence
+/// transaction of `process_workflow_task` is one.
+/// [`block_workflow_for_non_determinism`] is another (issue #603). The early,
+/// non-locking pause fast path of `process_workflow_task` is the third (issue
+/// #1347). Do not call [`queue::park_workflow_task`] directly from such a
+/// path. That park has no ownership guard.
 ///
 /// Must be called from inside an open transaction on `conn`. Returns `true`
 /// when the execution was `PAUSED` (the task has been re-parked and the
@@ -176,6 +185,12 @@ pub(super) async fn update_workflow_execution_failed(
 /// safe at every call site. Each call site shares
 /// `pause_workflow_execution`'s `FOR UPDATE` row lock. A concurrent resume
 /// therefore serialises after this check commits and issues its own wake.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::TerminalWriteClaimAmbiguous`] when the execution
+/// is `PAUSED` but this worker no longer holds the task claim. Returns a
+/// database error when a query fails.
 #[doc(hidden)]
 pub async fn check_paused_and_park(
     conn: &mut AsyncPgConnection,
@@ -263,11 +278,11 @@ pub(super) async fn repend_for_late_signals(
     Ok(true)
 }
 
-/// Block an execution non-terminally on an engine-detected replay divergence
+/// Blocks an execution non-terminally on an engine-detected replay divergence
 /// (issue #603).
 ///
 /// Runs one row-locked transaction (mirroring the pause-guarded persistence
-/// transaction in [`process_workflow_task`]) that:
+/// transaction in `process_workflow_task`) that:
 /// 1. stamps `nd_blocked_at` / `nd_block_reason` and increments
 ///    `nd_block_count` on the execution row — `state` stays `RUNNING`;
 /// 2. stamps the divergence diagnostic into `search_attrs`
@@ -287,6 +302,12 @@ pub(super) async fn repend_for_late_signals(
 /// lock), the task is re-parked instead, because pause supersedes the block.
 /// The next resume re-derives the same divergence (or replays cleanly under a
 /// fixed build) on a fresh cycle.
+///
+/// # Errors
+///
+/// Returns the error of a failed decision fence, of [`check_paused_and_park`],
+/// or of [`workflow_execution_transition_error`] when the row is not
+/// `RUNNING`. Returns a database error when a query fails.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn block_workflow_for_non_determinism(
     conn: &mut AsyncPgConnection,
@@ -404,10 +425,15 @@ pub(super) async fn block_workflow_for_non_determinism(
     Ok(())
 }
 
-/// Clear the ND-block marker columns and search-attrs diagnostic on an
-/// execution whose latest dispatch replayed cleanly (issue #603). Called
-/// inside the same transaction that persists the recovered cycle's outcome so
-/// recovery and marker-clearing are atomic.
+/// Clears the ND-block marker columns and search-attrs diagnostic on an
+/// execution whose latest dispatch replayed cleanly (issue #603).
+///
+/// Call it inside the transaction that persists the outcome of the recovered
+/// cycle, so recovery and the clear are atomic.
+///
+/// # Errors
+///
+/// Returns a database error when a query fails.
 pub(super) async fn clear_nd_block(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -466,6 +492,20 @@ pub(super) fn resolve_workflow_concurrency(
         })
 }
 
+/// Persists a `WorkflowCompleted` decision in one transaction.
+///
+/// It checks the decision fence and the task claim first. It then appends the
+/// event, moves the row to `COMPLETED` and completes the task. It also runs
+/// the parent-close cascade and evaluates the completion triggers. After the
+/// transaction, it
+/// spawns the deferred starts and reports unfinished handlers of the closed
+/// children. Returns `(exec_id, None)`.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::TerminalWriteClaimAmbiguous`] when this worker no
+/// longer holds the task claim. Returns the error of a failed fence, encode,
+/// state transition or query.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
 pub async fn persist_workflow_completion(
@@ -557,6 +597,10 @@ pub async fn persist_workflow_completion(
     Ok((exec_id, None))
 }
 
+/// Reports the unfinished handlers of `exec_id`, and logs a failure.
+///
+/// A `None` or empty `workflow_name` loads the name from the row. The check
+/// is skipped when that load fails.
 pub(super) async fn check_and_report_unfinished_handlers_for_worker(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -607,6 +651,24 @@ pub(super) async fn check_and_report_unfinished_handlers_batch_for_worker(
     }
 }
 
+/// Persists a workflow failure, and schedules a workflow-level retry when the
+/// retry policy allows one (issue #523).
+///
+/// The transaction appends the typed `WorkflowFailed` event, moves the row to
+/// `FAILED` and fails the task. A retry needs `execution`, no `nd_details`, an
+/// error type that is not `HandlerPanic`, attempts left and a retryable error.
+/// A committed retry starts a successor run and forwards the signal mailbox.
+/// Without a retry, the transaction runs the parent-close cascade and the
+/// completion triggers instead. A failed retry start is logged, and the run
+/// stays failed with no retry.
+///
+/// Returns `(retry_scheduled, (exec_id, workflow_name))`.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::TerminalWriteClaimAmbiguous`] when this worker no
+/// longer holds the task claim. Returns the error of a failed fence, state
+/// transition or query.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[doc(hidden)]
 pub async fn persist_workflow_failure(
@@ -676,8 +738,8 @@ pub async fn persist_workflow_failure(
         // Issue #782: a contained handler-panic terminal must NOT also spawn a
         // #523 fresh-execution retry — the panic-retry budget WAS the retry.
         // Engine-reserved guard (independent of operator config): skip the retry
-        // plan when the decoded error type is HandlerPanic. Belt-and-braces
-        // alongside the `nd_details.is_none()` gate.
+        // plan when the decoded error type is HandlerPanic. It is a second
+        // guard, beside the `nd_details.is_none()` gate.
         if nd_details.is_none()
             && decoded.error_type.as_deref() != Some(crate::failure::ERROR_TYPE_HANDLER_PANIC)
         {
@@ -757,7 +819,8 @@ pub async fn persist_workflow_failure(
         jiff::Timestamp,
         Option<jiff::SignedDuration>,
     )> = retry_plan.as_ref().map(|(rid, policy, attempt, delay)| {
-        // `chrono` read a delay past `i64::MAX` milliseconds as zero.
+        // A delay that does not convert, or that exceeds
+        // `MAX_ACTIVITY_DURATION`, reads as zero.
         let delay_duration = jiff::SignedDuration::try_from(*delay)
             .ok()
             .filter(|delay| *delay <= MAX_ACTIVITY_DURATION)
