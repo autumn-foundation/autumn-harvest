@@ -29,7 +29,7 @@ fn env_usize(key: &str, default: usize) -> usize {
 
 fn main() {
     let traffic = env_usize("RS_TRAFFIC_SECS", 60) as u64;
-    let rate = env_usize("RS_RATE", 2000) as f64;
+    let rate = f64::from(u32::try_from(env_usize("RS_RATE", 2000)).unwrap_or(2000));
     let policy = RetryPolicy::exponential(6, Duration::from_millis(200));
     let budget = RetryBudgetPolicy::new(0.1, 10.0, 1.0);
     let scenario = StormScenario {
