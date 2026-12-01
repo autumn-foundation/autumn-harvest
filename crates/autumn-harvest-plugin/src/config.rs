@@ -936,8 +936,8 @@ pub const DEFAULT_SQLITE_TICK_MS: u64 = 250;
 
 /// The longest accepted `harvest.sqlite.tick_ms`.
 ///
-/// The tick is the longest wait before a due timer fires. A longer tick also
-/// delays a retry backoff and a schedule slot.
+/// The tick is the wait after a failed drive pass. It is also the interval of
+/// the tenant wake sweep, so a longer tick delays the wake of a closed tenant.
 const SQLITE_TICK_CEILING_MS: u64 = 60_000;
 
 /// The `[harvest.sqlite]` section (issue #2467).
@@ -949,8 +949,10 @@ pub struct HarvestSqliteConfig {
     /// The Harvest database file. `None` derives it from the app database:
     /// `app.db` gives `app.harvest.db` in the same directory.
     pub path: Option<String>,
-    /// How often the driver polls for due timers and retries, in
-    /// milliseconds. A command drives at once, without waiting for a tick.
+    /// How long a failed drive pass waits before the next pass, in
+    /// milliseconds. The tenant wake sweep runs on the same interval. An idle
+    /// driver wakes at its next deadline instead (ADR 0021). A command drives
+    /// at once.
     pub tick_ms: u64,
 }
 

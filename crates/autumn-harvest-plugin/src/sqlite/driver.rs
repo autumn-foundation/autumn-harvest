@@ -9,12 +9,16 @@
 //!                                        loop:
 //!                                          take every queued command
 //!                                          poll_once()  ── progress? ──► loop
-//!                                          wait for a command or the tick
+//!                                          wait for a command or the next deadline
 //! ```
 //!
-//! SQLite has no `LISTEN`/`NOTIFY`, so the tick stands in for it. It bounds
-//! how late a due timer, a retry backoff or a schedule slot fires. A command
-//! drives at once. The next pass starts as soon as the command returns.
+//! SQLite has no `LISTEN`/`NOTIFY`. Each write of this process is a command,
+//! and a command drives at once. The next pass starts as soon as the command
+//! returns. Only time is left to watch. An idle driver therefore sleeps until
+//! the next deadline of the file. That is a due timer, a retry backoff, a run
+//! backoff, a run deadline or a schedule slot. A ceiling bounds each sleep,
+//! and a failed pass waits one tick. See [`idle_wait`] and ADR 0021
+//! (`docs/adr/0021-sqlite-driver-deadline-wait.md`).
 //!
 //! Exactly one command or one pass runs at a time. That is the single-writer
 //! contract of `autumn-harvest-sqlite`. A long activity body therefore delays
@@ -58,6 +62,66 @@ const COMMANDS_PER_PASS: usize = 32;
 /// A sender waits when the queue is full. The bound keeps a burst of HTTP
 /// starts from growing memory while one long activity runs.
 const COMMAND_BACKLOG: usize = 256;
+
+/// The longest wait of an idle driver, unless the tick is longer (ADR 0021).
+///
+/// The sleep runs on the monotonic clock, but a deadline is wall-clock time.
+/// So a jump of the wall clock delays a deadline by at most this ceiling.
+const IDLE_WAIT_CEILING: Duration = Duration::from_secs(5);
+
+/// How long an idle driver waits for a command before its next pass
+/// (ADR 0021).
+///
+/// `until` is the time to the next deadline or retention pass, or `None` when
+/// there is neither. The wait ends at `until` or at the ceiling, whichever
+/// comes first.
+///
+/// The ceiling is [`IDLE_WAIT_CEILING`] or `tick`, whichever is longer. When
+/// `failed` is `true`, the last pass or the read of the next deadline failed.
+/// The ceiling is then one `tick`, so a broken run cannot spin the driver.
+fn idle_wait(failed: bool, until: Option<Duration>, tick: Duration) -> Duration {
+    let ceiling = if failed {
+        tick
+    } else {
+        IDLE_WAIT_CEILING.max(tick)
+    };
+    until.map_or(ceiling, |until| until.min(ceiling))
+}
+
+/// The time from `now` to `at`, both in epoch milliseconds. A time in the
+/// past gives zero.
+fn until_ms(at: i64, now: i64) -> Duration {
+    Duration::from_millis(u64::try_from(at.saturating_sub(now)).unwrap_or(0))
+}
+
+/// The wait of an idle driver after a pass that started at `pass_started`, in
+/// epoch milliseconds. `failed` is `true` when that pass failed.
+///
+/// A deadline at or before `pass_started` is one that the pass could not
+/// clear. The read skips it, so it cannot spin the driver.
+fn next_wait(
+    runtime: &SqliteRuntime,
+    failed: bool,
+    pass_started: i64,
+    next_purge: Option<Instant>,
+    tick: Duration,
+) -> Duration {
+    let deadline = match runtime.next_wake_after(pass_started) {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            tracing::warn!(%error, "harvest-sqlite cannot read the next deadline");
+            return idle_wait(true, None, tick);
+        }
+    };
+    let now = jiff::Timestamp::now().as_millisecond();
+    let purge = next_purge.map(|at| at.saturating_duration_since(Instant::now()));
+    let until = deadline
+        .map(|at| until_ms(at, now))
+        .into_iter()
+        .chain(purge)
+        .min();
+    idle_wait(failed, until, tick)
+}
 
 tokio::task_local! {
     /// Set on a driver task. An activity and a workflow run on that task.
@@ -694,12 +758,13 @@ async fn drive_loop(
             Ok(pass) => (pass.progressed, pass.error),
             Err(error) => (false, Some(error)),
         };
+        let failed = error.is_some();
         match error {
             None => last_error = None,
             Some(error) => {
                 // A broken run fails every pass. Log it once per change. A
-                // pass with no progress waits for the tick, so a broken run
-                // cannot spin the task.
+                // failed pass waits one tick, so a broken run cannot spin the
+                // task.
                 let text = error.to_string();
                 if last_error.as_deref() != Some(text.as_str()) {
                     tracing::warn!(error = %text, "harvest-sqlite drive pass failed");
@@ -727,6 +792,7 @@ async fn drive_loop(
         for settle in std::mem::take(&mut settles) {
             let _ = settle.send(());
         }
+        let wait = next_wait(runtime, failed, pass_started, next_purge, tick);
         tokio::select! {
             () = stop.cancelled() => return None,
             command = receiver.recv() => match command {
@@ -739,7 +805,7 @@ async fn drive_loop(
                     handle(runtime, command).await;
                 }
             },
-            () = tokio::time::sleep(tick) => {}
+            () = tokio::time::sleep(wait) => {}
         }
     }
 }
@@ -1353,6 +1419,126 @@ mod tests {
         task.await.expect("the driver stops");
         book.flush().await.expect("flush");
         assert_eq!(due(before + 61_000 + 10_000).await, vec![key.name()]);
+    }
+
+    /// An idle driver wakes at the next deadline, not at the next tick. A
+    /// timer of one second fires long before a tick of one minute.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_driver_wakes_at_the_next_deadline_not_the_tick() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            workflows: vec![napping_info()],
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        let retention = Arc::new(Retention::new(&registry.retention));
+        let driver = Driver::start(runtime, Duration::from_secs(60), retention);
+        let (reply, started) = oneshot::channel();
+        driver
+            .sender
+            .send(Command::Start {
+                workflow_name: "napping".to_owned(),
+                input: serde_json::json!(1),
+                options: StartOptions::new(),
+                reply,
+            })
+            .await
+            .expect("send");
+        let exec = started
+            .await
+            .expect("reply")
+            .expect("start")
+            .outcome
+            .exec_id;
+
+        let reader = autumn_harvest_sqlite::SqliteReader::open(&path).expect("reader");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let state = reader
+                .describe(exec)
+                .expect("describe")
+                .summary
+                .state
+                .into_value();
+            if state.as_deref() == Some("COMPLETED") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the timer did not fire before the tick: {state:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        driver.shutdown().await;
+    }
+
+    /// A clean wait ends at the deadline, and never after the ceiling.
+    #[test]
+    fn a_clean_wait_ends_at_the_deadline_or_the_ceiling() {
+        let tick = Duration::from_millis(250);
+        let ms = Duration::from_millis;
+        assert_eq!(idle_wait(false, Some(ms(1200)), tick), ms(1200));
+        assert_eq!(idle_wait(false, Some(Duration::ZERO), tick), Duration::ZERO);
+        assert_eq!(idle_wait(false, None, tick), IDLE_WAIT_CEILING);
+        assert_eq!(
+            idle_wait(false, Some(Duration::from_secs(3600)), tick),
+            IDLE_WAIT_CEILING
+        );
+        // A tick longer than the ceiling is the ceiling.
+        let long = Duration::from_secs(60);
+        assert_eq!(idle_wait(false, None, long), long);
+        assert_eq!(idle_wait(false, Some(ms(1200)), long), ms(1200));
+    }
+
+    /// A failed pass waits one tick, unless a healthy deadline comes first.
+    #[test]
+    fn a_failed_wait_is_one_tick_at_most() {
+        let tick = Duration::from_millis(250);
+        let ms = Duration::from_millis;
+        assert_eq!(idle_wait(true, None, tick), tick);
+        assert_eq!(idle_wait(true, Some(Duration::from_secs(3600)), tick), tick);
+        assert_eq!(idle_wait(true, Some(ms(40)), tick), ms(40));
+    }
+
+    /// A time in the past gives zero, and no extreme overflows.
+    #[test]
+    fn until_ms_saturates_at_zero() {
+        assert_eq!(until_ms(1_500, 1_000), Duration::from_millis(500));
+        assert_eq!(until_ms(1_000, 1_000), Duration::ZERO);
+        assert_eq!(until_ms(999, 1_000), Duration::ZERO);
+        assert_eq!(until_ms(i64::MIN, i64::MAX), Duration::ZERO);
+        assert_eq!(
+            until_ms(i64::MAX, i64::MIN),
+            Duration::from_millis(u64::try_from(i64::MAX).expect("positive"))
+        );
+    }
+
+    proptest::proptest! {
+        /// Each wait is at most the ceiling and at most the deadline. A
+        /// failed wait is at most one tick.
+        #[test]
+        fn a_wait_never_passes_its_bounds(
+            failed: bool,
+            until in proptest::option::of(0_u64..10_000_000),
+            tick in 1_u64..=60_000,
+        ) {
+            let tick = Duration::from_millis(tick);
+            let until = until.map(Duration::from_millis);
+            let wait = idle_wait(failed, until, tick);
+            proptest::prop_assert!(wait <= IDLE_WAIT_CEILING.max(tick));
+            if failed {
+                proptest::prop_assert!(wait <= tick);
+            }
+            if let Some(until) = until {
+                proptest::prop_assert!(wait <= until);
+            }
+            // A wait ends early only at the deadline.
+            if until.is_none_or(|until| until >= IDLE_WAIT_CEILING.max(tick)) {
+                let ceiling = if failed { tick } else { IDLE_WAIT_CEILING.max(tick) };
+                proptest::prop_assert_eq!(wait, ceiling);
+            }
+        }
     }
 
     /// An unknown workflow in a code schedule fails the open, and names it.

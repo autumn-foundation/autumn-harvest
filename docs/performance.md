@@ -2810,6 +2810,9 @@ standalone note rather than part of the claim-path attribution table above:
 * [`docs/performance-sqlite-hot-path.md`](performance-sqlite-hot-path.md)
   — compiled statements, a warm history and one sync fewer per activity on
   the `SqliteRuntime` drive path.
+* [`docs/performance-sqlite-driver-idle.md`](performance-sqlite-driver-idle.md)
+  — an idle SQLite driver waits for its next deadline, not a tick. Idle CPU
+  falls 95% with 1,000 parked runs, and a timer fires within 5 ms.
 * [`docs/performance-cold-decision-lent-history.md`](performance-cold-decision-lent-history.md)
   — the Postgres worker lends its history to each replay, and a parked run
   shares that one history with its resident workflow.

@@ -288,6 +288,14 @@ harness = false
 name = "queue_coverage_profile"
 harness = false
 
+# The idle cost and the timer lateness of the SQLite driver task (ADR 0021).
+# See `benches/sqlite_driver_idle_profile.rs` and
+# `docs/performance-sqlite-driver-idle.md`.
+[[bench]]
+name = "sqlite_driver_idle_profile"
+harness = false
+required-features = ["sqlite"]
+
 [lints]
 workspace = true
 

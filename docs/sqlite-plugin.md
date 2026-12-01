@@ -77,8 +77,8 @@ of them. Each app in one process, as in a test binary, needs its own file.
 ```toml
 [harvest.sqlite]
 path = "/var/lib/app/harvest.db"
-# How often the driver fires due timers, retries and schedule slots. The
-# tenant wake sweep runs on the same interval.
+# How long a failed drive pass waits before it tries again. The tenant wake
+# sweep runs on the same interval. An idle driver wakes at its next deadline.
 tick_ms = 250
 ```
 
@@ -384,7 +384,7 @@ flowchart LR
     H[HTTP handlers] -->|commands| C[(mpsc)]
     A[App code: HarvestSqlite] -->|commands| C
     C --> D[driver task<br/>owns SqliteRuntime]
-    D -->|poll_once on each tick and after each command| F[(app.harvest.db)]
+    D -->|poll_once at each deadline and after each command| F[(app.harvest.db)]
     H -->|list, describe, history| R[SqliteReader<br/>read-only]
     A -->|list, describe, history| R
     R --> F
@@ -394,11 +394,24 @@ flowchart LR
   `SqliteRuntime`. Writes reach it over a channel and run one at a time. An
   activity runs on the app's runtime, so a task that it spawns, such as a
   fleet open, lives there too. A long activity delays the next write.
-- **A tick instead of `LISTEN`/`NOTIFY`.** The driver drives every run after
-  each batch of at most 32 commands, then waits for the next command or the
-  tick. The batch bound keeps a steady stream of requests from starving the
-  runs. The tick bounds
-  how late a due timer, a retry backoff or a schedule slot fires.
+- **A deadline instead of `LISTEN`/`NOTIFY`.** The driver drives every run
+  after each batch of at most 32 commands. The batch bound keeps a steady
+  stream of requests from starving the runs. After an idle pass, the driver
+  waits for the next command or the next deadline
+  ([ADR 0021](adr/0021-sqlite-driver-deadline-wait.md)).
+  `SqliteRuntime::next_wake_after` gives that deadline: an unfired timer, a
+  schedule slot, a retry backoff, a run backoff or a run deadline. So a due
+  item fires at its time, and an idle driver runs no pass between two
+  deadlines.
+- **The wait has a ceiling.** Each wait ends after 5 seconds, or after the
+  tick when the tick is longer. The sleep runs on the monotonic clock, so a
+  jump of the wall clock delays a deadline by at most the ceiling. The next
+  retention pass also ends the wait.
+- **A failed pass waits one tick.** A broken run fails each pass. Its pass
+  waits `harvest.sqlite.tick_ms`, so the run retries at that rate and cannot
+  spin the task. No update hook and no `PRAGMA data_version` watch is
+  needed: the writer lock refuses a second writer, and each write of this
+  process is a command.
 - **Reads do not wait.** List, describe and history use a read-only
   `SqliteReader`, so a long activity never blocks them.
 - **A query replays off the driver.** The driver reads the rows. The replay
