@@ -307,12 +307,15 @@ impl RetryBudgetRegistry {
         let mut buckets = self.lock();
         // A hit hashes the name once. Only the first call of a type allocates
         // a key and hashes again.
-        if let Some(bucket) = buckets.get_mut(activity_name) {
-            return Some(self.run_on(bucket, activity_name, &policy, now, f));
-        }
-        buckets.insert(activity_name.to_owned(), Bucket::full(&policy, now));
-        let bucket = buckets.get_mut(activity_name)?;
-        Some(self.run_on(bucket, activity_name, &policy, now, f))
+        let out = if let Some(bucket) = buckets.get_mut(activity_name) {
+            self.run_on(bucket, activity_name, &policy, now, f)
+        } else {
+            buckets.insert(activity_name.to_owned(), Bucket::full(&policy, now));
+            let bucket = buckets.get_mut(activity_name)?;
+            self.run_on(bucket, activity_name, &policy, now, f)
+        };
+        drop(buckets);
+        Some(out)
     }
 
     /// Refill `bucket`, run `f` on it and publish the token level. The caller
