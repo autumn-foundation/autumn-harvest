@@ -256,7 +256,8 @@ middle of a model call or a gate. On a Sprite, the member holds a task on
 `/.sprite/api.sock` from its claim to its submit, and refreshes it. A long
 poll on the board also needs a task, and costs compute for each hour that
 it waits. A claim holds while the member sleeps, until the lease lapses.
-The fence then fails a stale submit. The
+The fence fails a stale submit only after another member takes the item
+and moves the epoch. The
 [Sprite docs](https://docs.fly.io/sprites/keeping-sprites-running) explain
 tasks.
 
