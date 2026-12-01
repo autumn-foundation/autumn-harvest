@@ -3216,3 +3216,7 @@ standalone note rather than part of the claim-path attribution table above:
   due row. An index on `fire_at` makes it one probe. At 100,000 open batches,
   the read takes 1,628 → 11 buffers per fire, and the workload takes 94.7%
   fewer buffers.
+* [`docs/performance-shape-census.md`](performance-shape-census.md)
+  — `ShapeCensus::judge` read the dominant shape through a call that copied
+  and sorted the path of every shape. It now reads the first path only. The
+  workload takes 45.8% fewer instructions and 87% fewer allocations.
