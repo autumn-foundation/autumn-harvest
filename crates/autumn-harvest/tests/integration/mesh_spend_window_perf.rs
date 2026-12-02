@@ -78,7 +78,13 @@ async fn server() -> Option<(String, Option<ContainerAsync<Postgres>>)> {
     if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
         return Some((url, None));
     }
-    let container = match Postgres::default().with_tag("16").start().await {
+    // The capture reads `pg_stat_statements`, which needs the preload.
+    let container = match Postgres::default()
+        .with_tag("16")
+        .with_cmd(["-c", "shared_preload_libraries=pg_stat_statements"])
+        .start()
+        .await
+    {
         Ok(c) => c,
         Err(e) => {
             eprintln!("no Postgres container: {e}");
@@ -159,6 +165,11 @@ VALUES
     ('20000000-0000-4000-8000-00000000000c', 'agent_loop', 'm12', 0, 'COMPLETED', '{}',
      '2026-06-01 06:00+00', '2026-06-01 06:00+00', '2026-06-01 07:00+00',
      '{"agent_mesh": "m", "agent_kind": "researcher"}', NULL, NULL),
+    -- Its worker clock trails the database. The run ends 30 minutes before
+    -- the day start by the worker clock, but its last row is recorded after it.
+    ('20000000-0000-4000-8000-00000000000e', 'agent_loop', 'm14', 0, 'COMPLETED', '{}',
+     '2026-05-31 20:00+00', '2026-05-31 20:00+00', '2026-05-31 23:30+00',
+     '{"agent_mesh": "m"}', NULL, NULL),
     -- Ended in April: it counts in no window here.
     ('20000000-0000-4000-8000-00000000000d', 'agent_loop', 'm13', 0, 'COMPLETED', '{}',
      '2026-04-10 00:00+00', '2026-04-10 00:00+00', '2026-04-11 00:00+00',
@@ -188,7 +199,8 @@ VALUES
     ('20000000-0000-4000-8000-00000000000a', 1, 0, 'a', 'm', 29, 29, 29, 1, '2026-06-01 05:00+00'),
     ('20000000-0000-4000-8000-00000000000b', 1, 0, 'a', 'm', 31, 31, 31, 1, '2026-06-01 05:00+00'),
     ('20000000-0000-4000-8000-00000000000c', 1, 0, 'a', 'm', 37, 37, 37, 1, '2026-06-01 06:30+00'),
-    ('20000000-0000-4000-8000-00000000000d', 1, 0, 'a', 'm', 41, 41, 41, 1, '2026-04-10 12:00+00');
+    ('20000000-0000-4000-8000-00000000000d', 1, 0, 'a', 'm', 41, 41, 41, 1, '2026-04-10 12:00+00'),
+    ('20000000-0000-4000-8000-00000000000e', 1, 0, 'a', 'm', 43, 43, 43, 1, '2026-06-01 00:00:05+00');
 "#;
 
 #[tokio::test]
@@ -214,10 +226,12 @@ async fn mesh_spend_matches_the_search_attrs_read() {
     }
 
     // Pin the values, so that a vacuous pass is impossible. The daily window
-    // of `m` sums m1 rows 3 to 4, m2 row 2, m4 and m12.
+    // of `m` sums m1 rows 3 to 4, m2 row 2, m4, m12 and m14. m14 counts
+    // although its recorded end is before the day start: `completed_at`
+    // takes the worker clock, and `recorded_at` takes the database clock.
     let day = both_reads(&mut conn, "m", DAY_START).await;
-    assert_eq!(day.tokens, 200 + 2000 + 4000 + 60 + 28 + 74);
-    assert_eq!(day.cost_usd_micros, 100 + 1000 + 30 + 37);
+    assert_eq!(day.tokens, 200 + 2000 + 4000 + 60 + 28 + 74 + 86);
+    assert_eq!(day.cost_usd_micros, 100 + 1000 + 30 + 37 + 43);
     // The monthly window adds m1 rows 1 to 2, m2 row 1 and m3.
     let month = both_reads(&mut conn, "m", MONTH_START).await;
     assert_eq!(month.tokens, day.tokens + 2 + 20 + 6 + 10);

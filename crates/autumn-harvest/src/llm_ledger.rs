@@ -426,6 +426,13 @@ pub async fn spend_for_search_attrs(
 /// reads it. The agent crate publishes each mesh under it.
 pub const MESH_SEARCH_ATTR: &str = "agent_mesh";
 
+/// The clock margin of the end bound in [`SPEND_FOR_MESH_SQL`].
+///
+/// It covers a worker clock that trails the database clock by up to one
+/// hour. The statement holds the same literal, and a unit test keeps the two
+/// equal.
+pub const MESH_SPEND_CLOCK_MARGIN_SQL: &str = "interval '1 hour'";
+
 /// The sum over each ledger row of a run of one mesh, from `$2` on.
 ///
 /// `$1` is the mesh as a JSON string. The read keeps the semantics of
@@ -434,10 +441,18 @@ pub const MESH_SEARCH_ATTR: &str = "agent_mesh";
 /// under the key matches neither.
 ///
 /// A ledger row is never newer than the end of its run. So only a run that
-/// is active, or that ended at or after `$2`, can hold a row in the window.
+/// is active, or that ended in the window, can hold a row in the window.
 /// `idx_harvest_we_agent_mesh` finds those runs by the mesh and the end
 /// time. The cost of the read then follows the runs in the window, not the
 /// retained history of the mesh.
+///
+/// The two times come from two clocks. `recorded_at` is the database
+/// `NOW()`, and `completed_at` is the clock of the worker host. A worker
+/// clock that trails the database can stamp an end before the window start
+/// on a run whose last row is in the window. So the end bound starts
+/// [`MESH_SPEND_CLOCK_MARGIN_SQL`] before the window. The margin adds only
+/// the runs that ended in that hour, and `l.recorded_at` still decides each
+/// row.
 ///
 /// The predicates must stay in the shape of the index expressions, or the
 /// planner cannot use it. `mesh_spend_window_perf` guards the plan.
@@ -452,7 +467,7 @@ pub const SPEND_FOR_MESH_SQL: &str = "\
       FROM harvest_llm_ledger l \
       JOIN harvest_workflow_executions e ON e.id = l.workflow_exec_id \
      WHERE (e.search_attrs -> 'agent_mesh') = $1 \
-       AND COALESCE(e.completed_at, 'infinity'::timestamptz) >= $2 \
+       AND COALESCE(e.completed_at, 'infinity'::timestamptz) >= $2 - interval '1 hour' \
        AND l.recorded_at >= $2 \
        AND e.state NOT IN ('MIGRATED', 'MIGRATING')";
 
@@ -492,6 +507,15 @@ pub async fn spend_for_mesh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_mesh_read_holds_the_clock_margin() {
+        let bound = format!(
+            "COALESCE(e.completed_at, 'infinity'::timestamptz) >= $2 - {MESH_SPEND_CLOCK_MARGIN_SQL}"
+        );
+        assert!(SPEND_FOR_MESH_SQL.contains(&bound), "{SPEND_FOR_MESH_SQL}");
+    }
 
     #[test]
     fn a_valid_call_passes_the_check() {

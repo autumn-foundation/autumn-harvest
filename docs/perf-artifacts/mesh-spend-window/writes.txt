@@ -1,7 +1,7 @@
 history|arm|agent runs|wal_bytes
-7 days|without index|10000|24146222
-7 days|with index|10000|25604969
-30 days|without index|10000|24295370
-30 days|with index|10000|25478336
-90 days|without index|10000|24201842
-90 days|with index|10000|25437006
+7 days|without index|10000|24157559
+7 days|with index|10000|25602073
+30 days|without index|10000|24248710
+30 days|with index|10000|25471577
+90 days|without index|10000|24244726
+90 days|with index|10000|25406534

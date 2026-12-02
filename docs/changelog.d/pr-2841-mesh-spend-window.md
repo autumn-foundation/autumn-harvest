@@ -8,7 +8,9 @@ from the heap. Its cost grew with the history.
 - **New read `llm_ledger::spend_for_mesh`.** It reads only the runs that are
   active, or that ended in the window. A ledger row is never newer than the
   end of its run, so no other run can hold a row in the window. The result
-  equals `spend_for_search_attrs` with `{"agent_mesh": mesh}`.
+  equals `spend_for_search_attrs` with `{"agent_mesh": mesh}`. The end bound
+  starts one hour before the window, because the worker clock stamps
+  `completed_at` and the database clock stamps `recorded_at`.
   `postgres::LedgerSpend` in the agent crate calls it.
   `llm_ledger::MESH_SEARCH_ATTR` names the key, and the agent's `MESH_ATTR`
   now comes from it.
@@ -18,10 +20,10 @@ from the heap. Its cost grew with the history.
   Guarded build: an operator can prebuild the index `CONCURRENTLY`. The
   statistics need Postgres 14. Run `ANALYZE harvest_workflow_executions` after
   the migration. No `WorkflowEvent` variant, no replay impact.
-- **Measurement.** The daily read takes 3,775 → 1,074, 15,849 → 1,075 and
-  45,122 → 1,094 buffers per call at 7, 30 and 90 days of history. A monthly
+- **Measurement.** The daily read takes 3,775 → 1,093, 15,849 → 1,102 and
+  45,122 → 1,111 buffers per call at 7, 30 and 90 days of history. A monthly
   window that covers the whole history costs what it did. Each agent run
-  writes about 120 to 150 more WAL bytes.
+  writes about 115 to 145 more WAL bytes.
   `docs/performance-mesh-spend-window.md` has the full record.
 - **Harness.** `cargo xtask perf mesh-spend-window` runs
   `mesh_spend_window_perf::zz_capture_mesh_spend_window_evidence`. Two checks

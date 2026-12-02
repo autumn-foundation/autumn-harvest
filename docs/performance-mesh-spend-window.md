@@ -33,7 +33,7 @@ The change has three parts:
 
   ```sql
   WHERE (e.search_attrs -> 'agent_mesh') = $1
-    AND COALESCE(e.completed_at, 'infinity'::timestamptz) >= $2
+    AND COALESCE(e.completed_at, 'infinity'::timestamptz) >= $2 - interval '1 hour'
     AND l.recorded_at >= $2
     AND e.state NOT IN ('MIGRATED', 'MIGRATING')
   ```
@@ -42,6 +42,13 @@ The change has three parts:
   equality of `->` match the same runs. An array or an object under the key
   matches neither. `LedgerSpend` now calls it. `spend_for_search_attrs` stays
   for other attributes.
+
+  The one-hour margin covers two clocks. `recorded_at` is the database
+  `NOW()`, but the engine stamps `completed_at` with the clock of the worker
+  host. A worker clock that trails the database could stamp an end just
+  before midnight on a run whose last row lands just after it. The margin
+  adds only the runs that ended in that hour, and `l.recorded_at` still
+  decides each row. The edge fixture holds such a run.
 - **`idx_harvest_we_agent_mesh`**, a partial btree index on
   `((search_attrs -> 'agent_mesh'), COALESCE(completed_at, 'infinity'))
   WHERE (search_attrs -> 'agent_mesh') IS NOT NULL`. A run outside every mesh
@@ -81,18 +88,18 @@ Buffers per call (`shared_blks_hit + shared_blks_read`):
 
 | History | Window | Before | After | Δ |
 |---|---|--:|--:|--:|
-| 7 d | `support`, daily | 3,775 | 1,074 | −72% |
-| 30 d | `support`, daily | 15,849 | 1,075 | −93% |
-| 90 d | `support`, daily | 45,122 | 1,094 | −98% |
-| 7 d | `billing`, daily | 3,768 | 843 | −78% |
-| 30 d | `billing`, daily | 14,888 | 861 | −94% |
-| 90 d | `billing`, daily | 44,122 | 1,218 | −97% |
-| 7 d | `support`, last hour | 3,374 | 277 | −92% |
-| 30 d | `support`, last hour | 8,828 | 288 | −97% |
-| 90 d | `support`, last hour | 9,105 | 544 | −94% |
+| 7 d | `support`, daily | 3,775 | 1,093 | −71% |
+| 30 d | `support`, daily | 15,849 | 1,102 | −93% |
+| 90 d | `support`, daily | 45,122 | 1,111 | −98% |
+| 7 d | `billing`, daily | 3,768 | 863 | −77% |
+| 30 d | `billing`, daily | 14,888 | 883 | −94% |
+| 90 d | `billing`, daily | 44,122 | 1,260 | −97% |
+| 7 d | `support`, last hour | 3,374 | 305 | −91% |
+| 30 d | `support`, last hour | 8,828 | 308 | −97% |
+| 90 d | `support`, last hour | 9,105 | 828 | −91% |
 | 7 d | `support`, monthly | 6,764 | 6,789 | 0% |
 | 30 d | `support`, monthly | 28,925 | 28,870 | 0% |
-| 90 d | `support`, monthly | 63,889 | 37,571 | −41% |
+| 90 d | `support`, monthly | 63,897 | 37,585 | −41% |
 
 The daily read is flat at about 1,100 buffers from 7 to 90 days. It reads the
 ~5,770 runs that can hold a row, not the 50,400 to 648,000 runs of the mesh.
@@ -100,24 +107,27 @@ The daily read is flat at about 1,100 buffers from 7 to 90 days. It reads the
 A monthly window that covers the whole retained history cannot shrink: every
 run of the mesh can hold a row. There the read costs what it did before.
 
-Mean execution time per call, warm cache, from the same capture. Treat these
-as a direction, not a benchmark: two runs of the 7-day "before" read gave
-28.8 ms and 56.8 ms.
+Mean execution time per call, warm cache. Treat these as a direction, not a
+benchmark. The ranges span three captures, one of them before the clock
+margin.
 
 | History | `support` daily before | after |
 |---|--:|--:|
-| 7 d | 28.8 – 56.8 ms | 6.2 – 6.8 ms |
+| 7 d | 26.3 – 56.8 ms | 6.0 – 6.8 ms |
 | 30 d | 80.9 – 95.9 ms | 6.2 – 6.5 ms |
-| 90 d | 213.7 – 240.0 ms | 6.2 – 6.9 ms |
+| 90 d | 191.6 – 240.0 ms | 6.2 – 7.8 ms |
+
+A monthly window over the whole history takes about the same time either way
+(30 days: 180.6 ms before, 189.7 ms after).
 
 **Write cost.** 10,000 agent runs inserted and completed, WAL from
 `pg_stat_statements`:
 
 | History | Without index | With index | Per agent run |
 |---|--:|--:|--:|
-| 7 d | 24,146,222 B | 25,604,969 B | +146 B |
-| 30 d | 24,295,370 B | 25,478,336 B | +118 B |
-| 90 d | 24,201,842 B | 25,437,006 B | +124 B |
+| 7 d | 24,157,559 B | 25,602,073 B | +144 B |
+| 30 d | 24,248,710 B | 25,471,577 B | +122 B |
+| 90 d | 24,244,726 B | 25,406,534 B | +116 B |
 
 A run with no mesh writes no entry. `completed_at` and `search_attrs` are in
 other indexes already, so no update loses HOT. The index is 5.3 MB, 23 MB and
@@ -127,7 +137,8 @@ other indexes already, so no update loses HOT. The index is 5.3 MB, 23 MB and
 for three meshes and three windows on an edge fixture: a run that ended
 exactly at the window start, one microsecond before it, unpriced calls,
 `MIGRATED` and `MIGRATING` runs, an array and an object under the key, a run
-with no attributes, and a child run with more attributes. The capture checks
+with no attributes, a child run with more attributes, and a run whose worker
+clock stamped its end before the window while its last row is inside it. The capture checks
 the four reads of each size too.
 
 **Plan guard.** `mesh_spend_stays_flat_as_history_grows` seeds a tenth of the
