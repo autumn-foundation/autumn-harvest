@@ -1,8 +1,9 @@
 #![cfg(feature = "db")]
 //! Catalog gate for redundant prefix indexes (issue #2795).
 //!
-//! A b-tree index on `(a)` serves no query that a b-tree on `(a, b)` cannot
-//! serve, when both have no predicate and the same operator class on `a`.
+//! Take a b-tree on `(a)` and a b-tree on `(a, b)`. Neither has a predicate,
+//! and both have the same operator class on `a`. Then `(a, b)` serves every
+//! query that `(a)` can serve.
 //! The leading-prefix range of `(a, b)` holds the same tuples. So the shorter
 //! index adds only write cost: one more entry, and its WAL, on each insert and
 //! each non-HOT update.
