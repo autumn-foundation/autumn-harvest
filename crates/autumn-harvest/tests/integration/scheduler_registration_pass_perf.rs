@@ -142,7 +142,11 @@ fn schedule(i: usize, generation: u32) -> WorkflowSchedule {
     };
     let mut ws = WorkflowSchedule::new(format!("sched_reg_wf_{i:05}"), cadence);
     if i % 3 == 0 {
-        let pad = if i % 5 == 0 { "x".repeat(2_000) } else { String::new() };
+        let pad = if i % 5 == 0 {
+            "x".repeat(2_000)
+        } else {
+            String::new()
+        };
         ws.input = serde_json::json!({
             "tenant": format!("tenant-{}", i % 37),
             "generation": generation,
@@ -167,9 +171,14 @@ fn drifted(n: usize) -> Vec<WorkflowSchedule> {
         .collect()
 }
 
-async fn tick(url: &str, schedules: &Arc<Vec<WorkflowSchedule>>, backoff: &ScheduleRegistrationBackoff) {
+async fn tick(
+    url: &str,
+    schedules: &Arc<Vec<WorkflowSchedule>>,
+    backoff: &ScheduleRegistrationBackoff,
+) {
+    let pool = build_pool(url);
     tick_once_sharded_with_backoff(
-        ShardedDbPool::single(build_pool(url)),
+        ShardedDbPool::single(pool.clone()),
         ShardRouter::single(),
         Arc::new(HandlerRegistry::new(vec![], vec![])),
         Arc::new(DagCatalog::new()),
@@ -179,6 +188,9 @@ async fn tick(url: &str, schedules: &Arc<Vec<WorkflowSchedule>>, backoff: &Sched
     )
     .await
     .expect("a scheduler tick");
+    // The engine can keep a clone of the pool. Closing it ends each idle
+    // connection, so each backend flushes its table counters.
+    pool.close();
 }
 
 #[derive(diesel::QueryableByName)]
@@ -258,9 +270,15 @@ impl Statement {
     fn is_registration_read(&self) -> bool {
         self.query.starts_with("SELECT")
             && self.query.contains("FROM \"harvest_schedules\" WHERE")
-            && (self.query.contains("\"harvest_schedules\".\"workflow_name\" = $1")
-                || self.query.contains("\"harvest_schedules\".\"workflow_name\" = ANY")
-                || self.query.contains("\"harvest_schedules\".\"dag_name\" = $1"))
+            && (self
+                .query
+                .contains("\"harvest_schedules\".\"workflow_name\" = $1")
+                || self
+                    .query
+                    .contains("\"harvest_schedules\".\"workflow_name\" = ANY")
+                || self
+                    .query
+                    .contains("\"harvest_schedules\".\"dag_name\" = $1"))
             && !self.query.contains("\"next_run_at\" <=")
     }
 }
@@ -301,7 +319,36 @@ struct TableCounters {
     toast_blks: i64,
 }
 
+/// Waits until every other backend of this database has exited.
+///
+/// A backend flushes its table counters when it exits. Each tick drops its
+/// pool, so the counters are complete once its connections are gone.
+async fn settle(conn: &mut AsyncPgConnection) {
+    for _ in 0..200 {
+        let others = int(
+            conn,
+            "SELECT count(*)::bigint AS v FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+             AND backend_type = 'client backend'",
+        )
+        .await;
+        if others == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let lingering = text(
+        conn,
+        "SELECT string_agg(state || ': ' || left(query, 80), ' | ') AS v FROM pg_stat_activity \
+         WHERE datname = current_database() AND pid <> pg_backend_pid() \
+           AND backend_type = 'client backend'",
+    )
+    .await;
+    panic!("the connections of a tick did not close: {lingering}");
+}
+
 async fn table_counters(conn: &mut AsyncPgConnection) -> TableCounters {
+    settle(conn).await;
     conn.batch_execute(&format!("{HARNESS}SELECT pg_stat_clear_snapshot()"))
         .await
         .expect("clear the stats snapshot");
@@ -380,11 +427,13 @@ async fn capture(admin: &str, n: usize) -> (Capture, String) {
     // Operator pauses on each twentieth schedule, as a real fleet has.
     conn.batch_execute(&format!(
         "{HARNESS}UPDATE harvest_schedules SET is_paused = TRUE, paused_by = 'operator' \
-         WHERE right(workflow_name, 5)::int % 20 = 0; \
-         {HARNESS}VACUUM (ANALYZE) harvest_schedules"
+         WHERE right(workflow_name, 5)::int % 20 = 0"
     ))
     .await
-    .expect("pause and vacuum");
+    .expect("pause each twentieth schedule");
+    conn.batch_execute(&format!("{HARNESS}VACUUM (ANALYZE) harvest_schedules"))
+        .await
+        .expect("vacuum");
     // A tick that settles any state the pause changed.
     tick(&url, &schedules, &backoff).await;
     let full_digest_before = text(&mut conn, FULL_DIGEST).await;
@@ -479,7 +528,10 @@ async fn explain(conn: &mut AsyncPgConnection, n: usize) -> String {
 
 fn short(query: &str) -> String {
     let flat: String = query.split_whitespace().collect::<Vec<_>>().join(" ");
-    flat.chars().take(130).collect::<String>().replace('|', "\\|")
+    flat.chars()
+        .take(130)
+        .collect::<String>()
+        .replace('|', "\\|")
 }
 
 fn report(c: &Capture) -> String {
@@ -527,7 +579,12 @@ fn report(c: &Capture) -> String {
         out,
         "harvest_schedules over the window: seq_scan {}, seq_tup_read {}, idx_scan {}, \
          idx_tup_fetch {}, heap blocks {}, index blocks {}, TOAST blocks {}.\n",
-        t.seq_scan, t.seq_tup_read, t.idx_scan, t.idx_tup_fetch, t.heap_blks, t.idx_blks,
+        t.seq_scan,
+        t.seq_tup_read,
+        t.idx_scan,
+        t.idx_tup_fetch,
+        t.heap_blks,
+        t.idx_blks,
         t.toast_blks
     );
     let _ = writeln!(
@@ -541,7 +598,10 @@ fn report(c: &Capture) -> String {
         c.drift_calls
     );
     let _ = writeln!(out, "### Top 10 by buffers\n");
-    let _ = writeln!(out, "| buffers | % | calls | rows | statement |\n|--:|--:|--:|--:|---|");
+    let _ = writeln!(
+        out,
+        "| buffers | % | calls | rows | statement |\n|--:|--:|--:|--:|---|"
+    );
     for s in c.window.iter().take(10) {
         let _ = writeln!(
             out,
@@ -556,7 +616,10 @@ fn report(c: &Capture) -> String {
     let mut by_calls: Vec<&Statement> = c.window.iter().collect();
     by_calls.sort_by(|a, b| b.calls.cmp(&a.calls).then_with(|| a.query.cmp(&b.query)));
     let _ = writeln!(out, "\n### Top 10 by calls\n");
-    let _ = writeln!(out, "| calls | % | buffers | rows | statement |\n|--:|--:|--:|--:|---|");
+    let _ = writeln!(
+        out,
+        "| calls | % | buffers | rows | statement |\n|--:|--:|--:|--:|---|"
+    );
     for s in by_calls.iter().take(10) {
         let _ = writeln!(
             out,
@@ -575,7 +638,13 @@ fn report(c: &Capture) -> String {
         let _ = writeln!(out, "None.");
     }
     for s in by_wal.iter().take(10) {
-        let _ = writeln!(out, "- {} bytes, {} calls: `{}`", s.wal_bytes, s.calls, short(&s.query));
+        let _ = writeln!(
+            out,
+            "- {} bytes, {} calls: `{}`",
+            s.wal_bytes,
+            s.calls,
+            short(&s.query)
+        );
     }
     out.push('\n');
     out
