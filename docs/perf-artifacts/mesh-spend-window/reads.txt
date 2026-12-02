@@ -1,0 +1,25 @@
+arm|mesh|since|calls|buffers_per_call|mean_ms
+7d after|support|2026-06-01T00:00:00Z|5|1074|6.79
+7d after|billing|2026-06-01T00:00:00Z|5|843|3.43
+7d after|support|2026-06-01T17:00:00Z|5|277|0.75
+7d after|support|2026-05-01T00:00:00Z|5|6789|60.21
+7d before|support|2026-06-01T00:00:00Z|5|3775|56.79
+7d before|billing|2026-06-01T00:00:00Z|5|3768|18.81
+7d before|support|2026-06-01T17:00:00Z|5|3374|42.58
+7d before|support|2026-05-01T00:00:00Z|5|6764|63.99
+30d after|support|2026-06-01T00:00:00Z|5|1075|6.22
+30d after|billing|2026-06-01T00:00:00Z|5|861|3.23
+30d after|support|2026-06-01T17:00:00Z|5|288|0.84
+30d after|support|2026-05-01T00:00:00Z|5|28870|172.68
+30d before|support|2026-06-01T00:00:00Z|5|15849|95.87
+30d before|billing|2026-06-01T00:00:00Z|5|14888|38.59
+30d before|support|2026-06-01T17:00:00Z|5|8828|4.34
+30d before|support|2026-05-01T00:00:00Z|5|28925|180.92
+90d after|support|2026-06-01T00:00:00Z|5|1094|6.89
+90d after|billing|2026-06-01T00:00:00Z|5|1218|3.52
+90d after|support|2026-06-01T17:00:00Z|5|544|0.96
+90d after|support|2026-05-01T00:00:00Z|5|37551|225.11
+90d before|support|2026-06-01T00:00:00Z|5|45122|240.00
+90d before|billing|2026-06-01T00:00:00Z|5|44122|126.08
+90d before|support|2026-06-01T17:00:00Z|5|9105|6.24
+90d before|support|2026-05-01T00:00:00Z|5|63869|373.34

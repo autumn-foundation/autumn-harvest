@@ -3198,6 +3198,12 @@ standalone note rather than part of the claim-path attribution table above:
   live-row partial index instead of a full index (issue #2751). A `CASE`
   guard on their state test fixes the plan. On a 1M-row fixture, the by-id
   claim reads 622 → 26 buffers, and the owner take 3,610 → 33.
+* [`docs/performance-mesh-spend-window.md`](performance-mesh-spend-window.md)
+  — the mesh budget read fetched every run the mesh ever had through the GIN
+  index on `search_attrs` (issue #2841). A partial index on the mesh and the
+  run end, with statistics on both expressions, bounds it to the runs that can
+  hold a row in the window. The daily read takes 3,775 → 1,074, 15,849 →
+  1,075 and 45,122 → 1,094 buffers at 7, 30 and 90 days of history.
 * [`docs/performance-llm-spend-tenant-window.md`](performance-llm-spend-tenant-window.md)
   — the tenant LLM spend read took every ledger row of each in-window run
   from the heap, then dropped the rows outside the window (issue #1997). A

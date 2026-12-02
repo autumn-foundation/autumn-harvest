@@ -1,0 +1,162 @@
+-- 7 days, after: SPEND_FOR_MESH_SQL, support, daily --
+Aggregate  (cost=5041.06..5041.08 rows=1 width=16) (actual rows=1 loops=1)
+  Buffers: shared hit=1074
+  ->  Hash Join  (cost=3834.40..5031.79 rows=1235 width=24) (actual rows=16925 loops=1)
+        Hash Cond: (l.workflow_exec_id = e.id)
+        Buffers: shared hit=1074
+        ->  Index Scan using harvest_llm_ledger_recorded_at on harvest_llm_ledger l  (cost=0.42..1126.28 rows=27249 width=40) (actual rows=26253 loops=1)
+              Index Cond: (recorded_at >= '2026-06-01 00:00:00+00'::timestamp with time zone)
+              Buffers: shared hit=439
+        ->  Hash  (cost=3761.00..3761.00 rows=5839 width=16) (actual rows=5763 loops=1)
+              Buckets: 8192  Batches: 1  Memory Usage: 335kB
+              Buffers: shared hit=635
+              ->  Bitmap Heap Scan on harvest_workflow_executions e  (cost=256.27..3761.00 rows=5839 width=16) (actual rows=5763 loops=1)
+                    Recheck Cond: (((search_attrs -> 'agent_mesh'::text) = '"support"'::jsonb) AND (COALESCE(completed_at, 'infinity'::timestamp with time zone) >= '2026-06-01 00:00:00+00'::timestamp with time zone))
+                    Filter: (state <> ALL ('{MIGRATED,MIGRATING}'::text[]))
+                    Heap Blocks: exact=589
+                    Buffers: shared hit=635
+                    ->  Bitmap Index Scan on idx_harvest_we_agent_mesh  (cost=0.00..254.81 rows=5839 width=0) (actual rows=5763 loops=1)
+                          Index Cond: (((search_attrs -> 'agent_mesh'::text) = '"support"'::jsonb) AND (COALESCE(completed_at, 'infinity'::timestamp with time zone) >= '2026-06-01 00:00:00+00'::timestamp with time zone))
+                          Buffers: shared hit=46
+Planning:
+  Buffers: shared hit=41
+Planning Time: 0.554 ms
+Execution Time: 7.530 ms
+
+-- 7 days, before: SPEND_FOR_SEARCH_ATTRS_SQL, support, daily --
+Aggregate  (cost=6313.05..6313.07 rows=1 width=16) (actual rows=1 loops=1)
+  Buffers: shared hit=3775
+  ->  Hash Join  (cost=5036.25..6233.64 rows=10588 width=24) (actual rows=16925 loops=1)
+        Hash Cond: (l.workflow_exec_id = e.id)
+        Buffers: shared hit=3775
+        ->  Index Scan using harvest_llm_ledger_recorded_at on harvest_llm_ledger l  (cost=0.42..1126.28 rows=27249 width=40) (actual rows=26253 loops=1)
+              Index Cond: (recorded_at >= '2026-06-01 00:00:00+00'::timestamp with time zone)
+              Buffers: shared hit=439
+        ->  Hash  (cost=4410.23..4410.23 rows=50048 width=16) (actual rows=50400 loops=1)
+              Buckets: 65536  Batches: 1  Memory Usage: 2875kB
+              Buffers: shared hit=3336
+              ->  Bitmap Heap Scan on harvest_workflow_executions e  (cost=358.51..4410.23 rows=50048 width=16) (actual rows=50400 loops=1)
+                    Recheck Cond: (search_attrs @> '{"agent_mesh": "support"}'::jsonb)
+                    Filter: (state <> ALL ('{MIGRATED,MIGRATING}'::text[]))
+                    Heap Blocks: exact=3301
+                    Buffers: shared hit=3336
+                    ->  Bitmap Index Scan on idx_harvest_we_search  (cost=0.00..346.00 rows=50048 width=0) (actual rows=50400 loops=1)
+                          Index Cond: (search_attrs @> '{"agent_mesh": "support"}'::jsonb)
+                          Buffers: shared hit=35
+Planning:
+  Buffers: shared hit=118
+Planning Time: 1.084 ms
+Execution Time: 59.028 ms
+
+-- 30 days, after: SPEND_FOR_MESH_SQL, support, daily --
+Aggregate  (cost=12671.91..12671.93 rows=1 width=16) (actual rows=1 loops=1)
+  Buffers: shared hit=1075
+  ->  Hash Join  (cost=11501.44..12669.75 rows=287 width=24) (actual rows=16735 loops=1)
+        Hash Cond: (l.workflow_exec_id = e.id)
+        Buffers: shared hit=1075
+        ->  Index Scan using harvest_llm_ledger_recorded_at on harvest_llm_ledger l  (cost=0.42..1098.78 rows=26649 width=40) (actual rows=26210 loops=1)
+              Index Cond: (recorded_at >= '2026-06-01 00:00:00+00'::timestamp with time zone)
+              Buffers: shared hit=439
+        ->  Hash  (cost=11426.64..11426.64 rows=5950 width=16) (actual rows=5772 loops=1)
+              Buckets: 8192  Batches: 1  Memory Usage: 335kB
+              Buffers: shared hit=636
+              ->  Bitmap Heap Scan on harvest_workflow_executions e  (cost=261.41..11426.64 rows=5950 width=16) (actual rows=5772 loops=1)
+                    Recheck Cond: (((search_attrs -> 'agent_mesh'::text) = '"support"'::jsonb) AND (COALESCE(completed_at, 'infinity'::timestamp with time zone) >= '2026-06-01 00:00:00+00'::timestamp with time zone))
+                    Filter: (state <> ALL ('{MIGRATED,MIGRATING}'::text[]))
+                    Heap Blocks: exact=591
+                    Buffers: shared hit=636
+                    ->  Bitmap Index Scan on idx_harvest_we_agent_mesh  (cost=0.00..259.92 rows=5950 width=0) (actual rows=5772 loops=1)
+                          Index Cond: (((search_attrs -> 'agent_mesh'::text) = '"support"'::jsonb) AND (COALESCE(completed_at, 'infinity'::timestamp with time zone) >= '2026-06-01 00:00:00+00'::timestamp with time zone))
+                          Buffers: shared hit=45
+Planning:
+  Buffers: shared hit=41
+Planning Time: 0.529 ms
+Execution Time: 7.833 ms
+
+-- 30 days, before: SPEND_FOR_SEARCH_ATTRS_SQL, support, daily --
+Finalize Aggregate  (cost=20372.18..20372.20 rows=1 width=16) (actual rows=1 loops=1)
+  Buffers: shared hit=15849
+  ->  Gather  (cost=20371.95..20372.16 rows=2 width=64) (actual rows=3 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=15849
+        ->  Partial Aggregate  (cost=19371.95..19371.96 rows=1 width=64) (actual rows=1 loops=3)
+              Buffers: shared hit=15849
+              ->  Hash Join  (cost=2918.40..19339.21 rows=4365 width=24) (actual rows=5578 loops=3)
+                    Hash Cond: (e.id = l.workflow_exec_id)
+                    Buffers: shared hit=15849
+                    ->  Parallel Bitmap Heap Scan on harvest_workflow_executions e  (cost=1486.51..17185.61 rows=90407 width=16) (actual rows=72000 loops=3)
+                          Recheck Cond: (search_attrs @> '{"agent_mesh": "support"}'::jsonb)
+                          Filter: (state <> ALL ('{MIGRATED,MIGRATING}'::text[]))
+                          Heap Blocks: exact=6478
+                          Buffers: shared hit=14464
+                          ->  Bitmap Index Scan on idx_harvest_we_search  (cost=0.00..1432.26 rows=216976 width=0) (actual rows=216000 loops=1)
+                                Index Cond: (search_attrs @> '{"agent_mesh": "support"}'::jsonb)
+                                Buffers: shared hit=115
+                    ->  Hash  (cost=1098.78..1098.78 rows=26649 width=40) (actual rows=26210 loops=3)
+                          Buckets: 32768  Batches: 1  Memory Usage: 2099kB
+                          Buffers: shared hit=1319
+                          ->  Index Scan using harvest_llm_ledger_recorded_at on harvest_llm_ledger l  (cost=0.42..1098.78 rows=26649 width=40) (actual rows=26210 loops=3)
+                                Index Cond: (recorded_at >= '2026-06-01 00:00:00+00'::timestamp with time zone)
+                                Buffers: shared hit=1319
+Planning:
+  Buffers: shared hit=118
+Planning Time: 0.608 ms
+Execution Time: 82.599 ms
+
+-- 90 days, after: SPEND_FOR_MESH_SQL, support, daily --
+Aggregate  (cost=16393.60..16393.62 rows=1 width=16) (actual rows=1 loops=1)
+  Buffers: shared hit=1094
+  ->  Hash Join  (cost=15336.25..16393.02 rows=77 width=24) (actual rows=16938 loops=1)
+        Hash Cond: (l.workflow_exec_id = e.id)
+        Buffers: shared hit=1094
+        ->  Index Scan using harvest_llm_ledger_recorded_at on harvest_llm_ledger l  (cost=0.43..993.97 rows=24088 width=40) (actual rows=26318 loops=1)
+              Index Cond: (recorded_at >= '2026-06-01 00:00:00+00'::timestamp with time zone)
+              Buffers: shared hit=440
+        ->  Hash  (cost=15269.36..15269.36 rows=5317 width=16) (actual rows=5782 loops=1)
+              Buckets: 8192  Batches: 1  Memory Usage: 336kB
+              Buffers: shared hit=654
+              ->  Bitmap Heap Scan on harvest_workflow_executions e  (cost=230.92..15269.36 rows=5317 width=16) (actual rows=5782 loops=1)
+                    Recheck Cond: (((search_attrs -> 'agent_mesh'::text) = '"support"'::jsonb) AND (COALESCE(completed_at, 'infinity'::timestamp with time zone) >= '2026-06-01 00:00:00+00'::timestamp with time zone))
+                    Filter: (state <> ALL ('{MIGRATED,MIGRATING}'::text[]))
+                    Heap Blocks: exact=606
+                    Buffers: shared hit=654
+                    ->  Bitmap Index Scan on idx_harvest_we_agent_mesh  (cost=0.00..229.60 rows=5317 width=0) (actual rows=5782 loops=1)
+                          Index Cond: (((search_attrs -> 'agent_mesh'::text) = '"support"'::jsonb) AND (COALESCE(completed_at, 'infinity'::timestamp with time zone) >= '2026-06-01 00:00:00+00'::timestamp with time zone))
+                          Buffers: shared hit=48
+Planning:
+  Buffers: shared hit=45
+Planning Time: 0.636 ms
+Execution Time: 7.518 ms
+
+-- 90 days, before: SPEND_FOR_SEARCH_ATTRS_SQL, support, daily --
+Finalize Aggregate  (cost=56287.68..56287.70 rows=1 width=16) (actual rows=1 loops=1)
+  Buffers: shared hit=45122
+  ->  Gather  (cost=56287.44..56287.65 rows=2 width=64) (actual rows=3 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=45122
+        ->  Partial Aggregate  (cost=55287.44..55287.45 rows=1 width=64) (actual rows=1 loops=3)
+              Buffers: shared hit=45122
+              ->  Hash Join  (cost=5723.63..55257.77 rows=3955 width=24) (actual rows=5646 loops=3)
+                    Hash Cond: (e.id = l.workflow_exec_id)
+                    Buffers: shared hit=45122
+                    ->  Parallel Bitmap Heap Scan on harvest_workflow_executions e  (cost=4428.56..51884.29 rows=271849 width=16) (actual rows=216000 loops=3)
+                          Recheck Cond: (search_attrs @> '{"agent_mesh": "support"}'::jsonb)
+                          Filter: (state <> ALL ('{MIGRATED,MIGRATING}'::text[]))
+                          Heap Blocks: exact=17735
+                          Buffers: shared hit=43734
+                          ->  Bitmap Index Scan on idx_harvest_we_search  (cost=0.00..4265.45 rows=652437 width=0) (actual rows=648000 loops=1)
+                                Index Cond: (search_attrs @> '{"agent_mesh": "support"}'::jsonb)
+                                Buffers: shared hit=350
+                    ->  Hash  (cost=993.97..993.97 rows=24088 width=40) (actual rows=26318 loops=3)
+                          Buckets: 32768  Batches: 1  Memory Usage: 2107kB
+                          Buffers: shared hit=1322
+                          ->  Index Scan using harvest_llm_ledger_recorded_at on harvest_llm_ledger l  (cost=0.43..993.97 rows=24088 width=40) (actual rows=26318 loops=3)
+                                Index Cond: (recorded_at >= '2026-06-01 00:00:00+00'::timestamp with time zone)
+                                Buffers: shared hit=1322
+Planning:
+  Buffers: shared hit=163 dirtied=2
+Planning Time: 0.866 ms
+Execution Time: 259.789 ms
+

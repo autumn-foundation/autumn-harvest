@@ -367,7 +367,7 @@ pub struct LedgerTotal {
 /// The SUM is numeric in Postgres. `LEAST` caps it at the largest `bigint`
 /// before the cast, so a huge total saturates and does not fail the read.
 #[cfg(feature = "db")]
-const SPEND_FOR_SEARCH_ATTRS_SQL: &str = "\
+pub const SPEND_FOR_SEARCH_ATTRS_SQL: &str = "\
     SELECT LEAST(COALESCE(SUM(l.input_tokens + l.output_tokens), 0), \
                  9223372036854775807)::bigint AS tokens, \
            LEAST(COALESCE(SUM(l.cost_usd_micros), 0), 9223372036854775807)::bigint \
@@ -394,6 +394,9 @@ struct LedgerTotalRow {
 /// count too. The read has no upper time bound, as the `SQLite` reader has
 /// none.
 ///
+/// The read fetches every run that carries `attrs`, so its cost grows with
+/// the retained history. Read the spend of a mesh with [`spend_for_mesh`].
+///
 /// # Errors
 ///
 /// Returns [`crate::error::HarvestError::Database`] if the read fails.
@@ -407,6 +410,75 @@ pub async fn spend_for_search_attrs(
 
     let row = diesel::sql_query(SPEND_FOR_SEARCH_ATTRS_SQL)
         .bind::<diesel::sql_types::Jsonb, _>(attrs)
+        .bind::<diesel::sql_types::Timestamptz, _>(since.to_diesel())
+        .get_result::<LedgerTotalRow>(conn)
+        .await
+        .map_err(crate::error::database_error)?;
+    Ok(LedgerTotal {
+        tokens: u64::try_from(row.tokens).unwrap_or(0),
+        cost_usd_micros: u64::try_from(row.cost_usd_micros).unwrap_or(0),
+    })
+}
+
+/// The search attribute that names the mesh of an agent run (issue #2841).
+///
+/// `idx_harvest_we_agent_mesh` indexes this key, and [`SPEND_FOR_MESH_SQL`]
+/// reads it. The agent crate publishes each mesh under it.
+pub const MESH_SEARCH_ATTR: &str = "agent_mesh";
+
+/// The sum over each ledger row of a run of one mesh, from `$2` on.
+///
+/// `$1` is the mesh as a JSON string. The read keeps the semantics of
+/// [`spend_for_search_attrs`] with `{"agent_mesh": $1}`. For a scalar value,
+/// `@>` and the equality of `->` match the same runs. An array or an object
+/// under the key matches neither.
+///
+/// A ledger row is never newer than the end of its run. So only a run that
+/// is active, or that ended at or after `$2`, can hold a row in the window.
+/// `idx_harvest_we_agent_mesh` finds those runs by the mesh and the end
+/// time. The cost of the read then follows the runs in the window, not the
+/// retained history of the mesh.
+///
+/// The predicates must stay in the shape of the index expressions, or the
+/// planner cannot use it. `mesh_spend_window_perf` guards the plan.
+///
+/// It is public so that the Ledger harness can explain the exact statement.
+#[cfg(feature = "db")]
+pub const SPEND_FOR_MESH_SQL: &str = "\
+    SELECT LEAST(COALESCE(SUM(l.input_tokens + l.output_tokens), 0), \
+                 9223372036854775807)::bigint AS tokens, \
+           LEAST(COALESCE(SUM(l.cost_usd_micros), 0), 9223372036854775807)::bigint \
+               AS cost_usd_micros \
+      FROM harvest_llm_ledger l \
+      JOIN harvest_workflow_executions e ON e.id = l.workflow_exec_id \
+     WHERE (e.search_attrs -> 'agent_mesh') = $1 \
+       AND COALESCE(e.completed_at, 'infinity'::timestamptz) >= $2 \
+       AND l.recorded_at >= $2 \
+       AND e.state NOT IN ('MIGRATED', 'MIGRATING')";
+
+/// Sum the ledger rows of every run of `mesh`, from `since` on, on ONE shard
+/// (issue #2841).
+///
+/// A run belongs to the mesh when its search attribute [`MESH_SEARCH_ATTR`]
+/// is the string `mesh`. Child runs that carry the pair count too. The
+/// result equals [`spend_for_search_attrs`] with `{"agent_mesh": mesh}`, but
+/// the read touches only the runs that can hold a row in the window. See
+/// [`SPEND_FOR_MESH_SQL`].
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] if the read fails.
+#[cfg(feature = "db")]
+pub async fn spend_for_mesh(
+    conn: &mut diesel_async::AsyncPgConnection,
+    mesh: &str,
+    since: jiff::Timestamp,
+) -> crate::error::HarvestResult<LedgerTotal> {
+    use diesel_async::RunQueryDsl as _;
+
+    let mesh = serde_json::Value::String(mesh.to_owned());
+    let row = diesel::sql_query(SPEND_FOR_MESH_SQL)
+        .bind::<diesel::sql_types::Jsonb, _>(&mesh)
         .bind::<diesel::sql_types::Timestamptz, _>(since.to_diesel())
         .get_result::<LedgerTotalRow>(conn)
         .await

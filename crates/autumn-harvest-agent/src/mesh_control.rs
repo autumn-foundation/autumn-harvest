@@ -24,7 +24,10 @@ use crate::error::AgentError;
 use crate::model::BoxFuture;
 
 /// The search attribute that names the mesh of a run.
-pub const MESH_ATTR: &str = "agent_mesh";
+///
+/// The engine indexes this key for the mesh spend read (issue #2841), so the
+/// name comes from the engine.
+pub const MESH_ATTR: &str = autumn_harvest::llm_ledger::MESH_SEARCH_ATTR;
 
 /// The activity error type of a model turn that a mesh budget refuses.
 pub const MESH_BUDGET_EXCEEDED: &str = "MeshBudgetExceeded";
