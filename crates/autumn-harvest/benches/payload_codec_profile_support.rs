@@ -47,13 +47,15 @@ const ACTIVITY_NAMES: [&str; 4] = [
 ];
 const QUEUES: [&str; 4] = ["payments", "email", "webhooks", "inventory"];
 
-/// Builds the fixed, realistic event history this harness round-trips
-/// repeatedly. It opens with a `WorkflowStarted`, carrying a
+/// Builds the fixed, realistic event history that both harnesses encode.
+///
+/// It opens with a `WorkflowStarted`, carrying a
 /// scheduled-carryover `last_completion_result` on 1 in 5 runs (issue
 /// #488). It then adds `n` regular activities: 9 of every 10 close, and 1
 /// of every 5 closed ones retries once before succeeding, mirroring
 /// `timeline_profile.rs`. Local activities and heartbeats scale off `n`.
 /// A terminal `WorkflowCompleted` closes the history.
+#[must_use]
 pub fn build_history(n: usize) -> Vec<WorkflowEvent> {
     let mut events: Vec<WorkflowEvent> = Vec::new();
     let worker = WorkerId::new("worker-a");
@@ -134,6 +136,12 @@ pub fn build_history(n: usize) -> Vec<WorkflowEvent> {
     events
 }
 
+/// Reads `key` from the environment as a `usize`, or gives `default`.
+///
+/// # Panics
+///
+/// Panics when `key` is set but is not valid Unicode or a valid `usize`.
+#[must_use]
 pub fn env_usize(key: &str, default: usize) -> usize {
     match std::env::var(key) {
         Ok(raw) => raw
