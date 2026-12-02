@@ -181,7 +181,7 @@ const CITED_CODE: &[(&str, &str, &str)] = &[
     ),
     (
         "continue_as_new_as_type",
-        "crates/autumn-harvest/src/context.rs",
+        "crates/autumn-harvest/src/context/workflow/continue_as_new.rs",
         "pub async fn continue_as_new_as_type(",
     ),
 ];

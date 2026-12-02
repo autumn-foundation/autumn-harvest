@@ -1715,7 +1715,7 @@ fn outcome_for_guest(err: &HarvestError) -> Option<DecideOutcome> {
         // `HistoryMatch::TimedOut`. So it is history-backed and
         // replay-deterministic on exactly the same footing as `ActivityFailed`.
         // The engine itself pairs the two everywhere it classifies a step
-        // result (`context.rs`, `dag.rs`). Withholding it gave a hosted workflow
+        // result (`context/`, `dag.rs`). Withholding it gave a hosted workflow
         // strictly less than its statically-linked twin. A timeout a native
         // handler can catch and recover from killed a hosted run outright.
         //

@@ -142,7 +142,7 @@ fn the_build_id_routing_hazard_is_still_real() {
     // not the execution's `assigned_build_id`. Routing modules on it would drag
     // in-flight work onto new code. That warning matters only while the
     // semantics hold.
-    let context = read_src("src/context.rs");
+    let context = read_src("src/context/workflow/info.rs");
     assert!(
         context.contains("The worker build ID of the worker executing this workflow."),
         "ctx.build_id()'s documented meaning changed — re-check §6 of the report"

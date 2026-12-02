@@ -2476,7 +2476,7 @@ async fn mutex_self_deadlock_is_checked_before_positional_match() {
 // ── ctx.race() replay-neutrality fixtures (issue #1126) ─────────────────────
 // These prove the same-cycle fix does NOT change replay of RECORDED histories.
 // They must pass BOTH before and after the fix. They are replay-neutrality
-// coverage, NOT the RED reproducer. The RED case lives in context.rs and
+// coverage, NOT the RED reproducer. The RED case lives in `context/` and
 // exercises the LIVE resolving cycle.
 
 #[tokio::test]
@@ -5321,7 +5321,7 @@ async fn replayer_detects_child_fan_out_count_mismatch() {
 /// Workflow whose second fan-out child exceeds the default 2 MiB payload cap.
 /// So the fan-out fails before *any* child (or the `fan_out:{n}` marker) is
 /// recorded. See `peek_fan_out_count`, `record_fan_out_marker` and
-/// `validate_child_payload_caps` in `context.rs`.
+/// `validate_child_payload_caps` in `context/workflow/child_fan_out.rs`.
 fn child_fan_out_workflow_with_oversized_child<'a>(
     ctx: &'a WorkflowContext,
     _input: Value,
@@ -9777,7 +9777,7 @@ fn interleaved_two_signal_foreign_deadline_workflow<'a>(
 }
 
 fn interleaved_two_signal_foreign_deadline_history() -> Vec<WorkflowEvent> {
-    // seq pre-increments (context.rs `wait_for_signal_timeout_with_timer_id`),
+    // seq pre-increments (`context/workflow/signals.rs` `wait_for_signal_timeout_with_timer_id`),
     // so the first race id is `__signal_timeout:1:b`.
     let timer_id = TimerId::new("__signal_timeout:1:b");
     vec![

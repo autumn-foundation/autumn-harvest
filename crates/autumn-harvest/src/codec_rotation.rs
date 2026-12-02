@@ -3740,13 +3740,14 @@ mod tests {
         // `store.rs` is excluded: it *defines* the loaders, and its own
         // delegation between them is the thing every other file must not do.
         let worker = crate::worker_source();
+        let context = crate::module_source("context");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout.rs", include_str!("timeout.rs")),
             ("execution.rs", include_str!("execution.rs")),
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
-            ("context.rs", include_str!("context.rs")),
+            ("context/", context.as_str()),
             ("retention.rs", include_str!("retention.rs")),
             ("testing.rs", include_str!("testing.rs")),
             ("reset.rs", include_str!("reset.rs")),
@@ -3832,13 +3833,14 @@ mod tests {
         const KNOWN_IDENTITY_APPENDS: &[(&str, usize)] = &[("execution.rs", 5), ("reset.rs", 2)];
 
         let worker = crate::worker_source();
+        let context = crate::module_source("context");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout.rs", include_str!("timeout.rs")),
             ("execution.rs", include_str!("execution.rs")),
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
-            ("context.rs", include_str!("context.rs")),
+            ("context/", context.as_str()),
             ("reset.rs", include_str!("reset.rs")),
             ("retention.rs", include_str!("retention.rs")),
             ("testing.rs", include_str!("testing.rs")),

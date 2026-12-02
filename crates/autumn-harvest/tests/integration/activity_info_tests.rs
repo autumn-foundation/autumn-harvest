@@ -2,7 +2,7 @@
 //! `ActivityContext::info()` / `deadline()` / `time_remaining()` behavioural
 //! tests — issue #783.
 //!
-//! These prove the *worker threading*. `src/context.rs` unit-tests the pure
+//! These prove the *worker threading*. `src/context/` unit-tests the pure
 //! helpers and the accessor surface. Only a real dispatch can show that the
 //! values an author reads describe the run. They must also agree with the
 //! mechanism that kills the attempt.

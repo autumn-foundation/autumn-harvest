@@ -13,13 +13,13 @@
 //!     the OUTSIDE in — every `ctx.<method>(` this repo's examples and tests
 //!     actually call must land in some bucket.
 //!   * [`every_pub_method_on_workflow_context_is_classified`] works from the
-//!     INSIDE out. It parses `crates/autumn-harvest/src/context.rs` with `syn`. It
+//!     INSIDE out. It parses each file under `crates/autumn-harvest/src/context/` with `syn`. It
 //!     requires every public method of `impl WorkflowContext` to be classified,
 //!     including the ~55 % of the surface no example happens to exercise.
 //!
 //! Deliberately NOT guarded: whether a classification is *correct*. The
-//! `reason` on each row backs that judgement, and each cites the line in
-//! `context.rs` that proves it. The seeded corpus backs it too. A test of
+//! `reason` on each row backs that judgement, and each cites the file under
+//! `context/` that proves it. The seeded corpus backs it too. A test of
 //! correctness could only restate the table.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -380,7 +380,7 @@ fn every_ctx_method_used_by_the_examples_corpus_is_classified() {
          that calls it `unknown(\"unmodeled-ctx-method\")`, which counts against \
          the detection metric exactly as a miss does. Add a `[[sink]]`, \
          `[[sanctioned]]`, `[[non_sink]]`, `[[handler_registration]]` or \
-         `[[source]]` row (with a `reason` citing the line in context.rs that \
+         `[[source]]` row (with a `reason` citing the file under context/ that \
          proves it):\n  {}",
         missing.len(),
         missing.join("\n  ")
@@ -398,39 +398,14 @@ fn every_ctx_method_used_by_the_examples_corpus_is_classified() {
 
 #[test]
 fn every_pub_method_on_workflow_context_is_classified() {
-    let context_rs = repo_root().join("crates/autumn-harvest/src/context.rs");
-    let text = std::fs::read_to_string(&context_rs)
-        .unwrap_or_else(|err| panic!("cannot read {}: {err}", context_rs.display()));
-    let file = syn::parse_file(&text)
-        .unwrap_or_else(|err| panic!("cannot parse {}: {err}", context_rs.display()));
-
+    let context_dir = repo_root().join("crates/autumn-harvest/src/context");
     let mut methods: BTreeSet<String> = BTreeSet::new();
-    for item in &file.items {
-        let syn::Item::Impl(item_impl) = item else {
-            continue;
-        };
-        if item_impl.trait_.is_some() {
-            continue;
-        }
-        let syn::Type::Path(type_path) = item_impl.self_ty.as_ref() else {
-            continue;
-        };
-        let is_ctx = type_path
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "WorkflowContext");
-        if !is_ctx {
-            continue;
-        }
-        for impl_item in &item_impl.items {
-            let syn::ImplItem::Fn(method) = impl_item else {
-                continue;
-            };
-            if matches!(method.vis, syn::Visibility::Public(_)) {
-                methods.insert(method.sig.ident.to_string());
-            }
-        }
+    for path in rust_files(&context_dir) {
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()));
+        let file = syn::parse_file(&text)
+            .unwrap_or_else(|err| panic!("cannot parse {}: {err}", path.display()));
+        collect_pub_context_methods(&file, &mut methods);
     }
 
     assert!(
@@ -819,4 +794,59 @@ mod api_gap {
     //! So [`super::sources_never_shadowed_by_trusted_crates`] asserts only the
     //! structural precondition (the carve-out rows exist), not the behaviour
     //! (they win).
+}
+
+/// Add the public methods of each inherent `impl WorkflowContext` block in
+/// `file` to `methods`.
+fn collect_pub_context_methods(file: &syn::File, methods: &mut BTreeSet<String>) {
+    for item in &file.items {
+        let syn::Item::Impl(item_impl) = item else {
+            continue;
+        };
+        if item_impl.trait_.is_some() {
+            continue;
+        }
+        let syn::Type::Path(type_path) = item_impl.self_ty.as_ref() else {
+            continue;
+        };
+        let is_ctx = type_path
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "WorkflowContext");
+        if !is_ctx {
+            continue;
+        }
+        for impl_item in &item_impl.items {
+            let syn::ImplItem::Fn(method) = impl_item else {
+                continue;
+            };
+            if matches!(method.vis, syn::Visibility::Public(_)) {
+                methods.insert(method.sig.ident.to_string());
+            }
+        }
+    }
+}
+
+/// Every `.rs` file under `dir`, in path order. The `context` module is a
+/// directory of files since issue #2850, and its impl blocks spread over them.
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|err| panic!("cannot read an entry of {}: {err}", dir.display()))
+                .path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
 }
