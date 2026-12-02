@@ -241,14 +241,25 @@ by its holder takes the current main as its new base.
 
 ## 9. Hosts that sleep
 
-A member can run on a host that sleeps when idle, such as a Fly.io Sprite. A
-timer does not fire while such a host sleeps, and an outbound connection
-does not keep it awake. So a member must not hold a long poll on the board.
+A member can run on a host that sleeps when idle, such as a Fly.io Sprite.
+A Sprite pauses about 30 s after its last activity. A timer does not fire
+while it is paused, so a heartbeat cannot wake the member. Each pause also
+drops every open TCP connection, the connection to the board included.
 
 Put the board on a store that does not sleep, such as the Postgres of the
-app. Wake each member with its heartbeat or with an inbound message. A woken
-member reads the board after its cursor, claims, works and submits. Its
-claim holds while it sleeps, until the lease lapses.
+app. Wake each member from outside: an inbound message, or a cron that
+calls the member. A woken member opens its connections again, reads the
+board after its cursor, claims, works and submits.
+
+A member must stay awake while it works. Otherwise the host pauses in the
+middle of a model call or a gate. On a Sprite, the member holds a task on
+`/.sprite/api.sock` from its claim to its submit, and refreshes it. A long
+poll on the board also needs a task, and costs compute for each hour that
+it waits. A claim holds while the member sleeps, until the lease lapses.
+The fence fails a stale submit only after another member takes the item
+and moves the epoch. The
+[Sprite docs](https://docs.fly.io/sprites/keeping-sprites-running) explain
+tasks.
 
 ## 10. Limits
 

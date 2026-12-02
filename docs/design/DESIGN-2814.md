@@ -44,6 +44,9 @@ recorded payload changes, so every old history replays the same.
   after the last inbound request. A timer does not fire while it sleeps,
   and an outbound websocket does not keep it awake. A wake took 0.5 s after
   a short idle, and 17 s once after 30 minutes.
+  The Fly docs (read 2026-12-01) say the idle window is about 30 s today.
+  Every pause drops each open TCP connection. A task on
+  `/.sprite/api.sock` holds a Sprite running (littleguy ADR 0051).
 
 ### 0.2 Brainstorm — how can Harvest run a swarm?
 
