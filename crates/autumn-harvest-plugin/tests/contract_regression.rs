@@ -1407,14 +1407,14 @@ fn contract_declares_every_path_parameter() {
 /// mounted and audited but absent from the list and the contract.
 #[test]
 fn every_registered_route_is_in_the_canonical_list() {
-    const API_SOURCE: &str = include_str!("../src/api.rs");
+    let api_source = api_source();
 
     let canonical: HashSet<(String, String)> = management_api_routes()
         .iter()
         .map(|(method, path)| ((*method).to_owned(), (*path).to_owned()))
         .collect();
 
-    let mut unlisted: Vec<String> = router_handlers(API_SOURCE)
+    let mut unlisted: Vec<String> = router_handlers(&api_source)
         .into_iter()
         .filter(|(method, path, _)| !canonical.contains(&(method.clone(), path.clone())))
         .map(|(method, path, handler)| format!("{method} {path} ({handler})"))
@@ -1437,7 +1437,7 @@ fn every_registered_route_is_in_the_canonical_list() {
 /// `Result<Json<T>, _>` decides for itself, and several do require a body.
 #[test]
 fn contract_marks_a_mandatory_json_body_required() {
-    const API_SOURCE: &str = include_str!("../src/api.rs");
+    let api_source = api_source();
 
     let contract = load_contract();
     let bodies: HashMap<(String, String), Option<bool>> = contract["routes"]
@@ -1456,8 +1456,8 @@ fn contract_marks_a_mandatory_json_body_required() {
         .collect();
 
     let mut offenders = Vec::new();
-    for (method, path, handler) in router_handlers(API_SOURCE) {
-        let Some(params) = handler_parameters(API_SOURCE, &handler) else {
+    for (method, path, handler) in router_handlers(&api_source) {
+        let Some(params) = handler_parameters(&api_source, &handler) else {
             continue;
         };
         let extracts_json = params.contains("Json(")
@@ -1479,6 +1479,25 @@ fn contract_marks_a_mandatory_json_body_required() {
 }
 
 /// Every `(METHOD, path, handler)` registered in `harvest_api_router`.
+/// Every file of the `api` module, joined in path order.
+///
+/// The router and its handlers live in separate files of `src/api/`. A guard
+/// must read all of them, so a handler that moves to a new file stays in scope.
+fn api_source() -> String {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api");
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read the api module directory")
+        .map(|entry| entry.expect("read an api directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|path| std::fs::read_to_string(path).expect("read an api source file"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn router_handlers(source: &str) -> Vec<(String, String, String)> {
     let start = source
         .find("pub fn harvest_api_router(")

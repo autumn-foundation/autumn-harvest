@@ -1,7 +1,7 @@
 //! Deterministic (non-criterion) instruction/allocation-count profiling
 //! harness for `autumn_harvest::calendar::plan_backfill_with_calendar` — the
 //! calendar-aware backfill planner behind
-//! `POST /admin/schedules/{id}/backfill` (`crates/autumn-harvest-plugin/src/api.rs`,
+//! `POST /admin/schedules/{id}/backfill` (`crates/autumn-harvest-plugin/src/api/backfill.rs`,
 //! `schedule_backfill` -> `plan_backfill_with_calendar`). Wall-clock timing
 //! is not admissible evidence on this (shared-vCPU) machine. Every number
 //! this harness produces evidence for is a deterministic instruction count

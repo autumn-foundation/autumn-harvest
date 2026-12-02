@@ -4,7 +4,7 @@
 //! This module is deliberately pure. It owns the response shape and the total
 //! mapping from a [`ReplayReport`](autumn_harvest::testing::ReplayReport) (or the
 //! two "not replayable" pre-checks) to a [`ReplayDiagnosisResponse`]. The HTTP
-//! handler in `api.rs` performs the I/O. It loads the execution + history from
+//! handler in `api/` performs the I/O. It loads the execution + history from
 //! the owning shard and drives
 //! [`WorkflowReplayer`](autumn_harvest::testing::WorkflowReplayer) against the
 //! currently-registered handler. It then calls the pure functions here. So the

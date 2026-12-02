@@ -259,7 +259,7 @@ pub enum BlockedOn {
         /// discriminator. `CircuitBreakerPolicy::new` accepts any
         /// `std::time::Duration` for its cooldown. An organically-tripped
         /// breaker with a cooldown outside jiff's range also reports
-        /// `cooldown_until: None` (see `circuit_cooldown_until` in `api.rs`).
+        /// `cooldown_until: None` (see `circuit_cooldown_until` in `api/diagnose.rs`).
         /// By that field alone, it looks like a forced-open breaker. This
         /// field is the fix. It comes from the registry's own flag, so it is
         /// correct even when the display deadline cannot be constructed.
@@ -2258,7 +2258,7 @@ mod tests {
         assert_eq!(organic_open.health(), ExecutionHealth::Degraded);
 
         // AC (issue #1193): an organic trip whose cooldown could not be
-        // represented (see `circuit_cooldown_until` in `api.rs`) is STILL
+        // represented (see `circuit_cooldown_until` in `api/diagnose.rs`) is STILL
         // `degraded`, not `stalled`. `forced_open` decides it. It stays `false`
         // whether or not the display deadline could be constructed.
         let organic_open_unrepresentable_cooldown = BlockedOn::ActivityCircuitOpen {

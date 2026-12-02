@@ -11,7 +11,7 @@
 //! # Workload
 //!
 //! The plugin handler for `GET /workflows/{id}/diagnose`
-//! (`crates/autumn-harvest-plugin/src/api.rs`) calls `classify_execution` **twice**
+//! (`crates/autumn-harvest-plugin/src/api/`) calls `classify_execution` **twice**
 //! per HTTP request. The first call computes `db_verdict`, which decides whether
 //! a replay pass could change the answer. The handler then fills
 //! `inputs.awaited_signals`/`inputs.replay_waits`, and the second call computes

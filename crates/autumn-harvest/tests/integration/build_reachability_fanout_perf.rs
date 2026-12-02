@@ -2,7 +2,7 @@
 //! Evidence for `build_routing::all_build_reachability`'s per-build fan-out.
 //!
 //! `all_build_reachability` backs the Vantage UI Builds page and its
-//! `GET /admin/builds` twin (`ui.rs`, `api.rs`). Before the fix this page
+//! `GET /admin/builds` twin (`ui.rs`, `api/`). Before the fix this page
 //! documents, it looped over every distinct build id known to the fleet and
 //! called `build_reachability` once per id. Each call re-scanned
 //! `harvest_workflow_executions`, `harvest_task_queue`, and

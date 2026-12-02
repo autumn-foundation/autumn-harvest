@@ -733,7 +733,7 @@ async fn plain_start_is_unaffected_when_workflow_has_no_quota_policy() {
 // Section C -- 429 admission mapping on `signal-with-start` (#244) and
 // `update-with-start` (#479), issue #946 AC3/AC4.
 //
-// Each route has its own `HarvestError::QuotaExceeded` arm in `api.rs`. Each
+// Each route has its own `HarvestError::QuotaExceeded` arm in `api/`. Each
 // arm copies the plain-start arm from Section B, but had no HTTP-level
 // coverage. Neither route needs a registered signal/update handler. The quota
 // check runs in the shared core admission primitive, before any

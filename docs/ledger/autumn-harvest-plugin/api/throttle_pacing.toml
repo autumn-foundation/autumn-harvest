@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api/throttle_pacing.rs`. See `docs/ledger/README.md`.
+
+["clear_start_throttle_pacing_override"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_rate_limit_buckets"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["get_start_throttle_pacing_override"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_rate_limit_buckets"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["set_start_throttle_pacing_override"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_rate_limit_buckets"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"

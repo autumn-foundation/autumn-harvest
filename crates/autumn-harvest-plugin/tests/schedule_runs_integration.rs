@@ -731,7 +731,7 @@ async fn lookup_error_on_earlier_shard_still_resolves_on_later_shard() {
     // `build_app` installs no runtime, so `api_state` has no router and
     // `expected_shards` is only the live pool keys. The unit tests `resolve_not_found_outcome_*` and
     // `observe_schedule_runs_shard_poolless_shard_is_unavailable_not_complete`
-    // in `api.rs` cover those paths. `one_shard_down_is_partial_not_500` covers
+    // in `api/` cover those paths. `one_shard_down_is_partial_not_500` covers
     // the fan-out's query-error → `partial` path end-to-end.
     let container = Postgres::default()
         .with_tag("16")

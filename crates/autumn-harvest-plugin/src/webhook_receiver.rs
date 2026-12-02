@@ -835,7 +835,7 @@ async fn reshape_dispatch_response(
 /// [`crate::api::db_conn_for_execution`], like every execution-scoped audit
 /// write. With no execution yet (an admission or an early delegate
 /// rejection), the row goes to the default shard. This matches the
-/// debounce and batch admission audit writes in `api.rs`.
+/// debounce and batch admission audit writes in `api/`.
 async fn write_dispatch_audit(
     audit_ctx: &DispatchAuditCtx<'_>,
     status: &'static str,

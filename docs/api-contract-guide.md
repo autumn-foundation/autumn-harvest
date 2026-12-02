@@ -208,7 +208,7 @@ live route set registered in `harvest_api_router` against `docs/api-contract.jso
 
 **When you add, remove, rename, or change a route:**
 
-1. Update `harvest_api_router` in `crates/autumn-harvest-plugin/src/api.rs`.
+1. Update `harvest_api_router` in `crates/autumn-harvest-plugin/src/api/router.rs`.
 2. Update `management_api_routes()` in the same file (keeps the canonical list
    in sync with the router).
 3. Update `docs/api-contract.json` to reflect the new route or schema change.

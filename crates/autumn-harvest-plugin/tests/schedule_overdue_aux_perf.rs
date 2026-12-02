@@ -1,6 +1,6 @@
 //! Ledger performance investigation: `GET /admin/schedules`.
 //!
-//! `load_schedule_overdue_aux_by_shard` (in `crates/autumn-harvest-plugin/src/api.rs`)
+//! `load_schedule_overdue_aux_by_shard` (in `crates/autumn-harvest-plugin/src/api/schedule_create.rs`)
 //! computed each schedule's overdue-suppression basis and calendar-adjusted
 //! fire time **one schedule row at a time**. Per schedule it called
 //! `scheduler::schedule_running_basis`: a `COUNT(*)` on

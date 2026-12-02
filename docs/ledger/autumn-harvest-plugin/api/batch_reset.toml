@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api/batch_reset.rs`. See `docs/ledger/README.md`.
+
+["batch_reset_workflows"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-fork-validate.md"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"

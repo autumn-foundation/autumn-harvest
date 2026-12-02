@@ -7,7 +7,7 @@
 //!
 //! It is **read-only**: it introduces no new [`WorkflowEvent`] variant, no
 //! migration, and never writes to `harvest_dag_runs`. The handler
-//! (`get_dag_run_graph` in `api.rs`) reads the owning shard via
+//! (`get_dag_run_graph` in `api/dags.rs`) reads the owning shard via
 //! [`ExecutionId::shard`](autumn_harvest::types::ExecutionId) routing and calls
 //! [`build_run_graph`].
 //!

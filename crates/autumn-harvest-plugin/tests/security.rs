@@ -1112,7 +1112,7 @@ async fn eris_require_auth_blocks_trigger_schedule() {
 
 // ── TTL'd runtime pacing overrides (issue #945) — admin-gated ────────────────
 //
-// All five pacing-override routes carry `require_admin` in `api.rs`'s
+// All five pacing-override routes carry `require_admin` in `api/router.rs`'s
 // `harvest_api_router`: 2 rate-limit, 2 start-throttle, and the read-only
 // start-throttle-override lookup. An unauthenticated request never reaches that
 // gate. `RequireAuth` wraps the whole router and rejects it with 401 first.

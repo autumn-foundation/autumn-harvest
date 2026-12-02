@@ -1,7 +1,7 @@
 //! Ledger performance investigation: `POST /dead-letters/discard`.
 //!
 //! `bulk_discard_dead_letters_for_selector` (in
-//! `crates/autumn-harvest-plugin/src/api.rs`) batches its own row selection
+//! `crates/autumn-harvest-plugin/src/api/dlq_bulk.rs`) batches its own row selection
 //! (`query_dead_letters_for_api_bulk`) up to `dlq::MAX_BULK_LIMIT` (1,000)
 //! rows. It then discards the matches **one row at a time**. A
 //! `for row in rows` loop issues one

@@ -5068,7 +5068,7 @@ fn render_dead_letter_hidden_filters_raw(
 /// (`../dead-letters/replay`, `../dead-letters/discard`). Carries only the
 /// successfully parsed values, never raw text.
 ///
-/// `parse_bulk_dlq_form` (crates/autumn-harvest-plugin/src/api.rs) re-validates
+/// `parse_bulk_dlq_form` (crates/autumn-harvest-plugin/src/api/dlq.rs) re-validates
 /// `task_kind`/`failed_after`/`failed_before` strictly and 400s on a bad
 /// value. [`render_dead_letter_hidden_filters_raw`] submits an invalid raw
 /// value on the GET group-by form, which is safe there. Doing the same
@@ -14426,7 +14426,7 @@ mod tests {
     }
 
     /// PR #1420: `parse_bulk_dlq_form` (crates/autumn-harvest-plugin/
-    /// src/api.rs) re-validates `task_kind`/`failed_after`/`failed_before`
+    /// src/api/dlq.rs) re-validates `task_kind`/`failed_after`/`failed_before`
     /// strictly and 400s on a bad value. The bulk-action forms must never
     /// submit an invalid raw value as a hidden field. Otherwise
     /// replay/discard aborts instead of running. That is the exact bug this

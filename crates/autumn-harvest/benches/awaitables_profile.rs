@@ -20,7 +20,7 @@
 //!
 //! # Workload
 //!
-//! `crates/autumn-harvest-plugin/src/api.rs`'s awaitables handler loads the FULL
+//! `crates/autumn-harvest-plugin/src/api/`'s awaitables handler loads the FULL
 //! event history for the target execution (`rows`, uncapped). It calls
 //! `project_awaitables(&rows, wait_set, AWAITABLE_CATEGORY_CAP)` exactly
 //! once per request. `project_awaitables` always runs `build_history_index`,

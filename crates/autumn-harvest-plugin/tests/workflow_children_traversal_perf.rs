@@ -1,7 +1,7 @@
 //! Ledger performance investigation: `GET /workflows/{id}/children?depth=N`.
 //!
 //! `load_workflow_children_tree_from_shards` (in
-//! `crates/autumn-harvest-plugin/src/api.rs`) walks the traversal frontier one
+//! `crates/autumn-harvest-plugin/src/api/children.rs`) walks the traversal frontier one
 //! **parent at a time**. It sends one query per parent per shard per depth
 //! level: `O(nodes x shards)` round trips. Its proven-fixed sibling,
 //! `GET /workflows/{id}/tree` (issue #621), batches the *whole* frontier.

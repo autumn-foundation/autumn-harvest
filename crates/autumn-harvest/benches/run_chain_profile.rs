@@ -1,7 +1,7 @@
 //! Deterministic (non-criterion) instruction/allocation-count profiling
 //! harness for `autumn_harvest::run_chain::assemble_run_chain` (issue #701).
 //! This is the pure ordering pass behind `GET /workflows/{id}/run-chain`
-//! (`get_run_chain` in `crates/autumn-harvest-plugin/src/api.rs`). Wall-clock timing
+//! (`get_run_chain` in `crates/autumn-harvest-plugin/src/api/run_chain.rs`). Wall-clock timing
 //! is not admissible evidence on this shared-vCPU machine. Every number this
 //! harness produces is evidence of a deterministic instruction count
 //! (`valgrind --tool=callgrind`) or an allocation count/bytes figure

@@ -4,7 +4,7 @@
 //! Issue #809 published a structural argument for `p95 < 500 ms` but never
 //! measured it. The argument has a hole. The handler's cost is **not**
 //! constant in the shape of the diagnosed execution. Three drivers are
-//! unbounded. `build_diagnosis_report` in `src/api.rs` is the code under test.
+//! unbounded. `build_diagnosis_report` in `src/api/diagnose.rs` is the code under test.
 //!
 //! 1. **Fan-out width x fleet size.** `eligible_worker_ids` runs once per
 //!    pending-activity row. Each call scans the whole fetched worker fleet in

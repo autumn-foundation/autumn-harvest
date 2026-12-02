@@ -1079,7 +1079,7 @@ pub async fn replay_dead_letter_at(
 /// shards.
 ///
 /// This is part of the external-embedder surface (issue #613). The live HTTP
-/// path uses the `_api_bulk` variants in the plugin's `api.rs`. They apply the
+/// path uses the `_api_bulk` variants in the plugin's `api/`. They apply the
 /// same predicate set. Keep the two in sync when adding a filter dimension.
 ///
 /// A cause filter is compute-on-read — it loads all SQL-prefiltered rows and
@@ -1095,7 +1095,7 @@ pub async fn replay_dead_letter_at(
 /// Two instances only, co-changed together each time (issue #613 added
 /// `queue_name`/`min_attempts` to both in the same commit).
 ///
-/// `api.rs`'s `apply_api_bulk_filters` applies the same predicate set over a
+/// `api/dlq_bulk.rs`'s `apply_api_bulk_filters` applies the same predicate set over a
 /// richer type. jscpd does not pair it with either copy here. It is not a
 /// third textual instance, so the merge-evidence bar (rule of three, or a
 /// missed-fix) is not met yet.

@@ -27,9 +27,11 @@ const SOURCE_DIRS: [&str; 4] = [
 ];
 
 /// The files that fire a schedule, with the receiver name of a schedule row.
+///
+/// A path that ends in `/` names every file of that module directory.
 const SCHEDULE_FILES: [(&str, &str); 3] = [
     ("crates/autumn-harvest/src/scheduler.rs", "schedule"),
-    ("crates/autumn-harvest-plugin/src/api.rs", "schedule"),
+    ("crates/autumn-harvest-plugin/src/api/", "schedule"),
     ("crates/autumn-harvest-plugin/src/ui.rs", "row"),
 ];
 
@@ -89,6 +91,28 @@ fn scanned_files() -> Vec<String> {
 fn read(file: &str) -> String {
     std::fs::read_to_string(repo_root().join(file))
         .unwrap_or_else(|error| panic!("read {file}: {error}"))
+}
+
+/// The files that `entry` names. A path that ends in `/` names each `.rs` file
+/// of that directory, in path order. Any other path names itself.
+fn expand(entry: &str) -> Vec<String> {
+    if !entry.ends_with('/') {
+        return vec![entry.to_owned()];
+    }
+    let mut files: Vec<String> = std::fs::read_dir(repo_root().join(entry))
+        .unwrap_or_else(|error| panic!("read {entry}: {error}"))
+        .map(|dir_entry| dir_entry.expect("dir entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .map(|path| {
+            format!(
+                "{entry}{}",
+                path.file_name().expect("file name").to_string_lossy()
+            )
+        })
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "{entry} holds no source file");
+    files
 }
 
 /// `source` with each `//` comment removed.
@@ -321,11 +345,13 @@ fn hand_decodes(code: &str) -> Vec<usize> {
 #[test]
 fn each_schedule_path_picks_its_retry_policy_through_the_helper() {
     let mut offenders = Vec::new();
-    for (file, receiver) in SCHEDULE_FILES {
-        let source = code(&read(file));
-        for at in receiver_reads(&source, receiver) {
-            if !inside_helper(&source, at) {
-                offenders.push(format!("{file}:{}", line_of(&source, at)));
+    for (entry, receiver) in SCHEDULE_FILES {
+        for file in expand(entry) {
+            let source = code(&read(&file));
+            for at in receiver_reads(&source, receiver) {
+                if !inside_helper(&source, at) {
+                    offenders.push(format!("{file}:{}", line_of(&source, at)));
+                }
             }
         }
     }

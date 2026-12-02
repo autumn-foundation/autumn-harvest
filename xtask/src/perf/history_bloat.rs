@@ -16,7 +16,7 @@
 //! for the pre-fix and post-fix forms of the correlated-subquery threshold
 //! predicate. `load_workflows`, `load_stalled_workflows` and
 //! `load_history_bloat_workflows` use that predicate
-//! (`crates/autumn-harvest-plugin/src/api.rs`).
+//! (`crates/autumn-harvest-plugin/src/api/list_query.rs`).
 //!
 //! Usage:
 //!

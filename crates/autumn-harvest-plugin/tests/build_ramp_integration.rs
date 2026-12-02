@@ -4,7 +4,7 @@
 //!
 //! TDD structure:
 //!   RED  – these tests drove the handler/route design
-//!   GREEN – handlers in `crates/autumn-harvest-plugin/src/api.rs`
+//!   GREEN – handlers in `crates/autumn-harvest-plugin/src/api/`
 //!
 //! Docker/testcontainers is not available in this sandbox, so these tests are
 //! compile-checked only here (`cargo test --no-run` / `cargo check --tests`);
