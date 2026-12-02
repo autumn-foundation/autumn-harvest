@@ -3980,6 +3980,8 @@ pub mod breaker_tape;
 pub mod debounce_tape;
 pub mod debug;
 pub mod debug_tui;
+/// Outlier tape: replay a fleet task trace through the gray-failure check.
+pub mod outlier_tape;
 pub mod shed_tape;
 pub mod tui;
 
