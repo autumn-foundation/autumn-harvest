@@ -252,6 +252,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          scheduler_ha_tests
 linux        autumn-harvest         integration                      -                          scheduler_overdue_pass_perf
 linux        autumn-harvest         integration                      -                          scheduler_overdue_tests
+linux        autumn-harvest         integration                      -                          scheduler_registration_pass_perf
 linux        autumn-harvest         integration                      -                          scheduler_registration_tests
 linux        autumn-harvest         integration                      -                          shard_database_sweep_tests
 linux        autumn-harvest         integration                      -                          shard_placement_by_id_tests
