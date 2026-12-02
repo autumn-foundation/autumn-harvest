@@ -26,10 +26,8 @@ use diesel::{ExpressionMethods, QueryDsl};
 use diesel_async::RunQueryDsl;
 use serde::{Deserialize, Serialize};
 
-// ── batch_reset ────────────────────────────────────────────────────────────────
-
-/// Hard cohort cap for `POST /workflows/batch_reset` (issue #538).
-/// Requests selecting more than this many executions are rejected with 400.
+/// Hard cohort cap for `POST /workflows/batch_reset`. Requests selecting more than this many
+/// executions are rejected with 400.
 const DEFAULT_BATCH_RESET_MAX_COHORT: usize = 1000;
 
 /// Request body for `POST /workflows/batch_reset`.
@@ -101,14 +99,13 @@ pub(super) async fn batch_reset_workflows(
         Err(e) => return map_error(e).into_response(),
     };
 
-    // ── Collect candidate exec_ids across all shards ───────────────────────
-    // Collect (exec_id, shard_id) pairs for the per-exec resolve+reset phase.
+    // Collect (exec_id, shard_id) pairs for the per-execution resolve and reset phase.
     let mut shard_items: Vec<(uuid::Uuid, ShardId)> = Vec::new();
     let mut unavailable_shards: Vec<UnavailableShard> = Vec::new();
 
     for (shard_id, shard_pool) in pool.iter_shards() {
-        // Break early once we already know the cohort is too large — no point
-        // querying additional shards when the request will be rejected anyway.
+        // Stop once the cohort is known to be too large. The request is rejected
+        // anyway, so further shard queries are wasted.
         if shard_items.len() > DEFAULT_BATCH_RESET_MAX_COHORT {
             break;
         }
@@ -150,7 +147,6 @@ pub(super) async fn batch_reset_workflows(
             query = query.filter(harvest_workflow_executions::workflow_name.eq(name));
         }
 
-        // Apply search_attrs JSONB containment predicates.
         {
             use diesel::dsl::sql;
             use diesel::sql_types::{Bool, Jsonb};
@@ -160,7 +156,7 @@ pub(super) async fn batch_reset_workflows(
             }
         }
 
-        // Adjust per-shard limit so we never fetch more than one over the cap
+        // Adjust per-shard limit so no shard fetches more than one row over the cap
         // across all shards combined, saving a round-trip on subsequent shards.
         let remaining_cap = DEFAULT_BATCH_RESET_MAX_COHORT + 1 - shard_items.len();
         let ids: Vec<uuid::Uuid> = match query
@@ -183,7 +179,6 @@ pub(super) async fn batch_reset_workflows(
         }
     }
 
-    // ── Cohort cap guard ──────────────────────────────────────────────────
     if shard_items.len() > DEFAULT_BATCH_RESET_MAX_COHORT {
         return (
             StatusCode::BAD_REQUEST,
@@ -199,7 +194,6 @@ pub(super) async fn batch_reset_workflows(
             .into_response();
     }
 
-    // ── Per-execution resolve + optional reset ─────────────────────────────
     let mut items: Vec<BatchResetItem> = Vec::with_capacity(shard_items.len());
     let mut reset_count = 0usize;
     let mut skipped_count = 0usize;
@@ -229,7 +223,6 @@ pub(super) async fn batch_reset_workflows(
             }
         };
 
-        // Acquire a new connection only when the shard changes.
         if active_shard_id != Some(*shard_id) {
             active_shard_id = Some(*shard_id);
             match acquire_conn(pool.pool_for(*shard_id)).await {
@@ -344,8 +337,8 @@ pub(super) async fn batch_reset_workflows(
                             });
                             reset_count += 1;
                         }
-                        // The fork refuses an erased source under its row lock
-                        // (issue #1999). `batch_skip_reason` keeps that skip typed.
+                        // The fork refuses an erased source under its row lock. `batch_skip_reason`
+                        // keeps that skip typed.
                         Err(reset_err) => {
                             items.push(BatchResetItem {
                                 exec_id: exec_id_str,
@@ -362,7 +355,6 @@ pub(super) async fn batch_reset_workflows(
         }
     }
 
-    // ── Audit ─────────────────────────────────────────────────────────────
     let total = items.len();
     let audit_status = if request.preview || skipped_count == 0 {
         STATUS_SUCCEEDED

@@ -122,7 +122,7 @@ pub(super) fn parse_history_batch_export_query(
     Ok(query)
 }
 
-/// Parse `GET /admin/history/export-sample` (issue #798).
+/// Parse `GET /admin/history/export-sample`.
 ///
 /// Every rejection is a `400` with a reason — never a silently-dropped filter
 /// that would produce a smaller-than-requested sample and a falsely-green gate.
@@ -198,24 +198,19 @@ pub(super) fn parse_history_sample_export_query(
 /// Parse `max_bytes` for the **sample** route, bounded by the aggregate budget.
 ///
 /// The sample export checks
-/// [`MAX_SAMPLE_RESPONSE_BYTES`](autumn_harvest::replay_sample::MAX_SAMPLE_RESPONSE_BYTES)
-/// *before* each fetch. A document's size is not knowable until it is loaded.
-/// So peak retained bytes are the budget plus at most one document.
-/// That is a bound only if one document is itself bounded, and `max_bytes` is
-/// caller-supplied. With no ceiling the budget starts at zero, so the first
-/// candidate is always fetched and retained, however large it is. A single
-/// multi-gigabyte history then exhausts the management API despite the
-/// aggregate cap.
+/// [`MAX_SAMPLE_RESPONSE_BYTES`](autumn_harvest::replay_sample::MAX_SAMPLE_RESPONSE_BYTES) *before*
+/// each fetch. A document's size is not knowable until it is loaded. So peak retained bytes are the
+/// budget plus at most one document. That is a bound only if one document is itself bounded, and
+/// `max_bytes` is caller-supplied. With no ceiling the budget starts at zero, so the first
+/// candidate is always fetched and retained, however large it is. A single multi-gigabyte history
+/// then exhausts the management API despite the aggregate cap.
 ///
-/// Rejected rather than silently clamped. One document larger than the whole
-/// response budget can never be returned within that budget. A quietly shrunk
-/// limit would surface later as a mystifying per-candidate size failure. That
-/// failure names a number the caller never set.
+/// Rejected rather than silently clamped. One document larger than the whole response budget can
+/// never be returned within that budget. A quietly shrunk limit would surface later as a mystifying
+/// per-candidate size failure. That failure names a number the caller never set.
 ///
-/// Scoped to this route deliberately. The single-execution and batch export
-/// routes predate #798 and return a different shape. They carry no aggregate
-/// budget for a per-document limit to be coherent against. Changing their
-/// contract is out of scope here.
+/// Scoped to this route deliberately. The single-execution and batch export routes return a
+/// different shape. They carry no aggregate budget for a per-document limit to be coherent against.
 fn parse_sample_max_bytes(value: &str) -> Result<usize, AutumnError> {
     let parsed = parse_history_max_bytes(value)?;
     let ceiling = autumn_harvest::replay_sample::MAX_SAMPLE_RESPONSE_BYTES;
@@ -251,9 +246,8 @@ fn parse_history_datetime(value: &str) -> Result<jiff::Timestamp, AutumnError> {
 
 fn states_for_history_state_group(value: &str) -> Result<Vec<String>, AutumnError> {
     match value {
-        // PAUSED is a non-terminal active state (issue #383). The `active`
-        // group includes it alongside RUNNING, so paused executions are not
-        // silently omitted.
+        // PAUSED is a non-terminal active state. The `active` group includes it alongside RUNNING,
+        // so paused executions are not silently omitted.
         "active" => Ok(vec!["RUNNING".to_string(), "PAUSED".to_string()]),
         "terminal" => Ok(terminal_workflow_states()),
         "all" => Ok(Vec::new()),
@@ -299,24 +293,20 @@ pub(super) async fn export_workflow_history(
         Ok(execution) => execution,
         Err(error) => return map_error(error).into_response(),
     };
-    // Load raw (codec-untransformed) history: the export policy applies
-    // downstream. Redacted replaces payload fields wholesale, envelope
-    // included. Full with a read-path decoder decodes tolerantly. So the
-    // strict identity-only `load_history` must not pre-empt either with an
-    // `UnknownPayloadCodec` error on an encrypted deployment (PR #936).
-    // Identity deployments store no envelopes, so this is byte-identical to
-    // the strict loader for them.
+    // Load raw (codec-untransformed) history: the export policy applies downstream. Redacted
+    // replaces payload fields wholesale, envelope included. Full with a read-path decoder decodes
+    // tolerantly. So the strict identity-only `load_history` must not pre-empt either with an
+    // `UnknownPayloadCodec` error on an encrypted deployment. Identity deployments store no
+    // envelopes, so this is byte-identical to the strict loader for them.
     let history = match store::load_history_undecoded(&mut conn, exec_id).await {
         Ok(history) => history,
         Err(error) => return map_error(error).into_response(),
     };
 
-    // Read-path payload decoding (issue #608) is for the Full policy only.
-    // Decoding only to redact would expose plaintext for nothing, so Redacted
-    // exports skip the decoder and the audit. The decoder is resolved *before*
-    // the export and threaded into it (PR #936). So decoding happens before
-    // the `max_bytes` check, and `size_limit.actual_bytes` reflects the
-    // decoded document.
+    // Read-path payload decoding is for the Full policy only. Decoding only to redact would expose
+    // plaintext for nothing, so Redacted exports skip the decoder and the audit. The decoder is
+    // resolved *before* the export and threaded into it. So decoding happens before the `max_bytes`
+    // check, and `size_limit.actual_bytes` reflects the decoded document.
     let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
         read_path_decoder(&api_state, extension_session(maybe_session)).await
     } else {
@@ -332,9 +322,8 @@ pub(super) async fn export_workflow_history(
     );
     if decoder.is_some() {
         let target = exec_id.to_string();
-        // Reuse the handler's own (execution-shard) connection — a second
-        // pool acquire while it is live can stall a size-1 pool (PR #936
-        // review). Audited even when the export is rejected for size below:
+        // Reuse the handler's own (execution-shard) connection — a second pool acquire while it is
+        // live can stall a size-1 pool. Audited even when the export is rejected for size below:
         // the decode has already happened by then.
         audit_decoded_read(
             &api_state,
@@ -343,9 +332,8 @@ pub(super) async fn export_workflow_history(
             TARGET_WORKFLOW,
             Some(&target),
             "GET /workflows/{id}/history/export",
-            // The row's own residence, not the id's origin (issue #1317).
-            // `conn` above is already resolved there, so a rebalanced
-            // execution's audit row must say so too.
+            // The row's own residence, not the id's origin. `conn` above is already resolved there,
+            // so a rebalanced execution's audit row must say so too.
             Some(ShardId::new(execution.shard_id)),
             outcome,
             None,
@@ -372,11 +360,10 @@ pub(super) async fn export_workflow_histories(
         Ok(query) => query,
         Err(error) => return error.into_response(),
     };
-    // Read-path payload decoding (issue #608): Full policy only; one audit
-    // row per request, accumulated across every export entry. Each
-    // per-candidate export gets the decoder (PR #936), so decoding happens
-    // before that entry's `max_bytes` check. Size enforcement and
-    // `size_limit.actual_bytes` reflect the decoded bytes.
+    // Read-path payload decoding: Full policy only; one audit row per request, accumulated across
+    // every export entry. Each per-candidate export gets the decoder, so decoding happens before
+    // that entry's `max_bytes` check. Size enforcement and `size_limit.actual_bytes` reflect the
+    // decoded bytes.
     let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
         read_path_decoder(&api_state, extension_session(maybe_session)).await
     } else {
@@ -387,11 +374,10 @@ pub(super) async fn export_workflow_histories(
     {
         Ok(response) => {
             if decoder.is_some() {
-                // No live connection here: the per-shard export loads are
-                // scoped inside `load_history_exports_from_shards`, so the
-                // pool-acquiring branch is safe (PR #936 review). The
-                // outcome also counts entries that were decoded and then
-                // rejected for size — the decode already happened for them.
+                // No live connection here: the per-shard export loads are scoped inside
+                // `load_history_exports_from_shards`, so the pool-acquiring branch is safe. The
+                // outcome also counts entries that were decoded and then rejected for size — the
+                // decode already happened for them.
                 audit_decoded_read(
                     &api_state,
                     None,
@@ -411,8 +397,8 @@ pub(super) async fn export_workflow_histories(
     }
 }
 
-/// `GET /admin/history/export-sample` — stratified in-flight sample export for
-/// the replay-drift gate (issue #798).
+/// `GET /admin/history/export-sample` — stratified in-flight sample export for the replay-drift
+/// gate.
 ///
 /// Read-only: SELECT-only over `harvest_workflow_executions` / `harvest_events`,
 /// no state transition, no event appended, no task claimed.
@@ -430,8 +416,8 @@ pub(super) async fn export_workflow_history_sample(
         Ok(query) => query,
         Err(error) => return error.into_response(),
     };
-    // Read-path payload decoding (issue #608): Full policy only, one audit row
-    // per request — identical treatment to the batch export (AC3).
+    // Read-path payload decoding: Full policy only, one audit row per request — identical treatment
+    // to the batch export.
     let decoder = if query.payload_policy == HistoryPayloadPolicy::Full {
         read_path_decoder(&api_state, extension_session(maybe_session)).await
     } else {
@@ -442,9 +428,8 @@ pub(super) async fn export_workflow_history_sample(
     {
         Ok(response) => {
             if decoder.is_some() {
-                // No live connection is held here: the per-shard loads are
-                // scoped inside `load_history_sample_from_shards`, so the
-                // pool-acquiring audit branch is safe (PR #936 review).
+                // No live connection is held here: the per-shard loads are scoped inside
+                // `load_history_sample_from_shards`, so the pool-acquiring audit branch is safe.
                 audit_decoded_read(
                     &api_state,
                     None,

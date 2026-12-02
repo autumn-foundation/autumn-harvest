@@ -24,21 +24,20 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("GET", "/workflows/{id}/tree"),
         ("GET", "/workflows/{id}/stack"),
         ("GET", "/workflows/{id}/timeline"),
-        // Durable per-execution author log lines (issue #790). Admin-gated,
-        // read-only. See docs/api-contract.json.
+        // Durable per-execution author log lines. Admin-gated, read-only. See
+        // docs/api-contract.json.
         ("GET", "/workflows/{id}/logs"),
         ("GET", "/workflows/{id}/awaitables"),
-        // Per-execution stall diagnosis (issue #809): admin-gated, read-only.
-        // See docs/api-contract.json.
+        // Per-execution stall diagnosis: admin-gated, read-only. See docs/api-contract.json.
         ("GET", "/workflows/{id}/diagnose"),
         ("GET", "/workflows/{id}/run-chain"),
-        // Single-execution replay diagnosis (issue #614): admin-gated, read-only
-        // POST (post_for_body_only). See docs/api-contract.json.
+        // Single-execution replay diagnosis: admin-gated, read-only POST (post_for_body_only). See
+        // docs/api-contract.json.
         ("POST", "/workflows/{id}/replay-diagnosis"),
-        // Ephemeral workflow progress SSE stream (issue #791). Read-only,
-        // text/event-stream; NOT admin-gated (AC5). See docs/api-contract.json.
+        // Ephemeral workflow progress SSE stream. Read-only, text/event-stream; NOT admin-gated.
+        // See docs/api-contract.json.
         ("GET", "/workflows/{id}/stream"),
-        // Durable output stream (issue #1974): text/event-stream, NOT admin-gated.
+        // Durable output stream: text/event-stream, NOT admin-gated.
         ("GET", "/workflows/{id}/stream/durable"),
         ("POST", "/workflows/{workflow_name}/start"),
         ("POST", "/workflows/{workflow_name}/signal-with-start"),
@@ -73,17 +72,14 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("POST", "/workflows/{id}/query/{query_name}"),
         ("POST", "/workflows/{id}/update/{update_name}"),
         ("GET", "/workflows/{id}/update/{update_id}/result"),
-        // Workflow-type handler enumeration (read). Router-only until it was
-        // added here for the read-only-role classification sweep (issue #776).
+        // Workflow-type handler enumeration (read).
         ("GET", "/workflows/types/{workflow_name}/handlers"),
-        // ── business-id ("latest run") variants (issue #805) ──────────────────
-        // Missing-workflow_id guard: always 400 (GET+POST share one handler).
-        // Router-only until listed here for the #776 classification sweep.
+        // ── business-id ("latest run") variants ──────────────────
+        // Missing-workflow_id guard: always 400. GET and POST share one handler.
         ("GET", "/workflows/by-id/{workflow_name}"),
         ("POST", "/workflows/by-id/{workflow_name}"),
         ("GET", "/workflows/by-id/{workflow_name}/{workflow_id}"),
-        // Empty-workflow_id guard (issue #1353): literal trailing-slash form
-        // of the base route above; always 400.
+        // Empty-workflow_id guard: literal trailing-slash form of the base route above; always 400.
         ("GET", "/workflows/by-id/{workflow_name}/"),
         (
             "GET",
@@ -135,27 +131,27 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("POST", "/dead-letters/discard"),
         ("POST", "/dead-letters/{id}/replay"),
         ("POST", "/dlq/redrive"),
-        // ── external activity handoff (issue #92) ────────────────────────────
+        // ── external activity handoff ────────────────────────────
         ("POST", "/activities/external/{token}/complete"),
         ("POST", "/activities/external/{token}/fail"),
         ("POST", "/activities/external/{token}/heartbeat"),
-        // ── workers (issues #100, #170, #235) ────────────────────────────────
+        // ── workers ────────────────────────────────
         ("GET", "/workers"),
         ("GET", "/workers/{worker_id}"),
         ("GET", "/workers/health"),
         ("GET", "/workers/drain-preview"),
         ("POST", "/workers/{worker_id}/drain"),
         ("GET", "/workers/{worker_id}/pinned"),
-        // ── batch workflow start (issue #357) ─────────────────────────────────
+        // ── batch workflow start ─────────────────────────────────
         ("POST", "/workflows/batch_start"),
-        // ── batch reset by semantic point (issue #538) ────────────────────────
+        // ── batch reset by semantic point ────────────────────────
         ("POST", "/workflows/batch_reset"),
         ("GET", "/batches/pending"),
-        // ── batch operations (issue #102) ─────────────────────────────────────
+        // ── batch operations ─────────────────────────────────────
         ("GET", "/batch-operations"),
         ("POST", "/batch-operations"),
         ("GET", "/batch-operations/{id}"),
-        // ── task priority (issue #249) ────────────────────────────────────────
+        // ── task priority ────────────────────────────────────────
         ("PATCH", "/tasks/{id}"),
         // ── health & admin ────────────────────────────────────────────────────
         ("GET", "/health"),
@@ -170,8 +166,7 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("GET", "/admin/config"),
         ("GET", "/admin/overrides"),
         ("GET", "/admin/canary"),
-        // Payload-codec key rotation progress (issue #948): admin-gated,
-        // read-only. See docs/api-contract.json.
+        // Payload-codec key rotation progress: admin-gated, read-only. See docs/api-contract.json.
         ("GET", "/admin/codec/rotation"),
         ("GET", "/admin/version-gates/usage"),
         ("GET", "/admin/version-gates/retirement-check"),
@@ -186,14 +181,14 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("GET", "/admin/agents/{kind}/sampling-policy"),
         ("PUT", "/admin/agents/{kind}/sampling-policy"),
         ("DELETE", "/admin/agents/{kind}/sampling-policy"),
-        // Agent profile overlays (issue #2374).
+        // Agent profile overlays.
         ("GET", "/agents/{kind}/profile"),
         ("GET", "/agents/{kind}/profile/versions"),
         ("GET", "/agents/{kind}/profile/versions/{version}"),
         ("GET", "/agents/{kind}/profile/diff"),
         ("POST", "/agents/{kind}/profile/activate"),
         ("POST", "/agents/{kind}/profile/rollback"),
-        // The refine policy of an agent kind (issue #2394).
+        // The refine policy of an agent kind.
         ("GET", "/agents/{kind}/profile/policy"),
         ("PUT", "/agents/{kind}/profile/policy"),
         ("POST", "/agents/{kind}/profile/policy/reset"),
@@ -206,14 +201,14 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("GET", "/admin/debounce"),
         ("GET", "/admin/start-throttle"),
         ("GET", "/admin/quotas"),
-        // ── Audit export to a SIEM sink (issue #953) ──────────────────────
+        // ── Audit export to a SIEM sink ──────────────────────
         ("GET", "/admin/audit-export"),
         ("POST", "/admin/audit-export/redrive"),
         ("POST", "/admin/audit-export/decommission"),
         ("POST", "/admin/audit-export/reactivate"),
         ("GET", "/admin/rate-limits"),
         ("POST", "/admin/rate-limits/{key}"),
-        // ── TTL'd runtime pacing overrides (issue #945) ───────────────────
+        // ── TTL'd runtime pacing overrides ───────────────────
         ("POST", "/admin/rate-limits/{activity_name}/override"),
         ("DELETE", "/admin/rate-limits/{activity_name}/override"),
         ("POST", "/admin/start-throttle/{workflow_name}/override"),
@@ -224,18 +219,18 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("POST", "/admin/circuits/{activity_name}/force-open"),
         ("POST", "/admin/circuits/{activity_name}/force-close"),
         ("GET", "/admin/queues/scaling"),
-        // ── task-queue pause/resume (issue #619) ─────────────────────────
+        // ── task-queue pause/resume ─────────────────────────
         ("GET", "/admin/queues/paused"),
         ("POST", "/admin/queues/{queue_name}/pause"),
         ("POST", "/admin/queues/{queue_name}/resume"),
-        // ── fairness key weights (issue #1976) ────────────────────────────
+        // ── fairness key weights ────────────────────────────
         ("GET", "/admin/queues/{queue_name}/fairness"),
         ("POST", "/admin/queues/{queue_name}/fairness/{fairness_key}"),
         (
             "DELETE",
             "/admin/queues/{queue_name}/fairness/{fairness_key}",
         ),
-        // ── per-activity-type pause/resume (issue #807) ───────────────────
+        // ── per-activity-type pause/resume ───────────────────
         ("GET", "/activities"),
         ("GET", "/activities/{activity_name}"),
         ("POST", "/activities/{activity_name}/pause"),
@@ -245,10 +240,10 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("GET", "/admin/history/export-sample"),
         ("GET", "/admin/external-handoffs"),
         ("GET", "/admin/external-handoffs/{token}"),
-        // ── completion triggers (issue #517) ──────────────────────────────────
+        // ── completion triggers ──────────────────────────────────
         ("GET", "/admin/completion-triggers"),
         ("POST", "/admin/completion-triggers"),
-        // ── schedules (issues #91, #177, #229) ───────────────────────────────
+        // ── schedules ───────────────────────────────
         ("GET", "/admin/schedules"),
         ("GET", "/admin/schedules/{id}"),
         ("POST", "/admin/schedules/workflow"),
@@ -264,19 +259,19 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("GET", "/admin/schedules/herd"),
         ("GET", "/admin/schedules/decisions"),
         ("GET", "/admin/schedules/{id}/decisions"),
-        // ── calendars (issue #337) ────────────────────────────────────────────
+        // ── calendars ────────────────────────────────────────────
         ("GET", "/calendars"),
         ("GET", "/calendars/{name}"),
         ("POST", "/calendars"),
         ("PUT", "/calendars/{name}"),
         ("DELETE", "/calendars/{name}"),
-        // ── audit (issue #158) ────────────────────────────────────────────────
+        // ── audit ────────────────────────────────────────────────
         ("GET", "/admin/audit"),
-        // ── SSE execution event stream (issue #324) ───────────────────────────
+        // ── SSE execution event stream ───────────────────────────
         ("GET", "/executions/{exec_id}/events/stream"),
-        // ── live list signal (issue #1982) ────────────────────────────────────
+        // ── live list signal ────────────────────────────────────
         ("GET", "/workflows/changes/stream"),
-        // ── build routing management (issue #362) ─────────────────────────────
+        // ── build routing management ─────────────────────────────
         ("GET", "/admin/build-routing"),
         ("POST", "/admin/build-routing/policies"),
         ("GET", "/admin/build-routing/compat"),
@@ -286,18 +281,18 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
             "/admin/build-routing/compat/{build_id}/{compat_with}",
         ),
         ("POST", "/admin/build-routing/retire"),
-        // ── percentage build ramp (issue #604) ─────────────────────────────────
+        // ── percentage build ramp ─────────────────────────────────
         ("POST", "/admin/build-routing/ramp"),
         ("DELETE", "/admin/build-routing/ramp/{queue_name}"),
-        // ── admission gates (issue #377) ──────────────────────────────────────
+        // ── admission gates ──────────────────────────────────────
         ("GET", "/admin/gates"),
         ("POST", "/admin/gates"),
         ("DELETE", "/admin/gates/{id}"),
-        // ── scoped API tokens (issue #942) ────────────────────────────────────
+        // ── scoped API tokens ────────────────────────────────────
         ("GET", "/admin/tokens"),
         ("POST", "/admin/tokens"),
         ("DELETE", "/admin/tokens/{id}"),
-        // ── stuck-task triage eligibility (issue #380) ────────────────────────
+        // ── stuck-task triage eligibility ────────────────────────
         ("GET", "/admin/queues/{queue_name}/eligibility"),
         ("GET", "/admin/tasks/{id}/eligibility"),
     ]
@@ -376,9 +371,9 @@ pub const fn management_api_request_fields()
                 "timeout_secs",
             ]),
         ),
-        // ── batch workflow start (issue #357) ─────────────────────────────────
+        // ── batch workflow start ─────────────────────────────────
         ("POST", "/workflows/batch_start", Some(&["items", "atomic"])),
-        // ── batch reset by semantic point (issue #538) ────────────────────────
+        // ── batch reset by semantic point ────────────────────────
         (
             "POST",
             "/workflows/batch_reset",
@@ -405,8 +400,8 @@ pub const fn management_api_request_fields()
             "/workflows/{id}/triage",
             Some(&["owner", "severity", "note"]),
         ),
-        // Issue #614: bodyless POST (the execution id is the path param). Listed
-        // with an empty field set, matching the resume/retry-now precedent.
+        // Bodyless POST (the execution id is the path param). Listed with an empty field set,
+        // matching the resume/retry-now precedent.
         ("POST", "/workflows/{id}/replay-diagnosis", Some(&[])),
         ("POST", "/workflows/{id}/erase-payloads", Some(&["reason"])),
         (
@@ -460,9 +455,9 @@ pub const fn management_api_request_fields()
             "/workflows/{id}/query/{query_name}",
             Some(&["args"]),
         ),
-        // ── business-id ("latest run") variants (issue #805) ──────────────────
-        // Bodies mirror the exec-id counterparts exactly (the by-id handlers
-        // delegate to them after resolving workflow_name/workflow_id).
+        // ── business-id ("latest run") variants ──────────────────
+        // Bodies mirror the exec-id counterparts exactly. The by-id handlers delegate to them
+        // after they resolve workflow_name/workflow_id.
         (
             "POST",
             "/workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}",
@@ -516,8 +511,7 @@ pub const fn management_api_request_fields()
                 "reason",
             ]),
         ),
-        // Run-default overrides of a workflow type (issues #2387, #2406,
-        // #2407, #2408 and #2409).
+        // Run-default overrides of a workflow type.
         (
             "PATCH",
             "/admin/workflow-types/{workflow_name}/run-defaults",
@@ -554,21 +548,21 @@ pub const fn management_api_request_fields()
                 "reason",
             ]),
         ),
-        // The sampling policy of an agent kind (issue #2439).
+        // The sampling policy of an agent kind.
         (
             "PUT",
             "/admin/agents/{kind}/sampling-policy",
             Some(&["policy"]),
         ),
         ("DELETE", "/admin/agents/{kind}/sampling-policy", Some(&[])),
-        // Agent profile overlays (issue #2374). A rollback takes no field.
+        // Agent profile overlays. A rollback takes no field.
         (
             "POST",
             "/agents/{kind}/profile/activate",
             Some(&["version", "expected_active"]),
         ),
         ("POST", "/agents/{kind}/profile/rollback", Some(&[])),
-        // The refine policy (issue #2394). A reset takes no field.
+        // The refine policy. A reset takes no field.
         (
             "PUT",
             "/agents/{kind}/profile/policy",
@@ -688,7 +682,7 @@ pub const fn management_api_request_fields()
             "/admin/rate-limits/{key}",
             Some(&["refill_rate", "burst"]),
         ),
-        // ── TTL'd runtime pacing overrides (issue #945) ───────────────────────
+        // ── TTL'd runtime pacing overrides ───────────────────────
         (
             "POST",
             "/admin/rate-limits/{activity_name}/override",
@@ -709,7 +703,7 @@ pub const fn management_api_request_fields()
             "/admin/start-throttle/{workflow_name}/override",
             Some(&[]),
         ),
-        // ── audit export (issue #953) ────────────────────────────────────
+        // ── audit export ────────────────────────────────────
         (
             "POST",
             "/admin/audit-export/redrive",
@@ -783,11 +777,11 @@ pub const fn management_api_request_fields()
             Some(&["reason", "overlap_policy"]),
         ),
         ("DELETE", "/admin/schedules/{id}", Some(&[])),
-        // ── calendars (issue #337) ────────────────────────────────────────────
+        // ── calendars ────────────────────────────────────────────
         ("POST", "/calendars", Some(&["name", "description"])),
         ("PUT", "/calendars/{name}", Some(&["exclusion_dates"])),
         ("DELETE", "/calendars/{name}", Some(&[])),
-        // ── build routing (issue #362) ────────────────────────────────────────
+        // ── build routing ────────────────────────────────────────
         (
             "POST",
             "/admin/build-routing/policies",
@@ -804,7 +798,7 @@ pub const fn management_api_request_fields()
             Some(&[]),
         ),
         ("POST", "/admin/build-routing/retire", Some(&["build_id"])),
-        // ── percentage build ramp (issue #604) ─────────────────────────────────
+        // ── percentage build ramp ─────────────────────────────────
         (
             "POST",
             "/admin/build-routing/ramp",
@@ -815,7 +809,7 @@ pub const fn management_api_request_fields()
             "/admin/build-routing/ramp/{queue_name}",
             Some(&[]),
         ),
-        // ── schedule preview (issue #348) ─────────────────────────────────────
+        // ── schedule preview ─────────────────────────────────────
         (
             "POST",
             "/admin/schedules/preview",
@@ -834,7 +828,7 @@ pub const fn management_api_request_fields()
                 "from",
             ]),
         ),
-        // ── admission gates (issue #377) ──────────────────────────────────────
+        // ── admission gates ──────────────────────────────────────
         (
             "POST",
             "/admin/gates",
@@ -847,7 +841,7 @@ pub const fn management_api_request_fields()
             ]),
         ),
         ("DELETE", "/admin/gates/{id}", Some(&[])),
-        // ── task-queue pause/resume (issue #619) ─────────────────────────
+        // ── task-queue pause/resume ─────────────────────────
         (
             "POST",
             "/admin/queues/{queue_name}/pause",
@@ -858,7 +852,7 @@ pub const fn management_api_request_fields()
             "/admin/queues/{queue_name}/resume",
             Some(&["shard_id"]),
         ),
-        // ── fairness key weights (issue #1976) ────────────────────────────
+        // ── fairness key weights ────────────────────────────
         (
             "POST",
             "/admin/queues/{queue_name}/fairness/{fairness_key}",
@@ -869,7 +863,7 @@ pub const fn management_api_request_fields()
             "/admin/queues/{queue_name}/fairness/{fairness_key}",
             Some(&[]),
         ),
-        // ── per-activity-type pause/resume (issue #807) ───────────────────
+        // ── per-activity-type pause/resume ───────────────────
         //
         // Both bodies are optional; resume carries no fields at all (it deletes
         // the pause row, so there is no provenance for a field to set).
@@ -879,7 +873,7 @@ pub const fn management_api_request_fields()
             Some(&["reason", "actor"]),
         ),
         ("POST", "/activities/{activity_name}/resume", Some(&[])),
-        // ── scoped API tokens (issue #942) ────────────────────────────────────
+        // ── scoped API tokens ────────────────────────────────────
         (
             "POST",
             "/admin/tokens",
@@ -920,7 +914,7 @@ pub const fn management_api_response_fields()
                 "unavailable_shards",
             ]),
         ),
-        // Free-form envelope { summaries, next_cursor } (issue #752).
+        // Free-form envelope { summaries, next_cursor }.
         ("GET", "/workflows/summaries", None),
         (
             "GET",
@@ -953,10 +947,9 @@ pub const fn management_api_response_fields()
         (
             "GET",
             "/workflows/{id}/children",
-            // `status` + `unavailable_shards` added additively (the issue #756
-            // contract, extended here by #956). The traversal spans every shard,
-            // and cross-shard child placement makes an unreachable shard routine.
-            // So it degrades to a `200 partial` that names the shard, not a `500`.
+            // `status` + `unavailable_shards` are additive. The traversal spans every shard, and
+            // cross-shard child placement makes an unreachable shard routine. So it degrades to a
+            // `200 partial` that names the shard, not a `500`.
             Some(&["items", "next_cursor", "status", "unavailable_shards"]),
         ),
         (
@@ -994,13 +987,11 @@ pub const fn management_api_response_fields()
         (
             "GET",
             "/workflows/{id}/tree",
-            // Issue #621. The body is polymorphic. The default is the nested
-            // tree (`root` carries `children`). `?summary=true` gives the
-            // per-state descendant roll-up (`root` is a compact ref, plus
-            // `counts`/`total_descendants`). Both shapes' top-level fields are
-            // enumerated here so the registry ↔ contract cross-check covers
-            // the union. `truncation_reason` is omitted when absent
-            // (skip_serializing_if) but declared for the same reason.
+            // The body is polymorphic. The default is the nested tree (`root` carries `children`).
+            // `?summary=true` gives the per-state descendant roll-up (`root` is a compact ref, plus
+            // `counts`/`total_descendants`). Both shapes' top-level fields are enumerated here so
+            // the registry ↔ contract cross-check covers the union. `truncation_reason` is omitted
+            // when absent (skip_serializing_if) but declared for the same reason.
             Some(&[
                 "root",
                 "node_count",
@@ -1020,9 +1011,9 @@ pub const fn management_api_response_fields()
         (
             "GET",
             "/workflows/{id}/logs",
-            // Issue #790. Nested `lines[]` fields (`seq`, `level`, `message`,
-            // `occurred_at`, `truncation_marker`) are documented in the route's
-            // contract description, following the `/stack` precedent.
+            // Nested `lines[]` fields (`seq`, `level`, `message`, `occurred_at`,
+            // `truncation_marker`) are documented in the route's contract description, following
+            // the `/stack` precedent.
             Some(&[
                 "execution_id",
                 "lines",
@@ -1034,13 +1025,11 @@ pub const fn management_api_response_fields()
         (
             "GET",
             "/workflows/{id}/diagnose",
-            // Issue #809. `blocked_on` is an internally-tagged, snake_case
-            // discriminated object whose per-variant fields are documented in
-            // the route's contract description (the `/stack` precedent for
-            // nested shapes). `blocked_on`, `last_event_at`, `terminal_outcome`
-            // and `wait_set_reason` are omitted when absent
-            // (skip_serializing_if) but declared here so the registry <->
-            // contract cross-check covers them.
+            // `blocked_on` is an internally-tagged, snake_case discriminated object whose
+            // per-variant fields are documented in the route's contract description (the `/stack`
+            // precedent for nested shapes). `blocked_on`, `last_event_at`, `terminal_outcome` and
+            // `wait_set_reason` are omitted when absent (skip_serializing_if) but declared here so
+            // the registry <-> contract cross-check covers them.
             Some(&[
                 "execution_id",
                 "workflow_id",
@@ -1060,9 +1049,8 @@ pub const fn management_api_response_fields()
         (
             "GET",
             "/workflows/{id}/awaitables",
-            // Issue #615. `wait_set_reason` is omitted when absent
-            // (skip_serializing_if) but declared here so the registry ↔
-            // contract cross-check covers it.
+            // `wait_set_reason` is omitted when absent (skip_serializing_if) but declared here so
+            // the registry ↔ contract cross-check covers it.
             Some(&[
                 "execution_id",
                 "workflow_id",
@@ -1085,9 +1073,8 @@ pub const fn management_api_response_fields()
         (
             "POST",
             "/workflows/{id}/replay-diagnosis",
-            // Issue #614. `divergence`, `failure`, and `summary` are omitted when
-            // absent (skip_serializing_if) but are declared here so the registry
-            // ↔ contract cross-check covers them.
+            // `divergence`, `failure`, and `summary` are omitted when absent (skip_serializing_if)
+            // but are declared here so the registry ↔ contract cross-check covers them.
             Some(&[
                 "execution_id",
                 "workflow_name",
@@ -1100,21 +1087,19 @@ pub const fn management_api_response_fields()
                 "message",
             ]),
         ),
-        // Ephemeral workflow progress SSE stream (issue #791): text/event-stream,
-        // no JSON body. Frames: `event: progress` (data = the chunk JSON, `id:` =
-        // monotonic seq), a terminal `event: end`, or `event: error`. An
-        // activity chunk is an `event: activity` frame with no `id:` (issue #2268).
+        // Ephemeral workflow progress SSE stream: text/event-stream, no JSON body. Frames: `event:
+        // progress` (data = the chunk JSON, `id:` = monotonic seq), a terminal `event: end`, or
+        // `event: error`. An activity chunk is an `event: activity` frame with no `id:`.
         ("GET", "/workflows/{id}/stream", None),
-        // Durable output stream (issue #1974): text/event-stream, free-form.
+        // Durable output stream: text/event-stream, free-form.
         ("GET", "/workflows/{id}/stream/durable", None),
         (
             "POST",
             "/workflows/{workflow_name}/start",
-            // The 201 body: a normal start, or a batch that flushed at once. With
-            // an idempotency_key (issue #808) it also carries started_fresh and
-            // deduplicated. A deferred start (debounce, batch or throttle) is a
-            // 202 with its own fields. The contract lists those under
-            // `additional_responses` (issue #1616).
+            // The 201 body: a normal start, or a batch that flushed at once. With an
+            // idempotency_key it also carries started_fresh and deduplicated. A deferred start
+            // (debounce, batch or throttle) is a 202 with its own fields. The contract lists those
+            // under `additional_responses`.
             Some(&[
                 "execution_id",
                 "workflow_name",
@@ -1362,9 +1347,8 @@ pub const fn management_api_response_fields()
         (
             "POST",
             "/workflows/{id}/signal/{signal_name}",
-            // `routed_execution_id` (issue #843) is present only when the
-            // request's execution id differed from the live retry attempt the
-            // signal actually landed on; omitted otherwise.
+            // `routed_execution_id` is present only when the request's execution id differed from
+            // the live retry attempt the signal actually landed on; omitted otherwise.
             Some(&["ok", "signal_delivered", "routed_execution_id"]),
         ),
         ("GET", "/workflows/{id}/queries", None), // Vec<String> query names
@@ -1374,11 +1358,11 @@ pub const fn management_api_response_fields()
             "/workflows/{id}/query/{query_name}",
             Some(&["result"]),
         ), // {"result": <value>}
-        // ── business-id ("latest run") variants (issue #805) ──────────────────
-        // describe/result/stack/children delegate an unchanged body; the
-        // resolved execution_id is guaranteed via the X-Harvest-Execution-Id
-        // header (AC4). signal/query re-wrap the body to surface execution_id;
-        // cancel/pause/resume mirror the exec-id body (which already carries it).
+        // ── business-id ("latest run") variants ──────────────────
+        // describe/result/stack/children delegate an unchanged body. The
+        // X-Harvest-Execution-Id header carries the resolved execution_id. signal/query
+        // re-wrap the body to surface execution_id. cancel/pause/resume mirror the exec-id
+        // body, which already carries it.
         (
             "GET",
             "/workflows/by-id/{workflow_name}/{workflow_id}",
@@ -1495,9 +1479,8 @@ pub const fn management_api_response_fields()
         (
             "GET",
             "/dead-letters/aggregate",
-            // `status` + `unavailable_shards` added additively (issue #756):
-            // an unreachable shard degrades the aggregate to `200 partial`
-            // rather than failing the whole request.
+            // `status` + `unavailable_shards` added additively: an unreachable shard degrades the
+            // aggregate to `200 partial` rather than failing the whole request.
             Some(&[
                 "total",
                 "filtered_total",
@@ -1568,9 +1551,8 @@ pub const fn management_api_response_fields()
         (
             "GET",
             "/workers/health",
-            // `status` + `unavailable_shards` added additively (issue #756):
-            // an unreachable shard degrades to `200 partial` (totals reflect
-            // the reachable shards) rather than a `500`.
+            // `status` + `unavailable_shards` added additively: an unreachable shard degrades to
+            // `200 partial` (totals reflect the reachable shards) rather than a `500`.
             Some(&[
                 "healthy",
                 "stale",
@@ -1594,7 +1576,7 @@ pub const fn management_api_response_fields()
                 "unavailable_shards",
             ]),
         ),
-        // ── batch reset by semantic point (issue #538) ────────────────────────
+        // ── batch reset by semantic point ────────────────────────
         (
             "POST",
             "/workflows/batch_reset",
@@ -1610,12 +1592,11 @@ pub const fn management_api_response_fields()
         ),
         // ── batch operations ──────────────────────────────────────────────────
         ("GET", "/batch-operations", None), // Vec<BatchJobView> (external model)
-        // Polymorphic: 202 `{batch_job_id}` (real submit) or 200 preview
-        // (`dry_run: true`, issue #769). As for GET /workflows/{id}/stack and
-        // GET /admin/build-routing, every TOP-LEVEL field of both shapes is
-        // listed here AND in the contract's success_response.fields. The two
-        // must match exactly. `notes` covers the 202-vs-200 polymorphism and the
-        // NESTED per_shard / sample / unavailable_shards object shapes.
+        // Polymorphic: 202 `{batch_job_id}` (real submit) or 200 preview (`dry_run: true`). As for
+        // GET /workflows/{id}/stack and GET /admin/build-routing, every TOP-LEVEL field of both
+        // shapes is listed here AND in the contract's success_response.fields. The two must match
+        // exactly. `notes` covers the 202-vs-200 polymorphism and the NESTED per_shard / sample /
+        // unavailable_shards object shapes.
         (
             "POST",
             "/batch-operations",
@@ -1688,10 +1669,9 @@ pub const fn management_api_response_fields()
         (
             "GET",
             "/admin/queue-coverage",
-            // `sample_task_ids`/`sample_execution_ids`/`shard_breakdown` (issue
-            // #774 AC3) are nested inside items[]. The contract description
-            // documents them. This list holds top-level fields only, as for
-            // /admin/workflow-types/reachability.
+            // `sample_task_ids`/`sample_execution_ids`/`shard_breakdown` are nested inside items[].
+            // The contract description documents them. This list holds top-level fields only, as
+            // for /admin/workflow-types/reachability.
             Some(&[
                 "status",
                 "observed_at",
@@ -1766,9 +1746,8 @@ pub const fn management_api_response_fields()
         (
             "GET",
             "/admin/workflow-types/reachability",
-            // `sample_execution_ids` (issue #700 AC2) is nested inside items[].
-            // The contract description documents it. This list holds top-level
-            // fields only, as for next_retry_at/input on /stack.
+            // `sample_execution_ids` is nested inside items[]. The contract description documents
+            // it. This list holds top-level fields only, as for next_retry_at/input on /stack.
             Some(&[
                 "status",
                 "observed_at",
@@ -1779,8 +1758,7 @@ pub const fn management_api_response_fields()
                 "shards",
             ]),
         ),
-        // Issue #2387. `recompute` is present only on a PATCH that asked for
-        // one, so it is not listed.
+        // `recompute` is present only on a PATCH that asked for one, so it is not listed.
         (
             "GET",
             "/admin/workflow-types/{workflow_name}/run-defaults",
@@ -1801,7 +1779,7 @@ pub const fn management_api_response_fields()
             "/admin/activity-types/{activity_name}/defaults",
             Some(&["activity_name", "local", "code", "override", "effective"]),
         ),
-        // Issue #2439.
+        // The sampling policy of an agent kind.
         (
             "GET",
             "/admin/agents/{kind}/sampling-policy",
@@ -1817,7 +1795,7 @@ pub const fn management_api_response_fields()
             "/admin/agents/{kind}/sampling-policy",
             Some(&["kind", "revision", "old", "new"]),
         ),
-        // Agent profile overlays (issue #2374).
+        // Agent profile overlays.
         (
             "GET",
             "/agents/{kind}/profile",
@@ -1914,7 +1892,7 @@ pub const fn management_api_response_fields()
         ),
         ("GET", "/batches/pending", None),
         ("GET", "/admin/debounce", None), // Vec<PendingDebounceRecord> (external model)
-        ("GET", "/admin/start-throttle", None), // Vec<ThrottleBacklogEntry> (declared baseline + effective/override state, issue #945)
+        ("GET", "/admin/start-throttle", None), // Vec<ThrottleBacklogEntry> (declared baseline + effective/override state)
         (
             "GET",
             "/admin/quotas",
@@ -1938,7 +1916,7 @@ pub const fn management_api_response_fields()
                 "unavailable_shards",
             ]),
         ),
-        // ── audit export (issue #953) ────────────────────────────────────
+        // ── audit export ────────────────────────────────────
         (
             "GET",
             "/admin/audit-export",
@@ -1967,9 +1945,9 @@ pub const fn management_api_response_fields()
             "/admin/audit-export/reactivate",
             Some(&["shard", "outcome"]),
         ),
-        ("GET", "/admin/rate-limits", None), // Vec<RateLimitBucketView> (declared baseline + effective/override state, issue #945)
+        ("GET", "/admin/rate-limits", None), // Vec<RateLimitBucketView> (declared baseline + effective/override state)
         ("POST", "/admin/rate-limits/{key}", Some(&["ok"])),
-        // ── TTL'd runtime pacing overrides (issue #945) ───────────────────────
+        // ── TTL'd runtime pacing overrides ───────────────────────
         //
         // Every route below returns the identical PacingOverrideResponse shape
         // on the happy 200 path; a partial-shard SET/CLEAR write instead
@@ -2036,9 +2014,8 @@ pub const fn management_api_response_fields()
                 "expires_at",
             ]),
         ),
-        // Read-only companion to the SET/DELETE routes above (issue #945):
-        // surfaces an active override even when the workflow has no current
-        // deferred-start backlog. Same PacingOverrideResponse shape.
+        // Read-only companion to the SET/DELETE routes above: surfaces an active override even when
+        // the workflow has no current deferred-start backlog. Same PacingOverrideResponse shape.
         (
             "GET",
             "/admin/start-throttle/{workflow_name}/override",
@@ -2104,7 +2081,7 @@ pub const fn management_api_response_fields()
             ]),
         ),
         ("GET", "/admin/queues/scaling", None),
-        // ── task-queue pause/resume (issue #619) ─────────────────────────
+        // ── task-queue pause/resume ─────────────────────────
         (
             "GET",
             "/admin/queues/paused",
@@ -2145,7 +2122,7 @@ pub const fn management_api_response_fields()
                 "partial_failures",
             ]),
         ),
-        // ── fairness key weights (issue #1976) ────────────────────────────
+        // ── fairness key weights ────────────────────────────
         (
             "GET",
             "/admin/queues/{queue_name}/fairness",
@@ -2184,7 +2161,7 @@ pub const fn management_api_response_fields()
                 "partial_failures",
             ]),
         ),
-        // ── per-activity-type pause/resume (issue #807) ───────────────────
+        // ── per-activity-type pause/resume ───────────────────
         (
             "GET",
             "/activities",
@@ -2454,7 +2431,7 @@ pub const fn management_api_response_fields()
                 "unavailable_shards",
             ]),
         ),
-        // ── calendars (issue #337) ────────────────────────────────────────────
+        // ── calendars ────────────────────────────────────────────
         ("GET", "/calendars", None), // Vec<CalendarSummary>
         (
             "GET",
@@ -2483,10 +2460,10 @@ pub const fn management_api_response_fields()
         ("DELETE", "/calendars/{name}", None), // 204 No Content
         // ── audit ─────────────────────────────────────────────────────────────
         ("GET", "/admin/audit", None), // Vec<AuditRecord> (external model)
-        // ── SSE execution event stream (issue #324) ───────────────────────────
+        // ── SSE execution event stream ───────────────────────────
         ("GET", "/executions/{exec_id}/events/stream", None), // text/event-stream
         ("GET", "/workflows/changes/stream", None),           // text/event-stream
-        // ── build routing (issue #362) ────────────────────────────────────────
+        // ── build routing ────────────────────────────────────────
         (
             "GET",
             "/admin/build-routing",
@@ -2536,7 +2513,7 @@ pub const fn management_api_response_fields()
                 "pending_tasks",
             ]),
         ),
-        // ── percentage build ramp (issue #604) ─────────────────────────────────
+        // ── percentage build ramp ─────────────────────────────────
         (
             "POST",
             "/admin/build-routing/ramp",
@@ -2565,7 +2542,7 @@ pub const fn management_api_response_fields()
                 "ramp_percent",
             ]),
         ),
-        // ── admission gates (issue #377) ──────────────────────────────────────
+        // ── admission gates ──────────────────────────────────────
         (
             "GET",
             "/admin/gates",
@@ -2584,7 +2561,7 @@ pub const fn management_api_response_fields()
             ]),
         ),
         ("DELETE", "/admin/gates/{id}", Some(&["lifted"])),
-        // ── scoped API tokens (issue #942) ────────────────────────────────────
+        // ── scoped API tokens ────────────────────────────────────
         (
             "GET",
             "/admin/tokens",

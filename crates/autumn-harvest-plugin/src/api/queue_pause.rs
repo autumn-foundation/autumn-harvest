@@ -21,17 +21,16 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use serde_json::Value;
 
-// ── Task-queue pause / resume (issue #619) ───────────────────────────────────
+// ── Task-queue pause / resume ───────────────────────────────────
 
 /// Body of `POST /admin/queues/{queue_name}/pause`.
 ///
-/// `deny_unknown_fields` because the **absence** of `shard_id` is meaningful
-/// here: it selects the fleet-wide default. Serde's default leniency would
-/// accept a typo like `{"reason": "…", "shard": 1}` as `shard_id: None`. That
-/// silently widens a shard-scoped request to the whole fleet. On the resume
-/// sibling it releases every hold mid-outage and reports success (issue #619
-/// review). The body is parsed with `serde_json::from_slice`, so the resulting
-/// error already flows through this route's audited `400`.
+/// `deny_unknown_fields` because the **absence** of `shard_id` is meaningful here: it selects the
+/// fleet-wide default. Serde's default leniency would accept a typo like `{"reason": "…", "shard":
+/// 1}` as `shard_id: None`. That silently widens a shard-scoped request to the whole fleet. On the
+/// resume sibling it releases every hold mid-outage and reports success. The body is parsed with
+/// `serde_json::from_slice`, so the resulting error already flows through this route's audited
+/// `400`.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PauseQueueRequest {
@@ -306,11 +305,10 @@ struct PauseApplication {
     held_task_count: i64,
     /// Every shard that applied the hold, with its own effective row.
     ///
-    /// Kept per-shard, not collapsed to the first success. A re-pause keeps
-    /// each shard's ORIGINAL provenance. So a fleet-wide request over
-    /// pre-existing scoped holds leaves the shards disagreeing. One shard's
-    /// reason, actor, timestamp and scope on the fleet-wide `held_task_count`
-    /// would then be untrue for the rest of the fleet (issue #619 review).
+    /// Kept per-shard, not collapsed to the first success. A re-pause keeps each shard's ORIGINAL
+    /// provenance. So a fleet-wide request over pre-existing scoped holds leaves the shards
+    /// disagreeing. One shard's reason, actor, timestamp and scope on the fleet-wide
+    /// `held_task_count` would then be untrue for the rest of the fleet.
     per_shard: Vec<(i32, ::autumn_harvest::queue_pause::PauseOutcome)>,
 }
 
@@ -437,10 +435,9 @@ struct ResumeApplication {
     paused_duration_secs: i64,
     /// Every shard that completed, with the provenance it released.
     ///
-    /// Per-shard rather than first-success: the resume DELETES the pause rows,
-    /// so anything dropped here is gone for good. Independently-paused shards
-    /// legitimately carry different reasons and operators, and an operator
-    /// closing out an incident needs all of them (issue #619 review).
+    /// Per-shard rather than first-success: the resume DELETES the pause rows, so anything dropped
+    /// here is gone for good. Independently-paused shards legitimately carry different reasons and
+    /// operators, and an operator closing out an incident needs all of them.
     per_shard: Vec<(i32, ::autumn_harvest::queue_pause::ResumeOutcome)>,
     /// True when at least one shard completed without error.
     any_ok: bool,
@@ -517,9 +514,8 @@ impl HoldGroupFold {
         }
     }
 
-    /// Fold in one shard's release, keeping the group's longest hold as the
-    /// anchor (lowest shard id on a tie, matching the single-anchor `max_by_key`
-    /// this replaced).
+    /// Fold in one shard's release. The group keeps its longest hold as the anchor. A tie goes to
+    /// the lowest shard id, like the single-anchor `max_by_key` of the top-level response fields.
     pub(super) fn observe(&mut self, shard_id: i32, paused_duration_secs: i64) {
         self.shard_ids.push(shard_id);
         if (paused_duration_secs, std::cmp::Reverse(shard_id))
@@ -698,9 +694,8 @@ impl HeldHoldGroup {
 /// Group the shards carrying a hold by the `(reason, operator)` they actually
 /// hold it for, earliest hold first.
 ///
-/// Feature-neutral (`&str`s and a timestamp), so the queue pause (#619) and the
-/// per-activity pause (#807) share one definition. Their audit rows can never
-/// drift on the same situation.
+/// Feature-neutral (`&str`s and a timestamp), so the queue pause and the per-activity pause share
+/// one definition. Their audit rows can never drift on the same situation.
 pub(super) fn group_held_holds<'a>(
     per_shard: impl IntoIterator<Item = (i32, &'a str, &'a str, jiff::Timestamp)>,
 ) -> Vec<HeldHoldGroup> {
@@ -725,14 +720,12 @@ pub(super) fn group_held_holds<'a>(
 
 /// Render the holds actually IN EFFECT for the durable audit trail.
 ///
-/// The pause mirror of [`released_holds_audit_reason`]. It is also why a pause
-/// audit row does not simply echo the request. `pause_queue` / `pause_activity`
-/// keep each shard's ORIGINAL provenance on an idempotent re-pause. So the
-/// request's reason can be in effect on no shard at all. The starkest case is a
-/// re-pause that omits a reason and resolves to the default, while every shard
-/// is still held for the original incident. The response body already reports
-/// the effective provenance for exactly this reason (issue #619 review). This
-/// keeps the durable row from telling a different story (issue #807 review).
+/// The pause mirror of [`released_holds_audit_reason`]. It is also why a pause audit row does not
+/// simply echo the request. `pause_queue` / `pause_activity` keep each shard's ORIGINAL provenance
+/// on an idempotent re-pause. So the request's reason can be in effect on no shard at all. The
+/// starkest case is a re-pause that omits a reason and resolves to the default, while every shard
+/// is still held for the original incident. The response body already reports the effective
+/// provenance for exactly this reason. This keeps the durable row from telling a different story.
 /// That row outlives the response, since the resume `DELETE`s the pause rows.
 ///
 /// A single hold keeps the plain single-line form. That is the overwhelmingly
@@ -791,15 +784,12 @@ impl ResumeProvenance {
 
 /// Summarise a fleet-wide resume without discarding any shard's provenance.
 ///
-/// The top-level reason/operator come from the **longest** hold released,
-/// tie-broken by shard id. That is deliberately the same shard that the
-/// `paused_duration_secs` maximum describes, so the summary is internally
-/// coherent. Earlier, the duration could come from one shard and the reason
-/// from another.
+/// The top-level reason/operator come from the **longest** hold released, tie-broken by shard id.
+/// That is deliberately the same shard that the `paused_duration_secs` maximum describes, so the
+/// duration and the reason never come from two different shards.
 ///
-/// Only shards that actually released a hold carry provenance. A shard that
-/// was not paused returns `None`. So the summary and the grouping consider just
-/// those shards.
+/// Only shards that actually released a hold carry provenance. A shard that was not paused returns
+/// `None`. So the summary and the grouping consider just those shards.
 pub(super) fn summarise_resume_provenance(
     per_shard: &[(i32, ::autumn_harvest::queue_pause::ResumeOutcome)],
 ) -> ResumeProvenance {
@@ -854,23 +844,19 @@ pub(super) fn summarise_resume_provenance(
     }
 }
 
-/// Build the durable audit `error_summary` for a queue pause/resume, carrying
-/// the effective **reason** alongside any partial-failure text.
+/// Build the durable audit `error_summary` for a queue pause/resume, carrying the effective
+/// **reason** alongside any partial-failure text.
 ///
-/// `harvest_queue_pauses` holds the reason only while the hold is in effect,
-/// because a resume `DELETE`s the row. Without this, the audit trail could say
-/// who paused a queue but never *why*. A post-incident review asks exactly
-/// that. `harvest_audit_log` has no metadata/details column. Adding one would
-/// touch all ~188 `NewAuditRecord` construction sites for a shared primitive,
-/// which is out of scope here. So the reason goes in the one free-text field
-/// the record already has. A label keeps the two contributions distinct.
-/// [`truncate_operator_reason`] already bounds the reason at the request
+/// `harvest_queue_pauses` holds the reason only while the hold is in effect, because a resume
+/// `DELETE`s the row. Without this, the audit trail could say who paused a queue but never *why*. A
+/// post-incident review asks exactly that. `harvest_audit_log` has no metadata/details column. So
+/// the reason goes in the one free-text field the record already has. A label keeps the two
+/// contributions distinct. [`truncate_operator_reason`] already bounds the reason at the request
 /// boundary.
 ///
-/// As a result, `error_summary` is non-`None` on a fully successful pause.
-/// That is deliberate. `status` (`STATUS_SUCCEEDED` / `STATUS_FAILED`) remains
-/// the outcome discriminator. The labelled prefixes keep a `reason:` context
-/// row from reading as a failure.
+/// As a result, `error_summary` is non-`None` on a fully successful pause. That is deliberate.
+/// `status` (`STATUS_SUCCEEDED` / `STATUS_FAILED`) remains the outcome discriminator. The labelled
+/// prefixes keep a `reason:` context row from reading as a failure.
 pub(super) fn queue_pause_audit_context(
     reason: Option<&str>,
     partial: Option<&str>,
@@ -887,13 +873,11 @@ pub(super) fn queue_pause_audit_context(
 
 /// Every hold released by a resume, rendered for the durable audit trail.
 ///
-/// The resume `DELETE`s the pause rows. Once the HTTP response is gone, this
-/// audit row is the *only* surviving record of the holds' provenance. So it
-/// carries **every** released `(reason, operator)` with the shards it covered.
-/// A "shards disagreed" marker next to the longest hold is not enough. The
-/// per-shard array in the response body is transient. Without this, a later
-/// post-incident review could not recover why the other shards were held
-/// (issue #619 review).
+/// The resume `DELETE`s the pause rows. Once the HTTP response is gone, this audit row is the
+/// *only* surviving record of the holds' provenance. So it carries **every** released `(reason,
+/// operator)` with the shards it covered. A "shards disagreed" marker next to the longest hold is
+/// not enough. The per-shard array in the response body is transient. Without this, a later
+/// post-incident review could not recover why the other shards were held.
 ///
 /// The longest hold leads, so the row stays coherent with the response's
 /// top-level `released_reason` / `paused_duration_secs`.
@@ -909,10 +893,9 @@ pub(super) fn resume_released_audit_reason(provenance: &ResumeProvenance) -> Opt
 
 /// Render a set of released holds for the durable audit trail.
 ///
-/// Extracted from [`resume_released_audit_reason`] so the per-activity-type
-/// resume (issue #807) renders a byte-identical line for a byte-identical
-/// situation. The two features show the same information to the same
-/// operator, so they must never drift on how it reads.
+/// Extracted from [`resume_released_audit_reason`] so the per-activity-type resume renders a
+/// byte-identical line for a byte-identical situation. The two features show the same information
+/// to the same operator, so they must never drift on how it reads.
 pub(super) fn released_holds_audit_reason(groups: &[ReleasedHoldGroup]) -> Option<String> {
     let (leading, rest) = groups.split_first()?;
     if rest.is_empty() {
@@ -1013,9 +996,8 @@ async fn write_queue_pause_rejection_audit(
 
 /// `POST /admin/queues/{queue_name}/pause` — hold dispatch on a task queue.
 ///
-/// Held tasks stay `PENDING`: a pause never fails, retries, or dead-letters
-/// work, and never aborts an already-`RUNNING` task (issue #619 AC2/AC3).
-/// Idempotent — re-pausing an already-paused queue is a `200` no-op that
+/// Held tasks stay `PENDING`: a pause never fails, retries, or dead-letters work, and never aborts
+/// an already-`RUNNING` task. Idempotent — re-pausing an already-paused queue is a `200` no-op that
 /// preserves the original reason and operator.
 pub(super) async fn pause_queue_handler(
     Extension(api_state): Extension<HarvestApiState>,
@@ -1088,11 +1070,10 @@ pub(super) async fn pause_queue_handler(
     };
 
     let partial = (!failures.is_empty()).then(|| failures.join("; "));
-    // Carry the reason into the audit row. The resume deletes the pause row that
-    // holds it, so this is its only permanent home. It is the EFFECTIVE
-    // provenance, not the request's. An idempotent re-pause keeps each shard's
-    // original row. Echoing the request would record a reason in effect on no
-    // shard at all (issue #807 review).
+    // Carry the reason into the audit row. The resume deletes the pause row that holds it, so this
+    // is its only permanent home. It is the EFFECTIVE provenance, not the request's. An idempotent
+    // re-pause keeps each shard's original row. Echoing the request would record a reason in effect
+    // on no shard at all.
     let audit_context = queue_pause_audit_context(
         held_holds_audit_reason(&provenance.held_groups).as_deref(),
         partial.as_deref(),
@@ -1121,13 +1102,11 @@ pub(super) async fn pause_queue_handler(
         "status": status,
         "queue_name": canonical_queue,
         "newly_paused": newly_paused,
-        // The EFFECTIVE provenance, not the request's, and the EARLIEST hold,
-        // not whichever shard the fan-out reached first. `pause_queue` keeps
-        // each shard's original row on an idempotent re-pause. Echoing the
-        // request, or a first-success pick, would pair one story with a
-        // fleet-wide `held_task_count` that is true for other shards (issue
-        // #619 review). `shards` keeps every shard's own row, and
-        // `provenance_uniform` flags the divergence in one field.
+        // The EFFECTIVE provenance, not the request's, and the EARLIEST hold, not whichever shard
+        // the fan-out reached first. `pause_queue` keeps each shard's original row on an idempotent
+        // re-pause. Echoing the request, or a first-success pick, would pair one story with a
+        // fleet-wide `held_task_count` that is untrue for other shards. `shards` keeps every
+        // shard's own row, and `provenance_uniform` flags the divergence in one field.
         "reason": provenance.effective.reason,
         "paused_by": provenance.effective.paused_by,
         "paused_at": provenance.effective.paused_at,
@@ -1142,10 +1121,9 @@ pub(super) async fn pause_queue_handler(
 
 /// `POST /admin/queues/{queue_name}/resume` — release the hold.
 ///
-/// Held tasks become claimable again at once. The time they spent held is
-/// credited back to `scheduled_at`. So the thaw does not make the whole backlog
-/// hit its schedule-to-start timeout retroactively (AC4/AC5). Idempotent:
-/// resuming a queue that is not paused is a `200` no-op.
+/// Held tasks become claimable again at once. The time they spent held is credited back to
+/// `scheduled_at`. So the thaw does not make the whole backlog hit its schedule-to-start timeout
+/// retroactively. Idempotent: resuming a queue that is not paused is a `200` no-op.
 pub(super) async fn resume_queue_handler(
     Extension(api_state): Extension<HarvestApiState>,
     Path(queue_name): Path<String>,
@@ -1270,11 +1248,10 @@ fn resume_queue_response(
         "newly_resumed": applied.newly_resumed,
         "released_task_count": applied.released_task_count,
         "paused_duration_secs": applied.paused_duration_secs,
-        // The resume DELETES the pause rows, so this is the only surviving
-        // record of what was released. The summary describes the LONGEST hold.
-        // That is the shard `paused_duration_secs` reports, so the two are
-        // coherent. `shards` keeps every shard's own released provenance, and
-        // `provenance_uniform` flags divergence (issue #619 review).
+        // The resume DELETES the pause rows, so this is the only surviving record of what was
+        // released. The summary describes the LONGEST hold. That is the shard
+        // `paused_duration_secs` reports, so the two are coherent. `shards` keeps every shard's own
+        // released provenance, and `provenance_uniform` flags divergence.
         "released_reason": provenance.released_reason,
         "released_paused_by": provenance.released_paused_by,
         "provenance_uniform": provenance.uniform(),
@@ -1284,7 +1261,7 @@ fn resume_queue_response(
     (status_code, Json(payload)).into_response()
 }
 
-/// `GET /admin/queues/paused` — every currently-paused queue (AC7).
+/// `GET /admin/queues/paused` — every currently-paused queue.
 ///
 /// Cross-shard: a shard-scoped pause lists with its `scope_shard_id`, and an
 /// unreachable shard degrades the response to `partial` rather than failing the
@@ -1306,10 +1283,9 @@ pub(super) async fn list_paused_queues_handler(
 
     let collected = shard_fanout::collect_fanout_rows(observations);
 
-    // A fleet-wide pause that reached only some shards persists
-    // `scope_shard_id = NULL` on the shards it reached and no row on the rest.
-    // So real coverage comes from the EXPECTED shard set, not the stored intent
-    // (issue #619 review).
+    // A fleet-wide pause that reached only some shards persists `scope_shard_id = NULL` on the
+    // shards it reached and no row on the rest. So real coverage comes from the EXPECTED shard set,
+    // not the stored intent.
     let expected = expected_shard_ids(&api_state);
 
     Ok(Json(serde_json::json!({

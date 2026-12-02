@@ -29,24 +29,20 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use serde_json::Value;
 
-// ── Business-id route variants (issue #805) ──────────────────────────────────
-//
-// Embedders assign a business `(workflow_name, workflow_id)` at start. These
-// routes act on the *current* run of that pair, with no list-then-act round
-// trip. They reach the live run even after a continue-as-new or reset fork. A
-// cached `exec_id` targets the stale predecessor. Each handler resolves the
-// pair to an `ExecutionId` and DELEGATES to the `exec_id` handler. So the
-// exec-id surface stays backward compatible. Every response carries the
-// resolved `execution_id` in the `X-Harvest-Execution-Id` header (AC4), even
-// with an empty body. A JSON body carries it too.
+// Embedders assign a business `(workflow_name, workflow_id)` at start. These routes act on the
+// *current* run of that pair, with no list-then-act round trip. They reach the live run even after
+// a continue-as-new or reset fork. A cached `exec_id` targets the stale predecessor. Each handler
+// resolves the pair to an `ExecutionId` and DELEGATES to the `exec_id` handler. So the exec-id
+// surface stays backward compatible. Every response carries the resolved `execution_id` in the
+// `X-Harvest-Execution-Id` header, even with an empty body. A JSON body carries it too.
 
-/// Response header carrying the resolved internal `execution_id` on every
-/// business-id (`/workflows/by-id/...`) response (issue #805, AC4).
+/// Response header carrying the resolved internal `execution_id` on every business-id
+/// (`/workflows/by-id/...`) response.
 pub const HEADER_EXECUTION_ID: &str = "x-harvest-execution-id";
 
-/// Attach the resolved `execution_id` to a response via the
-/// `X-Harvest-Execution-Id` header. Uniform across every by-id route so AC4
-/// holds even for empty-body responses (e.g. `/result` 204).
+/// Attach the resolved `execution_id` to a response via the `X-Harvest-Execution-Id` header.
+/// Uniform across every by-id route, so even an empty-body response (e.g. `/result` 204) names its
+/// run.
 fn insert_exec_id_header(resp: &mut axum::response::Response, exec_id: ExecutionId) {
     if let Ok(value) = axum::http::HeaderValue::from_str(&exec_id.to_string()) {
         resp.headers_mut().insert(
@@ -71,9 +67,9 @@ fn finalize_by_id<T: IntoResponse>(
     resp
 }
 
-/// Resolve `(workflow_name, workflow_id)` to the current run's `ExecutionId`
-/// (issue #805). Returns a clean `404` (never `500`) when the key is genuinely
-/// unknown, and `503` (never a false `404`) when a shard cannot be queried.
+/// Resolve `(workflow_name, workflow_id)` to the current run's `ExecutionId`. Returns a clean `404`
+/// (never `500`) when the key is genuinely unknown, and `503` (never a false `404`) when a shard
+/// cannot be queried.
 ///
 /// **Shard strategy — fan out across every *expected* shard.** The function
 /// queries every shard and does not trust one rendezvous-hash fast path.
@@ -102,15 +98,13 @@ pub async fn resolve_workflow_by_business_id(
     workflow_name: &str,
     workflow_id: &str,
 ) -> Result<ExecutionId, AutumnError> {
-    // issue #1353: reject an empty workflow_id uniformly across the whole
-    // by-id route family, before any shard fan-out. `matchit` cannot bind an
-    // empty FINAL path segment. The base route (`GET .../{name}/{id}`)
-    // therefore 404'd at the router for such a value. Every sibling route
-    // resolved it instead, because its empty id lands on a non-final segment
-    // (e.g. `.../{id}/stack`). That made the family inconsistent for one
-    // identifier. Rejecting it here, ahead of resolution, makes all ten
-    // routes answer 400 alike, regardless of which router-matching quirk let
-    // the request through.
+    // Reject an empty workflow_id uniformly across the whole by-id route family, before any shard
+    // fan-out. `matchit` cannot bind an empty FINAL path segment. The base route
+    // (`GET.../{name}/{id}`) therefore 404'd at the router for such a value. Every sibling route
+    // resolved it instead, because its empty id lands on a non-final segment (e.g.
+    // `.../{id}/stack`). That made the family inconsistent for one identifier. Rejecting it here,
+    // ahead of resolution, makes all ten routes answer 400 alike, regardless of which
+    // router-matching quirk let the request through.
     if workflow_id.is_empty() {
         return Err(AutumnError::bad_request_msg(
             "workflow_id must not be empty",
@@ -122,7 +116,7 @@ pub async fn resolve_workflow_by_business_id(
     for shard_id in &expected {
         let Some(shard_pool) = pools.get(shard_id) else {
             // The router knows this shard but this process has no pool for it
-            // yet (mid a shard-add rollout). We cannot query it, so we cannot
+            // yet (mid a shard-add rollout). It cannot be queried, so nothing can
             // rule out that the run lives there — fail closed with 503 rather
             // than risk a false 404.
             return Err(AutumnError::service_unavailable_msg(format!(
@@ -155,8 +149,8 @@ pub async fn resolve_workflow_by_business_id(
         })
 }
 
-/// Write a `STATUS_FAILED` audit row for a *mutating* by-id handler whose
-/// `(workflow_name, workflow_id)` resolution failed (issue #805).
+/// Write a `STATUS_FAILED` audit row for a *mutating* by-id handler whose `(workflow_name,
+/// workflow_id)` resolution failed.
 ///
 /// Mirrors the failed-attempt audit of the exec-id handlers. For example, the
 /// malformed-id and cancel-error paths of `cancel_workflow` both write a
@@ -217,14 +211,12 @@ pub(super) async fn get_workflow_by_id(
     finalize_by_id(out, exec_id)
 }
 
-/// `GET /workflows/by-id/{workflow_name}/` — literal-trailing-slash form of
-/// the base by-id route (issue #1353). `matchit` cannot bind an empty FINAL
-/// path segment as `{workflow_id}`. This shape therefore needs its own
-/// registration to reach a handler at all. Without it, axum answers a
-/// structural 404 ("no route matches") before any application code runs.
-/// Delegates to [`get_workflow_by_id`] with `workflow_id = ""`, which
-/// [`resolve_workflow_by_business_id`] now rejects 400 -- the same answer
-/// every other by-id route gives for an empty id.
+/// `GET /workflows/by-id/{workflow_name}/` — literal-trailing-slash form of the base by-id route.
+/// `matchit` cannot bind an empty FINAL path segment as `{workflow_id}`. This shape therefore needs
+/// its own registration to reach a handler at all. Without it, axum answers a structural 404 ("no
+/// route matches") before any application code runs. Delegates to [`get_workflow_by_id`] with
+/// `workflow_id = ""`, which [`resolve_workflow_by_business_id`] rejects with 400 -- the same
+/// answer every other by-id route gives for an empty id.
 pub(super) async fn get_workflow_by_id_trailing_slash(
     Extension(api_state): Extension<HarvestApiState>,
     Path(workflow_name): Path<String>,
@@ -240,10 +232,9 @@ pub(super) async fn get_workflow_by_id_trailing_slash(
     .await
 }
 
-/// `GET /workflows/by-id/{workflow_name}/{workflow_id}/result` — terminal-output
-/// projection by business id (issue #805). Header carries `execution_id` on all
-/// responses; the 200/204/long-poll semantics of the delegate are preserved
-/// unchanged.
+/// `GET /workflows/by-id/{workflow_name}/{workflow_id}/result` — terminal-output projection by
+/// business id. Header carries `execution_id` on all responses; the 200/204/long-poll semantics of
+/// the delegate are preserved unchanged.
 pub(super) async fn get_workflow_result_by_id(
     Extension(api_state): Extension<HarvestApiState>,
     Path((workflow_name, workflow_id)): Path<(String, String)>,
@@ -251,12 +242,11 @@ pub(super) async fn get_workflow_result_by_id(
     headers: axum::http::HeaderMap,
     maybe_session: Option<Extension<Session>>,
 ) -> axum::response::Response {
-    // Issue #1151: reject a malformed query string before the business-id
-    // lookup. Otherwise an unknown workflow_id or an unreachable shard would
-    // hide it behind a 404/503 instead of the documented 400. The lookup
-    // would also run for a request that is always rejected. The delegate
-    // (`get_workflow_result`) decodes `raw_query` again after resolution.
-    // That re-parse is cheap and has no side effects.
+    // Reject a malformed query string before the business-id lookup. Otherwise an unknown
+    // workflow_id or an unreachable shard would hide it behind a 404/503 instead of the documented
+    // 400. The lookup would also run for a request that is always rejected. The delegate
+    // (`get_workflow_result`) decodes `raw_query` again after resolution. That re-parse is cheap
+    // and has no side effects.
     if let Err(response) =
         crate::strict_query::decode_or_autumn_error_response(raw_query.as_deref())
     {
@@ -307,8 +297,7 @@ pub(super) async fn list_workflow_children_by_id(
     Path((workflow_name, workflow_id)): Path<(String, String)>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
 ) -> axum::response::Response {
-    // Issue #1151 review: same early-reject rationale as
-    // `get_workflow_result_by_id` above.
+    // Same early-reject rationale as `get_workflow_result_by_id` above.
     if let Err(response) =
         crate::strict_query::decode_or_autumn_error_response(raw_query.as_deref())
     {
@@ -328,9 +317,8 @@ pub(super) async fn list_workflow_children_by_id(
     finalize_by_id(out, exec_id)
 }
 
-/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` —
-/// signal by business id (issue #805). The `SignalAck` body is re-wrapped to
-/// include the resolved `execution_id`.
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` — signal by business
+/// id. The `SignalAck` body is re-wrapped to include the resolved `execution_id`.
 pub(super) async fn signal_workflow_by_id(
     Extension(api_state): Extension<HarvestApiState>,
     Path((workflow_name, workflow_id, signal_name)): Path<(String, String, String)>,
@@ -362,11 +350,10 @@ pub(super) async fn signal_workflow_by_id(
         Json(payload),
     )
     .await;
-    // `signal_workflow` returns an opaque `Response` (issue #610 changed its
-    // signature so it can emit the field-level schema-validation 400 body). On
-    // the 202 success path re-wrap the `{ok, signal_delivered}` ack body with
-    // `execution_id`; on any error/validation response forward it verbatim.
-    // Either way stamp the resolved execution id header.
+    // `signal_workflow` returns an opaque `Response`, so it can emit the field-level
+    // schema-validation 400 body. On the 202 success path re-wrap the `{ok, signal_delivered}` ack
+    // body with `execution_id`. Forward any error or validation response verbatim. Either way stamp
+    // the resolved execution id header.
     let (parts, body) = result.into_parts();
     if parts.status == axum::http::StatusCode::ACCEPTED {
         let ack = axum::body::to_bytes(body, usize::MAX)
@@ -382,15 +369,14 @@ pub(super) async fn signal_workflow_by_id(
                 .cloned()
                 .unwrap_or(Value::Bool(false)),
         });
-        // Forward the #843 routed-live-attempt marker when the inner handler
-        // set it, so a by-id caller can also see that the retry chain moved.
+        // Forward the routed-live-attempt marker when the inner handler set it, so a by-id caller
+        // can also see that the retry chain moved.
         //
-        // The two ids are distinct on purpose, and both are correct.
-        // `execution_id` and the `X-Harvest-Execution-Id` header are what the
-        // BUSINESS KEY resolved to, per the unchanged #805 contract.
-        // `routed_execution_id` is the live attempt that got the signal.
-        // Rewriting the #805 id to the routed one would make the recorded
-        // handle of a by-id caller drift to an inner attempt.
+        // The two ids are distinct on purpose, and both are correct. `execution_id` and the
+        // `X-Harvest-Execution-Id` header are what the BUSINESS KEY resolved to, per the unchanged
+        // contract. `routed_execution_id` is the live attempt that got the signal. Rewriting
+        // the id to the routed one would make the recorded handle of a by-id caller drift to an
+        // inner attempt.
         if let Some(routed) = ack.get("routed_execution_id").cloned()
             && let Some(map) = out.as_object_mut()
         {
@@ -406,9 +392,8 @@ pub(super) async fn signal_workflow_by_id(
     }
 }
 
-/// `GET /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}` —
-/// query by business id (issue #805). The opaque handler return is wrapped as
-/// `{ "execution_id": ..., "result": <value> }`.
+/// `GET /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}` — query by business id.
+/// The opaque handler return is wrapped as `{ "execution_id":..., "result": <value> }`.
 pub(super) async fn query_workflow_by_id(
     Extension(api_state): Extension<HarvestApiState>,
     Path((workflow_name, workflow_id, query_name)): Path<(String, String, String)>,
@@ -441,9 +426,8 @@ pub(super) async fn query_workflow_by_id(
     }
 }
 
-/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}` —
-/// query with typed args by business id (issue #805). Wrapped as
-/// `{ "execution_id": ..., "result": <value> }`.
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}` — query with typed args
+/// by business id. Wrapped as `{ "execution_id":..., "result": <value> }`.
 pub(super) async fn query_workflow_post_by_id(
     Extension(api_state): Extension<HarvestApiState>,
     Path((workflow_name, workflow_id, query_name)): Path<(String, String, String)>,
@@ -478,10 +462,9 @@ pub(super) async fn query_workflow_post_by_id(
     }
 }
 
-/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel` — cancel by
-/// business id (issue #805). Admin-guarded at the route layer (parity with the
-/// exec-id counterpart). `CancelWorkflowResponse` already carries
-/// `execution_id`; the header is added for AC4 uniformity.
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel` — cancel by business id.
+/// Admin-guarded at the route layer (parity with the exec-id counterpart). `CancelWorkflowResponse`
+/// already carries `execution_id`. The header is added so every by-id response carries it.
 pub(super) async fn cancel_workflow_by_id(
     Extension(api_state): Extension<HarvestApiState>,
     Path((workflow_name, workflow_id)): Path<(String, String)>,
@@ -514,8 +497,8 @@ pub(super) async fn cancel_workflow_by_id(
     finalize_by_id(out, exec_id)
 }
 
-/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/pause` — pause by
-/// business id (issue #805). Admin-guarded at the route layer.
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/pause` — pause by business id.
+/// Admin-guarded at the route layer.
 pub(super) async fn pause_workflow_by_id(
     Extension(api_state): Extension<HarvestApiState>,
     Path((workflow_name, workflow_id)): Path<(String, String)>,
@@ -548,8 +531,8 @@ pub(super) async fn pause_workflow_by_id(
     finalize_by_id(out, exec_id)
 }
 
-/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/resume` — resume by
-/// business id (issue #805). Admin-guarded at the route layer.
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/resume` — resume by business id.
+/// Admin-guarded at the route layer.
 pub(super) async fn resume_workflow_by_id(
     Extension(api_state): Extension<HarvestApiState>,
     Path((workflow_name, workflow_id)): Path<(String, String)>,
@@ -575,18 +558,16 @@ pub(super) async fn resume_workflow_by_id(
     finalize_by_id(out, exec_id)
 }
 
-/// Input-validation GUARD for the name-only by-id path (issue #805, AC3).
+/// Input-validation GUARD for the name-only by-id path.
 ///
-/// A bare `/workflows/by-id/{workflow_name}`, without the `{workflow_id}`
-/// segment, is not a valid business-id address. AC3 requires a literal `400`
-/// for it, not the structural `404` of axum for an unmatched route. The body
-/// points at the two-segment business-id form.
+/// A bare `/workflows/by-id/{workflow_name}`, without the `{workflow_id}` segment, is not a valid
+/// business-id address. It gets a literal `400`, not the structural `404` of axum for an unmatched
+/// route. The body points at the two-segment business-id form.
 ///
-/// These guard routes are deliberately NOT in `management_api_routes()`,
-/// `docs/api-contract.json` or `audit.rs`. They are an input-validation 400,
-/// not management operations. They have no DB access, no audit event, and
-/// nothing for the contract and classification registries to describe. The
-/// contract tests check the const route lists, not the live router.
+/// These guard routes are deliberately NOT in `management_api_routes()`, `docs/api-contract.json`
+/// or `audit.rs`. They are an input-validation 400, not management operations. They have no DB
+/// access, no audit event, and nothing for the contract and classification registries to describe.
+/// The contract tests check the const route lists, not the live router.
 pub(super) async fn by_id_missing_workflow_id(
     Path(_workflow_name): Path<String>,
 ) -> axum::response::Response {

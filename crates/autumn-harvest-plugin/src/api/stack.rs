@@ -59,7 +59,7 @@ pub(super) async fn get_workflow_stack(
     maybe_session: Option<Extension<Session>>,
 ) -> Result<Json<WorkflowStackResponse>, AutumnError> {
     let exec_id = parse_execution_id(&id)?;
-    // Read-path payload decoding (issue #608): decode-only-when-admin.
+    // Read-path payload decoding: decode-only-when-admin.
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
     let exec_uuid = exec_id.as_uuid();
     let mut conn = db_conn_for_execution(&api_state, exec_id).await?;
@@ -100,8 +100,8 @@ pub(super) async fn get_workflow_stack(
         .filter(harvest_task_queue::workflow_exec_id.eq(Some(exec_uuid)))
         .filter(harvest_task_queue::task_type.eq("activity"))
         .filter(harvest_task_queue::state.eq_any(["PENDING", "CLAIMED", "RUNNING", "BACKOFF"]))
-        // Stable ordering so the cumulative checkpoint budget (#503) keeps/omits
-        // the same checkpoints deterministically across calls and query plans.
+        // Stable ordering so the cumulative checkpoint budget keeps/omits the same checkpoints
+        // deterministically across calls and query plans.
         .order((
             harvest_task_queue::scheduled_at.asc(),
             harvest_task_queue::id.asc(),
@@ -111,14 +111,12 @@ pub(super) async fn get_workflow_stack(
         .await
         .map_err(database_error)?;
 
-    // Most-recent LOCAL-activity failure per activity (issue #773). One
-    // read-only query over the `LocalActivityFailed` events for this
-    // execution. Regular (task-queue) activities are handled inline from the
-    // task-row `error` column below. A retryable regular failure appends no
-    // `ActivityFailed` event: it re-queues with the message in `error`. Keyed
-    // by the event's `activity_id`, which equals the `LocalActivityScheduled`
-    // /`LocalActivityFailed` id-space. Restricting the query to
-    // `LocalActivityFailed` also keeps the #608 read-path decode scoped to the
+    // Most-recent LOCAL-activity failure per activity. One read-only query over the
+    // `LocalActivityFailed` events for this execution. Regular (task-queue) activities are handled
+    // inline from the task-row `error` column below. A retryable regular failure appends no
+    // `ActivityFailed` event: it re-queues with the message in `error`. Keyed by the event's
+    // `activity_id`, which equals the `LocalActivityScheduled` /`LocalActivityFailed` id-space.
+    // Restricting the query to `LocalActivityFailed` also keeps the read-path decode scoped to the
     // failures actually surfaced on the local panel.
     let failures_by_activity = {
         let failure_events = harvest_events::table
@@ -157,9 +155,8 @@ pub(super) async fn get_workflow_stack(
             #[diesel(sql_type = diesel::sql_types::Text)]
             key: String,
         }
-        // Honors a live TTL'd rate-limit override (issue #945) via
-        // `queue::effective_available_tokens_expr`. Otherwise a task the
-        // operator just unblocked by raising its limit would keep showing as
+        // Honors a live TTL'd rate-limit override via `queue::effective_available_tokens_expr`.
+        // Otherwise a task the operator just unblocked by raising its limit would keep showing as
         // `activity_rate_limited` here.
         let effective_tokens = queue::effective_available_tokens_expr("harvest_rate_limit_buckets");
         let rows: Vec<KeyRow> = diesel::sql_query(format!(
@@ -176,45 +173,39 @@ pub(super) async fn get_workflow_stack(
         }
     }
 
-    // Reuse the #252 activity-result payload cap as the response-side guard
-    // for heartbeat checkpoints (issue #503). Fall back to the documented
-    // default when no runtime is installed (read-only mount). The effective
-    // cap is resolved per activity below. So an activity configured with a
-    // higher `max_result_bytes` keeps full checkpoint visibility.
+    // Reuse the activity-result payload cap as the response-side guard for heartbeat checkpoints.
+    // Fall back to the documented default when no runtime is installed (read-only mount). The
+    // effective cap is resolved per activity below. So an activity configured with a higher
+    // `max_result_bytes` keeps full checkpoint visibility.
     let stack_runtime = api_state.runtime().ok();
     let default_heartbeat_cap = stack_runtime.as_ref().map_or(
         autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES,
         |rt| rt.registry.max_activity_result_bytes,
     );
-    // The decoded pending-activity inputs (issue #608) are bounded the same
-    // way, against the #252 activity-*input* cap. The per-activity override is
-    // resolved below. This global value doubles as the cumulative
+    // The decoded pending-activity inputs are bounded the same way, against the activity-*input*
+    // cap. The per-activity override is resolved below. This global value doubles as the cumulative
     // per-response input budget, mirroring the checkpoint budget.
     let default_input_cap = stack_runtime.as_ref().map_or(
         autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
         |rt| rt.registry.max_activity_input_bytes,
     );
-    // Snapshot the current time once above the loop so all tasks in the same
-    // response are judged against a consistent instant (Finding 7 / #516).
+    // Snapshot the current time once above the loop so all tasks in the same response are judged
+    // against a consistent instant.
     let now = jiff::Timestamp::now();
-    // Accumulated across every decoded field on this response (issue #608).
-    // The surfaced #773 `last_failure` errors are decoded inline at each join
-    // site below. A regular one comes from the task-row `error`. A local one
-    // comes from the failure map, restricted to the surfaced local activities.
-    // So a ciphertext error is rewritten exactly for the rows returned. Every
-    // decode folds into this outcome for the best-effort audit row.
+    // Accumulated across every decoded field on this response. The surfaced `last_failure` errors
+    // are decoded inline at each join site below. A regular one comes from the task-row `error`. A
+    // local one comes from the failure map, restricted to the surfaced local activities. So a
+    // ciphertext error is rewritten exactly for the rows returned. Every decode folds into this
+    // outcome for the best-effort audit row.
     let mut decode_outcome = LossyDecodeOutcome::default();
     let pending_activities = tasks
         .into_iter()
         .map(|t| {
-            // Read-path payload decoding (issue #608): the task input is
-            // surfaced (decoded) only when the decoder is active for this
-            // request. Heartbeat checkpoints are decoded in place before the
-            // cap projection. Both operate on the response copy only. The
-            // decoded input is projected against the effective input cap of
-            // the activity further below (PR #936). That mirrors the
-            // checkpoint projection, so a large fan-out cannot bloat the
-            // response.
+            // Read-path payload decoding: the task input is surfaced (decoded) only when the
+            // decoder is active for this request. Heartbeat checkpoints are decoded in place before
+            // the cap projection. Both operate on the response copy only. The decoded input is
+            // projected against the effective input cap of the activity further below. That mirrors
+            // the checkpoint projection, so a large fan-out cannot bloat the response.
             let mut heartbeat_details = t.heartbeat_details;
             let decoded_input = if let Some(codecs) = decoder.as_ref() {
                 if let Some(checkpoint) = heartbeat_details.as_mut() {
@@ -226,13 +217,11 @@ pub(super) async fn get_workflow_stack(
             } else {
                 None
             };
-            // Populate next_retry_at for backing-off tasks (issue #516). A
-            // PENDING task waits out a retry backoff when its scheduled_at is in
-            // the future AND no rate-limit bucket gates it. A rate-limited task
-            // shows task_status="waiting on rate_limit_key=…" instead of a retry
-            // countdown. So next_retry_at is suppressed for it, to avoid
-            // misleading the operator. Compute it before task_status moves
-            // t.state.
+            // Populate next_retry_at for backing-off tasks. A PENDING task waits out a retry
+            // backoff when its scheduled_at is in the future AND no rate-limit bucket gates it. A
+            // rate-limited task shows task_status="waiting on rate_limit_key=…" instead of a retry
+            // countdown. So next_retry_at is suppressed for it, to avoid misleading the operator.
+            // Compute it before task_status moves t.state.
             let next_retry_at = (t.state == "PENDING"
                 && t.scheduled_at > now
                 && t.rate_limit_key
@@ -254,10 +243,9 @@ pub(super) async fn get_workflow_stack(
                 t.state
             };
 
-            // Judge the checkpoint against the effective result cap of this
-            // activity (per-activity override raised against the global ceiling).
-            // That matches the worker, so configured large-payload activities are
-            // not wrongly truncated (#503).
+            // Judge the checkpoint against the effective result cap of this activity (per-activity
+            // override raised against the global ceiling). That matches the worker, so configured
+            // large-payload activities are not wrongly truncated.
             let heartbeat_cap = stack_runtime
                 .as_ref()
                 .zip(t.activity_name.as_deref())
@@ -266,11 +254,10 @@ pub(super) async fn get_workflow_stack(
                 });
             let (heartbeat_details, heartbeat_details_truncated, heartbeat_details_bytes) =
                 project_heartbeat_details(heartbeat_details, heartbeat_cap);
-            // Judge the decoded input against this activity's effective
-            // *input* cap (per-activity override raised against the global
-            // ceiling), reusing the pure #503 projection (PR #936 review).
-            // The companion fields are populated whenever decoding is active
-            // so an over-cap withholding is signaled rather than silent.
+            // Judge the decoded input against this activity's effective *input* cap (per-activity
+            // override raised against the global ceiling), reusing the pure projection. The
+            // companion fields are populated whenever decoding is active so an over-cap withholding
+            // is signaled rather than silent.
             let (input, input_truncated, input_bytes) =
                 decoded_input.map_or((None, None, None), |decoded| {
                     let input_cap = stack_runtime
@@ -284,13 +271,11 @@ pub(super) async fn get_workflow_stack(
                     (payload, Some(truncated), bytes)
                 });
             let input_omitted_for_budget = input_truncated.map(|_| false);
-            // Regular (task-queue) activity last_failure (issue #773). It comes
-            // from the task-row `error` column. `requeue_for_retry` sets that on
-            // every RETRYABLE (backing-off) failure. That is the primary #773
-            // case, which appends no `ActivityFailed` event. When the row has no
-            // recorded error (never failed / external-handoff synthetic), it is
-            // omitted (AC3). Decoded inline (issue #608) when the decoder is
-            // active, folding into `decode_outcome` for the audit row.
+            // Regular (task-queue) activity last_failure. It comes from the task-row `error`
+            // column. `requeue_for_retry` sets that on every RETRYABLE (backing-off) failure. That
+            // is the primary case, which appends no `ActivityFailed` event. When the row has no
+            // recorded error (never failed / external-handoff synthetic), it is omitted. Decoded
+            // inline when the decoder is active, folding into `decode_outcome` for the audit row.
             let last_failure = t.error.map(|raw| {
                 let mut error = raw;
                 if let Some(codecs) = decoder.as_ref() {
@@ -377,9 +362,9 @@ pub(super) async fn get_workflow_stack(
             schedule_to_start_deadline: None,
             start_to_close_deadline: Some(task.deadline_at),
             heartbeat_deadline: None,
-            // External-handoff rows are a different id-space: the handoff PK is
-            // surfaced as activity_exec_id. They carry no ActivityFailed events
-            // keyed by a task-queue activity_id, so no failure joins here (#773).
+            // External-handoff rows are a different id-space: the handoff PK is surfaced as
+            // activity_exec_id. They carry no ActivityFailed events keyed by a task-queue
+            // activity_id, so no failure joins here.
             last_failure: None,
         })
         .collect::<Vec<_>>();
@@ -389,16 +374,14 @@ pub(super) async fn get_workflow_stack(
         .collect::<Vec<_>>();
     let mut pending_activities = pending_activities;
     pending_activities.extend(external_pending);
-    // Bound the total checkpoint bytes returned across all pending activities so
-    // a large fan-out cannot return roughly `count × cap` bytes (#503 review).
-    // The per-response budget reuses the global activity-result cap.
+    // Bound the total checkpoint bytes returned across all pending activities so a large fan-out
+    // cannot return roughly `count × cap` bytes. The per-response budget reuses the global
+    // activity-result cap.
     let checkpoints_truncated_for_budget =
         apply_checkpoint_response_budget(&mut pending_activities, default_heartbeat_cap);
-    // Same cumulative bound for the decoded inputs (issue #608, PR #936),
-    // reusing the global input cap as the per-response budget. Gated on the
-    // decoder, so flag-off responses omit the field entirely. They stay
-    // byte-identical to pre-#608 builds. With decoding off every `input` is
-    // `None`, so there would be nothing to budget anyway.
+    // Same cumulative bound for the decoded inputs, reusing the global input cap as the
+    // per-response budget. Gated on the decoder, so flag-off responses omit the field entirely.
+    // With decoding off every `input` is `None`, so there would be nothing to budget anyway.
     let inputs_truncated_for_budget = decoder
         .as_ref()
         .map(|_| apply_input_response_budget(&mut pending_activities, default_input_cap));
@@ -423,14 +406,12 @@ pub(super) async fn get_workflow_stack(
         .map(|(event_type, data, ts)| (event_type, data, ts.to_jiff()));
     let mut pending_local_activities =
         fold_pending_local_activities(local_rows, &failures_by_activity);
-    // Decode each SURVIVING pending local activity's `last_failure` error
-    // inline (issue #608), folding into `decode_outcome` for the audit row.
-    // This runs here, not inside the fold's `LocalActivityScheduled` arm. A
-    // later `LocalActivityCompleted`/`Exhausted` event can remove a pending
-    // entry. A removed entry is not surfaced, so it is never decoded or
-    // audited. Otherwise `decode_outcome` would get a spurious
-    // `payload.decode_read` audit row for data that never left the handler
-    // (PR #1022).
+    // Decode each SURVIVING pending local activity's `last_failure` error inline, folding into
+    // `decode_outcome` for the audit row. This runs here, not inside the fold's
+    // `LocalActivityScheduled` arm. A later `LocalActivityCompleted`/`Exhausted` event can remove a
+    // pending entry. A removed entry is not surfaced, so it is never decoded or audited. Otherwise
+    // `decode_outcome` would get a spurious `payload.decode_read` audit row for data that never
+    // left the handler.
     if let Some(codecs) = decoder.as_ref() {
         for pla in &mut pending_local_activities {
             if let Some(failure) = pla.last_failure.as_mut() {
@@ -486,9 +467,8 @@ pub(super) async fn get_workflow_stack(
             },
         )
         .collect::<Vec<_>>();
-    // Signal waiters are not directly materialized in a dedicated table today.
-    // Avoid inferring waiters from generic workflow-task rows because parked
-    // workflow tasks represent several suspension causes (timers, activities,
+    // Signal waiters have no dedicated table. Avoid inferring waiters from generic workflow-task
+    // rows because parked workflow tasks represent several suspension causes (timers, activities,
     // children, etc.) and would over-report signal waits.
     let pending_signals = Vec::new();
     let pending_child_workflows = harvest_workflow_executions::table
@@ -519,10 +499,10 @@ pub(super) async fn get_workflow_stack(
         )
         .collect::<Vec<_>>();
     if decoder.is_some() {
-        // One best-effort audit row per stack read that decoded ≥1 envelope
-        // (issue #608); audit_decoded_read no-ops on an untouched outcome.
+        // One best-effort audit row per stack read that decoded ≥1 envelope; audit_decoded_read
+        // no-ops on an untouched outcome.
         let target = exec_id.to_string();
-        // Reuse the handler's own (execution-shard) connection (PR #936 review).
+        // Reuse the handler's own (execution-shard) connection.
         audit_decoded_read(
             &api_state,
             Some(&mut conn),
@@ -530,7 +510,7 @@ pub(super) async fn get_workflow_stack(
             TARGET_WORKFLOW,
             Some(&target),
             "GET /workflows/{id}/stack",
-            // The row's own residence, not the id's origin (issue #1317).
+            // The row's own residence, not the id's origin.
             Some(ShardId::new(execution.shard_id)),
             decode_outcome,
             None,

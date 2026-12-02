@@ -26,8 +26,6 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-// ── Fairness key weights (issue #1976) ────────────────────────────────────────
-
 /// Body of `POST /admin/queues/{queue_name}/fairness/{fairness_key}`.
 ///
 /// An unknown field is a 400. A typo must not set a weight the caller did not
@@ -427,8 +425,7 @@ pub(super) async fn clear_fairness_weight_handler(
     (status_code, Json(payload)).into_response()
 }
 
-/// Merge per-shard pause rows into one entry per queue, preserving each shard's
-/// own provenance (issue #619 review).
+/// Merge per-shard pause rows into one entry per queue, preserving each shard's own provenance.
 ///
 /// A fleet-wide pause writes one row per shard. So the common case must read as
 /// "the payments queue is held", not N copies of it. But the shards' rows are
@@ -449,12 +446,11 @@ pub(super) async fn clear_fairness_weight_handler(
 /// **not** `paused_at`. Each shard stamps its own `NOW()`, so `paused_at` would
 /// report almost every healthy fleet-wide hold as divergent.
 ///
-/// `effective_scope` is derived from `expected_shards`, not from the stored
-/// `scope_shard_id`. A fleet-wide pause that reached only some shards writes
-/// `scope_shard_id = NULL` on the shards it reached and **no row** on the rest.
-/// So intent alone cannot tell a complete hold from a partial one that leaves
-/// part of the fleet dispatching (issue #619 review). `scope_shard_id` is still
-/// reported verbatim as the recorded intent.
+/// `effective_scope` is derived from `expected_shards`, not from the stored `scope_shard_id`. A
+/// fleet-wide pause that reached only some shards writes `scope_shard_id = NULL` on the shards it
+/// reached and **no row** on the rest. So intent alone cannot tell a complete hold from a partial
+/// one that leaves part of the fleet dispatching. `scope_shard_id` is still reported verbatim as
+/// the recorded intent.
 pub(super) fn merge_paused_queue_rows(
     rows: Vec<(i32, ::autumn_harvest::queue_pause::PausedQueue)>,
     expected_shards: &[i32],

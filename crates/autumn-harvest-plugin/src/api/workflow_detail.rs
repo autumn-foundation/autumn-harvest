@@ -12,22 +12,22 @@ pub(super) struct WorkflowDetailsResponse {
     pub(super) execution: WorkflowExecution,
     pub(super) history: Vec<Value>,
     pub(super) external_handoffs: Vec<ExternalHandoffResponse>,
-    /// Output of the most recent prior `COMPLETED` run of the same schedule, if any (issue #488).
+    /// Output of the most recent prior `COMPLETED` run of the same schedule, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) last_completion_result: Option<Value>,
-    /// Error from the most recent terminal run if it ended `FAILED` or `TIMED_OUT` (issue #488).
+    /// Error from the most recent terminal run if it ended `FAILED` or `TIMED_OUT`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) last_error: Option<String>,
-    /// Nominal scheduled fire-time (logical slot) for this run, or `None` for manual starts (issue #508).
+    /// Nominal scheduled fire-time (logical slot) for this run, or `None` for manual starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) scheduled_time: Option<jiff::Timestamp>,
-    /// `true` when the execution has more events than the embedded `history` slice (issue #529).
+    /// `true` when the execution has more events than the embedded `history` slice.
     pub(super) history_truncated: bool,
-    /// URL path of the paginated history endpoint for this execution (issue #529).
+    /// URL path of the paginated history endpoint for this execution.
     pub(super) history_endpoint: String,
-    /// `true` when the execution is currently under an ACTIVE legal hold
-    /// (issue #747): derived via `legal_hold_active` against the current time.
-    /// The raw `legal_hold_*` columns are also auto-surfaced under `execution`.
+    /// `true` when the execution is currently under an ACTIVE legal hold: derived via
+    /// `legal_hold_active` against the current time. The raw `legal_hold_*` columns are also
+    /// auto-surfaced under `execution`.
     pub(super) legal_hold: bool,
 }
 
@@ -45,23 +45,20 @@ pub struct WorkflowStackResponse {
     pub(crate) pending_signals: Vec<PendingSignal>,
     pub(crate) buffered_signals: Vec<BufferedSignal>,
     pub(crate) pending_child_workflows: Vec<PendingChildWorkflow>,
-    /// `true` when one or more pending-activity heartbeat checkpoints were
-    /// withheld because the cumulative per-response checkpoint budget was
-    /// exhausted (#503 review). Affected entries carry
+    /// `true` when one or more pending-activity heartbeat checkpoints were withheld because the
+    /// cumulative per-response checkpoint budget was exhausted. Affected entries carry
     /// `heartbeat_details_omitted_for_budget: true`.
     pub(crate) checkpoints_truncated_for_budget: bool,
-    /// `true` when one or more decoded pending-activity inputs were withheld
-    /// because the cumulative per-response input budget was exhausted
-    /// (issue #608, mirroring the #503 checkpoint budget). Affected entries
-    /// carry `input_omitted_for_budget: true`. Present only when read-path
-    /// payload decoding was active for this request — omitted otherwise so
-    /// flag-off responses stay byte-identical to pre-#608 builds.
+    /// `true` when one or more decoded pending-activity inputs were withheld because the cumulative
+    /// per-response input budget was exhausted (mirroring the checkpoint budget). Affected entries
+    /// carry `input_omitted_for_budget: true`. Present only when read-path payload decoding was
+    /// active for this request. Omitted otherwise, so the key is absent when the flag is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) inputs_truncated_for_budget: Option<bool>,
     pub(crate) last_event_id: i64,
 }
 
-/// Coarse classification of why a workflow appears stalled (issue #486).
+/// Coarse classification of why a workflow appears stalled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StallReason {
@@ -72,11 +69,11 @@ pub enum StallReason {
     NoPendingWork,
 }
 
-/// A workflow execution row augmented with stall-discovery fields (issue #486).
+/// A workflow execution row augmented with stall-discovery fields.
 ///
-/// The `#[serde(flatten)]` keeps every `WorkflowExecution` field at the top
-/// level of the JSON object. The optional fields are omitted when `None`. A
-/// caller that does not use the stalled filter gets the pre-#486 response.
+/// The `#[serde(flatten)]` keeps every `WorkflowExecution` field at the top level of the JSON
+/// object. The optional fields are omitted when `None`. A caller that does not use the stalled
+/// filter gets the plain execution row.
 #[derive(Debug, Clone, Serialize)]
 pub struct StalledWorkflowRow {
     #[serde(flatten)]
@@ -87,13 +84,11 @@ pub struct StalledWorkflowRow {
     pub last_event_age_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stall_reason: Option<StallReason>,
-    /// The execution's current recorded `harvest_events` count, computed on
-    /// read (issue #704, AC2). Only the `history_bloat_min_events` discovery
-    /// parameter populates it (`load_history_bloat_workflows`). Every other
-    /// list response omits it, never `null`. That includes the older
-    /// `min_history_events` filter (issue #493). So the field stays additive
-    /// and backward compatible. See `docs/api-contract.json` and PR #1139 for
-    /// the distinct contracts of the two parameters.
+    /// The execution's current recorded `harvest_events` count, computed on read. Only the
+    /// `history_bloat_min_events` discovery parameter populates it
+    /// (`load_history_bloat_workflows`). Every other list response omits it, never `null`. That
+    /// includes the older `min_history_events` filter. So the field stays additive and backward
+    /// compatible. See `docs/api-contract.json` for the distinct contracts of the two parameters.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_event_count: Option<i64>,
 }
@@ -110,12 +105,11 @@ impl From<WorkflowExecution> for StalledWorkflowRow {
     }
 }
 
-/// The most recent recorded failure for a pending activity (issue #773).
+/// The most recent recorded failure for a pending activity.
 ///
-/// **Availability differs by activity kind, because retryable failures are not
-/// event-sourced (AC2-vs-AC5 reconciliation):**
+/// **Availability differs by activity kind, because retryable failures are not event-sourced:**
 ///
-/// - **Regular (task-queue) activities** are the primary #773 target. A
+/// - **Regular (task-queue) activities** are the primary target. A
 ///   backing-off activity has NOT yet emitted an `ActivityFailed` event. Only
 ///   a *terminal* failure appends one, and that activity leaves the pending
 ///   list. A *retryable* failure writes its message into the
@@ -125,16 +119,15 @@ impl From<WorkflowExecution> for StalledWorkflowRow {
 ///   `error_type` defaults to `"Error"`. `non_retryable` defaults to `false`,
 ///   because a backing-off task is retryable by definition. `failed_at` and
 ///   `details` are absent: the task row has no failure timestamp and no
-///   structured detail. No migration event-sources these (AC5), so the
+///   structured detail. No migration event-sources these, so the
 ///   reduced set is deliberate.
 /// - **Local activities** (and any event-sourced failure) DO record a
 ///   `LocalActivityFailed` event per attempt, so the full typed set is present,
 ///   including `failed_at` (the event timestamp).
 ///
-/// Surfaced on `PendingActivity` / `PendingLocalActivity` so an operator
-/// triaging a backing-off activity sees *why* it is retrying without a second
-/// round-trip. Omitted entirely when the activity has never failed (AC3), so a
-/// healthy-run stack response stays byte-identical to pre-#773 builds.
+/// Surfaced on `PendingActivity` / `PendingLocalActivity` so an operator triaging a backing-off
+/// activity sees *why* it is retrying without a second round-trip. Omitted entirely when the
+/// activity has never failed, so a healthy-run stack response has no `last_failure` key.
 #[derive(Debug, Clone, Serialize)]
 pub struct LastFailure {
     /// Low-cardinality error-type name. Defaults to `"Error"` for the
@@ -143,8 +136,8 @@ pub struct LastFailure {
     pub(crate) error_type: String,
     /// Human-readable failure message. Always present.
     pub(crate) error: String,
-    /// Attempt number of this (the latest) recorded failure; consistent with
-    /// the sibling `next_retry_at` countdown (AC4).
+    /// Attempt number of this (the latest) recorded failure; consistent with the sibling
+    /// `next_retry_at` countdown.
     pub(crate) attempt: i32,
     /// `true` when the worker skipped retry and routed straight to DLQ. Always
     /// `false` for the regular-activity task-row path (a backing-off task is
@@ -156,24 +149,22 @@ pub struct LastFailure {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) failed_at: Option<jiff::Timestamp>,
     /// Optional structured failure details (`ActivityFailure::with_details`).
-    /// Both sources leave it `None` today: the task row has no structured
+    /// Both sources leave it `None`: the task row has no structured
     /// detail, and `LocalActivityFailed` carries none. The field stays for
     /// forward compatibility. Omitted when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) details: Option<serde_json::Value>,
 }
 
-/// Build a map of `activity_id` → most-recent [`LastFailure`] from a slice of
-/// decoded `(event_id, event, timestamp)` triples (issue #773). Only
-/// `LocalActivityFailed` events contribute; the entry with the highest
-/// `event_id` wins per activity (AC4), independent of iteration order. Pure and
-/// DB-free so it is unit-testable without a database.
+/// Build a map of `activity_id` → most-recent [`LastFailure`] from a slice of decoded `(event_id,
+/// event, timestamp)` triples. Only `LocalActivityFailed` events contribute; the entry with the
+/// highest `event_id` wins per activity, independent of iteration order. Pure and DB-free so it is
+/// unit-testable without a database.
 ///
-/// This is the **local-activity** failure source only. The join site reads
-/// regular (task-queue) failures from the `harvest_task_queue.error` column.
-/// A *retryable* regular failure appends no `ActivityFailed` event. So an
-/// event-sourced map would miss exactly the backing-off activities that #773
-/// targets.
+/// This is the **local-activity** failure source only. The join site reads regular (task-queue)
+/// failures from the `harvest_task_queue.error` column. A *retryable* regular failure appends no
+/// `ActivityFailed` event. So an event-sourced map would miss exactly the backing-off activities
+/// that targets.
 ///
 /// `LocalActivityFailed` carries only `activity_id`, `error` and `attempt`.
 /// So `error_type` defaults to `"Error"`, `non_retryable` to `false`, and
@@ -225,26 +216,23 @@ pub struct PendingActivity {
     pub(crate) max_attempts: i32,
     pub(crate) task_status: String,
     pub(crate) claimed_by_worker_id: Option<String>,
-    /// The pending task's input payload, tolerantly decoded (issue #608).
-    /// Present **only** when read-path decoding is active for this request:
-    /// deployment opt-in plus harvest-admin access. Otherwise omitted, so
-    /// flag-off responses stay byte-identical to pre-#608 builds. `None` for
-    /// external-handoff rows. Withheld when the decoded payload exceeds the
-    /// activity's input cap or the per-response input budget.
-    /// `input_truncated` and `input_omitted_for_budget` tell why. The #503
-    /// policy for heartbeat checkpoints is the same.
+    /// The pending task's input payload, tolerantly decoded. Present **only** when read-path
+    /// decoding is active for this request: deployment opt-in plus harvest-admin access. Otherwise
+    /// omitted, so the key is absent when the flag is off. `None` for external-handoff rows.
+    /// Withheld when the decoded payload exceeds the activity's input cap or the per-response input
+    /// budget. `input_truncated` and `input_omitted_for_budget` tell why. The policy for heartbeat
+    /// checkpoints is the same.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) input: Option<serde_json::Value>,
-    /// `true` when the decoded input exceeded this activity's effective
-    /// input-payload cap (#252) and was withheld. `input_bytes` gives the
-    /// size. Mirrors `heartbeat_details_truncated`. It is an `Option`, unlike
-    /// the checkpoint trio, only so flag-off responses omit the key.
-    /// Populated whenever decoding is active for the request.
+    /// `true` when the decoded input exceeded this activity's effective input-payload cap and was
+    /// withheld. `input_bytes` gives the size. Mirrors `heartbeat_details_truncated`. It is an
+    /// `Option`, unlike the checkpoint trio, only so flag-off responses omit the key. Populated
+    /// whenever decoding is active for the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) input_truncated: Option<bool>,
     /// `true` when this input was within its own cap, but earlier activities
-    /// had used up the per-response input budget (issue #608). Mirrors the
-    /// #503 checkpoint budget. `input_bytes` still reports its size. Present
+    /// had used up the per-response input budget. Mirrors the
+    /// checkpoint budget. `input_bytes` still reports its size. Present
     /// only when decoding is active for the request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) input_omitted_for_budget: Option<bool>,
@@ -254,23 +242,19 @@ pub struct PendingActivity {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) input_bytes: Option<u64>,
     pub(crate) last_heartbeat_at: Option<jiff::Timestamp>,
-    /// Latest heartbeat checkpoint payload reported by the activity via
-    /// `ctx.heartbeat(...)` — the current value of
-    /// `harvest_task_queue.heartbeat_details` (issue #503). `null` when no
-    /// heartbeat payload has been flushed, or when the stored payload exceeds
-    /// the activity-result payload cap (see `heartbeat_details_truncated`).
-    /// Read-only: surfacing this never mutates the column or affects
-    /// retry-resume semantics.
+    /// Latest heartbeat checkpoint payload reported by the activity via `ctx.heartbeat(...)` — the
+    /// current value of `harvest_task_queue.heartbeat_details`. `null` when no heartbeat payload
+    /// has been flushed, or when the stored payload exceeds the activity-result payload cap (see
+    /// `heartbeat_details_truncated`). Read-only: surfacing this never mutates the column or
+    /// affects retry-resume semantics.
     pub(crate) heartbeat_details: Option<serde_json::Value>,
-    /// `true` when the stored heartbeat payload exceeded this activity's
-    /// effective result-payload cap (#252) and was withheld from the response;
-    /// inspect `heartbeat_details_bytes` for the size. This reflects the
-    /// *individual* payload's own size only — see `heartbeat_details_omitted_for_budget`
-    /// for the cross-activity response budget.
+    /// `true` when the stored heartbeat payload exceeded this activity's effective result-payload
+    /// cap and was withheld from the response; inspect `heartbeat_details_bytes` for the size. This
+    /// reflects the *individual* payload's own size only — see
+    /// `heartbeat_details_omitted_for_budget` for the cross-activity response budget.
     pub(crate) heartbeat_details_truncated: bool,
-    /// `true` when this checkpoint was within its own cap, but earlier
-    /// activities had used up the per-response checkpoint budget (#503).
-    /// `heartbeat_details_bytes` still reports its size.
+    /// `true` when this checkpoint was within its own cap, but earlier activities had used up the
+    /// per-response checkpoint budget. `heartbeat_details_bytes` still reports its size.
     pub(crate) heartbeat_details_omitted_for_budget: bool,
     /// Observed byte size of the stored heartbeat payload, when one exists.
     pub(crate) heartbeat_details_bytes: Option<u64>,
@@ -278,16 +262,15 @@ pub struct PendingActivity {
     pub(crate) schedule_to_start_deadline: Option<jiff::Timestamp>,
     pub(crate) start_to_close_deadline: Option<jiff::Timestamp>,
     pub(crate) heartbeat_deadline: Option<jiff::Timestamp>,
-    /// The most recent recorded failure for this activity (issue #773),
-    /// derived from the task-row `error` column. Omitted when the
-    /// activity has never failed (AC3). `None` for external-handoff rows.
+    /// The most recent recorded failure for this activity, derived from the task-row `error`
+    /// column. Omitted when the activity has never failed. `None` for external-handoff rows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_failure: Option<LastFailure>,
 }
 
-/// A `std::io::Write` sink that counts bytes and discards them. Used to measure
-/// the serialized size of a heartbeat checkpoint without allocating a full copy
-/// of a potentially pathological (multi-MiB) payload (#503 review).
+/// A `std::io::Write` sink that counts bytes and discards them. Used to measure the serialized size
+/// of a heartbeat checkpoint without allocating a full copy of a potentially pathological
+/// (multi-MiB) payload.
 struct ByteCountWriter(u64);
 
 impl std::io::Write for ByteCountWriter {
@@ -301,10 +284,10 @@ impl std::io::Write for ByteCountWriter {
     }
 }
 
-/// Compute the cap decision for a stored heartbeat checkpoint payload from a
-/// borrow, without cloning. Returns `(truncated, bytes)`: `truncated` is `true`
-/// when a payload exists and exceeds `cap`; `bytes` is the observed serialized
-/// size whenever a payload exists. A `cap` of `0` means uncapped. Pure (#503).
+/// Compute the cap decision for a stored heartbeat checkpoint payload from a borrow, without
+/// cloning. Returns `(truncated, bytes)`: `truncated` is `true` when a payload exists and exceeds
+/// `cap`; `bytes` is the observed serialized size whenever a payload exists. A `cap` of `0` means
+/// uncapped. Pure.
 ///
 /// The API projection (`project_heartbeat_details`) and the UI cell renderer
 /// share this core, so neither clones an over-cap payload only to drop it. A
@@ -323,17 +306,15 @@ pub fn heartbeat_details_truncation(
 
 /// Bound a stored heartbeat checkpoint by the activity-result payload cap.
 ///
-/// The cap (#252) keeps a pathological payload out of the stack response.
-/// Returns `(payload, truncated, bytes)`. `payload` is the value when present
-/// and within the cap, else `None`. `truncated` is `true` only when over the
-/// cap. `bytes` is the serialized size whenever a payload exists. A `cap` of
-/// `0` means uncapped. Pure and non-mutating (issue #503).
+/// The cap keeps a pathological payload out of the stack response. Returns `(payload, truncated,
+/// bytes)`. `payload` is the value when present and within the cap, else `None`. `truncated` is
+/// `true` only when over the cap. `bytes` is the serialized size whenever a payload exists. A `cap`
+/// of `0` means uncapped. Pure and non-mutating.
 ///
 /// Takes the payload by value, so the API hot path makes **zero clones**.
 ///
-/// Despite the name, this is a generic bounded-payload projection. The stack
-/// endpoint also bounds decoded pending-activity *inputs* with it (issue
-/// #608, PR #936).
+/// Despite the name, this is a generic bounded-payload projection. The stack endpoint also bounds
+/// decoded pending-activity *inputs* with it.
 pub fn project_heartbeat_details(
     details: Option<serde_json::Value>,
     cap: u64,
@@ -345,9 +326,9 @@ pub fn project_heartbeat_details(
 
 /// Pure cumulative checkpoint-budget core of the stack API and the Vantage UI.
 ///
-/// Takes each entry's *included-checkpoint* byte size in order (#503).
-/// `None` means no payload to budget: absent, or withheld by its own cap.
-/// Returns the omit-for-budget decision of each entry under one `budget`.
+/// Takes each entry's *included-checkpoint* byte size in order. `None` means no payload to budget:
+/// absent, or withheld by its own cap. Returns the omit-for-budget decision of each entry under one
+/// `budget`.
 ///
 /// The first payload-bearing entry is always kept (decision `false`), even
 /// over the budget. So one large checkpoint under a raised per-activity cap
@@ -369,12 +350,11 @@ pub fn checkpoint_budget_decisions(sizes: &[Option<u64>], budget: u64) -> Vec<bo
         .collect()
 }
 
-/// Apply [`checkpoint_budget_decisions`] to a stack response so a fan-out
-/// workflow with many heartbeating activities cannot return roughly
-/// `count × cap` bytes (#503 review). Withheld checkpoints get
-/// `heartbeat_details = None` + `heartbeat_details_omitted_for_budget = true`,
-/// while their `heartbeat_details_bytes` size is still reported. Returns `true`
-/// when at least one checkpoint was withheld for budget.
+/// Apply [`checkpoint_budget_decisions`] to a stack response so a fan-out workflow with many
+/// heartbeating activities cannot return roughly `count × cap` bytes. Withheld checkpoints get
+/// `heartbeat_details = None` + `heartbeat_details_omitted_for_budget = true`, while their
+/// `heartbeat_details_bytes` size is still reported. Returns `true` when at least one checkpoint
+/// was withheld for budget.
 pub fn apply_checkpoint_response_budget(activities: &mut [PendingActivity], budget: u64) -> bool {
     // Only entries with an included payload participate in the budget; absent or
     // individually-truncated entries (`heartbeat_details == None`) map to `None`.
@@ -400,15 +380,13 @@ pub fn apply_checkpoint_response_budget(activities: &mut [PendingActivity], budg
     any_withheld
 }
 
-/// Apply [`checkpoint_budget_decisions`] to the decoded pending-activity
-/// inputs of a stack response, mirroring [`apply_checkpoint_response_budget`].
-/// A fan-out workflow with many pending activities then cannot return roughly
-/// `count × cap` bytes of decoded inputs (issue #608, PR #936 review).
-/// Withheld inputs get `input = None` + `input_omitted_for_budget =
-/// Some(true)`, while their `input_bytes` size is still reported. Returns
-/// `true` when at least one input was withheld for budget. Only call when
-/// read-path decoding is active — with decoding off every `input` is `None`
-/// and the response field must stay absent.
+/// Apply [`checkpoint_budget_decisions`] to the decoded pending-activity inputs of a stack
+/// response, mirroring [`apply_checkpoint_response_budget`]. A fan-out workflow with many pending
+/// activities then cannot return roughly `count × cap` bytes of decoded inputs. Withheld inputs get
+/// `input = None` + `input_omitted_for_budget = Some(true)`, while their `input_bytes` size is
+/// still reported. Returns `true` when at least one input was withheld for budget. Only call when
+/// read-path decoding is active — with decoding off every `input` is `None` and the response field
+/// must stay absent.
 pub(super) fn apply_input_response_budget(activities: &mut [PendingActivity], budget: u64) -> bool {
     // Only entries with an included input participate in the budget; absent or
     // individually-truncated entries (`input == None`) map to `None`.
@@ -430,12 +408,10 @@ pub(super) fn apply_input_response_budget(activities: &mut [PendingActivity], bu
     any_withheld
 }
 
-/// The local activities that a history schedules and does not finish (issue
-/// #773).
+/// The local activities that a history schedules and does not finish.
 ///
-/// Each row is `(event_type, event_data, timestamp)`, in event order. The
-/// Postgres and the SQLite stack (issue #2468) both call it, so the two
-/// lists cannot drift.
+/// Each row is `(event_type, event_data, timestamp)`, in event order. The Postgres and the SQLite
+/// stack both call it, so the two lists cannot drift.
 pub fn fold_pending_local_activities(
     rows: impl IntoIterator<Item = (String, serde_json::Value, jiff::Timestamp)>,
     failures_by_activity: &std::collections::HashMap<uuid::Uuid, LastFailure>,
@@ -444,9 +420,9 @@ pub fn fold_pending_local_activities(
         .fold(
             std::collections::BTreeMap::<String, PendingLocalActivity>::new(),
             |mut acc, (event_type, event_data, ts)| {
-                // `harvest_events.event_data` stores the full adjacently-tagged
-                // envelope `{"type": ..., "data": {...}}`, so the event's own
-                // fields live under `.data`, not at the top level (#773).
+                // `harvest_events.event_data` stores the full adjacently-tagged envelope
+                // `{"type":..., "data": {...}}`, so the event's own fields live under `.data`, not
+                // at the top level.
                 let activity_id = event_data
                     .get("data")
                     .and_then(|d| d.get("activity_id"))
@@ -460,13 +436,11 @@ pub fn fold_pending_local_activities(
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("")
                             .to_string();
-                        // `LocalActivityFailed.activity_id`, the failure map
-                        // key, carries the same `activity_id` string. Parse it
-                        // to find the latest failure (issue #773). Attach the
-                        // RAW failure here and decode after the fold. An entry
-                        // that a later terminal event removes is then never
-                        // decoded or audited. So the #608 read-path decode
-                        // covers only the surfaced local activities (PR #1022).
+                        // `LocalActivityFailed.activity_id`, the failure map key, carries the same
+                        // `activity_id` string. Parse it to find the latest failure. Attach the RAW
+                        // failure here and decode after the fold. An entry that a later terminal
+                        // event removes is then never decoded or audited. So the read-path decode
+                        // covers only the surfaced local activities.
                         let last_failure = uuid::Uuid::parse_str(&activity_exec_id)
                             .ok()
                             .and_then(|aid| failures_by_activity.get(&aid).cloned());
@@ -487,15 +461,13 @@ pub fn fold_pending_local_activities(
                             },
                         );
                     }
-                    // Both `LocalActivityCompleted` (success) and
-                    // `LocalActivityExhausted` (terminal retry-budget failure,
-                    // issue #773) close the local activity, so remove the
-                    // pending entry for either. A *bare* `LocalActivityFailed`
-                    // (mid-retry, no following `LocalActivityExhausted`) falls
-                    // through and correctly stays pending. Without this, a
-                    // workflow that catches a terminal local-activity failure
-                    // and keeps running would report the exhausted activity as
-                    // pending forever (PR #1022).
+                    // Both `LocalActivityCompleted` (success) and `LocalActivityExhausted`
+                    // (terminal retry-budget failure) close the local activity, so remove the
+                    // pending entry for either. A *bare* `LocalActivityFailed` (mid-retry, no
+                    // following `LocalActivityExhausted`) falls through and correctly stays
+                    // pending. Without this, a workflow that catches a terminal local-activity
+                    // failure and keeps running would report the exhausted activity as pending
+                    // forever.
                     (
                         "LocalActivityCompleted" | "LocalActivityExhausted",
                         Some(activity_exec_id),
@@ -523,9 +495,8 @@ pub struct PendingLocalActivity {
     pub(crate) next_retry_at: Option<jiff::Timestamp>,
     pub(crate) start_to_close_deadline: Option<jiff::Timestamp>,
     pub(crate) heartbeat_deadline: Option<jiff::Timestamp>,
-    /// The most recent recorded failure for this local activity (issue #773),
-    /// derived from the latest `LocalActivityFailed` event. Omitted when the
-    /// activity has never failed (AC3).
+    /// The most recent recorded failure for this local activity, derived from the latest
+    /// `LocalActivityFailed` event. Omitted when the activity has never failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_failure: Option<LastFailure>,
 }
@@ -582,11 +553,6 @@ pub(super) struct ExternalHandoffShardCoverage {
     #[serde(rename = "unavailable_shards")]
     pub(super) unavailable: Vec<UnavailableShard>,
 }
-
-// `UnavailableShard` is the shared cross-shard fan-out type from
-// `crate::shard_fanout` (imported at the top of this module). It was previously
-// duplicated here; issue #756 unified the two structurally-identical
-// definitions so the partial-availability shape is single-sourced.
 
 #[derive(Debug, Serialize)]
 pub struct ExternalHandoffResponse {

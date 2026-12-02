@@ -37,8 +37,6 @@ use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::RunQueryDsl;
 use serde_json::Value;
 
-// ── update-with-start (issue #479) ───────────────────────────────────────────
-
 /// Version 5 UUID namespace for update ids derived from an idempotency key.
 ///
 /// It is the RFC 4122 DNS namespace. Do not change it: stored ids depend on it.
@@ -181,10 +179,9 @@ pub(super) async fn update_with_start_workflow(
     let start_input = request.start_input.unwrap_or(Value::Null);
     let update_args = request.update_args.unwrap_or(Value::Null);
 
-    // Derive update_id, deterministic from idempotency_key if provided. It is
-    // hoisted here, as in the signal-with-start probe placement. So the
-    // committed-replay probe below can run BEFORE the #377 admission gate and the
-    // found-shard scan, and before the #373/#610/#684 validation blocks.
+    // Derive update_id, deterministic from idempotency_key if provided. It is hoisted here, as in
+    // the signal-with-start probe placement. So the committed-replay probe below can run BEFORE the
+    // admission gate and the found-shard scan, and before the validation blocks.
     let update_id = request
         .idempotency_key
         .as_ref()
@@ -192,25 +189,22 @@ pub(super) async fn update_with_start_workflow(
             UpdateId::from_uuid(uuid::Uuid::new_v5(&UPDATE_ID_NAMESPACE, key.as_bytes()))
         });
 
-    // INVARIANT (this PR + #377): keyed committed-replay short-circuit. A retry of
-    // an already-committed keyed update-with-start must replay to its cached
-    // admission BEFORE any fresh-start-only rejection. Those rejections are the
-    // #373 start_input schema gate, the #610 update-arg schema gate + #684
-    // validator further down, AND the #377 admission gate below. The
-    // signal-with-start route does the same: its probe also precedes the
-    // found-shard scan and the admission gate. So does the #808 invariant: a
-    // committed replay precedes ALL fresh-start-only rejections, INCLUDING a raised
-    // admission gate. Otherwise a retry that admits no new update would wrongly
-    // return 503/400/422. That happens when it hits an operator-raised gate, or a
-    // schema/validator tightened since the original delivery.
+    // INVARIANT: keyed committed-replay short-circuit. A retry of an already-committed keyed
+    // update-with-start must replay to its cached admission BEFORE any fresh-start-only rejection.
+    // Those rejections are the start_input schema gate, the update-arg schema gate + update
+    // validator further down, AND the admission gate below. The signal-with-start route does the
+    // same: its probe also precedes the found-shard scan and the admission gate. So does the
+    // invariant: a committed replay precedes ALL fresh-start-only rejections, INCLUDING a raised
+    // admission gate. Otherwise a retry that admits no new update would wrongly return 503/400/422.
+    // That happens when it hits an operator-raised gate, or a schema/validator tightened since the
+    // original delivery.
     //
-    // Keyed-only. A miss (`None`) falls through to the untouched authoritative
-    // in-lock path (`update_with_start_workflow_execution_with_metrics`). That path
-    // reserves the exactly-once update and remains the source of truth. On a hit
-    // the outcome flows through the existing `Ok` arm, which polls for the cached
-    // update result and writes the SUCCEEDED audit. So a committed replay gets the
-    // SAME behavior as a fresh admission. Mirrors #808 (plain start) and #1092
-    // (plain signal route).
+    // Keyed-only. A miss (`None`) falls through to the untouched authoritative in-lock path
+    // (`update_with_start_workflow_execution_with_metrics`). That path reserves the exactly-once
+    // update and remains the source of truth. On a hit the outcome flows through the existing `Ok`
+    // arm, which polls for the cached update result and writes the SUCCEEDED audit. So a committed
+    // replay gets the SAME behavior as a fresh admission. Mirrors the plain start and the plain
+    // signal route.
     let probe_outcome = if request.idempotency_key.is_some() {
         // `Err(resp)` is an inconclusive shard error. Fail closed (503) rather than
         // risk a spurious fresh-start rejection of a committed replay. `Ok(outcome)`
@@ -224,12 +218,10 @@ pub(super) async fn update_with_start_workflow(
         None
     };
 
-    // This check is fresh-start-only (issue #1353). It is gated the same
-    // way the admission-gate and #373 schema checks below are: skipped on
-    // a committed-replay hit. A keyed update-with-start that (pre-#1353)
-    // committed under an empty workflow_id can still be retried. Such a
-    // retry must replay its cached admission, not a `400` that contradicts
-    // its own prior success.
+    // This check is fresh-start-only. It is gated the same way the admission-gate and schema checks
+    // below are: skipped on a committed-replay hit. A keyed update-with-start that (pre-) committed
+    // under an empty workflow_id can still be retried. Such a retry must replay its cached
+    // admission, not a `400` that contradicts its own prior success.
     if probe_outcome.is_none()
         && let Err(resp) = reject_empty_workflow_id(Some(workflow_id.as_str()))
     {
@@ -254,9 +246,9 @@ pub(super) async fn update_with_start_workflow(
         return resp;
     }
 
-    // Debounce admission is owned by POST /workflows/{name}/start. The core
-    // primitive rejects only a *fresh start* under its lock. So an attach /
-    // idempotent update-with-start to a live run still succeeds (issue #499).
+    // Debounce admission is owned by POST /workflows/{name}/start. The core primitive rejects only
+    // a *fresh start* under its lock. So an attach / idempotent update-with-start to a live run
+    // still succeeds.
     let reject_fresh_if_debounced =
         workflow_has_resolving_debounce(&runtime.registry, &workflow_name, &start_input);
 
@@ -278,21 +270,18 @@ pub(super) async fn update_with_start_workflow(
 
     // Resolve the `(shard, conn, exec_id)` the rest of the handler consumes.
     //
-    // On a committed-replay HIT (`probe_outcome.is_some()`) there is NO fresh-start
-    // work, so a committed replay needs no fresh-start routing. Audit and polling
-    // run on the hit execution's OWN shard, resolvable O(1) from `outcome.exec_id`.
-    // Acquire ONLY that shard's connection. SKIP the multi-shard scan, the
-    // admission gate, and `pick_for_new_workflow` entirely. Otherwise a fresh-shard
-    // partial outage could still return 503 on a dedupe hit that does no fresh
-    // work. Such an outage is a shard-scan `Err`, or `pick_for_new_workflow`
-    // selecting an unavailable shard (multi-shard partial outage / terminal-prior
-    // case). That would undo the earlier admission-gate hoist. It would break the #808
-    // invariant: no fresh-start-only infrastructure ever rejects a committed replay.
+    // On a committed-replay HIT (`probe_outcome.is_some()`) there is NO fresh-start work, so a
+    // committed replay needs no fresh-start routing. Audit and polling run on the hit execution's
+    // OWN shard, resolvable O(1) from `outcome.exec_id`. Acquire ONLY that shard's connection. SKIP
+    // the multi-shard scan, the admission gate, and `pick_for_new_workflow` entirely. Otherwise a
+    // fresh-shard partial outage could still return 503 on a dedupe hit that does no fresh work.
+    // Such an outage is a shard-scan `Err`, or `pick_for_new_workflow` selecting an unavailable
+    // shard (multi-shard partial outage / terminal-prior case). That would break the invariant: no
+    // fresh-start-only infrastructure ever rejects a committed replay.
     //
-    // On a MISS the full fresh-start routing runs exactly as before
-    // (byte-identical). It finds any existing non-terminal execution for
-    // (workflow_name, workflow_id) to determine the target shard and exec_id. Else
-    // it uses `pick_for_new_workflow`.
+    // On a MISS the full fresh-start routing runs. It finds any existing non-terminal execution for
+    // (workflow_name, workflow_id) to determine the target shard and exec_id. Else it uses
+    // `pick_for_new_workflow`.
     let (shard, mut conn, exec_id) = if let Some(outcome) = probe_outcome.as_ref() {
         let hit_exec_id = outcome.exec_id;
         let conn = match db_conn_for_execution(&api_state, hit_exec_id).await {
@@ -301,8 +290,8 @@ pub(super) async fn update_with_start_workflow(
         };
         (hit_exec_id.shard(), conn, hit_exec_id)
     } else {
-        // The shard a fresh start would land on (issue #1317 review) — see the
-        // matching comment in the signal-with-start handler.
+        // The shard a fresh start would land on — see the matching comment in the signal-with-start
+        // handler.
         let canonical_shard = runtime
             .router
             .pick_for_new_workflow(&workflow_name, &workflow_id);
@@ -319,11 +308,9 @@ pub(super) async fn update_with_start_workflow(
                 .filter(
                     harvest_workflow_executions::state.ne_all(["CONTINUED_AS_NEW", "TERMINATED"]),
                 )
-                // An observed-terminal `MIGRATED` seal no longer occupies
-                // this key (issue #1317) — see the matching scan in the
-                // signal-with-start handler. Exclude it here too, or a sole
-                // reconciled seal refuses a request that would actually
-                // succeed as a fresh start.
+                // An observed-terminal `MIGRATED` seal no longer occupies this key — see the
+                // matching scan in the signal-with-start handler. Exclude it here too, or a sole
+                // reconciled seal refuses a request that would actually succeed as a fresh start.
                 .filter(harvest_workflow_executions::migrated_run_terminal_at.is_null())
                 .select((
                     harvest_workflow_executions::id,
@@ -343,9 +330,8 @@ pub(super) async fn update_with_start_workflow(
                 }
             };
             if let Some((existing_uuid, existing_state)) = hit {
-                // A rebalanced seal is not the run (issue #964) — see the
-                // matching scan in the signal-with-start handler. Skip it and
-                // keep looking for the live copy.
+                // A rebalanced seal is not the run — see the matching scan in the signal-with-start
+                // handler. Skip it and keep looking for the live copy.
                 if matches!(existing_state.as_str(), "MIGRATED" | "MIGRATING") {
                     seal_only = Some(candidate_shard);
                     continue;
@@ -374,18 +360,13 @@ pub(super) async fn update_with_start_workflow(
                     found_shard = Some((candidate_shard, shard_conn, exec_id));
                     break;
                 }
-                // A dead, non-live prior (COMPLETED/FAILED/CANCELLED/TIMED_OUT) —
-                // see the matching check in the signal-with-start handler.
-                // Drop this connection and keep scanning, rather than
-                // holding it as a fallback (issue #1317 review). A
-                // `canonical_dead`-style hold would starve a later shard
-                // aliased to the same size-one pool. A live row found later
-                // still wins. The fallback below reacquires
-                // `canonical_shard` fresh, including for a
-                // FAILED/CANCELLED/TIMED_OUT row that stays resettable.
-                // See the matching comment in the signal-with-start handler
-                // (issue #1317 review, P1 follow-up and its own follow-up)
-                // for why that tradeoff is deliberate.
+                // A dead, non-live prior (COMPLETED/FAILED/CANCELLED/TIMED_OUT) — see the matching
+                // check in the signal-with-start handler. Drop this connection and keep scanning,
+                // rather than holding it as a fallback. A `canonical_dead`-style hold would starve
+                // a later shard aliased to the same size-one pool. A live row found later still
+                // wins. The fallback below reacquires `canonical_shard` fresh, including for a
+                // FAILED/CANCELLED/TIMED_OUT row that stays resettable. The matching comment in the
+                // signal-with-start handler explains why that tradeoff is deliberate.
             }
         }
 
@@ -416,9 +397,9 @@ pub(super) async fn update_with_start_workflow(
         }
     };
 
-    // issue #377: admission gate. It is skipped on a committed-replay hit
+    // Admission gate. It is skipped on a committed-replay hit
     // (`probe_outcome.is_some()`), because a retry admits no new update. Per the
-    // #808 invariant, a committed replay must return its cached admission even
+    // invariant, a committed replay must return its cached admission even
     // while an operator has raised a gate, not a spurious 503. The fresh-start-only
     // validation gates below follow the same rule. On a miss the gate runs
     // unconditionally for genuinely-fresh work. The rationale matches
@@ -472,8 +453,7 @@ pub(super) async fn update_with_start_workflow(
         }
     }
 
-    // issue #373: start_input schema validation (fresh-start-only; skipped on a
-    // committed-replay hit).
+    // Start_input schema validation (fresh-start-only; skipped on a committed-replay hit).
     if probe_outcome.is_none()
         && let Some(info) = runtime.registry.workflows.get(&workflow_name)
         && let Err(violations) = info.validate_input(&start_input)
@@ -542,7 +522,7 @@ pub(super) async fn update_with_start_workflow(
                 )
             },
         );
-    // Issues #2387 and #2406: an operator override wins over the declared value.
+    // An operator override wins over the declared value.
     let (info_execution_timeout, info_sla) =
         runtime
             .registry
@@ -552,11 +532,10 @@ pub(super) async fn update_with_start_workflow(
     let uws_workflow_retry_policy =
         info_retry_policy_uws.and_then(|p| serde_json::to_value(&p).ok());
 
-    // Resolve the registered update handler once. Both the #610 schema-400 check
-    // and the #684 validator-422 check reuse it. This mirrors the plain
-    // `admit_update` route, so the two entry points stay consistent. Skipped
-    // entirely on a committed-replay hit (`probe_outcome.is_some()`): both gates
-    // are fresh-start-only, and a retry admits no new update.
+    // Resolve the registered update handler once. Both the schema-400 check and the validator-422
+    // check reuse it. This mirrors the plain `admit_update` route, so the two entry points stay
+    // consistent. Skipped entirely on a committed-replay hit (`probe_outcome.is_some()`): both
+    // gates are fresh-start-only, and a retry admits no new update.
     if probe_outcome.is_none()
         && let Some(update_info) = runtime
             .registry
@@ -564,14 +543,11 @@ pub(super) async fn update_with_start_workflow(
             .iter()
             .find(|h| h.workflow == workflow_name && h.name == request.update_name)
     {
-        // issue #610: structural schema validation of the update argument
-        // against the handler's published `arg_schema` (if any). It runs *before*
-        // the semantic validator below. So a malformed payload gets a field-level
-        // 400 at the edge, rather than reaching the validator (422) or becoming
-        // durable history. A handler with no published schema validates Ok (today's
-        // behavior, unchanged). Closes the bypass where `update-with-start` durably
-        // admitted an unvalidated payload while the plain `admit_update` route
-        // already gated it.
+        // Structural schema validation of the update argument against the handler's published
+        // `arg_schema` (if any). It runs *before* the semantic validator below. So a malformed
+        // payload gets a field-level 400 at the edge, rather than reaching the validator (422) or
+        // becoming durable history. A handler with no published schema validates Ok. The plain
+        // `admit_update` route gates the same way.
         if let Err(violations) = update_info.validate_arg(&update_args) {
             let ar = NewAuditRecord {
                 actor: &actor,
@@ -590,7 +566,7 @@ pub(super) async fn update_with_start_workflow(
             return schema_validation_response("update payload validation failed", violations);
         }
 
-        // Issue #684: a durable pre-admission validator rejection.
+        // A durable pre-admission validator rejection.
         if let Some(validator) = update_info.validator
             && let Err(reason) = (validator)(&update_args)
         {
@@ -643,8 +619,8 @@ pub(super) async fn update_with_start_workflow(
             autumn_harvest::time::from_std_bounded(d)
                 .unwrap_or(autumn_harvest::time::CHRONO_MAX_DURATION)
         }),
-        // Chain-scoped lifetime cap (issue #617): workflow-type default +
-        // fleet-wide ceiling-as-default, at parity with the per-run timeout.
+        // Chain-scoped lifetime cap: workflow-type default + fleet-wide ceiling-as-default, at
+        // parity with the per-run timeout.
         chain_execution_timeout: info_chain_execution_timeout
             .and_then(autumn_harvest::time::from_std_bounded),
         max_workflow_chain_timeout_ceiling: api_state.max_workflow_chain_timeout().map(|d| {
@@ -682,11 +658,10 @@ pub(super) async fn update_with_start_workflow(
                 &mut conn,
                 params,
                 Some(runtime.registry.telemetry().metrics.as_ref()),
-                // issue #618 (PR #1014): gate a FRESH create AUTHORITATIVELY under
-                // the primitive's lock (see the sibling comment on the
-                // signal-with-start route). Closes the residual pre-check→locked-
-                // create TOCTOU; a pre-check block short-circuits before this call,
-                // so no double-count.
+                // Gate a FRESH create AUTHORITATIVELY under the primitive's lock (see the sibling
+                // comment on the signal-with-start route). Closes the residual pre-check→locked-
+                // create TOCTOU; a pre-check block short-circuits before this call, so no
+                // double-count.
                 Some(autumn_harvest::admission_gate::GateMode::Check),
                 runtime.registry.payload_codecs(),
             )
@@ -772,13 +747,12 @@ pub(super) async fn update_with_start_workflow(
             )
                 .into_response()
         }
-        // A declared per-tenant resource quota rejected a genuine fresh admission
-        // (issue #946, AC4). Return a typed 429 naming the exhausted
-        // resource/key/limit/current, exactly like the arms of the plain start and
-        // signal-with-start routes. It is never raised for an attach, since the
-        // quota check runs only on the fresh-insert branch inside
-        // `start_or_load_workflow_execution_collect`. The primitive itself already
-        // counted it on `harvest.quota.rejected` (AC6).
+        // A declared per-tenant resource quota rejected a genuine fresh admission. Return a typed
+        // 429 naming the exhausted resource/key/limit/current, exactly like the arms of the plain
+        // start and signal-with-start routes. It is never raised for an attach, since the quota
+        // check runs only on the fresh-insert branch inside
+        // `start_or_load_workflow_execution_collect`. The primitive itself already counted it on
+        // `harvest.quota.rejected`.
         Err(HarvestError::QuotaExceeded {
             workflow_name,
             key,
@@ -912,12 +886,9 @@ pub(super) async fn update_with_start_workflow(
             )
             .await;
 
-            // Re-build response combining outcome + poll result.
             let mut base = UpdateWithStartResponse::from_outcome(&outcome);
-            // Extract result from the poll response body when completed.
             let poll_resp = poll_response.into_parts();
             if poll_resp.0.status == axum::http::StatusCode::OK {
-                // Decode the body to extract the output.
                 if let Ok(body_bytes) = axum::body::to_bytes(poll_resp.1, usize::MAX).await
                     && let Ok(val) = serde_json::from_slice::<Value>(&body_bytes)
                 {

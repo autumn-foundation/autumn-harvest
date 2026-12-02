@@ -13,17 +13,15 @@ use axum::{Extension, Json};
 
 /// `GET /workflows/{id}/timeline` — reconstruct a single execution's timeline.
 ///
-/// Purely read-only (issue #739): projects the recorded `harvest_events` history
-/// into ordered per-step durations (queue-wait vs execution split, slowest step,
-/// busy/wait rollup) via [`autumn_harvest::derive_timeline`]. No new events are
-/// appended and no state is recomputed. Shard routing is O(1) from the
-/// `ExecutionId`. An unknown execution returns a clear 404, including a classic
-/// DAG run, which is not on the standard execution path.
+/// Purely read-only: projects the recorded `harvest_events` history into ordered per-step durations
+/// (queue-wait vs execution split, slowest step, busy/wait rollup) via
+/// [`autumn_harvest::derive_timeline`]. No new events are appended and no state is recomputed.
+/// Shard routing is O(1) from the `ExecutionId`. An unknown execution returns a clear 404,
+/// including a classic DAG run, which is not on the standard execution path.
 ///
-/// The timeline surfaces only durations, names, ids, and outcomes. It never
-/// carries an `input`/`output`/`payload`/`error`/`value` field. So read-path
-/// payload decoding (issue #608) is a no-op here and is deliberately skipped
-/// (no `read_path_decoder`, no `audit_decoded_read`).
+/// The timeline surfaces only durations, names, ids, and outcomes. It never carries an
+/// `input`/`output`/`payload`/`error`/`value` field. So read-path payload decoding is a no-op here
+/// and is deliberately skipped (no `read_path_decoder`, no `audit_decoded_read`).
 pub(super) async fn get_workflow_timeline(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,
@@ -61,8 +59,6 @@ pub(super) async fn get_workflow_timeline(
     Ok(Json(timeline))
 }
 
-// ── Durable per-execution workflow logs (issue #790) ──────────────────────
-
 const DEFAULT_WORKFLOW_LOG_PAGE: i64 = 200;
 const MAX_WORKFLOW_LOG_PAGE: i64 = 1000;
 
@@ -77,8 +73,7 @@ pub struct WorkflowLogLineResponse {
     pub message: String,
     /// Wall-clock instant the line was persisted.
     pub occurred_at: jiff::Timestamp,
-    /// `true` for the synthetic per-execution cap marker (issue #790, AC4).
-    /// Omitted for ordinary lines.
+    /// `true` for the synthetic per-execution cap marker. Omitted for ordinary lines.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncation_marker: bool,
 }
@@ -94,9 +89,8 @@ pub struct WorkflowLogsResponse {
     pub next_cursor: Option<i64>,
     /// Total persisted line count for this execution, unaffected by filters.
     pub total_lines: i64,
-    /// `true` when this execution hit its per-execution cap and later lines
-    /// were dropped (issue #790, AC4). Independent of the current page's
-    /// filters, so a `?level=error` page still reports it.
+    /// `true` when this execution hit its per-execution cap and later lines were dropped.
+    /// Independent of the current page's filters, so a `?level=error` page still reports it.
     pub truncated: bool,
 }
 
@@ -176,10 +170,9 @@ pub fn parse_workflow_logs_query(
 
 /// `GET /workflows/{id}/logs` — durable per-execution author log lines.
 ///
-/// Read-only projection of `harvest_workflow_logs` (issue #790). Lines are
-/// returned in **emission order** (`seq`, the deterministic logical-position
-/// key), never `occurred_at` — which is wall clock and can be non-monotonic
-/// across workers.
+/// Read-only projection of `harvest_workflow_logs`. Lines are returned in **emission order**
+/// (`seq`, the deterministic logical-position key), never `occurred_at` — which is wall clock and
+/// can be non-monotonic across workers.
 ///
 /// Admin-gated, matching the sibling per-execution diagnostic reads
 /// (`/awaitables`, the eligibility endpoints). A log message is free-form
@@ -191,8 +184,8 @@ pub fn parse_workflow_logs_query(
 /// mis-routed read would be indistinguishable from "this run has no logs".
 /// Failing closed with a 503 keeps the answer honest.
 ///
-/// Logs are observational only (AC7): they are not part of the event history,
-/// carry no determinism guarantee, and are never read back into workflow logic.
+/// Logs are observational only: they are not part of the event history, carry no determinism
+/// guarantee, and are never read back into workflow logic.
 pub(super) async fn get_workflow_logs(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,

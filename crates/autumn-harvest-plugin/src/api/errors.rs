@@ -4,7 +4,7 @@ use autumn_harvest::error::HarvestError;
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 
-/// Flat JSON body for a `HarvestError::QuotaExceeded` 429 response (issue #946, AC4).
+/// Flat JSON body for a `HarvestError::QuotaExceeded` 429 response.
 ///
 /// The bespoke route arms (`start_workflow`, `signal_with_start_workflow`,
 /// `update_with_start_workflow`) build their own `(StatusCode, Json<..>)`
@@ -50,8 +50,8 @@ pub fn map_error(error: HarvestError) -> AutumnError {
             "query '{query_name}' timed out after {timeout_ms}ms"
         ))
         .with_status(axum::http::StatusCode::REQUEST_TIMEOUT),
-        // The execution row exists, but retention, reset or erasure made its
-        // history unqueryable. A fully deleted row is a 404 instead. Issue #612.
+        // The execution row exists, but retention, reset or erasure made its history unqueryable. A
+        // fully deleted row is a 404 instead.
         HarvestError::HistoryUnavailable { reason, .. } => {
             AutumnError::bad_request_msg(format!("history unavailable: {reason}"))
                 .with_status(axum::http::StatusCode::GONE)
@@ -64,8 +64,7 @@ pub fn map_error(error: HarvestError) -> AutumnError {
         | HarvestError::WorkflowFailed {
             reason: message, ..
         } => AutumnError::bad_request_msg(message),
-        // Preserves each variant's pre-#1445 status: both used to be a plain
-        // `Config`, which this same arm maps to 400.
+        // Both map to 400, the status of a plain `Config` error.
         error @ (HarvestError::RetryChainMaxDepthExceeded { .. }
         | HarvestError::InvalidParentClosePolicy { .. }) => {
             AutumnError::bad_request_msg(error.to_string())
@@ -73,8 +72,8 @@ pub fn map_error(error: HarvestError) -> AutumnError {
         HarvestError::UpdateRejected { reason } => {
             AutumnError::bad_request_msg(reason).with_status(axum::http::StatusCode::CONFLICT)
         }
-        // An update (or other mutation) was submitted against a paused
-        // execution (issue #383): reject with 409 Conflict.
+        // An update (or other mutation) was submitted against a paused execution: reject with 409
+        // Conflict.
         HarvestError::WorkflowPaused(exec_id) => {
             AutumnError::bad_request_msg(format!("workflow paused: {exec_id}"))
                 .with_status(axum::http::StatusCode::CONFLICT)
@@ -96,18 +95,16 @@ pub fn map_error(error: HarvestError) -> AutumnError {
         } => AutumnError::bad_request_msg(format!(
             "workflow execution already exists: {existing_exec_id} (state: {existing_state})"
         )),
-        // Issue #1977: the message names the key the caller sent, never a run.
+        // The message names the key the caller sent, never a run.
         e @ HarvestError::TenantConflict { .. } => AutumnError::bad_request_msg(e.to_string())
             .with_status(axum::http::StatusCode::CONFLICT),
-        // Fallback for a per-tenant quota rejection (issue #946) from a route
-        // with no bespoke 429 arm, such as the manual schedule-trigger route.
-        // AC4 requires a typed 429 that names the exhausted resource in
-        // structured fields, never the generic `other => 503` catch-all.
-        // `AutumnError` always serializes as an RFC 7807 Problem Details
-        // envelope, so the flat `quota_exceeded_body` shape is not available
-        // here. Emitting it would widen the `map_error` signature across about
-        // 100 call sites. So this uses the framework idiom for field-keyed error
-        // data: the `errors: [{field, messages}]` extension of
+        // Fallback for a per-tenant quota rejection from a route with no bespoke 429 arm, such as
+        // the manual schedule-trigger route. The answer is a typed 429 that names the exhausted
+        // resource in structured fields, never the generic `other => 503` catch-all. `AutumnError`
+        // always serializes as an RFC 7807 Problem Details envelope, so the flat
+        // `quota_exceeded_body` shape is not available here. Emitting it would widen the
+        // `map_error` signature across about 100 call sites. So this uses the framework idiom for
+        // field-keyed error data: the `errors: [{field, messages}]` extension of
         // `AutumnError::validation`, with the status changed from 422 to 429.
         HarvestError::QuotaExceeded {
             workflow_name,
@@ -124,20 +121,18 @@ pub fn map_error(error: HarvestError) -> AutumnError {
             details.insert("current".to_string(), vec![current.to_string()]);
             AutumnError::validation(details).with_status(axum::http::StatusCode::TOO_MANY_REQUESTS)
         }
-        // A route with no `start_error_response` arm still answers 429 for a
-        // shed start (issue #1794). It has no `Retry-After` header.
+        // A route with no `start_error_response` arm still answers 429 for a shed start. It has no
+        // `Retry-After` header.
         error @ HarvestError::LoadShed { .. } => AutumnError::bad_request_msg(error.to_string())
             .with_status(axum::http::StatusCode::TOO_MANY_REQUESTS),
         HarvestError::Database(message) => AutumnError::service_unavailable_msg(message),
-        // `OutsideShardFence`: the run moved after the authorizer hook
-        // checked it (issue #1803). Nothing was read or written on the new
-        // shard. The body is the retry hint only. The policy's reason never
-        // reaches the caller, and a `403` here would leak that a shard is
-        // denied.
+        // `OutsideShardFence`: the run moved after the authorizer hook checked it. Nothing was read
+        // or written on the new shard. The body is the retry hint only. The policy's reason never
+        // reaches the caller, and a `403` here would leak that a shard is denied.
         //
-        // `ShardFenced`: this node lost write authority to another region
-        // (issue #1823). Nothing was written. A retry on this node fails the
-        // same way until the node restarts against the authoritative region.
+        // `ShardFenced`: this node lost write authority to another region. Nothing was written. A
+        // retry on this node fails the same way until the node restarts against the authoritative
+        // region.
         error @ (HarvestError::OutsideShardFence { .. } | HarvestError::ShardFenced { .. }) => {
             AutumnError::service_unavailable_msg(error.to_string())
         }

@@ -26,17 +26,16 @@ pub async fn load_execution(
         .ok_or_else(|| HarvestError::NotFound(format!("workflow execution {exec_id}")))
 }
 
-/// A handler's connection (issue #1823). Under [`run_dr_fenced`], a lost
-/// guard ends its backend, so a statement it sent cannot commit after a bump.
+/// A handler's connection. Under [`run_dr_fenced`], a lost guard ends its backend, so a statement
+/// it sent cannot commit after a bump.
 pub type PoolConn = autumn_harvest::replication::FencedConn;
 
 fn map_pool_error(error: &impl ToString) -> AutumnError {
     AutumnError::service_unavailable_msg(error.to_string())
 }
 
-/// Check out a connection for a handler (issue #1823). Under
-/// [`run_dr_fenced`], the wait stays below a bump's lock timeout, and a
-/// failed checkout drops the request's fence guards. See
+/// Check out a connection for a handler. Under [`run_dr_fenced`], the wait stays below a bump's
+/// lock timeout, and a failed checkout drops the request's fence guards. See
 /// [`autumn_harvest::replication::fenced_checkout`].
 pub async fn acquire_conn(pool: &DbPool) -> Result<PoolConn, AutumnError> {
     autumn_harvest::replication::fenced_checkout(pool)
@@ -46,17 +45,15 @@ pub async fn acquire_conn(pool: &DbPool) -> Result<PoolConn, AutumnError> {
 
 /// Resolve a connection to the shard that currently hosts `exec_id`.
 ///
-/// Routes through `shard_rebalance::conn_for_execution_forwarded` (issue #964).
-/// So an execution an operator rebalanced onto another shard is still found by
-/// the `ExecutionId` a caller captured before the move. The identity contract
-/// that makes shard rebalancing safe is *"any id captured before the migration
-/// continues to resolve after it"*. The ~40 single-execution management routes
-/// reach it through this chokepoint.
+/// Routes through `shard_rebalance::conn_for_execution_forwarded`. So an execution an operator
+/// rebalanced onto another shard is still found by the `ExecutionId` a caller captured before the
+/// move. The identity contract that makes shard rebalancing safe is *"any id captured before the
+/// migration continues to resolve after it"*. The ~40 single-execution management routes reach it
+/// through this chokepoint.
 ///
-/// A single-shard deployment pays nothing. With one pool there is nowhere to
-/// migrate to, so the forwarding probe is skipped. This is then byte-for-byte
-/// the pre-#964 `pool_for_execution` checkout. A multi-shard deployment pays one
-/// primary-key lookup against a partial index that is empty until an operator
+/// A single-shard deployment pays nothing. With one pool there is nowhere to migrate to, so the
+/// forwarding probe is skipped, and this is the plain `pool_for_execution` checkout. A multi-shard
+/// deployment pays one primary-key lookup against a partial index that is empty until an operator
 /// rebalances.
 pub async fn db_conn_for_execution(
     api_state: &HarvestApiState,
@@ -68,8 +65,7 @@ pub async fn db_conn_for_execution(
         .map_err(|error| map_pool_error(&error))
 }
 
-/// [`db_conn_for_execution`], also returning the shard the connection was
-/// checked out from (issue #1317 review).
+/// [`db_conn_for_execution`], also returning the shard the connection was checked out from.
 ///
 /// A caller that needs both a connection AND the shard to attribute it to
 /// must use this. This is for audit logging on a path with no row already
@@ -90,14 +86,12 @@ pub async fn db_conn_for_execution_with_shard(
     .map_err(|error| map_pool_error(&error))
 }
 
-/// The shard `exec_id` currently lives on (issue #1317) — `None` on any
-/// resolution failure. This is for a caller with no row or live connection
-/// in hand to read `shard_id` off of directly. It is the only way to get
-/// the execution's actual residence, instead of its `ExecutionId`'s origin
-/// shard bits. Used for best-effort audit attribution (mirroring
-/// [`audit_decoded_read`]'s own fail-open shape). Also used, where
-/// establishing a LISTEN connection cannot wait for an existence check,
-/// for resolving which database to listen against.
+/// The shard `exec_id` currently lives on — `None` on any resolution failure. This is for a caller
+/// with no row or live connection in hand to read `shard_id` off of directly. It is the only way to
+/// get the execution's actual residence, instead of its `ExecutionId`'s origin shard bits. Used for
+/// best-effort audit attribution (mirroring [`audit_decoded_read`]'s own fail-open shape). Also
+/// used, where establishing a LISTEN connection cannot wait for an existence check, for resolving
+/// which database to listen against.
 pub async fn resolve_shard_best_effort(
     api_state: &HarvestApiState,
     exec_id: ExecutionId,
@@ -108,14 +102,13 @@ pub async fn resolve_shard_best_effort(
         .ok()
 }
 
-/// Whether `error` is the request's shard fence refusing a checkout
-/// (issue #1803). The match is on the variant, never on the message text.
+/// Whether `error` is the request's shard fence refusing a checkout. The match is on the variant,
+/// never on the message text.
 const fn left_shard_fence(error: &HarvestError) -> bool {
     matches!(error, HarvestError::OutsideShardFence { .. })
 }
 
-/// The outcome of a checkout an SSE producer makes on a run's live shard
-/// (issue #1803).
+/// The outcome of a checkout an SSE producer makes on a run's live shard.
 ///
 /// The producers run under the request's shard fence. A cutover after the
 /// stream opened moves the run to a shard the policy never saw. The fence
@@ -178,9 +171,8 @@ pub(super) async fn stream_live_shard(
     )
 }
 
-/// The final frame of a stream whose run left the request's shard fence
-/// (issue #1803). `retry` tells the client to reconnect. The reconnect is
-/// authorized against the live shard.
+/// The final frame of a stream whose run left the request's shard fence. `retry` tells the client
+/// to reconnect. The reconnect is authorized against the live shard.
 pub(super) fn shard_fence_error_event() -> axum::response::sse::Event {
     axum::response::sse::Event::default()
         .event("error")
@@ -198,7 +190,7 @@ pub(super) fn shard_fence_error_event() -> axum::response::sse::Event {
 /// silently queries the wrong database, finds nothing, and answers a confident
 /// `404` for a run that may exist on its own shard.
 ///
-/// This variant fails closed instead, mirroring the business-id resolver (#805):
+/// This variant fails closed instead, mirroring the business-id resolver:
 ///
 /// - `Err` → `503` when the owning shard is one this deployment claims but
 ///   cannot query, so existence is undetermined.
@@ -209,7 +201,7 @@ pub(super) fn shard_fence_error_event() -> axum::response::sse::Event {
 /// uses the same helper. So one request never calls a shard `unavailable` for
 /// descendants while implying "does not exist" for the root.
 ///
-/// Only `GET /workflows/{id}/tree` uses this today. The lenient
+/// Only `GET /workflows/{id}/tree` uses this. The lenient
 /// [`db_conn_for_execution`] stays for the ~40 other single-execution routes.
 /// Switching them all changes behaviour across the whole management API and
 /// belongs in its own slice.
@@ -219,10 +211,9 @@ pub async fn db_conn_for_execution_exact(
 ) -> Result<Option<PoolConn>, AutumnError> {
     let pool = api_state.storage_pool().map_err(map_error)?;
     if let Some(shard_pool) = pool.sharded_pool().exact_pool_for_execution(exec_id) {
-        // Issue #964: the origin shard is reachable, but the run may have been
-        // rebalanced off it. Follow the durable forwarding pointer, preserving
-        // this helper's exact/no-default contract. Without it, `/tree`, `/logs`
-        // and `PATCH /triage` read the sealed source instead of the live copy.
+        // The origin shard is reachable, but the run may have been rebalanced off it. Follow the
+        // durable forwarding pointer, preserving this helper's exact/no-default contract. Without
+        // it, `/tree`, `/logs` and `PATCH /triage` read the sealed source instead of the live copy.
         // Triage even WRITES it, and each reports success.
         let _ = shard_pool;
         return ::autumn_harvest::shard_rebalance::conn_for_execution_forwarded(
@@ -253,8 +244,7 @@ pub async fn db_conn_for_shard(
     acquire_conn(pool.pool_for(shard)).await
 }
 
-/// Acquire a connection for `shard` with **no** default-shard fallback
-/// (issue #697).
+/// Acquire a connection for `shard` with **no** default-shard fallback.
 ///
 /// [`db_conn_for_shard`] resolves through `pool_for`, which silently returns
 /// the default shard's pool when `shard` has no pool of its own. For an

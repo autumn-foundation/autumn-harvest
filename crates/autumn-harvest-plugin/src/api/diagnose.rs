@@ -32,7 +32,7 @@ use axum::{Extension, Json};
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::RunQueryDsl;
 
-// ── Per-execution stall diagnosis (issue #809) ────────────────────────────
+// ── Per-execution stall diagnosis ────────────────────────────
 
 /// The terminal outcome echoed for an already-finished execution.
 #[derive(Debug, serde::Serialize)]
@@ -66,9 +66,9 @@ pub struct WorkflowDiagnoseResponse {
     pub blocked_on: Option<autumn_harvest::stall_diagnosis::BlockedOn>,
     /// A one-sentence, human-readable rendering of the verdict.
     pub summary: String,
-    /// Age of the most recent recorded event, in seconds. Informational only —
-    /// `health` is never derived from it, so a long durable sleep is never
-    /// reported as a stall (AC4). `null` when the execution has no events.
+    /// Age of the most recent recorded event, in seconds. Informational only — `health` is never
+    /// derived from it, so a long durable sleep is never reported as a stall. `null` when the
+    /// execution has no events.
     pub last_event_age_seconds: Option<f64>,
     /// Timestamp of the most recent recorded event.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,9 +80,8 @@ pub struct WorkflowDiagnoseResponse {
     /// just the single highest-precedence one carried by `blocked_on`.
     ///
     /// Sourced verbatim from the eligibility explainer's own pure
-    /// [`task_intrinsic_impediment_reasons`] (issue #611), so the single-verdict
-    /// and multi-reason surfaces can never drift apart. Empty for every
-    /// non-activity verdict.
+    /// [`task_intrinsic_impediment_reasons`], so the single-verdict and multi-reason surfaces can
+    /// never drift apart. Empty for every non-activity verdict.
     pub contributing_reason_codes: Vec<String>,
     /// How the awaited-signal set was derived: `"replayed"`, `"history_only"`,
     /// or `"not_consulted"`. The last means a higher-precedence category
@@ -127,14 +126,11 @@ type WorkflowTaskRow = (
     Option<serde_json::Value>, // required_capabilities
     Option<uuid::Uuid>,        // session_id
     Option<String>,            // sticky_worker_id
-    // `harvest_task_queue.created_at` is `Nullable<Timestamptz>` (issue
-    // #501: pre-upgrade rows have none). This stays `Option` for that
-    // reason, even though every row this endpoint's own writes produce
-    // sets it.
+    // `harvest_task_queue.created_at` is `Nullable<Timestamptz>`, because pre-upgrade rows have
+    // none. This stays `Option` for that reason, even though every current write sets it.
     Option<SqlTimestamp>, // created_at
-    // Issue #1402: the timer-provenance marker `is_the_missed_timer_wake`
-    // checks. `scheduled_at` alone can stop proving ownership: a
-    // queue-pause resume credit, an orphan reclaim, or a capability-miss
+    // The timer-provenance marker `is_the_missed_timer_wake` checks. `scheduled_at` alone can stop
+    // proving ownership: a queue-pause resume credit, an orphan reclaim, or a capability-miss
     // release can each drift it.
     Option<SqlTimestamp>, // timer_fires_at
 );
@@ -156,13 +152,13 @@ struct DiagnoseTask {
     concurrency_key: Option<String>,
     concurrency_cap: Option<i32>,
     task_type: String,
-    /// Build routing (issue #171/#604) -- part of the claim predicate, so part
-    /// of whether any live worker can actually claim this row.
+    /// Build routing -- part of the claim predicate, so part of whether any live worker can
+    /// actually claim this row.
     required_build_id: Option<String>,
-    /// Capability requirements (issue #804) -- likewise claim-time enforced.
+    /// Capability requirements -- likewise claim-time enforced.
     required_capabilities: Option<serde_json::Value>,
-    /// Worker session membership (issue #606). A session member is claimable
-    /// ONLY by `sticky_worker_id`, and that pin never expires.
+    /// Worker session membership. A session member is claimable ONLY by `sticky_worker_id`, and
+    /// that pin never expires.
     session_id: Option<uuid::Uuid>,
     /// The pinned host recorded on the row.
     sticky_worker_id: Option<String>,
@@ -179,16 +175,16 @@ struct DiagnoseTask {
 #[derive(Default, Clone, Copy)]
 pub(super) struct TaskClaimRequirements<'a> {
     pub(super) queue_name: &'a str,
-    /// Build routing (issue #171/#604).
+    /// Build routing.
     pub(super) required_build_id: Option<&'a str>,
-    /// Capability requirements (issue #804).
+    /// Capability requirements.
     pub(super) required_capabilities: Option<&'a serde_json::Value>,
     /// `true` when `required_capabilities` came from **this process's** registry
     /// rather than the row's own snapshot, so it describes only workers running
     /// this build. See [`registry_fallback_binds`].
     pub(super) capabilities_from_registry_fallback: bool,
-    /// Worker sessions (issue #606): the row belongs to a session, so it is
-    /// claimable ONLY by the host in `sticky_worker_id`, with no expiry.
+    /// Worker sessions: the row belongs to a session, so it is claimable ONLY by the host in
+    /// `sticky_worker_id`, with no expiry.
     pub(super) is_session_member: bool,
     /// The recorded pinned host. Load-bearing here only for a session member;
     /// an ordinary sticky lease is deliberately not modelled (see below).
@@ -213,9 +209,9 @@ impl TaskClaimRequirements<'_> {
 /// worker to `Draining` BEFORE awaiting `drain_in_flight`. So an activity on a
 /// gracefully-shutting-down worker is still legitimately progressing.
 ///
-/// This therefore reuses the canonical #774 predicate verbatim (which admits
-/// `Active` OR `Draining`), deliberately NOT the Active-only
-/// [`worker_can_claim_now`] that answers claim eligibility for PENDING rows.
+/// This therefore reuses the canonical predicate verbatim (which admits `Active` OR `Draining`),
+/// deliberately NOT the Active-only [`worker_can_claim_now`] that answers claim eligibility for
+/// PENDING rows.
 ///
 /// Returns `None` when the row records no claimant, so the classifier can fall
 /// back to queue coverage rather than infer a stall from missing data.
@@ -234,19 +230,16 @@ fn claimant_is_live(
 
 /// Can this worker claim a NEW task right now?
 ///
-/// Deliberately stricter than [`crate::queue_coverage::worker_covers_queue`].
-/// That predicate (issue #774) counts `Active` **or** `Draining`. It is the
-/// right answer to the deploy-oriented "is anything still attached to this
-/// queue?". It is the wrong answer to "can anything claim this row?".
-/// `Worker::run` leaves `run_poll_loop` **before** it transitions to
-/// `Draining`, and then only waits for in-flight work. So a draining worker
-/// claims no new task for the whole drain window. A long drain would
-/// otherwise read as healthy progress on a queue nothing can pick up.
+/// Deliberately stricter than [`crate::queue_coverage::worker_covers_queue`]. That predicate counts
+/// `Active` **or** `Draining`. It is the right answer to the deploy-oriented "is anything still
+/// attached to this queue?". It is the wrong answer to "can anything claim this row?".
+/// `Worker::run` leaves `run_poll_loop` **before** it transitions to `Draining`, and then only
+/// waits for in-flight work. So a draining worker claims no new task for the whole drain window. A
+/// long drain would otherwise read as healthy progress on a queue nothing can pick up.
 ///
-/// Queue/shard coverage itself still goes through the canonical #774
-/// predicate. So this surface and `GET /admin/queue-coverage` can never
-/// disagree about what a worker is attached to. Only the liveness half is
-/// narrowed.
+/// Queue/shard coverage itself still goes through the canonical predicate. So this surface and `GET
+/// /admin/queue-coverage` can never disagree about what a worker is attached to. Only the liveness
+/// half is narrowed.
 fn worker_can_claim_now(worker: &WorkerRow, queue_name: &str, shard_id: i32) -> bool {
     crate::queue_coverage::worker_covers_queue(worker, queue_name, shard_id)
         && worker.worker.status == autumn_harvest::workers::WorkerStatus::Active.as_str()
@@ -262,18 +255,16 @@ fn worker_can_claim_now(worker: &WorkerRow, queue_name: &str, shard_id: i32) -> 
 /// row was enqueued. A snapshotted requirement is enforced **row-side**, so
 /// it applies to every worker regardless of build.
 ///
-/// When the snapshot is **absent** the gate is NOT skipped. `claim_task`
-/// rejects any worker whose `ineligible_activities` list contains this row's
-/// `activity_name`. That list is computed **on each worker**, from **that
-/// worker's own** registry (`Worker::new`). Reading an absent snapshot as "no
-/// requirements" would report `healthy_in_progress` for a task no live worker
-/// can claim (issue #809). But the local registry describes only the build of
-/// *this* process. So the fallback is per-worker evidence, and callers must
-/// consult [`registry_fallback_binds`] before rejecting anyone on it.
+/// When the snapshot is **absent** the gate is NOT skipped. `claim_task` rejects any worker whose
+/// `ineligible_activities` list contains this row's `activity_name`. That list is computed **on
+/// each worker**, from **that worker's own** registry (`Worker::new`). Reading an absent snapshot
+/// as "no requirements" would report `healthy_in_progress` for a task no live worker can claim. But
+/// the local registry describes only the build of *this* process. So the fallback is per-worker
+/// evidence, and callers must consult [`registry_fallback_binds`] before rejecting anyone on it.
 ///
-/// Mirrors `queue::apply_activity_requirements` (the shard-health coverage
-/// backfill) and the eligibility explainer's own resolution (issue #611), so
-/// all three surfaces answer the capability question identically.
+/// Mirrors `queue::apply_activity_requirements` (the shard-health coverage backfill) and the
+/// eligibility explainer's own resolution, so all three surfaces answer the capability question
+/// identically.
 pub(super) fn resolve_required_capabilities<'a>(
     row_capabilities: Option<&'a serde_json::Value>,
     activity_name: Option<&str>,
@@ -310,8 +301,7 @@ pub(super) struct ResolvedCapabilities<'a> {
 /// differ by build during a rolling deployment. An old-build worker whose
 /// handler declares nothing has an empty ineligible list and IS admitted. That
 /// holds even when this replica's newer handler demands a label that worker
-/// lacks.
-/// Rejecting it on the local requirement would produce a false
+/// lacks. Rejecting it on the local requirement would produce a false
 /// `activity_no_worker` -- the flagship stall verdict, and the worst error a
 /// triage tool can make.
 ///
@@ -320,10 +310,9 @@ pub(super) struct ResolvedCapabilities<'a> {
 /// are deliberate:
 ///
 /// - A deployment that configures **no** build ids has `""` everywhere. Build
-///   routing is opt-in (issue #171) and off by default. So every worker
-///   compares equal and the fallback binds exactly as it did before. Such a
-///   deployment has no build signal at all, which is a pre-existing consequence
-///   of not configuring one.
+///   routing is opt-in and off by default. So every worker compares equal and
+///   the fallback always binds. Such a deployment has no build signal at all,
+///   which is a consequence of not configuring one.
 /// - The local build can be **unknown**: an API-only replica, or a co-located
 ///   worker that has not registered its row yet. It then resolves to `""`. So
 ///   the fallback binds for workers that also advertise no build (the
@@ -331,10 +320,9 @@ pub(super) struct ResolvedCapabilities<'a> {
 ///   deployment that advertises builds therefore never has an unidentified
 ///   replica reject a worker on a requirement it cannot attribute.
 ///
-/// The residual: a rolling deploy in a deployment with **no** build ids is
-/// invisible here. So the false positive this guards against can still occur
-/// there. Configuring `WorkerConfig::build_id` (issue #171) is what makes a
-/// build skew observable at all.
+/// The residual: a rolling deploy in a deployment with **no** build ids is invisible here. So the
+/// false positive this guards against can still occur there. Configuring `WorkerConfig::build_id`
+/// is what makes a build skew observable at all.
 pub(super) fn registry_fallback_binds(worker_build_id: &str, local_build_id: &str) -> bool {
     worker_build_id == local_build_id
 }
@@ -378,17 +366,14 @@ pub(super) fn local_build_id_from_workers(
 ///
 /// # What is deliberately NOT modelled
 ///
-/// An **ordinary sticky lease** (issue #235). Its claim clause is
-/// `sticky_worker_id IS NULL OR sticky_worker_id = $1 OR sticky_until IS NULL
-/// OR sticky_until <= NOW()`. So it releases to the whole fleet the moment
-/// `sticky_until` passes. A dead owner makes the row unclaimable only until
-/// that instant. Reporting a self-healing, seconds-long condition as
-/// `activity_no_worker`/`stalled` would be a false positive on the flagship
-/// verdict. That is the worst outcome for a triage tool. So an unexpired lease
-/// is ignored and the transient over-optimism is accepted. A **session** pin
-/// has no such expiry, which is exactly why it IS modelled.
-/// `GET /admin/queues/{queue}/eligibility` (issue #611) remains the per-worker
-/// surface that reports `sticky_owned_by_other_worker`.
+/// An **ordinary sticky lease**. Its claim clause is `sticky_worker_id IS NULL OR sticky_worker_id
+/// = $1 OR sticky_until IS NULL OR sticky_until <= NOW()`. So it releases to the whole fleet the
+/// moment `sticky_until` passes. A dead owner makes the row unclaimable only until that instant.
+/// Reporting a self-healing, seconds-long condition as `activity_no_worker`/`stalled` would be a
+/// false positive on the flagship verdict. That is the worst outcome for a triage tool. So an
+/// unexpired lease is ignored and the transient over-optimism is accepted. A **session** pin has no
+/// such expiry, which is exactly why it IS modelled. `GET /admin/queues/{queue}/eligibility`
+/// remains the per-worker surface that reports `sticky_owned_by_other_worker`.
 ///
 /// Unparseable `required_capabilities` fall back to the other dimensions, not
 /// to a stall. So a value this endpoint cannot read can never fabricate a
@@ -486,32 +471,26 @@ pub(super) fn local_circuit_snapshot_is_authoritative(
 
 /// Is `local_build_id` shared by every worker in `eligible_ids`?
 ///
-/// This check reuses [`registry_fallback_binds`] from the capability-registry
-/// fallback. Like that fallback, the circuit-tracked-activity set is a
-/// compile-time `#[activity(circuit_breaker = ...)]` declaration. It is
-/// identical across every worker on the SAME build, but can differ on another.
-/// So a local registry fact about an activity (tracked or not) holds for every
-/// eligible worker only when none can run a different build.
+/// This check reuses [`registry_fallback_binds`] from the capability-registry fallback. Like that
+/// fallback, the circuit-tracked-activity set is a compile-time `#[activity(circuit_breaker =
+/// ...)]` declaration. It is identical across every worker on the SAME build, but can differ on
+/// another. So a local registry fact about an activity (tracked or not) holds for every eligible
+/// worker only when none can run a different build.
 ///
-/// `worker_build_ids` maps worker id -> advertised build id (issue #1190).
-/// The caller builds it ONCE from the same `workers` slice that
-/// [`eligible_worker_ids`] already scanned to produce `eligible_ids`. So a
-/// worker's build lookup here is an O(1) map hit. A second O(workers) linear
-/// scan per eligible id would make a wide fan-out with many eligible workers
-/// quadratic in fleet size.
+/// `worker_build_ids` maps worker id -> advertised build id. The caller builds it ONCE from the
+/// same `workers` slice that [`eligible_worker_ids`] already scanned to produce `eligible_ids`. So
+/// a worker's build lookup here is an O(1) map hit. A second O(workers) linear scan per eligible id
+/// would make a wide fan-out with many eligible workers quadratic in fleet size.
 ///
-/// Vacuously `true` for an empty `eligible_ids` (issue #1190). With no
-/// candidate worker, there is no OTHER build the local fact could disagree
-/// with. So the "every worker agrees" claim holds trivially. That is the
-/// standard reading of a universally-quantified statement over an empty set.
-/// This matters for a reason distinct from the headline verdict. There,
-/// `activity_no_worker` outranks the rate-limit verdicts regardless (issue
-/// #809). But `contributing_reason_codes` is a union of every impediment, not
-/// just the winner. A `rate_limit_exhausted` fact stays true even while no
-/// worker exists yet to be refused. The bucket is still what would refuse a
-/// worker the moment one appears. Returning `false` here would silently drop
-/// that fact from the union. The only cause would be a failed worker-liveness
-/// check unrelated to build agreement.
+/// Vacuously `true` for an empty `eligible_ids`. With no candidate worker, there is no OTHER build
+/// the local fact could disagree with. So the "every worker agrees" claim holds trivially. That is
+/// the standard reading of a universally-quantified statement over an empty set. This matters for a
+/// reason distinct from the headline verdict. There, `activity_no_worker` outranks the rate-limit
+/// verdicts regardless. But `contributing_reason_codes` is a union of every impediment, not just
+/// the winner. A `rate_limit_exhausted` fact stays true even while no worker exists yet to be
+/// refused. The bucket is still what would refuse a worker the moment one appears. Returning
+/// `false` here would silently drop that fact from the union. The only cause would be a failed
+/// worker-liveness check unrelated to build agreement.
 pub(super) fn every_eligible_worker_is_on_the_local_build(
     eligible_ids: &[&str],
     worker_build_ids: &std::collections::HashMap<&str, &str>,
@@ -524,17 +503,14 @@ pub(super) fn every_eligible_worker_is_on_the_local_build(
     })
 }
 
-/// May `claim_task`'s rate-limit bucket be consulted as THE answer for this
-/// task (issue #1190)?
+/// May `claim_task`'s rate-limit bucket be consulted as THE answer for this task?
 ///
-/// A circuit-breaker-tracked activity enforces its rate limit at DISPATCH
-/// rather than at claim (issue #369). So `locally_tracked`, read from THIS
-/// process's own registry, decides whether the bucket is even a claim-time
-/// impediment. But that registry is in-process, exactly like the breaker
-/// phase itself ([`local_circuit_snapshot_is_authoritative`]). During a
-/// rolling deploy an eligible peer on a DIFFERENT build may declare the
-/// breaker differently. No cross-process registry settles which of them is
-/// right (`CircuitBreakerRegistry` has no table backing it).
+/// A circuit-breaker-tracked activity enforces its rate limit at DISPATCH rather than at claim. So
+/// `locally_tracked`, read from THIS process's own registry, decides whether the bucket is even a
+/// claim-time impediment. But that registry is in-process, exactly like the breaker phase itself
+/// ([`local_circuit_snapshot_is_authoritative`]). During a rolling deploy an eligible peer on a
+/// DIFFERENT build may declare the breaker differently. No cross-process registry settles which of
+/// them is right (`CircuitBreakerRegistry` has no table backing it).
 ///
 /// So the local tracked/untracked fact is trustworthy only when every
 /// eligible worker shares this replica's build
@@ -564,15 +540,14 @@ pub(super) fn rate_limit_gate_applies(
         )
 }
 
-/// Decode the one activity error this response actually surfaces (issue #608).
+/// Decode the one activity error this response actually surfaces.
 ///
-/// `PendingActivityFacts::last_error` is carried RAW on purpose. The classifier
-/// only needs the error's *presence*: it is the failure-evidence discriminator
-/// between `activity_retrying` and `activity_deferred`. At most one row's error
-/// ever reaches the caller, on the winning [`BlockedOn::ActivityRetrying`].
-/// Decoding every row up front would decrypt a losing row's error. It would
-/// also write a `payload.decode_read` audit record for data the caller never
-/// sees. That breaks the #608 "decode exactly what is surfaced" contract.
+/// `PendingActivityFacts::last_error` is carried RAW on purpose. The classifier only needs the
+/// error's *presence*: it is the failure-evidence discriminator between `activity_retrying` and
+/// `activity_deferred`. At most one row's error ever reaches the caller, on the winning
+/// [`BlockedOn::ActivityRetrying`]. Decoding every row up front would decrypt a losing row's error.
+/// It would also write a `payload.decode_read` audit record for data the caller never sees. That
+/// breaks the "decode exactly what is surfaced" contract.
 ///
 /// Returns the outcome to merge into the request's decode accumulator. A
 /// non-retrying verdict, an absent error, or an inactive decoder yields the
@@ -594,7 +569,7 @@ pub(super) fn decode_surfaced_activity_error(
     decode_error_field(codecs, error)
 }
 
-/// Builds the stall-diagnosis report for one execution (issue #809).
+/// Builds the stall-diagnosis report for one execution.
 ///
 /// Correlates, in a single shard-local read, the five signals an operator would
 /// otherwise gather from four separate endpoints:
@@ -623,25 +598,22 @@ pub(super) fn decode_surfaced_activity_error(
 ///
 /// ## Replay is consulted only when it can change the answer
 ///
-/// An awaited-but-unsent signal exists solely as a parked command inside the
-/// coroutine. No side table can see it, so observing one requires the #615
-/// replay drive. That drive is comparatively expensive, and an awaited signal
-/// ranks *below* pending activities, external handoffs and pending children in
-/// the category ladder. So the drive runs **only** when the database-observable
-/// categories could not decide the verdict. The run would then report
-/// `sleeping_timer` or `no_pending_work`, the two verdicts an awaited signal
-/// outranks. The final verdict is identical either way. The common triage
-/// path, a wedged pending activity, never pays for a replay.
+/// An awaited-but-unsent signal exists solely as a parked command inside the coroutine. No side
+/// table can see it, so observing one requires the replay drive. That drive is comparatively
+/// expensive, and an awaited signal ranks *below* pending activities, external handoffs and pending
+/// children in the category ladder. So the drive runs **only** when the database-observable
+/// categories could not decide the verdict. The run would then report `sleeping_timer` or
+/// `no_pending_work`, the two verdicts an awaited signal outranks. The final verdict is identical
+/// either way. The common triage path, a wedged pending activity, never pays for a replay.
 ///
 /// ## Payload-free
 ///
-/// Names, ids, timestamps, queue/bucket keys and the task row's own error text
-/// only. It never carries an activity input, signal payload or activity output.
-/// The one exception is the task row's `error` text surfaced as
-/// `ActivityRetrying.last_error`. It IS routed through read-path payload
-/// decoding (issue #608), exactly as `/stack` routes the same column for its
-/// own `last_failure`. Otherwise an admin would read plaintext there and a
-/// ciphertext envelope here for the same column of the same row.
+/// Names, ids, timestamps, queue/bucket keys and the task row's own error text only. It never
+/// carries an activity input, signal payload or activity output. The one exception is the task
+/// row's `error` text surfaced as `ActivityRetrying.last_error`. It IS routed through read-path
+/// payload decoding, exactly as `/stack` routes the same column for its own `last_failure`.
+/// Otherwise an admin would read plaintext there and a ciphertext envelope here for the same column
+/// of the same row.
 #[allow(clippy::too_many_lines)]
 pub async fn build_diagnosis_report(
     api_state: &HarvestApiState,
@@ -668,12 +640,10 @@ pub async fn build_diagnosis_report(
         Err(err) => return Err(map_error(err)),
     };
 
-    // This instant is reported, never compared. It backs only
-    // `last_event_age_seconds` below, and the same field on the terminal
-    // early return -- a display metric, not a deadline check. It may
-    // therefore run slightly ahead of `now`, captured further down. `now`
-    // (issue #1368) is the single instant every deadline, age and backoff
-    // COMPARISON in this response is judged against.
+    // This instant is reported, never compared. It backs only `last_event_age_seconds` below, and
+    // the same field on the terminal early return -- a display metric, not a deadline check. It may
+    // therefore run slightly ahead of `now`, captured further down. `now` is the single instant
+    // every deadline, age and backoff COMPARISON in this response is judged against.
     let report_started_at = jiff::Timestamp::now();
 
     let last_event_at: Option<jiff::Timestamp> = harvest_events::table
@@ -704,11 +674,10 @@ pub async fn build_diagnosis_report(
             last_event_at,
             terminal_outcome: Some(TerminalOutcomeResponse {
                 state: execution.state,
-                // Decode the TEXT `error` exactly as the pending-activity path
-                // below decodes a task row's `error` (issue #608). On a
-                // codec-encrypting deployment a failed execution's error is a
-                // serialized envelope. Returned verbatim, it would hand an admin
-                // ciphertext while the decode audit recorded nothing.
+                // Decode the TEXT `error` exactly as the pending-activity path below decodes a task
+                // row's `error`. On a codec-encrypting deployment a failed execution's error is a
+                // serialized envelope. Returned verbatim, it would hand an admin ciphertext while
+                // the decode audit recorded nothing.
                 error: execution.error.map(|mut error| {
                     if let Some(codecs) = decoder {
                         *decode_outcome =
@@ -759,9 +728,9 @@ pub async fn build_diagnosis_report(
             harvest_task_queue::task_type,
             harvest_task_queue_ext::required_build_id,
             harvest_task_queue_ext::required_capabilities,
-            // Worker sessions (issue #606): the claim predicate admits a
-            // session member ONLY from `sticky_worker_id`, with no expiry. So a
-            // session whose host is gone is a permanent stall.
+            // Worker sessions: the claim predicate admits a session member ONLY from
+            // `sticky_worker_id`, with no expiry. So a session whose host is gone is a permanent
+            // stall.
             harvest_task_queue::session_id,
             harvest_task_queue::sticky_worker_id,
             // The CLAIMANT of a held row. A worker in graceful shutdown claims
@@ -812,14 +781,12 @@ pub async fn build_diagnosis_report(
         )
         .collect();
 
-    // The run's OWN workflow task row. A non-terminal run always has exactly
-    // one. It is the only place where three states are visible. The handler
-    // can be EXECUTING right now (`worker_id` held). The decision cycle can be
-    // AWAITING DISPATCH (`PENDING`). Or the row can be genuinely PARKED, the
-    // lost-task shape. Without it, a run whose handler is mid-flight falls
-    // through every category below. It then reports the alarming
-    // `no_pending_work`/`stalled`. The canonical case is a long local activity
-    // (issue #98), which schedules no queue row at all.
+    // The run's OWN workflow task row. A non-terminal run always has exactly one. It is the only
+    // place where three states are visible. The handler can be EXECUTING right now (`worker_id`
+    // held). The decision cycle can be AWAITING DISPATCH (`PENDING`). Or the row can be genuinely
+    // PARKED, the lost-task shape. Without it, a run whose handler is mid-flight falls through
+    // every category below. It then reports the alarming `no_pending_work`/`stalled`. The canonical
+    // case is a long local activity, which schedules no queue row at all.
     //
     // A separate single-row indexed lookup, not a wider query above. That
     // query's projection, ordering, and PENDING/`queues_in_play` partitioning
@@ -843,13 +810,11 @@ pub async fn build_diagnosis_report(
             harvest_task_queue_ext::required_capabilities,
             harvest_task_queue::session_id,
             harvest_task_queue::sticky_worker_id,
-            // Issue #1191: the provenance fingerprint
-            // `wake_source_repended_this_row` reads to settle what a
+            // The provenance fingerprint `wake_source_repended_this_row` reads to settle what a
             // coincidental timer-`fires_at` match cannot.
             harvest_task_queue::created_at,
-            // Issue #1402: survives a `scheduled_at` drift that
-            // `created_at` alone cannot explain (a queue-pause resume
-            // credit, an orphan reclaim, a capability-miss release).
+            // Survives a `scheduled_at` drift that `created_at` alone cannot explain (a queue-pause
+            // resume credit, an orphan reclaim, a capability-miss release).
             harvest_task_queue::timer_fires_at,
         ))
         .first::<WorkflowTaskRow>(&mut conn)
@@ -860,28 +825,20 @@ pub async fn build_diagnosis_report(
     // ── Infra state for those rows (only what they actually reference) ──────
     let pending_tasks: Vec<&DiagnoseTask> = tasks.iter().filter(|t| t.state == "PENDING").collect();
 
-    // Circuit-breaker phases. `list()` prunes each breaker's rolling window and
-    // reads its phase but NEVER transitions it; only dispatch drives
-    // Open→HalfOpen. So consulting it here cannot perturb enforcement. A
-    // cooled-down breaker therefore still reads "open" until a real probe is
+    // Circuit-breaker phases. `list()` prunes each breaker's rolling window and reads its phase but
+    // NEVER transitions it; only dispatch drives Open→HalfOpen. So consulting it here cannot
+    // perturb enforcement. A cooled-down breaker therefore still reads "open" until a real probe is
     // admitted — a deliberate, documented read-only conservatism.
     //
-    // `now` is captured here, back-to-back with the `list()` call below, not
-    // at the top of the function. `time_until_probe_secs` on the snapshot is
-    // a duration measured from THIS instant, so `cooldown_until` (derived
-    // from it below) and `now` are always mutually consistent.
+    // `now` is captured here, back-to-back with the `list()` call below, not at the top of the
+    // function. `time_until_probe_secs` on the snapshot is a duration measured from THIS instant,
+    // so `cooldown_until` (derived from it below) and `now` are always mutually consistent.
     //
-    // Issue #1368: every comparison this response makes against
-    // `cooldown_until` -- both `classify_execution` calls below included --
-    // MUST use this same `now`, never an earlier one. PR #1365 fixed
-    // `cooldown_until`'s own derivation this way, but left `classify_execution`
-    // reading a `now` captured before the DB queries above ran. For an
-    // ALREADY-CLEARED breaker
-    // (`time_until_probe_secs == 0.0`), `cooldown_until` then pinned to
-    // exactly this instant. That instant is always later than the stale
-    // `now`, so the "already cleared" comparison could never succeed. One
-    // `now`, used everywhere a comparison needs it, keeps that from
-    // recurring.
+    // Every comparison this response makes against `cooldown_until` -- both `classify_execution`
+    // calls below included -- MUST use this same `now`, never an earlier one. For an
+    // ALREADY-CLEARED breaker (`time_until_probe_secs == 0.0`), `cooldown_until` is exactly this
+    // instant. An earlier `now` always precedes it, so the "already cleared" comparison could never
+    // succeed.
     let now = jiff::Timestamp::now();
     let (cb_phase, cb_tracked): (
         std::collections::HashMap<String, autumn_harvest::circuit_breaker::CircuitSnapshot>,
@@ -910,32 +867,27 @@ pub async fn build_diagnosis_report(
         .ok()
         .and_then(|runtime| runtime.worker_id);
 
-    // Registered capability requirements, keyed by activity name (issue #804).
-    // Needed because a legacy or manually enqueued row can carry NULL
-    // `required_capabilities` while `claim_task`'s ineligible-activities gate
-    // still enforces the registered handler's `requires` -- see
-    // `effective_required_capabilities`. Empty when no runtime is installed,
-    // which degrades to today's snapshot-only answer rather than fabricating a
-    // stall.
+    // Registered capability requirements, keyed by activity name. Needed because a legacy or
+    // manually enqueued row can carry NULL `required_capabilities` while `claim_task`'s
+    // ineligible-activities gate still enforces the registered handler's `requires` -- see
+    // `effective_required_capabilities`. Empty when no runtime is installed, which degrades to the
+    // snapshot-only answer rather than fabricating a stall.
     let activity_requirements: std::collections::HashMap<String, serde_json::Value> = api_state
         .runtime()
         .ok()
         .map(|runtime| runtime.registry().activity_requirements_json())
         .unwrap_or_default();
 
-    // Rate-limit saturation. A circuit-breaker-tracked activity enforces its
-    // rate limit at DISPATCH rather than at claim (issue #369). So its bucket
-    // is never a claim-time impediment for it. `rate_limit_gate_applies`
-    // (issue #1190) short-circuits to `false` on `locally_tracked` alone, with
-    // no build check. So a locally-tracked activity's key never surfaces,
-    // whatever the builds of its eligible workers. Filtering it out here
-    // (issue #1190) therefore loses no coverage. It also avoids sending a
-    // large, unfiltered fan-out of dynamic bucket keys to Postgres, for
-    // lookups that the per-task gate discards unconditionally anyway. Only
-    // the OTHER direction depends on a peer's build: untracked here, but
-    // possibly tracked on an eligible peer's different build. That is a
-    // per-task question, resolved once eligibility is known below. That
-    // activity's key IS still included here.
+    // Rate-limit saturation. A circuit-breaker-tracked activity enforces its rate limit at DISPATCH
+    // rather than at claim. So its bucket is never a claim-time impediment for it.
+    // `rate_limit_gate_applies` short-circuits to `false` on `locally_tracked` alone, with no build
+    // check. So a locally-tracked activity's key never surfaces, whatever the builds of its
+    // eligible workers. Filtering it out here therefore loses no coverage. It also avoids sending a
+    // large, unfiltered fan-out of dynamic bucket keys to Postgres, for lookups that the per-task
+    // gate discards unconditionally anyway. Only the OTHER direction depends on a peer's build:
+    // untracked here, but possibly tracked on an eligible peer's different build. That is a
+    // per-task question, resolved once eligibility is known below. That activity's key IS still
+    // included here.
     let rate_limit_keys: Vec<String> = pending_tasks
         .iter()
         .filter(|t| {
@@ -961,10 +913,9 @@ pub async fn build_diagnosis_report(
         .collect();
     let running_by_key = running_counts_for_concurrency_keys(&mut conn, &concurrency_keys).await?;
 
-    // Operator queue pauses (issue #619). Propagates on failure rather than
-    // defaulting to "nothing is held". This endpoint exists to answer "why is
-    // nothing happening?". Swallowing the read would answer it with a
-    // confident, wrong "nothing is holding this queue".
+    // Operator queue pauses. Propagates on failure rather than defaulting to "nothing is held".
+    // This endpoint exists to answer "why is nothing happening?". Swallowing the read would answer
+    // it with a confident, wrong "nothing is holding this queue".
     let paused_queues: std::collections::HashSet<String> =
         autumn_harvest::queue_pause::paused_queue_names(&mut conn)
             .await
@@ -972,12 +923,11 @@ pub async fn build_diagnosis_report(
             .into_iter()
             .collect();
 
-    // Operator ACTIVITY pauses (issue #807), the per-activity-type sibling of
-    // the read above. Load-bearing for the same reason. `claim_task`'s
-    // `paused_activities` anti-join rejects a held activity type on EVERY
-    // queue on the shard. Without this, a paused activity on a well-covered
-    // queue would fall through to `healthy_in_progress`, a confident wrong
-    // answer. Deliberately unfiltered by queue, matching that CTE.
+    // Operator ACTIVITY pauses, the per-activity-type sibling of the read above. Load-bearing for
+    // the same reason. `claim_task`'s `paused_activities` anti-join rejects a held activity type on
+    // EVERY queue on the shard. Without this, a paused activity on a well-covered queue would fall
+    // through to `healthy_in_progress`, a confident wrong answer. Deliberately unfiltered by queue,
+    // matching that CTE.
     let paused_activities: std::collections::HashSet<String> =
         autumn_harvest::activity_pause::paused_activity_names(&mut conn)
             .await
@@ -985,20 +935,16 @@ pub async fn build_diagnosis_report(
             .into_iter()
             .collect();
 
-    // Worker eligibility inputs. Queue coverage goes through the SAME
-    // predicate `GET /admin/queue-coverage` uses (issue #774). So the two
-    // surfaces can never disagree about whether a queue has a live poller,
-    // the exact drift that bit `shard_health` in #1150. But coverage alone is
-    // NOT the claim predicate. `task_has_eligible_worker` also applies each
-    // row's own `required_build_id` and `required_capabilities` against the
-    // SAME worker. So a task no live poller can claim is reported as a stall,
-    // not as healthy progress.
+    // Worker eligibility inputs. Queue coverage goes through the SAME predicate `GET
+    // /admin/queue-coverage` uses. So the two surfaces can never disagree about whether a queue has
+    // a live poller. But coverage alone is NOT the claim predicate. `task_has_eligible_worker` also
+    // applies each row's own `required_build_id` and `required_capabilities` against the SAME
+    // worker. So a task no live poller can claim is reported as a stall, not as healthy progress.
     //
-    // Evaluated for EVERY loaded row, not just the PENDING ones. A claimed
-    // (`RUNNING`) row also needs a truthful liveness answer: if its fleet is
-    // gone, it is an orphan, not healthy work. Includes the workflow task's
-    // OWN row. Its liveness answer separates "about to be claimed" from the
-    // workflow-task analogue of AC3's flagship no-live-worker stall.
+    // Evaluated for EVERY loaded row, not just the PENDING ones. A claimed (`RUNNING`) row also
+    // needs a truthful liveness answer: if its fleet is gone, it is an orphan, not healthy work.
+    // Includes the workflow task's OWN row. Its liveness answer separates "about to be claimed"
+    // from the workflow-task analogue of the flagship no-live-worker stall.
     let (live_workers, compat_set) = if tasks.is_empty() && workflow_task_row.is_none() {
         (
             Vec::new(),
@@ -1010,11 +956,10 @@ pub async fn build_diagnosis_report(
             crate::queue_coverage::fetch_potentially_live_workers(&mut conn, stale_threshold)
                 .await
                 .map_err(map_error)?;
-        // Cross-build declarations: a worker on a NEWER build that declared
-        // itself compatible still covers a task assigned an older build
-        // (issue #171). On load failure fall back to an empty set.
-        // Exact-match and legacy-worker rules still apply, exactly as the
-        // stranded-work sampler degrades.
+        // Cross-build declarations: a worker on a NEWER build that declared itself compatible still
+        // covers a task assigned an older build. On load failure fall back to an empty set.
+        // Exact-match and legacy-worker rules still apply, exactly as the stranded-work sampler
+        // degrades.
         let compat = autumn_harvest::build_routing::load_compat_set(&mut conn)
             .await
             .unwrap_or_default();
@@ -1026,9 +971,8 @@ pub async fn build_diagnosis_report(
     // THIS build, and `claim_task` asks each worker's own registry instead
     // (see [`registry_fallback_binds`]). `None` for an API-only replica.
     let local_build_id = local_build_id_from_workers(&live_workers, local_worker_id.as_deref());
-    // Worker id -> advertised build id, built ONCE for the
-    // `rate_limit_gate_applies` call of every task (issue #1190). It replaces a
-    // re-scan of `live_workers` per eligible id per task. See
+    // Worker id -> advertised build id, built ONCE for the `rate_limit_gate_applies` call of every
+    // task. It replaces a re-scan of `live_workers` per eligible id per task. See
     // `every_eligible_worker_is_on_the_local_build`.
     let worker_build_ids: std::collections::HashMap<&str, &str> = live_workers
         .iter()
@@ -1048,8 +992,8 @@ pub async fn build_diagnosis_report(
         .iter()
         .map(|t| {
             let queue_paused = paused_queues.contains(&t.queue_name);
-            // Shares the eligibility explainer's own predicate (issue #807), so
-            // the two surfaces cannot drift on what "held" means.
+            // Shares the eligibility explainer's own predicate, so the two surfaces cannot drift on
+            // what "held" means.
             let activity_paused = task_is_activity_paused(
                 &t.task_type,
                 t.activity_name.as_deref(),
@@ -1060,7 +1004,7 @@ pub async fn build_diagnosis_report(
                 .as_ref()
                 .is_some_and(|name| cb_tracked.contains(name));
             // WHICH workers could claim this row. Computed once: it answers
-            // both "is anything alive for this task?" and "is our own
+            // both "is anything alive for this task?" and "is the local
             // in-process breaker the one that will actually gate its dispatch?".
             let capabilities = resolve_required_capabilities(
                 t.required_capabilities.as_ref(),
@@ -1099,25 +1043,21 @@ pub async fn build_diagnosis_report(
                     Some(BlockingCircuitPhase::Open),
                     snapshot
                         .and_then(|s| s.time_until_probe_secs)
-                        // See the comment where `now` is captured above
-                        // (issue #1193; issue #1368).
+                        // See the comment where `now` is captured above.
                         .and_then(|secs| circuit_cooldown_until(now, secs)),
                 ),
                 Some("half_open") => (Some(BlockingCircuitPhase::HalfOpen), None),
                 _ => (None, None),
             };
-            // Authoritative, straight from the registry's own flag. It is NEVER
-            // inferred from whether `circuit_cooldown_until` could be computed
-            // (issue #1193). A policy cooldown outside the representable range
-            // of `jiff` ALSO makes `circuit_cooldown_until` return `None`.
-            // That happens for a breaker that was tripped organically. Without
-            // the flag, it would be indistinguishable from a genuinely
-            // operator-forced one.
+            // Authoritative, straight from the registry's own flag. It is NEVER inferred from
+            // whether `circuit_cooldown_until` could be computed. A policy cooldown outside the
+            // representable range of `jiff` ALSO makes `circuit_cooldown_until` return `None`. That
+            // happens for a breaker that was tripped organically. Without the flag, it would be
+            // indistinguishable from a genuinely operator-forced one.
             let circuit_forced_open = snapshot.is_some_and(|s| s.forced_open);
-            // Whether the local tracked/untracked fact about this activity's
-            // breaker is trustworthy for THIS row's own eligible workers (see
-            // `rate_limit_gate_applies`, issue #1190). Computed per task,
-            // because eligibility, and so build agreement, is per task.
+            // Whether the local tracked/untracked fact about this activity's breaker is trustworthy
+            // for THIS row's own eligible workers (see `rate_limit_gate_applies`). Computed per
+            // task, because eligibility, and so build agreement, is per task.
             let gate_applies =
                 rate_limit_gate_applies(has_cb, &eligible_ids, &worker_build_ids, &local_build_id);
             let concurrency_saturated = match (t.concurrency_key.as_ref(), t.concurrency_cap) {
@@ -1135,15 +1075,12 @@ pub async fn build_diagnosis_report(
                 queue: t.queue_name.clone(),
                 task_state: t.state.clone(),
                 attempt: t.attempt,
-                // RAW on purpose (issue #608: decode exactly what is surfaced).
-                // Classification only needs the error's PRESENCE: it is the
-                // failure-evidence discriminator between `activity_retrying`
-                // and `activity_deferred`. At most one row's error ever reaches
-                // the response, on the winning `ActivityRetrying`. Decoding here
-                // would decrypt every losing row's error and write a
-                // `payload.decode_read` audit row for data the caller never
-                // sees. The winner is decoded after `classify_execution` picks
-                // it.
+                // RAW on purpose (decode exactly what is surfaced). Classification only needs the
+                // error's PRESENCE: it is the failure-evidence discriminator between
+                // `activity_retrying` and `activity_deferred`. At most one row's error ever reaches
+                // the response, on the winning `ActivityRetrying`. Decoding here would decrypt
+                // every losing row's error and write a `payload.decode_read` audit row for data the
+                // caller never sees. The winner is decoded after `classify_execution` picks it.
                 last_error: t.error.clone(),
                 scheduled_at: t.scheduled_at,
                 rate_limit_key: t.rate_limit_key.clone(),
@@ -1193,15 +1130,13 @@ pub async fn build_diagnosis_report(
             })
             .collect();
 
-    // AWAITED children only. A DETACHED child (issue #347) keeps `parent_id`
-    // but carries a non-null `parent_close_policy`. The engine uses exactly
-    // that discriminator (`worker.rs`'s `is_detached_child`): such a child
-    // does NOT wake its parent on completion or failure. So the parent is
-    // never waiting on a fire-and-forget child. Counting it would report a
-    // healthy `pending_child` for a parent genuinely parked elsewhere. That
-    // masks an awaited signal or condition, which only the replay drive,
-    // ranked BELOW children, can see. It even masks a lost workflow task as
-    // healthy for as long as the detached child runs.
+    // AWAITED children only. A DETACHED child keeps `parent_id` but carries a non-null
+    // `parent_close_policy`. The engine uses exactly that discriminator (`worker.rs`'s
+    // `is_detached_child`): such a child does NOT wake its parent on completion or failure. So the
+    // parent is never waiting on a fire-and-forget child. Counting it would report a healthy
+    // `pending_child` for a parent genuinely parked elsewhere. That masks an awaited signal or
+    // condition, which only the replay drive, ranked BELOW children, can see. It even masks a lost
+    // workflow task as healthy for as long as the detached child runs.
     let children: Vec<PendingChildFacts> = harvest_workflow_executions::table
         .filter(harvest_workflow_executions::parent_id.eq(Some(exec_uuid)))
         .filter(harvest_workflow_executions::parent_close_policy.is_null())
@@ -1290,8 +1225,8 @@ pub async fn build_diagnosis_report(
         },
     );
 
-    // The connection is released before any replay drive: user workflow code is
-    // never driven while a pool slot is held (the #612 discipline).
+    // The connection is released before any replay drive: user workflow code is never driven while
+    // a pool slot is held (the pool-slot discipline).
     drop(conn);
 
     let mut inputs = DiagnosisInputs {
@@ -1306,12 +1241,11 @@ pub async fn build_diagnosis_report(
         timers,
         replay_waits: Vec::new(),
         workflow_task,
-        // Issue #603: an nd-blocked run stays RUNNING with its workflow task
-        // re-pended at a backoff `scheduled_at`, indefinitely. That row shape is
-        // an ordinary deferral, so without this recorded fact a permanently
-        // wedged run reports `healthy_in_progress`. Terminal executions returned
-        // above, and a PAUSED one is answered by the higher-ranked `paused`
-        // verdict, so a stamped marker here is always a live block.
+        // An nd-blocked run stays RUNNING with its workflow task re-pended at a backoff
+        // `scheduled_at`, indefinitely. That row shape is an ordinary deferral, so without this
+        // recorded fact a permanently wedged run reports `healthy_in_progress`. Terminal executions
+        // returned above, and a PAUSED one is answered by the higher-ranked `paused` verdict, so a
+        // stamped marker here is always a live block.
         nd_block: execution.nd_blocked_at.map(|blocked_at| NdBlockFacts {
             blocked_at,
             reason: execution.nd_block_reason.clone(),
@@ -1328,10 +1262,9 @@ pub async fn build_diagnosis_report(
         Some("sleeping_timer" | "no_pending_work")
     );
     if replay_could_win {
-        // Deadline the whole replay. `build_awaitables_report` inflates
-        // offloaded payloads per event (issue #524) OUTSIDE the query timeout.
-        // So on a long history with a remote `PayloadStore` it can run for
-        // minutes. The degrade path below is the right answer when it does.
+        // Deadline the whole replay. `build_awaitables_report` inflates offloaded payloads per
+        // event OUTSIDE the query timeout. So on a long history with a remote `PayloadStore` it can
+        // run for minutes. The degrade path below is the right answer when it does.
         let replay = tokio::time::timeout(
             api_state.query_timeout(),
             build_awaitables_report(api_state, exec_id),
@@ -1363,15 +1296,12 @@ pub async fn build_diagnosis_report(
                         })
                     })
                     .collect();
-                // Every OTHER kind replay can name. Signals have their own,
-                // more specific verdict above. The rest leave no row in any
-                // side table this endpoint reads, so replay is the ONLY source
-                // that can see them. They are a command-less
-                // `ctx.await_condition` park, a durable mutex acquire (#691), an
-                // admitted update awaiting its handler, and a parked
-                // external-workflow operation (#492/#757/#751).
-                // If they were dropped, a run legitimately parked on any of
-                // them would report the alarming `no_pending_work`/`stalled`.
+                // Every OTHER kind replay can name. Signals have their own, more specific verdict
+                // above. The rest leave no row in any side table this endpoint reads, so replay is
+                // the ONLY source that can see them. They are a command-less `ctx.await_condition`
+                // park, a durable mutex acquire, an admitted update awaiting its handler, and a
+                // parked external-workflow operation. If they were dropped, a run legitimately
+                // parked on any of them would report the alarming `no_pending_work`/`stalled`.
                 //
                 // Recorded/command order is deterministic, so taking them in
                 // order keeps the verdict stable call to call. The classifier
@@ -1449,26 +1379,23 @@ pub async fn build_diagnosis_report(
 /// literally correct: a task both rate-limited AND on a paused queue "shows
 /// both".
 ///
-/// Delegates to the eligibility explainer's own pure
-/// [`task_intrinsic_impediment_reasons`] (issue #611) so this list and
-/// `blocked_on` can never drift apart in how an impediment is named.
+/// Delegates to the eligibility explainer's own pure [`task_intrinsic_impediment_reasons`] so this
+/// list and `blocked_on` can never drift apart in how an impediment is named.
 ///
 /// A row enters the `phases` map only when
-/// [`autumn_harvest::stall_diagnosis::activity_circuit_currently_blocks`]
-/// says its breaker still blocks dispatch (issue #1371). An
-/// organically-tripped breaker whose cooldown clears by the row's own
-/// effective dispatch instant no longer blocks. Its `circuit_open` reason
-/// must not appear once the headline verdict stops reporting it.
+/// [`autumn_harvest::stall_diagnosis::activity_circuit_currently_blocks`] says its breaker still
+/// blocks dispatch. An organically-tripped breaker whose cooldown clears by the row's own effective
+/// dispatch instant no longer blocks. Its `circuit_open` reason must not appear once the headline
+/// verdict stops reporting it.
 pub(super) fn contributing_reasons_for(
     activities: &[autumn_harvest::stall_diagnosis::PendingActivityFacts],
     now: jiff::Timestamp,
 ) -> Vec<String> {
-    // Derived from the FACTS, never from the raw in-process snapshot. A phase
-    // reaches a fact only when the local breaker is authoritative for that row
-    // (`local_circuit_snapshot_is_authoritative`). The raw map would put
-    // `circuit_open` next to a `healthy` headline whenever a peer replica
-    // could still dispatch the task. That is the same two-surfaces-disagree
-    // bug the held-row liveness split fixed below.
+    // Derived from the FACTS, never from the raw in-process snapshot. A phase reaches a fact only
+    // when the local breaker is authoritative for that row
+    // (`local_circuit_snapshot_is_authoritative`). The raw map would put `circuit_open` next to a
+    // `healthy` headline whenever a peer replica could still dispatch the task. The held-row
+    // liveness split below avoids the same disagreement.
     let phases: std::collections::HashMap<String, &'static str> = activities
         .iter()
         .filter_map(|f| {
@@ -1486,10 +1413,9 @@ pub(super) fn contributing_reasons_for(
         .collect();
     let mut reasons: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for facts in activities {
-        // Worker liveness is a property of the fleet, not a claim-time *task*
-        // gate, so the shared helper does not model it. But it is the one cause
-        // that never self-heals. It is equally real for a claimed row whose
-        // fleet has gone (a poison-pill orphan, issue #367).
+        // Worker liveness is a property of the fleet, not a claim-time *task* gate, so the shared
+        // helper does not model it. But it is the one cause that never self-heals. It is equally
+        // real for a claimed row whose fleet has gone (a poison-pill orphan).
         //
         // WHICH liveness question applies depends on the row's state, and must
         // match `classify_pending_activity` exactly or the reason codes
@@ -1535,9 +1461,8 @@ pub(super) fn contributing_reasons_for(
         reasons.extend(task_intrinsic_impediment_reasons(
             facts.activity_name.as_deref(),
             facts.rate_limit_key.as_deref(),
-            // `rate_limit_saturated` is already false for a breaker-tracked
-            // activity (dispatch-time enforcement, issue #369). So the
-            // suppression flag is redundant here, and `false` keeps the two
+            // `rate_limit_saturated` is already false for a breaker-tracked activity (dispatch-time
+            // enforcement). So the suppression flag is redundant here, and `false` keeps the two
             // paths consistent.
             false,
             &saturated_rate_limits,
@@ -1612,14 +1537,12 @@ async fn rate_limit_gate_status(
     if keys.is_empty() {
         return Ok(RateLimitGateStatus::default());
     }
-    // Mirrors the gate's own refill expression exactly, so the two can never
-    // disagree about whether a present bucket admits a claim. It reuses
-    // `queue::effective_available_tokens_expr` (issue #945), not a
-    // hand-copied literal. So a live TTL'd operator override is honored here
-    // too. Otherwise, after an operator raised or lowered a limit through the
-    // pacing-override endpoints, this diagnostic would keep its old answer.
-    // That is the diagnostic-vs-gate divergence the doc comment above rules
-    // out.
+    // Mirrors the gate's own refill expression exactly, so the two can never disagree about whether
+    // a present bucket admits a claim. It reuses `queue::effective_available_tokens_expr`, not a
+    // hand-copied literal. So a live TTL'd operator override is honored here too. Otherwise, after
+    // an operator raised or lowered a limit through the pacing-override endpoints, this diagnostic
+    // would keep its old answer. That is the diagnostic-vs-gate divergence the doc comment above
+    // rules out.
     let effective_tokens = queue::effective_available_tokens_expr("harvest_rate_limit_buckets");
     let rows: Vec<KeyRow> = diesel::sql_query(format!(
         "SELECT key, ({effective_tokens} >= 1.0) AS admissible \
@@ -1691,17 +1614,15 @@ async fn running_counts_for_concurrency_keys(
 
 /// `GET /workflows/{id}/diagnose` — why is this execution not progressing?
 ///
-/// Per-execution stall diagnosis (issue #809): the root-cause complement to
-/// issue #486's fleet-wide "which runs look stalled?" discovery. Returns one
-/// triage `health` verdict plus a discriminated `blocked_on` cause. It
-/// correlates pending work with per-queue worker liveness, circuit-breaker
-/// phase, rate-limit and concurrency saturation, operator queue pauses, and
-/// task-queue retry timing. That is the four-endpoint correlation an operator
-/// does by hand today.
+/// Per-execution stall diagnosis: the root-cause complement to the fleet-wide "which runs look
+/// stalled?" discovery. Returns one triage `health` verdict plus a discriminated `blocked_on`
+/// cause. It correlates pending work with per-queue worker liveness, circuit-breaker phase,
+/// rate-limit and concurrency saturation, operator queue pauses, and task-queue retry timing. An
+/// operator would otherwise do that four-endpoint correlation by hand.
 ///
-/// Admin-gated, matching the eligibility and `/awaitables` triage endpoints.
-/// The response names queue, bucket and concurrency keys, which can embed
-/// tenant identifiers, and the fleet's worker-coverage state.
+/// Admin-gated, matching the eligibility and `/awaitables` triage endpoints. The response names
+/// queue, bucket and concurrency keys, which can embed tenant identifiers, and the fleet's
+/// worker-coverage state.
 ///
 /// Read-only: appends no events, mutates no task-queue row, adds no migration.
 pub(super) async fn get_workflow_diagnose(
@@ -1711,10 +1632,9 @@ pub(super) async fn get_workflow_diagnose(
     maybe_session: Option<Extension<Session>>,
 ) -> Result<Json<WorkflowDiagnoseResponse>, AutumnError> {
     let exec_id = parse_execution_id(&id)?;
-    // Read-path payload decoding (issue #608). This report is payload-free
-    // EXCEPT for the task row's `error` text. `/stack` already decodes it for
-    // its own `last_failure`. Without this, an admin would see plaintext there
-    // and a ciphertext envelope here, for the same column of the same row.
+    // Read-path payload decoding. This report is payload-free EXCEPT for the task row's `error`
+    // text. `/stack` already decodes it for its own `last_failure`. Without this, an admin would
+    // see plaintext there and a ciphertext envelope here, for the same column of the same row.
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
     let mut outcome = LossyDecodeOutcome::default();
     let report =
@@ -1729,7 +1649,7 @@ pub(super) async fn get_workflow_diagnose(
             TARGET_WORKFLOW,
             Some(&exec_id.to_string()),
             "GET /workflows/{id}/diagnose",
-            // The row's own residence, not the id's origin (issue #1317).
+            // The row's own residence, not the id's origin.
             resolve_shard_best_effort(&api_state, exec_id).await,
             outcome,
             None,

@@ -22,7 +22,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
 
-// ── SSE execution event stream (issue #324) ──────────────────────────────────
+// ── SSE execution event stream ──────────────────────────────────
 
 /// Whether an event type name signals a terminal lifecycle transition.
 fn is_terminal_event_type(event_type: &str) -> bool {
@@ -50,15 +50,14 @@ fn terminal_event_type_to_state(event_type: &str) -> &'static str {
     }
 }
 
-/// Pure `stream-end` reason decision: the authoritative execution-row state
-/// wins when terminal; otherwise fall back to the event-derived label.
+/// Pure `stream-end` reason decision: the authoritative execution-row state wins when terminal;
+/// otherwise fall back to the event-derived label.
 ///
-/// The `WorkflowCancelled` event is reused for both cooperative cancel
-/// (`CANCELLED`) and force-terminate (`TERMINATED`) (issue #504, no new event
-/// variant). So the event type alone cannot distinguish them; only the
-/// execution-row `state` column can. The event-derived label is only a
-/// fallback. It covers the pre-existing not-yet-committed race (a terminal
-/// event observed before the state column flipped) and a failed row read.
+/// The `WorkflowCancelled` event is reused for both cooperative cancel (`CANCELLED`) and
+/// force-terminate (`TERMINATED`). So the event type alone cannot distinguish them; only the
+/// execution-row `state` column can. The event-derived label is only a fallback. It covers the
+/// not-yet-committed race (a terminal event observed before the state column flipped) and a failed
+/// row read.
 fn stream_end_reason(authoritative_state: Option<&str>, event_derived: &str) -> String {
     match authoritative_state {
         Some(state) if is_terminal_state(state) => state.to_lowercase().replace('_', "-"),
@@ -86,17 +85,16 @@ async fn resolve_stream_end_reason(
 
 /// Map a `stream-end` `reason` back to its raw execution-state form.
 ///
-/// Reverses `stream_end_reason`'s lowercase-hyphen mapping, e.g.
-/// `"timed-out"` becomes `"TIMED_OUT"`. The result matches
-/// `harvest_workflow_executions.state` exactly (issue #1458).
+/// Reverses `stream_end_reason`'s lowercase-hyphen mapping, e.g. `"timed-out"` becomes
+/// `"TIMED_OUT"`. The result matches `harvest_workflow_executions.state` exactly.
 fn stream_end_state(reason: &str) -> String {
     reason.to_uppercase().replace('-', "_")
 }
 
 /// Build the `stream-end` terminal-marker JSON payload.
 ///
-/// Adds `execution_id` and `state` alongside `reason`, per
-/// `docs/management-api.md`'s "Terminal marker" section (issue #1458).
+/// Adds `execution_id` and `state` alongside `reason`, per `docs/management-api.md`'s "Terminal
+/// marker" section.
 fn stream_end_payload(exec_id: ExecutionId, reason: &str) -> String {
     serde_json::json!({
         "reason": reason,
@@ -106,19 +104,17 @@ fn stream_end_payload(exec_id: ExecutionId, reason: &str) -> String {
     .to_string()
 }
 
-/// Send the terminal `stream-end` frame: one call site for all four places
-/// that detect a terminal execution (issue #1458). A single call site keeps
-/// the `id:`/`execution_id`/`state` fields from drifting out of sync again.
+/// Send the terminal `stream-end` frame: one call site for all four places that detect a terminal
+/// execution. A single call site keeps the `id:`/`execution_id`/`state` fields in sync.
 async fn send_stream_end(
     api: &HarvestApiState,
     exec_id: ExecutionId,
     tx: &mut futures::channel::mpsc::Sender<
         Result<axum::response::sse::Event, std::convert::Infallible>,
     >,
-    // `event_id`, not `harvest_events.id` (issue #1405): the cursor a
-    // reconnecting client's `Last-Event-ID` must carry, stable across a
-    // shard migration. `None` when no event was ever observed for this
-    // stream (mirrors the pre-#1405 `-1` sentinel's "nothing to report").
+    // `event_id`, not `harvest_events.id`: the cursor a reconnecting client's `Last-Event-ID` must
+    // carry, stable across a shard migration. `None` when no event was ever observed for this
+    // stream, so there is nothing to report.
     last_event_id: Option<i32>,
     event_derived_state: &str,
 ) {
@@ -136,10 +132,9 @@ async fn send_stream_end(
 
 /// `GET /executions/{exec_id}/events/stream`
 ///
-/// Returns a `text/event-stream` response that tails every `WorkflowEvent`
-/// appended to `harvest_events` for the given execution.  Uses Postgres
-/// LISTEN/NOTIFY for sub-second delivery without holding a DB connection
-/// between notifications (issue #324).
+/// Returns a `text/event-stream` response that tails every `WorkflowEvent` appended to
+/// `harvest_events` for the given execution. Uses Postgres LISTEN/NOTIFY for sub-second delivery
+/// without holding a DB connection between notifications.
 ///
 /// SSE wire format:
 /// ```text
@@ -149,11 +144,10 @@ async fn send_stream_end(
 ///
 /// ```
 ///
-/// Resume: send `Last-Event-ID: <event_id>` to replay events after it before
-/// switching to live-tail mode. The cursor is `event_id` (issue #1405), not
-/// the shard-local `harvest_events.id`. A shard-rebalance migration copies
-/// `event_id` byte-for-byte but never `id`. A cursor keyed on `id` means
-/// nothing once the execution has moved shards.
+/// Resume: send `Last-Event-ID: <event_id>` to replay events after it before switching to live-tail
+/// mode. The cursor is `event_id`, not the shard-local `harvest_events.id`. A shard-rebalance
+/// migration copies `event_id` byte-for-byte but never `id`. A cursor keyed on `id` means nothing
+/// once the execution has moved shards.
 ///
 /// Keepalive: `: ping\n\n` comments every `sse_keepalive_interval` (default 15 s).
 ///
@@ -180,30 +174,21 @@ pub(super) async fn stream_execution_events(
         Err(e) => return e.into_response(),
     };
 
-    // Auth check — rejects unauthenticated requests with 401 (issue #174)
+    // Auth check — rejects unauthenticated requests with 401
     let session = session.map(|s| s.0);
     if !has_harvest_admin_access(&api_state, session.clone()).await {
         return AutumnError::unauthorized_msg("authentication required").into_response();
     }
 
-    // Read-path payload decoding (issue #608). Resolved once at stream setup;
-    // both the backfill and live loops build frames through sse_frame_data.
+    // Read-path payload decoding. Resolved once at stream setup; both the backfill and live loops
+    // build frames through sse_frame_data.
     let decoder = read_path_decoder(&api_state, session).await;
 
-    // Extract Last-Event-ID for resume. The wire cursor is `event_id`
-    // (issue #1405). This is the per-execution monotonic value. A shard
-    // migration carries it byte-for-byte. The cursor is NOT
-    // `harvest_events.id`, a shard-local BIGSERIAL. A migration deliberately
-    // does not copy that column. An absent header means "start from the
-    // beginning". A present but non-parseable value is a client error → 400.
-    //
-    // Known rolling-deployment edge case: a client holding an OLD, row-id
-    // cursor from before this change parses fine here. Both are plain
-    // integers, so it is silently read as an event_id. Usually no event_id
-    // matches, so the client gets one full replay and self-heals from
-    // there. On a low-traffic shard the stale number can coincidentally
-    // match a real event_id, giving a wrong-but-bounded backfill instead.
-    // One reconnect during a rollout; every later one is correct.
+    // Extract Last-Event-ID for resume. The wire cursor is `event_id`. This is the per-execution
+    // monotonic value. A shard migration carries it byte-for-byte. The cursor is NOT
+    // `harvest_events.id`, a shard-local BIGSERIAL. A migration deliberately does not copy that
+    // column. An absent header means "start from the beginning". A present but non-parseable value
+    // is a client error → 400.
     let last_event_id: Option<i32> =
         match headers.get("last-event-id").and_then(|v| v.to_str().ok()) {
             None => None,
@@ -222,12 +207,11 @@ pub(super) async fn stream_execution_events(
             },
         };
 
-    // Get a pooled connection and verify the execution exists BEFORE
-    // resolving the LISTEN/NOTIFY URL. `execution.shard_id` is this row's
-    // actual residence, not its id's origin shard (issue #1317). Reusing
-    // `exec_id.shard()` here would open the LISTEN connection against a
-    // rebalanced execution's origin instead of the live shard `conn` below
-    // resolves to. Every subsequent notification would be missed.
+    // Get a pooled connection and verify the execution exists BEFORE resolving the LISTEN/NOTIFY
+    // URL. `execution.shard_id` is this row's actual residence, not its id's origin shard. Reusing
+    // `exec_id.shard()` here would open the LISTEN connection against a rebalanced execution's
+    // origin instead of the live shard `conn` below resolves to. Every subsequent notification
+    // would be missed.
     let mut conn = match db_conn_for_execution(&api_state, exec_id).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
@@ -238,13 +222,11 @@ pub(super) async fn stream_execution_events(
     };
     let shard = ShardId::new(execution.shard_id);
 
-    // Translate the wire cursor to a `harvest_events.id` on `conn`'s shard
-    // (issue #1405). A cursor from BEFORE a migration names an `event_id`.
-    // That event may now live on a different shard than it did when the
-    // client last saw it. Only this connection's own `id` sequence is
-    // meaningful to the backfill query below. Falls open to -1 (from the
-    // start, bounded by the buffer-depth cap below) when no cursor was
-    // sent. It also falls open on `Ok(None)`, when the cursor names no
+    // Translate the wire cursor to a `harvest_events.id` on `conn`'s shard. A cursor from BEFORE a
+    // migration names an `event_id`. That event may now live on a different shard than it did when
+    // the client last saw it. Only this connection's own `id` sequence is meaningful to the
+    // backfill query below. Falls open to -1 (from the start, bounded by the buffer-depth cap
+    // below) when no cursor was sent. It also falls open on `Ok(None)`, when the cursor names no
     // event on this shard.
     //
     // A real `Err` is a different case: the connection is still usable but
@@ -260,10 +242,8 @@ pub(super) async fn stream_execution_events(
         None => -1,
     };
 
-    // NOTE: a not-configured URL here is `HarvestError::Config` → 400 via
-    // `map_error`. A server misconfig should be 503. That latent
-    // misclassification is a pre-existing #324 behavior and out of scope for
-    // #791. The sibling progress stream below returns 503 for the same case.
+    // A not-configured URL here is `HarvestError::Config` → 400 via `map_error`. A server misconfig
+    // should be 503, as the sibling progress stream below returns for the same case.
     let notification_url = match api_state.sse_notification_url(shard) {
         Ok(url) => url,
         Err(e) => return map_error(e).into_response(),
@@ -276,9 +256,8 @@ pub(super) async fn stream_execution_events(
         Err(e) => return map_error(e).into_response(),
     };
 
-    // Load backfill events, capped at buffer_depth + 1. Fetching one extra lets
-    // us distinguish "exactly buffer_depth events" from "client is too far behind"
-    // without loading an unbounded history into memory.
+    // Load backfill events, capped at buffer_depth + 1. The extra row tells "exactly buffer_depth
+    // events" from "client is too far behind" without loading an unbounded history into memory.
     let buffer_depth = api_state.sse_buffer_depth();
     let backfill = match store::load_events_after_row_id(
         &mut conn,
@@ -308,8 +287,8 @@ pub(super) async fn stream_execution_events(
     let terminal = is_terminal_state(&execution.state);
     let execution_state = execution.state.to_lowercase().replace('_', "-");
 
-    // Audit stream open (issue #158: only stream open/close are audited, not per-event)
-    // Capture audit context now so the producer task can write stream-close on exit.
+    // Audit stream open. Only stream open and close are audited, not each event. Capture the audit
+    // context now so the producer task can write stream-close on exit.
     let (audit_actor, audit_source, audit_request_id) = audit_context(&headers, &api_state);
     {
         let target = exec_id.to_string();
@@ -327,13 +306,12 @@ pub(super) async fn stream_execution_events(
             source: &audit_source,
         };
         let _ = audit::insert_audit(&mut conn, &ar).await;
-        // Decode audit (issue #608): frame counts are unknowable up front on a
-        // stream. So one payload.decode_read row is written at stream open
-        // whenever decode mode is active. That is a deliberate, documented
-        // superset of the ≥1-envelope predicate the request/response surfaces
-        // use. Every stream (re)open writes its own row, including automatic
-        // EventSource reconnects. Each reconnect is a fresh HTTP request through
-        // this handler, so reconnect-happy clients multiply rows.
+        // Decode audit: frame counts are unknowable up front on a stream. So one
+        // payload.decode_read row is written at stream open whenever decode mode is active. That is
+        // a deliberate, documented superset of the ≥1-envelope predicate the request/response
+        // surfaces use. Every stream (re)open writes its own row, including automatic EventSource
+        // reconnects. Each reconnect is a fresh HTTP request through this handler, so
+        // reconnect-happy clients multiply rows.
         if decoder.is_some() {
             let decode_ar = NewAuditRecord {
                 actor: &audit_actor,
@@ -363,21 +341,20 @@ pub(super) async fn stream_execution_events(
     let keepalive_interval = api_state.sse_keepalive_interval();
     let api_clone = api_state.clone();
 
-    // The producer re-resolves the run on every poll. It runs under the
-    // request's shard fence, so a cutover mid-stream cannot lead it onto a
-    // shard the authorizer never saw (issue #1803). A fenced miss ends the
-    // stream with an `error` frame, so the client reconnects and the
-    // reconnect is authorized against the live shard. See `FencedCheckout`.
+    // The producer re-resolves the run on every poll. It runs under the request's shard fence, so a
+    // cutover mid-stream cannot lead it onto a shard the authorizer never saw. A fenced miss ends
+    // the stream with an `error` frame, so the client reconnects and the reconnect is authorized
+    // against the live shard. See `FencedCheckout`.
     let fence = ::autumn_harvest::shard_fence::current();
 
     // The producer task runs on after the handler returns.
     tokio::spawn(::autumn_harvest::shard_fence::scoped(fence, async move {
         use autumn_harvest::audit::OP_EXECUTION_STREAM_CLOSE;
 
-        // Frames are built by sse_frame_data. Each frame holds the inner payload
-        // of the adjacently-tagged envelope `{"type":"...","data":{...}}`; the
-        // `event:` field already carries the type. The payload is tolerantly
-        // decoded when read-path payload decoding is active (issue #608).
+        // Frames are built by sse_frame_data. Each frame holds the inner payload of the
+        // adjacently-tagged envelope `{"type":"...","data":{...}}`; the `event:` field already
+        // carries the type. The payload is tolerantly decoded when read-path payload decoding is
+        // active.
 
         // Helper: flush a slice of DB rows into the SSE channel.
         // Returns the last `row.id`/`row.event_id` actually SENT and the
@@ -398,9 +375,8 @@ pub(super) async fn stream_execution_events(
                 let mut found_terminal: Option<&'static str> = None;
                 for row in rows {
                     let sse_event = Event::default()
-                        // `event_id`, not the shard-local `id` (issue #1405):
-                        // this is what a client reconnecting with
-                        // `Last-Event-ID` after a migration must send back.
+                        // `event_id`, not the shard-local `id`: this is what a client reconnecting
+                        // with `Last-Event-ID` after a migration must send back.
                         .id(row.event_id.to_string())
                         .event(row.event_type.as_str())
                         .data(sse_frame_data(&row.event_data, decoder.as_ref()));
@@ -424,8 +400,7 @@ pub(super) async fn stream_execution_events(
         let mut backfill_terminal: Option<&'static str> = None;
         for row in &backfill {
             let sse_event = Event::default()
-                // `event_id`, not the shard-local `id` (issue #1405): see
-                // `send_rows` above.
+                // `event_id`, not the shard-local `id`: see `send_rows` above.
                 .id(row.event_id.to_string())
                 .event(row.event_type.as_str())
                 .data(sse_frame_data(&row.event_data, decoder.as_ref()));
@@ -457,62 +432,52 @@ pub(super) async fn stream_execution_events(
             }
         }
 
-        // ── 2. If already terminal (or backfill contained a terminal event), emit
-        //       stream-end and close.  Use the backfill-detected state when present
-        //       because it reflects the actual transition even if load_execution ran
-        //       before the row was committed.
+        // ── 2. Already terminal: emit stream-end and close ──
+        // Use the backfill-detected state when present. It reflects the actual
+        // transition even if load_execution ran before the row was committed.
         let effective_terminal: Option<&str> =
             backfill_terminal.map(|s| s as &str).or(if terminal {
                 Some(execution_state.as_str())
             } else {
                 None
             });
-        // Tracks the shard the close-audit below should attribute to
-        // (issue #1596 review, P2). Starts at the connect-time shard, and
-        // the live-tail loop below updates it on each rebind. Declared
-        // here so it still reads the right shard after that loop exits.
+        // Tracks the shard the close-audit below should attribute to. Starts at the connect-time
+        // shard, and the live-tail loop below updates it on each rebind. Declared here so it still
+        // reads the right shard after that loop exits.
         let mut listener_shard = shard;
         if let Some(state) = effective_terminal {
-            // Falls back to the client's own translated cursor, not `None`,
-            // when backfill was empty (issue #1405). An empty backfill means
-            // nothing NEW was found. It does not mean no event_id is known.
-            // This mirrors the same fallback below.
+            // Falls back to the client's own translated cursor, not `None`, when backfill was
+            // empty. An empty backfill means nothing NEW was found. It does not mean no event_id is
+            // known. This mirrors the same fallback below.
             let last_event_id_seen = backfill.last().map(|r| r.event_id).or(last_event_id);
             send_stream_end(&api_clone, exec_id, &mut tx, last_event_id_seen, state).await;
         } else {
             // ── 3. Live-tail: LISTEN/NOTIFY loop ─────────────────────────────
             let mut last_seen_id = backfill.last().map_or(last_row_id, |r| r.id);
-            // The stable per-execution twin of `last_seen_id` (fresh
-            // review, P1 follow-up): kept in step with it below, purely so
-            // the shard-rebind block can translate the cursor. See
-            // `store::row_id_for_event_id`.
+            // The stable per-execution twin of `last_seen_id`: kept in step with it below, purely
+            // so the shard-rebind block can translate the cursor. See `store::row_id_for_event_id`.
             //
-            // Falls back to the client's own translated cursor, not `None`,
-            // when backfill was empty (issue #1405). An empty backfill means
-            // the cursor was already caught up. It does not mean no
-            // event_id is known. `None` here would reset a migration that
-            // lands mid-stream with zero new events to -1 (from the start)
-            // on its next rebind. That would replay the whole history.
+            // Falls back to the client's own translated cursor, not `None`, when backfill was
+            // empty. An empty backfill means the cursor was already caught up. It does not mean no
+            // event_id is known. `None` here would reset a migration that lands mid-stream with
+            // zero new events to -1 (from the start) on its next rebind. That would replay the
+            // whole history.
             let mut last_seen_event_id: Option<i32> =
                 backfill.last().map(|r| r.event_id).or(last_event_id);
             let mut listener = listener;
             let buf_limit = i64::try_from(api_clone.sse_buffer_depth()).ok();
 
             'notify: loop {
-                // Shard-residence rebind (issue #1317 review, P2 follow-up).
-                // The listener stays bound to whichever shard it resolved
-                // at connect time. If the execution migrates mid-stream,
-                // that connection stays healthy -- no `ChannelClosed` -- so
-                // nothing wakes it again on its own. The periodic
-                // `TimedOut` poll below still finds new rows, because its
-                // own DB read follows the forwarding pointer fresh every
-                // time. Only the listener itself stays pinned to the stale
-                // shard. Without this rebind the stream would silently
-                // degrade from event-driven to poll-only delivery for the
-                // rest of its life once a migration happens.
+                // Shard-residence rebind. The listener stays bound to whichever shard it resolved
+                // at connect time. If the execution migrates mid-stream, that connection stays
+                // healthy -- no `ChannelClosed` -- so nothing wakes it again on its own. The
+                // periodic `TimedOut` poll below still finds new rows, because its own DB read
+                // follows the forwarding pointer fresh every time. Only the listener itself stays
+                // pinned to the stale shard. Without this rebind the stream would silently degrade
+                // from event-driven to poll-only delivery for the rest of its life once a migration
+                // happens.
                 //
-                // A fenced miss ends the stream (issue #1803). The run moved
-                // to a shard the policy never saw.
+                // A fenced miss ends the stream. The run moved to a shard the policy never saw.
                 let current_shard = match stream_live_shard(&api_clone, exec_id).await {
                     FencedCheckout::Ready(shard) => Some(shard),
                     FencedCheckout::Retry => None,
@@ -526,26 +491,19 @@ pub(super) async fn stream_execution_events(
                     && let Ok(url) = api_clone.sse_notification_url(current_shard)
                     && let Ok(l) = WorkflowEventListener::connect(&url).await
                 {
-                    // Translate the resume cursor to the shard being
-                    // rebound to (fresh review, P1 follow-up).
-                    // `last_seen_id` is `harvest_events.id`, local to
-                    // whichever database currently holds it. The NEW
-                    // shard has its own, unrelated `id` sequence.
-                    // Comparing directly via `id > last_seen_id` could
-                    // silently drop every later event (target ids lower)
-                    // or replay copied history as duplicates (target ids
-                    // higher).
+                    // Translate the resume cursor to the shard being rebound to. `last_seen_id` is
+                    // `harvest_events.id`, local to whichever database currently holds it. The NEW
+                    // shard has its own, unrelated `id` sequence. Comparing directly via `id >
+                    // last_seen_id` could silently drop every later event (target ids lower) or
+                    // replay copied history as duplicates (target ids higher).
                     //
-                    // Reset to the documented `-1` fallback (resume from
-                    // the start, bounded by `buf_limit`) whenever
-                    // translation cannot complete for any reason (fresh
-                    // review, P1 follow-up). A resumed stream with an
-                    // empty backfill has no `last_seen_event_id` yet. A
-                    // transient checkout or query failure leaves the
-                    // lookup unresolved too. Either way, leaving the OLD
-                    // shard's cursor in place would compare it against
-                    // the new shard's own `id` sequence. That is the
-                    // exact bug this translation exists to prevent.
+                    // Reset to the documented `-1` fallback (resume from the start, bounded by
+                    // `buf_limit`) whenever translation cannot complete for any reason. A resumed
+                    // stream with an empty backfill has no `last_seen_event_id` yet. A transient
+                    // checkout or query failure leaves the lookup unresolved too. Either way,
+                    // leaving the OLD shard's cursor in place would compare it against the new
+                    // shard's own `id` sequence. That is exactly the fault this translation
+                    // prevents.
                     last_seen_id = match last_seen_event_id {
                         Some(event_id) => {
                             match stream_conn_for_execution(&api_clone, exec_id).await {
@@ -603,7 +561,7 @@ pub(super) async fn stream_execution_events(
                                     Err(_) => continue,
                                 }
                             }
-                            // The run left the fence (issue #1803): end the stream.
+                            // The run left the fence: end the stream.
                             FencedCheckout::LeftFence => {
                                 let _ = tx.send(Ok(shard_fence_error_event())).await;
                                 break 'notify;
@@ -646,9 +604,9 @@ pub(super) async fn stream_execution_events(
                         if tx.is_closed() {
                             break 'notify;
                         }
-                        // Periodic safety-net poll: catch any events missed due to a
-                        // prior DB failure on a notification (e.g. terminal event).
-                        // A run that left the fence ends the stream (issue #1803).
+                        // Periodic safety-net poll: catch any events missed due to a prior DB
+                        // failure on a notification (e.g. terminal event). A run that left the
+                        // fence ends the stream.
                         let mut conn = match stream_conn_for_execution(&api_clone, exec_id).await {
                             FencedCheckout::Ready(conn) => conn,
                             FencedCheckout::LeftFence => {
@@ -695,14 +653,11 @@ pub(super) async fn stream_execution_events(
                         }
                     }
                     Ok(WorkflowEventWaitOutcome::ChannelClosed) => {
-                        // LISTEN connection dropped; reconnect and backfill any events
-                        // that may have been committed while the connection was down.
-                        // Reconnect to `listener_shard`, not the original
-                        // `notification_url` (issue #1317 review, P2
-                        // follow-up). The shard-rebind check above this
-                        // match may have already moved the listener this
-                        // very tick. Reconnecting to the stale URL would
-                        // silently undo that.
+                        // LISTEN connection dropped; reconnect and backfill any events that may
+                        // have been committed while the connection was down. Reconnect to
+                        // `listener_shard`, not the original `notification_url`. The shard-rebind
+                        // check above this match may have already moved the listener this very
+                        // tick. Reconnecting to the stale URL would silently undo that.
                         let Ok(url) = api_clone.sse_notification_url(listener_shard) else {
                             break 'notify;
                         };
@@ -710,8 +665,8 @@ pub(super) async fn stream_execution_events(
                             break 'notify;
                         };
                         listener = l;
-                        // Backfill events missed during reconnection window.
-                        // A run that left the fence ends the stream (issue #1803).
+                        // Backfill events missed during reconnection window. A run that left the
+                        // fence ends the stream.
                         let mut conn = match stream_conn_for_execution(&api_clone, exec_id).await {
                             FencedCheckout::Ready(conn) => conn,
                             FencedCheckout::LeftFence => {
@@ -762,16 +717,13 @@ pub(super) async fn stream_execution_events(
             }
         }
 
-        // Audit stream close (issue #158) — fires on every producer exit path.
+        // Audit stream close — fires on every producer exit path.
         //
-        // Stamped with `listener_shard`, not `shard` (issue #1596 review,
-        // P2). `shard` is the shard this stream started on. A rebind
-        // earlier in the loop may have since moved `listener_shard` on,
-        // and `db_conn_for_execution` above already checks out that
-        // CURRENT shard. Using `shard` here would write the close record
-        // to the target database while attributing it to the source
-        // shard. That corrupts per-shard audit attribution for every
-        // migrated long-lived stream.
+        // Stamped with `listener_shard`, not `shard`. `shard` is the shard this stream started on.
+        // A rebind earlier in the loop may have since moved `listener_shard` on, and
+        // `db_conn_for_execution` above already checks out that CURRENT shard. Using `shard` here
+        // would write the close record to the target database while attributing it to the source
+        // shard. That corrupts per-shard audit attribution for every migrated long-lived stream.
         if let Ok(mut conn) = db_conn_for_execution(&api_clone, exec_id).await {
             let target = exec_id.to_string();
             let ar = NewAuditRecord {
@@ -804,9 +756,9 @@ mod stream_end_reason_tests {
 
     #[test]
     fn authoritative_terminated_state_overrides_cancelled_event_label() {
-        // The reused WorkflowCancelled event yields "cancelled". But a
-        // force-terminated run's row state is TERMINATED, and the authoritative
-        // state must win, so stream-end surfaces "terminated" (issue #504).
+        // The reused WorkflowCancelled event yields "cancelled". But a force-terminated run's row
+        // state is TERMINATED, and the authoritative state must win, so stream-end surfaces
+        // "terminated".
         assert_eq!(
             stream_end_reason(Some("TERMINATED"), "cancelled"),
             "terminated"
@@ -839,8 +791,8 @@ mod stream_end_reason_tests {
 
     #[test]
     fn non_terminal_or_missing_state_falls_back_to_event_label() {
-        // Pre-existing not-yet-committed race: a terminal event was observed
-        // before the state column flipped — keep the event-derived label.
+        // Not-yet-committed race: a terminal event was observed before the state column flipped —
+        // keep the event-derived label.
         assert_eq!(stream_end_reason(Some("RUNNING"), "cancelled"), "cancelled");
         assert_eq!(stream_end_reason(None, "terminated"), "terminated");
     }

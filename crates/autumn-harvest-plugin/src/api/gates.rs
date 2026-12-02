@@ -16,8 +16,6 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use serde::Deserialize;
 
-// ── Admission gate handlers (issue #377) ──────────────────────────────────────
-
 /// Request body for `POST /admin/gates`.
 #[derive(Debug, Deserialize)]
 pub(super) struct CreateGateRequest {
@@ -53,9 +51,8 @@ pub(super) async fn list_gates_handler(
     match admission_gate_db::list_gates(&mut conn).await {
         Ok(rows) => {
             let views: Vec<AdmissionGateView> = rows.iter().map(AdmissionGateView::from).collect();
-            // Issue #618 (AC5): show the start-producer contract with the gates.
-            // An operator then sees which in-process producers honour a gate
-            // and which are exempt by design, with a rationale.
+            // Show the start-producer contract with the gates. An operator then sees which
+            // in-process producers honour a gate and which are exempt by design, with a rationale.
             let producers = autumn_harvest::admission_gate::producer_contract();
             (
                 StatusCode::OK,
@@ -79,17 +76,15 @@ pub(super) async fn list_gates_handler(
 /// fail-closed. Returns the reloaded active-gate count for the
 /// `admission_gates_active` metric.
 ///
-/// On a reload FAILURE, arm fail-closed (issue #618) and return `None`. While
-/// the gate table is unreadable, `check()` must return the synthetic block.
-/// `check()` is the API and fresh-admission path, which CAN retry. It blocks
-/// until a successful refresh reconciles ALL active gates. The snapshot holds
-/// only this replica's write-through delta. It can be MISSING the gate of
-/// another replica. Example: replica B creates a Fleet gate. This replica then
-/// creates a narrower gate and fails its reload. A non-matching start would
-/// then slip past the gate of B uncounted. On the lift path, this briefly
-/// re-blocks the just-lifted work. For a safety control in a gate-table
-/// outage, that OVER-BLOCK is correct: over-block briefly rather than leak.
-/// The background refresh bounds it to 1s or less.
+/// On a reload FAILURE, arm fail-closed and return `None`. While the gate table is unreadable,
+/// `check()` must return the synthetic block. `check()` is the API and fresh-admission path, which
+/// CAN retry. It blocks until a successful refresh reconciles ALL active gates. The snapshot holds
+/// only this replica's write-through delta. It can be MISSING the gate of another replica. Example:
+/// replica B creates a Fleet gate. This replica then creates a narrower gate and fails its reload.
+/// A non-matching start would then slip past the gate of B uncounted. On the lift path, this
+/// briefly re-blocks the just-lifted work. For a safety control in a gate-table outage, that
+/// OVER-BLOCK is correct: over-block briefly rather than leak. The background refresh bounds it to
+/// 1s or less.
 ///
 /// The already-applied write-through delta is retained and load-bearing.
 /// `check_cached` is the completion-trigger / in-flight-continuation path, which
@@ -174,22 +169,18 @@ pub(super) async fn create_gate_handler(
 
     match result {
         Ok(gate) => {
-            // Write-through the just-persisted gate into the in-memory snapshot
-            // (issue #618) BEFORE the full refresh. This replica then honours
-            // the new gate even if the follow-up load fails. The gate was
-            // persisted to the DB first (create_gate above), so the snapshot is now
-            // accurate for this change regardless of the refresh outcome. This
-            // matters most for the completion-trigger path (`check_cached`). It
-            // does NOT retry after a synthetic fail-closed block. A stale-open
-            // snapshot here would durably MISS the new gate.
+            // Write-through the just-persisted gate into the in-memory snapshot BEFORE the full
+            // refresh. This replica then honours the new gate even if the follow-up load fails. The
+            // gate was persisted to the DB first (create_gate above), so the snapshot is now
+            // accurate for this change regardless of the refresh outcome. This matters most for the
+            // completion-trigger path (`check_cached`). It does NOT retry after a synthetic
+            // fail-closed block. A stale-open snapshot here would durably MISS the new gate.
             api_state.gate_cache().apply_created(gate.clone());
-            // Reconcile any OTHER concurrent changes with a full refresh. On a
-            // reload failure, arm fail-closed so check() blocks fresh admissions
-            // until the gate table is readable (issue #618; see
-            // reconcile_gate_cache_after_mutation for the full rationale). The
-            // write-through above is retained: check_cached ignores the
-            // fail-closed flag and keeps honouring the just-created gate, so
-            // completion triggers / in-flight continuation are unaffected.
+            // Reconcile any OTHER concurrent changes with a full refresh. On a reload failure, arm
+            // fail-closed so check() blocks fresh admissions until the gate table is readable (see
+            // reconcile_gate_cache_after_mutation for the full rationale). The write-through above
+            // is retained: check_cached ignores the fail-closed flag and keeps honouring the
+            // just-created gate, so completion triggers / in-flight continuation are unaffected.
             if let Some(count) = reconcile_gate_cache_after_mutation(
                 api_state.gate_cache().as_ref(),
                 "create",
@@ -272,25 +263,22 @@ pub(super) async fn lift_gate_handler(
     let id_str = id.to_string();
     match admission_gate_db::lift_gate(&mut conn, id, &actor).await {
         Ok(Some(_gate)) => {
-            // Write-through the lift into the in-memory snapshot (issue #618)
-            // BEFORE the full refresh. The just-lifted gate then stops matching
-            // on this replica, even if the follow-up load fails. The lift
-            // was persisted to the DB first (lift_gate above). This makes a lift
-            // durable for the completion-trigger path (`check_cached`). A
-            // stale-open snapshot here would keep dropping targets as
-            // admission_blocked against a gate the operator already lifted.
+            // Write-through the lift into the in-memory snapshot BEFORE the full refresh. The
+            // just-lifted gate then stops matching on this replica, even if the follow-up load
+            // fails. The lift was persisted to the DB first (lift_gate above). This makes a lift
+            // durable for the completion-trigger path (`check_cached`). A stale-open snapshot here
+            // would keep dropping targets as admission_blocked against a gate the operator already
+            // lifted.
             api_state.gate_cache().apply_lifted(id);
-            // Reconcile any OTHER concurrent changes with a full refresh. On a
-            // reload failure, arm fail-closed so check() blocks fresh admissions
-            // until the gate table is readable (issue #618; see
-            // reconcile_gate_cache_after_mutation for the full rationale). This
-            // briefly OVER-BLOCKS, including the just-lifted work. That is the
-            // correct conservative behaviour for a safety control during a
-            // gate-table outage. It is better to over-block briefly than to leak a
-            // start past the still-active gate of another replica. The <=1s
-            // refresh bounds the over-block. The write-through above is retained:
-            // check_cached ignores the fail-closed flag and the lifted gate no
-            // longer matches there, so in-flight continuation is unaffected.
+            // Reconcile any OTHER concurrent changes with a full refresh. On a reload failure, arm
+            // fail-closed so check() blocks fresh admissions until the gate table is readable (see
+            // reconcile_gate_cache_after_mutation for the full rationale). This briefly
+            // OVER-BLOCKS, including the just-lifted work. That is the correct conservative
+            // behaviour for a safety control during a gate-table outage. It is better to over-block
+            // briefly than to leak a start past the still-active gate of another replica. The <=1s
+            // refresh bounds the over-block. The write-through above is retained: check_cached
+            // ignores the fail-closed flag and the lifted gate no longer matches there, so
+            // in-flight continuation is unaffected.
             if let Some(count) = reconcile_gate_cache_after_mutation(
                 api_state.gate_cache().as_ref(),
                 "lift",

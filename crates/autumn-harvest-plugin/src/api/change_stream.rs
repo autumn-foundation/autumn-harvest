@@ -68,16 +68,15 @@ async fn connect_change_listeners(
     futures::future::try_join_all(connects).await
 }
 
-/// `GET /workflows/changes/stream` (issue #1982): a live signal for list views.
+/// `GET /workflows/changes/stream`: a live signal for list views.
 ///
-/// The stream listens to `harvest_events` on each shard. That is the channel
-/// of the #324 stream. It sends `event: changed` with the count of
-/// notifications since the last frame, at most once each second. A frame
-/// holds no run id and no payload. A client fetches the list again.
+/// The stream listens to `harvest_events` on each shard. That is the channel of the stream. It
+/// sends `event: changed` with the count of notifications since the last frame, at most once each
+/// second. A frame holds no run id and no payload. A client fetches the list again.
 ///
-/// The route is admin-gated, the same as #324. Each stream holds one `LISTEN`
-/// connection for each shard. When a listener closes, the stream sends
-/// `event: stream-error` and ends, so the client connects again.
+/// The route is admin-gated, like the execution event stream. Each stream holds one `LISTEN`
+/// connection for each shard. When a listener closes, the stream sends `event: stream-error` and
+/// ends, so the client connects again.
 pub(super) async fn stream_workflow_changes(
     Extension(api_state): Extension<HarvestApiState>,
     session: Option<axum::extract::Extension<Session>>,

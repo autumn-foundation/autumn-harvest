@@ -26,27 +26,22 @@ use diesel_async::RunQueryDsl;
 use jiff_diesel::ToDiesel;
 use serde::{Deserialize, Serialize};
 
-// ── Rate Limit Management ──────────────────────────────────────────────────
-
 pub(super) async fn list_rate_limits(
     Extension(api_state): Extension<HarvestApiState>,
 ) -> Result<Json<Vec<RateLimitBucketView>>, AutumnError> {
     use autumn_harvest::schema::harvest_rate_limit_buckets::dsl::harvest_rate_limit_buckets;
 
     let pool = api_state.storage_pool().map_err(map_error)?;
-    // Every shard below is reached before this count is used: a connection
-    // or query error bails out via `?` first. So this is exactly the
-    // reachable-shard count `build_rate_limit_bucket_view` needs to spot a
-    // key that is missing a row on some shard (issue #1222).
+    // Every shard below is reached before this count is used: a connection or query error bails out
+    // via `?` first. So this is exactly the reachable-shard count `build_rate_limit_bucket_view`
+    // needs to spot a key that is missing a row on some shard.
     let shard_count = pool.iter_shards().count();
 
-    // Aggregate across all shards so operators see every configured key.
-    // `set_rate_limit` writes rate-limit config to all shards. A TTL'd pacing
-    // override (issue #945) can still diverge across shards after a partial
-    // write or an outage recovery. Collect EVERY shard's row per key, not just
-    // a single "representative" pick. Cross-shard override
-    // disagreement is then detected, not silently hidden behind whichever
-    // shard's row happened to be kept (issue #945).
+    // Aggregate across all shards so operators see every configured key. `set_rate_limit` writes
+    // rate-limit config to all shards. A TTL'd pacing override can still diverge across shards
+    // after a partial write or an outage recovery. Collect EVERY shard's row per key, not just a
+    // single "representative" pick. Cross-shard override disagreement is then detected, not
+    // silently hidden behind whichever shard's row happened to be kept.
     let mut per_key: std::collections::BTreeMap<String, Vec<RateLimitBucket>> =
         std::collections::BTreeMap::new();
 
@@ -72,26 +67,23 @@ pub(super) async fn list_rate_limits(
     ))
 }
 
-/// Merges one key's per-shard `RateLimitBucket` rows into a single
-/// [`RateLimitBucketView`], reporting cross-shard override disagreement
-/// (issue #945) alongside the pre-existing worst-case
-/// (lowest-tokens) representative-row selection.
+/// Merges one key's per-shard `RateLimitBucket` rows into a single [`RateLimitBucketView`],
+/// reporting cross-shard override disagreement alongside the worst-case (lowest-tokens)
+/// representative-row selection.
 ///
-/// `shard_count` is the number of reachable shards queried by
-/// [`list_rate_limits`]. It can exceed `rows.len()`. A shard with no row for
-/// this key has not lazily created its bucket yet.
+/// `shard_count` is the number of reachable shards queried by [`list_rate_limits`]. It can exceed
+/// `rows.len()`. A shard with no row for this key has not lazily created its bucket yet.
 ///
-/// That shard is not "no policy". It carries an un-overridden baseline
-/// policy, not yet materialized. It will diverge from an active override on
-/// a sibling shard the moment it materializes (issue #1222). Each such
-/// shard counts as one inactive entry toward disagreement, the same as an
+/// That shard is not "no policy". It carries an un-overridden baseline policy, not yet
+/// materialized. It will diverge from an active override on a sibling shard the moment it
+/// materializes. Each such shard counts as one inactive entry toward disagreement, the same as an
 /// explicit inactive row would.
 ///
 /// # Panics
 ///
-/// Never in practice. `rows` is always non-empty here. It comes from the
-/// `BTreeMap<String, Vec<RateLimitBucket>>` entries in [`list_rate_limits`],
-/// which only inserts a key with at least one row.
+/// Never in practice. `rows` is always non-empty here. It comes from the `BTreeMap<String,
+/// Vec<RateLimitBucket>>` entries in [`list_rate_limits`], which only inserts a key with at least
+/// one row.
 fn build_rate_limit_bucket_view(
     rows: &[RateLimitBucket],
     shard_count: usize,
@@ -122,15 +114,12 @@ fn build_rate_limit_bucket_view(
     effective_per_shard.extend(std::iter::repeat_n(no_row_yet, missing_shards));
     let disagreement = queue::pacing_shards_disagree(&effective_per_shard);
 
-    // Representative row: prefer an ACTIVE override row whenever any shard
-    // has one. An operator scans this list for "which keys are currently
-    // overridden right now?". That operator must never silently miss one
-    // because a *different*, non-overridden shard has fewer tokens
-    // (issue #945). This mirrors the active-override preference of
-    // `get_start_throttle_pacing_override`. Among a homogeneous set (all
-    // active, or all inactive), keep the pre-existing worst-case (lowest
-    // tokens) heuristic. Operators then still see the most depleted shard
-    // rather than an optimistically full one.
+    // Representative row: prefer an ACTIVE override row whenever any shard has one. An operator
+    // scans this list for "which keys are currently overridden right now?". That operator must
+    // never silently miss one because a *different*, non-overridden shard has fewer tokens. This
+    // mirrors the active-override preference of `get_start_throttle_pacing_override`. Among a
+    // homogeneous set (all active, or all inactive), keep the worst-case (lowest tokens) heuristic.
+    // Operators then still see the most depleted shard rather than an optimistically full one.
     let is_active =
         |b: &RateLimitBucket| b.override_expires_at.is_some_and(|expires| expires > now);
     #[expect(clippy::expect_used, reason = "callers pass a non-empty `rows`")]
@@ -173,14 +162,12 @@ pub(super) async fn set_rate_limit(
 
     let pool = api_state.storage_pool().map_err(map_error)?;
 
-    // `baseline_set_at` marks this bucket as carrying a PERMANENT operator
-    // baseline, which exempts it from the idle-bucket GC (issue #1127). This
-    // route validates nothing against the registry. An operator can target a
-    // per-tenant `dyn-rate:`/`start-throttle:` key, for example to clamp a noisy
-    // tenant. A GC of such a row would silently revert the clamp to the
-    // code-declared rate the next time that tenant appeared. The sweep likewise
-    // refuses to collect a bucket under a live TTL'd pacing override (issue
-    // #945). A background pass never destroys deliberate operator intent.
+    // `baseline_set_at` marks this bucket as carrying a PERMANENT operator baseline, which exempts
+    // it from the idle-bucket GC. This route validates nothing against the registry. An operator
+    // can target a per-tenant `dyn-rate:`/`start-throttle:` key, for example to clamp a noisy
+    // tenant. A GC of such a row would silently revert the clamp to the code-declared rate the next
+    // time that tenant appeared. The sweep likewise refuses to collect a bucket under a live TTL'd
+    // pacing override. A background pass never destroys deliberate operator intent.
     let upsert_sql = "INSERT INTO harvest_rate_limit_buckets \
          (key, refill_rate, burst, tokens, last_refilled_at, created_at, updated_at, baseline_set_at) \
          VALUES ($1, $2, $3, $3, NOW(), NOW(), NOW(), NOW()) \
@@ -251,7 +238,7 @@ pub(super) async fn set_rate_limit(
     Ok(Json(BasicAck { ok: true }))
 }
 
-// ── TTL'd Pacing Overrides (rate limits + start throttles, issue #945) ─────
+// ── TTL'd Pacing Overrides (rate limits + start throttles) ─────
 //
 // A temporary, self-expiring layer on top of an already-*declared* rate
 // limit or start throttle. The legacy `POST /admin/rate-limits/{key}` above
@@ -262,8 +249,7 @@ pub(super) async fn set_rate_limit(
 // no operator action to revert: a plain `override_expires_at > NOW()` check
 // expires them.
 
-/// Validates a pacing-override TTL and computes its absolute expiry
-/// (issue #945).
+/// Validates a pacing-override TTL and computes its absolute expiry.
 ///
 /// `ttl_secs` must be non-zero, because an override with no lifetime is
 /// meaningless. Use the permanent `POST /admin/rate-limits/{key}` route for a
@@ -288,28 +274,22 @@ pub(super) fn pacing_override_expiry(ttl_secs: u64) -> Result<jiff::Timestamp, A
     Ok(now.checked_add(delta).unwrap_or(now))
 }
 
-/// Response body for the TTL'd pacing-override SET/CLEAR/GET routes (issue
-/// #945).
+/// Response body for the TTL'd pacing-override SET/CLEAR/GET routes.
 ///
-/// `declared_*` is the baseline that `effective_*`/`override_active` are
-/// computed against. It MUST be the persisted bucket row's own
-/// `refill_rate`/`burst` columns whenever a row exists. It is never the
-/// registered `#[activity(rate_limit(...))]` / `#[workflow(throttle(...))]`
-/// policy passed through unread. The two can diverge. The separate, permanent
-/// `POST /admin/rate-limits/{key}` route (issue #332/#699) can change a
-/// bucket's baseline columns independently. This override's upsert/clear SQL
-/// deliberately never touches `refill_rate`/`burst`. The registry value would
-/// then yield an `effective_*` that dispatch does not enforce (issue #945).
-/// So every SET/CLEAR call site reads the row's baseline back via the
-/// `RETURNING refill_rate, burst` clause of the shared SQL builders
-/// ([`PersistedBaseline`]) and passes *that* here. It falls back to the live
-/// registry declaration only when no reachable shard has a bucket row yet. A
-/// fresh bucket is always seeded at the registry's declared value (see
-/// [`pacing_override_upsert_sql`]), so the two agree there.
-/// `override_*` reports the raw override state just written (`None` after a
-/// clear). `effective_*`/`override_active` mirror
-/// [`queue::resolve_effective_rate_limit`]: what dispatch enforces right now,
-/// computed without a second query round-trip.
+/// `declared_*` is the baseline that `effective_*`/`override_active` are computed against. It MUST
+/// be the persisted bucket row's own `refill_rate`/`burst` columns whenever a row exists. It is
+/// never the registered `#[activity(rate_limit(...))]` / `#[workflow(throttle(...))]` policy passed
+/// through unread. The two can diverge. The separate, permanent `POST /admin/rate-limits/{key}`
+/// route can change a bucket's baseline columns independently. This override's upsert/clear SQL
+/// deliberately never touches `refill_rate`/`burst`. The registry value would then yield an
+/// `effective_*` that dispatch does not enforce. So every SET/CLEAR call site reads the row's
+/// baseline back via the `RETURNING refill_rate, burst` clause of the shared SQL builders
+/// ([`PersistedBaseline`]) and passes *that* here. It falls back to the live registry declaration
+/// only when no reachable shard has a bucket row yet. A fresh bucket is always seeded at the
+/// registry's declared value (see [`pacing_override_upsert_sql`]), so the two agree there.
+/// `override_*` reports the raw override state just written (`None` after a clear).
+/// `effective_*`/`override_active` mirror [`queue::resolve_effective_rate_limit`]: what dispatch
+/// enforces right now, computed without a second query round-trip.
 #[derive(Debug, Serialize)]
 pub(super) struct PacingOverrideResponse {
     key: String,
@@ -354,19 +334,16 @@ impl PacingOverrideResponse {
     }
 }
 
-/// Rate-limit bucket state surfaced by `GET /admin/rate-limits` (issue
-/// #945). Every field that the pre-#945 raw-model response already carried is
-/// preserved **unchanged**:
+/// Rate-limit bucket state surfaced by `GET /admin/rate-limits`. Every field of the raw
+/// `RateLimitBucket` model is preserved **unchanged**:
 /// `key`/`refill_rate`/`burst`/`tokens`/`last_refilled_at`/`created_at`/
-/// `updated_at`/`override_refill_rate`/`override_burst`/`override_expires_at`.
-/// An existing consumer parsing e.g. `entry["burst"]` keeps working. Four new
-/// computed fields follow. `override_active`, `effective_refill_rate` and
-/// `effective_burst` resolve what dispatch is actually enforcing right now.
-/// `shard_disagreement` reports whether the fleet's shards
-/// disagree on that state.
+/// `updated_at`/`override_refill_rate`/`override_burst`/`override_expires_at`. A consumer parsing
+/// e.g. `entry["burst"]` keeps working. Four computed fields follow. `override_active`,
+/// `effective_refill_rate` and `effective_burst` resolve what dispatch is actually enforcing right
+/// now. `shard_disagreement` reports whether the fleet's shards disagree on that state.
 ///
-/// This is purely additive on top of the raw `RateLimitBucket` shape;
-/// nothing is renamed or removed.
+/// This is purely additive on top of the raw `RateLimitBucket` shape; nothing is renamed or
+/// removed.
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct RateLimitBucketView {
     key: String,
@@ -379,8 +356,7 @@ pub(super) struct RateLimitBucketView {
     override_refill_rate: Option<f64>,
     override_burst: Option<f64>,
     override_expires_at: Option<jiff::Timestamp>,
-    /// Whether `override_expires_at` is set and strictly in the future
-    /// (issue #945).
+    /// Whether `override_expires_at` is set and strictly in the future.
     override_active: bool,
     /// The refill rate actually enforced right now: the override's, when
     /// `override_active`, else the declared baseline `refill_rate`.
@@ -388,23 +364,20 @@ pub(super) struct RateLimitBucketView {
     /// The burst actually enforced right now: the override's, when
     /// `override_active`, else the declared baseline `burst`.
     effective_burst: f64,
-    /// Whether the shards backing this key's rows disagree on override
-    /// state or resolved effective pacing (issue #945).
-    /// `false` for a single-shard row on its own. Only
-    /// [`build_rate_limit_bucket_view`] sets it `true`, because it has the
-    /// multi-shard context that [`From<RateLimitBucket>`] lacks. When `true`,
-    /// the other fields above still reflect a best-effort representative shard
-    /// that prefers an active override. An operator should not treat them as
-    /// authoritative for every shard.
+    /// Whether the shards backing this key's rows disagree on override state or resolved effective
+    /// pacing. `false` for a single-shard row on its own. Only [`build_rate_limit_bucket_view`]
+    /// sets it `true`, because it has the multi-shard context that [`From<RateLimitBucket>`] lacks.
+    /// When `true`, the other fields above still reflect a best-effort representative shard that
+    /// prefers an active override. An operator should not treat them as authoritative for every
+    /// shard.
     shard_disagreement: bool,
-    /// When an operator last wrote this bucket's permanent baseline through
-    /// `POST /admin/rate-limits/{key}`. Non-`null` also means the row is
-    /// **exempt** from the idle rate-limit-bucket GC (issue #1127) — the
-    /// answer to "why has this bucket never been collected?".
+    /// When an operator last wrote this bucket's permanent baseline through `POST
+    /// /admin/rate-limits/{key}`. Non-`null` also means the row is **exempt** from the idle
+    /// rate-limit-bucket GC — the answer to "why has this bucket never been collected?".
     baseline_set_at: Option<jiff::Timestamp>,
-    /// When the engine last (re-)registered this bucket (issue #1127). With
-    /// `last_refilled_at` and `updated_at` this is the GC's idleness clock, so
-    /// it is also the answer to "why has this bucket not been collected yet?".
+    /// When the engine last (re-)registered this bucket. With `last_refilled_at` and `updated_at`
+    /// this is the GC's idleness clock, so it is also the answer to "why has this bucket not been
+    /// collected yet?".
     last_registered_at: Option<jiff::Timestamp>,
 }
 
@@ -439,8 +412,8 @@ impl From<RateLimitBucket> for RateLimitBucketView {
     }
 }
 
-/// Builds the `INSERT ... ON CONFLICT (key) DO UPDATE` statement that sets
-/// (or replaces) a bucket's TTL'd pacing override (issue #945).
+/// Builds the `INSERT... ON CONFLICT (key) DO UPDATE` statement that sets (or replaces) a bucket's
+/// TTL'd pacing override.
 ///
 /// **Settles the token bucket in the same statement that rewrites the
 /// effective rate.** It must update `tokens` and `last_refilled_at` too.
@@ -484,12 +457,10 @@ pub(super) fn pacing_override_upsert_sql() -> String {
 /// Row returned by the `RETURNING refill_rate, burst` clause on
 /// [`pacing_override_upsert_sql`]/[`pacing_override_clear_sql`].
 ///
-/// It holds the bucket's *persisted* baseline right after the write. The
-/// SET/CLEAR handlers pass it to [`PacingOverrideResponse::build`] in place of
-/// the registry-declared value (issue #945). The separate, permanent
-/// `POST /admin/rate-limits/{key}` route can change these columns
-/// independently, and this override's `ON CONFLICT`/`UPDATE` never touches
-/// them.
+/// It holds the bucket's *persisted* baseline right after the write. The SET/CLEAR handlers pass it
+/// to [`PacingOverrideResponse::build`] in place of the registry-declared value. The separate,
+/// permanent `POST /admin/rate-limits/{key}` route can change these columns independently, and this
+/// override's `ON CONFLICT`/`UPDATE` never touches them.
 #[derive(diesel::QueryableByName)]
 pub(super) struct PersistedBaseline {
     #[diesel(sql_type = diesel::sql_types::Double)]
@@ -498,8 +469,7 @@ pub(super) struct PersistedBaseline {
     pub(super) burst: f64,
 }
 
-/// Builds the `UPDATE ... WHERE key = $1` statement that clears a bucket's
-/// pacing override (issue #945).
+/// Builds the `UPDATE... WHERE key = $1` statement that clears a bucket's pacing override.
 ///
 /// Settles the bucket for the same reason as [`pacing_override_upsert_sql`],
 /// in the opposite direction. Suppose a high-refill-rate override is cleared on
@@ -533,21 +503,18 @@ pub(super) struct RateLimitPacingOverrideRequest {
     ttl_secs: u64,
 }
 
-/// `POST /admin/rate-limits/{activity_name}/override` — set (or replace) a
-/// TTL'd runtime pacing override on top of a *declared* per-activity rate
-/// limit (issue #945).
+/// `POST /admin/rate-limits/{activity_name}/override` — set (or replace) a TTL'd runtime pacing
+/// override on top of a *declared* per-activity rate limit.
 ///
 /// Each call **replaces** the whole override. A field omitted from this call
 /// reverts to the declared baseline, even if a *previous* call had
 /// overridden it. It is not merged forward with that earlier call.
 ///
-/// `404` when `activity_name` is not a registered activity, or is registered
-/// but declares no rate limit. `409` when the activity's rate limit is
-/// dynamically per-key (`rate_limit(key = ...)`, issue #699). A pacing
-/// override targets one static bucket. It cannot disambiguate which
-/// resolved tenant key's bucket to override. `400` on a non-finite/
-/// non-positive `refill_rate`/`burst`, an omitted `refill_rate`/`burst`
-/// pair, or a `ttl_secs` of zero or above the server cap.
+/// `404` when `activity_name` is not a registered activity, or is registered but declares no rate
+/// limit. `409` when the activity's rate limit is dynamically per-key (`rate_limit(key =...)`). A
+/// pacing override targets one static bucket. It cannot disambiguate which resolved tenant key's
+/// bucket to override. `400` on a non-finite/ non-positive `refill_rate`/`burst`, an omitted
+/// `refill_rate`/`burst` pair, or a `ttl_secs` of zero or above the server cap.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn set_rate_limit_pacing_override(
     headers: axum::http::HeaderMap,
@@ -708,10 +675,8 @@ pub(super) async fn set_rate_limit_pacing_override(
         .rate_limit_key
         .map_or_else(|| activity_name.clone(), std::string::ToString::to_string);
 
-    // Fan out over every shard the ROUTER knows about. Do not merely use
-    // every shard this process holds a live pool for (issue #1229,
-    // finding 1). See the identical comment in
-    // `set_start_throttle_pacing_override`.
+    // Fan out over every shard the ROUTER knows about. Do not merely use every shard this process
+    // holds a live pool for. See the identical comment in `set_start_throttle_pacing_override`.
     let pools = crate::shard_fanout::pools_by_shard(&api_state);
     let expected = crate::shard_fanout::expected_shards_for(Some(&runtime), &pools);
 
@@ -773,8 +738,8 @@ pub(super) async fn set_rate_limit_pacing_override(
     .await
 }
 
-/// `DELETE /admin/rate-limits/{activity_name}/override` — clear a TTL'd
-/// runtime pacing override before its TTL elapses (issue #945).
+/// `DELETE /admin/rate-limits/{activity_name}/override` — clear a TTL'd runtime pacing override
+/// before its TTL elapses.
 ///
 /// Idempotent: clearing an activity with no active override still returns
 /// `200` reporting the declared baseline (`override_active: false`). `404`/
@@ -858,10 +823,8 @@ pub(super) async fn clear_rate_limit_pacing_override(
         .rate_limit_key
         .map_or_else(|| activity_name.clone(), std::string::ToString::to_string);
 
-    // Fan out over every shard the ROUTER knows about. Do not merely use
-    // every shard this process holds a live pool for (issue #1229,
-    // finding 1). See the identical comment in
-    // `set_start_throttle_pacing_override`.
+    // Fan out over every shard the ROUTER knows about. Do not merely use every shard this process
+    // holds a live pool for. See the identical comment in `set_start_throttle_pacing_override`.
     let pools = crate::shard_fanout::pools_by_shard(&api_state);
     let expected = crate::shard_fanout::expected_shards_for(Some(&runtime), &pools);
 
@@ -952,11 +915,10 @@ mod build_rate_limit_bucket_view_tests {
         assert!(!view.shard_disagreement);
     }
 
-    /// Issue #1222: a shard with no row for this key has not lazily
-    /// created its bucket yet. It will enforce the un-overridden baseline
-    /// on its next dispatch -- a different effective rate than an active
-    /// override on a sibling shard. `shard_count` above `rows.len()` must
-    /// count as disagreement, the same as an explicit inactive row would.
+    /// A shard with no row for this key has not lazily created its bucket yet. It will enforce the
+    /// un-overridden baseline on its next dispatch -- a different effective rate than an active
+    /// override on a sibling shard. `shard_count` above `rows.len()` must count as disagreement,
+    /// the same as an explicit inactive row would.
     #[test]
     fn disagrees_when_a_shard_has_no_row_at_all() {
         let now = jiff::Timestamp::now();
@@ -1041,14 +1003,14 @@ mod rate_limit_bucket_view_tests {
     fn no_override_reports_declared_as_effective() {
         let view = RateLimitBucketView::from(bucket(None, None, None));
         assert!(!view.override_active);
-        // Existing (pre-#945) field names are preserved unchanged for the
-        // list endpoint -- no rename, purely additive.
+        // The raw field names are preserved unchanged for the list endpoint -- no rename, purely
+        // additive.
         assert_eq!(view.key, "send_email");
         assert!((view.refill_rate - 5.0).abs() < 1e-9);
         assert!((view.burst - 10.0).abs() < 1e-9);
         assert!((view.tokens - 3.0).abs() < 1e-9);
         assert_eq!(view.override_expires_at, None);
-        // New computed fields.
+        // Computed fields.
         assert!((view.effective_refill_rate - 5.0).abs() < 1e-9);
         assert!((view.effective_burst - 10.0).abs() < 1e-9);
     }

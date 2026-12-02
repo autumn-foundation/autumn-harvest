@@ -14,8 +14,6 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
 
-// ── Scoped API tokens (issue #942) ───────────────────────────────────────────
-
 /// Request body for `POST /admin/tokens`.
 #[derive(serde::Deserialize)]
 pub(super) struct CreateTokenRequest {
@@ -30,9 +28,8 @@ pub(super) struct CreateTokenRequest {
         deserialize_with = "autumn_harvest::time::parse::de::optional"
     )]
     pub(super) expires_at: Option<jiff::Timestamp>,
-    /// Optional tenant claim (issue #1977). A tenant-bound token reaches only
-    /// the runs of its tenant, through the tenant-scoped routes. It must be 1
-    /// to 128 bytes of visible ASCII, with no spaces.
+    /// Optional tenant claim. A tenant-bound token reaches only the runs of its tenant, through the
+    /// tenant-scoped routes. It must be 1 to 128 bytes of visible ASCII, with no spaces.
     #[serde(default)]
     tenant: Option<String>,
 }
@@ -73,8 +70,7 @@ pub(super) async fn create_token_handler(
     }
 
     if body.tenant.is_some() && !api_state.stores_run_tenants() {
-        // Issue #2469: the binding layer would refuse every call of this
-        // token, so refuse the mint.
+        // The binding layer would refuse every call of this token, so refuse the mint.
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -176,8 +172,7 @@ pub(super) async fn list_tokens_handler(
     }
 }
 
-/// The answer when no token or audit store is installed yet. It is the
-/// answer of the Postgres path before issue #2469.
+/// The answer when no token or audit store is installed yet. It is the answer of the Postgres path.
 fn no_auth_store() -> AutumnError {
     AutumnError::internal_server_error(HarvestError::Config(
         "harvest storage pool is not configured".to_string(),

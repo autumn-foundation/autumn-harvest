@@ -69,9 +69,9 @@ pub(super) struct ScheduleEntry {
     pub(super) max_active_runs: i32,
     pub(super) catchup: bool,
     pub(super) last_backfill: Option<BackfillSummary>,
-    /// Stored workflow input dispatched with every scheduled run (issue #771
-    /// AC10: an in-place input edit must be visible on the list/get/patch
-    /// responses immediately). `null` when the schedule row carries none.
+    /// Stored workflow input dispatched with every scheduled run (an in-place input edit must be
+    /// visible on the list/get/patch responses immediately). `null` when the schedule row carries
+    /// none.
     pub(super) workflow_input: Option<serde_json::Value>,
     /// Maximum jitter window in seconds. 0 means no jitter.
     pub(super) jitter_secs: i64,
@@ -84,68 +84,63 @@ pub(super) struct ScheduleEntry {
     pub(super) buffered_count: usize,
     /// Maximum buffered slots under `buffer_all`. 0 for other policies.
     pub(super) buffer_all_max: i32,
-    /// Optional named calendar attached to this schedule (issue #337). `null` = no filtering.
+    /// Optional named calendar attached to this schedule. `null` = no filtering.
     pub(super) calendar_name: Option<String>,
-    /// What to do when the fire date is calendar-excluded (issue #337).
+    /// What to do when the fire date is calendar-excluded.
     pub(super) skip_policy: String,
-    /// Auto-pause after this many consecutive execution failures (issue #360). `null` = disabled.
+    /// Auto-pause after this many consecutive execution failures. `null` = disabled.
     pub(super) consecutive_failure_limit: Option<i32>,
-    /// Current consecutive failure count (issue #360). Resets to 0 on success or resume.
+    /// Current consecutive failure count. Resets to 0 on success or resume.
     pub(super) consecutive_failure_count: i32,
-    /// Timestamp when the schedule was automatically paused (issue #360). `null` = not auto-paused.
+    /// Timestamp when the schedule was automatically paused. `null` = not auto-paused.
     pub(super) auto_paused_at: Option<jiff::Timestamp>,
-    /// Absolute UTC cutoff for this schedule (issue #478). `null` = no cutoff (fires forever).
+    /// Absolute UTC cutoff for this schedule. `null` = no cutoff (fires forever).
     pub(super) end_at: Option<jiff::Timestamp>,
-    /// Total run budget for this schedule (issue #478). `null` = no limit (fires forever).
+    /// Total run budget for this schedule. `null` = no limit (fires forever).
     pub(super) max_runs: Option<i32>,
-    /// Number of executions actually started by this schedule (issue #478).
+    /// Number of executions actually started by this schedule.
     pub(super) runs_started: i32,
-    /// Derived remaining run budget: `max_runs - runs_started` when `max_runs` is set,
-    /// `null` when `max_runs` is `null` (issue #478).
+    /// Derived remaining run budget: `max_runs - runs_started` when `max_runs` is set, `null` when
+    /// `max_runs` is `null`.
     pub(super) remaining_runs: Option<i32>,
-    /// Timestamp when the schedule was exhausted (issue #478). `null` = not yet exhausted.
+    /// Timestamp when the schedule was exhausted. `null` = not yet exhausted.
     pub(super) exhausted_at: Option<jiff::Timestamp>,
-    /// Machine-readable exhaustion reason (issue #478). One of `"end_at_reached"` or
-    /// `"max_runs_exhausted"`. `null` when not exhausted.
+    /// Machine-readable exhaustion reason. One of `"end_at_reached"` or `"max_runs_exhausted"`.
+    /// `null` when not exhausted.
     pub(super) exhausted_reason: Option<String>,
-    /// Effective catchup policy for this schedule (issue #484).
-    /// One of `"skip_all"`, `"most_recent"`, `"window"`, `"unbounded"`.
-    /// Derived from `catchup_policy` column when set, falling back to the `catchup` bool.
+    /// Effective catchup policy for this schedule. One of `"skip_all"`, `"most_recent"`,
+    /// `"window"`, `"unbounded"`. Derived from `catchup_policy` column when set, falling back to
+    /// the `catchup` bool.
     pub(super) catchup_policy_effective: String,
-    /// Window duration in seconds for the `"window"` catchup policy (issue #484).
-    /// `null` for all other policies.
+    /// Window duration in seconds for the `"window"` catchup policy. `null` for all other policies.
     pub(super) catchup_window_secs: Option<i64>,
-    /// Number of missed slots dropped on the most recent recovery tick (issue #484).
-    /// 0 when no recovery has occurred or the policy is `skip_all`/`unbounded`.
+    /// Number of missed slots dropped on the most recent recovery tick. 0 when no recovery has
+    /// occurred or the policy is `skip_all`/`unbounded`.
     pub(super) catchup_dropped_last_recovery: i32,
-    /// Timestamp of the most recent recovery tick that produced drops (issue #484).
-    /// `null` when `catchup_dropped_last_recovery` is 0.
+    /// Timestamp of the most recent recovery tick that produced drops. `null` when
+    /// `catchup_dropped_last_recovery` is 0.
     pub(super) last_catchup_at: Option<jiff::Timestamp>,
-    /// Schedule-level workflow retry policy (issue #523), `null` when unset.
-    /// Exposed so a read-modify-write client can echo it back on the upsert
-    /// endpoint without silently clearing the stored policy.
+    /// Schedule-level workflow retry policy, `null` when unset. Exposed so a read-modify-write
+    /// client can echo it back on the upsert endpoint without silently clearing the stored policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) retry_policy: Option<autumn_harvest::RetryPolicy>,
-    /// Whether this *active* schedule is overdue against its own cadence
-    /// (issue #696): `now − next_run_at > grace`. `grace` is the cadence step,
-    /// plus the configured jitter, plus the scheduler tick interval. It is
-    /// never `true` for a schedule that does not fire on purpose: `is_paused`,
-    /// `auto_paused_at`, `Schedule::Manual`, or `end_at`/`max_runs` exhausted.
-    /// It is never `true` for one deferring at `max_active_runs` either. The
-    /// `harvest.schedule.overdue` gauge is the alertable fleet-wide signal.
+    /// Whether this *active* schedule is overdue against its own cadence: `now − next_run_at >
+    /// grace`. `grace` is the cadence step, plus the configured jitter, plus the scheduler tick
+    /// interval. It is never `true` for a schedule that does not fire on purpose: `is_paused`,
+    /// `auto_paused_at`, `Schedule::Manual`, or `end_at`/`max_runs` exhausted. It is never `true`
+    /// for one deferring at `max_active_runs` either. The `harvest.schedule.overdue` gauge is the
+    /// alertable fleet-wide signal.
     pub(super) overdue: bool,
-    /// How long past its scheduled fire this schedule is (`now − next_run_at`)
-    /// in whole seconds, or `null` when it is not overdue (issue #696).
+    /// How long past its scheduled fire this schedule is (`now − next_run_at`) in whole seconds, or
+    /// `null` when it is not overdue.
     pub(super) overdue_by_secs: Option<i64>,
-    /// Effective hard execution timeout of a run this schedule fires (issue
-    /// #743), in whole seconds. It comes from the `execution_timeout` of the
-    /// registered workflow, or of the DAG's shadow `WorkflowInfo`. `null` when
-    /// none is declared or the registry is unavailable.
+    /// Effective hard execution timeout of a run this schedule fires, in whole seconds. It comes
+    /// from the `execution_timeout` of the registered workflow, or of the DAG's shadow
+    /// `WorkflowInfo`. `null` when none is declared or the registry is unavailable.
     pub(super) execution_timeout_secs: Option<i64>,
-    /// Effective soft SLA of a run this schedule fires (issue #743), in whole
-    /// seconds. It comes from the `sla` of the registered workflow, or of the
-    /// DAG's shadow `WorkflowInfo`. It is clamped to `execution_timeout_secs`
-    /// (AC5). `null` when none is declared or the registry is unavailable.
+    /// Effective soft SLA of a run this schedule fires, in whole seconds. It comes from the `sla`
+    /// of the registered workflow, or of the DAG's shadow `WorkflowInfo`. It is clamped to
+    /// `execution_timeout_secs`. `null` when none is declared or the registry is unavailable.
     pub(super) sla_secs: Option<i64>,
 }
 
@@ -172,11 +167,10 @@ pub(super) fn requested_jitter(
 pub(super) struct CreateWorkflowScheduleRequest {
     pub(super) workflow_name: String,
     pub(super) schedule_expr: String,
-    /// IANA timezone the cron expression is evaluated in (e.g.
-    /// `"America/Los_Angeles"`, `"Europe/London"`, `"UTC"`).
+    /// IANA timezone the cron expression is evaluated in (e.g. `"America/Los_Angeles"`,
+    /// `"Europe/London"`, `"UTC"`).
     ///
-    /// Defaults to `"UTC"`, preserving the pre-existing behavior.
-    /// Ignored for `interval:*` and `manual` expressions.
+    /// Defaults to `"UTC"`. Ignored for `interval:*` and `manual` expressions.
     #[serde(default = "default_timezone")]
     pub(super) timezone: String,
     #[serde(default)]
@@ -189,8 +183,8 @@ pub(super) struct CreateWorkflowScheduleRequest {
     pub(super) paused: bool,
     #[serde(default = "default_queue_name")]
     pub(super) queue_name: String,
-    /// Jitter window in seconds. `0` disables jitter. If the request omits this
-    /// field, the schedule gets `default_schedule_jitter` (issue #1792).
+    /// Jitter window in seconds. `0` disables jitter. If the request omits this field, the schedule
+    /// gets `default_schedule_jitter`.
     #[serde(default)]
     pub(super) jitter_secs: Option<u64>,
     /// Overlap policy string (e.g. `"skip"`, `"buffer_one"`, `"buffer_all"`,
@@ -200,49 +194,46 @@ pub(super) struct CreateWorkflowScheduleRequest {
     /// Maximum buffered slots under `BufferAll`. Defaults to `100`.
     #[serde(default = "default_buffer_all_max")]
     pub(super) buffer_all_max: u32,
-    /// Optional named calendar for business-day / holiday filtering (issue #337).
+    /// Optional named calendar for business-day / holiday filtering.
     #[serde(default)]
     pub(super) calendar: Option<String>,
     /// What to do when the fire date is excluded by the calendar.
     /// Valid values: `"skip"`, `"run_next_business_day"`, `"run_prev_business_day"`.
     #[serde(default = "default_skip_policy")]
     pub(super) skip_policy: String,
-    /// Auto-pause after this many consecutive `FAILED`/`TIMED_OUT` execution completions.
-    /// `null` (the default) disables auto-pause (issue #360).
+    /// Auto-pause after this many consecutive `FAILED`/`TIMED_OUT` execution completions. `null`
+    /// (the default) disables auto-pause.
     #[serde(default)]
     pub(super) consecutive_failure_limit: Option<u32>,
-    /// Absolute UTC cutoff for this schedule (issue #478).
-    /// When `next_run_at >= end_at` the scheduler stops firing and marks the schedule
-    /// exhausted. `null` (the default) = no cutoff.
+    /// Absolute UTC cutoff for this schedule. When `next_run_at >= end_at` the scheduler stops
+    /// firing and marks the schedule exhausted. `null` (the default) = no cutoff.
     #[serde(
         default,
         deserialize_with = "autumn_harvest::time::parse::de::optional"
     )]
     pub(super) end_at: Option<jiff::Timestamp>,
-    /// Total run budget for this schedule (issue #478).
-    /// Once `runs_started` reaches `max_runs` the schedule is exhausted. `null` = no limit.
+    /// Total run budget for this schedule. Once `runs_started` reaches `max_runs` the schedule is
+    /// exhausted. `null` = no limit.
     #[serde(default)]
     pub(super) max_runs: Option<u32>,
-    /// Bounded catchup policy mode (issue #484): one of `"skip_all"`,
-    /// `"most_recent"`, `"window"`, `"unbounded"`. When omitted the legacy
-    /// `catchup` bool governs catchup behaviour and the policy columns are left
-    /// NULL. `"window"` additionally reads `catchup_window_secs`.
+    /// Bounded catchup policy mode: one of `"skip_all"`, `"most_recent"`, `"window"`,
+    /// `"unbounded"`. When omitted the legacy `catchup` bool governs catchup behaviour and the
+    /// policy columns are left NULL. `"window"` additionally reads `catchup_window_secs`.
     ///
     /// As with every field on this upsert endpoint, omitting it on an update
     /// resets the stored policy to "unset" (legacy-bool semantics). Send the
     /// mode explicitly to keep a bounded policy.
     #[serde(default)]
     pub(super) catchup_policy: Option<String>,
-    /// Window length in seconds for `catchup_policy = "window"` (issue #484).
-    /// Ignored for every other mode. `null`/omitted defaults to `0`.
+    /// Window length in seconds for `catchup_policy = "window"`. Ignored for every other mode.
+    /// `null`/omitted defaults to `0`.
     #[serde(default)]
     pub(super) catchup_window_secs: Option<i64>,
-    /// Schedule-level workflow retry policy (issue #523). When set, scheduler
-    /// fires, backfills, and trigger-now runs for this schedule auto-retry a
-    /// `FAILED` run per this policy (taking precedence over the workflow-type
-    /// default). As with every field on this upsert endpoint, omitting it on
-    /// an update resets the stored policy to NULL. The workflow-type default
-    /// then applies. Send it explicitly to keep a schedule policy.
+    /// Schedule-level workflow retry policy. When set, scheduler fires, backfills, and trigger-now
+    /// runs for this schedule auto-retry a `FAILED` run per this policy (taking precedence over the
+    /// workflow-type default). As with every field on this upsert endpoint, omitting it on an
+    /// update resets the stored policy to NULL. The workflow-type default then applies. Send it
+    /// explicitly to keep a schedule policy.
     #[serde(default)]
     pub(super) retry_policy: Option<autumn_harvest::RetryPolicy>,
 }
@@ -261,7 +252,7 @@ where
     Ok(Some(Option::<T>::deserialize(deserializer)?))
 }
 
-/// Request body for `PATCH /admin/schedules/{id}` (issue #771).
+/// Request body for `PATCH /admin/schedules/{id}`.
 ///
 /// Every field is optional — only provided fields change. Nullable fields
 /// (`calendar`, `consecutive_failure_limit`, `end_at`, `max_runs`,
@@ -319,13 +310,11 @@ pub(super) struct UpdateWorkflowScheduleRequest {
     pub(super) catchup_window_secs: Option<i64>,
     #[serde(default, deserialize_with = "deserialize_tristate")]
     pub(super) retry_policy: Option<Option<autumn_harvest::RetryPolicy>>,
-    /// Delete the stored override of a code-declared schedule before the
-    /// other fields apply (issue #2386). With no other field, the schedule
-    /// returns to its code value.
+    /// Delete the stored override of a code-declared schedule before the other fields apply. With
+    /// no other field, the schedule returns to its code value.
     #[serde(default)]
     pub(super) clear_override: bool,
-    /// The operator's reason, stored with the override of a code-declared
-    /// schedule (issue #2386).
+    /// The operator's reason, stored with the override of a code-declared schedule.
     pub(super) reason: Option<String>,
 }
 

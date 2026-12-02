@@ -19,8 +19,8 @@ pub(super) async fn concurrency_status(
     let mut merged: std::collections::HashMap<(String, String), ConcurrencyKeyStats> =
         std::collections::HashMap::new();
 
-    // The stored limit overrides (issue #2407). The read takes the table, not
-    // the cache, so this view never shows a stale override.
+    // The stored limit overrides. The read takes the table, not the cache, so this view never shows
+    // a stale override.
     let overrides: std::collections::HashMap<String, u32> = {
         let mut conn = acquire_conn(pool.default_pool()).await?;
         autumn_harvest::run_defaults::load_run_default_overrides(&mut conn)
@@ -55,11 +55,9 @@ pub(super) async fn concurrency_status(
             entry.pending += stat.pending;
         }
 
-        // Attribute each key to the workflow type(s) on it, so the declared
-        // overflow strategy is visible next to the live counters (issue #811
-        // AC7). Resolved against the registry here rather than in the core
-        // stats query: the worker's sampler has no registry and must not pay
-        // for the join.
+        // Attribute each key to the workflow type(s) on it, so the declared overflow strategy is
+        // visible next to the live counters. Resolved against the registry here rather than in the
+        // core stats query: the worker's sampler has no registry and must not pay for the join.
         let attributions = queue::concurrency_key_workflows(&mut conn, &runtime.queues)
             .await
             .map_err(map_error)?;
@@ -87,7 +85,7 @@ pub(super) async fn concurrency_status(
                 autumn_harvest::concurrency::ConcurrencyOnConflict::default,
                 |policy| policy.on_conflict,
             );
-            // Activity concurrency groups always defer (issue #811).
+            // Activity concurrency groups always defer.
             let on_conflict = effective_admin_on_conflict(&attribution.task_type, declared);
             let override_limit = overrides.get(&attribution.workflow_name).copied();
             let limits = admin_concurrency_limits(&attribution.task_type, code, override_limit);
@@ -109,8 +107,7 @@ pub(super) async fn concurrency_status(
     Ok(Json(result))
 }
 
-/// The limits to report for one workflow type of an `/admin/concurrency` row
-/// (issue #2407).
+/// The limits to report for one workflow type of an `/admin/concurrency` row.
 ///
 /// Only a `workflow` group reports them, because the workflow limit caps only
 /// workflow tasks. A type with no code policy reports none. The effective
@@ -136,13 +133,12 @@ pub(super) fn admin_concurrency_limits(
     })
 }
 
-/// Effective `on_conflict` to report for one `/admin/concurrency` row (issue #811).
+/// Effective `on_conflict` to report for one `/admin/concurrency` row.
 ///
-/// Latest-wins is a **workflow-start admission control**. The supersede runs
-/// inside `start_or_load_workflow_execution_collect` and sheds workflow
-/// *executions*. An activity task can carry a `concurrency_key` too. But it is
-/// gated purely at claim time (issue #247) and always defers. Nothing sheds an
-/// in-flight activity for a newcomer.
+/// Latest-wins is a **workflow-start admission control**. The supersede runs inside
+/// `start_or_load_workflow_execution_collect` and sheds workflow *executions*. An activity task can
+/// carry a `concurrency_key` too. But it is gated purely at claim time and always defers. Nothing
+/// sheds an in-flight activity for a newcomer.
 ///
 /// So a `task_type = "activity"` row reports `Defer` even when its owning
 /// workflow declares `cancel_running`. Reporting the workflow's strategy there
@@ -158,8 +154,6 @@ pub(super) fn effective_admin_on_conflict(
         autumn_harvest::concurrency::ConcurrencyOnConflict::Defer
     }
 }
-
-// ── Debounce Management (issue #499) ──────────────────────────────────────
 
 pub(super) async fn debounce_status(
     Extension(api_state): Extension<HarvestApiState>,
@@ -186,8 +180,7 @@ pub(super) async fn debounce_status(
     Ok(Json(all_records))
 }
 
-/// `GET /admin/start-throttle` — per-`(workflow, throttle_key)` deferred-start
-/// backlog (issue #607).
+/// `GET /admin/start-throttle` — per-`(workflow, throttle_key)` deferred-start backlog.
 ///
 /// An operator can confirm a throttle is active and watch the backlog drain.
 /// Cross-shard: concatenates the per-key rows of each shard and does not sum

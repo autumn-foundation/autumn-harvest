@@ -52,16 +52,15 @@ pub async fn start_workflow(
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
-    // The tenant binding layer sets this for a tenant-bound caller (issue
-    // #1977). The new run is stamped with it. The body cannot set a tenant.
+    // The tenant binding layer sets this for a tenant-bound caller. The new run is stamped with it.
+    // The body cannot set a tenant.
     let tenant: Option<&str> = verified_tenant.as_ref().map(|Extension(t)| t.as_str());
 
-    // issue #808: take the body as a `Result`, so a malformed JSON body no longer
-    // short-circuits with axum's `400`/`422` before the handler runs. A retry that
-    // carries its exactly-once key in the `Idempotency-Key` HEADER goes to the
-    // committed-replay probe. Its body is irrelevant on a committed-key hit.
-    // Otherwise the exact axum rejection is returned, so the no-key malformed-body
-    // wire response is unchanged (AC1).
+    // Take the body as a `Result`, so a malformed JSON body does not short-circuit with axum's
+    // `400`/`422` before the handler runs. A retry that carries its exactly-once key in the
+    // `Idempotency-Key` HEADER goes to the committed-replay probe. Its body is irrelevant on a
+    // committed-key hit. Otherwise the exact axum rejection is returned, so a no-key malformed body
+    // gets the axum wire response.
     let request = match body {
         Ok(Json(req)) => req,
         Err(rejection) => {
@@ -76,49 +75,43 @@ pub async fn start_workflow(
         }
     };
 
-    // `audit_context` and `route` are cheap: no DB call, no runtime cost.
-    // Compute them once here. The registry check, the issue #1353
-    // empty-workflow_id check, and the probe below all need them.
+    // `audit_context` and `route` are cheap: no DB call, no runtime cost. Compute them once here.
+    // The registry check, the empty-workflow_id check, and the probe below all need them.
     let (actor, source, request_id) = audit_context(&headers, &api_state);
     let route = "POST /workflows/{workflow_name}/start";
 
-    // Workflow-start provenance (issue #740): default `api` for the plain HTTP
-    // start route; a webhook-delegated start (`from_webhook`) overrides it to
-    // `webhook`. Applied uniformly to the direct start and every deferred
-    // (debounce/throttle/batch) admission carrier below.
+    // Workflow-start provenance: default `api` for the plain HTTP start route; a webhook-delegated
+    // start (`from_webhook`) overrides it to `webhook`. Applied uniformly to the direct start and
+    // every deferred (debounce/throttle/batch) admission carrier below.
     let effective_start_source = request
         .start_source_override
         .unwrap_or(autumn_harvest::StartSource::Api);
     let effective_start_source_ref = request.start_source_ref_override.clone();
 
-    // issue #685: the early gate must NOT pre-empt a request that carries an
-    // idempotency key. The #808 committed-replay claim is keyed on
-    // `(workflow_name, idempotency_key)` ALONE. It is independent of the
-    // reuse/conflict policy and of the caller's auth. So a later NON-admin retry with
-    // the same key can replay a committed KEYED `Terminate` start, which an ADMIN may
-    // legitimately have made. That retry must return the #808 `200` no-op, not a
-    // `401`. A presence-only boolean (below) therefore defers any keyed request past
-    // this early gate to the downstream path. It checks presence only and never
-    // validates or errors here. The downstream resolver
-    // (`extract_start_idempotency_header_key` / `validate_start_idempotency_key`)
-    // still returns `400` for an empty or over-long key. A header counts as present
-    // even if it is empty or invalid. Such a key resolves to a downstream `400`. That
-    // is the correct answer for a caller that signalled idempotent intent: never an
-    // early `401` and never a false `200`.
+    // The early gate must NOT pre-empt a request that carries an idempotency key. The
+    // committed-replay claim is keyed on `(workflow_name, idempotency_key)` ALONE. It is
+    // independent of the reuse/conflict policy and of the caller's auth. So a later NON-admin retry
+    // with the same key can replay a committed KEYED `Terminate` start, which an ADMIN may
+    // legitimately have made. That retry must return the `200` no-op, not a `401`. A presence-only
+    // boolean (below) therefore defers any keyed request past this early gate to the downstream
+    // path. It checks presence only and never validates or errors here. The downstream resolver
+    // (`extract_start_idempotency_header_key` / `validate_start_idempotency_key`) still returns
+    // `400` for an empty or over-long key. A header counts as present even if it is empty or
+    // invalid. Such a key resolves to a downstream `400`. That is the correct answer for a caller
+    // that signalled idempotent intent: never an early `401` and never a false `200`.
     let idempotency_key_present = headers.contains_key(HEADER_IDEMPOTENCY_KEY)
         || request
             .idempotency_key
             .as_deref()
             .is_some_and(|k| !k.trim().is_empty());
 
-    // A start that can forcibly cancel a live prior requires admin auth. The gate is
-    // NARROWED (issue #685 review) to the precise "can cancel a live run" capability:
-    // the resolved active-prior behavior is `Terminate`. It does not match raw strings
-    // on the reuse/conflict wire values. The flagship non-admin idempotent-starter
-    // shape is `reuse = terminate_if_running` + `conflict = use_existing`. It resolves
-    // to `Attach` (return the existing handle) and provably CANNOT cancel a live run.
-    // Gating it on the raw `terminate_if_running` string would wrongly force admin.
-    // That would defeat the non-admin webhook/cron user story.
+    // A start that can forcibly cancel a live prior requires admin auth. The gate is NARROWED to
+    // the precise "can cancel a live run" capability: the resolved active-prior behavior is
+    // `Terminate`. It does not match raw strings on the reuse/conflict wire values. The flagship
+    // non-admin idempotent-starter shape is `reuse = terminate_if_running` + `conflict =
+    // use_existing`. It resolves to `Attach` (return the existing handle) and provably CANNOT
+    // cancel a live run. Gating it on the raw `terminate_if_running` string would wrongly force
+    // admin. That would defeat the non-admin webhook/cron user story.
     //
     // This gate is enforced in TWO places:
     //
@@ -128,25 +121,25 @@ pub async fn start_workflow(
     //     `api_state` config. It needs neither the runtime nor a DB. It runs first, so
     //     an unauthenticated caller that could cancel a live run with NO idempotency
     //     key gets a `401` regardless of runtime readiness. That is defense in depth:
-    //     authorize before the fail-closed resource check. It also restores the
-    //     pre-#685 property that the gate is observable without a running DB. It is
-    //     LENIENT in two ways. An unparseable policy string makes the `Ok`/`Ok` guard
-    //     fail, and a fresh invalid string still returns `400` at the real parse. A
-    //     KEYED request (`idempotency_key_present`) always defers. Deferring a keyed
-    //     request preserves BOTH #808 outcomes. A committed-replay hit returns its
-    //     `200` at the probe below, independent of caller and body. A genuinely-fresh
-    //     keyed `Terminate` by a non-admin still gets a `401` from the authoritative
-    //     gate below, which runs AFTER that probe. A cleanly-parsed non-`Terminate`
-    //     combo (e.g. the flagship `terminate_if_running` + `use_existing` → `Attach`)
-    //     is a no-op here.
+    //     authorize before the fail-closed resource check. It also keeps the gate
+    //     observable without a running DB. It is LENIENT in two ways. An unparseable
+    //     policy string makes the `Ok`/`Ok` guard fail, and a fresh invalid string
+    //     still returns `400` at the real parse. A KEYED request
+    //     (`idempotency_key_present`) always defers. Deferring a keyed request
+    //     preserves BOTH outcomes. A committed-replay hit returns its `200` at the
+    //     probe below, independent of caller and body. A genuinely-fresh keyed
+    //     `Terminate` by a non-admin still gets a `401` from the authoritative gate
+    //     below, which runs AFTER that probe. A cleanly-parsed non-`Terminate` combo
+    //     (e.g. the flagship `terminate_if_running` + `use_existing` → `Attach`) is a
+    //     no-op here.
     //
-    //  2. AUTHORITATIVE (below, after both parses AND the #808 committed-replay
+    //  2. AUTHORITATIVE (below, after both parses AND the committed-replay
     //     probe): the belt-and-suspenders backstop on the cleanly-parsed policies. It
     //     is reachable for requests the early gate let through: admin,
     //     non-`Terminate`, or keyed. For a keyed request it runs after the probe that
     //     already returned `200` for a committed replay. So it only ever sees a
     //     genuinely-fresh keyed `Terminate`, and it correctly returns `401` for a
-    //     non-admin. It never changes a running deployment's outcome.
+    //     non-admin.
     if let (Ok(early_reuse), Ok(early_conflict)) = (
         parse_reuse_policy(request.reuse_policy.as_deref()),
         parse_conflict_policy(request.conflict_policy.as_deref()),
@@ -216,12 +209,11 @@ pub async fn start_workflow(
         .into_response();
     }
 
-    // Request-scoped idempotency key (issue #808). The `Idempotency-Key` request
-    // header wins over the body `idempotency_key` field. A present-but-empty (or
-    // whitespace-only) key is a client error surfaced as `400`, never silently
-    // downgraded to a non-idempotent start. Header and body share one validation
-    // path (`validate_start_idempotency_key`), so the two never diverge — the
-    // same helpers back the malformed-body probe above.
+    // Request-scoped idempotency key. The `Idempotency-Key` request header wins over the body
+    // `idempotency_key` field. A present-but-empty (or whitespace-only) key is a client error
+    // surfaced as `400`, never silently downgraded to a non-idempotent start. Header and body share
+    // one validation path (`validate_start_idempotency_key`), so the two never diverge — the same
+    // helpers back the malformed-body probe above.
     let idempotency_key: Option<String> = match extract_start_idempotency_header_key(&headers) {
         Err(resp) => return resp,
         // Header wins when present and valid.
@@ -248,48 +240,41 @@ pub async fn start_workflow(
 
     // Compute target shard early so the gate check can filter by shard-scoped gates.
     //
-    // issue #808: a request-scoped `idempotency_key` routes by the KEY (rendezvous
-    // over `(workflow_name, idempotency_key)`), but ONLY when the `workflow_id` was
-    // auto-generated (omitted). Then there is no stable business identity to
-    // preserve. The per-request `workflow_id` varies per retry. Routing by
-    // `workflow_id` would scatter same-key retries across shards in a multi-shard
-    // deployment. Each shard would get its own `harvest_start_idempotency` claim row
-    // and its own execution, which defeats dedup. Routing by the key co-locates them.
+    // A request-scoped `idempotency_key` routes by the KEY (rendezvous over `(workflow_name,
+    // idempotency_key)`), but ONLY when the `workflow_id` was auto-generated (omitted). Then there
+    // is no stable business identity to preserve. The per-request `workflow_id` varies per retry.
+    // Routing by `workflow_id` would scatter same-key retries across shards in a multi-shard
+    // deployment. Each shard would get its own `harvest_start_idempotency` claim row and its own
+    // execution, which defeats dedup. Routing by the key co-locates them.
     //
-    // When the caller supplies an EXPLICIT `workflow_id`, route by `workflow_id`
-    // instead (the pre-#808 behavior). An explicit `workflow_id` is a stable business
-    // identity. Routing by it *also* co-locates same-key retries, because the
-    // `workflow_id` is constant across them. It also keeps the start on the shard
-    // that owns `(workflow_name, workflow_id)`. The reuse-policy matrix and the
+    // When the caller supplies an EXPLICIT `workflow_id`, route by `workflow_id` instead. An
+    // explicit `workflow_id` is a stable business identity. Routing by it *also* co-locates
+    // same-key retries, because the `workflow_id` is constant across them. It also keeps the start
+    // on the shard that owns `(workflow_name, workflow_id)`. The reuse-policy matrix and the
     // shard-local `(name, workflow_id)` uniqueness invariant depend on that. Routing a
-    // keyed-and-explicit start by the key would land it on the key-derived shard.
-    // There `start_or_load_workflow_execution` cannot see an existing
-    // `(name, workflow_id)` run on the `workflow_id`-derived shard. That silently
-    // breaks `RejectDuplicate` / `AllowDuplicate` and the uniqueness invariant.
+    // keyed-and-explicit start by the key would land it on the key-derived shard. There
+    // `start_or_load_workflow_execution` cannot see an existing `(name, workflow_id)` run on the
+    // `workflow_id`-derived shard. That silently breaks `RejectDuplicate` / `AllowDuplicate` and
+    // the uniqueness invariant.
     //
-    // This branch resolves the P1↔P2 routing tension (see
-    // docs/getting-started/06-idempotency.md). Always routing by key reintroduces the
-    // P1 duplicate run for explicit-`workflow_id` starts. Always routing by
-    // `workflow_id` breaks the P2/AC3 auto-gen dedup case. The two cannot coexist
-    // under the shard-local, no-cross-shard-probe scope of #808. Consistency caveat:
-    // for keyed dedup to converge, a client must supply a consistent `workflow_id`
-    // across retries of the same delivery (same value, or consistently omitted). A
-    // retry that changes its explicit `workflow_id` is not a retry of the same
-    // delivery. It can route to a different shard. The no-key path is byte-for-byte
-    // unchanged.
+    // This branch resolves a routing tension (see docs/getting-started/06-idempotency.md). Always
+    // routing by key creates a duplicate run for explicit-`workflow_id` starts. Always routing by
+    // `workflow_id` breaks dedup for auto-generated ids. The two cannot coexist under the
+    // shard-local, no-cross-shard-probe scope. Consistency caveat: for keyed dedup to converge, a
+    // client must supply a consistent `workflow_id` across retries of the same delivery (same
+    // value, or consistently omitted). A retry that changes its explicit `workflow_id` is not a
+    // retry of the same delivery. It can route to a different shard.
     //
-    // issue #697: an explicit placement (`shard_id` or `residency_key`) OVERRIDES
-    // both hash routes below. Residency is a hard placement contract: a tenant's
-    // state must land on its designated database. So it outranks the keyed-dedup
-    // co-location heuristic, which is only an optimisation for finding the claim
-    // row. `Auto` (the default, and the only possibility when neither field is sent)
-    // leaves the two branches byte-for-byte unchanged.
+    // An explicit placement (`shard_id` or `residency_key`) OVERRIDES both hash routes below.
+    // Residency is a hard placement contract: a tenant's state must land on its designated
+    // database. So it outranks the keyed-dedup co-location heuristic, which is only an optimisation
+    // for finding the claim row. `Auto` (the default, and the only possibility when neither field
+    // is sent) leaves the two hash routes in charge.
     //
-    // Resolution happens BEFORE the #808 committed-replay probe, because the probe
-    // must know which shard to probe. Consequence, documented in `docs/sharding.md`
-    // and the api-contract: a retry must carry the SAME placement as the original
-    // delivery. That is exactly the existing #808 consistency caveat for
-    // `workflow_id`, for the same reason: both determine where the claim row lives.
+    // Resolution happens BEFORE the committed-replay probe, because the probe must know which shard
+    // to probe. Consequence, documented in `docs/sharding.md` and the api-contract: a retry must
+    // carry the SAME placement as the original delivery. That is exactly the existing consistency
+    // caveat for `workflow_id`, for the same reason: both determine where the claim row lives.
     let placement = match parse_shard_placement(request.shard_id, request.residency_key.as_deref())
     {
         Ok(placement) => placement,
@@ -322,15 +307,14 @@ pub async fn start_workflow(
                 .pick_for_new_workflow(&workflow_name, &workflow_id)
         }
     } else {
-        // Resolve WITHOUT the writable check here. The #808 committed-replay probe
-        // below also reads this shard, and writability is a fresh-start-only concern.
-        // Enforcing it now would make a retry of an already-committed keyed start
-        // return `400` instead of its mandated `200` no-op. The only cause would be
-        // that the operator started draining the pinned shard in between. That
-        // rejects work that creates nothing. The writable check runs further down,
-        // after the probe, on the genuine fresh-start path. Every other validation
-        // (unknown shard, undeclared residency key, blank key) still rejects here. So
-        // an unresolvable placement can never fall through to a silent re-hash.
+        // Resolve WITHOUT the writable check here. The committed-replay probe below also reads this
+        // shard, and writability is a fresh-start-only concern. Enforcing it now would make a retry
+        // of an already-committed keyed start return `400` instead of its mandated `200` no-op. The
+        // only cause would be that the operator started draining the pinned shard in between. That
+        // rejects work that creates nothing. The writable check runs further down, after the probe,
+        // on the genuine fresh-start path. Every other validation (unknown shard, undeclared
+        // residency key, blank key) still rejects here. So an unresolvable placement can never fall
+        // through to a silent re-hash.
         match runtime
             .router
             .resolve_placement_for_lookup(&placement, &workflow_name, &workflow_id)
@@ -368,57 +352,50 @@ pub async fn start_workflow(
         }
     };
 
-    // Is the resolved pin actually placeable? Computed here (cheap, in-memory)
-    // but ENFORCED after the #808 probe -- see the two uses below.
+    // Is the resolved pin actually placeable? Computed here (cheap, in-memory) but ENFORCED after
+    // the probe -- see the two uses below.
     let pin_is_writable = placement.is_auto() || runtime.router.is_writable(shard);
 
-    // issue #808: a keyed start that OMITS `workflow_id` gets an auto-generated
-    // one. Per the routing rule above, the start routes by the KEY onto `shard`.
-    // But a random auto-generated `workflow_id` hashes via `pick_for_new_workflow`
-    // to a possibly DIFFERENT shard than `shard` (the key-shard). A later request may
-    // then use the RETURNED `workflow_id` explicitly. Examples are a client that
-    // echoes the response's `workflow_id`, or a fresh no-key `RejectDuplicate` start
-    // on that id. It routes via `pick_for_new_workflow` to the `workflow_id`-shard
-    // and cannot see the execution, which lives on the key-shard. It then creates a
-    // SECOND active run with the same `workflow_id`. That breaks the shard-local
-    // `(workflow_name, workflow_id)` uniqueness invariant.
+    // A keyed start that OMITS `workflow_id` gets an auto-generated one. Per the routing rule
+    // above, the start routes by the KEY onto `shard`. But a random auto-generated `workflow_id`
+    // hashes via `pick_for_new_workflow` to a possibly DIFFERENT shard than `shard` (the
+    // key-shard). A later request may then use the RETURNED `workflow_id` explicitly. Examples are
+    // a client that echoes the response's `workflow_id`, or a fresh no-key `RejectDuplicate` start
+    // on that id. It routes via `pick_for_new_workflow` to the `workflow_id`-shard and cannot see
+    // the execution, which lives on the key-shard. It then creates a SECOND active run with the
+    // same `workflow_id`. That breaks the shard-local `(workflow_name, workflow_id)` uniqueness
+    // invariant.
     //
-    // So mint the auto-generated `workflow_id` by bounded rejection sampling until it
-    // hashes to the key-shard. Its later explicit reuse then routes to the shard the
-    // execution lives on. Both `pick_for_new_workflow` and `pick_for_idempotency_key`
-    // apply the writable-subset redirect, so `shard` is comparable. Single-shard
-    // (default) converges on the first candidate, because `pick_for_new_workflow`
-    // returns the one shard. Multi-shard converges in ~N expected iterations (cheap
-    // seahash). The cap is a safety backstop only. Explicit client-chosen
-    // `workflow_id`s (routed by `workflow_id`, subject to the documented consistency
-    // caveat) and the no-key path are UNCHANGED.
+    // So mint the auto-generated `workflow_id` by bounded rejection sampling until it hashes to the
+    // key-shard. Its later explicit reuse then routes to the shard the execution lives on. Both
+    // `pick_for_new_workflow` and `pick_for_idempotency_key` apply the writable-subset redirect, so
+    // `shard` is comparable. Single-shard (default) converges on the first candidate, because
+    // `pick_for_new_workflow` returns the one shard. Multi-shard converges in ~N expected
+    // iterations (cheap seahash). The cap is a safety backstop only. Explicit client-chosen
+    // `workflow_id`s (routed by `workflow_id`, subject to the documented consistency caveat) and
+    // the no-key path skip this loop.
     //
-    // issue #697 extends the SAME rejection sampling to an explicitly PINNED start
-    // whose `workflow_id` was auto-generated, for the identical reason. A pin moves
-    // the run off its hash-derived shard. A later request that reuses the RETURNED
-    // `workflow_id` without repeating the pin would route by hash to a different
-    // shard. It would miss the execution and create a second active run under the
-    // same `workflow_id`. Minting the id onto the pinned shard closes that hole for
-    // every auto-generated id. The pinned shard is always in `writable_shards`
-    // (`resolve_placement` rejects a drained shard), so `pick_for_new_workflow` can
-    // return it and the loop converges.
+    // The SAME rejection sampling applies to an explicitly PINNED start whose `workflow_id` was
+    // auto-generated, for the identical reason. A pin moves the run off its hash-derived shard. A
+    // later request that reuses the RETURNED `workflow_id` without repeating the pin would route by
+    // hash to a different shard. It would miss the execution and create a second active run under
+    // the same `workflow_id`. Minting the id onto the pinned shard closes that hole for every
+    // auto-generated id. The pinned shard is always in `writable_shards` (`resolve_placement`
+    // rejects a drained shard), so `pick_for_new_workflow` can return it and the loop converges.
     //
-    // The hole CANNOT be closed for an EXPLICIT caller-chosen `workflow_id`, because
-    // the id is the caller's business identity and cannot be re-minted. For that case
-    // the caller must pin consistently across every start for a given `workflow_id`.
-    // That is the same consistency contract #808 already documents for keyed dedup.
-    // See `docs/sharding.md`.
+    // The hole CANNOT be closed for an EXPLICIT caller-chosen `workflow_id`, because the id is the
+    // caller's business identity and cannot be re-minted. For that case the caller must pin
+    // consistently across every start for a given `workflow_id`. That is the same consistency
+    // contract as keyed dedup. See `docs/sharding.md`.
     //
-    // `pin_is_writable` gates the loop. `pick_for_new_workflow` applies the
-    // writable-subset redirect, so it can NEVER return a drained shard. Without this
-    // guard a pin at a drained shard would spin the full `MINT_CAP` and warn. The
-    // fresh-start path would reject the start moments later anyway. A dedup hit never
-    // uses the minted id (it returns the original execution), so skipping the mint
-    // costs nothing.
+    // `pin_is_writable` gates the loop. `pick_for_new_workflow` applies the writable-subset
+    // redirect, so it can NEVER return a drained shard. Without this guard a pin at a drained shard
+    // would spin the full `MINT_CAP` and warn. The fresh-start path would reject the start moments
+    // later anyway. A dedup hit never uses the minted id (it returns the original execution), so
+    // skipping the mint costs nothing.
     //
-    // A reserved (cell) shard is writable, but unpinned placement never picks
-    // it (issue #1837). No minted id can hash there, so the loop skips it.
-    // A cell tenant must pin every start, as ADR 0004 states.
+    // A reserved (cell) shard is writable, but unpinned placement never picks it. No minted id can
+    // hash there, so the loop skips it. A cell tenant must pin every start, as ADR 0004 states.
     if (idempotency_key.is_some() || !placement.is_auto())
         && !explicit_workflow_id
         && pin_is_writable
@@ -444,46 +421,39 @@ pub async fn start_workflow(
         }
     }
 
-    // issue #697 (AC5): echo the resolved shard, so an operator can audit that a
-    // residency-pinned start landed where it was pinned. The operator then need not
-    // decode the `execution_id` UUID by hand. Only a pinned request populates it, so
-    // an unpinned start's response stays byte-identical to a pre-#697 build.
+    // Echo the resolved shard, so an operator can audit that a residency-pinned start landed where
+    // it was pinned. The operator then need not decode the `execution_id` UUID by hand. Only a
+    // pinned request populates it, so an unpinned start's response omits it.
     let pinned_shard_id: Option<i32> = (!placement.is_auto()).then(|| shard.as_i32());
 
-    // INVARIANT (issue #808): the committed-replay dedup probe must precede ALL
-    // fresh-start-only rejections. Those are the reuse-policy parse,
-    // throttle/debounce/batch mutual exclusion, input-schema #373, completion-callback
-    // SSRF #605, delay/`start_at`, and admission gate #377. So a retry of an
-    // already-successful key always returns the `200` no-op. That holds even for a
-    // now-invalid replay body or a policy tightened after the original delivery.
-    // Those rules govern *fresh* work. A retry of an already-successful keyed start
-    // creates no new work. So a retry must not fail on a change made since the
-    // original delivery. Such a change is a tightened rule, a now-invalid
-    // `reuse_policy` string, or a new throttle/debounce/batch policy. The probe
-    // therefore runs before `parse_reuse_policy` and before the
-    // debounce/batch/throttle applicability is even computed. Those apply only to a
-    // genuine fresh keyed start (a probe miss). Only genuine prerequisites run above
-    // it: key validation, the registry/DAG 404/400 existence check, and workflow_id +
-    // shard resolution (needed to know which shard to probe).
+    // INVARIANT: the committed-replay dedup probe must precede ALL fresh-start-only rejections.
+    // Those are the reuse-policy parse, throttle/debounce/batch mutual exclusion, input-schema,
+    // completion-callback SSRF, delay/`start_at`, and admission gate. So a retry of an
+    // already-successful key always returns the `200` no-op. That holds even for a now-invalid
+    // replay body or a policy tightened after the original delivery. Those rules govern *fresh*
+    // work. A retry of an already-successful keyed start creates no new work. So a retry must not
+    // fail on a change made since the original delivery. Such a change is a tightened rule, a
+    // now-invalid `reuse_policy` string, or a new throttle/debounce/batch policy. The probe
+    // therefore runs before `parse_reuse_policy` and before the debounce/batch/throttle
+    // applicability is even computed. Those apply only to a genuine fresh keyed start (a probe
+    // miss). Only genuine prerequisites run above it: key validation, the registry/DAG 404/400
+    // existence check, and workflow_id + shard resolution (needed to know which shard to probe).
     //
-    // The capability-precise admin gate (issue #685 review) is computed from the
-    // PARSED reuse+conflict policies. So it runs after them, and hence after this
-    // probe. That is safe. A committed replay returns the already-committed run and
-    // performs no NEW cancel. A non-admin can never commit a `Terminate` start in the
-    // first place, because the fresh-start path always gates before creating one. So
+    // The capability-precise admin gate is computed from the PARSED reuse+conflict policies. So it
+    // runs after them, and hence after this probe. That is safe. A committed replay returns the
+    // already-committed run and performs no NEW cancel. A non-admin can never commit a `Terminate`
+    // start in the first place, because the fresh-start path always gates before creating one. So
     // there is never a committed replay through which a non-admin bypasses the gate.
     //
-    // The probe reads the keyed claim on the same key-derived `shard` that the
-    // reserve below uses, so it observes the claim the original delivery wrote. A hit
-    // returns the original execution verbatim. That is standard idempotency-key
-    // semantics: the retry's body is irrelevant. Body-mismatch detection is out of
-    // scope for #808. A miss falls through to the full fresh-start path unchanged.
-    // That path's reserve+start transaction runs an `ON CONFLICT` upsert with a row
-    // lock. It remains the *authoritative* dedup for the concurrent-first-delivery
-    // race. Two simultaneous first deliveries both miss this probe, because nothing
-    // is committed yet. Both proceed, and the reserve serializes them: one creates,
-    // one dedups. This early probe is an additional fast path for COMMITTED replays
-    // only, never a replacement for the reserve.
+    // The probe reads the keyed claim on the same key-derived `shard` that the reserve below uses,
+    // so it observes the claim the original delivery wrote. A hit returns the original execution
+    // verbatim. That is standard idempotency-key semantics: the retry's body is irrelevant.
+    // Body-mismatch detection is out of scope. A miss falls through to the full fresh-start path
+    // unchanged. That path's reserve+start transaction runs an `ON CONFLICT` upsert with a row
+    // lock. It remains the *authoritative* dedup for the concurrent-first-delivery race. Two
+    // simultaneous first deliveries both miss this probe, because nothing is committed yet. Both
+    // proceed, and the reserve serializes them: one creates, one dedups. This early probe is an
+    // additional fast path for COMMITTED replays only, never a replacement for the reserve.
     if let Some(ref key) = idempotency_key
         && let Some(resp) = probe_committed_start_replay(
             &api_state,
@@ -502,12 +472,10 @@ pub async fn start_workflow(
         return resp;
     }
 
-    // This check is fresh-start-only, like every check below (issue #1353).
-    // It runs AFTER the committed-replay probe above. A keyed start that
-    // (pre-#1353) committed under an empty workflow_id can still be
-    // retried. Such a retry must return the `200` no-op, not a `400`. A
-    // `400` here would contradict the retry's own prior success. It would
-    // also audit a working retry as a failure.
+    // This check is fresh-start-only, like every check below. It runs AFTER the committed-replay
+    // probe above. A keyed start that committed under an empty workflow_id can still be retried.
+    // Such a retry must return the `200` no-op, not a `400`. A `400` here would contradict the
+    // retry's own prior success. It would also audit a working retry as a failure.
     if let Err(resp) = reject_empty_workflow_id(Some(workflow_id.as_str())) {
         audit_start_failure(
             &api_state,
@@ -525,13 +493,12 @@ pub async fn start_workflow(
         return resp;
     }
 
-    // issue #697: enforce writability HERE, not at resolution time. Placing new work
-    // on a shard the operator is draining contradicts the drain. So a fresh pinned
-    // start at a drained shard is a `400`. This is a fresh-start-only concern, so it
-    // must sit after the #808 committed-replay probe above. Otherwise consider an
-    // at-least-once retry of an already-committed keyed start. Its mandated `200`
-    // no-op would flip to a `400` the moment the operator began draining the
-    // pinned shard. That rejects a delivery that creates no new work.
+    // Enforce writability HERE, not at resolution time. Placing new work on a shard the operator is
+    // draining contradicts the drain. So a fresh pinned start at a drained shard is a `400`. This
+    // is a fresh-start-only concern, so it must sit after the committed-replay probe above.
+    // Otherwise consider an at-least-once retry of an already-committed keyed start. Its mandated
+    // `200` no-op would flip to a `400` the moment the operator began draining the pinned shard.
+    // That rejects a delivery that creates no new work.
     //
     // `resolve_placement` (the FULL readable+writable resolution) does the check,
     // not a hand-built copy here. So the router stays the single source of truth for
@@ -562,11 +529,10 @@ pub async fn start_workflow(
         return AutumnError::bad_request_msg(err.client_message()).into_response();
     }
 
-    // Fresh-start-only validation: parse the reuse policy. It runs AFTER the
-    // committed-replay probe above (issue #808). So a retry of an already-successful
-    // keyed start with a now-invalid `reuse_policy` string returns the `200` no-op,
-    // not a `400`. The retry's body is irrelevant on a dedup hit. Only the
-    // reserve+start path further down consumes the parsed `reuse_policy`.
+    // Fresh-start-only validation: parse the reuse policy. It runs AFTER the committed-replay probe
+    // above. So a retry of an already-successful keyed start with a now-invalid `reuse_policy`
+    // string returns the `200` no-op, not a `400`. The retry's body is irrelevant on a dedup hit.
+    // Only the reserve+start path further down consumes the parsed `reuse_policy`.
     let reuse_policy = match parse_reuse_policy(request.reuse_policy.as_deref()) {
         Ok(p) => p,
         Err(e) => {
@@ -592,13 +558,12 @@ pub async fn start_workflow(
         }
     };
 
-    // Fresh-start-only validation: parse the active-prior conflict policy
-    // (issue #685). Like `reuse_policy` above, it runs AFTER the committed-replay
-    // probe. So a retry of an already-successful keyed start with a now-invalid
-    // `conflict_policy` string returns the `200` no-op, not a `400`. The parsed
-    // `conflict_policy` goes into the `StartWorkflowParams` built below, on both the
-    // plain and the #808 keyed paths. The throttle admission-gate bypass also reads
-    // it. It governs a RUNNING/PAUSED prior only.
+    // Fresh-start-only validation: parse the active-prior conflict policy. Like `reuse_policy`
+    // above, it runs AFTER the committed-replay probe. So a retry of an already-successful keyed
+    // start with a now-invalid `conflict_policy` string returns the `200` no-op, not a `400`. The
+    // parsed `conflict_policy` goes into the `StartWorkflowParams` built below, on both the plain
+    // and the keyed paths. The throttle admission-gate bypass also reads it. It governs a
+    // RUNNING/PAUSED prior only.
     let conflict_policy = match parse_conflict_policy(request.conflict_policy.as_deref()) {
         Ok(p) => p,
         Err(e) => {
@@ -624,31 +589,27 @@ pub async fn start_workflow(
         }
     };
 
-    // Capability-precise admin gate (issue #685 review). Admin is required iff this
-    // request could cancel a currently-active (RUNNING/PAUSED) prior, i.e. the
-    // resolved active-prior behavior is `Terminate`. `Terminate` is the ONLY
-    // active-prior resolution that cancels live work. The other two touch nothing:
-    // `Attach` returns the existing handle, and `Fail` returns `Err(AlreadyExists)`.
+    // Capability-precise admin gate. Admin is required iff this request could cancel a
+    // currently-active (RUNNING/PAUSED) prior, i.e. the resolved active-prior behavior is
+    // `Terminate`. `Terminate` is the ONLY active-prior resolution that cancels live work. The
+    // other two touch nothing: `Attach` returns the existing handle, and `Fail` returns
+    // `Err(AlreadyExists)`.
     //
-    // Reachable Terminate combos (all admin-gated here) are `conflict =
-    // terminate_existing` (any reuse), or `reuse = terminate_if_running` with the
-    // default/omitted conflict. `Unspecified` falls back to the reuse policy's native
-    // `Terminate`. Deliberately NON-admin (the fix): `reuse = terminate_if_running`
-    // with `conflict = use_existing` (→ Attach) or `fail` (→ Fail). That is the
-    // flagship non-admin idempotent starter, which cannot cancel a live run. A
-    // `terminate_if_running` + `use_existing` start over a TERMINAL prior
-    // fresh-replaces an already-dead run and touches no live work. That equals the
-    // already-non-admin `allow_duplicate_failed_only` replace path, so it is
-    // correctly not admin-gated.
+    // Reachable Terminate combos (all admin-gated here) are `conflict = terminate_existing` (any
+    // reuse), or `reuse = terminate_if_running` with the default/omitted conflict. `Unspecified`
+    // falls back to the reuse policy's native `Terminate`. Deliberately NON-admin: `reuse =
+    // terminate_if_running` with `conflict = use_existing` (→ Attach) or `fail` (→ Fail). That is
+    // the flagship non-admin idempotent starter, which cannot cancel a live run. A
+    // `terminate_if_running` + `use_existing` start over a TERMINAL prior fresh-replaces an
+    // already-dead run and touches no live work. That equals the already-non-admin
+    // `allow_duplicate_failed_only` replace path, so it is correctly not admin-gated.
     //
-    // This runs after both parses. An invalid value now returns `400` before it
-    // reaches the gate, which is more correct. For a keyed start it runs AFTER the
-    // #808 committed-replay probe, which has already returned `200` for a committed
-    // replay. So this gate only ever sees a genuinely-fresh keyed `Terminate`, and it
-    // correctly returns `401` for a non-admin. This is the authoritative backstop for
-    // keyed cancel-capable requests, which the early gate deliberately defers. A
-    // keyed request may be a committed replay of an ADMIN's start, so it must reach
-    // the probe before any auth rejection.
+    // This runs after both parses, so an invalid value returns `400` before it reaches the gate.
+    // For a keyed start it runs AFTER the committed-replay probe, which has already returned `200`
+    // for a committed replay. So this gate only ever sees a genuinely-fresh keyed `Terminate`, and
+    // it correctly returns `401` for a non-admin. This is the authoritative backstop for keyed
+    // cancel-capable requests, which the early gate deliberately defers. A keyed request may be a
+    // committed replay of an ADMIN's start, so it must reach the probe before any auth rejection.
     if autumn_harvest::execution::effective_active_conflict_behavior(reuse_policy, conflict_policy)
         == autumn_harvest::execution::ActiveConflictBehavior::Terminate
         && !has_harvest_admin_access(&api_state, maybe_session.map(|Extension(session)| session))
@@ -657,14 +618,12 @@ pub async fn start_workflow(
         return AutumnError::unauthorized_msg("authentication required").into_response();
     }
 
-    // A debounced start's execution lands on the debounce-key's shard, not this
-    // workflow-id-derived `shard`. Skip the workflow-id-shard gate for debounced
-    // starts. Otherwise a gate on that shard could reject a request whose work
-    // is created elsewhere. The debounce block below enforces the gate on the
-    // correct (debounce-key) shard transactionally. This is safe: a debounced
-    // request only creates NEW work on the debounce shard. It falls through to the
-    // normal start path solely for an already-live execution (idempotent return, no
-    // new work) (issue #499).
+    // A debounced start's execution lands on the debounce-key's shard, not this workflow-id-derived
+    // `shard`. Skip the workflow-id-shard gate for debounced starts. Otherwise a gate on that shard
+    // could reject a request whose work is created elsewhere. The debounce block below enforces the
+    // gate on the correct (debounce-key) shard transactionally. This is safe: a debounced request
+    // only creates NEW work on the debounce shard. It falls through to the normal start path solely
+    // for an already-live execution (idempotent return, no new work).
     let is_debounced_start =
         workflow_has_resolving_debounce(&runtime.registry, &workflow_name, &input);
 
@@ -741,9 +700,9 @@ pub async fn start_workflow(
             .into_response();
     }
 
-    // Start-throttle applicability (issue #607). A throttle is mutually exclusive
-    // with debounce/batch. Those collapse a burst into one run, while a throttle
-    // paces and defers every start. Combining them has no coherent semantics.
+    // Start-throttle applicability. A throttle is mutually exclusive with debounce/batch. Those
+    // collapse a burst into one run, while a throttle paces and defers every start. Combining them
+    // has no coherent semantics.
     let throttle_applies =
         workflow_resolving_throttle(&runtime.registry, &workflow_name, &input).is_some();
     if throttle_applies && (is_debounced_start || has_batch_policy) {
@@ -756,17 +715,15 @@ pub async fn start_workflow(
             .into_response();
     }
 
-    // issue #808: a request-scoped idempotency key requires a synchronous, single
-    // execution id to converge on. Throttle / debounce / batch all defer the start
-    // and return no exec id up front. So "converge on the same exec id" has no
-    // coherent meaning with them. Reject the combination. Only a *genuine fresh*
-    // keyed start reaches this check. The committed-replay probe above already
-    // turned an at-least-once retry of an earlier keyed start into a `200` no-op. So
-    // a workflow that gained a throttle/debounce/batch policy after an original
-    // keyed start still returns the existing execution on retry, not a `400`.
-    // Issue #1977: a deferred start creates its run later, through a path
-    // that carries no tenant. Refuse it for a tenant-bound caller rather
-    // than start a run the caller then cannot reach.
+    // A request-scoped idempotency key requires a synchronous, single execution id to converge on.
+    // Throttle / debounce / batch all defer the start and return no exec id up front. So "converge
+    // on the same exec id" has no coherent meaning with them. Reject the combination. Only a
+    // *genuine fresh* keyed start reaches this check. The committed-replay probe above already
+    // turned an at-least-once retry of an earlier keyed start into a `200` no-op. So a workflow
+    // that gained a throttle/debounce/batch policy after an original keyed start still returns the
+    // existing execution on retry, not a `400`. A deferred start creates its run later, through a
+    // path that carries no tenant. Refuse it for a tenant-bound caller rather than start a run the
+    // caller then cannot reach.
     if tenant.is_some() && (throttle_applies || is_debounced_start || has_batch_policy) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -786,10 +743,9 @@ pub async fn start_workflow(
             .into_response();
     }
 
-    // Issue #1976: a deferred start (throttle, debounce or batch) fires later
-    // through its own start path. That path takes the run's quota key, so an
-    // explicit fairness key would apply only to a start that runs at once.
-    // Reject the combination, as for `idempotency_key`.
+    // A deferred start (throttle, debounce or batch) fires later through its own start path. That
+    // path takes the run's quota key, so an explicit fairness key would apply only to a start that
+    // runs at once. Reject the combination, as for `idempotency_key`.
     if let Some(key) = request.fairness_key.as_deref() {
         if throttle_applies || is_debounced_start || has_batch_policy {
             return (
@@ -809,18 +765,15 @@ pub async fn start_workflow(
         }
     }
 
-    // issue #685: a non-default `conflict_policy` resolves a collision with an
-    // *active* (RUNNING/PAUSED) prior at request time (attach / fail / cancel +
-    // start fresh). Throttle / debounce / batch all DEFER the start. No start
-    // happens synchronously, and there is no active prior to resolve at request
-    // time. So a `use_existing` / `fail` / `terminate_existing` decision is undefined
-    // with them. Reject the combination, which mirrors the
-    // `idempotency_key`-vs-deferred-start mutual exclusion above. `unspecified` (the
-    // default) is unaffected. So a throttled/debounced/batched workflow that omits
-    // the field, or sends `unspecified`, is byte-for-byte unchanged (AC-6/AC-7).
-    // `conflict_policy` with `idempotency_key` is allowed, because those compose.
-    // The keyed path still resolves an active-prior collision under the reservation
-    // transaction.
+    // A non-default `conflict_policy` resolves a collision with an *active* (RUNNING/PAUSED) prior
+    // at request time (attach / fail / cancel + start fresh). Throttle / debounce / batch all DEFER
+    // the start. No start happens synchronously, and there is no active prior to resolve at request
+    // time. So a `use_existing` / `fail` / `terminate_existing` decision is undefined with them.
+    // Reject the combination, which mirrors the `idempotency_key`-vs-deferred-start mutual
+    // exclusion above. `unspecified` (the default) is unaffected. So a throttled/debounced/batched
+    // workflow that omits the field, or sends `unspecified`, passes. `conflict_policy` with
+    // `idempotency_key` is allowed, because those compose. The keyed path still resolves an
+    // active-prior collision under the reservation transaction.
     if conflict_policy != WorkflowIdConflictPolicy::Unspecified
         && (throttle_applies || is_debounced_start || has_batch_policy)
     {
@@ -835,19 +788,16 @@ pub async fn start_workflow(
             .into_response();
     }
 
-    // issue #697: an explicit shard placement pins where the execution's data
-    // lands. Debounce (#499) and batch (#518) DEFER the start and derive their own
-    // shard from the debounce/batch KEY. That co-location is load-bearing: the
-    // `UNIQUE (workflow_name, debounce_key)` upsert collapse only works if every
-    // admission for a key lands on the same shard. Honouring a per-request pin would
-    // break the collapse whenever two admissions for one key pinned different
-    // shards. So rejecting is the correct outcome, and it is mandatory rather than
-    // cosmetic. Silently accepting the request and re-hashing would place
-    // residency-bound data in the wrong database. It would also return `202` with no
-    // `shard_id` for the caller to check. That is the exact silent-fallback failure
-    // mode this feature exists to remove.
-    // Throttle (#607) is NOT included: it threads the resolved `shard` through
-    // to `reserve_or_defer`, so a pinned throttled start is honoured.
+    // An explicit shard placement pins where the execution's data lands. Debounce and batch DEFER
+    // the start and derive their own shard from the debounce/batch KEY. That co-location is
+    // load-bearing: the `UNIQUE (workflow_name, debounce_key)` upsert collapse only works if every
+    // admission for a key lands on the same shard. Honouring a per-request pin would break the
+    // collapse whenever two admissions for one key pinned different shards. So rejecting is the
+    // correct outcome, and it is mandatory rather than cosmetic. Silently accepting the request and
+    // re-hashing would place residency-bound data in the wrong database. It would also return `202`
+    // with no `shard_id` for the caller to check. That is the exact silent-fallback failure mode
+    // this feature exists to remove. Throttle is NOT included: it threads the resolved `shard`
+    // through to `reserve_or_defer`, so a pinned throttled start is honoured.
     if !placement.is_auto() && (is_debounced_start || has_batch_policy) {
         audit_start_failure(
             &api_state,
@@ -873,21 +823,9 @@ pub async fn start_workflow(
             .into_response();
     }
 
-    // issue #377 / issue #618 (PR #1014): the core start primitive now enforces the
-    // admission gate AUTHORITATIVELY. It does so where it decides to CREATE a new
-    // execution, under a `FOR UPDATE` lock on any prior run. The
-    // plain / keyed (#808) start calls below pass `Some(GateMode::Check)`. A blocked
-    // fresh admission returns `HarvestError::AdmissionBlocked`, which the primitive
-    // records once and the match arms map to `503`. This replaced an earlier unlocked
-    // pre-read gate decision entirely. That decision had a residual seal-under-lock
-    // TOCTOU. The debounce / batch / throttle mutual-exclusion 400s and the #808
-    // committed-replay probe above are unaffected. NOTE: the
-    // auto-generated-workflow_id and throttle paths reach the same gated plain/keyed
-    // start below.
-
-    // issue #373: validate input against the workflow's published JSON Schema (if any).
-    // Runs before the delayed-start checks so bad inputs fail fast and never
-    // reach the DB or appear in harvest_dead_letters.
+    // Validate input against the workflow's published JSON Schema (if any). Runs before the
+    // delayed-start checks so bad inputs fail fast and never reach the DB or appear in
+    // harvest_dead_letters.
     if let Some(info) = runtime.registry.workflows.get(&workflow_name)
         && let Err(violations) = info.validate_input(&input)
     {
@@ -922,9 +860,8 @@ pub async fn start_workflow(
         return (axum::http::StatusCode::BAD_REQUEST, Json(body)).into_response();
     }
 
-    // issue #605: validate each completion-callback target against the
-    // operator-configured SSRF host allowlist before the workflow is
-    // admitted. Runs before delayed-start checks for the same "fail fast,
+    // Validate each completion-callback target against the operator-configured SSRF host allowlist
+    // before the workflow is admitted. Runs before delayed-start checks for the same "fail fast,
     // never reach the DB" reasoning as the schema check above.
     let completion_callbacks = match request.completion_callbacks.clone() {
         None => None,
@@ -1000,7 +937,7 @@ pub async fn start_workflow(
         }
     };
 
-    // Validate delayed start parameters (issue #322)
+    // Validate delayed start parameters
     if request.start_at.is_some() && request.delay.is_some() {
         if let Ok(pool) = api_state.storage_pool()
             && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
@@ -1086,8 +1023,7 @@ pub async fn start_workflow(
     if let Some(sa) = request.start_at {
         let max_delay_bound =
             std_to_bounded_duration(max_delay).unwrap_or_else(|| autumn_harvest::time::days(365));
-        // jiff ends in the year 9999. A later cap saturates, so every
-        // `start_at` is within it, as it was under chrono.
+        // jiff ends in the year 9999. A later cap saturates, so every `start_at` is within it.
         let max_start_at = jiff::Timestamp::now()
             .checked_add(max_delay_bound)
             .unwrap_or(jiff::Timestamp::MAX);
@@ -1119,8 +1055,8 @@ pub async fn start_workflow(
 
     let max_delay_bound = std_to_bounded_duration(max_delay);
 
-    // Issue #252: compute effective cap; enforcement happens inside
-    // start_or_load_workflow_execution so duplicate-resolution (409) runs first.
+    // Compute effective cap; enforcement happens inside start_or_load_workflow_execution so
+    // duplicate-resolution (409) runs first.
     let effective_wf_cap = runtime
         .registry
         .workflows
@@ -1130,7 +1066,7 @@ pub async fn start_workflow(
             per_wf.max(runtime.registry.max_workflow_input_bytes)
         });
 
-    // Resolve per-key concurrency policy from WorkflowInfo (issue #247).
+    // Resolve per-key concurrency policy from WorkflowInfo.
     let (concurrency_key, concurrency_limit, concurrency_on_conflict) =
         runtime.registry.concurrency_policy(&workflow_name).map_or(
             (
@@ -1149,9 +1085,9 @@ pub async fn start_workflow(
     // branch returns 202, because the normal path captures it inside a later OTel span.
     let debounce_trace_ctx = runtime.registry.telemetry().capture_trace_context();
 
-    // Debounce admission gate (issue #499): collapse trigger bursts into one run.
-    // Check the WorkflowInfo debounce policy. If a policy applies and the key
-    // resolves, upsert a pending-debounce record and return 202 Accepted.
+    // Debounce admission gate: collapse trigger bursts into one run. Check the WorkflowInfo
+    // debounce policy. If a policy applies and the key resolves, upsert a pending-debounce record
+    // and return 202 Accepted.
     if let Some((debounce_policy, resolved_key)) = runtime
         .registry
         .workflows
@@ -1191,15 +1127,13 @@ pub async fn start_workflow(
             .into_response();
         }
 
-        // No pre-admission idempotency bypass for debounced starts. A debounced start
-        // always goes through admission and returns 202. Reuse-policy idempotency is
-        // resolved correctly at *fire time* on the debounce-key shard. The scanner
-        // calls start_or_load with the stored workflow_id and applies the policy.
-        // AllowDuplicate returns the existing run. An AlreadyExists conflict under
-        // RejectDuplicate deletes the pending row. A pre-admission probe was both
-        // shard-wrong and state-incomplete, so it is omitted (issue #499). It was
-        // shard-wrong because debounced runs live on the debounce-key shard, not the
-        // workflow-id shard.
+        // No pre-admission idempotency bypass for debounced starts. A debounced start always goes
+        // through admission and returns 202. Reuse-policy idempotency is resolved correctly at
+        // *fire time* on the debounce-key shard. The scanner calls start_or_load with the stored
+        // workflow_id and applies the policy. AllowDuplicate returns the existing run. An
+        // AlreadyExists conflict under RejectDuplicate deletes the pending row. A pre-admission
+        // probe would be both shard-wrong and state-incomplete. It would be shard-wrong because
+        // debounced runs live on the debounce-key shard, not the workflow-id shard.
         {
             // Reject an oversized input at admission. This mirrors the cap that the
             // core start path enforces. The input then fails fast with 400 here,
@@ -1233,12 +1167,11 @@ pub async fn start_workflow(
                 }
             }
 
-            // Validate a supplied execution_timeout_secs at admission. It is stored
-            // as a raw i64, and the fire path converts it with `try_seconds`. That
-            // silently yields `None` for an out-of-range value. It drops both the
-            // requested timeout and the workflow default, and the ceiling cannot
-            // clamp `None`. Reject the bad value here instead (issue #499). Negative is
-            // also rejected; a non-positive deadline is never a meaningful timeout.
+            // Validate a supplied execution_timeout_secs at admission. It is stored as a raw i64,
+            // and the fire path converts it with `try_seconds`. That silently yields `None` for an
+            // out-of-range value. It drops both the requested timeout and the workflow default, and
+            // the ceiling cannot clamp `None`. Reject the bad value here instead. Negative is also
+            // rejected; a non-positive deadline is never a meaningful timeout.
             if let Some(secs) = request.execution_timeout_secs
                 && (secs < 0 || try_seconds(secs).is_none())
             {
@@ -1290,7 +1223,7 @@ pub async fn start_workflow(
                     )
                 },
             );
-            // Issue #2387: an operator override wins over the declared value.
+            // An operator override wins over the declared value.
             let (info_execution_timeout, info_sla) = runtime.registry.apply_run_defaults(
                 &workflow_name,
                 info_execution_timeout,
@@ -1325,10 +1258,9 @@ pub async fn start_workflow(
                 .max_workflow_execution_timeout()
                 .and_then(autumn_harvest::time::from_std_bounded)
                 .map(|d| d.as_secs());
-            // Chain-scoped lifetime cap (issue #617): resolve the workflow-type
-            // default + fleet-wide ceiling-as-default so a debounced start does not
-            // silently drop a declared chain cap. The operator override wins
-            // (issue #2406).
+            // Chain-scoped lifetime cap: resolve the workflow-type default + fleet-wide
+            // ceiling-as-default so a debounced start does not silently drop a declared chain cap.
+            // The operator override wins.
             let effective_chain_execution_timeout_secs = runtime
                 .registry
                 .chain_execution_timeout(&workflow_name)
@@ -1339,20 +1271,18 @@ pub async fn start_workflow(
                 .and_then(autumn_harvest::time::from_std_bounded)
                 .map(|d| d.as_secs());
 
-            // Route to the shard that owns this debounce key (shard-local, consistent with #247).
-            // The eventual execution is created on this shard. So this shard, not the
-            // workflow_id-derived shard checked earlier, is the authoritative shard
-            // for a debounced run's home and identity.
+            // Route to the shard that owns this debounce key (shard-local). The eventual execution
+            // is created on this shard. So this shard, not the workflow_id-derived shard checked
+            // earlier, is the authoritative shard for a debounced run's home and identity.
             let debounce_shard = runtime
                 .router
                 .pick_for_new_workflow(&workflow_name, &resolved_key);
 
-            // Admission-gate check against the debounce key's shard, BEFORE acquiring
-            // the shard connection. A debounced admission is always rejected when its
-            // scope is gated. So compute and return the gate rejection up front, as
-            // the normal start path does its gate check before the DB. Acquiring the
-            // connection first would surface a raw pool error during an incident
-            // instead of the gate rejection + metric/audit (issue #499). The in-memory
+            // Admission-gate check against the debounce key's shard, BEFORE acquiring the shard
+            // connection. A debounced admission is always rejected when its scope is gated. So
+            // compute and return the gate rejection up front, as the normal start path does its
+            // gate check before the DB. Acquiring the connection first would surface a raw pool
+            // error during an incident instead of the gate rejection + metric/audit. The in-memory
             // gate check is the same one the normal path uses before touching the DB.
             if let Some((gate_id, reason, scope_kind)) = {
                 let wf_owner = runtime
@@ -1450,8 +1380,8 @@ pub async fn start_workflow(
                     schedule_id: None,
                     scheduled_for: None,
                     origin: None,
-                    // Capture the effective start provenance so the eventual
-                    // debounced fire records it (issue #740).
+                    // Capture the effective start provenance so the eventual debounced fire records
+                    // it.
                     start_source: Some(effective_start_source.as_str().to_string()),
                     start_source_ref: effective_start_source_ref.clone(),
                     started_by: None,
@@ -1532,7 +1462,7 @@ pub async fn start_workflow(
         } // end debounce admission block
     }
 
-    // Event Batch admission gate (issue #518): fold trigger payloads into a single run.
+    // Event Batch admission gate: fold trigger payloads into a single run.
     if has_batch_policy && let Some(ref resolved_key) = resolved_batch_key {
         // Debounce/batch cannot be combined with start_at or delay.
         if request.start_at.is_some() || delay.is_some() {
@@ -1640,7 +1570,7 @@ pub async fn start_workflow(
                 )
             },
         );
-        // Issue #2387: an operator override wins over the declared value.
+        // An operator override wins over the declared value.
         let (info_execution_timeout, info_sla) =
             runtime
                 .registry
@@ -1670,10 +1600,9 @@ pub async fn start_workflow(
             .max_workflow_execution_timeout()
             .and_then(autumn_harvest::time::from_std_bounded)
             .map(|d| d.as_secs());
-        // Chain-scoped lifetime cap (issue #617): resolve the workflow-type
-        // default + fleet-wide ceiling-as-default so a batched start does not
-        // silently drop a declared chain cap. The operator override wins
-        // (issue #2406).
+        // Chain-scoped lifetime cap: resolve the workflow-type default + fleet-wide
+        // ceiling-as-default so a batched start does not silently drop a declared chain cap. The
+        // operator override wins.
         let effective_chain_execution_timeout_secs = runtime
             .registry
             .chain_execution_timeout(&workflow_name)
@@ -1688,13 +1617,13 @@ pub async fn start_workflow(
             .router
             .pick_for_new_workflow(&workflow_name, resolved_key);
 
-        // issue #618 (F12): gate pre-check before acquiring the DB connection. It is
-        // the same non-atomic check-then-admit shape the debounce path uses. A gate
-        // could be raised in the bounded TOCTOU window between this in-memory check
-        // and the batch upsert. That window does NOT produce an un-counted admission.
-        // A start that slips it is durably deferred, and its later scanner fire counts
-        // as an exempt bypass (harvest.admission.bypassed{producer="event_batch"}).
-        // Documented in docs/operations/admission-gate-producers.md.
+        // Gate pre-check before acquiring the DB connection. It is the same non-atomic
+        // check-then-admit shape the debounce path uses. A gate could be raised in the bounded
+        // TOCTOU window between this in-memory check and the batch upsert. That window does NOT
+        // produce an un-counted admission. A start that slips it is durably deferred, and its later
+        // scanner fire counts as an exempt bypass
+        // (harvest.admission.bypassed{producer="event_batch"}). Documented in
+        // docs/operations/admission-gate-producers.md.
         if let Some((gate_id, reason, scope_kind)) = {
             let wf_owner = runtime
                 .registry
@@ -1783,8 +1712,7 @@ pub async fn start_workflow(
                 schedule_id: None,
                 scheduled_for: None,
                 origin: None,
-                // Capture the effective start provenance so the eventual
-                // batched fire records it (issue #740).
+                // Capture the effective start provenance so the eventual batched fire records it.
                 start_source: Some(effective_start_source.as_str().to_string()),
                 start_source_ref: effective_start_source_ref.clone(),
                 started_by: None,
@@ -1879,10 +1807,9 @@ pub async fn start_workflow(
 
     // shard computed above (before gate check); reuse it here.
     let exec_id = ExecutionId::new_for_shard(shard);
-    // An explicitly PINNED start must never fall back to the default shard's pool
-    // (issue #697). That would write residency-bound data to the wrong database
-    // while reporting the pinned shard. An unpinned start keeps the pre-#697
-    // fallback behaviour byte-for-byte.
+    // An explicitly PINNED start must never fall back to the default shard's pool. That would write
+    // residency-bound data to the wrong database while reporting the pinned shard. An unpinned
+    // start keeps the default-pool fallback.
     let conn_result = if placement.is_auto() {
         db_conn_for_shard(&api_state, shard).await
     } else {
@@ -1920,15 +1847,15 @@ pub async fn start_workflow(
                 )
             },
         );
-    // Issues #2387 and #2406: an operator override wins over the declared value.
+    // An operator override wins over the declared value.
     let (info_execution_timeout, info_sla) =
         runtime
             .registry
             .apply_run_defaults(&workflow_name, info_execution_timeout, info_sla);
     let info_chain_execution_timeout = runtime.registry.chain_execution_timeout(&workflow_name);
     let workflow_retry_policy = info_retry_policy;
-    // Chain-scoped lifetime cap (issue #617): resolve the workflow-type default,
-    // at parity with `info_execution_timeout` above. The fleet-wide ceiling from
+    // Chain-scoped lifetime cap: resolve the workflow-type default, at parity with
+    // `info_execution_timeout` above. The fleet-wide ceiling from
     // `api_state.max_workflow_chain_timeout()` doubles as a default, applied by
     // `effective_chain_timeout` in the core start path.
     let info_chain_timeout =
@@ -1956,12 +1883,11 @@ pub async fn start_workflow(
                 .map_or(sla, |hard| sla.min(hard))
         });
 
-    // Start-throttle admission (issue #607): pace admissions, defer the excess.
-    // It runs after the admission gate (checked above), so halt (gate) always beats
-    // pace (throttle). It also runs after the effective SLA/timeout are resolved, so
-    // a deferred start carries the same effective options as an immediate one. On
-    // reserve, the token is refunded below if the start short-circuits under a reuse
-    // policy. A start that consumed no admission consumes no token (AC-a).
+    // Start-throttle admission: pace admissions, defer the excess. It runs after the admission gate
+    // (checked above), so halt (gate) always beats pace (throttle). It also runs after the
+    // effective SLA/timeout are resolved, so a deferred start carries the same effective options as
+    // an immediate one. On reserve, the token is refunded below if the start short-circuits under a
+    // reuse policy. A start that consumed no admission consumes no token.
     let mut throttle_reserved: Option<String> = None;
     if let Some((throttle_policy, resolved_throttle_key)) =
         workflow_resolving_throttle(&runtime.registry, &workflow_name, &input)
@@ -1988,12 +1914,11 @@ pub async fn start_workflow(
             )
             .into_response();
         }
-        // Fail fast on an oversized input rather than persisting a pending row
-        // that would fail at fire time on every scanner tick. Skip the check when
-        // `reserve_or_defer` would resolve this call via `Bypassed` (an active
-        // execution already satisfies the reuse policy). Also skip it for an
-        // idempotent attach to an already-pending row. Neither inserts a fresh row,
-        // so a retry carrying a stale/oversized body must not be rejected (issue #607).
+        // Fail fast on an oversized input rather than persisting a pending row that would fail at
+        // fire time on every scanner tick. Skip the check when `reserve_or_defer` would resolve
+        // this call via `Bypassed` (an active execution already satisfies the reuse policy). Also
+        // skip it for an idempotent attach to an already-pending row. Neither inserts a fresh row,
+        // so a retry carrying a stale/oversized body must not be rejected.
         let skip_cap_check = match autumn_harvest::throttle::skip_size_check(
             &mut conn,
             &workflow_name,
@@ -2029,34 +1954,30 @@ pub async fn start_workflow(
             }
         }
 
-        // Admission gate (issue #377 / issue #618, PR #1014): halt beats pace.
-        // A throttle DEFER returns `202` from this branch *before* the core start
-        // primitive's authoritative gated create path ever runs. That path
-        // (`GateMode::Check`) is reached only on the fall-through plain/keyed start
-        // below. Without this check, a fresh throttled start would silently slip an
-        // armed gate. Mirror the batch route: check the gate here, before
-        // `reserve_or_defer`, and reject a genuinely-fresh admission with `503`.
+        // Admission gate: halt beats pace. A throttle DEFER returns `202` from this branch *before*
+        // the core start primitive's authoritative gated create path ever runs. That path
+        // (`GateMode::Check`) is reached only on the fall-through plain/keyed start below. Without
+        // this check, a fresh throttled start would silently slip an armed gate. Mirror the batch
+        // route: check the gate here, before `reserve_or_defer`, and reject a genuinely-fresh
+        // admission with `503`.
         //
         // An idempotent retry is NOT a fresh admission. Such a retry has an explicit
-        // caller-supplied `workflow_id`. Its resolved reuse policy ATTACHES to an
-        // existing prior (or errors `AlreadyExists`) rather than creating a fresh
-        // execution. Or it is already durably deferred (a pending throttle row).
-        // `reserve_or_defer` resolves it to the existing run / same pending row
-        // without inserting anything new. So the gate must not block it. That
-        // preserves #808 keyed-replay and the pending-throttle-row bypass.
+        // caller-supplied `workflow_id`. Its resolved reuse policy ATTACHES to an existing prior
+        // (or errors `AlreadyExists`) rather than creating a fresh execution. Or it is already
+        // durably deferred (a pending throttle row). `reserve_or_defer` resolves it to the existing
+        // run / same pending row without inserting anything new. So the gate must not block it.
+        // That preserves keyed-replay and the pending-throttle-row bypass.
         //
-        // The bypass is reuse-policy-AWARE (issue #607). A policy that genuinely
-        // CREATES a fresh execution on retry is a real admission and must face the
-        // gate. Such policies are `AllowDuplicateFailedOnly` over a FAILED/CANCELLED
-        // prior, and `TerminateIfRunning`. Otherwise the token-empty `Deferred` path
-        // would let a fresh replacement start slip an armed gate. The decision keys
-        // on the SAME `start_will_create_new_execution` predicate that the
-        // authoritative core locked gate uses (see `execution.rs`). This workflow
-        // already resolves a throttle policy (the enclosing `if let`). So the batch
-        // route's extra `workflow_resolving_throttle(...).is_some()` guard is
-        // redundant here.
-        // Load shedding (issue #1794) follows the same rule. A deferred start
-        // never reaches the primitive's shed check, and its later fire is exempt.
+        // The bypass is reuse-policy-AWARE. A policy that genuinely CREATES a fresh execution on
+        // retry is a real admission and must face the gate. Such policies are
+        // `AllowDuplicateFailedOnly` over a FAILED/CANCELLED prior, and `TerminateIfRunning`.
+        // Otherwise the token-empty `Deferred` path would let a fresh replacement start slip an
+        // armed gate. The decision keys on the SAME `start_will_create_new_execution` predicate
+        // that the authoritative core locked gate uses (see `execution.rs`). This workflow already
+        // resolves a throttle policy (the enclosing `if let`). So the batch route's extra
+        // `workflow_resolving_throttle(...).is_some()` guard is redundant here. Load shedding
+        // follows the same rule. A deferred start never reaches the primitive's shed check, and its
+        // later fire is exempt.
         let gate_hit = {
             let wf_owner = runtime
                 .registry
@@ -2097,18 +2018,16 @@ pub async fn start_workflow(
                     .await
                     .optional()
                     .unwrap_or(None);
-                // Bypass the gate only when the resolved reuse policy would NOT
-                // create a fresh execution (attach, or `AlreadyExists`). That is the
-                // exact question the core gate keys on. A `None` prior, or a
-                // create-on-retry policy (`AllowDuplicateFailedOnly` + FAILED/CANCELLED
-                // prior, `TerminateIfRunning`), returns `true` here. Then
-                // `attaches_to_existing` is `false` and the gate blocks. Pass the
-                // request's `conflict_policy` so the create-vs-attach decision matches
-                // the authoritative core gate exactly (issue #685). On the throttle
-                // path it is always `Unspecified` in practice, because the
-                // mutual-exclusion guard above rejects a non-default `conflict_policy`
-                // with a throttle. Threading it keeps this predicate byte-identical to
-                // the core one.
+                // Bypass the gate only when the resolved reuse policy would NOT create a fresh
+                // execution (attach, or `AlreadyExists`). That is the exact question the core gate
+                // keys on. A `None` prior, or a create-on-retry policy (`AllowDuplicateFailedOnly`
+                // + FAILED/CANCELLED prior, `TerminateIfRunning`), returns `true` here. Then
+                // `attaches_to_existing` is `false` and the gate blocks. Pass the request's
+                // `conflict_policy` so the create-vs-attach decision matches the authoritative core
+                // gate exactly. On the throttle path it is always `Unspecified` in practice,
+                // because the mutual-exclusion guard above rejects a non-default `conflict_policy`
+                // with a throttle. Threading it keeps this predicate byte-identical to the core
+                // one.
                 let attaches_to_existing =
                     !autumn_harvest::execution::start_will_create_new_execution(
                         prior_state.as_deref(),
@@ -2219,8 +2138,8 @@ pub async fn start_workflow(
                 .max_workflow_execution_timeout()
                 .and_then(autumn_harvest::time::from_std_bounded)
                 .map(|d| d.as_secs()),
-            // Chain-scoped lifetime cap (issue #617): workflow-type default +
-            // fleet-wide ceiling captured so the deferred fire keeps the cap.
+            // Chain-scoped lifetime cap: workflow-type default + fleet-wide ceiling captured so the
+            // deferred fire keeps the cap.
             chain_execution_timeout_secs: info_chain_timeout.map(|d| d.as_secs()),
             max_workflow_chain_timeout_ceiling_secs: max_chain_timeout_ceiling.map(|d| d.as_secs()),
             max_workflow_input_bytes: Some(effective_wf_cap),
@@ -2233,8 +2152,7 @@ pub async fn start_workflow(
             schedule_id: None,
             scheduled_for: None,
             origin: None,
-            // Capture the effective start provenance so the eventual throttled
-            // fire records it (issue #740).
+            // Capture the effective start provenance so the eventual throttled fire records it.
             start_source: Some(effective_start_source.as_str().to_string()),
             start_source_ref: effective_start_source_ref.clone(),
             started_by: None,
@@ -2291,14 +2209,12 @@ pub async fn start_workflow(
                     "throttle_key": outcome.throttle_key,
                     "deferred_at": outcome.deferred_at,
                 });
-                // issue #697 (AC5): a throttled start HONOURS an explicit pin. The
-                // resolved shard is threaded into `reserve_or_defer`, and the scanner
-                // fires there. So the accepted placement must be echoed here too.
-                // Without it a caller has no way to audit a deferred pinned start,
-                // because there is no `execution_id` to decode yet. That contradicts
-                // the contract that every start response reports the resolved shard
-                // whenever placement was requested. It is omitted for an unpinned
-                // start, which keeps its body byte-identical to a pre-#697 build.
+                // A throttled start HONOURS an explicit pin. The resolved shard is threaded into
+                // `reserve_or_defer`, and the scanner fires there. So the accepted placement must
+                // be echoed here too. Without it a caller has no way to audit a deferred pinned
+                // start, because there is no `execution_id` to decode yet. That contradicts the
+                // contract that every start response reports the resolved shard whenever placement
+                // was requested. An unpinned start omits it.
                 if let Some(pinned) = pinned_shard_id
                     && let Some(obj) = body.as_object_mut()
                 {
@@ -2315,8 +2231,8 @@ pub async fn start_workflow(
                 // no-op/immediate reject; no token reserved, fall through to
                 // the normal start below.
             }
-            // The deferral point shed the start (issue #1794): answer 429 with
-            // `Retry-After`, like every other shed start.
+            // The deferral point shed the start: answer 429 with `Retry-After`, like every other
+            // shed start.
             Err(e @ HarvestError::LoadShed { .. }) => {
                 if let HarvestError::LoadShed { queue, .. } = &e {
                     runtime
@@ -2345,17 +2261,15 @@ pub async fn start_workflow(
         }
     }
 
-    // issue #808: request-scoped idempotency. The reserve + start run in a single
-    // transaction, and the reserve short-circuits the reuse-policy matrix entirely.
-    // A same-key retry converges on the same execution as a `200` no-op. This is
-    // mutually exclusive with throttle/debounce/batch (rejected above). So
-    // `throttle_reserved` is always `None` here, and no token refund is needed.
+    // Request-scoped idempotency. The reserve + start run in a single transaction, and the reserve
+    // short-circuits the reuse-policy matrix entirely. A same-key retry converges on the same
+    // execution as a `200` no-op. This is mutually exclusive with throttle/debounce/batch (rejected
+    // above). So `throttle_reserved` is always `None` here, and no token refund is needed.
     if let Some(ref key) = idempotency_key {
-        // Validate execution_timeout_secs BEFORE building params (issue #808). The
-        // range guard inside the debounce/batch blocks is skipped for keyed starts,
-        // because they are mutually exclusive. The guard keeps the value inside the
-        // range of `try_seconds`. Mirror the existing 400 guard, so an untrusted value
-        // is a clean bad request, never a 500.
+        // Validate execution_timeout_secs BEFORE building params. The range guard inside the
+        // debounce/batch blocks is skipped for keyed starts, because they are mutually exclusive.
+        // The guard keeps the value inside the range of `try_seconds`. Mirror the existing 400
+        // guard, so an untrusted value is a clean bad request, never a 500.
         if let Some(secs) = request.execution_timeout_secs
             && (secs < 0 || try_seconds(secs).is_none())
         {
@@ -2402,8 +2316,8 @@ pub async fn start_workflow(
                             .unwrap_or(autumn_harvest::time::CHRONO_MAX_DURATION)
                     },
                 ),
-                // Chain-scoped lifetime cap (issue #617): workflow-type default +
-                // fleet-wide ceiling-as-default, at parity with the per-run timeout.
+                // Chain-scoped lifetime cap: workflow-type default + fleet-wide ceiling-as-default,
+                // at parity with the per-run timeout.
                 chain_execution_timeout: info_chain_timeout,
                 max_workflow_chain_timeout_ceiling: max_chain_timeout_ceiling,
                 concurrency_key,
@@ -2437,10 +2351,9 @@ pub async fn start_workflow(
             key,
             window_secs,
             Some(runtime.registry.telemetry().metrics.as_ref()),
-            // issue #618 (PR #1014): gate the keyed start under the primitive's
-            // reservation transaction. A fresh keyed start blocked by a gate rolls
-            // back the idempotency reservation (retryable); a committed-replay
-            // short-circuited to `200` above never reaches here.
+            // Gate the keyed start under the primitive's reservation transaction. A fresh keyed
+            // start blocked by a gate rolls back the idempotency reservation (retryable); a
+            // committed-replay short-circuited to `200` above never reaches here.
             Some(autumn_harvest::admission_gate::GateMode::Check),
             runtime.registry.payload_codecs(),
         )
@@ -2475,7 +2388,7 @@ pub async fn start_workflow(
                     } else {
                         axum::http::StatusCode::OK
                     },
-                    // Three honest states on this Started arm (issue #808):
+                    // Three honest states on this Started arm:
                     //  - fresh key, fresh run: created=true  → started_fresh:true,  deduplicated:false
                     //  - fresh key, attached to an existing workflow_id run under
                     //    the reuse policy (e.g. AllowDuplicate): created=false
@@ -2570,9 +2483,9 @@ pub async fn start_workflow(
                     .into_response()
             }
             Err(HarvestError::AdmissionBlocked { gate_id, reason }) => {
-                // A fresh keyed start blocked by an active gate under the primitive's
-                // reservation transaction (issue #618, PR #1014). The primitive
-                // already recorded the block count + rolled back the reservation.
+                // A fresh keyed start blocked by an active gate under the primitive's reservation
+                // transaction. The primitive already recorded the block count + rolled back the
+                // reservation.
                 let ar = NewAuditRecord {
                     actor: &actor,
                     operation: OP_WORKFLOW_START,
@@ -2632,8 +2545,8 @@ pub async fn start_workflow(
             autumn_harvest::time::from_std_bounded(d)
                 .unwrap_or(autumn_harvest::time::CHRONO_MAX_DURATION)
         }),
-        // Chain-scoped lifetime cap (issue #617): workflow-type default +
-        // fleet-wide ceiling-as-default, at parity with the per-run timeout.
+        // Chain-scoped lifetime cap: workflow-type default + fleet-wide ceiling-as-default, at
+        // parity with the per-run timeout.
         chain_execution_timeout: info_chain_timeout,
         max_workflow_chain_timeout_ceiling: max_chain_timeout_ceiling,
         concurrency_key,
@@ -2661,17 +2574,15 @@ pub async fn start_workflow(
     let metrics_ref: Option<&(dyn autumn_harvest::telemetry::MetricsRecorder + Send + Sync)> =
         Some(runtime.registry.telemetry().metrics.as_ref());
 
-    // issue #618 (PR #1014): the admission gate is enforced AUTHORITATIVELY inside
-    // the core start primitive. `Some(GateMode::Check)` makes `_collect` apply the
-    // gate where it decides to CREATE a new execution. That point is under a
-    // `FOR UPDATE` lock on any prior run. That closes the entire
-    // unlocked-pre-read TOCTOU class in one place, including the race where a
-    // prior run seals between an unlocked read and the create. A blocked
-    // fresh admission returns `HarvestError::AdmissionBlocked` (recorded once by the
-    // primitive), handled by the `match result` arm below as `503`. An idempotent
-    // attach admits nothing and is never gated (returns the existing run). This path
-    // is reached by every non-debounce / non-batch start (plain, auto-id, and a
-    // throttle-`Reserved` fall-through — its token is refunded on a block below).
+    // The admission gate is enforced AUTHORITATIVELY inside the core start primitive.
+    // `Some(GateMode::Check)` makes `_collect` apply the gate where it decides to CREATE a new
+    // execution. That point is under a `FOR UPDATE` lock on any prior run. That closes the entire
+    // unlocked-pre-read TOCTOU class in one place, including the race where a prior run seals
+    // between an unlocked read and the create. A blocked fresh admission returns
+    // `HarvestError::AdmissionBlocked` (recorded once by the primitive), handled by the `match
+    // result` arm below as `503`. An idempotent attach admits nothing and is never gated (returns
+    // the existing run). This path is reached by every non-debounce / non-batch start (plain,
+    // auto-id, and a throttle-`Reserved` fall-through — its token is refunded on a block below).
     let result = start_or_load_workflow_execution_with_metrics_and_codecs(
         &mut conn,
         start_params,
@@ -2683,10 +2594,9 @@ pub async fn start_workflow(
 
     match result {
         Err(HarvestError::AdmissionBlocked { gate_id, reason }) => {
-            // A genuinely fresh admission blocked by an active gate under the
-            // primitive's `FOR UPDATE` lock (issue #618, PR #1014). The primitive
-            // already recorded the block count. Refund any reserved throttle token,
-            // audit the block, and return 503.
+            // A genuinely fresh admission blocked by an active gate under the primitive's `FOR
+            // UPDATE` lock. The primitive already recorded the block count. Refund any reserved
+            // throttle token, audit the block, and return 503.
             if let Some(ref bucket) = throttle_reserved {
                 let _ = autumn_harvest::queue::refund_rate_limit_token(&mut conn, bucket).await;
             }
@@ -2718,10 +2628,9 @@ pub async fn start_workflow(
             existing_exec_id,
             existing_state,
         }) => {
-            // AlreadyExists is a non-error outcome for some reuse policies;
-            // record it as a failed audit so the caller can see the conflict.
-            // AC-a: an id-reuse short-circuit consumed no admission — refund the
-            // throttle token reserved above.
+            // AlreadyExists is a non-error outcome for some reuse policies; record it as a failed
+            // audit so the caller can see the conflict. An id-reuse short-circuit consumed no
+            // admission — refund the throttle token reserved above.
             if let Some(ref bucket) = throttle_reserved {
                 let _ = autumn_harvest::queue::refund_rate_limit_token(&mut conn, bucket).await;
             }
@@ -2756,13 +2665,11 @@ pub async fn start_workflow(
             limit,
             current,
         }) => {
-            // A declared per-tenant resource quota rejected a fresh admission
-            // (issue #946, AC4). Return a typed 429 naming the exhausted
-            // resource/key/limit/current. It is never a silent drop, and never the
-            // generic 503 catch-all that `map_error` would otherwise apply.
-            // `start_or_load_workflow_execution_collect` already counted the
-            // rejection on `harvest.quota.rejected` (AC6). So this HTTP layer emits
-            // no metric.
+            // A declared per-tenant resource quota rejected a fresh admission. Return a typed 429
+            // naming the exhausted resource/key/limit/current. It is never a silent drop, and never
+            // the generic 503 catch-all that `map_error` would otherwise apply.
+            // `start_or_load_workflow_execution_collect` already counted the rejection on
+            // `harvest.quota.rejected`. So this HTTP layer emits no metric.
             if let Some(ref bucket) = throttle_reserved {
                 let _ = autumn_harvest::queue::refund_rate_limit_token(&mut conn, bucket).await;
             }
@@ -2822,8 +2729,8 @@ pub async fn start_workflow(
             start_error_response(e)
         }
         Ok(start) => {
-            // AC-a: a start that attached to an existing run (rather than
-            // creating one) consumed no admission — refund the reserved token.
+            // A start that attached to an existing run (rather than creating one) consumed no
+            // admission — refund the reserved token.
             if !start.created
                 && let Some(ref bucket) = throttle_reserved
             {
@@ -2861,12 +2768,10 @@ pub async fn start_workflow(
                     workflow_name: start.workflow_name,
                     workflow_id: start.workflow_id,
                     state: start.state,
-                    // issue #685 (AC-4/AC-7): surface `started_fresh`, the
-                    // attach-vs-fresh distinguisher, ONLY when the caller opted into
-                    // the conflict axis by sending a `conflict_policy` field (even
-                    // `"unspecified"`). Omitting the field keeps the response
-                    // byte-for-byte identical to a pre-#685/#808 build. Both #808
-                    // flags are then omitted via `skip_serializing_if`.
+                    // Surface `started_fresh`, the attach-vs-fresh distinguisher, ONLY when the
+                    // caller opted into the conflict axis by sending a `conflict_policy` field
+                    // (even `"unspecified"`). Without the field, `skip_serializing_if` omits both
+                    // flags.
                     started_fresh: if request.conflict_policy.is_some() {
                         Some(start.created)
                     } else {

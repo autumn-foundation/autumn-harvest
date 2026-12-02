@@ -16,34 +16,30 @@ use axum::Extension;
 use diesel_async::AsyncPgConnection;
 use serde_json::Value;
 
-// ── Read-path payload decoding (issue #608) ───────────────────────────────────
-
-/// The pure decode-eligibility predicate (issue #608, AC1 + AC6).
+/// The pure decode-eligibility predicate.
 ///
-/// The read-path decoder is available only when the deployment opt-in flag is
-/// set **and** the request has harvest-admin access. It is a standalone
-/// `const fn`, so a truth-table unit test pins the security decision without a
-/// session harness.
+/// The read-path decoder is available only when the deployment opt-in flag is set **and** the
+/// request has harvest-admin access. It is a standalone `const fn`, so a truth-table unit test pins
+/// the security decision without a session harness.
 pub const fn decode_gate(flag: bool, is_admin: bool) -> bool {
     flag && is_admin
 }
 
-/// The error a route returns when a stored codec column does not decode
-/// (issue #1979). It never carries the codec's own error text, which is
-/// embedder-controlled.
+/// The error a route returns when a stored codec column does not decode. It never carries the
+/// codec's own error text, which is embedder-controlled.
 pub(super) fn undecodable_stored_payload() -> HarvestError {
     HarvestError::Config("a stored payload could not be decoded".to_string())
 }
 
-/// Resolve the codec registry for read-path decoding, or `None` when this
-/// request must see today's bytes (issue #608).
+/// Resolve the codec registry for read-path decoding, or `None` when this request must see the stored
+/// bytes.
 ///
 /// This is the **only** way handlers obtain a decoder. It requires the
 /// deployment opt-in ([`HarvestApiState::decode_payloads_on_read`]). It also
 /// requires the admin predicate of the `require_admin` layer
 /// ([`has_harvest_admin_access`]). So ungated describe routes are never gated
 /// after the fact. A non-admin caller gets the stored payloads, possibly
-/// ciphertext, as before.
+/// ciphertext.
 pub async fn read_path_decoder(
     api_state: &HarvestApiState,
     session: Option<Session>,
@@ -63,9 +59,8 @@ pub async fn read_path_decoder(
     Some(api_state.payload_codecs())
 }
 
-/// `true` when a payload-bearing field holds a stored envelope that this
-/// process has not yet inflated or decoded. That is a payload-offload
-/// reference envelope (issue #524) or a codec envelope (issue #608).
+/// `true` when a payload-bearing field holds a stored envelope that this process has not yet
+/// inflated or decoded. That is a payload-offload reference envelope or a codec envelope.
 ///
 /// Both predicates are the crates' own authoritative shape checks, so this can
 /// never drift from what the inflater / decoder actually recognises.
@@ -79,7 +74,7 @@ fn payload_field_is_opaque(value: &Value) -> bool {
 ///
 /// The run graph derives two things from payload-bearing fields:
 ///
-/// * `ActivityScheduled.input` — the issue #780 compensation-dispatch filter
+/// * `ActivityScheduled.input` — the compensation-dispatch filter
 ///   (`dag_retry::is_compensation_dispatch`), which excludes a compensator's
 ///   dispatch from a same-named forward node. On an opaque envelope the
 ///   predicate returns `false`. So with codec encryption or payload offload,
@@ -89,10 +84,9 @@ fn payload_field_is_opaque(value: &Value) -> bool {
 ///   already degrades gracefully to index-only matching when the field is
 ///   opaque, so decoding merely restores its reorder-safety.
 ///
-/// The default deployment (identity codecs, no payload store) answers
-/// `false`. The caller then skips the pass, so no history is re-serialized,
-/// and the pre-#780 read path is unchanged. The scan is one `get` per payload
-/// field, never a deep walk.
+/// The default deployment (identity codecs, no payload store) answers `false`. The caller then
+/// skips the pass, so no history is re-serialized. The scan is one `get` per payload field, never
+/// a deep walk.
 pub(super) fn graph_history_needs_inflation(events: &[WorkflowEvent]) -> bool {
     events.iter().any(|event| match event {
         WorkflowEvent::ActivityScheduled { input, .. } => payload_field_is_opaque(input),
@@ -104,17 +98,15 @@ pub(super) fn graph_history_needs_inflation(events: &[WorkflowEvent]) -> bool {
 /// Inflate and decode a history that was loaded RAW, after its connection is
 /// released.
 ///
-/// It inflates offloaded payloads (issue #524) and decodes codec envelopes
-/// (issue #608). This is the awaitables discipline of the `api` module (see the
-/// `drop(conn)` there). Blob inflation is network I/O. So a slow or
-/// unavailable payload store must never hold a database pool slot.
-/// `store::load_history_inflated` does the opposite. It fetches every blob in
-/// sequence while it holds the connection of the row load. So a caller that
-/// cares about pool pressure loads raw, drops, and calls this.
+/// It inflates offloaded payloads and decodes codec envelopes. This is the awaitables discipline of
+/// the `api` module (see the `drop(conn)` there). Blob inflation is network I/O. So a slow or
+/// unavailable payload store must never hold a database pool slot. `store::load_history_inflated`
+/// does the opposite. It fetches every blob in sequence while it holds the connection of the row
+/// load. So a caller that cares about pool pressure loads raw, drops, and calls this.
 ///
 /// Callers choose their own failure posture:
 ///
-/// * The DAG **retry** endpoint must fail CLOSED. Its issue #780 guard reads
+/// * The DAG **retry** endpoint must fail CLOSED. Its guard reads
 ///   `ActivityScheduled.input` to recognise a compensation envelope. A decode
 ///   failure that fell back to the raw history would hide the envelope. An
 ///   already-rolled-back run could then be retried onto rolled-back state.
@@ -122,16 +114,15 @@ pub(super) fn graph_history_needs_inflation(events: &[WorkflowEvent]) -> bool {
 ///   warning. It is a read-only observability surface. Failing the whole page
 ///   is worse than the narrow cross-version display inaccuracy.
 ///
-/// Neither caller ever surfaces a payload. The retry plan carries only node
-/// names and an event id. The run graph carries node names, statuses,
-/// timings, attempts, and a truncated `error`, which is not a payload field.
-/// So, as with the replay drive of the awaitables endpoint, this needs no
-/// issue #608 read-decode opt-in or audit row.
+/// Neither caller ever surfaces a payload. The retry plan carries only node names and an event id.
+/// The run graph carries node names, statuses, timings, attempts, and a truncated `error`, which is
+/// not a payload field. So, as with the replay drive of the awaitables endpoint, this needs no
+/// read-decode opt-in or audit row.
 ///
 /// # Residual offload references are an error, not a pass-through
 ///
 /// A payload store is *optional*, so `offloader` is `None` on the default
-/// deployment — and on a deployment that used to have one. In the latter case
+/// deployment, and on a deployment that once had one. In the latter case
 /// the stored history still carries `_harvest_offload_envelope` references.
 /// The inflate pass is skipped, and [`PayloadCodecs::decode_event`] returns the
 /// reference verbatim. It is not a codec envelope, so nothing rejects it.
@@ -175,20 +166,17 @@ pub(super) async fn inflate_and_decode_events(
     Ok(out)
 }
 
-/// Decode a timestamped run-graph history in place, degrading to the raw rows
-/// on any failure.
+/// Decode a timestamped run-graph history in place, degrading to the raw rows on any failure.
 ///
-/// The two DAG run-graph readers share it: the issue #690 API handler and the
-/// issue #957 Vantage UI page. So they never disagree about whether the issue
-/// #780 compensation filter sees real payloads. Both load raw through
-/// `store::load_history_with_timestamps`, which leaves payload fields
-/// undecoded. So both must decode before deriving.
+/// The two DAG run-graph readers share it: the API handler and the Vantage UI page. So they never
+/// disagree about whether the compensation filter sees real payloads. Both load raw through
+/// `store::load_history_with_timestamps`, which leaves payload fields undecoded. So both must
+/// decode before deriving.
 ///
-/// Skips the pass entirely when nothing in the history is opaque, so the
-/// default deployment does no extra work. It degrades and never errors,
-/// because this is a read-only observability surface. The worst case is the
-/// narrow cross-version display inaccuracy that the filter exists to fix.
-/// That is strictly better than failing the page.
+/// Skips the pass entirely when nothing in the history is opaque, so the default deployment does no
+/// extra work. It degrades and never errors, because this is a read-only observability surface. The
+/// worst case is the narrow cross-version display inaccuracy that the filter exists to fix. That is
+/// strictly better than failing the page.
 pub async fn decode_graph_history(
     rows: Vec<(jiff::Timestamp, WorkflowEvent)>,
     exec_id: ExecutionId,
@@ -230,18 +218,17 @@ pub fn extension_session(maybe_session: Option<Extension<Session>>) -> Option<Se
     maybe_session.map(|Extension(session)| session)
 }
 
-/// Best-effort: writes one [`OP_PAYLOAD_DECODE_READ`] audit row when
-/// `outcome.touched()` — i.e. when this request actually decoded or marked at
-/// least one codec envelope (issue #608, AC8). Never fails the read; never
-/// records payload content (the outcome carries counts only, and none of the
-/// recorded fields derive from payload bytes).
+/// Best-effort: writes one [`OP_PAYLOAD_DECODE_READ`] audit row when `outcome.touched` — i.e. when
+/// this request actually decoded or marked at least one codec envelope. Never fails the read; never
+/// records payload content (the outcome carries counts only, and none of the recorded fields derive
+/// from payload bytes).
 ///
 /// `source_override` pins the audit row's `source` where the headers do not
 /// give the provenance. ui.rs call sites pass `Some(SOURCE_UI)`, as every
 /// other audit row of that file does. API handlers pass `None` to keep the
 /// header-derived default.
 ///
-/// # Connection discipline (PR #936)
+/// # Connection discipline
 ///
 /// `conn` is the pooled connection the caller already holds, if any. The
 /// audit row is written through it, as the SSE stream-open audit reuses its
@@ -305,14 +292,12 @@ pub async fn audit_decoded_read(
     let _ = audit::insert_audit(&mut conn, &record).await;
 }
 
-/// Build the `data:` payload for one SSE frame from a stored
-/// `harvest_events.event_data` value (issue #324 stream; issue #608 decode).
+/// Build the `data:` payload for one SSE frame from a stored `harvest_events.event_data` value.
 ///
-/// Extracts the inner payload from the adjacently-tagged envelope
-/// `{"type":"…","data":{…}}` (the `event:` field already carries the type).
-/// With no decoder, this is byte-identical to the pre-#608 `sse_data`
-/// closure. With an active decoder, the payload copy of the frame is
-/// tolerantly decoded in place. The stored row is never touched.
+/// Extracts the inner payload from the adjacently-tagged envelope `{"type":"…","data":{…}}` (the
+/// `event:` field already carries the type). With no decoder, the frame carries the stored payload
+/// unchanged. With an active decoder, the payload copy of the frame is tolerantly decoded in place.
+/// The stored row is never touched.
 pub fn sse_frame_data(event_data: &serde_json::Value, decoder: Option<&PayloadCodecs>) -> String {
     let inner = event_data.get("data").unwrap_or(event_data);
     decoder.map_or_else(
@@ -325,7 +310,7 @@ pub fn sse_frame_data(event_data: &serde_json::Value, decoder: Option<&PayloadCo
     )
 }
 
-/// Tolerantly decode a TEXT `error` field copy in place (issue #608).
+/// Tolerantly decode a TEXT `error` field copy in place.
 ///
 /// The field changes only when the stored string is exactly a serialized codec
 /// envelope ([`PayloadCodecs::decode_error_string_lossy`]). Plain error text
@@ -338,10 +323,9 @@ pub fn decode_error_field(codecs: &PayloadCodecs, error: &mut String) -> LossyDe
     outcome
 }
 
-/// Tolerantly decode the payload-bearing fields of a workflow execution row
-/// copy for an admin read response (issue #608). JSONB columns walk through
-/// [`PayloadCodecs::decode_value_lossy`]; the TEXT `error` column goes
-/// through [`decode_error_field`]. Returns the merged outcome.
+/// Tolerantly decode the payload-bearing fields of a workflow execution row copy for an admin read
+/// response. JSONB columns walk through [`PayloadCodecs::decode_value_lossy`]; the TEXT `error`
+/// column goes through [`decode_error_field`]. Returns the merged outcome.
 pub fn decode_workflow_execution_fields(
     execution: &mut WorkflowExecution,
     codecs: &PayloadCodecs,

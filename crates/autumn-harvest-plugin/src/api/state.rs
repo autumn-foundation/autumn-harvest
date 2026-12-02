@@ -28,8 +28,8 @@ pub struct HarvestRetentionRuntime {
     pub(super) config: RetentionConfig,
     pub(super) monitor: Option<RetentionMonitor>,
     pub(super) trigger: Option<tokio::sync::mpsc::Sender<()>>,
-    /// Retention is on, but `run_on` places it on other processes (issue
-    /// #2478). The status says so, and `run-now` names the fix.
+    /// Retention is on, but `run_on` places it on other processes. The status says so, and
+    /// `run-now` names the fix.
     pub(super) placed_elsewhere: bool,
 }
 
@@ -53,7 +53,7 @@ impl HarvestRetentionRuntime {
         Self::new(config, None, None)
     }
 
-    /// Retention is on, but this process does not run it (issue #2478).
+    /// Retention is on, but this process does not run it.
     ///
     /// The role or an explicit `scheduler_enabled` places the janitor on other
     /// processes. `GET /admin/retention` then reports `placed_elsewhere:
@@ -77,10 +77,9 @@ pub struct HarvestApiRuntime {
     pub(super) scheduler: SchedulerMonitor,
     pub(super) retention: HarvestRetentionRuntime,
     pub(super) router: ShardRouter,
-    /// Secret-free effective-config snapshot (issue #695), served by
-    /// `GET /admin/config`. The runtime carries it, so no integrator must
-    /// remember a separate `set_effective_config` call. Every `BuiltHarvest`
-    /// consumer goes through the shared `HarvestRunner::start` seam. That seam
+    /// Secret-free effective-config snapshot, served by `GET /admin/config`. The runtime carries
+    /// it, so no integrator must remember a separate `set_effective_config` call. Every
+    /// `BuiltHarvest` consumer goes through the shared `HarvestRunner::start` seam. That seam
     /// attaches the snapshot via [`HarvestApiRuntime::with_effective_config`].
     ///
     /// **`None` when never captured.** `HarvestApiRuntime::new` leaves this
@@ -90,7 +89,7 @@ pub struct HarvestApiRuntime {
     /// an honest error.
     /// Wrapped in `Arc` so the per-request `runtime()` clone stays cheap.
     effective_config: Option<Arc<autumn_harvest::effective_config::EffectiveConfigView>>,
-    /// The history archiver that retention writes to (issue #1983).
+    /// The history archiver that retention writes to.
     ///
     /// `GET /workflows/{id}/archived-history` and its Vantage page read
     /// pruned runs back through it. `None` when no archiver is set.
@@ -176,7 +175,7 @@ impl HarvestApiRuntime {
         self
     }
 
-    /// Attach the history archiver that retention writes to (issue #1983).
+    /// Attach the history archiver that retention writes to.
     ///
     /// The archived-history route and page read pruned runs through it.
     #[must_use]
@@ -188,13 +187,13 @@ impl HarvestApiRuntime {
         self
     }
 
-    /// The history archiver on this runtime, if any (issue #1983).
+    /// The history archiver on this runtime, if any.
     #[must_use]
     pub fn history_archiver(&self) -> Option<&Arc<dyn autumn_harvest::HistoryArchiver>> {
         self.history_archiver.as_ref()
     }
 
-    /// Attach the resolved, secret-free effective-config snapshot (issue #695).
+    /// Attach the resolved, secret-free effective-config snapshot.
     ///
     /// The shared `HarvestRunner::start` bring-up path calls this. Every
     /// `BuiltHarvest` consumer goes through it: the `HarvestPlugin` web-app
@@ -212,7 +211,7 @@ impl HarvestApiRuntime {
         self
     }
 
-    /// The resolved effective-config snapshot carried by this runtime (issue #695).
+    /// The resolved effective-config snapshot carried by this runtime.
     ///
     /// `None` when [`HarvestApiRuntime::new`] built the runtime without
     /// [`with_effective_config`](HarvestApiRuntime::with_effective_config).
@@ -263,18 +262,18 @@ pub struct HarvestApiState {
     deployment_profile: Arc<Mutex<String>>,
     /// Whether the management API was mounted behind an embedder-provided auth boundary.
     admin_auth_boundary: Arc<Mutex<bool>>,
-    /// Explicit opt-out that opens mutating routes with no auth (issue #1802).
+    /// Explicit opt-out that opens mutating routes with no auth.
     allow_unauthenticated_mutations: Arc<Mutex<bool>>,
     /// Autumn session key used by built-in guards when no outer auth boundary is configured.
     admin_auth_session_key: Arc<Mutex<String>>,
     /// When enabled, `/health` returns 503 until writable shards are ready.
     health_requires_shard_readiness: Arc<Mutex<bool>>,
-    /// Set at shutdown. `/health/ready` then returns 503 (issue #1812).
+    /// Set at shutdown. `/health/ready` then returns 503.
     draining: Arc<std::sync::atomic::AtomicBool>,
-    /// The autumn-web probe state, linked on the plugin path (issue #1812).
-    /// autumn-web marks it at SIGTERM, before its shutdown hooks run.
+    /// The autumn-web probe state, linked on the plugin path. autumn-web marks it at SIGTERM,
+    /// before its shutdown hooks run.
     host_probes: Arc<Mutex<Option<autumn_web::probe::ProbeState>>>,
-    /// The last readiness database result and its time (issue #1812).
+    /// The last readiness database result and its time.
     pub(super) ready_cache:
         Arc<tokio::sync::Mutex<Option<(tokio::time::Instant, ReadyDatabaseVerdict)>>>,
     /// Default drain deadline offset used when `POST /workers/{id}/drain` omits `deadline_at`.
@@ -285,83 +284,77 @@ pub struct HarvestApiState {
     workflow_result_notification_urls: Arc<Mutex<BTreeMap<ShardId, String>>>,
     /// Maximum wait accepted by `GET /workflows/{id}/result?wait=...`.
     workflow_result_max_wait: Arc<Mutex<std::time::Duration>>,
-    /// Per-query execution timeout (issue #234); derived from `WorkerConfig::query_timeout`
-    /// at startup. Defaults to 5 s.
+    /// Per-query execution timeout; derived from `WorkerConfig::query_timeout` at startup. Defaults
+    /// to 5 s.
     query_timeout: Arc<Mutex<std::time::Duration>>,
-    /// Server-side ceiling on `execution_timeout` (issue #243).
-    /// `None` = no ceiling enforced.
+    /// Server-side ceiling on `execution_timeout`. `None` = no ceiling enforced.
     max_workflow_execution_timeout: Arc<Mutex<Option<std::time::Duration>>>,
-    /// Server-side ceiling on the chain-scoped lifetime cap AND fleet-wide chain
-    /// default (issue #617). `None` = no chain cap applied fleet-wide.
+    /// Server-side ceiling on the chain-scoped lifetime cap AND fleet-wide chain default. `None` =
+    /// no chain cap applied fleet-wide.
     max_workflow_chain_timeout: Arc<Mutex<Option<std::time::Duration>>>,
-    /// The base wait before the settle raises of the live rows (issue #2407).
+    /// The base wait before the settle raises of the live rows.
     concurrency_raise_settle_delay: Arc<Mutex<std::time::Duration>>,
-    /// SSE keepalive comment interval (issue #324). Default 15 s.
+    /// SSE keepalive comment interval. Default 15 s.
     sse_keepalive_interval: Arc<Mutex<std::time::Duration>>,
-    /// Maximum SSE event buffer depth per stream (issue #324). Default 1024.
+    /// Maximum SSE event buffer depth per stream. Default 1024.
     sse_buffer_depth: Arc<Mutex<usize>>,
-    /// Maximum allowed workflow start delay (issue #322).
-    /// Defaults to 365 days.
+    /// Maximum allowed workflow start delay. Defaults to 365 days.
     max_workflow_start_delay: Arc<Mutex<std::time::Duration>>,
-    /// Hard caps for `POST /workflows/batch_start` (issue #357).
+    /// Hard caps for `POST /workflows/batch_start`.
     batch_start_max_items: Arc<Mutex<usize>>,
     batch_start_max_bytes: Arc<Mutex<u64>>,
-    /// In-process snapshot of active admission gates (issue #377).
+    /// In-process snapshot of active admission gates.
     ///
     /// Refreshed from Postgres every ≤1 s by the background gate-refresh task
     /// so cross-replica gate creates/lifts propagate within the ≤2 s p95 SLO.
     /// Loaded from Postgres before the worker pool starts accepting new work so
     /// there is no admission window between plugin boot and re-apply.
     gate_cache: Arc<autumn_harvest::AdmissionGateCache>,
-    /// Hard ceiling on per-execution event count (issue #493).
-    /// `None` = ceiling disabled; executions are terminated when they exceed this count.
+    /// Hard ceiling on per-execution event count. `None` = ceiling disabled; executions are
+    /// terminated when they exceed this count.
     max_workflow_history_events: Arc<Mutex<Option<u64>>>,
-    /// Default max-wait cap for debounced workflow starts (issue #499).
-    /// Applied when `DebouncePolicy.max_wait` is `None`. Defaults to 1 hour.
+    /// Default max-wait cap for debounced workflow starts. Applied when `DebouncePolicy.max_wait`
+    /// is `None`. Defaults to 1 hour.
     default_debounce_max_wait: Arc<Mutex<std::time::Duration>>,
-    /// Server-side ceiling on `workflow_retry_policy.max_attempts` (issue #523).
-    /// `None` = no ceiling enforced.
+    /// Server-side ceiling on `workflow_retry_policy.max_attempts`. `None` = no ceiling enforced.
     max_workflow_attempts: Arc<Mutex<Option<u32>>>,
-    /// Ceiling on the `[from, to]` window accepted by `GET /admin/usage` (issue #596).
+    /// Ceiling on the `[from, to]` window accepted by `GET /admin/usage`.
     ///
     /// Defaults to 90 days; guards against an accidental full-table scan
     /// across every shard.
     usage_window_ceiling: Arc<Mutex<std::time::Duration>>,
-    /// Cap on distinct groups `GET /admin/usage` will return before failing
-    /// loudly with `413` (issue #596). Defaults to 10,000.
+    /// Cap on distinct groups `GET /admin/usage` will return before failing loudly with `413`.
+    /// Defaults to 10,000.
     usage_max_groups: Arc<Mutex<usize>>,
-    /// Build ramp guard settings (issue #1814), mirrored from
-    /// `BuiltHarvest::ramp_guard` at startup. The default is disabled.
+    /// Build ramp guard settings, mirrored from `BuiltHarvest::ramp_guard` at startup. The default
+    /// is disabled.
     ramp_guard_config: Arc<Mutex<autumn_harvest::ramp_guard::RampGuardConfig>>,
-    /// SSRF policy for completion-callback targets (issue #605), mirrored
-    /// from `BuiltHarvest::completion_callback_config()` at startup. The HTTP
-    /// start route validates a target the same way that
-    /// `enqueue_completion_deliveries` does at delivery time.
+    /// SSRF policy for completion-callback targets, mirrored from
+    /// `BuiltHarvest::completion_callback_config()` at startup. The HTTP start route validates a
+    /// target the same way that `enqueue_completion_deliveries` does at delivery time.
     completion_callback_ssrf_policy: Arc<Mutex<autumn_harvest::completion_callback::SsrfPolicy>>,
-    /// Codec registry mirrored from `BuiltHarvest::payload_codecs()` at
-    /// startup (issue #608) so admin read surfaces can decode envelopes.
-    /// Defaults to the identity-only registry.
+    /// Codec registry mirrored from `BuiltHarvest::payload_codecs()` at startup so admin read
+    /// surfaces can decode envelopes. Defaults to the identity-only registry.
     payload_codecs: Arc<Mutex<autumn_harvest::payload_codec::PayloadCodecs>>,
-    /// Deployment-level opt-in for read-path payload decoding (issue #608).
-    /// Default **off**: responses are byte-for-byte identical to a build
-    /// without the feature.
+    /// Deployment-level opt-in for read-path payload decoding. Default **off**: no handler decodes
+    /// a payload.
     decode_payloads_on_read: Arc<Mutex<bool>>,
-    /// Retention window for start idempotency keys (issue #808), mirrored
-    /// from `BuiltHarvest::start_idempotency_window` at startup. The start
-    /// route dedups a repeated `idempotency_key` within it. Defaults to 24h.
+    /// Retention window for start idempotency keys, mirrored from
+    /// `BuiltHarvest::start_idempotency_window` at startup. The start route dedups a repeated
+    /// `idempotency_key` within it. Defaults to 24h.
     start_idempotency_window: Arc<Mutex<std::time::Duration>>,
-    /// Thresholds for the rolled-up `GET /admin/status` verdict (issue #679).
-    /// Starter defaults; overridable per deployment via the plugin builder.
+    /// Thresholds for the rolled-up `GET /admin/status` verdict. Starter defaults; overridable per
+    /// deployment via the plugin builder.
     status_thresholds: Arc<Mutex<crate::status_summary::StatusThresholds>>,
-    /// Synthetic liveness canary configuration (issue #796), mirrored from
-    /// the plugin builder at startup. `GET /admin/canary` reads the probe
-    /// interval and staleness window from it. `None` when the canary is off.
+    /// Synthetic liveness canary configuration, mirrored from the plugin builder at startup. `GET
+    /// /admin/canary` reads the probe interval and staleness window from it. `None` when the canary
+    /// is off.
     canary_config: Arc<Mutex<Option<crate::canary::CanaryConfig>>>,
-    /// The agent profile overlay store of the `/agents/{kind}/profile`
-    /// routes (issue #2374). `None` makes each of those routes answer `404`.
+    /// The agent profile overlay store of the `/agents/{kind}/profile` routes. `None` makes each of
+    /// those routes answer `404`.
     agent_overlay_store: Arc<Mutex<Option<Arc<dyn autumn_harvest_agent::ProfileOverlayStore>>>>,
-    /// Refuse `start_harvest_runtime` unless ambient Harvest configuration
-    /// resolves to `embedded` mode (issue #1291).
+    /// Refuse `start_harvest_runtime` unless ambient Harvest configuration resolves to `embedded`
+    /// mode.
     ///
     /// Set only by the dev runtime (`crate::dev`), which owns one ephemeral
     /// cluster and has no second database for `split`/`external` storage.
@@ -371,18 +364,18 @@ pub struct HarvestApiState {
     /// server starts. This only matters if ambient configuration changed in
     /// the narrow window after that.
     require_embedded_harvest_mode: Arc<Mutex<bool>>,
-    /// The token and audit store of a SQLite app (issue #2469).
+    /// The token and audit store of a SQLite app.
     #[cfg(feature = "sqlite")]
     sqlite_auth_store: Arc<Mutex<Option<Arc<autumn_harvest_sqlite::SqliteAuthStore>>>>,
-    /// The control Harvest of a SQLite app (issue #2471). MCP, webhook and
-    /// connector starts go through it, not the Postgres start path.
+    /// The control Harvest of a SQLite app. MCP, webhook and connector starts go through it, not
+    /// the Postgres start path.
     #[cfg(feature = "sqlite")]
     sqlite_backend: Arc<SqliteBackendSlot>,
-    /// Set on a SQLite app, whose store keeps no run tenant (issue #2469).
+    /// Set on a SQLite app, whose store keeps no run tenant.
     no_run_tenants: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// The SQLite handle of a [`HarvestApiState`] (issue #2471).
+/// The SQLite handle of a [`HarvestApiState`].
 ///
 /// `on` is set at build. The handle is set at startup. A request between
 /// the two gets `503`, never the Postgres path.
@@ -480,7 +473,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = threshold;
     }
 
-    /// Override the per-query execution timeout (default 5 s, issue #234).
+    /// Override the per-query execution timeout (default 5 s).
     ///
     /// Call this at startup with `WorkerConfig::query_timeout` so the management
     /// API honours the same timeout as the worker's in-process query dispatch.
@@ -500,7 +493,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Set the server-side ceiling for workflow execution timeouts (issue #243).
+    /// Set the server-side ceiling for workflow execution timeouts.
     ///
     /// The plugin calls this at startup with
     /// `BuiltHarvest::max_workflow_execution_timeout`. `POST /workflows` then
@@ -521,7 +514,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Set the server-side ceiling for the chain-scoped lifetime cap (issue #617).
+    /// Set the server-side ceiling for the chain-scoped lifetime cap.
     ///
     /// Propagated from `BuiltHarvest::max_workflow_chain_timeout` at startup. This
     /// ceiling both caps a workflow-declared chain cap AND acts as a fleet-wide
@@ -534,8 +527,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = ceiling;
     }
 
-    /// Set the base wait before the settle raises of the live rows (issue
-    /// #2407). A test sets a short wait.
+    /// Set the base wait before the settle raises of the live rows. A test sets a short wait.
     pub fn set_concurrency_raise_settle_delay(&self, delay: std::time::Duration) {
         *self
             .concurrency_raise_settle_delay
@@ -543,7 +535,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = delay;
     }
 
-    /// The base wait before the settle raises of the live rows (issue #2407).
+    /// The base wait before the settle raises of the live rows.
     #[must_use]
     pub fn concurrency_raise_settle_delay(&self) -> std::time::Duration {
         *self
@@ -561,7 +553,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Set the server-side ceiling for workflow-level retry attempts (issue #523).
+    /// Set the server-side ceiling for workflow-level retry attempts.
     ///
     /// Call this during startup from the plugin to propagate
     /// `BuiltHarvest::max_workflow_attempts` into the API state so every start
@@ -582,9 +574,8 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Set the SSRF policy used to validate completion-callback targets at
-    /// registration time (issue #605). Call this during startup from the
-    /// plugin to mirror `BuiltHarvest::completion_callback_config()`.
+    /// Set the SSRF policy used to validate completion-callback targets at registration time. Call
+    /// this during startup from the plugin to mirror `BuiltHarvest::completion_callback_config()`.
     pub fn set_completion_callback_ssrf_policy(
         &self,
         policy: autumn_harvest::completion_callback::SsrfPolicy,
@@ -606,12 +597,11 @@ impl HarvestApiState {
             .clone()
     }
 
-    /// Mirror the codec registry configured on the builder into the API
-    /// state (issue #608). Call this during startup from the plugin with
-    /// `BuiltHarvest::payload_codecs()` so admin read surfaces can decode
-    /// stored envelopes. Mirroring the registry alone changes nothing —
-    /// decoding also requires the [`Self::set_decode_payloads_on_read`]
-    /// opt-in and harvest-admin access on the request.
+    /// Mirror the codec registry configured on the builder into the API state. Call this during
+    /// startup from the plugin with `BuiltHarvest::payload_codecs()` so admin read surfaces can
+    /// decode stored envelopes. Mirroring the registry alone changes nothing — decoding also
+    /// requires the [`Self::set_decode_payloads_on_read`] opt-in and harvest-admin access on the
+    /// request.
     pub fn set_payload_codecs(&self, codecs: autumn_harvest::payload_codec::PayloadCodecs) {
         *self
             .payload_codecs
@@ -619,7 +609,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = codecs;
     }
 
-    /// Snapshot of the mirrored codec registry (issue #608).
+    /// Snapshot of the mirrored codec registry.
     #[must_use]
     pub(crate) fn payload_codecs(&self) -> autumn_harvest::payload_codec::PayloadCodecs {
         self.payload_codecs
@@ -628,10 +618,10 @@ impl HarvestApiState {
             .clone()
     }
 
-    /// Enable or disable read-path payload decoding (issue #608).
+    /// Enable or disable read-path payload decoding.
     ///
-    /// Default **off**. With the flag off, no handler consults the codec
-    /// registry, and responses are byte-identical to those without the feature.
+    /// Default **off**. With the flag off, no handler consults the codec registry, so no response
+    /// carries a decoded payload.
     pub fn set_decode_payloads_on_read(&self, enabled: bool) {
         *self
             .decode_payloads_on_read
@@ -639,8 +629,8 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = enabled;
     }
 
-    /// Override the thresholds for the rolled-up `GET /admin/status` verdict
-    /// (issue #679). Mirrored from the plugin builder at startup.
+    /// Override the thresholds for the rolled-up `GET /admin/status` verdict. Mirrored from the
+    /// plugin builder at startup.
     pub fn set_status_thresholds(&self, thresholds: crate::status_summary::StatusThresholds) {
         *self
             .status_thresholds
@@ -657,8 +647,8 @@ impl HarvestApiState {
             .clone()
     }
 
-    /// Mirror the built-in synthetic liveness canary configuration (issue #796)
-    /// from the plugin builder at startup. `None` disables the canary.
+    /// Mirror the built-in synthetic liveness canary configuration from the plugin builder at
+    /// startup. `None` disables the canary.
     pub fn set_canary_config(&self, config: Option<crate::canary::CanaryConfig>) {
         *self
             .canary_config
@@ -666,8 +656,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = config;
     }
 
-    /// The mirrored synthetic liveness canary configuration, if enabled
-    /// (issue #796).
+    /// The mirrored synthetic liveness canary configuration, if enabled.
     #[must_use]
     pub fn canary_config(&self) -> Option<crate::canary::CanaryConfig> {
         self.canary_config
@@ -676,8 +665,8 @@ impl HarvestApiState {
             .clone()
     }
 
-    /// Install the agent profile overlay store of the
-    /// `/agents/{kind}/profile` routes (issue #2374). `None` removes it.
+    /// Install the agent profile overlay store of the `/agents/{kind}/profile` routes. `None`
+    /// removes it.
     pub fn set_agent_overlay_store(
         &self,
         store: Option<Arc<dyn autumn_harvest_agent::ProfileOverlayStore>>,
@@ -688,7 +677,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = store;
     }
 
-    /// The installed agent profile overlay store, if any (issue #2374).
+    /// The installed agent profile overlay store, if any.
     #[must_use]
     pub fn agent_overlay_store(
         &self,
@@ -699,9 +688,9 @@ impl HarvestApiState {
             .clone()
     }
 
-    /// Mirror [`crate::plugin::HarvestPlugin`]'s dev-runtime-only flag (issue
-    /// #1291), so `start_harvest_runtime` can also refuse a non-embedded
-    /// ambient mode. See the field doc on `require_embedded_harvest_mode`.
+    /// Mirror [`crate::plugin::HarvestPlugin`]'s dev-runtime-only flag, so `start_harvest_runtime`
+    /// can also refuse a non-embedded ambient mode. See the field doc on
+    /// `require_embedded_harvest_mode`.
     pub(crate) fn set_require_embedded_harvest_mode(&self, value: bool) {
         *self
             .require_embedded_harvest_mode
@@ -709,9 +698,8 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = value;
     }
 
-    /// Whether `start_harvest_runtime` must refuse a non-embedded ambient
-    /// Harvest mode (issue #1291). See the field doc on
-    /// `require_embedded_harvest_mode`.
+    /// Whether `start_harvest_runtime` must refuse a non-embedded ambient Harvest mode. See the
+    /// field doc on `require_embedded_harvest_mode`.
     pub(crate) fn require_embedded_harvest_mode(&self) -> bool {
         *self
             .require_embedded_harvest_mode
@@ -719,7 +707,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether read-path payload decoding is enabled (issue #608).
+    /// Whether read-path payload decoding is enabled.
     #[must_use]
     pub fn decode_payloads_on_read(&self) -> bool {
         *self
@@ -728,7 +716,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Set the hard ceiling on per-execution event count (issue #493).
+    /// Set the hard ceiling on per-execution event count.
     ///
     /// Call this during startup from the plugin to propagate
     /// `BuiltHarvest::max_workflow_history_events` into the API state so the
@@ -740,7 +728,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = ceiling;
     }
 
-    /// Current hard ceiling on per-execution event count (issue #493).
+    /// Current hard ceiling on per-execution event count.
     #[must_use]
     pub fn max_workflow_history_events(&self) -> Option<u64> {
         *self
@@ -749,7 +737,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Override the SSE keepalive comment interval (default 15 s, issue #324).
+    /// Override the SSE keepalive comment interval (default 15 s).
     ///
     /// # Panics
     ///
@@ -774,7 +762,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Override the SSE per-stream event buffer depth (default 1024, issue #324).
+    /// Override the SSE per-stream event buffer depth (default 1024).
     ///
     /// When the producer falls behind by more than this many events the stream
     /// closes with a slow-consumer response.
@@ -794,7 +782,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Set the maximum start delay allowed (issue #322).
+    /// Set the maximum start delay allowed.
     pub fn set_max_workflow_start_delay(&self, delay: std::time::Duration) {
         *self
             .max_workflow_start_delay
@@ -811,7 +799,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Returns the default max-wait cap applied to debounced workflow starts (issue #499).
+    /// Returns the default max-wait cap applied to debounced workflow starts.
     #[must_use]
     pub fn default_debounce_max_wait(&self) -> std::time::Duration {
         *self
@@ -820,7 +808,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Override the default debounce max-wait cap (issue #499).
+    /// Override the default debounce max-wait cap.
     pub fn set_default_debounce_max_wait(&self, max_wait: std::time::Duration) {
         *self
             .default_debounce_max_wait
@@ -828,8 +816,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = max_wait;
     }
 
-    /// Returns the retention window for request-scoped start idempotency keys
-    /// (issue #808). Defaults to 24h.
+    /// Returns the retention window for request-scoped start idempotency keys. Defaults to 24h.
     #[must_use]
     pub fn start_idempotency_window(&self) -> std::time::Duration {
         *self
@@ -838,7 +825,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Override the start-idempotency retention window (issue #808).
+    /// Override the start-idempotency retention window.
     pub fn set_start_idempotency_window(&self, window: std::time::Duration) {
         *self
             .start_idempotency_window
@@ -846,8 +833,8 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = window;
     }
 
-    /// Returns the ceiling on the `[from, to]` window accepted by
-    /// `GET /admin/usage` (issue #596). Defaults to 90 days.
+    /// Returns the ceiling on the `[from, to]` window accepted by `GET /admin/usage`. Defaults to
+    /// 90 days.
     #[must_use]
     pub fn usage_window_ceiling(&self) -> std::time::Duration {
         *self
@@ -856,7 +843,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Override the `GET /admin/usage` window ceiling (issue #596).
+    /// Override the `GET /admin/usage` window ceiling.
     pub fn set_usage_window_ceiling(&self, ceiling: std::time::Duration) {
         *self
             .usage_window_ceiling
@@ -864,8 +851,8 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = ceiling;
     }
 
-    /// Returns the cap on distinct groups `GET /admin/usage` will return
-    /// before failing loudly with `413` (issue #596). Defaults to 10,000.
+    /// Returns the cap on distinct groups `GET /admin/usage` will return before failing loudly with
+    /// `413`. Defaults to 10,000.
     #[must_use]
     pub fn usage_max_groups(&self) -> usize {
         *self
@@ -874,7 +861,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Override the `GET /admin/usage` group-count cap (issue #596).
+    /// Override the `GET /admin/usage` group-count cap.
     pub fn set_usage_max_groups(&self, cap: usize) {
         *self
             .usage_max_groups
@@ -882,7 +869,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = cap;
     }
 
-    /// The build ramp guard settings (issue #1814).
+    /// The build ramp guard settings.
     #[must_use]
     pub fn ramp_guard_config(&self) -> autumn_harvest::ramp_guard::RampGuardConfig {
         *self
@@ -891,7 +878,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Set the build ramp guard settings (issue #1814).
+    /// Set the build ramp guard settings.
     ///
     /// The boot path reads them when it spawns the guard loop, so set them
     /// first.
@@ -902,7 +889,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = config;
     }
 
-    /// Set the hard caps for `POST /workflows/batch_start` (issue #357).
+    /// Set the hard caps for `POST /workflows/batch_start`.
     ///
     /// Call this during startup with values from [`BatchStartConfig`] so the
     /// management API honours operator-configured limits.
@@ -935,7 +922,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Return a clone of the shared admission gate cache (issue #377).
+    /// Return a clone of the shared admission gate cache.
     ///
     /// The cache is populated at startup and refreshed every ≤1 s.
     #[must_use]
@@ -1019,12 +1006,11 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = present;
     }
 
-    /// Open the mutating routes to a caller with no credential (issue #1802).
+    /// Open the mutating routes to a caller with no credential.
     ///
-    /// Outside the `dev` profile, a mount with no auth boundary refuses every
-    /// mutating route with 401. This opt-out restores the pre-#1802 posture
-    /// for routes with no admin gate. Admin-gated routes keep their gate.
-    /// `HarvestPlugin` and `HarvestEmbedding` log a startup warning while the
+    /// Outside the `dev` profile, a mount with no auth boundary refuses every mutating route with
+    /// 401. This opt-out admits such a caller to every route with no admin gate. Admin-gated routes
+    /// keep their gate. `HarvestPlugin` and `HarvestEmbedding` log a startup warning while the
     /// opt-out opens the routes. A raw router mount logs nothing.
     pub fn set_allow_unauthenticated_mutations(&self, allow: bool) {
         *self
@@ -1059,7 +1045,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = required;
     }
 
-    /// Mark this replica as draining (issue #1812).
+    /// Mark this replica as draining.
     ///
     /// `GET /health/ready` then returns 503. `GET /health/live` stays 200.
     /// Both stop paths call this first. An embedder can call it earlier, when
@@ -1069,7 +1055,7 @@ impl HarvestApiState {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Report whether this replica is draining (issue #1812).
+    /// Report whether this replica is draining.
     ///
     /// A linked autumn-web probe state that is shutting down also counts.
     #[must_use]
@@ -1090,7 +1076,7 @@ impl HarvestApiState {
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Link the autumn-web probe state (issue #1812).
+    /// Link the autumn-web probe state.
     ///
     /// autumn-web marks it at SIGTERM. It closes the listener before it runs
     /// the `HarvestPlugin` shutdown hook, so the hook alone is too late.
@@ -1214,7 +1200,7 @@ impl HarvestApiState {
         Ok(urls)
     }
 
-    /// Return the LISTEN/NOTIFY database URL for the given shard (issue #324).
+    /// Return the LISTEN/NOTIFY database URL for the given shard.
     pub(crate) fn sse_notification_url(&self, shard: ShardId) -> HarvestResult<String> {
         let urls = self.workflow_result_notification_database_urls()?;
         urls.get(&shard).cloned().ok_or_else(|| {
@@ -1230,11 +1216,10 @@ impl HarvestApiState {
         let urls = self.workflow_result_notification_database_urls()?;
         Ok(
             WorkflowHandleClient::new(pool.sharded_pool().clone(), runtime.router().clone(), urls)
-                // Issue #684: wire the engine recorder so the in-process typed-update
-                // path emits harvest.update.admitted.
+                // Wire the engine recorder so the in-process typed-update path emits
+                // harvest.update.admitted.
                 .with_metrics(runtime.registry.telemetry().metrics.clone())
-                // Issue #1979: the route decodes the output itself, through the
-                // gated read-path decoder (issue #608).
+                // The route decodes the output itself, through the gated read-path decoder.
                 .with_codecs(self.payload_codecs())
                 .with_stored_result_output(),
         )
@@ -1299,9 +1284,8 @@ impl HarvestApiState {
 
     /// The metrics recorder of the webhook receivers.
     ///
-    /// A SQLite app has no telemetry registry, so it records nothing (issue
-    /// #2471). Before startup, both backends return an error, which the
-    /// caller answers with `503`.
+    /// A SQLite app has no telemetry registry, so it records nothing. Before startup, both backends
+    /// return an error, which the caller answers with `503`.
     ///
     /// # Errors
     ///
@@ -1326,8 +1310,7 @@ impl HarvestApiState {
 
     /// The store of tokens and audit rows, or `None` before startup.
     ///
-    /// A SQLite app uses its Harvest file (issue #2469). Every other app
-    /// uses the Harvest pool.
+    /// A SQLite app uses its Harvest file. Every other app uses the Harvest pool.
     pub(crate) fn auth_store(&self) -> Option<crate::auth_store::AuthStore> {
         #[cfg(feature = "sqlite")]
         {
@@ -1345,7 +1328,7 @@ impl HarvestApiState {
             .map(crate::auth_store::AuthStore::Postgres)
     }
 
-    /// Install the token and audit store of a SQLite app (issue #2469).
+    /// Install the token and audit store of a SQLite app.
     #[cfg(feature = "sqlite")]
     pub(crate) fn install_sqlite_auth_store(
         &self,
@@ -1357,7 +1340,7 @@ impl HarvestApiState {
             .unwrap_or_else(PoisonError::into_inner) = Some(store);
     }
 
-    /// Mark this state as the state of a SQLite app (issue #2471).
+    /// Mark this state as the state of a SQLite app.
     #[cfg(feature = "sqlite")]
     pub(crate) fn set_sqlite_backend(&self) {
         self.sqlite_backend
@@ -1365,13 +1348,13 @@ impl HarvestApiState {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Install the control Harvest of a SQLite app (issue #2471).
+    /// Install the control Harvest of a SQLite app.
     #[cfg(feature = "sqlite")]
     pub(crate) fn install_sqlite_handle(&self, handle: crate::sqlite::HarvestSqlite) {
         let _ = self.sqlite_backend.handle.set(handle);
     }
 
-    /// The control Harvest of a SQLite app (issue #2471).
+    /// The control Harvest of a SQLite app.
     ///
     /// `None` on Postgres. `Some(Err)` is a `503` before startup.
     #[cfg(all(
@@ -1393,7 +1376,7 @@ impl HarvestApiState {
         }))
     }
 
-    /// Mark a store that keeps no run tenant, as on SQLite (issue #2469).
+    /// Mark a store that keeps no run tenant, as on SQLite.
     ///
     /// The tenant binding layer then refuses each verified tenant. It cannot
     /// prove which runs that tenant owns.

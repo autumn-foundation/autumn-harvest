@@ -45,10 +45,9 @@ pub(super) async fn list_dags(
     Extension(api_state): Extension<HarvestApiState>,
 ) -> Result<Json<Value>, AutumnError> {
     let runtime = api_state.runtime().map_err(map_error)?;
-    // Issue #756: degrade to a `200 partial` naming `unavailable_shards` when a
-    // shard is unreachable, rather than `500`. The schedule-derived rows come
-    // only from the reachable shards; the in-memory registered DAGs below are
-    // always present regardless of shard reachability.
+    // Degrade to a `200 partial` naming `unavailable_shards` when a shard is unreachable, rather
+    // than `500`. The schedule-derived rows come only from the reachable shards; the in-memory
+    // registered DAGs below are always present regardless of shard reachability.
     let FanoutRows {
         rows: schedules,
         status,
@@ -89,9 +88,8 @@ pub(super) async fn list_dags(
         });
     }
 
-    // Conditional-envelope rule (issue #756): bare array on the happy path
-    // (byte-for-byte unchanged), degraded `{ dags, status, unavailable_shards }`
-    // envelope when a shard was unreachable.
+    // Conditional-envelope rule: bare array on the happy path (byte-for-byte unchanged), degraded
+    // `{ dags, status, unavailable_shards }` envelope when a shard was unreachable.
     let dags: Vec<DagSummary> = dags.into_values().collect();
     fanout_list_json("dags", dags, status, &unavailable_shards)
 }
@@ -121,7 +119,7 @@ pub(super) async fn list_dag_runs(
     Ok(Json(runs))
 }
 
-/// `GET /dags/{dag_name}/runs/{run_exec_id}` — DAG run graph view (issue #690).
+/// `GET /dags/{dag_name}/runs/{run_exec_id}` — DAG run graph view.
 ///
 /// Read-only: reconstructs a unified DAG run's node topology annotated with
 /// per-node status/timing/attempts/error, purely from the registered
@@ -132,9 +130,8 @@ pub(super) async fn list_dag_runs(
 /// * `400` (JSON body) — a classic (non-unified) DAG has no `DagDefinition`
 ///   topology to annotate.
 ///
-/// Cross-shard correct (AC8): reads from the owning shard via
-/// [`db_conn_for_execution`] ([`ExecutionId::shard`](autumn_harvest::types::ExecutionId)
-/// routing), no cross-shard fan-out.
+/// Cross-shard correct: reads from the owning shard via [`db_conn_for_execution`]
+/// ([`ExecutionId::shard`](autumn_harvest::types::ExecutionId) routing), no cross-shard fan-out.
 pub(super) async fn get_dag_run_graph(
     Extension(api_state): Extension<HarvestApiState>,
     Path((dag_name, run_exec_id)): Path<(String, String)>,
@@ -146,7 +143,7 @@ pub(super) async fn get_dag_run_graph(
         Err(e) => return map_error(e).into_response(),
     };
 
-    // Resolve the DAG by name; reject classic (non-unified) DAGs (AC6).
+    // Resolve the DAG by name; reject classic (non-unified) DAGs.
     let Some(dag) = runtime.dags().get(&dag_name).cloned() else {
         return AutumnError::not_found_msg(format!("DAG '{dag_name}' is not registered"))
             .into_response();
@@ -169,13 +166,12 @@ pub(super) async fn get_dag_run_graph(
         Err(e) => return e.into_response(),
     };
 
-    // AC8: route to the owning shard via ExecutionId::shard().
     let mut conn = match db_conn_for_execution(&api_state, exec_id).await {
         Ok(conn) => conn,
         Err(e) => return e.into_response(),
     };
 
-    // Load the run and verify it belongs to this DAG (AC6: 404 otherwise).
+    // Load the run and verify it belongs to this DAG (404 otherwise).
     let execution = match load_execution(&mut conn, exec_id).await {
         Ok(ex) => ex,
         Err(e) => return map_error(e).into_response(),
@@ -187,7 +183,7 @@ pub(super) async fn get_dag_run_graph(
         .into_response();
     }
 
-    // Timestamped history for per-node started_at/finished_at (issue #690).
+    // Timestamped history for per-node started_at/finished_at.
     let ts_events = match store::load_history_with_timestamps(&mut conn, exec_id).await {
         Ok(evts) => evts,
         Err(e) => return map_error(e).into_response(),
@@ -269,7 +265,6 @@ pub async fn trigger_dag_run_inner(
 
     let (actor, source, request_id) = audit_context(headers, api_state);
 
-    // issue #377: check admission gates before creating a new DAG run.
     {
         let gate_hit = api_state.gate_cache().check(
             &dag_name,
@@ -326,8 +321,8 @@ pub async fn trigger_dag_run_inner(
         dag.runbook_url.as_deref(),
         dag.severity.as_deref(),
         &runtime.registry,
-        // Manual DAG trigger is attributed to the schedule (issue #740),
-        // mirroring trigger_schedule_now; carry the operator actor.
+        // Manual DAG trigger is attributed to the schedule, mirroring trigger_schedule_now; carry
+        // the operator actor.
         autumn_harvest::StartSource::Schedule,
         Some(actor.as_str()),
     )
@@ -384,8 +379,8 @@ pub async fn trigger_dag_run_inner(
                     state: started.state,
                     started_fresh: None,
                     deduplicated: None,
-                    // Placement pinning is a workflow-start concern (issue
-                    // #697); DAG triggers route via `pick_for_dag`.
+                    // Placement pinning applies to workflow starts only. DAG triggers route through
+                    // `pick_for_dag`.
                     shard_id: None,
                 }),
             ))
@@ -432,7 +427,7 @@ async fn audit_dag_patch(
     }
 }
 
-/// Apply the override part of a `PATCH /dags/{dag_name}` (issue #2385).
+/// Apply the override part of a `PATCH /dags/{dag_name}`.
 async fn apply_dag_override_request(
     conn: &mut AsyncPgConnection,
     dag: &RegisteredDag,

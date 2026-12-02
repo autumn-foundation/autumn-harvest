@@ -28,8 +28,6 @@ use diesel_async::RunQueryDsl;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-// ── Batch workflow start (issue #357) ────────────────────────────────────────
-
 /// Request body for `POST /workflows/batch_start`.
 #[derive(Debug, Deserialize)]
 struct BatchStartRequest {
@@ -68,7 +66,6 @@ pub(super) async fn batch_start_workflows(
     let (actor, source, request_id) = audit_context(&headers, &api_state);
     let route = "POST /workflows/batch_start";
 
-    // ── Enforce byte-size cap ────────────────────────────────────────────────
     let max_bytes = api_state.batch_start_max_bytes();
     let body_len = u64::try_from(body_bytes.len()).unwrap_or(u64::MAX);
     if body_len > max_bytes {
@@ -83,7 +80,6 @@ pub(super) async fn batch_start_workflows(
             .into_response();
     }
 
-    // ── Parse request ────────────────────────────────────────────────────────
     let request: BatchStartRequest = match serde_json::from_slice(&body_bytes) {
         Ok(r) => r,
         Err(e) => {
@@ -92,7 +88,6 @@ pub(super) async fn batch_start_workflows(
         }
     };
 
-    // ── Enforce item count cap ───────────────────────────────────────────────
     let max_items = api_state.batch_start_max_items();
     if request.items.len() > max_items {
         return (
@@ -112,15 +107,13 @@ pub(super) async fn batch_start_workflows(
         Err(e) => return map_error(e).into_response(),
     };
 
-    // ── Pre-validate all items in-memory (issue #357) ───────────────────────
-    // Check: workflow name registered, no DAG collision.
-    // Schema validation (issue #373) is intentionally deferred to the per-shard
-    // execution loop. batch_start always uses AllowDuplicate. So any item whose
-    // (workflow_name, workflow_id) already exists is returned as-is, without
-    // storing or deserializing the submitted input. Rejecting those items in
-    // pre-validation would cause spurious 400s on idempotent retries that carry
-    // stale or omitted input. Payload-size checks are deferred to
-    // start_or_load_workflow_execution for the same reason.
+    // Pre-validate every item in memory: the workflow name is registered and no DAG collides.
+    // Schema validation is intentionally deferred to the per-shard execution loop. batch_start
+    // always uses AllowDuplicate. So any item whose (workflow_name, workflow_id) already exists is
+    // returned as-is, without storing or deserializing the submitted input. Rejecting those items
+    // in pre-validation would cause spurious 400s on idempotent retries that carry stale or omitted
+    // input. Payload-size checks are deferred to start_or_load_workflow_execution for the same
+    // reason.
     let mut pre_rejected: Vec<BatchStartItemResult> = Vec::new();
     for (idx, item) in request.items.iter().enumerate() {
         let err = if !runtime.registry.workflows.contains_key(&item.workflow_name) {
@@ -134,9 +127,8 @@ pub(super) async fn batch_start_workflows(
                 item.workflow_name
             ))
         } else if item.workflow_id.as_deref() == Some("") {
-            // issue #1353: an explicit empty workflow_id is a degenerate
-            // business id the by-id route family cannot address consistently.
-            // Reject it per-item, same as the standalone start route.
+            // An explicit empty workflow_id is a degenerate business id the by-id route family
+            // cannot address consistently. Reject it per-item, same as the standalone start route.
             Some("workflow_id must not be empty".to_string())
         } else if item.workflow_id.is_none()
             && workflow_has_resolving_debounce(
@@ -145,12 +137,11 @@ pub(super) async fn batch_start_workflows(
                 item.input.as_ref().unwrap_or(&Value::Null),
             )
         {
-            // A debounced item with no explicit workflow_id is *definitely* a fresh
-            // start (a generated id cannot collide), which batch cannot debounce-admit.
-            // Reject it in pre-validation so an atomic batch aborts before any earlier
-            // item is started + committed (issue #499). A debounced item *with* a
-            // workflow_id may attach to an existing run, so it is resolved per-item
-            // below (reject_fresh_if_debounced rejects only the fresh case).
+            // A debounced item with no explicit workflow_id is *definitely* a fresh start (a
+            // generated id cannot collide), which batch cannot debounce-admit. Reject it in
+            // pre-validation so an atomic batch aborts before any earlier item is started +
+            // committed. A debounced item *with* a workflow_id may attach to an existing run, so it
+            // is resolved per-item below (reject_fresh_if_debounced rejects only the fresh case).
             Some(format!(
                 "workflow '{0}' has a debounce policy and no workflow_id; a fresh \
                  debounced start must use POST /workflows/{0}/start",
@@ -164,23 +155,20 @@ pub(super) async fn batch_start_workflows(
             )
             .is_some()
         {
-            // A start-throttle admission (issue #607) can durably defer before any
-            // execution row exists. The per-item throttle block below reports a
-            // deferral as `Deferred`, not `Started`/`Rejected`. Atomic batches cannot
-            // express that third outcome. They are all-or-nothing synchronous
-            // inserts, and a deferral is neither a commit nor a rejection.
-            // Debounce is rejected only when a fresh start is certain, i.e. no
-            // workflow_id. Throttle differs. A throttled item can attach to an
-            // already-active execution (bypassing the bucket, same as a plain start)
-            // or admit fresh. Telling the two apart requires a DB lookup. This
-            // in-memory pre-validation pass deliberately does not perform one
-            // (issue #357). So every atomic item for a throttled workflow is
-            // rejected unconditionally. That conservative choice closes the bypass
-            // without a false admit. Reject here rather than silently skip the
-            // throttle check. Then an atomic batch can never circumvent a workflow's
-            // rate policy by simply setting atomic=true. Use a non-atomic
-            // (atomic=false) batch or the standalone start route instead. Both honor
-            // the throttle.
+            // A start-throttle admission can durably defer before any execution row exists. The
+            // per-item throttle block below reports a deferral as `Deferred`, not
+            // `Started`/`Rejected`. Atomic batches cannot express that third outcome. They are
+            // all-or-nothing synchronous inserts, and a deferral is neither a commit nor a
+            // rejection. Debounce is rejected only when a fresh start is certain, i.e. no
+            // workflow_id. Throttle differs. A throttled item can attach to an already-active
+            // execution (bypassing the bucket, same as a plain start) or admit fresh. Telling the
+            // two apart requires a DB lookup. This in-memory pre-validation pass deliberately does
+            // not perform one. So every atomic item for a throttled workflow is rejected
+            // unconditionally. That conservative choice closes the bypass without a false admit.
+            // Reject here rather than silently skip the throttle check. Then an atomic batch can
+            // never circumvent a workflow's rate policy by simply setting atomic=true. Use a
+            // non-atomic (atomic=false) batch or the standalone start route instead. Both honor the
+            // throttle.
             Some(format!(
                 "workflow '{0}' has a start-throttle policy; a throttled start \
                  cannot be expressed atomically (it may durably defer rather than \
@@ -193,8 +181,8 @@ pub(super) async fn batch_start_workflows(
             .as_deref()
             .map(autumn_harvest::queue_fairness::validate_fairness_key)
         {
-            // Issue #1976: check the key before any item starts, so an atomic
-            // batch with a bad key inserts nothing.
+            // Check the key before any item starts, so an atomic batch with a bad key inserts
+            // nothing.
             Some(err.to_string())
         } else if item.fairness_key.is_some()
             && workflow_resolving_throttle(
@@ -209,10 +197,10 @@ pub(super) async fn batch_start_workflows(
             // as the standalone start route does.
             Some("fairness_key cannot be combined with a throttled start".to_string())
         } else {
-            // Debounce for an explicit-id item is NOT rejected here: an idempotent
-            // retry (existing workflow_id) must still return the existing run.
-            // The per-item start below passes reject_fresh_if_debounced so only a
-            // *fresh* start is rejected, under the start's lock (issue #499).
+            // Debounce for an explicit-id item is NOT rejected here: an idempotent retry (existing
+            // workflow_id) must still return the existing run. The per-item start below passes
+            // reject_fresh_if_debounced so only a *fresh* start is rejected, under the start's
+            // lock.
             None
         };
         if let Some(reason) = err {
@@ -228,7 +216,6 @@ pub(super) async fn batch_start_workflows(
 
     // Atomic mode: fail fast if any item is invalid.
     if request.atomic && !pre_rejected.is_empty() {
-        // Audit the rejection.
         if let Ok(pool) = api_state.storage_pool()
             && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
         {
@@ -261,7 +248,6 @@ pub(super) async fn batch_start_workflows(
             .into_response();
     }
 
-    // ── Derive per-item parameters ───────────────────────────────────────────
     let queue_name = runtime
         .queues
         .as_slice()
@@ -273,16 +259,14 @@ pub(super) async fn batch_start_workflows(
         autumn_harvest::time::from_std_bounded(d)
             .unwrap_or(autumn_harvest::time::CHRONO_MAX_DURATION)
     });
-    // Chain-scoped lifetime cap ceiling / fleet-wide default (issue #617),
-    // resolved once for every batch item.
+    // Chain-scoped lifetime cap ceiling / fleet-wide default, resolved once for every batch item.
     let max_chain_timeout_ceiling = api_state.max_workflow_chain_timeout().map(|d| {
         autumn_harvest::time::from_std_bounded(d)
             .unwrap_or(autumn_harvest::time::CHRONO_MAX_DURATION)
     });
 
-    // ── OTel batch span (issue #357 telemetry AC) ──────────────────────────────
-    // Created before any DB work. Code after the loop records the dynamic
-    // attributes (shards_touched, rejected_count) via span.record().
+    // Batch span, created before any DB work. Code after the loop records the dynamic attributes
+    // (shards_touched, rejected_count) via span.record().
     let batch_span = tracing::info_span!(
         "harvest.batch.start",
         "batch.size" = request.items.len(),
@@ -302,9 +286,9 @@ pub(super) async fn batch_start_workflows(
 
     let mut rejected_count = pre_rejected_idxs.len();
 
-    // ── Phase 1: compute routing data, gate-check with actual shard, group by shard ──
-    // Precompute workflow_ids here. Shard selection and
-    // start_or_load_workflow_execution below then use the same value.
+    // Phase 1: compute routing data, gate-check with the actual shard, and group by shard.
+    // Precompute workflow_ids here. Shard selection and start_or_load_workflow_execution below then
+    // use the same value.
     let item_queue = runtime
         .queues
         .as_slice()
@@ -313,9 +297,9 @@ pub(super) async fn batch_start_workflows(
     let mut shard_groups: std::collections::BTreeMap<ShardId, Vec<(usize, String)>> =
         std::collections::BTreeMap::new();
     let mut gate_rejected: Vec<BatchStartItemResult> = Vec::new();
-    // Load shedding (issue #1794). A throttle defer in Phase 2 skips the
-    // primitive's check, so each item is checked here. The first check per
-    // item is a hint. A fresh check after the idempotency lookups decides.
+    // Load shedding. A throttle defer in Phase 2 skips the primitive's check, so each item is
+    // checked here. The first check per item is a hint. A fresh check after the idempotency lookups
+    // decides.
     let mut shed_rejected = 0_usize;
     let mut last_shed: Option<autumn_harvest::load_shed::ShedDecision> = None;
     for (idx, item) in request.items.iter().enumerate() {
@@ -330,7 +314,7 @@ pub(super) async fn batch_start_workflows(
             .router
             .pick_for_new_workflow(&item.workflow_name, &workflow_id);
 
-        // issue #377: gate check with the actual target shard.
+        // Gate check with the actual target shard.
         let item_owner = runtime
             .registry
             .workflows
@@ -355,34 +339,27 @@ pub(super) async fn batch_start_workflows(
             // when the gate is actually active, so the common path with no gate
             // set has no overhead.
             //
-            // A retry can equally land on an already-pending *throttle* row
-            // (issue #607, mirroring the same fix on the single-start route).
-            // `reserve_or_defer`'s own idempotency shortcut in Phase 2 below would
-            // resolve it to that same pending row without creating anything new.
-            // That is also not a fresh admission, so the gate must not block it
-            // either. Checked only when this item's workflow actually resolves a
-            // throttle policy.
+            // A retry can equally land on an already-pending *throttle* row (mirroring the same fix
+            // on the single-start route). `reserve_or_defer`'s own idempotency shortcut in Phase 2
+            // below would resolve it to that same pending row without creating anything new. That
+            // is also not a fresh admission, so the gate must not block it either. Checked only
+            // when this item's workflow actually resolves a throttle policy.
             let is_idempotent_retry = if item.workflow_id.is_some() {
                 match api_state.storage_pool() {
                     Ok(pool) => match acquire_conn(pool.pool_for(shard)).await {
                         Ok(mut pre_conn) => {
-                            // Load the prior run's STATE (not a bare existence
-                            // boolean) using the SAME non-sealed filter the
-                            // authoritative locked gate applies. Then decide the
-                            // bypass with `start_will_create_new_execution`, as the
-                            // single-start route does (issue #1051).
-                            // The batch route starts every item under AllowDuplicate.
-                            // Phase 2 hardcodes it below, and `BatchStartItem` has no
-                            // reuse-policy field. So the predicate agrees with the old
-                            // bare-existence heuristic for every prior state today.
-                            // This structural/defensive change stays correct if a
-                            // per-item reuse policy is ever added (issue #1053).
-                            // One residual remains: a bypass prior force-terminated
-                            // between this unlocked read and the deferred throttle
+                            // Load the prior run's STATE (not a bare existence boolean) using the
+                            // SAME non-sealed filter the authoritative locked gate applies. Then
+                            // decide the bypass with `start_will_create_new_execution`, as the
+                            // single-start route does. The batch route starts every item under
+                            // AllowDuplicate. Phase 2 hardcodes it below, and `BatchStartItem` has
+                            // no reuse-policy field. So the predicate agrees with a bare existence
+                            // check for every prior state. It stays correct if a per-item
+                            // reuse policy is ever added. One residual remains: a bypass prior
+                            // force-terminated between this unlocked read and the deferred throttle
                             // fire. The throttle scanner's CheckCached gate closes it
-                            // authoritatively at fire time (issue #1053, item 2). The
-                            // deferred batch item fires through the SAME
-                            // `fire_claimed_throttle_row`.
+                            // authoritatively at fire time. The deferred batch item fires through
+                            // the SAME `fire_claimed_throttle_row`.
                             let prior_state = harvest_workflow_executions::table
                                 .filter(
                                     harvest_workflow_executions::workflow_name
@@ -564,12 +541,11 @@ pub(super) async fn batch_start_workflows(
         rejected_count += 1;
     }
 
-    // ── Atomic pre-flight schema check ──────────────────────────────────────
-    // For atomic=true we guarantee zero inserts when any item is invalid.
-    // Gate rejections are already handled above.  Schema validation is pure
-    // (no DB), so run it over every surviving item now, before Phase 2 acquires
-    // any shard connection.  This prevents the race where item N's validation
-    // failure returns 409 after items 0..N-1 were already started.
+    // Atomic pre-flight schema check. For atomic=true, zero inserts happen when any item is
+    // invalid. Gate rejections are already handled above. Schema validation is pure (no DB), so run
+    // it over every surviving item now, before Phase 2 acquires any shard connection. This prevents
+    // the race where item N's validation failure returns 409 after items 0..N-1 were already
+    // started.
     if request.atomic {
         let mut schema_violations: Vec<BatchStartItemResult> = Vec::new();
         for (idx, workflow_id) in shard_groups.values().flatten() {
@@ -623,8 +599,8 @@ pub(super) async fn batch_start_workflows(
         }
     }
 
-    // ── Phase 2: per-shard, acquire ONE connection and process all items ──────
-    // O(shards) connection acquisitions instead of O(items).
+    // Phase 2: per shard, acquire ONE connection and process all its items. That is O(shards)
+    // connection acquisitions instead of O(items).
     for (shard, shard_items) in &shard_groups {
         let conn_result = db_conn_for_shard(&api_state, *shard).await;
         let mut conn = match conn_result {
@@ -773,7 +749,7 @@ pub(super) async fn batch_start_workflows(
                         )
                     },
                 );
-            // Issues #2387 and #2406: an operator override wins over the declared value.
+            // An operator override wins over the declared value.
             let (info_execution_timeout, info_sla) = runtime.registry.apply_run_defaults(
                 &item.workflow_name,
                 info_execution_timeout,
@@ -789,24 +765,21 @@ pub(super) async fn batch_start_workflows(
                 info_execution_timeout.and_then(autumn_harvest::time::from_std_bounded);
             let item_workflow_retry_policy = info_retry_policy;
 
-            // Start-throttle admission (issue #607) — best-effort batches only.
-            // Atomic batches are all-or-nothing synchronous inserts, which is
-            // fundamentally incompatible with pacing/deferral, so throttle does
-            // not apply to them. On defer, the item is reported `deferred` (not a
-            // failure) and the durable pending row is admitted later by the
-            // scanner. On reserve, the token is refunded below if the start
-            // short-circuits (AC-a).
+            // Start-throttle admission — best-effort batches only. Atomic batches are
+            // all-or-nothing synchronous inserts, which is fundamentally incompatible with
+            // pacing/deferral, so throttle does not apply to them. On defer, the item is reported
+            // `deferred` (not a failure) and the durable pending row is admitted later by the
+            // scanner. On reserve, the token is refunded below if the start short-circuits.
             let mut item_throttle_bucket: Option<String> = None;
             if !request.atomic
                 && let Some((throttle_policy, resolved_throttle_key)) =
                     workflow_resolving_throttle(&runtime.registry, &item.workflow_name, &input)
             {
-                // Mutual exclusion mirrors the single-start endpoint (issue #607).
-                // Debounce collapses a burst into one run, and throttle paces and
-                // defers every start. Combining them has no coherent semantics.
-                // Reject the item explicitly. Otherwise it would reserve and then
-                // waste a throttle token, and the debounce gate would reject the
-                // fresh start anyway.
+                // Mutual exclusion mirrors the single-start endpoint. Debounce collapses a burst
+                // into one run, and throttle paces and defers every start. Combining them has no
+                // coherent semantics. Reject the item explicitly. Otherwise it would reserve and
+                // then waste a throttle token, and the debounce gate would reject the fresh start
+                // anyway.
                 if workflow_has_resolving_debounce(&runtime.registry, &item.workflow_name, &input) {
                     rejected_count += 1;
                     results.push(BatchStartItemResult {
@@ -820,13 +793,11 @@ pub(super) async fn batch_start_workflows(
                     });
                     continue;
                 }
-                // Fail fast on an oversized input rather than persisting a
-                // pending row that would fail at fire time on every scanner
-                // tick (issue #607). This mirrors the single-start throttle path's
-                // early cap check. Skip it when `reserve_or_defer` would resolve via
-                // `Bypassed` or an idempotent attach to an already-pending row.
-                // Neither inserts a fresh row, so a retry with a stale/oversized
-                // body must not be rejected.
+                // Fail fast on an oversized input rather than persisting a pending row that would
+                // fail at fire time on every scanner tick. This mirrors the single-start throttle
+                // path's early cap check. Skip it when `reserve_or_defer` would resolve via
+                // `Bypassed` or an idempotent attach to an already-pending row. Neither inserts a
+                // fresh row, so a retry with a stale/oversized body must not be rejected.
                 let skip_cap_check = match autumn_harvest::throttle::skip_size_check(
                     &mut conn,
                     &item.workflow_name,
@@ -848,10 +819,9 @@ pub(super) async fn batch_start_workflows(
                         continue;
                     }
                 };
-                // The queue can trip after Phase 1 (issue #1794). A fresh row
-                // would defer past the primitive's check, so check here too.
-                // `skip_cap_check` marks an attach or a bypass, which is no
-                // fresh admission.
+                // The queue can trip after Phase 1. A fresh row would defer past the primitive's
+                // check, so check here too. `skip_cap_check` marks an attach or a bypass, which is
+                // no fresh admission.
                 if !skip_cap_check
                     && let Some(decision) = api_state
                         .gate_cache()
@@ -912,8 +882,8 @@ pub(super) async fn batch_start_workflows(
                     severity: severity.map(str::to_string),
                     max_execution_timeout_ceiling_secs: max_exec_timeout_ceiling
                         .map(|d| d.as_secs()),
-                    // Chain-scoped lifetime cap (issue #617): workflow-type default
-                    // + fleet-wide ceiling captured so a batched fire keeps the cap.
+                    // Chain-scoped lifetime cap: workflow-type default + fleet-wide ceiling
+                    // captured so a batched fire keeps the cap.
                     chain_execution_timeout_secs: info_chain_execution_timeout
                         .and_then(autumn_harvest::time::from_std_bounded)
                         .map(|d| d.as_secs()),
@@ -929,8 +899,8 @@ pub(super) async fn batch_start_workflows(
                     schedule_id: None,
                     scheduled_for: None,
                     origin: None,
-                    // Batch-start API item (issue #740): provenance is `batch`,
-                    // attributed to the operator that issued the batch.
+                    // Batch-start API item: provenance is `batch`, attributed to the operator that
+                    // issued the batch.
                     start_source: Some(autumn_harvest::StartSource::Batch.as_str().to_string()),
                     start_source_ref: None,
                     started_by: Some(actor.clone()),
@@ -977,8 +947,7 @@ pub(super) async fn batch_start_workflows(
                         // the normal start below.
                     }
                     Err(e) => {
-                        // A deferral-point shed (issue #1794) counts like any
-                        // other shed item.
+                        // A deferral-point shed counts like any other shed item.
                         if let HarvestError::LoadShed { queue, .. } = &e {
                             runtime
                                 .registry
@@ -999,11 +968,10 @@ pub(super) async fn batch_start_workflows(
                 }
             }
 
-            // Debounced item: AllowDuplicate returns an existing run unchanged
-            // (idempotent retry — allowed), but a *fresh* start must go through
-            // debounce admission. reject_fresh_if_debounced makes the start path
-            // reject the fresh case under its lock; we map that to a per-item
-            // rejection below (issue #499).
+            // Debounced item: AllowDuplicate returns an existing run unchanged (idempotent retry —
+            // allowed), but a *fresh* start must go through debounce admission.
+            // reject_fresh_if_debounced makes the start path reject the fresh case under its lock.
+            // The code below maps that to a per-item rejection.
             let item_reject_fresh =
                 workflow_has_resolving_debounce(&runtime.registry, &item.workflow_name, &input);
             let start_result =
@@ -1014,9 +982,8 @@ pub(super) async fn batch_start_workflows(
                         trace_context: trace_ctx,
                         execution_timeout,
                         max_execution_timeout_ceiling: max_exec_timeout_ceiling,
-                        // Chain-scoped lifetime cap (issue #617): workflow-type default
-                        // + fleet-wide ceiling-as-default, at parity with the per-run
-                        // ceiling threaded above.
+                        // Chain-scoped lifetime cap: workflow-type default + fleet-wide
+                        // ceiling-as-default, at parity with the per-run ceiling threaded above.
                         chain_execution_timeout: info_chain_execution_timeout
                             .and_then(autumn_harvest::time::from_std_bounded),
                         max_workflow_chain_timeout_ceiling: max_chain_timeout_ceiling,
@@ -1033,9 +1000,9 @@ pub(super) async fn batch_start_workflows(
                         sla,
                         workflow_retry_policy: item_workflow_retry_policy,
                         max_workflow_attempts_ceiling: api_state.max_workflow_attempts(),
-                        // Batch-start API immediate path (issue #740): provenance is
-                        // `batch`, attributed to the operator that issued the batch.
-                        // Mirrors the throttle-carrier branch above.
+                        // Batch-start API immediate path: provenance is `batch`, attributed to the
+                        // operator that issued the batch. Mirrors the throttle-carrier branch
+                        // above.
                         start_source: autumn_harvest::StartSource::Batch,
                         started_by: Some(actor.as_str()),
                         ..StartWorkflowParams::new(
@@ -1049,13 +1016,11 @@ pub(super) async fn batch_start_workflows(
                     false,
                     item_reject_fresh,
                     Some(runtime.registry.telemetry().metrics.as_ref()),
-                    // issue #618 (PR #1014): gate each batch item authoritatively under
-                    // the primitive's `FOR UPDATE` lock. This closes the batch TOCTOU
-                    // (Phase 1's policy-blind pre-check can skip the gate for an item
-                    // whose prior seals before Phase 2 starts it). The `Err(e)` arm
-                    // below maps a blocked item's `Err(AdmissionBlocked)` to a per-item
-                    // rejection, never a hard batch failure. The primitive counts the
-                    // block once.
+                    // Gate each batch item authoritatively under the primitive's `FOR UPDATE` lock.
+                    // This closes the batch TOCTOU (Phase 1's policy-blind pre-check can skip the
+                    // gate for an item whose prior seals before Phase 2 starts it). The `Err(e)`
+                    // arm below maps a blocked item's `Err(AdmissionBlocked)` to a per-item
+                    // rejection, never a hard batch failure. The primitive counts the block once.
                     Some(autumn_harvest::admission_gate::GateMode::Check),
                     runtime.registry.payload_codecs(),
                 )
@@ -1076,11 +1041,10 @@ pub(super) async fn batch_start_workflows(
                         .await;
                     }
                     let m = runtime.registry.telemetry().metrics.as_ref();
-                    // Route through the single choke point. Then a synthetic liveness
-                    // canary (issue #796, AC8) never leaks into
-                    // harvest.workflow.terminal via a batch cancel. A latest-wins
-                    // supersede (issue #811) also can never be emitted as a plain
-                    // cancel with its own counter dropped.
+                    // Route through the single choke point. Then a synthetic liveness canary never
+                    // leaks into harvest.workflow.terminal via a batch cancel. A latest-wins
+                    // supersede also can never be emitted as a plain cancel with its own counter
+                    // dropped.
                     autumn_harvest::execution::emit_start_cancel_metrics(m, &cancel_metrics);
                     Ok(started)
                 }
@@ -1106,7 +1070,7 @@ pub(super) async fn batch_start_workflows(
                             error: None,
                         });
                     } else {
-                        // AC-a: attached to an existing run — no admission, refund.
+                        // Attached to an existing run — no admission, refund.
                         if let Some(ref bucket) = item_throttle_bucket {
                             let _ =
                                 autumn_harvest::queue::refund_rate_limit_token(&mut conn, bucket)
@@ -1155,8 +1119,8 @@ pub(super) async fn batch_start_workflows(
                     }
                     rejected_count += 1;
                     let err_str = e.to_string();
-                    // The queue can trip between Phase 1 and this start (issue
-                    // #1794). A shed keeps its 429 and `Retry-After` here too.
+                    // The queue can trip between Phase 1 and this start. A shed keeps its 429 and
+                    // `Retry-After` here too.
                     let shed_retry_after = match &e {
                         HarvestError::LoadShed {
                             retry_after_secs, ..
@@ -1215,11 +1179,9 @@ pub(super) async fn batch_start_workflows(
         }
     }
 
-    // Record dynamic attributes now that we have the final counts.
     batch_span.record("batch.shards_touched", shard_groups.len());
     batch_span.record("batch.rejected_count", rejected_count);
 
-    // ── Audit the overall batch start ────────────────────────────────────────
     let started_count = results
         .iter()
         .filter(|r| r.status == BatchStartItemStatus::Started)

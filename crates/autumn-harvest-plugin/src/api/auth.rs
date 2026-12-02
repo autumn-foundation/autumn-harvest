@@ -22,7 +22,7 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use std::collections::HashMap;
 
-/// The token and audit routes, for the SQLite router (issue #2469).
+/// The token and audit routes, for the SQLite router.
 ///
 /// They are the routes and handlers of [`harvest_api_router`], with the same
 /// admin gate. The handlers reach storage through the auth store, so they
@@ -45,16 +45,14 @@ pub fn auth_admin_routes(api_state: HarvestApiState) -> Router<()> {
         .layer(Extension(api_state))
 }
 
-/// Admin-auth wiring a standalone mount declares for the management API
-/// (issue #1608).
+/// Admin-auth wiring a standalone mount declares for the management API.
 ///
-/// [`HarvestPlugin`] installs the scoped-API-token layer (issue #942), the
-/// read-only-role layer (issue #776) and the [`HarvestApiState`] settings that
-/// `require_harvest_admin` reads. An embedder that mounts
-/// [`harvest_api_router`] on a raw Axum server reached none of them. The one
-/// credential Harvest has that needs no autumn-web `Session` was therefore
-/// unusable standalone. In a token-only mount, every route except those
-/// classified [`RouteClass::PublicSafe`] requires a verified Harvest token.
+/// [`HarvestPlugin`] installs the scoped-API-token layer, the read-only-role layer and the
+/// [`HarvestApiState`] settings that `require_harvest_admin` reads. An embedder that mounts
+/// [`harvest_api_router`] on a raw Axum server reached none of them. The one credential Harvest has
+/// that needs no autumn-web `Session` was therefore unusable standalone. In a token-only mount,
+/// every route except those classified [`RouteClass::PublicSafe`] requires a verified Harvest
+/// token.
 ///
 /// The layer ordering is load-bearing, so this type applies it rather than
 /// documenting it. See [`Self::mount`].
@@ -88,15 +86,14 @@ pub struct StandaloneAdminAuth {
 }
 
 impl StandaloneAdminAuth {
-    /// A mount that declares nothing. [`Self::mount`] then adds only the tenant
-    /// binding layer (issue #1977). It passes every request with no verified
-    /// tenant unchanged, which is the pre-issue-#1608 standalone posture.
+    /// A mount that declares nothing. [`Self::mount`] then adds only the tenant binding layer. It
+    /// passes every request with no verified tenant unchanged.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Install the scoped-API-token layer (issue #942).
+    /// Install the scoped-API-token layer.
     ///
     /// A request carrying a verified `hvst_` bearer reaches the routes its
     /// scope allows. Without a declared embedder auth boundary, requests to
@@ -110,7 +107,7 @@ impl StandaloneAdminAuth {
         self
     }
 
-    /// Install the class-aware read-only-role layer (issue #776).
+    /// Install the class-aware read-only-role layer.
     ///
     /// The layer reads an autumn-web `Session` that the embedder's own auth
     /// middleware sets, so apply that middleware outside the mounted router.
@@ -120,7 +117,7 @@ impl StandaloneAdminAuth {
         self
     }
 
-    /// Install an authorizer hook (issue #1803).
+    /// Install an authorizer hook.
     ///
     /// The hook sees each request after the token and read-only layers. It can
     /// deny by principal, route class, tenant key or shard. See
@@ -131,7 +128,7 @@ impl StandaloneAdminAuth {
         self
     }
 
-    /// Install the per-client rate limiter (issue #1827).
+    /// Install the per-client rate limiter.
     ///
     /// Each verified token, or each client IP without one, gets one bucket
     /// for mutating routes and one for read routes. See
@@ -145,7 +142,7 @@ impl StandaloneAdminAuth {
         self
     }
 
-    /// Install the custom-role layer (issue #1978).
+    /// Install the custom-role layer.
     ///
     /// Each request needs a role that allows its route. Roles come from a
     /// [`crate::roles::RoleGrant`] extension or the session key
@@ -157,7 +154,7 @@ impl StandaloneAdminAuth {
         self
     }
 
-    /// Install OIDC login and its session boundary (issue #1978).
+    /// Install OIDC login and its session boundary.
     ///
     /// This also installs the role layer with the roles of `login`, and
     /// declares the auth boundary. The roles of `login` replace any set by
@@ -188,12 +185,11 @@ impl StandaloneAdminAuth {
         self
     }
 
-    /// Open the mutating routes to a caller with no credential (issue #1802).
+    /// Open the mutating routes to a caller with no credential.
     ///
-    /// Outside the `dev` profile, a mount with no declared auth boundary
-    /// refuses every mutating route with 401. This opt-out restores the
-    /// pre-#1802 posture for routes with no admin gate. [`Self::mount`] sets
-    /// the state from this declaration, the same as the boundary. See
+    /// Outside the `dev` profile, a mount with no declared auth boundary refuses every mutating
+    /// route with 401. This opt-out admits such a caller to every route with no admin gate.
+    /// [`Self::mount`] sets the state from this declaration, the same as the boundary. See
     /// [`HarvestApiState::set_allow_unauthenticated_mutations`].
     #[must_use]
     pub const fn allow_unauthenticated_mutations(mut self) -> Self {
@@ -288,15 +284,15 @@ impl StandaloneAdminAuth {
 
 /// The opt-in layers [`apply_admin_auth_layers`] installs.
 pub struct AdminAuthLayers {
-    /// The scoped-API-token layer (issue #942).
+    /// The scoped-API-token layer.
     pub api_tokens: bool,
-    /// The read-only-role layer (issue #776).
+    /// The read-only-role layer.
     pub read_only_role: bool,
-    /// The authorizer hook (issue #1803).
+    /// The authorizer hook.
     pub authorizer: Option<crate::authz::SharedAuthorizer>,
-    /// The per-client rate limiter (issue #1827).
+    /// The per-client rate limiter.
     pub rate_limit: Option<crate::api_rate_limit::ApiRateLimit>,
-    /// The custom-role layer (issue #1978).
+    /// The custom-role layer.
     pub roles: Option<crate::roles::HarvestRoles>,
 }
 
@@ -306,37 +302,31 @@ pub struct AdminAuthLayers {
 /// [`StandaloneAdminAuth::mount`] both call this, so the two mount paths cannot
 /// drift.
 ///
-/// Issue #776: the class-aware read-only layer is installed BEFORE the
-/// embedder's auth middleware wraps the router. The request order is:
-/// embedder auth mw (sets Session), token layer, this layer, per-route
-/// `require_admin`, handler. This layer reads the Session, the method and the
-/// nest-stripped path. It is applied to the combined router, so it also covers
-/// a nested `/ui` sub-router. Vantage carries no route class, so it fails
-/// closed and answers 403 for a read-only principal.
+/// The class-aware read-only layer is installed BEFORE the embedder's auth middleware wraps the
+/// router. The request order is: embedder auth mw (sets Session), token layer, this layer,
+/// per-route `require_admin`, handler. This layer reads the Session, the method and the
+/// nest-stripped path. It is applied to the combined router, so it also covers a nested `/ui`
+/// sub-router. Vantage carries no route class, so it fails closed and answers 403 for a read-only
+/// principal.
 ///
-/// Issue #942: the scoped-API-token verification and scope layer is installed
-/// OUTSIDE the read-only-class layer, so it runs first. It verifies the token,
-/// sets `TokenPrincipal` and the authoritative actor, then denies a read-scope
-/// mutation. It sits INSIDE the embedder's auth middleware.
+/// The scoped-API-token verification and scope layer is installed OUTSIDE the read-only-class
+/// layer, so it runs first. It verifies the token, sets `TokenPrincipal` and the authoritative
+/// actor, then denies a read-scope mutation. It sits INSIDE the embedder's auth middleware.
 ///
-/// Issue #1803: the authorizer layer is installed INSIDE the read-only-class
-/// layer. It runs after both built-in gates, so it can only deny. It sees the
-/// `TokenPrincipal` the token layer sets.
+/// The authorizer layer is installed INSIDE the read-only-class layer. It runs after both built-in
+/// gates, so it can only deny. It sees the `TokenPrincipal` the token layer sets.
 ///
-/// Issue #1978: the custom-role layer sits INSIDE the read-only-class layer
-/// and OUTSIDE the authorizer. A verified token skips it. An allowed request
-/// carries a `RolePrincipal`, which the admin gate and the #1802 gate admit.
-/// The authorizer can then only narrow what a role allows.
+/// The custom-role layer sits INSIDE the read-only-class layer and OUTSIDE the authorizer. A
+/// verified token skips it. An allowed request carries a `RolePrincipal`, which the admin gate and
+/// the mutation gate admit. The authorizer can then only narrow what a role allows.
 ///
-/// Issue #1827: the rate-limit layer sits directly INSIDE the token layer. It
-/// keys a bucket on the verified `TokenPrincipal`, so an unverified bearer
-/// cannot open a new bucket. It runs before the tenant binding, read-only and
-/// authorizer layers, so a refused request reaches no handler.
+/// The rate-limit layer sits directly INSIDE the token layer. It keys a bucket on the verified
+/// `TokenPrincipal`, so an unverified bearer cannot open a new bucket. It runs before the tenant
+/// binding, read-only and authorizer layers, so a refused request reaches no handler.
 ///
-/// Issue #1977: the tenant binding layer sits directly INSIDE the rate-limit
-/// layer. Its refusals do a lookup and an audit write, so the limiter bounds
-/// them. It is always installed. A request with no verified tenant passes it
-/// unchanged.
+/// The tenant binding layer sits directly INSIDE the rate-limit layer. Its refusals do a lookup and
+/// an audit write, so the limiter bounds them. It is always installed. A request with no verified
+/// tenant passes it unchanged.
 ///
 /// With tokens on, a pre-auth layer of the same limiter sits OUTSIDE the token
 /// layer. It charges each claimed token to its address before the lookup. A
@@ -358,8 +348,8 @@ pub fn apply_admin_auth_layers(
 
 /// [`apply_admin_auth_layers`] with a given rate limiter.
 ///
-/// The SQLite router applies the stack to two routers (issue #2469). They
-/// share one limiter, so a client gets one budget across both.
+/// The SQLite router applies the stack to two routers. They share one limiter, so a client gets one
+/// budget across both.
 pub fn apply_admin_auth_layers_with(
     router: Router<()>,
     api_state: &HarvestApiState,
@@ -382,8 +372,8 @@ pub fn apply_admin_auth_layers_with(
     if layers.read_only_role {
         router = router.layer(middleware::from_fn(enforce_read_only_class));
     }
-    // Issue #1977: always installed. A request with no verified tenant passes
-    // it unchanged, so a deployment with no tenants sees no change.
+    // Always installed. A request with no verified tenant passes it unchanged, so a deployment with
+    // no tenants sees no change.
     router = router.layer(middleware::from_fn_with_state(
         api_state.clone(),
         crate::tenant::enforce_tenant_binding,
@@ -414,16 +404,11 @@ pub async fn require_harvest_admin(
     request: axum::extract::Request,
     next: Next,
 ) -> axum::response::Response {
-    // Standalone-token admin mode (issue #942, AC6/D3): a request carrying a
-    // verified `TokenPrincipal` (set by `enforce_token_scope`) is admitted
-    // without a session/embedder boundary. The outer `enforce_token_scope`
-    // layer already enforced the scope. It denies a `read` token on a mutating
-    // admin route with 403. So a principal here is authorized for its route.
-    //
-    // A standalone mount installs that outer layer with
-    // `StandaloneAdminAuth::with_api_tokens` (issue #1608). The layer used to
-    // have exactly one call site, inside `HarvestPlugin`, which made this mode
-    // unreachable off the plugin path.
+    // Standalone-token admin mode: a request carrying a verified `TokenPrincipal` (set by
+    // `enforce_token_scope`) is admitted without a session/embedder boundary. The outer
+    // `enforce_token_scope` layer already enforced the scope. It denies a `read` token on a
+    // mutating admin route with 403. So a principal here is authorized for its route. A standalone
+    // mount installs that outer layer with `StandaloneAdminAuth::with_api_tokens`.
     if request
         .extensions()
         .get::<crate::api_token::TokenPrincipal>()
@@ -431,7 +416,7 @@ pub async fn require_harvest_admin(
     {
         return next.run(request).await;
     }
-    // Issue #1978: the role layer already allowed this route for this caller.
+    // The role layer already allowed this route for this caller.
     if request
         .extensions()
         .get::<crate::roles::RolePrincipal>()
@@ -447,7 +432,7 @@ pub async fn require_harvest_admin(
     }
 }
 
-/// Refuse an unauthenticated call to a `Mutating` route (issue #1802).
+/// Refuse an unauthenticated call to a `Mutating` route.
 ///
 /// The class comes from `CLASSIFIED_ROUTES`, and an unclassified route counts
 /// as `Mutating`. An `OPTIONS` preflight is not a mutation, so it passes. A
@@ -469,8 +454,7 @@ pub async fn require_classified_mutation_auth(
     admit_mutation(&api_state, request, next).await
 }
 
-/// Refuse an unauthenticated mutation on a route outside `CLASSIFIED_ROUTES`
-/// (issue #1802).
+/// Refuse an unauthenticated mutation on a route outside `CLASSIFIED_ROUTES`.
 ///
 /// Vantage and the MCP tool routes use it. Every method except `GET`, `HEAD`
 /// and `OPTIONS` counts as a mutation.
@@ -493,7 +477,7 @@ async fn admit_mutation(
     request: axum::extract::Request,
     next: Next,
 ) -> axum::response::Response {
-    // Issue #1978: a role principal counts as a credential, as a token does.
+    // A role principal counts as a credential, as a token does.
     let has_token = request
         .extensions()
         .get::<crate::api_token::TokenPrincipal>()
@@ -506,10 +490,9 @@ async fn admit_mutation(
     if !mutation_admitted(api_state, has_token, session).await {
         return AutumnError::unauthorized_msg("authentication required").into_response();
     }
-    // Issue #1823: a handler reads its body after the guards below are
-    // taken. A slow upload would then hold them while nothing writes. So the
-    // body is read first, up to the largest limit any route allows. The
-    // route's own limit still applies when its handler extracts the body.
+    // A handler reads its body after the guards below are taken. A slow upload would then hold them
+    // while nothing writes. So the body is read first, up to the largest limit any route allows.
+    // The route's own limit still applies when its handler extracts the body.
     let request = if autumn_harvest::replication::FenceRegistry::is_enabled() {
         let (parts, body) = request.into_parts();
         let limit = usize::try_from(BATCH_START_BODY_HARD_LIMIT).unwrap_or(usize::MAX);
@@ -533,7 +516,7 @@ async fn admit_mutation(
     run_dr_fenced(&fence, next.run(request)).await
 }
 
-/// Run a handler under its DR fence guards (issue #1823).
+/// Run a handler under its DR fence guards.
 ///
 /// A lost guard session frees the pass lock, so a bump can commit. The
 /// handler then stops and the caller gets a `503`. The pool discards a
@@ -550,7 +533,7 @@ pub async fn run_dr_fenced(
         })
 }
 
-/// Refuse an admin write when this process lost write authority (issue #1823).
+/// Refuse an admin write when this process lost write authority.
 ///
 /// Every route that [`admit_mutation`] gates runs this after authentication:
 /// the classified management API, Vantage and the MCP tools. It opens a fence
@@ -583,7 +566,7 @@ pub async fn enforce_dr_fence(
         .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))
 }
 
-/// Whether the mutation gate admits a caller (issue #1802).
+/// Whether the mutation gate admits a caller.
 ///
 /// The gate is open in the `dev` profile, under a declared auth boundary, and
 /// under the explicit opt-out. Otherwise the caller must present a verified
@@ -607,7 +590,7 @@ async fn mutation_admitted(
     has_harvest_admin_access(api_state, session).await
 }
 
-/// Whether the request established a session principal at all (issue #1284).
+/// Whether the request established a session principal at all.
 ///
 /// Two different shapes mean "this caller presented no credential". A fix
 /// that handles only the first leaves the reported bug in place:
@@ -634,8 +617,8 @@ pub async fn has_harvest_admin_access(
     api_state: &HarvestApiState,
     session: Option<Session>,
 ) -> bool {
-    // Issue #1978: under the role layer, only an `admin`-scope role passes.
-    // A declared boundary must not widen a narrower role.
+    // Under the role layer, only an `admin`-scope role passes. A declared boundary must not widen a
+    // narrower role.
     if let Some(admin) = crate::roles::role_admin_access() {
         return admin;
     }
@@ -643,30 +626,28 @@ pub async fn has_harvest_admin_access(
         return true;
     }
 
-    // ── Unauthenticated local management API in the `dev` profile (#1284) ────
+    // ── Unauthenticated local management API in the `dev` profile ────
     //
     // The contract of `set_deployment_profile` reads "`dev` allows an
     // unauthenticated local management API". `check_admin_auth_boundary`
-    // reports the boundary as "optional for the dev profile". But the code
-    // required a `Session` with `admin_auth_session_key` in every profile.
-    // So Step 3 of the quickstart (`harvest --base-url … preflight`, a bare
-    // cookieless request) always answered 401. This makes the code match its
-    // contract.
+    // reports the boundary as "optional for the dev profile". This arm makes the
+    // code match that contract. A bare cookieless request, such as Step 3 of the
+    // quickstart (`harvest --base-url … preflight`), passes in `dev`.
     //
     // The widening is bounded on three sides, and each bound is a test in
     // `tests/security.rs`:
     //   - `dev` only. Every other profile — including the default `unknown`
     //     that a standalone integration gets for free — falls through to the
-    //     unchanged fail-closed branch below.
+    //     fail-closed branch below.
     //   - Callers with no established session only. A cookie-backed session is
     //     still judged by `admin_auth_session_key`, so an embedder running its
-    //     own auth middleware in `dev` keeps exactly the gate it has today.
+    //     own auth middleware in `dev` keeps the same gate.
     //     Read this as a compatibility bound, not a security barrier: a caller
     //     can always omit its cookie. The `dev`-only bound and the network
     //     boundary keep the posture safe. So the startup warning says "do not
     //     expose this process beyond localhost".
     //   - An embedder-declared boundary still short-circuits above, and the
-    //     scoped-token path (#942) short-circuits earlier still, in
+    //     scoped-token path short-circuits earlier still, in
     //     `require_harvest_admin`.
     //
     // `warn_if_dev_admin_api_is_open` announces a `dev` deployment that
@@ -702,7 +683,7 @@ pub async fn has_harvest_admin_access(
     }
 }
 
-// ── Read-only operator role (issue #776) ──────────────────────────────────────
+// ── Read-only operator role ──────────────────────────────────────
 //
 // A least-privilege tier: a principal the embedder explicitly marks read-only
 // may reach every `RouteClass::ReadOnly` / `PublicSafe` route but is denied
@@ -722,11 +703,10 @@ pub async fn has_harvest_admin_access(
 //      wrong (e.g. `/workflows/batch_start` matching `/workflows/{id}`) would
 //      be a privilege-escalation bug.
 //
-// `MatchedPath` is deliberately NOT used. It is unreliable when read from a
-// layer on a nested router (axum #1441), which is where this layer sits. The
-// layer keys on `request.method()` and `request.uri().path()` instead. Axum
-// strips the `/api/harvest` mount prefix before the request reaches this
-// nested router. So the path is concrete and mount-relative, the form that
+// `MatchedPath` is deliberately NOT used. It is unreliable when read from a layer on a nested
+// router (axum), which is where this layer sits. The layer keys on `request.method()` and
+// `request.uri().path()` instead. Axum strips the `/api/harvest` mount prefix before the request
+// reaches this nested router. So the path is concrete and mount-relative, the form that
 // `CLASSIFIED_ROUTES` uses.
 
 /// Session-claim marker keys that mark a principal as an **admin**. Any of
@@ -748,12 +728,11 @@ const READONLY_FLAG_KEYS: &[&str] = &["is_harvest_readonly", "is_harvest_operato
 
 /// Normalize a Session claim VALUE for case-insensitive marker matching.
 ///
-/// An embedder can set `role = "ReadOnly"` or `"READONLY"` for a read-only
-/// user (issue #776). That user must still count as read-only. A case
-/// mismatch that fell through to "unmarked → full access" would fail OPEN.
-/// A principal the embedder meant to restrict would silently get admin.
-/// Trims surrounding whitespace and lowercases. Marker key names match as-is,
-/// as in [`has_harvest_admin_access`].
+/// An embedder can set `role = "ReadOnly"` or `"READONLY"` for a read-only user. That user must
+/// still count as read-only. A case mismatch that fell through to "unmarked → full access" would
+/// fail OPEN. A principal the embedder meant to restrict would silently get admin. Trims
+/// surrounding whitespace and lowercases. Marker key names match as-is, as in
+/// [`has_harvest_admin_access`].
 fn normalize_claim(v: &str) -> String {
     v.trim().to_ascii_lowercase()
 }
@@ -762,8 +741,8 @@ fn is_truthy(v: &str) -> bool {
     matches!(normalize_claim(v).as_str(), "true" | "1" | "yes" | "on")
 }
 
-/// Whether the request's autumn-web `Session` carries an explicit read-only
-/// marker AND does not carry an explicit admin marker (issue #776).
+/// Whether the request's autumn-web `Session` carries an explicit read-only marker AND does not
+/// carry an explicit admin marker.
 ///
 /// Contract for embedders: a principal is subject to the read-only restriction
 /// **only** when the embedder's auth middleware explicitly marks the Session
@@ -784,8 +763,8 @@ pub async fn has_harvest_readonly_access(session: Option<Session>) -> bool {
     let Some(session) = session else {
         return false;
     };
-    // Fetch the `role` claim once (F8: was fetched twice) and normalize its
-    // value case-insensitively (F2) before matching the lowercase marker sets.
+    // Fetch the `role` claim once and normalize its value case-insensitively before matching the
+    // lowercase marker sets.
     let role = session.get("role").await.map(|v| normalize_claim(&v));
     // Admin marker present ⇒ never read-only-restricted (admin wins).
     if let Some(role) = role.as_deref()
@@ -798,7 +777,6 @@ pub async fn has_harvest_readonly_access(session: Option<Session>) -> bool {
             return false;
         }
     }
-    // Read-only marker?
     if let Some(role) = role.as_deref()
         && READONLY_ROLE_VALUES.contains(&role)
     {
@@ -843,10 +821,9 @@ pub(super) fn normalize_route_template(path: &str) -> String {
     if out.is_empty() {
         out.push('/');
     } else if path.len() > 1 && path.ends_with('/') {
-        // issue #1353: preserve a literal trailing slash. `matchit` binds it
-        // as a distinct route from the no-slash form. Dropping it here would
-        // collide two separately registered routes onto one template (e.g.
-        // the by-id empty-`workflow_id` guard and its name-only sibling).
+        // Preserve a literal trailing slash. `matchit` binds it as a distinct route from the
+        // no-slash form. Dropping it here would collide two separately registered routes onto one
+        // template (e.g. the by-id empty-`workflow_id` guard and its name-only sibling).
         out.push('/');
     }
     out
@@ -878,12 +855,11 @@ pub fn build_route_matchers<T>(
         let normalized = normalize_route_template(path);
         let router = by_method.entry(method).or_default();
         if let Err(e) = router.insert(normalized, value) {
-            // Fail closed, never panic (F4): a future post-normalization
-            // collision must not crash the first request and poison the
-            // `OnceLock`. A skipped route stays unmatched, and every caller
-            // treats unmatched as the restrictive answer. The build-time
-            // `route_class_matchers_build_without_conflict` test (debug_assert
-            // active) still fails CI on any conflict.
+            // Fail closed, never panic: a future post-normalization collision must not crash the
+            // first request and poison the `OnceLock`. A skipped route stays unmatched, and every
+            // caller treats unmatched as the restrictive answer. The build-time
+            // `route_class_matchers_build_without_conflict` test (debug_assert active) still fails
+            // CI on any conflict.
             tracing::error!(
                 table = %table,
                 template = %template,
@@ -937,19 +913,19 @@ pub fn classify_route(method: &axum::http::Method, path: &str) -> RouteClass {
 /// The `CLASSIFIED_ROUTES` class of a request, or `None` for an unclassified
 /// route.
 ///
-/// The API rate limiter (issue #1827) classes a `None` route by its method.
-/// Use [`classify_route`] for an access decision. It fails closed.
+/// The API rate limiter classes a `None` route by its method. Use [`classify_route`] for an access
+/// decision. It fails closed.
 pub fn classified_route(method: &axum::http::Method, path: &str) -> Option<RouteClass> {
     match_route(route_class_matchers(), method, path).map(|m| *m.value)
 }
 
-/// Path prefixes under which every mutation is admin-only (issue #1803).
+/// Path prefixes under which every mutation is admin-only.
 ///
 /// This catches a future token or module route that someone forgets to add to
 /// [`autumn_harvest::audit::ADMIN_SCOPE_ROUTES`].
 const ADMIN_SCOPE_PREFIXES: &[&str] = &["/admin/tokens", "/admin/modules", "/modules"];
 
-/// Whether only an `admin`-scoped token may call this route (issue #1803).
+/// Whether only an `admin`-scoped token may call this route.
 ///
 /// Backed by [`autumn_harvest::audit::ADMIN_SCOPE_ROUTES`], plus any mutation
 /// under [`ADMIN_SCOPE_PREFIXES`]. A path that matches neither is not
@@ -1028,7 +1004,7 @@ fn ui_execution_id(path: &str) -> Option<autumn_harvest::types::ExecutionId> {
     }
 }
 
-/// The execution id a route names in its path, if any (issue #1803).
+/// The execution id a route names in its path, if any.
 ///
 /// A management route is matched against `CLASSIFIED_ROUTES`. Only the
 /// parameter [`execution_param`] picks is decoded, so a token or gate UUID
@@ -1056,11 +1032,11 @@ pub fn execution_id_in_path(
     parse_execution_segment(matched.params.get(param)?)
 }
 
-/// A `403 Forbidden` for a read-only principal that attempted a mutation
-/// (issue #776, AC2 — distinct from the anonymous `401` the admin gate emits).
+/// A `403 Forbidden` for a read-only principal that attempted a mutation. It is distinct from the
+/// anonymous `401` the admin gate emits.
 ///
-/// Built directly rather than via an `AutumnError` constructor so it does not
-/// depend on an autumn-web `forbidden` helper.
+/// Built directly rather than via an `AutumnError` constructor so it does not depend on an
+/// autumn-web `forbidden` helper.
 pub fn read_only_forbidden_response() -> axum::response::Response {
     (
         StatusCode::FORBIDDEN,
@@ -1071,11 +1047,10 @@ pub fn read_only_forbidden_response() -> axum::response::Response {
         .into_response()
 }
 
-/// The opt-in, class-aware enforcement layer (issue #776).
+/// The opt-in, class-aware enforcement layer.
 ///
-/// Installed on `harvest_api_router` **only** under
-/// [`crate::HarvestPlugin::api_with_role_auth`]; the default and `api_with_auth`
-/// paths never see it, so their behavior is byte-for-byte unchanged (AC6).
+/// Installed on `harvest_api_router` **only** under [`crate::HarvestPlugin::api_with_role_auth`].
+/// The default and `api_with_auth` paths never see it.
 ///
 /// Request order under the role-auth mount:
 ///
@@ -1084,13 +1059,11 @@ pub fn read_only_forbidden_response() -> axum::response::Response {
 /// 3. Per-route `require_admin`. It is a no-op under the auth boundary.
 /// 4. The handler.
 ///
-/// So this layer stops a read-only principal at the route boundary. That
-/// happens before the admin write-gate inside any handler runs. This is why
-/// the admin auth boundary is safe to enable. It lets read-only principals
-/// reach admin-gated `ReadOnly` routes and the SSE stream (AC1). Its only
-/// extra grant to them is READS. Every state-writing handler sits on a
-/// `Mutating` route, and this layer already denies those. An unclassified
-/// route fails closed to `Mutating`.
+/// So this layer stops a read-only principal at the route boundary. That happens before the admin
+/// write-gate inside any handler runs. This is why the admin auth boundary is safe to enable. It
+/// lets read-only principals reach admin-gated `ReadOnly` routes and the SSE stream. Its only extra
+/// grant to them is READS. Every state-writing handler sits on a `Mutating` route, and this layer
+/// already denies those. An unclassified route fails closed to `Mutating`.
 pub async fn enforce_read_only_class(
     request: axum::extract::Request,
     next: Next,
@@ -1105,10 +1078,9 @@ pub async fn enforce_read_only_class(
     {
         let class = classify_route(request.method(), request.uri().path());
         if deny_readonly_mutation(true, class) {
-            // AC7 observability: a denied attempt is always logged so operators
-            // can detect a misconfigured or probing client. No DB audit row is
-            // written here. This layer runs before a pooled connection is
-            // acquired, and a write on every probe would be a DoS vector.
+            // A denied attempt is always logged so operators can detect a misconfigured or probing
+            // client. No DB audit row is written here. This layer runs before a pooled connection
+            // is acquired, and a write on every probe would be a DoS vector.
             tracing::warn!(
                 method = %request.method(),
                 path = %request.uri().path(),
@@ -1120,24 +1092,19 @@ pub async fn enforce_read_only_class(
     next.run(request).await
 }
 
-/// The class gate for a **known-mutating** generated MCP tool route (issue
-/// #776).
+/// The class gate for a **known-mutating** generated MCP tool route.
 ///
-/// The generated MCP tool routes are registered app-level (via
-/// `AppBuilder::routes`). That is outside the nested management router that
-/// [`enforce_read_only_class`] wraps. Without this gate, a read-only principal
-/// could reach them as an unguarded write surface. That layer resolves the
-/// class from `CLASSIFIED_ROUTES` by path. Here the caller
-/// ([`crate::mcp_tools::build_tool_route`]) already knows the route is a
-/// mutation ([`crate::mcp_tools::ToolKind::is_mutation`]). So this denies a
-/// read-only principal with `403`, with no path lookup. Installed **only** on
-/// mutating tools and **only** under `api_with_role_auth`. Read tools
-/// (`status`/`watch`) never carry it.
+/// The generated MCP tool routes are registered app-level (via `AppBuilder::routes`). That is
+/// outside the nested management router that [`enforce_read_only_class`] wraps. Without this gate,
+/// a read-only principal could reach them as an unguarded write surface. That layer resolves the
+/// class from `CLASSIFIED_ROUTES` by path. Here the caller ([`crate::mcp_tools::build_tool_route`])
+/// already knows the route is a mutation ([`crate::mcp_tools::ToolKind::is_mutation`]). So this
+/// denies a read-only principal with `403`, with no path lookup. Installed **only** on mutating
+/// tools and **only** under `api_with_role_auth`. Read tools (`status`/`watch`) never carry it.
 ///
-/// This one gate closes both invocation paths. One is the direct HTTP path of
-/// the tool. The other is the `/mcp` JSON-RPC `tools/call` envelope.
-/// autumn-web re-dispatches that envelope through this route with the
-/// forwarded credential of the caller.
+/// This one gate closes both invocation paths. One is the direct HTTP path of the tool. The other
+/// is the `/mcp` JSON-RPC `tools/call` envelope. autumn-web re-dispatches that envelope through
+/// this route with the forwarded credential of the caller.
 pub async fn enforce_read_only_mcp_mutation(
     request: axum::extract::Request,
     next: Next,

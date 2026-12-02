@@ -46,9 +46,8 @@ pub(super) async fn trigger_schedule_now(
     let pool = api_state.storage_pool().map_err(map_error)?;
     let runtime = api_state.runtime().map_err(map_error)?;
 
-    // Load the schedule AND which shard it lives on. Budget accounting writes must
-    // target the same shard — the schedule row may not be on the default shard for
-    // unified-DAG schedules (issue #478).
+    // Load the schedule AND which shard it lives on. Budget accounting writes must target the same
+    // shard — the schedule row may not be on the default shard for unified-DAG schedules.
     let (schedule, schedule_shard) =
         load_schedule_by_id_with_shard(&api_state, schedule_id).await?;
 
@@ -59,7 +58,6 @@ pub(super) async fn trigger_schedule_now(
         .unwrap_or("")
         .to_string();
 
-    // Reject paused schedules unless ?force=true is passed.
     if schedule.is_paused && !query.force {
         if let Ok(mut conn) = acquire_conn(pool.default_pool()).await {
             let ar = NewAuditRecord {
@@ -88,10 +86,9 @@ pub(super) async fn trigger_schedule_now(
         .with_status(axum::http::StatusCode::CONFLICT));
     }
 
-    // Reject exhausted schedules (issue #478). Manual triggers cannot bypass
-    // end_at / max_runs limits — the schedule has reached its terminal state.
-    // Also check live bounds. The scheduler may not have processed the row yet,
-    // as when next_run_at > end_at or max_runs was tightened mid-flight. So
+    // Reject exhausted schedules. Manual triggers cannot bypass end_at / max_runs limits — the
+    // schedule has reached its terminal state. Also check live bounds. The scheduler may not have
+    // processed the row yet, as when next_run_at > end_at or max_runs was tightened mid-flight. So
     // exhausted_at can be NULL while the bounds are already violated.
     {
         let trigger_now = jiff::Timestamp::now();
@@ -142,13 +139,12 @@ pub(super) async fn trigger_schedule_now(
         autumn_harvest::OverlapPolicy::from_db(&schedule.overlap_policy)
     };
 
-    // Determine workflow name, input, and queue from the schedule.
     let (workflow_name, input, queue_name) = match (
         schedule.workflow_name.as_deref(),
         schedule.dag_name.as_deref(),
     ) {
         (Some(wf_name), _) => {
-            // The engine reads the stored input strictly (issue #2043).
+            // The engine reads the stored input strictly.
             let input = match schedule.workflow_input.as_ref() {
                 Some(stored) => runtime
                     .registry
@@ -203,7 +199,6 @@ pub(super) async fn trigger_schedule_now(
             .pick_for_new_workflow(&workflow_name, &workflow_id)
     };
 
-    // issue #377: check admission gates before firing a manual trigger.
     {
         let dag_lookup_key = schedule.dag_name.as_deref().unwrap_or(&workflow_name);
         let wf_owner = runtime
@@ -256,14 +251,12 @@ pub(super) async fn trigger_schedule_now(
         }
     }
 
-    // triggered_at and workflow_id were pre-generated above for the gate check.
-
     // Acquire the DB connection early so it is available for both the overlap-skip
     // audit record and the normal start call.
     let mut conn = acquire_conn(pool.default_pool()).await?;
-    // Acquire a separate connection on the schedule's own shard for budget accounting.
-    // Schedule rows for unified-DAG schedules may live on a non-default shard; using
-    // pool.default_pool() here would target zero rows (issue #478).
+    // Acquire a separate connection on the schedule's own shard for budget accounting. Schedule
+    // rows for unified-DAG schedules may live on a non-default shard; using pool.default_pool()
+    // here would target zero rows.
     let sched_pool = pool.pool_for(schedule_shard);
     let mut sched_conn = acquire_conn(sched_pool).await?;
     // Acquire a connection on the execution shard, so the start call lands on
@@ -311,10 +304,9 @@ pub(super) async fn trigger_schedule_now(
         }
     }
 
-    // Atomically reserve one run slot against the max_runs budget before starting
-    // the workflow (issue #478). The WHERE guard stops concurrent manual triggers
-    // from racing past the earlier in-memory admission check. At the limit, only
-    // one of them increments.
+    // Atomically reserve one run slot against the max_runs budget before starting the workflow. The
+    // WHERE guard stops concurrent manual triggers from racing past the earlier in-memory admission
+    // check. At the limit, only one of them increments.
     //
     // For unlimited schedules (max_runs IS NULL) the WHERE always matches, so
     // runs_started is incremented for observability and rows_affected = 1.
@@ -328,8 +320,8 @@ pub(super) async fn trigger_schedule_now(
             sdsl::harvest_schedules
                 .find(schedule.id)
                 .filter(sdsl::exhausted_at.is_null())
-                // Diesel does not group a raw fragment, and AND binds tighter than OR.
-                // Without the parentheses the guard matches other schedules (issue #2423).
+                // Diesel does not group a raw fragment, and AND binds tighter than OR. Without the
+                // parentheses the guard matches other schedules.
                 .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
                     "(max_runs IS NULL OR runs_started < max_runs)",
                 )),
@@ -381,8 +373,8 @@ pub(super) async fn trigger_schedule_now(
             (None, None) => (None, None, None),
         }
     };
-    // Only registered workflows carry an SLA default; DAGs have no SLA concept.
-    // Issue #2387: an operator override wins over the declared value.
+    // Only registered workflows carry an SLA default; DAGs have no SLA concept. An operator
+    // override wins over the declared value.
     let effective_info_defaults = runtime.registry.workflows.get(&workflow_name).map(|info| {
         runtime
             .registry
@@ -393,9 +385,8 @@ pub(super) async fn trigger_schedule_now(
     let info_execution_timeout = effective_info_defaults
         .and_then(|(execution_timeout, _)| execution_timeout)
         .and_then(autumn_harvest::time::from_std_bounded);
-    // Chain-scoped lifetime cap default (issue #617): only registered workflows
-    // carry it; DAGs have no chain-cap concept. The operator override wins
-    // (issue #2406).
+    // Chain-scoped lifetime cap default: only registered workflows carry it; DAGs have no chain-cap
+    // concept. The operator override wins.
     let info_chain_execution_timeout = runtime
         .registry
         .chain_execution_timeout(&workflow_name)
@@ -413,9 +404,8 @@ pub(super) async fn trigger_schedule_now(
                 (key, Some(policy.limit), policy.on_conflict)
             },
         );
-    // Schedule-level retry_policy takes precedence over the workflow-type default,
-    // mirroring the automated tick and backfill paths (scheduler.rs). A
-    // schedule policy carries its source (issue #2409).
+    // Schedule-level retry_policy takes precedence over the workflow-type default, mirroring the
+    // automated tick and backfill paths (scheduler.rs). A schedule policy carries its source.
     let (manual_trigger_retry_policy, manual_trigger_retry_source) =
         autumn_harvest::workflow_retry::schedule_retry_policy(
             schedule.retry_policy.as_ref(),
@@ -426,18 +416,15 @@ pub(super) async fn trigger_schedule_now(
                 .and_then(|info| info.retry_policy.as_ref()),
         );
 
-    // Start-throttle admission (issue #607 code review): a manual trigger-now
-    // paces like scheduled and backfilled fires. Otherwise an operator who
-    // repeats this route bypasses the declared rate/burst of a throttled
-    // workflow. DAG schedules resolve no throttle policy here. `DagInfo` has no
-    // `throttle` field, and the shadow `WorkflowInfo` of a unified DAG has none
-    // either. So this is a no-op for the DAG branch by construction, and no
-    // explicit kind check is needed (unlike `schedule_backfill`).
-    // A deferred trigger still counts as a spent run-budget slot. That
-    // mirrors the scheduler-tick/backfill precedent: the pre-incremented
-    // `runs_started` above is NOT rolled back. So a repeatedly-triggered
-    // throttled schedule cannot also bypass its own `max_runs` budget by
-    // piling up pending rows.
+    // Start-throttle admission: a manual trigger-now paces like scheduled and backfilled fires.
+    // Otherwise an operator who repeats this route bypasses the declared rate/burst of a throttled
+    // workflow. DAG schedules resolve no throttle policy here. `DagInfo` has no `throttle` field,
+    // and the shadow `WorkflowInfo` of a unified DAG has none either. So this is a no-op for the
+    // DAG branch by construction, and no explicit kind check is needed (unlike
+    // `schedule_backfill`). A deferred trigger still counts as a spent run-budget slot. That
+    // mirrors the scheduler-tick/backfill precedent: the pre-incremented `runs_started` above is
+    // NOT rolled back. So a repeatedly-triggered throttled schedule cannot also bypass its own
+    // `max_runs` budget by piling up pending rows.
     let mut trigger_throttle_bucket: Option<String> = None;
     if let Some((throttle_policy, resolved_throttle_key)) =
         workflow_resolving_throttle(&runtime.registry, &workflow_name, &input)
@@ -450,12 +437,10 @@ pub(super) async fn trigger_schedule_now(
             .map_or(runtime.registry.max_workflow_input_bytes, |per| {
                 per.max(runtime.registry.max_workflow_input_bytes)
             });
-        // Mirrors the size-check-ordering fix applied at every other call
-        // site (issue #607). Skip the cap check when `reserve_or_defer`
-        // would resolve via `Bypassed` or an idempotent attach to an
-        // already-pending row. `workflow_id` here is always
-        // freshly generated per request, so this is mostly defensive, but
-        // keeps the primitive's contract uniform across every call site.
+        // Every `reserve_or_defer` call site orders the size check this way. Skip the cap check
+        // when `reserve_or_defer` would resolve via `Bypassed` or an idempotent attach to an
+        // already-pending row. `workflow_id` here is always freshly generated per request, so this
+        // is mostly defensive, but keeps the primitive's contract uniform across every call site.
         let skip_cap_check = match autumn_harvest::throttle::skip_size_check(
             &mut exec_conn,
             &workflow_name,
@@ -537,9 +522,8 @@ pub(super) async fn trigger_schedule_now(
             max_execution_timeout_ceiling_secs: api_state
                 .max_workflow_execution_timeout()
                 .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
-            // Chain-scoped lifetime cap (issue #617): workflow-type default +
-            // fleet-wide ceiling captured so a throttled manual-trigger fire keeps
-            // the cap.
+            // Chain-scoped lifetime cap: workflow-type default + fleet-wide ceiling captured so a
+            // throttled manual-trigger fire keeps the cap.
             chain_execution_timeout_secs: info_chain_execution_timeout.map(|d| d.as_secs()),
             max_workflow_chain_timeout_ceiling_secs: api_state
                 .max_workflow_chain_timeout()
@@ -554,8 +538,8 @@ pub(super) async fn trigger_schedule_now(
             schedule_id: Some(schedule_id),
             scheduled_for: None,
             origin: Some(autumn_harvest::execution::ORIGIN_MANUAL_TRIGGER.to_string()),
-            // Manual trigger-now (issue #740): provenance is `schedule`,
-            // referencing the schedule id, attributed to the operator.
+            // Manual trigger-now: provenance is `schedule`, referencing the schedule id, attributed
+            // to the operator.
             start_source: Some(autumn_harvest::StartSource::Schedule.as_str().to_string()),
             start_source_ref: Some(schedule_id.to_string()),
             started_by: Some(actor.clone()),
@@ -669,9 +653,9 @@ pub(super) async fn trigger_schedule_now(
         }
     }
 
-    // issue #740: manual trigger-now provenance is `schedule`, referencing the
-    // schedule id and attributed to the operator (mirrors the throttle-carrier
-    // branch above). Bound in the enclosing scope so the ref outlives the params.
+    // Manual trigger-now provenance is `schedule`, referencing the schedule id and attributed to
+    // the operator (mirrors the throttle-carrier branch above). Bound in the enclosing scope so the
+    // ref outlives the params.
     let manual_schedule_id_str = schedule_id.to_string();
     let result = start_or_load_workflow_execution_with_metrics_and_codecs(
         &mut exec_conn,
@@ -681,8 +665,8 @@ pub(super) async fn trigger_schedule_now(
                 autumn_harvest::time::from_std_bounded(d)
                     .unwrap_or(autumn_harvest::time::CHRONO_MAX_DURATION)
             }),
-            // Chain-scoped lifetime cap (issue #617): workflow-type default +
-            // fleet-wide ceiling-as-default, at parity with the per-run timeout.
+            // Chain-scoped lifetime cap: workflow-type default + fleet-wide ceiling-as-default, at
+            // parity with the per-run timeout.
             chain_execution_timeout: info_chain_execution_timeout,
             max_workflow_chain_timeout_ceiling: api_state.max_workflow_chain_timeout().map(|d| {
                 autumn_harvest::time::from_std_bounded(d)
@@ -703,14 +687,13 @@ pub(super) async fn trigger_schedule_now(
             runbook_url,
             severity,
             sla,
-            // Manual trigger-now is *attributed* to its schedule (issue #534), so it shows
-            // up in GET /admin/schedules/{id}/runs. Its origin=manual_trigger keeps it
-            // apart from normal cadence. It takes no part in scheduled carryover (issue
-            // #488). scheduled_for stays None, so resolve_carryover returns (None, None)
-            // before any DB query. It never runs the cross-shard carryover lookup on this
-            // default-pool connection. The UI trigger path also lacks the budget and
-            // exhaustion checks of the automated lineage. Only scheduled fires and
-            // backfills advance the carryover cursor.
+            // Manual trigger-now is *attributed* to its schedule, so it shows up in GET
+            // /admin/schedules/{id}/runs. Its origin=manual_trigger keeps it apart from normal
+            // cadence. It takes no part in scheduled carryover. scheduled_for stays None, so
+            // resolve_carryover returns (None, None) before any DB query. It never runs the
+            // cross-shard carryover lookup on this default-pool connection. The UI trigger path
+            // also lacks the budget and exhaustion checks of the automated lineage. Only scheduled
+            // fires and backfills advance the carryover cursor.
             schedule_id: Some(schedule_id),
             workflow_retry_policy: manual_trigger_retry_policy,
             workflow_retry_source: manual_trigger_retry_source,
@@ -735,9 +718,8 @@ pub(super) async fn trigger_schedule_now(
 
     let (exec_id_out, outcome) = match result {
         Ok(exec_result) => {
-            // AC-a (issue #607): an id-reuse short-circuit attached to an
-            // existing run and created none. So it refunds its reserved token,
-            // like every other admission call site.
+            // An id-reuse short-circuit attached to an existing run and created none. So it refunds
+            // its reserved token, like every other admission call site.
             if !exec_result.created
                 && let Some(ref bucket) = trigger_throttle_bucket
             {
@@ -749,10 +731,9 @@ pub(super) async fn trigger_schedule_now(
         Err(e) => {
             // Undo the pre-increment so the budget reflects actual started workflows.
             rollback_manual_trigger_budget(&mut sched_conn, schedule.id, triggered_at).await;
-            // Refund the reserved throttle token too (issue #607). A failed
-            // start admitted nothing. A spent token would drain the bucket on
-            // each repeated failure. Later manual or scheduled fires would
-            // then defer behind a bucket that never paced a real start.
+            // Refund the reserved throttle token too. A failed start admitted nothing. A spent
+            // token would drain the bucket on each repeated failure. Later manual or scheduled
+            // fires would then defer behind a bucket that never paced a real start.
             if let Some(ref bucket) = trigger_throttle_bucket {
                 let _ =
                     autumn_harvest::queue::refund_rate_limit_token(&mut exec_conn, bucket).await;

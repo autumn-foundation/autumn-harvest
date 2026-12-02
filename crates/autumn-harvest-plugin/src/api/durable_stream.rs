@@ -20,13 +20,13 @@ use axum::extract::{Path, Query};
 use axum::response::IntoResponse;
 use serde::Deserialize;
 
-/// Rows that one table read of the durable stream returns (issue #1974).
+/// Rows that one table read of the durable stream returns.
 ///
 /// The producer reads the next page only when the send buffer has room. One
 /// stream therefore holds at most this page and the buffer in memory.
 pub const DURABLE_STREAM_PAGE: i64 = 256;
 
-/// Longest wait for a client to take one durable stream frame (issue #1974).
+/// Longest wait for a client to take one durable stream frame.
 ///
 /// A client that reads nothing for this long loses its stream. Nothing is
 /// lost: the client resumes with `Last-Event-ID`. Without this bound, a
@@ -37,7 +37,7 @@ pub const DURABLE_STREAM_SEND_TIMEOUT: std::time::Duration = std::time::Duration
 pub type SseSender =
     futures::channel::mpsc::Sender<Result<axum::response::sse::Event, std::convert::Infallible>>;
 
-/// Query of `GET /workflows/{id}/stream/durable` (issue #1974).
+/// Query of `GET /workflows/{id}/stream/durable`.
 #[derive(Debug, Default, Deserialize)]
 pub struct DurableStreamQuery {
     /// Exclusive resume offset. It wins over the `Last-Event-ID` header.
@@ -45,7 +45,7 @@ pub struct DurableStreamQuery {
     after: Option<u64>,
 }
 
-/// Resolve the resume cursor of a durable stream (issue #1974).
+/// Resolve the resume cursor of a durable stream.
 ///
 /// `?after=` wins over `Last-Event-ID`, which a browser `EventSource` sends
 /// on reconnect. `None` reads from the first chunk. An offset above
@@ -92,7 +92,7 @@ enum DurableDrain {
     Incomplete,
     /// The client disconnected or stopped reading.
     ClientGone,
-    /// The run left the request's shard fence (issue #1803).
+    /// The run left the request's shard fence.
     LeftFence,
 }
 
@@ -163,7 +163,7 @@ enum DurableStart {
     },
 }
 
-/// Producer task of a durable stream (issue #1974).
+/// Producer task of a durable stream.
 ///
 /// A terminal run needs no listener: its chunks are all committed. The
 /// producer drains them and ends. A live run drains on each wake and each
@@ -270,7 +270,7 @@ async fn durable_stream_producer(
 
 /// `GET /workflows/{id}/stream/durable`
 ///
-/// Durable, resumable output stream (issue #1974). It streams the chunks that
+/// Durable, resumable output stream. It streams the chunks that
 /// [`WorkflowContext::publish_durable_progress`](autumn_harvest::context::WorkflowContext::publish_durable_progress)
 /// stored in `harvest_stream_chunks`, in offset order.
 ///

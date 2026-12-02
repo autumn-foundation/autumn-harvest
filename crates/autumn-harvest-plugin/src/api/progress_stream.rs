@@ -18,8 +18,7 @@ use axum::response::IntoResponse;
 use diesel::{OptionalExtension, QueryDsl};
 use diesel_async::RunQueryDsl;
 
-/// Terminal-close poll cadence / keepalive ceiling for the workflow progress SSE
-/// stream (issue #791).
+/// Terminal-close poll cadence / keepalive ceiling for the workflow progress SSE stream.
 ///
 /// It bounds how long after a workflow reaches a terminal state the final
 /// `event: end` frame is emitted. There is no terminal *chunk*, so a periodic
@@ -57,8 +56,8 @@ pub(super) enum ProgressPoll {
     /// The run is still live, or the poll hit a transient failure. The next
     /// idle tick polls again.
     Wait,
-    /// The run left the request's shard fence (issue #1803). The stream ends
-    /// with `event: error`, and the client reconnects.
+    /// The run left the request's shard fence. The stream ends with `event: error`, and the client
+    /// reconnects.
     LeftFence,
 }
 
@@ -98,13 +97,12 @@ pub(super) async fn progress_stream_end_reason(
 
 /// The SSE frame of one chunk on the progress channel.
 ///
-/// A workflow chunk is a `progress` frame. Its `id:` is the `seq`, and its
-/// data is the chunk as published, with no envelope. An activity chunk (issue
-/// #2268) is an `activity` frame with no `id:`. Its `seq` restarts at each
-/// attempt, so it must not reach the `id:` of the workflow chunks.
+/// A workflow chunk is a `progress` frame. Its `id:` is the `seq`, and its data is the chunk as
+/// published, with no envelope. An activity chunk is an `activity` frame with no `id:`. Its `seq`
+/// restarts at each attempt, so it must not reach the `id:` of the workflow chunks.
 ///
-/// axum writes the fields in the order of the calls. Each frame thus sends
-/// `event:`, then `data:`, then `id:`.
+/// axum writes the fields in the order of the calls. Each frame thus sends `event:`, then `data:`,
+/// then `id:`.
 fn progress_stream_event(
     payload: &autumn_harvest::notify::ProgressNotifyPayload,
 ) -> axum::response::sse::Event {
@@ -121,9 +119,8 @@ fn progress_stream_event(
 
 /// Re-resolves the shard of a progress stream at most once per interval.
 ///
-/// A resolve takes a pool connection and runs a query. An activity sends a
-/// chunk per model token (issue #2268). So one resolve before each wait would
-/// cost one checkout per token.
+/// A resolve takes a pool connection and runs a query. An activity sends a chunk per model token.
+/// So one resolve before each wait would cost one checkout per token.
 struct ShardRecheck {
     every: std::time::Duration,
     last: tokio::time::Instant,
@@ -153,17 +150,15 @@ impl ShardRecheck {
 
 /// `GET /workflows/{id}/stream`
 ///
-/// Ephemeral, best-effort **live-output side channel** (issue #791). Streams the
-/// ordered progress chunks a running workflow publishes via
+/// Ephemeral, best-effort **live-output side channel**. Streams the ordered progress chunks a
+/// running workflow publishes via
 /// [`WorkflowContext::publish_progress`](autumn_harvest::context::WorkflowContext::publish_progress)
-/// over Postgres LISTEN/NOTIFY, with sub-second delivery and no DB connection
-/// held between chunks.
+/// over Postgres LISTEN/NOTIFY, with sub-second delivery and no DB connection held between chunks.
 ///
 /// **Auth**: this route inherits the management API's configured auth middleware
-/// (`HarvestPlugin::api_with_auth`). It is deliberately **NOT** admin-gated
-/// (issue #791 AC5: an app's end-users stream their own workflows). With no
-/// middleware configured, the route is open. Embedders exposing streams to
-/// untrusted end-users should configure `api_with_auth` or front it with their
+/// (`HarvestPlugin::api_with_auth`). It is deliberately **NOT** admin-gated (an app's end-users
+/// stream their own workflows). With no middleware configured, the route is open. Embedders
+/// exposing streams to untrusted end-users should configure `api_with_auth` or front it with their
 /// own auth.
 ///
 /// SSE wire format:
@@ -173,17 +168,16 @@ impl ShardRecheck {
 /// data: <chunk JSON>   (compact, single-line)
 ///
 /// ```
-/// An activity of the run can send live chunks too (issue #2268). Each one is
+/// An activity of the run can send live chunks too. Each one is
 /// an `event: activity` frame with no `id:`. Its data holds the attempt, the
 /// index in the attempt and the chunk. See `docs/streaming-progress.md`.
 ///
-/// A final `event: end` frame is emitted when the execution reaches a terminal
-/// state, and the stream then closes. `event: error` is sent if the LISTEN
-/// connection drops. It is also sent if the run leaves the request's shard
-/// fence after a rebalance cutover (issue #1803). That frame carries
-/// `{"error":"outside_shard_fence","retry":true}`. The client then reconnects,
-/// and the reconnect is authorized against the live shard. Keepalive `: ping`
-/// comments (axum `KeepAlive`) keep proxies from idling the connection.
+/// A final `event: end` frame is emitted when the execution reaches a terminal state, and the
+/// stream then closes. `event: error` is sent if the LISTEN connection drops. It is also sent if
+/// the run leaves the request's shard fence after a rebalance cutover. That frame carries
+/// `{"error":"outside_shard_fence","retry":true}`. The client then reconnects, and the reconnect is
+/// authorized against the live shard. Keepalive `: ping` comments (axum `KeepAlive`) keep proxies
+/// from idling the connection.
 ///
 /// **Progress chunks are EPHEMERAL**: never recorded in `harvest_events`, never
 /// replayed, and there is **no backfill** on (re)connect. A subscriber that
@@ -223,13 +217,11 @@ pub(super) async fn stream_workflow_progress(
         Err(e) => return e.into_response(),
     };
 
-    // Resolve the LISTEN/NOTIFY database URL for this execution's current
-    // residence, not its id's origin shard (issue #1317). The existence
-    // check below reads `execution.shard_id`. This LISTEN connection must
-    // open against that same database, or a rebalanced execution's chunks
-    // are silently missed. Resolved without a row in hand (the ordering
-    // just below deliberately listens before that check runs). So this
-    // walks the forwarding pointer itself rather than reading a column.
+    // Resolve the LISTEN/NOTIFY database URL for this execution's current residence, not its id's
+    // origin shard. The existence check below reads `execution.shard_id`. This LISTEN connection
+    // must open against that same database, or a rebalanced execution's chunks are silently missed.
+    // Resolved without a row in hand (the ordering just below deliberately listens before that
+    // check runs). So this walks the forwarding pointer itself rather than reading a column.
     //
     // No LISTEN/NOTIFY URL configured is a *server* misconfiguration, not a
     // client error: return 503 (retriable once configured), matching the handler
@@ -298,10 +290,9 @@ pub(super) async fn stream_workflow_progress(
         let _ = tx.try_send(Ok(Event::default().event("end").data(end_data)));
     } else {
         let api_clone = api_state.clone();
-        // The producer runs under the request's shard fence (issue #1803).
-        // A fenced miss ends the stream with an `error` frame, so the
-        // client reconnects and the reconnect is authorized against the
-        // live shard. See `FencedCheckout`.
+        // The producer runs under the request's shard fence. A fenced miss ends the stream with an
+        // `error` frame, so the client reconnects and the reconnect is authorized against the live
+        // shard. See `FencedCheckout`.
         let fence = ::autumn_harvest::shard_fence::current();
         tokio::spawn(::autumn_harvest::shard_fence::scoped(fence, async move {
             // Emit a progress chunk without blocking. Return `false` when the
@@ -326,24 +317,18 @@ pub(super) async fn stream_workflow_progress(
             let mut listener_shard = shard;
             let mut recheck = ShardRecheck::new(keepalive);
             loop {
-                // Shard-residence rebind (issue #1317 review, P2 follow-up).
-                // Unlike the events stream above, this loop had no rebind
-                // and no fallback. `ChannelClosed` just ends the stream.
-                // The terminal-state poll below only detects the workflow
-                // finishing, not new chunks published elsewhere. A
-                // migration mid-stream would silently and permanently
-                // stop chunk delivery until the workflow finished on its
-                // new shard. Re-resolving here catches that within one
-                // keepalive instead.
+                // Shard-residence rebind. `ChannelClosed` alone just ends the stream, and the
+                // terminal-state poll below only detects the workflow finishing, not new chunks
+                // published elsewhere. Without a rebind, a migration mid-stream would silently and
+                // permanently stop chunk delivery until the workflow finished on its new shard.
+                // Re-resolving here catches that within one keepalive.
                 //
-                // The loop re-resolves at most once per keepalive, not
-                // before every wait. An activity sends a chunk per model
-                // token (issue #2268), and each resolve costs a pool
-                // checkout and a query. After a move, the old channel is
-                // silent, so the wait times out and the next pass resolves.
+                // The loop re-resolves at most once per keepalive, not before every wait. An
+                // activity sends a chunk per model token, and each resolve costs a pool checkout
+                // and a query. After a move, the old channel is silent, so the wait times out and
+                // the next pass resolves.
                 //
-                // A fenced miss ends the stream (issue #1803). The run moved
-                // to a shard the policy never saw.
+                // A fenced miss ends the stream. The run moved to a shard the policy never saw.
                 let current_shard = if recheck.due() {
                     match stream_live_shard(&api_clone, exec_id).await {
                         FencedCheckout::Ready(shard) => Some(shard),
@@ -378,9 +363,9 @@ pub(super) async fn stream_workflow_progress(
                         if tx.is_closed() {
                             break;
                         }
-                        // Periodic terminal-state poll: there is no terminal
-                        // chunk, so this bounds close latency to one keepalive.
-                        // A run that left the fence ends the stream (issue #1803).
+                        // Periodic terminal-state poll: there is no terminal chunk, so this bounds
+                        // close latency to one keepalive. A run that left the fence ends the
+                        // stream.
                         let reason = match progress_stream_end_reason(&api_clone, exec_id).await {
                             ProgressPoll::End(reason) => reason,
                             ProgressPoll::Wait => continue,
@@ -410,8 +395,8 @@ pub(super) async fn stream_workflow_progress(
                         break;
                     }
                     Ok(ProgressWaitOutcome::ChannelClosed) => {
-                        // LISTEN connection dropped; end with an error frame
-                        // rather than hanging (mirrors #597 watch robustness).
+                        // LISTEN connection dropped; end with an error frame rather than hanging
+                        // (mirrors watch robustness).
                         let err_data =
                             serde_json::json!({ "error": "listen_connection_closed" }).to_string();
                         let _ = tx

@@ -21,8 +21,6 @@ use axum::extract::Path;
 use axum::{Extension, Json};
 use serde::Serialize;
 
-// ── DAG retry-from-failed-node (issue #366) ─────────────────────────────────
-
 /// Body returned when a DAG-retry node request fails validation (`400`).
 #[derive(Debug, Serialize)]
 struct DagRetryNodeErrorResponse {
@@ -43,9 +41,8 @@ struct DagRetryConflictResponse {
     remediation: String,
 }
 
-/// Operator-facing message for a retry of a run that already compensated
-/// (issue #780). Shared by the HTTP `409` body and the Vantage UI flash so the
-/// two surfaces cannot drift.
+/// Operator-facing message for a retry of a run that already compensated. Shared by the HTTP `409`
+/// body and the Vantage UI flash so the two surfaces cannot drift.
 const DAG_RETRY_COMPENSATED_RUN_MESSAGE: &str = "this run already executed its compensation unwind, so its succeeded nodes' side effects \
      were rolled back; retrying would resume on rolled-back state — start a fresh DAG run instead";
 
@@ -55,10 +52,9 @@ fn dag_retry_resolve_error_response(
     use crate::dag_retry::DagRetryResolveError as E;
     use axum::response::IntoResponse as _;
 
-    // Issue #780: a run that already unwound its compensations is a state
-    // conflict, not a malformed node request. Its carried-over side effects
-    // were rolled back. So it is the one resolver rejection that maps to
-    // `409`, like the COMPLETED/RUNNING state conflicts.
+    // A run that already unwound its compensations is a state conflict, not a malformed node
+    // request. Its carried-over side effects were rolled back. So it is the one resolver rejection
+    // that maps to `409`, like the COMPLETED/RUNNING state conflicts.
     if matches!(error, E::CompensatedRun) {
         return (
             axum::http::StatusCode::CONFLICT,
@@ -117,8 +113,7 @@ fn dag_retry_resolve_error_response(
     (axum::http::StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
-/// Map a #148 reset-validity rejection to the DAG-retry `409 Conflict` with a
-/// remediation hint (issue #366's reset-validity boundary check).
+/// Map a reset-validity rejection to the DAG-retry `409 Conflict` with a remediation hint.
 fn dag_retry_invalid_point_response(invalid: &ResetInvalidPoint) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
@@ -176,10 +171,9 @@ pub(super) fn dag_retry_reset_error_response(
 
 /// A DAG-retry failure, shared by the HTTP handler and the Vantage UI.
 ///
-/// The handler maps it back to the exact #366 response bodies through
-/// [`into_http_response`]. The UI renders [`human_message`] as an operator
-/// flash. The mutation flow lives once in [`retry_dag_run_inner`], and both
-/// surfaces call it.
+/// The handler maps it back to the exact response bodies through [`into_http_response`]. The UI
+/// renders [`human_message`] as an operator flash. The mutation flow lives once in
+/// [`retry_dag_run_inner`], and both surfaces call it.
 ///
 /// [`into_http_response`]: DagRetryFailure::into_http_response
 /// [`human_message`]: DagRetryFailure::human_message
@@ -251,8 +245,8 @@ impl DagRetryFailure {
         }
     }
 
-    /// Map back to the exact #366 HTTP response bodies (preserving the shipped
-    /// wire contract byte-for-byte).
+    /// Map back to the exact HTTP response bodies (preserving the shipped wire contract
+    /// byte-for-byte).
     fn into_http_response(self) -> axum::response::Response {
         use axum::response::IntoResponse as _;
         match self {
@@ -382,11 +376,11 @@ pub async fn retry_dag_run_inner(
         )));
     }
 
-    // Source-state gating (issue #366):
-    //  - Succeeded (COMPLETED) -> 409, use a fresh run.
-    //  - Running / Suspended   -> 409, cancel first (matches #148 contract).
-    //  - Terminated            -> 409, already superseded by a prior reset.
-    //  - Failed/Cancelled/TimedOut -> accepted.
+    // Source-state gating:
+    // - Succeeded (COMPLETED) -> 409, use a fresh run.
+    // - Running / Suspended -> 409, cancel first (matches contract).
+    // - Terminated -> 409, already superseded by a prior reset.
+    // - Failed/Cancelled/TimedOut -> accepted.
     match execution.state.as_str() {
         "FAILED" | "CANCELLED" | "TIMED_OUT" => {}
         "COMPLETED" => {
@@ -407,26 +401,26 @@ pub async fn retry_dag_run_inner(
         }
     }
 
-    // Refuse a source run whose payloads were PII-erased (issue #495).
+    // Refuse a source run whose payloads were PII-erased.
     //
     // Two independent reasons, either sufficient:
     //
-    //  1. The issue #780 compensated-run guard goes BLIND. Erasure tombstones
+    //  1. The compensated-run guard goes BLIND. Erasure tombstones
     //     every payload field, so `ActivityScheduled.input` is
     //     `{"_harvest_erased": true}` and the compensation envelope is gone
     //     (signal 2). Signal 1 normally still holds. The marker's *name* is not
     //     a payload field, and the positional "dispatch after the marker" check
     //     needs no payload. But a DAG that unwound at a drained signal frontier
-    //     (issue #801) recorded no marker at all. There BOTH signals are blind,
+    //     recorded no marker at all. There BOTH signals are blind,
     //     and an already-rolled-back run looks retryable. Nothing downstream
     //     can recover this, because erasure is irreversible.
     //  2. Independent of compensation, the retry itself would produce garbage.
-    //     The #148 fork carries over the upstream events, and their `output`
+    //     The fork carries over the upstream events, and their `output`
     //     fields are now tombstones. A re-executing node with an `input_from`
-    //     binding (issue #702) gets `{"_harvest_erased": true}` as its input.
+    //     binding gets `{"_harvest_erased": true}` as its input.
     //
-    // O(1) row check, matching the issue #612 terminal-query precedent: erasure
-    // always tombstones the execution row's own `input` column first.
+    // O(1) row check, matching the terminal-query precedent: erasure always tombstones the
+    // execution row's own `input` column first.
     if erase::execution_input_is_erased(&execution.input) {
         return Err(DagRetryFailure::StateConflict(
             "DAG run's payloads were erased (issue #495), so whether it already compensated \
@@ -438,40 +432,32 @@ pub async fn retry_dag_run_inner(
 
     // Walk the recorded history and resolve the node request to a reset point.
     //
-    // NOTE (v1 limitation, issue #366): this resolves the cut and node sets from
-    // the *currently registered* `dag.definition`. The #148 fork keeps the
-    // source run's pinned `assigned_build_id` (reset.rs). Worker build-id
-    // routing (Phase 3.7) is opt-in. With it on and a topology change across
-    // an incompatible deploy, the fork can replay a different definition than
-    // the one that picked the cut. v1 does not gate on build compatibility;
-    // see docs/runbooks/dag-retry-from-failed-node.md.
-    // Load INFLATED + codec-decoded history: `resolve_retry_plan`'s
-    // compensated-run guard (issue #780) reads `ActivityScheduled.input` to
-    // recognise a compensation envelope, and `input` is a payload-bearing field.
-    // Plain `store::load_history` hands the resolver an
-    // `_harvest_offload_envelope` reference (issue #524) or a codec envelope
-    // (issue #608), not the real value. That hides the envelope signal. It
-    // fails open: an already-rolled-back run can be retried onto rolled-back
-    // state. The resolver cannot compensate for this itself: an
-    // offloaded input is indistinguishable from a large ordinary forward input
-    // (see `dag_retry::tests::
+    // Limitation: this resolves the cut and node sets from the *currently registered*
+    // `dag.definition`. The fork keeps the source run's pinned `assigned_build_id` (reset.rs).
+    // Worker build-id routing is opt-in. With it on and a topology change across an incompatible
+    // deploy, the fork can replay a different definition than the one that picked the cut. The
+    // retry does not gate on build compatibility. See docs/runbooks/dag-retry-from-failed-node.md.
+    //
+    // Load INFLATED + codec-decoded history. `resolve_retry_plan`'s compensated-run guard reads
+    // `ActivityScheduled.input` to recognise a compensation envelope, and `input` is a
+    // payload-bearing field. Plain `store::load_history` hands the resolver an
+    // `_harvest_offload_envelope` reference or a codec envelope, not the real value. That hides the
+    // envelope signal. It fails open: an already-rolled-back run can be retried onto rolled-back
+    // state. The resolver cannot compensate for this itself: an offloaded input is
+    // indistinguishable from a large ordinary forward input (see `dag_retry::tests::
     // an_offloaded_compensation_envelope_is_invisible_and_must_be_inflated_by_the_caller`).
     //
-    // With no `PayloadStore` registered the inflate pass is a pure in-memory
-    // codec decode, so the default deployment costs no blob fetch. Only
-    // oversized payloads do, and this is a low-frequency operator endpoint.
-    // The runtime's real codecs, not the identity default of `load_history`,
-    // let the guard see envelopes on a codec-encrypting deployment. There the
-    // endpoint once failed closed with `UnknownPayloadCodec`. No payload
-    // reaches the caller, because the plan carries only node names and an
-    // event id.
+    // With no `PayloadStore` registered the inflate pass is a pure in-memory codec decode, so the
+    // default deployment costs no blob fetch. Only oversized payloads do, and this is a
+    // low-frequency operator endpoint. The runtime's real codecs, not the identity default of
+    // `load_history`, let the guard see envelopes on a codec-encrypting deployment. No payload
+    // reaches the caller, because the plan carries only node names and an event id.
     //
-    // This is not `store::load_history_inflated`. That fetches every blob in
-    // sequence while it holds the connection that loaded the rows. A slow
-    // payload store, or a few concurrent retries over large histories, then
-    // pins pool slots and stalls unrelated API and worker work. So this loads
-    // raw rows, releases the pool slot and inflates in memory. It reacquires
-    // for the preview and reset below, as the awaitables endpoint does.
+    // This is not `store::load_history_inflated`. That fetches every blob in sequence while it
+    // holds the connection that loaded the rows. A slow payload store, or a few concurrent retries
+    // over large histories, then pins pool slots and stalls unrelated API and worker work. So this
+    // loads raw rows, releases the pool slot and inflates in memory. It reacquires for the preview
+    // and reset below, as the awaitables endpoint does.
     let codecs = api_state.payload_codecs();
     let offloader = runtime.registry.payload_offloader();
     let raw = store::load_history_undecoded(&mut conn, exec_id)
@@ -479,9 +465,9 @@ pub async fn retry_dag_run_inner(
         .map_err(|e| DagRetryFailure::Other(map_error(e)))?;
     drop(conn);
 
-    // Fails closed on any inflate or decode error. The issue #780
-    // compensated-run guard reads `ActivityScheduled.input`. Raw history hides
-    // a compensation envelope, so an already-rolled-back run could be retried.
+    // Fails closed on any inflate or decode error. The compensated-run guard reads
+    // `ActivityScheduled.input`. Raw history hides a compensation envelope, so an
+    // already-rolled-back run could be retried.
     let events = inflate_and_decode_events(&raw.events, &codecs, offloader)
         .await
         .map_err(|e| DagRetryFailure::Other(map_error(e)))?;
@@ -493,14 +479,13 @@ pub async fn retry_dag_run_inner(
         .await
         .map_err(DagRetryFailure::Other)?;
 
-    // Compose the reset request: the reason carries the DAG-retry annotation so
-    // the audit trail (#158) and the WorkflowResetFork event read cleanly.
+    // Compose the reset request: the reason carries the DAG-retry annotation so the audit trail and
+    // the WorkflowResetFork event read cleanly.
     //
-    // The pre-flight erasure guard above ran on an unlocked read. The
-    // connection was then dropped for blob inflation, so `erase-payloads` can
-    // commit before this transaction opens. The fork rechecks erasure under its
-    // own row lock (issue #1999). So the fork never acts on an issue #780
-    // guard decision whose evidence an erasure destroyed.
+    // The pre-flight erasure guard above ran on an unlocked read. The connection was then dropped
+    // for blob inflation, so `erase-payloads` can commit before this transaction opens. The fork
+    // rechecks erasure under its own row lock. So the fork never acts on a guard decision whose
+    // evidence an erasure destroyed.
     let augmented_reason = format!(
         "{} | dag_retry: nodes=[{}]",
         reason.trim(),
@@ -532,7 +517,6 @@ pub async fn retry_dag_run_inner(
         };
     }
 
-    // Commit the fork via the existing #148 reset internals.
     let registry = Some(runtime.registry().as_ref());
     let exec_id_str = exec_id.to_string();
     match reset_workflow_execution(&mut conn, exec_id, reset_request, registry).await {

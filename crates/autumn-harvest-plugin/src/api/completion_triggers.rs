@@ -23,21 +23,18 @@ pub struct CreateCompletionTriggerRequest {
     pub target_workflow_name: String,
     pub input_mapping: Option<InputMapping>,
     pub queue_name: Option<String>,
-    /// Optional output guard (issue #810), carried as raw JSON and decoded
-    /// explicitly by the handler (`decode_trigger_condition`). As a
-    /// `TriggerCondition`, an unknown operator would reach axum's `Json`
-    /// extractor. That rejects data-shape errors with a **422** and a
-    /// plain-text body. The handler-level decode gives the documented `400`
-    /// JSON error for unknown operators, over-cap trees and malformed paths.
-    /// `None` = unconditional (legacy behavior).
+    /// Optional output guard, carried as raw JSON and decoded explicitly by the handler
+    /// (`decode_trigger_condition`). As a `TriggerCondition`, an unknown operator would reach
+    /// axum's `Json` extractor. That rejects data-shape errors with a **422** and a plain-text
+    /// body. The handler-level decode gives the documented `400` JSON error for unknown operators,
+    /// over-cap trees and malformed paths. `None` = unconditional (legacy behavior).
     #[serde(default)]
     pub condition: Option<serde_json::Value>,
 }
 
-/// Decode + validate the raw `condition` JSON from a
-/// [`CreateCompletionTriggerRequest`] (issue #810). `Ok(None)` = no guard;
-/// `Err` carries the human-readable reason (unknown operator, over-cap tree,
-/// malformed path) the handler maps to a `400` JSON error.
+/// Decode + validate the raw `condition` JSON from a [`CreateCompletionTriggerRequest`]. `Ok(None)`
+/// = no guard; `Err` carries the human-readable reason (unknown operator, over-cap tree, malformed
+/// path) the handler maps to a `400` JSON error.
 pub(super) fn decode_trigger_condition(
     raw: Option<serde_json::Value>,
 ) -> Result<Option<TriggerCondition>, String> {
@@ -106,10 +103,9 @@ pub(super) async fn create_completion_trigger(
         .unwrap_or_else(|| vec![TerminalState::Completed]);
     let mapping = request.input_mapping.unwrap_or(InputMapping::Passthrough);
 
-    // Output-guard decode + boundedness validation (issue #810): reject at
-    // registration with a 400 JSON error, never silently drop. Decoding
-    // happens here (not in the Json extractor) so an unknown operator gets
-    // the documented 400 rather than axum's 422 plain-text rejection.
+    // Output-guard decode + boundedness validation: reject at registration with a 400 JSON error,
+    // never silently drop. Decoding happens here (not in the Json extractor) so an unknown operator
+    // gets the documented 400 rather than axum's 422 plain-text rejection.
     let condition = decode_trigger_condition(request.condition).map_err(|message| {
         AutumnError::bad_request_msg(format!("invalid trigger condition: {message}"))
     })?;
@@ -137,7 +133,7 @@ pub(super) async fn create_completion_trigger(
 
     let pool = api_state.storage_pool().map_err(map_error)?;
 
-    // Fetch pre-existing trigger definitions from all shards to restore on failure (P2)
+    // Read the existing trigger definitions from every shard, so a failure can restore them.
     let mut original_states = std::collections::HashMap::new();
     for (shard, shard_pool) in pool.iter_shards() {
         let mut conn = acquire_conn(shard_pool).await?;

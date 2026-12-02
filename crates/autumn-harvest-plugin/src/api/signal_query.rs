@@ -63,18 +63,16 @@ pub async fn signal_workflow(
         query.idempotency_key.filter(|s| !s.is_empty())
     };
 
-    // A connector's `SignalsWithStart` binding derives its key into this same
-    // `(workflow_exec_id, idempotency_key)` scope on `harvest_signals`. So a
-    // caller must not be able to claim one (issue #944 review).
+    // A connector's `SignalsWithStart` binding derives its key into this same `(workflow_exec_id,
+    // idempotency_key)` scope on `harvest_signals`. So a caller must not be able to claim one.
     if let Some(key) = idempotency_key.as_deref()
         && let Some(resp) = reject_reserved_idempotency_key(key)
     {
         return resp;
     }
 
-    // Issue #1985: apply the promise settlement rules before the keyed dedupe
-    // probe below. A mismatched key can match an unrelated row. The probe then
-    // reports success, and the promise stays unsettled.
+    // Apply the promise settlement rules before the keyed dedupe probe below. A mismatched key can
+    // match an unrelated row. The probe then reports success, and the promise stays unsettled.
     let idempotency_key = match autumn_harvest::durable_promise::settlement_idempotency_key(
         &signal_name,
         &payload,
@@ -114,15 +112,13 @@ pub async fn signal_workflow(
     };
     let exec_id_str = exec_id.to_string();
 
-    // Issue #843: a signal names the LOGICAL run, so it is routed to the live
-    // attempt of the workflow-level retry chain (#523). Unrouted, a signal sent
-    // after attempt 1 sealed `FAILED` went to the sealed predecessor and was
-    // lost while the retry ran on. Without a retry policy this resolves to
+    // A signal names the LOGICAL run, so it is routed to the live attempt of the workflow-level
+    // retry chain. Unrouted, a signal sent after attempt 1 sealed `FAILED` would reach the sealed
+    // predecessor and be lost while the retry ran on. Without a retry policy this resolves to
     // `exec_id` and is a no-op.
     //
-    // Issue #1596 review: a retry successor can itself have been rebalanced
-    // off `shard` after being minted. Residence is re-resolved at this hop
-    // too, rather than trusting `conn` to already own the whole chain.
+    // A retry successor can itself have been rebalanced off `shard` after being minted. Residence
+    // is re-resolved at this hop too, rather than trusting `conn` to already own the whole chain.
     let pool = match api_state.storage_pool() {
         Ok(pool) => pool,
         Err(e) => return map_error(e).into_response(),
@@ -160,25 +156,21 @@ pub async fn signal_workflow(
     // queued for. Equal to `exec_id` unless the retry chain has advanced.
     let target = ExecutionId::from_uuid(execution.id);
 
-    // Issues #521 / #610: committed keyed-replay short-circuit. A keyed retry
-    // whose `(exec_id, idempotency_key)` row already landed returns the dedup
-    // no-op (202, `signal_delivered: false`). It returns before the #610 schema
-    // gate and the #252 payload cap below. Either may have changed since the
-    // original delivery. A 400 for an accepted signal would break the #521
-    // exactly-once contract, also for a retry after the run went terminal. A
-    // known duplicate needs neither the runtime nor validation. So this also
-    // works in the startup window before `install(runtime)`. The authoritative
-    // dedup stays in the insert-time `ON CONFLICT` of `send_signal_idempotent`.
-    // This read-only probe is a fast path for committed rows. A concurrent
-    // first-delivery race, where neither request sees a row, still goes to
-    // validation and the `ON CONFLICT` insert. With no key, a delivery is
-    // fully validated before enqueue.
+    // Committed keyed-replay short-circuit. A keyed retry whose `(exec_id, idempotency_key)` row
+    // already landed returns the dedup no-op (202, `signal_delivered: false`). It returns before
+    // the schema gate and the payload cap below. Either may have changed since the original
+    // delivery. A 400 for an accepted signal would break the exactly-once contract, also for a
+    // retry after the run went terminal. A known duplicate needs neither the runtime nor
+    // validation. So this also works in the startup window before `install(runtime)`. The
+    // authoritative dedup stays in the insert-time `ON CONFLICT` of `send_signal_idempotent`. This
+    // read-only probe is a fast path for committed rows. A concurrent first-delivery race, where
+    // neither request sees a row, still goes to validation and the `ON CONFLICT` insert. With no
+    // key, a delivery is fully validated before enqueue.
     if let Some(key) = idempotency_key.as_deref() {
-        // Issue #1596 follow-up review, comment 4052389744: `target` can
-        // live on a different shard than `conn`. `conn` is still resolved
-        // for the ORIGINAL `exec_id`, and the retry chain can hop shards
-        // mid-walk. Bind to `target`'s own shard before probing it, rather
-        // than reading whatever row happens to be on `conn`'s database.
+        // `target` can live on a different shard than `conn`. `conn` is still resolved for the
+        // ORIGINAL `exec_id`, and the retry chain can hop shards mid-walk. Bind to `target`'s own
+        // shard before probing it, rather than reading whatever row happens to be on `conn`'s
+        // database.
         let exists = {
             let mut bound = match autumn_harvest::shard_rebalance::bind_to_shard(
                 &mut conn,
@@ -195,9 +187,9 @@ pub async fn signal_workflow(
         };
         match exists {
             Ok(true) => {
-                // Same success audit + response the normal on-conflict path
-                // writes when `send_signal_idempotent` returns `Ok(false)`.
-                // Issue #843: audit the routed attempt the key landed on.
+                // Same success audit + response the normal on-conflict path writes when
+                // `send_signal_idempotent` returns `Ok(false)`. Audit the routed attempt the key
+                // landed on.
                 let target_id_str = target.to_string();
                 let ar = NewAuditRecord {
                     actor: &actor,
@@ -247,25 +239,23 @@ pub async fn signal_workflow(
         }
     }
 
-    // Fail closed if the runtime is not installed yet, rather than silently
-    // skipping the schema/cap checks below. `install_storage_pool` runs before
-    // `install(runtime)` during plugin startup, with a real `.await` between
-    // them (the admission-gate load). So a request can arrive with a working
-    // storage pool while `runtime()` still errors. In that window, a payload
-    // could reach a durable signal row unvalidated (#610) and uncapped (#252).
-    // `admit_update` and `update_with_start_workflow` have the same rule.
+    // Fail closed if the runtime is not installed yet, rather than silently skipping the schema/cap
+    // checks below. `install_storage_pool` runs before `install(runtime)` during plugin startup,
+    // with a real `.await` between them (the admission-gate load). So a request can arrive with a
+    // working storage pool while `runtime()` still errors. In that window, a payload could reach a
+    // durable signal row unvalidated and uncapped. `admit_update` and `update_with_start_workflow`
+    // have the same rule.
     let runtime = match api_state.runtime() {
         Ok(r) => r,
         Err(e) => return map_error(e).into_response(),
     };
 
-    // issue #610: structural schema validation of the signal payload against
-    // the signal handler's published `arg_schema` (if any). Resolved by
-    // (execution.workflow_name, signal_name) and run before enqueue so a
-    // malformed payload is rejected at the edge with a field-level 400. A
-    // signal with no published schema validates Ok (today's behavior).
+    // Structural schema validation of the signal payload against the signal handler's published
+    // `arg_schema` (if any). Resolved by (execution.workflow_name, signal_name) and run before
+    // enqueue so a malformed payload is rejected at the edge with a field-level 400. A signal with
+    // no published schema validates Ok.
     //
-    // Issue #252: enforce signal payload cap before inserting the signal row.
+    // Enforce signal payload cap before inserting the signal row.
     if let Some(handler) = runtime
         .registry
         .signal_handlers
@@ -279,15 +269,13 @@ pub async fn signal_workflow(
         return e.into_response();
     }
 
-    // Signal payload is intentionally not stored in the audit record (no PII).
-    // The #610 schema check validated against `target`, so the delivery takes
-    // it directly. A second chain walk costs one row load per hop on the
-    // busiest mutating route. A re-drive inside still re-resolves from
+    // Signal payload is intentionally not stored in the audit record (no PII). The schema check
+    // validated against `target`, so the delivery takes it directly. A second chain walk costs one
+    // row load per hop on the busiest mutating route. A re-drive inside still re-resolves from
     // `exec_id`.
     //
-    // Bound to `target_shard`, not `conn` directly (issue #1596 follow-up
-    // review, comment 4052389744). Same reason as the idempotency-key probe
-    // above: `target` can have moved off `conn`'s own shard.
+    // Bound to `target_shard`, not `conn` directly. Same reason as the idempotency-key probe above:
+    // `target` can have moved off `conn`'s own shard.
     let signal_result = {
         let mut bound = match autumn_harvest::shard_rebalance::bind_to_shard(
             &mut conn,
@@ -333,7 +321,7 @@ pub async fn signal_workflow(
             return map_error(e).into_response();
         }
     };
-    // Issue #843: audit the routed attempt the signal was queued for.
+    // Audit the routed attempt the signal was queued for.
     let delivered_to_str = delivered_to.to_string();
     let ar = NewAuditRecord {
         actor: &actor,
@@ -381,21 +369,19 @@ async fn hydrate_ctx_for_query(
 
 /// How a query is served.
 enum QueryTarget {
-    /// The entity state projection answered (issue #2259), in the given
-    /// read time. No replay ran.
+    /// The entity state projection answered, in the given read time. No replay ran.
     Projected(Value, Duration),
     /// The replayed context of the run. Boxed, because a context is large.
     Replay(Box<WorkflowContext>),
 }
 
-/// Answer `query_name` from the entity state projection when `project` is
-/// set and the projection row of the run can answer it (issue #2259).
-/// Otherwise hydrate the run for a replayed query.
+/// Answer `query_name` from the entity state projection when `project` is set and the projection
+/// row of the run can answer it. Otherwise hydrate the run for a replayed query.
 ///
 /// The projection read comes after the live-attempt walk and the erasure
 /// check, so it answers for the same run as a replay would.
-// The body was the query hydrate, near the line limit, before the projection
-// read. Splitting it would move the resolved connection across helpers.
+// The body holds the query hydrate and the projection read. Splitting it would move the resolved
+// connection across helpers.
 #[allow(clippy::too_many_lines)]
 async fn hydrate_or_project(
     api_state: &HarvestApiState,
@@ -406,13 +392,12 @@ async fn hydrate_or_project(
     let runtime = api_state.runtime().map_err(map_error)?;
     let pool = api_state.storage_pool().map_err(map_error)?;
     let (mut conn, shard) = db_conn_for_execution_with_shard(api_state, exec_id).await?;
-    // Issue #843: a query addresses the LOGICAL run, so follow the
-    // workflow-level retry chain (#523/#842) to the live attempt.
+    // A query addresses the LOGICAL run, so follow the workflow-level retry chain to the live
+    // attempt.
     //
-    // A retry successor is minted on the predecessor's shard. Nothing stops
-    // it from being rebalanced away afterwards (issue #1596 review).
-    // `resolve_live_attempt` re-resolves residence at each hop, rather than
-    // trusting `conn` to already own the whole chain.
+    // A retry successor is minted on the predecessor's shard. Nothing stops it from being
+    // rebalanced away afterwards. `resolve_live_attempt` re-resolves residence at each hop, rather
+    // than trusting `conn` to already own the whole chain.
     let (execution, target_shard) = autumn_harvest::execution::resolve_live_attempt(
         &mut conn,
         pool.sharded_pool(),
@@ -422,9 +407,8 @@ async fn hydrate_or_project(
     .await
     .map_err(map_error)?;
     let target = ExecutionId::from_uuid(execution.id);
-    // Bind to `target`'s own shard (issue #1596 follow-up review, comment
-    // 4052389744). A retry successor found mid-walk can itself have moved
-    // off `shard`. `conn` does not move there on its own.
+    // Bind to `target`'s own shard. A retry successor found mid-walk can itself have moved off
+    // `shard`. `conn` does not move there on its own.
     let mut bound = autumn_harvest::shard_rebalance::bind_to_shard(
         &mut conn,
         pool.sharded_pool(),
@@ -434,23 +418,18 @@ async fn hydrate_or_project(
     .await
     .map_err(map_error)?;
 
-    // A terminal execution is queryable for post-mortem inspection (issue
-    // #612). Replay drives the workflow function, and the query reads its
-    // reconstructed state. A run that returned gives its final state. A run
-    // the engine sealed while parked mid-command gives its partial state at
-    // the terminal point (TIMED_OUT / CONTINUED_AS_NEW / mid-await
-    // CANCELLED/FAILED). See the classify_terminal_query call below.
-    // Running/suspended executions keep the pre-#612 behaviour byte-for-byte:
-    // the drive stops at the first genuine suspension and the query reads the
-    // current partial state.
+    // A terminal execution is queryable for post-mortem inspection. Replay drives the workflow
+    // function, and the query reads its reconstructed state. A run that returned gives its final
+    // state. A run the engine sealed while parked mid-command gives its partial state at the
+    // terminal point (TIMED_OUT / CONTINUED_AS_NEW / mid-await CANCELLED/FAILED). See the
+    // classify_terminal_query call below. For a running or suspended execution, the drive stops at
+    // the first genuine suspension and the query reads the current partial state.
     let terminal = is_terminal_state(&execution.state);
 
-    // A PII-erased terminal execution (issue #495) replays structurally but over
-    // `{"_harvest_erased": true}` payloads, which would compute a misleading
-    // answer. `erase_workflow_payloads` always tombstones the row's own `input`
-    // column. So this O(1) check is authoritative and avoids a history scan on
-    // every terminal query (#612). It takes precedence over the terminal-seal
-    // check below.
+    // A PII-erased terminal execution replays structurally but over `{"_harvest_erased": true}`
+    // payloads, which would compute a misleading answer. `erase_workflow_payloads` always
+    // tombstones the row's own `input` column. So this O(1) check is authoritative and avoids a
+    // history scan on every terminal query. It takes precedence over the terminal-seal check below.
     if terminal && erase::execution_input_is_erased(&execution.input) {
         return Err(map_error(HarvestError::HistoryUnavailable {
             exec_id: target,
@@ -458,9 +437,8 @@ async fn hydrate_or_project(
         }));
     }
 
-    // Issue #2259: an entity query on a running run reads the projection row
-    // of this run. It replays nothing. A terminal run keeps the replay path
-    // and its checks (issue #612).
+    // An entity query on a running run reads the projection row of this run. It replays nothing. A
+    // terminal run keeps the replay path and its checks.
     if project && !terminal {
         let read_start = Instant::now();
         if let Some(answer) = autumn_harvest::entity_state::answer_query(
@@ -491,30 +469,25 @@ async fn hydrate_or_project(
             .await
             .map_err(map_error)?;
 
-    // Drop the DB connection before driving user code (issue #1596
-    // review, comment_id 4056047329). This prevents holding a pool slot
-    // during replay, which would starve other management and worker DB
-    // operations for the entire replay duration.
+    // Drop the DB connection before driving user code. This prevents holding a pool slot during
+    // replay, which would starve other management and worker DB operations for the entire replay
+    // duration.
     //
-    // `drop(bound)` alone is not enough. `ResidentConn::Held` is the
-    // overwhelmingly common case, per `bind_to_shard`'s own doc comment.
-    // It holds only a `&mut` borrow of `conn`, so dropping it ends the
-    // borrow without releasing `conn`'s own pool checkout. Even the
-    // `Fresh` sibling variant leaves `conn` itself untouched: it owns a
-    // SEPARATE checkout on the target shard. So `conn`'s original
-    // checkout stays held regardless of which variant this resolved to.
-    // Ending `bound`'s borrow first, then dropping `conn` explicitly,
-    // releases both pool slots before the replay below runs.
+    // `drop(bound)` alone is not enough. `ResidentConn::Held` is the overwhelmingly common case,
+    // per `bind_to_shard`'s own doc comment. It holds only a `&mut` borrow of `conn`, so dropping
+    // it ends the borrow without releasing `conn`'s own pool checkout. Even the `Fresh` sibling
+    // variant leaves `conn` itself untouched: it owns a SEPARATE checkout on the target shard. So
+    // `conn`'s original checkout stays held regardless of which variant this resolved to. Ending
+    // `bound`'s borrow first, then dropping `conn` explicitly, releases both pool slots before the
+    // replay below runs.
     drop(bound);
     drop(conn);
 
-    // Whether the recorded history reached a terminal seal (issue #612). A run
-    // the engine seals while its function is parked mid-command (TIMED_OUT,
-    // CONTINUED_AS_NEW, mid-await CANCELLED/FAILED) replays to a suspension, not
-    // Poll::Ready. But its history does carry the terminal lifecycle event. So
-    // this tells a sealed run (serve the partial state) from a truncated one
-    // (pruned or released, 410). It runs before the history moves into the
-    // context below.
+    // Whether the recorded history reached a terminal seal. A run the engine seals while its
+    // function is parked mid-command (TIMED_OUT, CONTINUED_AS_NEW, mid-await CANCELLED/FAILED)
+    // replays to a suspension, not Poll::Ready. But its history does carry the terminal lifecycle
+    // event. So this tells a sealed run (serve the partial state) from a truncated one (pruned or
+    // released, 410). It runs before the history moves into the context below.
     let sealed = terminal && history_reached_terminal_seal(&history.events);
 
     let ctx = WorkflowContext::for_replay_with_state_and_history_policy(
@@ -523,30 +496,26 @@ async fn hydrate_or_project(
         runtime.registry.shared_state(),
         runtime.registry.history_policy(),
     )
-    // Issue #772: thread the execution row's execution_timeout /
-    // deadline_at into the query replay context. A workflow with an
-    // execution_timeout records a `__harvest_deadline_probe` side-effect on
-    // each call to `should_continue_as_new()`. Without the budget here,
-    // `ctx.deadline()` is None. The deadline branch then returns before its
-    // tolerant clock read, and the recorded probe stays unconsumed. That
-    // diverges the next replayed command, or makes the terminal drift check
+    // Thread the execution row's execution_timeout / deadline_at into the query replay context. A
+    // workflow with an execution_timeout records a `__harvest_deadline_probe` side-effect on each
+    // call to `should_continue_as_new()`. Without the budget here, `ctx.deadline()` is None. The
+    // deadline branch then returns before its tolerant clock read, and the recorded probe stays
+    // unconsumed. That diverges the next replayed command, or makes the terminal drift check
     // (`has_unconsumed_history` below) return a spurious 410.
     .with_execution_timeout(execution.execution_timeout)
     .with_deadline(execution.deadline_at)
-    // Issue #698: thread the execution row's parent id so a query replayed on a
-    // child run reports the spawning parent via `ctx.info().parent_execution_id`.
-    // Like execution_timeout/deadline_at above, the column lives on the
-    // execution row and not in history. So the parent comes from the row too.
+    // Thread the execution row's parent id so a query replayed on a child run reports the spawning
+    // parent via `ctx.info().parent_execution_id`. Like execution_timeout/deadline_at above, the
+    // column lives on the execution row and not in history. So the parent comes from the row too.
     .with_parent_execution_id(execution.parent_id.map(ExecutionId::from_uuid))
-    // Issue #2082: the query replays the body, so it needs the row's start source.
+    // The query replays the body, so it needs the row's start source.
     .with_start_provenance(autumn_harvest::types::StartProvenance::from_row(
         execution.start_source.as_deref(),
         execution.continued_from_exec_id,
     ))
-    // Issue #698: thread the workflow type name and the business `workflow_id`
-    // from the execution row. A replayed query then reports the real
-    // `ctx.info().workflow_type` / `ctx.info().workflow_id`. Both live on the
-    // row and not in history. Without them, a query handler or a workflow that
+    // Thread the workflow type name and the business `workflow_id` from the execution row. A
+    // replayed query then reports the real `ctx.info().workflow_type` / `ctx.info().workflow_id`.
+    // Both live on the row and not in history. Without them, a query handler or a workflow that
     // branched on them during the drive sees "".
     .with_workflow_name(execution.workflow_name.clone())
     .with_workflow_id(execution.workflow_id.clone());
@@ -563,12 +532,11 @@ async fn hydrate_or_project(
         ctx.register_declarative_query_handler(h);
     }
 
-    // Drive the workflow future in replay, bounded by `query_timeout`. The
-    // shared driver stops at either `Poll::Ready` (full history drained), a
-    // genuine workflow-command suspension, or the deadline. Recorded events
-    // resolve through pre-sent oneshot channels, so the history replays
-    // synchronously. This is read-only and writes nothing (issue #612 AC4).
-    // The replayed handler gets the plaintext input (issue #1979).
+    // Drive the workflow future in replay, bounded by `query_timeout`. The shared driver stops at
+    // either `Poll::Ready` (full history drained), a genuine workflow-command suspension, or the
+    // deadline. Recorded events resolve through pre-sent oneshot channels, so the history replays
+    // synchronously. This is read-only and writes nothing. The replayed handler gets the plaintext
+    // input.
     let input = api_state
         .payload_codecs()
         .decode_column(&execution.input)
@@ -577,12 +545,11 @@ async fn hydrate_or_project(
         drive_query_replay_async(&ctx, workflow.handler, input, api_state.query_timeout()).await;
 
     if terminal {
-        // Drift guard (PR #986 follow-up). The handler can settle to a servable
-        // state while recorded non-lifecycle history stays unmatched. Then the
-        // workflow code changed since the run, and the state is misleading.
-        // `has_non_lifecycle_unconsumed` excludes trailing terminal-lifecycle
-        // events. So a faithful replay of a completed or sealed run still
-        // reports false and serves. Computed after the drive moves the cursor.
+        // Drift guard. The handler can settle to a servable state while recorded non-lifecycle
+        // history stays unmatched. Then the workflow code changed since the run, and the state is
+        // misleading. `has_non_lifecycle_unconsumed` excludes trailing terminal-lifecycle events.
+        // So a faithful replay of a completed or sealed run still reports false and serves.
+        // Computed after the drive moves the cursor.
         let has_unconsumed_history = ctx.history_has_unconsumed_events();
         match classify_terminal_query(outcome, sealed, has_unconsumed_history) {
             // A full drive to Poll::Ready, or a run sealed while parked
@@ -607,13 +574,12 @@ async fn hydrate_or_project(
             }
         }
     } else {
-        // Running or suspended: serve the state the drive reconstructed, as
-        // before #612. The drive stops at the first suspension or the deadline.
+        // Running or suspended: serve the state the drive reconstructed. The drive stops at the
+        // first suspension or the deadline.
         //
-        // Issue #782: the shared driver catches a workflow-handler panic in
-        // any state, such as a code-changed in-flight run. The reconstructed
-        // context is then untrustworthy. So return `QueryHandlerPanicked`
-        // (503), not torn state with a 200. The terminal path does the same
+        // The shared driver catches a workflow-handler panic in any state, such as a code-changed
+        // in-flight run. The reconstructed context is then untrustworthy. So return
+        // `QueryHandlerPanicked` (503), not torn state with a 200. The terminal path does the same
         // through `classify_terminal_query`.
         if matches!(outcome, QueryReplayOutcome::Panicked) {
             return Err(map_error(HarvestError::QueryHandlerPanicked(format!(
@@ -654,7 +620,7 @@ pub(super) async fn query_workflow(
     harvest_result.map_err(map_error).map(Json)
 }
 
-/// Record a query that the entity state projection answered (issue #2259).
+/// Record a query that the entity state projection answered.
 ///
 /// `read` is the time of the projection read, which takes the place of the
 /// handler time of a replayed query. The projection answers only the fixed
@@ -682,7 +648,7 @@ pub(super) struct QueryWorkflowResponse {
     pub(super) result: Value,
 }
 
-/// `POST /workflows/{id}/query/{query_name}` — query with typed args (issue #234).
+/// `POST /workflows/{id}/query/{query_name}` — query with typed args.
 ///
 /// The request body is optional. Clients may omit the body entirely or send
 /// `Content-Type: application/json` with an empty body; both default `args`
@@ -727,7 +693,7 @@ pub(super) async fn query_workflow_post(
         .map(|result| Json(QueryWorkflowResponse { result }))
 }
 
-/// `GET /workflows/{id}/queries` — list registered query handler names (issue #234).
+/// `GET /workflows/{id}/queries` — list registered query handler names.
 ///
 /// Returns the names the workflow has registered via `register_query` /
 /// `register_query_handler`, which the Vantage UI uses to populate the
@@ -743,7 +709,7 @@ pub(super) async fn list_workflow_queries(
     Ok(Json(names))
 }
 
-/// Response body for `GET /workflows/types/{workflow_name}/handlers` (issue #346).
+/// Response body for `GET /workflows/types/{workflow_name}/handlers`.
 #[derive(Serialize)]
 pub(super) struct WorkflowTypeHandlers {
     workflow: String,

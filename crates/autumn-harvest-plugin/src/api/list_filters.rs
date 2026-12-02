@@ -19,8 +19,8 @@ pub const KNOWN_WORKFLOW_STATES: &[&str] = &[
     "TIMED_OUT",
     "CONTINUED_AS_NEW",
     "TERMINATED",
-    // Issue #964. `GET /workflows` returns both, so both must be filterable.
-    // Otherwise an operator sees a state in a listing but cannot filter on it.
+    // `GET /workflows` returns both, so both must be filterable. Otherwise an operator sees a state
+    // in a listing but cannot filter on it.
     "MIGRATING",
     "MIGRATED",
 ];
@@ -35,7 +35,7 @@ pub(super) const MAX_EXTERNAL_HANDOFF_LIMIT: i64 = 500;
 pub(super) const DEFAULT_HISTORY_BATCH_EXPORT_LIMIT: usize = 100;
 pub(super) const MAX_HISTORY_BATCH_EXPORT_LIMIT: usize = 1_000;
 
-/// Sort direction for `GET /workflows` (issue #498).
+/// Sort direction for `GET /workflows`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WorkflowSortOrder {
     #[default]
@@ -43,7 +43,7 @@ pub enum WorkflowSortOrder {
     Asc,
 }
 
-/// Numeric comparison operator for a search-attribute predicate (issue #506).
+/// Numeric comparison operator for a search-attribute predicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmpOp {
     Gt,
@@ -52,18 +52,17 @@ pub enum CmpOp {
     Lte,
 }
 
-/// A typed comparison/set predicate over a single top-level search-attribute key
-/// (issue #506). Parsed from a `search_attr_filter=key:op:value` query param.
+/// A typed comparison/set predicate over a single top-level search-attribute key. Parsed from a
+/// `search_attr_filter=key:op:value` query param.
 #[derive(Debug, Clone)]
 pub enum SearchAttrPredicate {
     /// `key:eq:value` — typed equality (numeric/bool/string coercion).
     Eq { key: String, value: JsonText },
     /// `key:ne:value` — key present and typed value differs.
     Ne { key: String, value: JsonText },
-    /// `key:{gt,gte,lt,lte}:value` — numeric comparison. `value` is the
-    /// validated, trimmed numeric *text*, not an f64. SQL binds it and casts
-    /// it `::numeric`. So the comparison stays exact for integers beyond the
-    /// 2^53 mantissa of f64 (issue #506).
+    /// `key:{gt,gte,lt,lte}:value` — numeric comparison. `value` is the validated, trimmed numeric
+    /// *text*, not an f64. SQL binds it and casts it `::numeric`. So the comparison stays exact for
+    /// integers beyond the 2^53 mantissa of f64.
     Cmp {
         key: String,
         op: CmpOp,
@@ -75,23 +74,22 @@ pub enum SearchAttrPredicate {
     Exists { key: String },
 }
 
-/// Decoded keyset cursor for `GET /workflows` (issue #498).
+/// Decoded keyset cursor for `GET /workflows`.
 #[derive(Debug, Clone)]
 pub struct WorkflowListCursor {
     pub(crate) created_at: jiff::Timestamp,
     pub(crate) exec_id: uuid::Uuid,
 }
 
-/// Response envelope returned when any pagination param is present (issue #498).
+/// Response envelope returned when any pagination param is present.
 #[derive(Debug, Serialize)]
 pub struct WorkflowListPage {
     pub workflows: Vec<StalledWorkflowRow>,
     pub next_cursor: Option<String>,
-    /// Cross-shard completeness of this page (issue #756). Additive: always
-    /// present on the paginated object shape, `complete` on the happy path.
+    /// Cross-shard completeness of this page. Additive: always present on the paginated object
+    /// shape, `complete` on the happy path.
     pub status: FanoutStatus,
-    /// Shards that could not be queried, named with a reason (issue #756).
-    /// Empty on the happy path.
+    /// Shards that could not be queried, named with a reason. Empty on the happy path.
     pub unavailable_shards: Vec<UnavailableShard>,
 }
 
@@ -104,12 +102,10 @@ pub struct WorkflowFilters {
     pub(crate) states: Vec<String>,
     pub(crate) workflow_name: Option<String>,
     pub(crate) search_attrs: Vec<Value>,
-    /// Typed comparison/set predicates over search attributes (issue #506).
-    /// Combined with `AND` against each other and against the legacy
-    /// `search_attrs` containment predicates above.
+    /// Typed comparison/set predicates over search attributes. Combined with `AND` against each
+    /// other and against the legacy `search_attrs` containment predicates above.
     pub(crate) search_attr_predicates: Vec<SearchAttrPredicate>,
-    /// Parsed `filter` expressions (issue #1982). Each one joins the query
-    /// with `AND`.
+    /// Parsed `filter` expressions. Each one joins the query with `AND`.
     pub(crate) filter: Vec<crate::visibility_query::Expr>,
     pub(crate) started_after: Option<jiff::Timestamp>,
     pub(crate) started_before: Option<jiff::Timestamp>,
@@ -118,41 +114,37 @@ pub struct WorkflowFilters {
     pub(crate) owner: Option<String>,
     pub(crate) severity: Option<String>,
     pub(crate) failure_cause: Option<String>,
-    /// Only return executions with no event progress for this many minutes (issue #486).
+    /// Only return executions with no event progress for this many minutes.
     pub(crate) no_progress_minutes: Option<i64>,
     /// When true, include executions whose sole pending work is a future-dated
     /// durable timer (correctly sleeping). Default false = exclude sleepers.
     pub(crate) include_sleeping: bool,
-    /// When true, return only executions whose soft SLA has been breached (#487).
+    /// When true, return only executions whose soft SLA has been breached.
     pub(crate) sla_breached: bool,
-    /// When true, return only RUNNING executions currently blocked on replay
-    /// non-determinism (issue #603).
+    /// When true, return only RUNNING executions currently blocked on replay non-determinism.
     pub(crate) nd_blocked: bool,
-    /// When true, return only executions currently under an active legal hold
-    /// (issue #747).
+    /// When true, return only executions currently under an active legal hold.
     pub(crate) legal_hold: bool,
-    /// Only return executions with the given `start_source` provenance (issue #740).
-    /// A validated bounded `snake_case` string (a known `StartSource` variant or
-    /// the literal `"unknown"`, which matches NULL / pre-upgrade rows via `IS NULL`).
+    /// Only return executions with the given `start_source` provenance. A validated bounded
+    /// `snake_case` string (a known `StartSource` variant or the literal `"unknown"`, which matches
+    /// NULL / pre-upgrade rows via `IS NULL`).
     pub(crate) start_source: Option<String>,
-    /// Only return executions with at least this many recorded events (issue #493).
-    /// General-purpose: composes freely with `state=`/`order=`/pagination and
-    /// sorts in the caller's chosen order. Distinct from `history_bloat_min_events`
-    /// below (issue #704). The two must never share a query-parameter name.
-    /// Otherwise `state=COMPLETED&min_history_events=N`, or pagination, would
-    /// silently return the wrong results.
+    /// Only return executions with at least this many recorded events. General-purpose: composes
+    /// freely with `state=`/`order=`/pagination and sorts in the caller's chosen order. Distinct
+    /// from `history_bloat_min_events` below. The two must never share a query-parameter name.
+    /// Otherwise `state=COMPLETED&min_history_events=N`, or pagination, would silently return the
+    /// wrong results.
     pub(crate) min_history_events: Option<u64>,
-    /// Early-warning discovery for workflow history bloat (issue #704, AC1).
-    /// A dedicated, non-composable path returns only live executions with at
-    /// least this many recorded events, largest history first. It is SEPARATE
-    /// from `min_history_events` above. Its doc comment tells why.
+    /// Early-warning discovery for workflow history bloat. A dedicated, non-composable path returns
+    /// only live executions with at least this many recorded events, largest history first. It is
+    /// SEPARATE from `min_history_events` above. Its doc comment tells why.
     pub(crate) history_bloat_min_events: Option<u64>,
-    /// Sort direction (issue #498). Default: `Desc`.
+    /// Sort direction. Default: `Desc`.
     pub(crate) order: WorkflowSortOrder,
-    /// Keyset cursor decoded from the `cursor` query param (issue #498).
+    /// Keyset cursor decoded from the `cursor` query param.
     pub(crate) cursor: Option<WorkflowListCursor>,
-    /// True when any pagination param (`cursor`, `page_size`, `order`) is
-    /// present; drives the opt-in response envelope (issue #498).
+    /// True when any pagination param (`cursor`, `page_size`, `order`) is present; drives the
+    /// opt-in response envelope.
     pub(crate) paginated: bool,
 }
 
@@ -192,7 +184,7 @@ pub(super) struct HistoryBatchExportResponse {
     pub(super) shard_coverage: ExternalHandoffShardCoverage,
 }
 
-/// Parsed `GET /admin/history/export-sample` query (issue #798).
+/// Parsed `GET /admin/history/export-sample` query.
 #[derive(Debug, Clone)]
 pub(super) struct HistorySampleExportQuery {
     pub(super) payload_policy: HistoryPayloadPolicy,
@@ -213,7 +205,7 @@ pub(super) struct HistorySampleExportResponse {
     pub(super) payload_policy: HistoryPayloadPolicy,
     pub(super) filters: HistorySampleExportFiltersResponse,
     /// The portable coverage record written verbatim into the bundle as
-    /// `harvest-sample-manifest.json` (issue #798, AC2).
+    /// `harvest-sample-manifest.json`.
     pub(super) manifest: autumn_harvest::replay_sample::SampleManifest,
     pub(super) exports: Vec<HistoryExportDocument>,
     pub(super) failures: Vec<HistoryExportFailure>,
@@ -258,10 +250,9 @@ pub(super) struct HistoryExportCandidate {
     pub(super) id: uuid::Uuid,
     #[diesel(sql_type = diesel::sql_types::Text)]
     pub(super) workflow_name: String,
-    // Issue #698: the business `workflow_id`, carried into the batch export
-    // document so `harvest-replay` / `replay_from_json` reports the real
-    // `ctx.info().workflow_id` (parity with the single-execution export). The
-    // column lives in no `WorkflowEvent`.
+    // The business `workflow_id`, carried into the batch export document so `harvest-replay` /
+    // `replay_from_json` reports the real `ctx.info().workflow_id` (parity with the
+    // single-execution export). The column lives in no `WorkflowEvent`.
     #[diesel(sql_type = diesel::sql_types::Text)]
     pub(super) workflow_id: String,
     #[diesel(sql_type = diesel::sql_types::Int4)]
@@ -271,51 +262,46 @@ pub(super) struct HistoryExportCandidate {
     #[diesel(sql_type = diesel::sql_types::Timestamptz)]
     #[diesel(deserialize_as = autumn_harvest::time::sql::SqlTimestamp)]
     pub(super) last_history_event_at: jiff::Timestamp,
-    // Issue #772: the per-execution replay deadline budget. The batch export
-    // carries it, so `harvest-replay` / `replay_from_json` threads the
-    // continue-as-new deadline, as the single-execution export does.
+    // The per-execution replay deadline budget. The batch export carries it, so `harvest-replay` /
+    // `replay_from_json` threads the continue-as-new deadline, as the single-execution export does.
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Interval>)]
     #[diesel(deserialize_as = autumn_harvest::time::sql::NullablePgDuration)]
     pub(super) execution_timeout: Option<jiff::SignedDuration>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>)]
     #[diesel(deserialize_as = autumn_harvest::time::sql::NullableTimestamp)]
     pub(super) deadline_at: Option<jiff::Timestamp>,
-    // Issue #698: the spawning parent's execution id. The batch export carries
-    // it, so `harvest-replay` / `replay_from_json` gives the replayed
-    // `WorkflowContext` its spawner, as the single-execution export does.
-    // `parent_id` lives in no `WorkflowEvent`.
+    // The spawning parent's execution id. The batch export carries it, so `harvest-replay` /
+    // `replay_from_json` gives the replayed `WorkflowContext` its spawner, as the single-execution
+    // export does. `parent_id` lives in no `WorkflowEvent`.
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
     pub(super) parent_id: Option<uuid::Uuid>,
-    // Issue #798: the per-execution `context_headers`, carried into the export
-    // document so a header-branching workflow replays against the SAME ambient
-    // headers the live run saw. Headers live in no `WorkflowEvent`. Without
-    // this, a replayed run sees an empty map. A workflow that branches on
-    // `ctx.header(..)`, or puts one in an activity input, then reports a FALSE
-    // divergence. Parity with the single-execution export and the DB canary.
+    // The per-execution `context_headers`, carried into the export document so a header-branching
+    // workflow replays against the SAME ambient headers the live run saw. Headers live in no
+    // `WorkflowEvent`. Without this, a replayed run sees an empty map. A workflow that branches on
+    // `ctx.header(..)`, or puts one in an activity input, then reports a FALSE divergence. Parity
+    // with the single-execution export and the DB canary.
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Jsonb>)]
     pub(super) context_headers: Option<serde_json::Value>,
-    // Issue #798: the execution's task queue. The export document carries it,
-    // so a workflow that branches on `ctx.queue_name()` replays on its real
-    // queue. The live worker sets it from the claimed task row, so it lives in
-    // no `WorkflowEvent`, as with `context_headers` above.
+    // The execution's task queue. The export document carries it, so a workflow that branches on
+    // `ctx.queue_name()` replays on its real queue. The live worker sets it from the claimed task
+    // row, so it lives in no `WorkflowEvent`, as with `context_headers` above.
     #[diesel(sql_type = diesel::sql_types::Text)]
     pub(super) queue_name: String,
-    // Issue #2082: the run's start source and predecessor, carried into the
-    // export document so a replay takes the same branch as the live run.
+    // The run's start source and predecessor, carried into the export document so a replay takes
+    // the same branch as the live run.
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
     pub(super) start_source: Option<String>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
     pub(super) continued_from_exec_id: Option<uuid::Uuid>,
 }
 
-/// One in-flight execution selected by the stratified sample query (issue #798).
+/// One in-flight execution selected by the stratified sample query.
 ///
-/// Deliberately *not* the batch-export candidate. The sample query omits the
-/// `harvest_events` join of `HISTORY_EXPORT_CANDIDATES_SQL`. That join computes
-/// `last_history_event_at`, a per-execution `MAX()` over the whole event log.
-/// Without it, the sample stays cheap on a large in-flight fleet. It carries
-/// `started_at`, the stratification key, and `in_flight_total`. That is the
-/// per-shard population of this workflow type, for AC2 coverage.
+/// Deliberately *not* the batch-export candidate. The sample query omits the `harvest_events` join
+/// of `HISTORY_EXPORT_CANDIDATES_SQL`. That join computes `last_history_event_at`, a per-execution
+/// `MAX` over the whole event log. Without it, the sample stays cheap on a large in-flight fleet.
+/// It carries `started_at`, the stratification key, and `in_flight_total`. That is the per-shard
+/// population of this workflow type, for the coverage report.
 #[derive(Debug, Clone, diesel::QueryableByName)]
 pub(super) struct HistorySampleCandidate {
     #[diesel(sql_type = diesel::sql_types::Uuid)]
@@ -339,36 +325,33 @@ pub(super) struct HistorySampleCandidate {
     pub(super) deadline_at: Option<jiff::Timestamp>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
     pub(super) parent_id: Option<uuid::Uuid>,
-    // Issue #798: the per-execution `context_headers`, carried into the export
-    // document so a header-branching workflow replays against the SAME ambient
-    // headers the live run saw. Headers live in no `WorkflowEvent`. Without
-    // this, a replayed run sees an empty map. A workflow that branches on
-    // `ctx.header(..)`, or puts one in an activity input, then reports a FALSE
-    // divergence. Parity with the single-execution export and the DB canary.
+    // The per-execution `context_headers`, carried into the export document so a header-branching
+    // workflow replays against the SAME ambient headers the live run saw. Headers live in no
+    // `WorkflowEvent`. Without this, a replayed run sees an empty map. A workflow that branches on
+    // `ctx.header(..)`, or puts one in an activity input, then reports a FALSE divergence. Parity
+    // with the single-execution export and the DB canary.
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Jsonb>)]
     pub(super) context_headers: Option<serde_json::Value>,
-    // Issue #798: the execution's task queue. As with `context_headers`, it
-    // lives in no `WorkflowEvent`. Without it, a workflow that branches on
-    // `ctx.queue_name()` replays under "", and the gate reports a FALSE
-    // divergence.
+    // The execution's task queue. As with `context_headers`, it lives in no `WorkflowEvent`.
+    // Without it, a workflow that branches on `ctx.queue_name()` replays under "", and the gate
+    // reports a FALSE divergence.
     #[diesel(sql_type = diesel::sql_types::Text)]
     pub(super) queue_name: String,
-    // Issue #2082: the run's start source and predecessor, carried into the
-    // export document so a replay takes the same branch as the live run.
+    // The run's start source and predecessor, carried into the export document so a replay takes
+    // the same branch as the live run.
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
     pub(super) start_source: Option<String>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Uuid>)]
     pub(super) continued_from_exec_id: Option<uuid::Uuid>,
-    /// `COUNT(*) OVER (PARTITION BY workflow_name)` — the in-flight population
-    /// of this workflow type **on this shard**. Summed across shards to give
-    /// the AC2 coverage denominator.
+    /// `COUNT(*) OVER (PARTITION BY workflow_name)` — the in-flight population of this workflow
+    /// type **on this shard**. Summed across shards to give the coverage denominator.
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     pub(super) in_flight_total: i64,
 }
 
 impl HistorySampleCandidate {
-    /// Reuse the whole batch-export pipeline (payload policy, #608 decoding,
-    /// `max_bytes`, failure reporting) rather than forking it.
+    /// Reuse the whole batch-export pipeline (payload policy, decoding, `max_bytes`, failure
+    /// reporting) rather than forking it.
     ///
     /// `last_history_event_at` is only a sort and filter key in the batch
     /// export. The export document never carries it. So `started_at` fills it
@@ -384,11 +367,11 @@ impl HistorySampleCandidate {
             execution_timeout: self.execution_timeout,
             deadline_at: self.deadline_at,
             parent_id: self.parent_id,
-            // Issue #798: the ambient headers the live run saw. Without these a
-            // header-branching workflow replays against an empty map and the
-            // gate reports a divergence the candidate build did not cause.
+            // The ambient headers the live run saw. Without these a header-branching workflow
+            // replays against an empty map and the gate reports a divergence the candidate build
+            // did not cause.
             context_headers: self.context_headers,
-            // Issue #798: likewise the queue the live run was claimed on.
+            // Likewise the queue the live run was claimed on.
             queue_name: self.queue_name,
             start_source: self.start_source,
             continued_from_exec_id: self.continued_from_exec_id,
@@ -420,7 +403,7 @@ impl HistoryBatchExportWork {
     /// Deliberately records *both* signals, because they answer different
     /// questions and only one of them is load-bearing for the replay gate:
     /// - `unavailable_shards` — "this shard is unhealthy", which flips the
-    ///   response `status` to `partial`. The #798 gate honours that only under
+    ///   response `status` to `partial`. The gate honours that only under
     ///   the opt-in `require_complete_coverage`.
     /// - `failures` — "the bundle is missing a row it was meant to hold". The
     ///   manifest shows it as `export_failures > 0`, and the gate blocks on it
@@ -496,16 +479,13 @@ pub struct WorkflowChildrenCursor {
 pub struct WorkflowChildrenResponse {
     pub(crate) items: Vec<WorkflowChildResponse>,
     pub(crate) next_cursor: Option<String>,
-    /// Cross-shard completeness of this page (issue #756 contract, extended to
-    /// this endpoint by issue #956).
+    /// Cross-shard completeness of this page.
     ///
-    /// `GET /workflows/{id}/children` has always fanned out across every shard.
-    /// The traversal follows `parent_id` across the whole fleet, so a child can
-    /// live anywhere. But it propagated a pool error with `?`, so one
-    /// unreachable shard turned the whole call into a `500`. Cross-shard
-    /// children make that failure routine. So the endpoint now degrades. It
-    /// returns the children it could see and names the shards it could not,
-    /// like `GET /workflows/{id}/tree` and the other #756 endpoints.
+    /// `GET /workflows/{id}/children` fans out across every shard. The traversal follows
+    /// `parent_id` across the whole fleet, so a child can live anywhere. One unreachable shard must
+    /// not turn the whole call into a `500`. So the endpoint degrades. It returns the children it
+    /// could see and names the shards it could not, like `GET /workflows/{id}/tree` and the other
+    /// fan-out endpoints.
     ///
     /// Additive: always present, `complete` on the happy path.
     pub(crate) status: FanoutStatus,

@@ -36,8 +36,6 @@ use diesel::{ExpressionMethods, OptionalExtension, QueryDsl};
 use diesel_async::RunQueryDsl;
 use serde_json::Value;
 
-// ── SignalWithStart (issue #244) ──────────────────────────────────────────────
-
 #[allow(clippy::too_many_lines)]
 pub async fn signal_with_start_workflow(
     Extension(api_state): Extension<HarvestApiState>,
@@ -133,10 +131,10 @@ pub async fn signal_with_start_workflow(
         .into_response();
     }
 
-    // A connector's `SignalsWithStart` binding derives its key into this same
-    // `(workflow_exec_id, idempotency_key)` scope on `harvest_signals`. So a caller
-    // must not be able to claim one (issue #944 review). This check sits before the
-    // committed-replay probe below, which is the first thing that consumes the key.
+    // A connector's `SignalsWithStart` binding derives its key into this same `(workflow_exec_id,
+    // idempotency_key)` scope on `harvest_signals`. So a caller must not be able to claim one. This
+    // check sits before the committed-replay probe below, which is the first thing that consumes
+    // the key.
     if !request.engine_derived_idempotency_key
         && let Some(key) = request.idempotency_key.as_deref()
         && let Some(resp) = reject_reserved_idempotency_key(key)
@@ -177,10 +175,9 @@ pub async fn signal_with_start_workflow(
     let start_input = request.start_input.unwrap_or(Value::Null);
     let signal_payload = request.signal_payload.unwrap_or(Value::Null);
 
-    // Issue #1985: apply the promise settlement rules before the replay probe
-    // below. A mismatched key can match an unrelated row and report a false
-    // replay. A promise belongs to one run, but the probe looks across runs.
-    // So a promise signal skips the probe, as the engine does.
+    // Apply the promise settlement rules before the replay probe below. A mismatched key can match
+    // an unrelated row and report a false replay. A promise belongs to one run, but the probe looks
+    // across runs. So a promise signal skips the probe, as the engine does.
     if let Err(e) = autumn_harvest::durable_promise::settlement_idempotency_key(
         &request.signal_name,
         &signal_payload,
@@ -192,19 +189,16 @@ pub async fn signal_with_start_workflow(
         .signal_name
         .starts_with(autumn_harvest::durable_promise::PROMISE_SIGNAL_PREFIX);
 
-    // INVARIANT (this PR): keyed committed-replay short-circuit. A retry of an
-    // already-committed keyed signal-with-start must replay to its documented
-    // `200 signal_delivered: false` no-op BEFORE any fresh-start-only validation.
-    // That validation is the #610 signal-payload schema gate immediately below, the
-    // #252 cap, and the #373 start_input schema inside the core primitive. Otherwise
-    // a schema/cap tightened between the original delivery and the retry would
-    // wrongly reject a retry that creates no new work. Keyed-only. A miss falls
-    // through to the untouched authoritative in-lock path
-    // (`signal_with_start_workflow_execution_with_metrics`). That path reserves the
-    // exactly-once signal row and remains the source of truth for the
-    // concurrent-first-delivery race. This probe is an additive fast path for
-    // COMMITTED replays only, never a replacement. Mirrors #808 (plain start) and
-    // #1092 (plain signal route).
+    // INVARIANT: keyed committed-replay short-circuit. A retry of an already-committed keyed
+    // signal-with-start must replay to its documented `200 signal_delivered: false` no-op BEFORE
+    // any fresh-start-only validation. That validation is the signal-payload schema gate
+    // immediately below, the payload cap, and the start_input schema inside the core primitive.
+    // Otherwise a schema/cap tightened between the original delivery and the retry would wrongly
+    // reject a retry that creates no new work. Keyed-only. A miss falls through to the untouched
+    // authoritative in-lock path (`signal_with_start_workflow_execution_with_metrics`). That path
+    // reserves the exactly-once signal row and remains the source of truth for the
+    // concurrent-first-delivery race. This probe is an additive fast path for COMMITTED replays
+    // only, never a replacement. Mirrors the plain start and the plain signal route.
     if !promise_signal
         && let Some(key) = request.idempotency_key.as_deref()
         && let Some(resp) = probe_committed_sws_replay(
@@ -222,13 +216,11 @@ pub async fn signal_with_start_workflow(
         return resp;
     }
 
-    // This check is fresh-start-only, like every check below (issue #1353).
-    // It runs AFTER the committed-replay probe above. `start_workflow`
-    // orders its own check the same way, for the same reason. A keyed
-    // signal-with-start that (pre-#1353) committed under an empty
-    // workflow_id can still be retried. Such a retry must replay its `200`
-    // no-op, not a `400`. A `400` here would contradict the retry's own
-    // prior success.
+    // This check is fresh-start-only, like every check below. It runs AFTER the committed-replay
+    // probe above. `start_workflow` orders its own check the same way, for the same reason. A keyed
+    // signal-with-start that (pre-) committed under an empty workflow_id can still be retried. Such
+    // a retry must replay its `200` no-op, not a `400`. A `400` here would contradict the retry's
+    // own prior success.
     if let Err(resp) = reject_empty_workflow_id(Some(workflow_id.as_str())) {
         if let Ok(pool) = api_state.storage_pool()
             && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
@@ -251,11 +243,10 @@ pub async fn signal_with_start_workflow(
         return resp;
     }
 
-    // issue #610: structural schema validation of the signal payload against
-    // the signal handler's published `arg_schema` (if any). Runs before any
-    // durable start/attach so a malformed signal is rejected at the edge with a
-    // field-level 400. A signal with no published schema validates Ok (today's
-    // behavior, unchanged). Scoped by (workflow_name, signal_name).
+    // Structural schema validation of the signal payload against the signal handler's published
+    // `arg_schema` (if any). Runs before any durable start/attach so a malformed signal is rejected
+    // at the edge with a field-level 400. A signal with no published schema validates Ok. Scoped by
+    // (workflow_name, signal_name).
     if let Some(handler) = runtime
         .registry
         .signal_handlers
@@ -266,18 +257,16 @@ pub async fn signal_with_start_workflow(
         return schema_validation_response("signal payload validation failed", violations);
     }
 
-    // Debounce admission is owned by POST /workflows/{name}/start. An atomic
-    // start+signal cannot be deferred through the trailing-edge gate. An up-front
-    // rejection would block legitimate *attach* calls to a live run. So the core
-    // primitive rejects only a **fresh start** under its lock, and an
-    // attach/idempotent signal-with-start still succeeds (issue #499).
+    // Debounce admission is owned by POST /workflows/{name}/start. An atomic start+signal cannot be
+    // deferred through the trailing-edge gate. An up-front rejection would block legitimate
+    // *attach* calls to a live run. So the core primitive rejects only a **fresh start** under its
+    // lock, and an attach/idempotent signal-with-start still succeeds.
     let reject_fresh_if_debounced =
         workflow_has_resolving_debounce(&runtime.registry, &workflow_name, &start_input);
 
-    // Issue #252: resolve cap values. signal_with_start_workflow_execution enforces
-    // both caps after idempotency dedupe. The start_input cap applies only on the
-    // fresh-start path. That avoids spurious 413s on attach requests, where
-    // start_input is never written.
+    // Resolve cap values. signal_with_start_workflow_execution enforces both caps after idempotency
+    // dedupe. The start_input cap applies only on the fresh-start path. That avoids spurious 413s
+    // on attach requests, where start_input is never written.
     let effective_wf_cap = runtime
         .registry
         .workflows
@@ -313,15 +302,15 @@ pub async fn signal_with_start_workflow(
         Err(e) => return map_error(e).into_response(),
     };
     // The 4th element records whether this is a pure attach (existing RUNNING/SUSPENDED +
-    // AllowDuplicate*). Used below to skip start_input schema validation on attach requests
-    // where start_input is never written (mirrors the payload-cap deferral from issue #252).
-    // The shard a fresh start would land on (issue #1317 review). A terminal,
-    // non-live prior found on any OTHER shard must not anchor `replace_execution`
-    // there. That call seals and inserts on `candidate_shard`'s own connection.
-    // A reconciled predecessor left on its former migration target would then
-    // place the new run there. A subsequent plain `start_workflow` for the same
-    // key routes straight to this shard. It finds nothing to stop it there, and
-    // admits a second live run for the same key on two shards.
+    // AllowDuplicate*). It skips start_input schema validation on an attach, where start_input is
+    // never written, as the payload cap does.
+    //
+    // `canonical_shard` is the shard a fresh start would land on. A terminal, non-live prior found
+    // on any OTHER shard must not anchor `replace_execution` there. That call seals and inserts on
+    // `candidate_shard`'s own connection. A reconciled predecessor left on its former migration
+    // target would then place the new run there. A subsequent plain `start_workflow` for the same
+    // key routes straight to this shard. It finds nothing to stop it there, and admits a second
+    // live run for the same key on two shards.
     let canonical_shard = runtime
         .router
         .pick_for_new_workflow(&workflow_name, &workflow_id);
@@ -336,14 +325,11 @@ pub async fn signal_with_start_workflow(
             .filter(harvest_workflow_executions::workflow_name.eq(&workflow_name))
             .filter(harvest_workflow_executions::workflow_id.eq(&workflow_id))
             .filter(harvest_workflow_executions::state.ne_all(["CONTINUED_AS_NEW", "TERMINATED"]))
-            // An observed-terminal `MIGRATED` seal no longer occupies this
-            // key (issue #1317). The widened active-uniqueness index
-            // already excludes it. Exclude it here too. Otherwise a sole
-            // reconciled seal on the origin shard reads as a live copy
-            // still elsewhere. This handler then refuses a request that
-            // would actually succeed as a fresh start. A live replacement
-            // row never carries this marker, so it still matches
-            // unaffected.
+            // An observed-terminal `MIGRATED` seal no longer occupies this key. The widened
+            // active-uniqueness index already excludes it. Exclude it here too. Otherwise a sole
+            // reconciled seal on the origin shard reads as a live copy still elsewhere. This
+            // handler then refuses a request that would actually succeed as a fresh start. A live
+            // replacement row never carries this marker, so it still matches unaffected.
             .filter(harvest_workflow_executions::migrated_run_terminal_at.is_null())
             .select((
                 harvest_workflow_executions::id,
@@ -363,14 +349,13 @@ pub async fn signal_with_start_workflow(
             }
         };
         if let Some((existing_uuid, existing_state)) = hit {
-            // A rebalanced SEAL is not the run (issue #964). It matches this
-            // query, because `MIGRATED` is neither CONTINUED_AS_NEW nor TERMINATED.
-            // Shards iterate in id order, so the seal on the origin shard is found
-            // before the live copy on the target. Selecting it sends the whole
-            // operation to a row that will never run again. The resolver sees a
-            // non-RUNNING prior and upgrades to `TerminateIfRunning`. The start path
-            // refuses a rebalanced prior, so the request 503s forever while the live
-            // run sits available on the next shard.
+            // A rebalanced SEAL is not the run. It matches this query, because `MIGRATED` is
+            // neither CONTINUED_AS_NEW nor TERMINATED. Shards iterate in id order, so the seal on
+            // the origin shard is found before the live copy on the target. Selecting it sends the
+            // whole operation to a row that will never run again. The resolver sees a non-RUNNING
+            // prior and upgrades to `TerminateIfRunning`. The start path refuses a rebalanced
+            // prior, so the request 503s forever while the live run sits available on the next
+            // shard.
             //
             // Keep scanning instead, remembering the seal only so a live copy
             // this node cannot see is refused rather than silently duplicated.
@@ -400,34 +385,26 @@ pub async fn signal_with_start_workflow(
                 found_shard = Some((candidate_shard, shard_conn, exec_id, will_attach));
                 break;
             }
-            // A dead, non-live prior (COMPLETED/FAILED/CANCELLED/TIMED_OUT).
-            // `replace_execution` seals and inserts on the same connection.
-            // So this can never anchor a fresh run on a shard other than the
-            // one it sits on (see the comment above the loop). Drop this
-            // connection and keep scanning (issue #1317 review). Holding it
-            // via a `canonical_dead`-style fallback would starve a later
-            // shard aliased to the same size-one pool. A live row found
-            // later still wins. The fallback below reacquires
-            // `canonical_shard` fresh.
+            // A dead, non-live prior (COMPLETED/FAILED/CANCELLED/TIMED_OUT). `replace_execution`
+            // seals and inserts on the same connection. So this can never anchor a fresh run on a
+            // shard other than the one it sits on (see the comment above the loop). Drop this
+            // connection and keep scanning. Holding it via a `canonical_dead`-style fallback would
+            // starve a later shard aliased to the same size-one pool. A live row found later still
+            // wins. The fallback below reacquires `canonical_shard` fresh.
             //
-            // `canonical_shard`, not this row's own shard. This applies
-            // even to a FAILED/CANCELLED/TIMED_OUT row that stays
-            // resettable through `reset.rs`'s `allow_terminal_source`
-            // (issue #1317 review, P1 follow-up and its own follow-up).
-            // Landing the fresh start on
-            // the dead row's shard instead was tried and reverted. A later
-            // plain `start_workflow` for the same key still routes to
-            // `canonical_shard` regardless, finds nothing there, and admits
-            // a second live run immediately. No reset is required, and
-            // this is the exact race the COMPLETED case below, and its
-            // own regression test, already close.
+            // `canonical_shard`, not this row's own shard. This applies even to a
+            // FAILED/CANCELLED/TIMED_OUT row that stays resettable through `reset.rs`'s
+            // `allow_terminal_source`. Landing the fresh start on the dead row's shard does not
+            // work. A later plain `start_workflow` for the same key still routes to
+            // `canonical_shard` regardless, finds nothing there, and admits a second live run
+            // immediately. No reset is required, and this is the exact race the COMPLETED case
+            // below, and its own test, already close.
             //
-            // A resettable row left off `canonical_shard` this way can
-            // still be revived by a later reset on its own shard. That
-            // produces a second live execution the far slower way. Closing
-            // it needs cross-shard coordination this codebase deliberately
-            // does not have (see `docs/sharding.md`'s residency caveats and
-            // issue #1313). Accepted as a known residual, not fixed here.
+            // A resettable row left off `canonical_shard` this way can still be revived by a later
+            // reset on its own shard. That produces a second live execution the far slower way.
+            // Closing it needs cross-shard coordination this codebase deliberately does not have
+            // (see the residency caveats of `docs/sharding.md`). Accepted as a known residual, not
+            // fixed here.
         }
     }
 
@@ -462,13 +439,11 @@ pub async fn signal_with_start_workflow(
         )
     };
 
-    // issue #377: check admission gates unconditionally.
-    // `will_attach = true` means the pre-scan observed an existing RUNNING
-    // execution. But that pre-scan is unlocked. The resolver can still start a
-    // fresh execution if the RUNNING run completes before the FOR UPDATE lock is
-    // taken. Always checking the gate closes that TOCTOU window. The cost is that it
-    // also blocks signals to existing runs during an incident (use POST
-    // /workflows/{id}/signal instead).
+    // Check admission gates unconditionally. `will_attach = true` means the pre-scan observed an
+    // existing RUNNING execution. But that pre-scan is unlocked. The resolver can still start a
+    // fresh execution if the RUNNING run completes before the FOR UPDATE lock is taken. Always
+    // checking the gate closes that TOCTOU window. The cost is that it also blocks signals to
+    // existing runs during an incident (use POST /workflows/{id}/signal instead).
     {
         let wf_owner = runtime
             .registry
@@ -517,18 +492,15 @@ pub async fn signal_with_start_workflow(
         }
     }
 
-    // issue #373: start_input schema validation (when the workflow has one) runs
-    // *inside* signal_with_start_workflow_execution_with_metrics. It runs under
-    // its FOR UPDATE lock, and only on a genuine fresh start, not here before the
-    // lock. The old unconditional pre-lock
-    // check closed a TOCTOU window. An unlocked pre-scan could observe a live
-    // execution that completes before the lock of the core resolver, which
-    // escalates to a fresh start. But the check cost a real bug. It rejected a
-    // signal to an already-running execution whenever the signal payload did
-    // not match the *start*-input schema of the workflow. Yet start_input is
-    // never written on an attach (issue #918). Passing `workflow_info` below
-    // lets the core primitive validate at the only point that is both
-    // race-free and semantically correct: inside the lock, only when `created`.
+    // Start_input schema validation (when the workflow has one) runs *inside*
+    // signal_with_start_workflow_execution_with_metrics. It runs under its FOR UPDATE lock, and
+    // only on a genuine fresh start, not here before the lock. An unlocked pre-scan can observe a
+    // live execution that completes before the lock of the core resolver, which escalates to a
+    // fresh start. An unconditional pre-lock check would also reject a signal to a running
+    // execution. It would do so whenever the payload fails the *start*-input schema.
+    // Yet start_input is never written on an attach. Passing `workflow_info` below lets the core
+    // primitive validate at the only point that is both race-free and semantically correct: inside
+    // the lock, only when `created`.
 
     let trace_ctx = tracing::info_span!(
         "harvest.workflow.schedule",
@@ -570,7 +542,7 @@ pub async fn signal_with_start_workflow(
                 )
             },
         );
-    // Issues #2387 and #2406: an operator override wins over the declared value.
+    // An operator override wins over the declared value.
     let (info_execution_timeout, info_sla) =
         runtime
             .registry
@@ -603,8 +575,8 @@ pub async fn signal_with_start_workflow(
                 autumn_harvest::time::from_std_bounded(d)
                     .unwrap_or(autumn_harvest::time::CHRONO_MAX_DURATION)
             }),
-            // Chain-scoped lifetime cap (issue #617): workflow-type default +
-            // fleet-wide ceiling-as-default, at parity with the per-run timeout.
+            // Chain-scoped lifetime cap: workflow-type default + fleet-wide ceiling-as-default, at
+            // parity with the per-run timeout.
             chain_execution_timeout: info_chain_execution_timeout
                 .and_then(autumn_harvest::time::from_std_bounded),
             max_workflow_chain_timeout_ceiling: api_state.max_workflow_chain_timeout().map(|d| {
@@ -633,14 +605,12 @@ pub async fn signal_with_start_workflow(
             tenant: None,
         },
         Some(runtime.registry.telemetry().metrics.as_ref()),
-        // issue #618 (PR #1014): gate a FRESH create AUTHORITATIVELY under the
-        // primitive's `FOR UPDATE` lock, not just at the unlocked pre-check above.
-        // The pre-check catches the common case (gate already active when the
-        // request lands) and also blocks attaches. This call closes the residual
-        // request-internal TOCTOU where a gate is raised between that pre-check and
-        // the locked create. It mirrors the plain `api` start route, which moved off
-        // an unlocked pre-read for exactly this window. A pre-check block
-        // short-circuits before this call, so a fresh create is never double-counted.
+        // Gate a FRESH create AUTHORITATIVELY under the primitive's `FOR UPDATE` lock, not just at
+        // the unlocked pre-check above. The pre-check catches the common case (gate already active
+        // when the request lands) and also blocks attaches. This call closes the residual
+        // request-internal TOCTOU where a gate is raised between that pre-check and the locked
+        // create. The plain `api` start route gates under the lock for the same reason. A pre-check
+        // block short-circuits before this call, so a fresh create is never double-counted.
         Some(autumn_harvest::admission_gate::GateMode::Check),
         runtime.registry.payload_codecs(),
     )
@@ -699,10 +669,9 @@ pub async fn signal_with_start_workflow(
             )
                 .into_response()
         }
-        // issue #373: a genuine fresh start whose start_input fails the target
-        // workflow's published schema. The check moved inside the core primitive,
-        // under its lock, per the issue #918 review above. It is never raised for
-        // an attach, since start_input is never validated there.
+        // A genuine fresh start whose start_input fails the target workflow's published schema. The
+        // check runs inside the core primitive, under its lock. It is never raised for an attach,
+        // since start_input is never validated there.
         Err(HarvestError::InputValidationFailed { violations }) => {
             let ar = NewAuditRecord {
                 actor: &actor,
@@ -727,12 +696,11 @@ pub async fn signal_with_start_workflow(
             )
                 .into_response()
         }
-        // A declared per-tenant resource quota rejected a genuine fresh admission
-        // (issue #946, AC4). Return a typed 429 naming the exhausted
-        // resource/key/limit/current, exactly like the plain start route's arm. It
-        // is never raised for an attach, since the quota check runs only on the
-        // fresh-insert branch inside `start_or_load_workflow_execution_collect`.
-        // The primitive itself already counted it on `harvest.quota.rejected` (AC6).
+        // A declared per-tenant resource quota rejected a genuine fresh admission. Return a typed
+        // 429 naming the exhausted resource/key/limit/current, exactly like the plain start route's
+        // arm. It is never raised for an attach, since the quota check runs only on the
+        // fresh-insert branch inside `start_or_load_workflow_execution_collect`. The primitive
+        // itself already counted it on `harvest.quota.rejected`.
         Err(HarvestError::QuotaExceeded {
             workflow_name,
             key,

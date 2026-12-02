@@ -19,8 +19,6 @@ use axum::{Extension, Json};
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
 use diesel_async::RunQueryDsl;
 
-// ── Open-awaitables diagnostic (issue #615) ───────────────────────────────
-
 /// Response of `GET /workflows/{id}/awaitables`.
 #[derive(Debug, serde::Serialize)]
 pub struct WorkflowAwaitablesResponse {
@@ -54,14 +52,13 @@ pub struct WorkflowAwaitablesResponse {
     pub category_cap: usize,
 }
 
-/// Builds the open-awaitables report for one execution (issue #615).
+/// Builds the open-awaitables report for one execution.
 ///
-/// It loads the recorded history from the owning shard. It replays it
-/// read-only to the current suspension point (the #612 `drive_query_replay`
-/// machinery). It projects the drained pending-command buffer into a bounded,
-/// payload-free awaitables list. That buffer is the authoritative "what is
-/// this run parked on" set. It includes awaited-but-unsent signals and
-/// `await_condition` parks that no side table can see.
+/// It loads the recorded history from the owning shard. It replays it read-only to the current
+/// suspension point (the `drive_query_replay` machinery). It projects the drained pending-command
+/// buffer into a bounded, payload-free awaitables list. That buffer is the authoritative "what is
+/// this run parked on" set. It includes awaited-but-unsent signals and `await_condition` parks that
+/// no side table can see.
 ///
 /// Shared by the HTTP handler and the Vantage UI blocked-on panel so the two
 /// can never disagree.
@@ -75,10 +72,9 @@ pub struct WorkflowAwaitablesResponse {
 ///
 /// `wait_set_reason` names the case.
 ///
-/// Read-only by construction: no events appended, no state mutated, no audit
-/// row (classified `RouteClass::ReadOnly`). Shard-local via
-/// `db_conn_for_execution` — no cross-shard fan-out. The connection is dropped
-/// before user code is driven (the #612 pool-slot discipline).
+/// Read-only by construction: no events appended, no state mutated, no audit row (classified
+/// `RouteClass::ReadOnly`). Shard-local via `db_conn_for_execution` — no cross-shard fan-out. The
+/// connection is dropped before user code is driven (the pool-slot discipline).
 #[allow(clippy::too_many_lines)]
 pub async fn build_awaitables_report(
     api_state: &HarvestApiState,
@@ -99,9 +95,8 @@ pub async fn build_awaitables_report(
         Err(err) => return Err(map_error(err)),
     };
 
-    // AC (issue #615): a terminal execution returns an EMPTY awaitables list
-    // with the terminal state echoed — HTTP 200, never an error. Nothing is
-    // loaded or replayed.
+    // A terminal execution returns an EMPTY awaitables list with the terminal state echoed — HTTP
+    // 200, never an error. Nothing is loaded or replayed.
     if is_terminal_state(&execution.state) {
         return Ok(WorkflowAwaitablesResponse {
             execution_id: exec_id.to_string(),
@@ -128,12 +123,10 @@ pub async fn build_awaitables_report(
         .await
         .map_err(map_error)?;
 
-    // Task-row deadline enrichment for open activity awaitables: the earliest
-    // of the cross-retry `schedule_to_close_at` (#378) and the current
-    // attempt's start-to-close deadline (`started_at + start_to_close`).
-    // Best-effort: this query only *enriches* activity awaitables with a
-    // deadline. Its failure degrades to no-deadline rather than failing the
-    // whole triage report.
+    // Task-row deadline enrichment for open activity awaitables: the earliest of the cross-retry
+    // `schedule_to_close_at` and the current attempt's start-to-close deadline (`started_at +
+    // start_to_close`). Best-effort: this query only *enriches* activity awaitables with a
+    // deadline. Its failure degrades to no-deadline rather than failing the whole triage report.
     let activity_deadlines: std::collections::HashMap<String, jiff::Timestamp> =
         harvest_task_queue::table
             .filter(harvest_task_queue::workflow_exec_id.eq(Some(exec_id.as_uuid())))
@@ -168,19 +161,15 @@ pub async fn build_awaitables_report(
             })
             .collect();
 
-    // Live unfired timer ids for the history-only fire-eligibility filter. A
-    // history-only scan reports every unclosed `TimerStarted`. But a
-    // cancellable `ctx.start_timer` arm (issue #768,
-    // `ArmTimer { for_await: false }`) records a `TimerStarted` with NO
-    // `harvest_timers` row. It cannot fire until `await_fire()`. The live
-    // table is the authoritative fire-eligibility signal. It reaches the
-    // projection through `WaitSetInput::HistoryOnly { fire_eligible_timers }`
-    // below. So dormant arms are dropped BEFORE the per-category cap, and
-    // never crowd out a fire-eligible timer beyond the cap position. The
-    // replayed projection does not use it: it excludes dormant arms by
-    // construction. Best-effort: on failure the filter is skipped (`None`, a
-    // dormant arm may be over-reported) rather than failing the whole triage
-    // report.
+    // Live unfired timer ids for the history-only fire-eligibility filter. A history-only scan
+    // reports every unclosed `TimerStarted`. But a cancellable `ctx.start_timer` arm (`ArmTimer {
+    // for_await: false }`) records a `TimerStarted` with NO `harvest_timers` row. It cannot fire
+    // until `await_fire()`. The live table is the authoritative fire-eligibility signal. It reaches
+    // the projection through `WaitSetInput::HistoryOnly { fire_eligible_timers }` below. So dormant
+    // arms are dropped BEFORE the per-category cap, and never crowd out a fire-eligible timer
+    // beyond the cap position. The replayed projection does not use it: it excludes dormant arms by
+    // construction. Best-effort: on failure the filter is skipped (`None`, a dormant arm may be
+    // over-reported) rather than failing the whole triage report.
     let fire_eligible_timer_ids: Option<std::collections::HashSet<String>> = harvest_timers::table
         .filter(harvest_timers::workflow_exec_id.eq(exec_id.as_uuid()))
         .filter(harvest_timers::fired.eq(false))
@@ -197,26 +186,22 @@ pub async fn build_awaitables_report(
         .ok()
         .map(|ids| ids.into_iter().collect());
 
-    // No further DB reads: release the pool slot before any payload-store
-    // fetch or user-code drive below. This widens the #612 pool-slot
-    // discipline, since offload inflation is network I/O too.
+    // No further DB reads: release the pool slot before any payload-store fetch or user-code drive
+    // below. This widens the pool-slot discipline, since offload inflation is network I/O too.
     drop(conn);
 
     let workflow = runtime.registry.workflows.get(&execution.workflow_name);
     let (wait_set, wait_set_reason, mut projection) = if let Some(workflow) = workflow {
-        // Derive the replay-fidelity event history IN MEMORY from the rows
-        // already loaded. Re-serialize each event (lossless, since payload
-        // fields are opaque Values) and inflate offloaded payloads (#524).
-        // Decode codec envelopes with the runtime-mirrored registry (#608), so
-        // an encrypted deployment still gets the full replayed wait-set.
-        // The real codecs here are deliberate and need no #608 read-decode
-        // opt-in or audit row. Decoded plaintext only feeds the replay drive,
-        // exactly as every live worker cycle does. The response is
-        // payload-free by construction, so nothing decoded is ever surfaced.
-        // ANY failure in this pass, such as an unknown codec id, a blob-store
-        // outage or a checksum mismatch, degrades to the history-only scan.
-        // That scan needs no payloads. This is a triage endpoint, so it does
-        // not error.
+        // Derive the replay-fidelity event history IN MEMORY from the rows already loaded.
+        // Re-serialize each event (lossless, since payload fields are opaque Values) and inflate
+        // offloaded payloads. Decode codec envelopes with the runtime-mirrored registry, so an
+        // encrypted deployment still gets the full replayed wait-set. The real codecs here are
+        // deliberate and need no read-decode opt-in or audit row. Decoded plaintext only feeds the
+        // replay drive, exactly as every live worker cycle does. The response is payload-free by
+        // construction, so nothing decoded is ever surfaced. ANY failure in this pass, such as an
+        // unknown codec id, a blob-store outage or a checksum mismatch, degrades to the
+        // history-only scan. That scan needs no payloads. This is a triage endpoint, so it does not
+        // error.
         let offloader = runtime.registry.payload_offloader();
         let codecs = api_state.payload_codecs();
         let mut events = Vec::with_capacity(rows.len());
@@ -256,8 +241,8 @@ pub async fn build_awaitables_report(
             }
         }
 
-        // The headers decode with the same registry as the history. A cell
-        // that does not decode degrades the report the same way (issue #2043).
+        // The headers decode with the same registry as the history. A cell that does not decode
+        // degrades the report the same way.
         let decoded_headers = codecs.decode_headers_opt(execution.context_headers.as_ref());
         if decoded_headers.is_err() {
             decode_failed = true;
@@ -275,10 +260,9 @@ pub async fn build_awaitables_report(
                 ),
             )
         } else {
-            // Thread the same execution-row values hydrate_ctx_for_query
-            // threads (issues #772/#698/#481) so a deadline-aware /
-            // parent-aware / identity-reading / header-branching workflow
-            // replays cleanly instead of spuriously degrading.
+            // Thread the same execution-row values hydrate_ctx_for_query threads so a
+            // deadline-aware / parent-aware / identity-reading / header-branching workflow replays
+            // cleanly instead of spuriously degrading.
             let context_headers = decoded_headers.unwrap_or_default();
             let ctx = WorkflowContext::for_replay_with_state_and_history_policy(
                 exec_id,
@@ -289,7 +273,7 @@ pub async fn build_awaitables_report(
             .with_execution_timeout(execution.execution_timeout)
             .with_deadline(execution.deadline_at)
             .with_parent_execution_id(execution.parent_id.map(ExecutionId::from_uuid))
-            // Issue #2082: the replay needs the row's start source.
+            // The replay needs the row's start source.
             .with_start_provenance(autumn_harvest::types::StartProvenance::from_row(
                 execution.start_source.as_deref(),
                 execution.continued_from_exec_id,
@@ -297,13 +281,11 @@ pub async fn build_awaitables_report(
             .with_workflow_name(execution.workflow_name.clone())
             .with_workflow_id(execution.workflow_id.clone())
             .with_context_headers(context_headers);
-            // Worker-fidelity (replay review): register declarative
-            // query/update handlers BEFORE the drive, exactly as the live
-            // worker does (worker.rs `dq`/`du` filter → executor
-            // registration). Without the update handlers, replaying an
-            // admitted-but-unresolved update pushes a synthetic
-            // `RecordUpdateResult(Err(handler not found))`, which would make
-            // the projection drop the pending update from the wait-set.
+            // Worker fidelity: register declarative query/update handlers BEFORE the drive, exactly
+            // as the live worker does (worker.rs `dq`/`du` filter → executor registration). Without
+            // the update handlers, replaying an admitted-but-unresolved update pushes a synthetic
+            // `RecordUpdateResult(Err(handler not found))`, which would make the projection drop
+            // the pending update from the wait-set.
             for h in runtime
                 .registry
                 .query_handlers
@@ -320,7 +302,7 @@ pub async fn build_awaitables_report(
             {
                 ctx.register_declarative_update_handler(h);
             }
-            // The replayed handler gets the plaintext input (issue #1979).
+            // The replayed handler gets the plaintext input.
             let input = api_state
                 .payload_codecs()
                 .decode_column(&std::mem::take(&mut execution.input))
@@ -366,11 +348,10 @@ pub async fn build_awaitables_report(
     })
 }
 
-/// The wait-set of a replay that ran to `outcome` (issue #615).
+/// The wait-set of a replay that ran to `outcome`.
 ///
-/// A clean suspension serves the drained commands. Any other outcome
-/// degrades to the history-only scan, and the reason names why. The
-/// Postgres and the SQLite report (issue #2468) both call it.
+/// A clean suspension serves the drained commands. Any other outcome degrades to the history-only
+/// scan, and the reason names why. The Postgres and the SQLite report both call it.
 pub fn classify_replayed_wait_set(
     ctx: &WorkflowContext,
     outcome: QueryReplayOutcome,
@@ -403,8 +384,8 @@ pub fn classify_replayed_wait_set(
             ),
         ),
         QueryReplayOutcome::Suspended => {
-            // The drained command buffer at the suspension point IS
-            // the open wait-set — the six #615 categories.
+            // The drained command buffer at the suspension point IS the open wait-set — the six
+            // categories.
             let commands = ctx.drain_commands();
             (
                 "replayed",
@@ -480,13 +461,11 @@ pub fn enrich_activity_deadlines(
 
 /// `GET /workflows/{id}/awaitables` — enumerate what the execution is parked on.
 ///
-/// Read-only open-awaitables diagnostic (issue #615). It replays recorded
-/// history to the current suspension point. It names every open awaitable
-/// across six categories: pending activities, unfired timers,
-/// awaited-but-unfulfilled signals, pending child workflows, unresolved
-/// `await_condition` parks and pending updates. Admin-gated (`require_admin`),
-/// same posture as the eligibility endpoints. Payload-free: names/ids/timestamps
-/// only, so read-path payload decoding (issue #608) is deliberately skipped.
+/// Read-only open-awaitables diagnostic. It replays recorded history to the current suspension
+/// point. It names every open awaitable across six categories: pending activities, unfired timers,
+/// awaited-but-unfulfilled signals, pending child workflows, unresolved `await_condition` parks and
+/// pending updates. Admin-gated (`require_admin`), same posture as the eligibility endpoints.
+/// Payload-free: names/ids/timestamps only, so read-path payload decoding is deliberately skipped.
 pub(super) async fn get_workflow_awaitables(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,

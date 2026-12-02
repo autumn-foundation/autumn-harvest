@@ -21,10 +21,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
-// ---------------------------------------------------------------------------
-// Update primitive (issue #140)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 pub struct AdmitUpdateRequest {
     #[serde(default)]
@@ -32,7 +28,7 @@ pub struct AdmitUpdateRequest {
 }
 
 impl AdmitUpdateRequest {
-    /// Request that carries the update input, for the MCP update tools (issue #597).
+    /// Request that carries the update input, for the MCP update tools.
     ///
     /// Only `mcp_tools.rs` calls it, and the build drops that file without the
     /// `mcp` cargo feature. A default build then sees zero callers, and clippy's
@@ -83,8 +79,6 @@ struct UpdateOrphanedResponse {
 /// workflow worker. With `?wait=admitted` it returns at once. With
 /// `?wait=completed`, the default, it polls for the terminal
 /// `UpdateCompleted`/`UpdateFailed` event until the configurable timeout fires.
-// Grew past the 100-line cap when `poll_update_result` gained the codec
-// registry argument, which turned a one-line tail call into a seven-line one.
 // The body is a flat sequence of validation steps, not nested logic.
 #[allow(clippy::too_many_lines)]
 pub async fn admit_update(
@@ -104,13 +98,12 @@ pub async fn admit_update(
         Err(e) => return e.into_response(),
     };
 
-    // Fail closed if the runtime is not installed yet. Do not skip the validator
-    // check below. Plugin startup runs `install_storage_pool` before
-    // `install(runtime)`, with a real `.await` between them (the boot-time
-    // admission-gate load). So a request can reach this handler with a working
-    // storage pool while `runtime()` still errors. Without this check, a
-    // validator-bearing update could enter durable history unvalidated in that
-    // window (PR #908). `update_with_start_workflow` has the same requirement.
+    // Fail closed if the runtime is not installed yet. Do not skip the validator check below.
+    // Plugin startup runs `install_storage_pool` before `install(runtime)`, with a real `.await`
+    // between them (the boot-time admission-gate load). So a request can reach this handler with a
+    // working storage pool while `runtime()` still errors. Without this check, a validator-bearing
+    // update could enter durable history unvalidated in that window. `update_with_start_workflow`
+    // has the same requirement.
     let runtime = match api_state.runtime() {
         Ok(r) => r,
         Err(e) => return map_error(e).into_response(),
@@ -123,14 +116,12 @@ pub async fn admit_update(
     // (workflow_name, update_name), because two workflows can register update
     // handlers with the same name.
     //
-    // Issue #843: an update addresses the LOGICAL run. So follow the
-    // workflow-level retry chain (#523/#842) to the live attempt before
-    // validation and admission.
+    // An update addresses the LOGICAL run. So follow the workflow-level retry chain to the live
+    // attempt before validation and admission.
     //
-    // A retry successor is minted on the predecessor's shard. It can still be
-    // rebalanced away later (issue #1596). `resolve_live_attempt` re-resolves
-    // residence at each hop and does not trust `conn` to own the whole chain.
-    // It returns the resolved row, so the validation below reuses that row.
+    // A retry successor is minted on the predecessor's shard. It can still be rebalanced away
+    // later. `resolve_live_attempt` re-resolves residence at each hop and does not trust `conn` to
+    // own the whole chain. It returns the resolved row, so the validation below reuses that row.
     let pool = match api_state.storage_pool() {
         Ok(pool) => pool,
         Err(e) => return map_error(e).into_response(),
@@ -150,7 +141,7 @@ pub async fn admit_update(
     let execution_for_validation: Result<_, autumn_harvest::HarvestError> = Ok(resolved);
 
     // Resolve the registered update handler once and reuse it for both the
-    // #610 schema-400 check and the #684 validator-422 check. Scoped by
+    // schema-400 check and the validator-422 check. Scoped by
     // (workflow_name, update_name), not update_name alone, since two different
     // workflows may register update handlers with the same name.
     if let Ok(execution) = &execution_for_validation
@@ -160,16 +151,15 @@ pub async fn admit_update(
             .iter()
             .find(|h| h.workflow == execution.workflow_name && h.name == update_name)
     {
-        // Issue #610: validate the update argument against the handler's
-        // published `arg_schema`, if any. This runs before the semantic validator
-        // below, so a malformed payload gets a field-level 400 at the edge. It
-        // does not reach the validator (422) or durable history. A handler with
-        // no published schema validates Ok.
+        // Validate the update argument against the handler's published `arg_schema`, if any. This
+        // runs before the semantic validator below, so a malformed payload gets a field-level 400
+        // at the edge. It does not reach the validator (422) or durable history. A handler with no
+        // published schema validates Ok.
         if let Err(violations) = update_info.validate_arg(&request.input) {
             return schema_validation_response("update payload validation failed", violations);
         }
 
-        // Issue #684: a durable pre-admission validator rejection.
+        // A durable pre-admission validator rejection.
         if let Some(validator) = update_info.validator
             && let Err(reason) = (validator)(&request.input)
         {
@@ -191,21 +181,17 @@ pub async fn admit_update(
 
     let update_id = UpdateId::new();
 
-    // Append the UpdateAdmitted event in a FOR UPDATE transaction that also
-    // checks the execution is still RUNNING. The check and the insert share one
-    // row lock. That prevents a TOCTOU race in which the workflow completes
-    // between a separate read and the insert. A non-RUNNING execution returns
-    // UpdateRejected. The recorder emits harvest.update.admitted after commit
-    // (issue #684).
+    // Append the UpdateAdmitted event in a FOR UPDATE transaction that also checks the execution is
+    // still RUNNING. The check and the insert share one row lock. That prevents a TOCTOU race in
+    // which the workflow completes between a separate read and the insert. A non-RUNNING execution
+    // returns UpdateRejected. The recorder emits harvest.update.admitted after commit.
     //
-    // Issue #843: if the resolved attempt fails and the chain advances before
-    // the admit, re-drive onto the fresh live attempt. `admit_update_event`
-    // checks RUNNING under the same FOR UPDATE lock and rolls back on
-    // rejection, so a re-driven admit can never double-admit.
+    // If the resolved attempt fails and the chain advances before the admit, re-drive onto the
+    // fresh live attempt. `admit_update_event` checks RUNNING under the same FOR UPDATE lock and
+    // rolls back on rejection, so a re-driven admit can never double-admit.
     //
-    // Bound to `target_shard`, not `conn` (issue #1596, comment 4052389744).
-    // The resolved attempt, and each re-drive's fresh one, can live on a
-    // different shard than `conn`. `conn` stays on the shard of `exec_id`.
+    // Bound to `target_shard`, not `conn`. The resolved attempt, and each re-drive's fresh one, can
+    // live on a different shard than `conn`. `conn` stays on the shard of `exec_id`.
     let mut bound = match autumn_harvest::shard_rebalance::bind_to_shard(
         &mut conn,
         pool.sharded_pool(),
@@ -269,12 +255,10 @@ pub async fn admit_update(
         return map_error(e).into_response();
     }
 
-    // Wake the workflow worker so it picks up the new admitted update.
     if let Err(e) = queue::wake_workflow_task(bound.as_mut(), target).await {
         return map_error(e).into_response();
     }
 
-    // Return immediately if the caller only wanted durable admission.
     let wait_mode = query.wait.as_deref().unwrap_or("completed");
     if wait_mode == "admitted" {
         return (
@@ -301,8 +285,7 @@ pub async fn admit_update(
     .await
 }
 
-/// Poll history until `update_id` resolves to `UpdateCompleted`/`UpdateFailed`
-/// or the wall-clock `timeout_secs` elapses (→ 504 Gateway Timeout).
+/// The result of one poll for an update outcome.
 enum PollOutcome {
     Matched(Value),
     Failed(String),
@@ -345,20 +328,17 @@ pub async fn poll_update_result(
         loop {
             let result = {
                 // Scope the connection so it returns to the pool before the sleep.
-                // Forwarding-aware (issue #964). The admit-and-wake half of an
-                // update follows the durable pointer to the live copy through
-                // `db_conn_for_execution`. Without forwarding, a rebalanced
-                // workflow runs its update on the target while this loop reads
-                // the frozen history of the sealed source. The loop then never
-                // sees `UpdateCompleted`/`UpdateFailed` and answers 504 for a
-                // completed update.
+                // Forwarding-aware. The admit-and-wake half of an update follows the durable
+                // pointer to the live copy through `db_conn_for_execution`. Without forwarding, a
+                // rebalanced workflow runs its update on the target while this loop reads the
+                // frozen history of the sealed source. The loop then never sees
+                // `UpdateCompleted`/`UpdateFailed` and answers 504 for a completed update.
                 let mut c = autumn_harvest::shard_rebalance::conn_for_execution_forwarded(
                     pool.sharded_pool(),
                     exec_id,
                 )
                 .await?;
                 let h = store::load_history_with_codecs(&mut c, exec_id, codecs).await?;
-                // c is dropped here, releasing the connection back to the pool.
                 let mut terminal_state = get_terminal_workflow_state(&h.events);
                 if (terminal_state == Some("CANCELLED") || terminal_state == Some("FAILED"))
                     && let Ok(Some(db_state)) = harvest_workflow_executions::table
@@ -434,10 +414,8 @@ pub async fn poll_update_result(
 /// - `409 Conflict` with `error` if the handler failed or the update was rejected.
 /// - `202 Accepted` if the update is still in-flight.
 /// - `404 Not Found` if no `UpdateAdmitted` event exists for the given ID.
-// Issue #1596 review: threading the sharded pool and shard through the
-// residence-aware `retry_chain_ids` call pushed this past the clippy line
-// limit. An allow is cheaper than refactoring an unrelated large function
-// for a four-line fix (mirrors `execute_query_in_process`'s own allow).
+// The residence-aware `retry_chain_ids` call needs the sharded pool and the shard. That pushes this
+// function past the line limit, as in `execute_query_in_process`.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn get_update_result(
     Extension(api_state): Extension<HarvestApiState>,
@@ -466,10 +444,9 @@ pub(super) async fn get_update_result(
         Err(e) => return map_error(e).into_response(),
     };
 
-    // Issue #843: `admit_update` admits to the live attempt of the
-    // workflow-level retry chain. Its `wait=admitted` 202 carries only the
-    // `update_id`, with no execution id. So this read MUST follow the same
-    // chain, or the only follow-up of the caller would 404 forever.
+    // `admit_update` admits to the live attempt of the workflow-level retry chain. Its
+    // `wait=admitted` 202 carries only the `update_id`, with no execution id. So this read MUST
+    // follow the same chain, or the only follow-up of the caller would 404 forever.
     //
     // Resolving *straight to the live attempt* is not enough. Each admission
     // mints an `update_id`, so it lives on exactly ONE attempt. Suppose attempt
@@ -480,9 +457,8 @@ pub(super) async fn get_update_result(
     // common case, and a workflow that never retried has a one-element chain.
     // That is exactly one history load.
     //
-    // Issue #1596: `retry_chain_ids` re-resolves residence at each hop. So the
-    // walk finds a chain member rebalanced onto another shard and does not stop
-    // at its stale origin-side seal.
+    // `retry_chain_ids` re-resolves residence at each hop. So the walk finds a chain member
+    // rebalanced onto another shard and does not stop at its stale origin-side seal.
     let chain = match autumn_harvest::execution::retry_chain_ids(
         &mut conn,
         pool.sharded_pool(),
@@ -496,10 +472,9 @@ pub(super) async fn get_update_result(
     };
     let mut found = None;
     for (candidate, candidate_shard) in chain.into_iter().rev() {
-        // Bound to THIS candidate's own shard (issue #1596 follow-up
-        // review, comment 4052389744). Different links of the chain can
-        // live on different shards. `conn` is fixed on `shard`, `exec_id`'s
-        // own, and does not follow any of them on its own.
+        // Bound to THIS candidate's own shard. Different links of the chain can live on different
+        // shards. `conn` is fixed on `shard`, `exec_id`'s own, and does not follow any of them on
+        // its own.
         let mut bound = match autumn_harvest::shard_rebalance::bind_to_shard(
             &mut conn,
             pool.sharded_pool(),
@@ -533,9 +508,8 @@ pub(super) async fn get_update_result(
     };
 
     let mut terminal_state = get_terminal_workflow_state(&history.events);
-    // Bound to `target`'s own shard, not `conn` directly (issue #1596
-    // follow-up review, comment 4052389744). `target` is the chain member
-    // found above. It may not be `exec_id` itself.
+    // Bound to `target`'s own shard, not `conn` directly. `target` is the chain member found above.
+    // It may not be `exec_id` itself.
     let mut bound = match autumn_harvest::shard_rebalance::bind_to_shard(
         &mut conn,
         pool.sharded_pool(),

@@ -145,7 +145,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-// ── issue #1974: durable stream resume cursor ──────────────────────────
+// ── Durable stream resume cursor ──────────────────────────
 
 fn last_event_id(value: &str) -> axum::http::HeaderMap {
     let mut headers = axum::http::HeaderMap::new();
@@ -186,7 +186,7 @@ fn durable_stream_cursor_rejects_a_malformed_header() {
     }
 }
 
-// ── issue #1814: one ramp id per keyed build-routing fan-out ────────────
+// ── One ramp id per keyed build-routing fan-out ────────────
 
 const PAYLOAD: &[Option<&str>] = &[Some("canary-v2"), Some("25")];
 
@@ -260,8 +260,8 @@ fn an_empty_idempotency_key_is_rejected() {
     );
 }
 
-/// Issue #2408: `limits` takes the override only for a type with an
-/// admission cap. `override.applies` says whether it changes anything.
+/// `limits` takes the override only for a type with an admission cap. `override.applies` says
+/// whether it changes anything.
 #[test]
 fn quota_limit_fields_report_effective_code_and_override() {
     use autumn_harvest::quota::{QuotaLimits, QuotaPolicy};
@@ -293,16 +293,14 @@ fn quota_limit_fields_report_effective_code_and_override() {
     assert_eq!(fields["override"], Value::Null);
 }
 
-// ── issue #811: activity concurrency groups always defer ────────────────
+// ── Activity concurrency groups always defer ────────────────
 
-/// Latest-wins is a *workflow-start* admission control. The supersede runs
-/// inside `start_or_load_workflow_execution_collect` and sheds workflow
-/// *executions*. An activity task with a concurrency key is gated only at
-/// claim time and always defers. So the declared `cancel_running` of its
-/// workflow, on the `task_type = "activity"` admin row, advertises a
-/// strategy nothing enforces.
-/// Issue #2407: only a `workflow` group of a type with a policy reports
-/// limits. A latest-wins type reports its code limit as effective.
+/// Latest-wins is a *workflow-start* admission control. The supersede runs inside
+/// `start_or_load_workflow_execution_collect` and sheds workflow *executions*. An activity task
+/// with a concurrency key is gated only at claim time and always defers. So the declared
+/// `cancel_running` of its workflow, on the `task_type = "activity"` admin row, advertises a
+/// strategy nothing enforces. Only a `workflow` group of a type with a policy reports limits. A
+/// latest-wins type reports its code limit as effective.
 #[test]
 fn admin_reports_limits_for_workflow_rows_with_a_policy_only() {
     use autumn_harvest::concurrency::{ConcurrencyOnConflict, ConcurrencyPolicy};
@@ -360,7 +358,7 @@ use testcontainers::ImageExt;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 
-// ── #798 running build id for the in-process replay gates (pure, no DB) ──
+// ── running build id for the in-process replay gates (pure, no DB) ──
 
 /// The deploy canary and replay-diagnosis endpoints run *inside* the
 /// deployed candidate. So they replay under the configured build id of this
@@ -388,7 +386,7 @@ fn running_build_id_treats_absent_and_empty_config_as_none() {
     );
 }
 
-// ── #619 per-shard pause provenance merge (pure, no DB) ────────────────
+// ── per-shard pause provenance merge (pure, no DB) ────────────────
 fn paused_row(
     queue: &str,
     reason: &str,
@@ -524,8 +522,7 @@ fn resume_outcome(
     }
 }
 
-/// Issue #619 review: the PAUSE response must not label a fleet-wide
-/// `held_task_count` with one shard's story.
+/// The PAUSE response must not label a fleet-wide `held_task_count` with one shard's story.
 ///
 /// A re-pause preserves each shard's ORIGINAL provenance, so a fleet-wide
 /// request landing over a pre-existing scoped hold leaves the shards
@@ -582,8 +579,7 @@ fn pause_summary_is_none_when_no_shard_applied() {
     assert!(summarise_pause_provenance(&[]).is_none());
 }
 
-/// Issue #619: a fleet-wide RESUME deletes every pause row, so provenance
-/// dropped here is gone for good.
+/// A fleet-wide RESUME deletes every pause row, so provenance dropped here is gone for good.
 ///
 /// Shards paused independently can carry different reasons and operators.
 /// An operator closing an incident needs all of them. The summary must
@@ -675,8 +671,8 @@ fn merge_paused_queues_is_empty_when_nothing_is_held() {
     );
 }
 
-/// Issue #619: `effective_scope` must come from the shards that hold the
-/// queue, not from the stored `scope_shard_id`.
+/// `effective_scope` must come from the shards that hold the queue, not from the stored
+/// `scope_shard_id`.
 ///
 /// A fleet-wide pause that reached only some shards writes
 /// `scope_shard_id = NULL` on the shards it reached and **no row** on the
@@ -747,16 +743,13 @@ fn paused_activity_row(
     }
 }
 
-/// Issue #807: a single-activity read must not assert nonexistence while a
-/// shard is unaccounted for.
+/// A single-activity read must not assert nonexistence while a shard is unaccounted for.
 ///
-/// The routes accept **unregistered** names on purpose. A management node
-/// need not register every activity the fleet runs. Take a name that is
-/// not in this catalogue, with no pause row on the shards that answered.
-/// A live hold can still sit on the shard that did not answer. A `404`
-/// there tells an operator the hold does not exist while it holds work. The
-/// `(workflow_name, workflow_id)` resolver (#805) has the same rule: fail
-/// closed rather than risk a false 404.
+/// The routes accept **unregistered** names on purpose. A management node need not register every
+/// activity the fleet runs. Take a name that is not in this catalogue, with no pause row on the
+/// shards that answered. A live hold can still sit on the shard that did not answer. A `404` there
+/// tells an operator the hold does not exist while it holds work. The `(workflow_name,
+/// workflow_id)` resolver has the same rule: fail closed rather than risk a false 404.
 #[test]
 fn single_activity_read_fails_closed_while_a_shard_is_unaccounted_for() {
     let down = vec![shard_fanout::UnavailableShard {
@@ -794,17 +787,15 @@ fn single_activity_read_fails_closed_while_a_shard_is_unaccounted_for() {
 /// A pause must be REFUSED for an activity registered `local = true`, and
 /// still ALLOWED for an unregistered name.
 ///
-/// Issue #807. A local activity runs inline on the workflow worker and never
-/// takes a `harvest_task_queue` row. So the claim-path gate of this feature
-/// can never hold one. The pause route still wrote its rows and answered
-/// `ok: true` / `newly_paused: true`. In an incident, the one call that
-/// stops a broken dependency reported containment while each new
-/// invocation kept running. The read model labelled it a no-op, but nobody
-/// re-reads a mutation that said it worked.
+/// A local activity runs inline on the workflow worker and never takes a `harvest_task_queue` row.
+/// So the claim-path gate of this feature can never hold one. Without the refusal, the pause route
+/// writes its rows and answers `ok: true` / `newly_paused: true`. In an incident, the one call that
+/// stops a broken dependency would report containment while each new invocation keeps running. The
+/// read model labels it a no-op, but nobody re-reads a mutation that said it worked.
 ///
-/// The unregistered arm is the load-bearing half of the fix. These routes
+/// The unregistered arm is the load-bearing half of this test. These routes
 /// accept names this management node does not register on purpose. That is
-/// the remote, unregistered case the 404-vs-503 read fix also preserves. A
+/// the remote, unregistered case the 404-vs-503 read rule also preserves. A
 /// blanket "must be registered" check would break the pause of a real
 /// remote activity, the primary use of the feature.
 #[test]
@@ -848,8 +839,8 @@ fn a_pause_is_refused_for_a_registered_local_activity_but_not_a_remote_one() {
     );
 }
 
-/// Issue #807: the activity read model must report real coverage, for the
-/// same reason as its queue-level sibling.
+/// The activity read model must report real coverage, for the same reason as its queue-level
+/// sibling.
 ///
 /// A fleet-wide activity pause that reached only some shards returns 207 at
 /// mutation time. But the rows it *did* write are byte-identical to a
@@ -925,9 +916,9 @@ fn activity_effective_scope_reflects_real_coverage_not_stored_intent() {
     );
 }
 
-/// Issue #619: the operator's reason must reach the durable audit row. Its
-/// only other home, `harvest_queue_pauses`, is `DELETE`d on resume. A
-/// post-incident review could then see *who* paused a queue but never *why*.
+/// The operator's reason must reach the durable audit row. Its only other home,
+/// `harvest_queue_pauses`, is `DELETE`d on resume. A post-incident review could then see *who*
+/// paused a queue but never *why*.
 #[test]
 fn pause_audit_context_carries_the_reason_on_full_success() {
     let ctx = queue_pause_audit_context(Some("stripe outage"), None)
@@ -943,8 +934,8 @@ fn pause_audit_context_labels_reason_and_failures_separately() {
         .expect("both contributions present");
     assert_eq!(ctx, "reason: stripe outage | failures: shard 1: no pool");
 
-    // Failure-only (a resume that released nothing) keeps today's shape,
-    // just labelled.
+    // Failure-only (a resume that released nothing) keeps one labelled
+    // contribution.
     assert_eq!(
         queue_pause_audit_context(None, Some("shard 1: no pool")).as_deref(),
         Some("failures: shard 1: no pool")
@@ -995,10 +986,9 @@ fn resume_audit_reason_records_the_released_hold() {
 /// EVERY released reason must survive in the durable audit row, not just
 /// the longest hold's.
 ///
-/// `resume_queue` has already `DELETE`d every pause row when this renders.
-/// The per-shard detail goes only to the transient HTTP response body. So an
-/// audit row with one shard's story and a generic "shards disagreed" marker
-/// loses the *why* of the other shards for good (issue #619).
+/// `resume_queue` has already `DELETE`d every pause row when this renders. The per-shard detail
+/// goes only to the transient HTTP response body. So an audit row with one shard's story and a
+/// generic "shards disagreed" marker loses the *why* of the other shards for good.
 #[test]
 fn resume_audit_reason_preserves_every_released_hold() {
     let provenance = summarise_resume_provenance(&[
@@ -1081,8 +1071,7 @@ fn activity_pause_outcome(
     }
 }
 
-/// The pause audit row must record the hold IN EFFECT, not the reason the
-/// request carried (issue #807).
+/// The pause audit row must record the hold IN EFFECT, not the reason the request carried.
 ///
 /// `pause_activity` / `pause_queue` keep each shard's ORIGINAL provenance on
 /// an idempotent re-pause. A second pause could then write an audit row with
@@ -1113,8 +1102,8 @@ fn pause_audit_reason_records_the_effective_hold_not_the_request() {
     );
 }
 
-/// EVERY reason that holds some part of the fleet must survive in the
-/// durable row, not just the earliest one (issue #807).
+/// EVERY reason that holds some part of the fleet must survive in the durable row, not just the
+/// earliest one.
 ///
 /// This is the retry-a-partial-fleet case. The first attempt reached shard 0
 /// and stamped its reason there. The retry reaches shard 1 and stamps a
@@ -1165,8 +1154,7 @@ fn pause_audit_reason_preserves_every_divergent_shard_reason() {
     );
 }
 
-/// A typo in a queue-control body must be REJECTED, not silently widened
-/// (issue #619 review).
+/// A typo in a queue-control body must be REJECTED, not silently widened.
 ///
 /// Serde ignores unknown fields by default, so `{"shard": 1}` on the resume
 /// route would deserialize to `shard_id: None` — which this feature reads as
@@ -1175,7 +1163,7 @@ fn pause_audit_reason_preserves_every_divergent_shard_reason() {
 /// and-dangerous direction the `207`/`effective_scope` work exists to close.
 #[test]
 fn a_typo_in_a_queue_control_body_is_rejected_not_widened_to_fleet_wide() {
-    // The precise scenario from the review: `shard` instead of `shard_id`.
+    // A one-character typo: `shard` instead of `shard_id`.
     let typo = serde_json::json!({ "shard": 1 });
     assert!(
         serde_json::from_value::<ResumeQueueRequest>(typo).is_err(),
@@ -1207,8 +1195,7 @@ fn a_typo_in_a_queue_control_body_is_rejected_not_widened_to_fleet_wide() {
     assert_eq!(paused.shard_id, Some(0));
 }
 
-/// `queue_paused` keeps its documented first position in the FINAL response
-/// (issue #619).
+/// `queue_paused` keeps its documented first position in the FINAL response.
 ///
 /// `task_intrinsic_impediment_reasons` pushes it first. But both
 /// eligibility merges collapse reasons through a `HashSet` and re-sort, and
@@ -1236,8 +1223,7 @@ fn queue_paused_stays_first_through_the_reason_code_merge() {
              alphabetical so the array stays stable across polls"
     );
 
-    // Without a hold the order is exactly today's plain alphabetical sort,
-    // so no existing consumer's expectations change.
+    // Without a hold the order is the plain alphabetical sort.
     let mut no_hold = vec![
         "rate_limit_exhausted".to_string(),
         "concurrency_saturated".to_string(),
@@ -1261,8 +1247,8 @@ fn queue_paused_stays_first_through_the_reason_code_merge() {
     sort_reason_codes(&mut empty);
     assert_eq!(empty, [] as [std::string::String; 0]);
 
-    // Issue #807: the activity-level hold leads too. A task held by BOTH
-    // reports them in a fixed order, not the order the HashSet merge yields.
+    // The activity-level hold leads too. A task held by BOTH reports them in a fixed order, not the
+    // order the HashSet merge yields.
     let mut both = vec![
         "concurrency_saturated".to_string(),
         "queue_paused".to_string(),
@@ -1290,7 +1276,7 @@ fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-// ── #769 dry-run preview cross-shard fold (pure, no DB) ────────────────
+// ── dry-run preview cross-shard fold (pure, no DB) ────────────────
 fn sample_rows(n: usize) -> Vec<BatchTargetSample> {
     (0..n)
         .map(|i| BatchTargetSample {
@@ -1405,8 +1391,8 @@ fn fold_partial_shard_excludes_and_names_unavailable() {
     assert_eq!(f.per_shard[0].shard_id, 0);
 }
 
-// P13 (issue #957): the extracted DagRetryFailure carries enough to render a
-// human-readable UI flash for every failure the retry inner produces.
+// The extracted DagRetryFailure carries enough to render a human-readable UI flash for every
+// failure the retry inner produces.
 #[test]
 fn dag_retry_failure_human_message_maps_all_variants() {
     use crate::dag_retry::DagRetryResolveError;
@@ -1450,8 +1436,8 @@ async fn reset_error_message(response: axum::response::Response) -> (StatusCode,
     )
 }
 
-/// Every fork refuses an erased source (issue #1999). The shared reset
-/// `409` names no DAG. DAG retry keeps its own advice for the race window.
+/// Every fork refuses an erased source. The shared reset `409` names no DAG. DAG retry keeps its
+/// own advice for the race window.
 #[tokio::test]
 async fn erased_source_409_is_generic_for_reset_and_specific_for_dag_retry() {
     use autumn_harvest::reset::WorkflowResetError;
@@ -1478,9 +1464,9 @@ async fn erased_source_409_is_generic_for_reset_and_specific_for_dag_retry() {
     assert!(message.contains("fresh DAG run"), "message: {message}");
 }
 
-/// The bulk DLQ `min_attempts` guard (issue #613): `>= 1` is accepted. `0`
-/// and negatives match every 1-based-attempt row, so they are rejected. A
-/// malformed request then cannot slip past the empty-filter safety guard.
+/// The bulk DLQ `min_attempts` guard: `>= 1` is accepted. `0` and negatives match every
+/// 1-based-attempt row, so they are rejected. A malformed request then cannot slip past the
+/// empty-filter safety guard.
 #[test]
 fn validate_bulk_min_attempts_rejects_non_positive() {
     assert_eq!(validate_bulk_min_attempts(1).unwrap(), 1);
@@ -1505,23 +1491,21 @@ fn queue_gate() -> autumn_harvest::AdmissionGate {
     }
 }
 
-/// issue #618: after a create's post-mutation full reload FAILS,
-/// `reconcile_gate_cache_after_mutation` arms fail-closed. So `check()` (the
-/// API / fresh-admission path, retryable) blocks EVERY start, including one
-/// that does not match the local write-through delta of this replica. That
-/// protects against a missing other-replica gate while the gate table is
-/// unreadable. The write-through is retained: `check_cached` (completion
-/// triggers, non-retryable) ignores the fail-closed flag and still honours the
-/// delta, so no in-flight work is permanently dropped. A successful reload
+/// After a create's post-mutation full reload FAILS, `reconcile_gate_cache_after_mutation` arms
+/// fail-closed. So `check()` (the API / fresh-admission path, retryable) blocks EVERY start,
+/// including one that does not match the local write-through delta of this replica. That protects
+/// against a missing other-replica gate while the gate table is unreadable. The write-through is
+/// retained: `check_cached` (completion triggers, non-retryable) ignores the fail-closed flag and
+/// still honours the delta, so no in-flight work is permanently dropped. A successful reload
 /// recovers.
 #[test]
 fn reconcile_gate_cache_fails_closed_on_create_reload_error_keeps_check_cached_delta() {
     use autumn_harvest::admission_gate::sentinel_gate_id;
     use autumn_harvest::{AdmissionGate, AdmissionGateCache};
 
-    // RED baseline (the earlier handler Err-arm behaviour: write-through delta
-    // only, NO fail-closed). check() reads the initialized snapshot and ADMITS
-    // a non-matching start. Fail-closed closes that leak.
+    // Baseline with the write-through delta only and NO fail-closed: check()
+    // reads the initialized snapshot and ADMITS a non-matching start.
+    // Fail-closed closes that leak.
     let leak = AdmissionGateCache::new();
     leak.refresh(vec![]); // initialized, empty
     leak.apply_created(queue_gate()); // delta only, no set_fail_closed
@@ -1531,7 +1515,7 @@ fn reconcile_gate_cache_fails_closed_on_create_reload_error_keeps_check_cached_d
              check() admits a start that does not match the local gate"
     );
 
-    // GREEN: reconcile with a reload FAILURE arms fail-closed.
+    // Reconcile with a reload FAILURE arms fail-closed.
     let g = queue_gate();
     let gid = g.id.0;
     let cache = AdmissionGateCache::new();
@@ -1588,12 +1572,10 @@ fn reconcile_gate_cache_fails_closed_on_create_reload_error_keeps_check_cached_d
     );
 }
 
-/// Issue #618: on the LIFT path, a failed post-mutation reload also arms
-/// fail-closed. `check()` briefly OVER-BLOCKS, even the just-lifted target.
-/// That is the correct conservative behaviour for a safety control during a
-/// gate-table outage. The write-through delta already removed the gate from
-/// `check_cached`, so in-flight continuation is unaffected (no durable
-/// false-block).
+/// On the LIFT path, a failed post-mutation reload also arms fail-closed. `check()` briefly
+/// OVER-BLOCKS, even the just-lifted target. That is the correct conservative behaviour for a
+/// safety control during a gate-table outage. The write-through delta already removed the gate from
+/// `check_cached`, so in-flight continuation is unaffected (no durable false-block).
 #[test]
 fn reconcile_gate_cache_lift_fails_closed_but_check_cached_drops_the_lifted_gate() {
     use autumn_harvest::admission_gate::sentinel_gate_id;
@@ -1631,10 +1613,9 @@ fn reconcile_gate_cache_lift_fails_closed_but_check_cached_drops_the_lifted_gate
     );
 }
 
-/// A not-found schedule is an authoritative 404 only when every expected
-/// shard was checked. If an expected shard could not be checked
-/// (unreachable, per-shard lookup error, or no configured pool), the row's
-/// existence is indeterminate. That is a 503, never a lying 404 (issue #762).
+/// A not-found schedule is an authoritative 404 only when every expected shard was checked. If an
+/// expected shard could not be checked (unreachable, per-shard lookup error, or no configured
+/// pool), the row's existence is indeterminate. That is a 503, never a lying 404.
 #[test]
 fn resolve_not_found_outcome_maps_reachability_to_404_or_503() {
     assert_eq!(
@@ -1649,10 +1630,9 @@ fn resolve_not_found_outcome_maps_reachability_to_404_or_503() {
     );
 }
 
-/// A router-known but poolless expected shard (mid shard-add rollout) must
-/// become an *unavailable* run observation, never a silent omission. Then the
-/// `build_runs_response` status reads `partial`/`unavailable`, not a false
-/// `complete` (issue #762). No DB needed: the `None`-pool arm returns
+/// A router-known but poolless expected shard (mid shard-add rollout) must become an *unavailable*
+/// run observation, never a silent omission. Then the `build_runs_response` status reads
+/// `partial`/`unavailable`, not a false `complete`. No DB needed: the `None`-pool arm returns
 /// synchronously without a pool.
 #[tokio::test]
 async fn observe_schedule_runs_shard_poolless_shard_is_unavailable_not_complete() {
@@ -1858,8 +1838,8 @@ fn dedup_workers_by_freshest_keeps_latest_heartbeat() {
     assert_eq!(deduped_rev[0].health, WorkerHealth::Healthy);
 }
 
-// ── issue #1208: `by_shard` must count an empty-assignment worker under
-// the shard its row was read from ─────────────────────────────────────
+// ── `by_shard` must count an empty-assignment worker under the shard its row was read from
+// ─────────────────────────────────────
 
 /// Build a minimal `WorkerRow` for `by_shard` merge-layer tests.
 fn worker_row_for_shard_test(
@@ -1945,7 +1925,7 @@ fn tally_by_shard_attributes_an_empty_assignment_worker_to_its_source_shard() {
 fn tally_by_shard_attributes_a_non_empty_assignment_worker_literally() {
     let now = jiff::Timestamp::now();
     // Source shard (3) is irrelevant once the list is non-empty: the
-    // worker's explicit claim wins, exactly as before this fix.
+    // worker's explicit claim wins.
     let rows = vec![(
         3,
         worker_row_for_shard_test("narrow", now, serde_json::json!([1, 5])),
@@ -2108,9 +2088,8 @@ fn input_budget_zero_is_disabled() {
 
 #[test]
 fn input_budget_withholds_past_total_in_order() {
-    // Budget 250: the first two (100+100) fit, and the third goes over and
-    // is withheld. The checkpoint budget applies the same policy (#503), here
-    // for decoded inputs (issue #608, PR #936).
+    // Budget 250: the first two (100+100) fit, and the third goes over and is withheld. The
+    // checkpoint budget applies the same policy, here for decoded inputs.
     let mut items = vec![pending_with_input(Some(100)); 3];
     let withheld = apply_input_response_budget(&mut items, 250);
     assert!(withheld);
@@ -2194,8 +2173,8 @@ fn checkpoint_budget_withholds_past_total_in_order() {
 
 #[test]
 fn checkpoint_budget_always_keeps_first_even_if_oversized() {
-    // A single checkpoint larger than the whole budget is still shown so a
-    // raised per-activity cap keeps full visibility (#503).
+    // A single checkpoint larger than the whole budget is still shown so a raised per-activity cap
+    // keeps full visibility.
     let mut items = vec![
         pending_with_checkpoint(Some(10_000)),
         pending_with_checkpoint(Some(10)),
@@ -2406,7 +2385,7 @@ fn parse_workflow_filters_rejects_non_numeric_limit() {
     assert!(err.to_string().contains("invalid limit"));
 }
 
-// ── Issue #506: typed comparison & set predicates ───────────────────────
+// ── Typed comparison & set predicates ───────────────────────
 
 #[test]
 fn coerce_scalar_keeps_every_digit_of_a_number() {
@@ -2502,8 +2481,8 @@ fn parse_search_attr_filter_comparison_ops_require_numbers() {
             } => {
                 assert_eq!(key, "amount");
                 assert_eq!(got, op);
-                // Stored as the validated numeric *text* (issue #506 review),
-                // not an f64 — so precision is preserved for the SQL cast.
+                // Stored as the validated numeric *text*, not an f64 — so precision is preserved
+                // for the SQL cast.
                 assert_eq!(value, "9");
             }
             other => panic!("expected Cmp, got {other:?}"),
@@ -2525,8 +2504,8 @@ fn parse_search_attr_filter_comparison_preserves_large_integer_precision() {
 
 #[test]
 fn parse_search_attr_filter_eq_ne_trim_whitespace_before_coercion() {
-    // Surrounding whitespace must not flip the inferred type (issue #506
-    // review): a trimmed numeric value coerces to a number, not a string.
+    // Surrounding whitespace must not flip the inferred type: a trimmed numeric value coerces to a
+    // number, not a string.
     match parse_search_attr_filter("amount:eq: 100").expect("eq parses") {
         SearchAttrPredicate::Eq { value, .. } => {
             assert_eq!(value, serde_json::json!(100));
@@ -2666,7 +2645,7 @@ fn parse_workflow_filters_collects_search_attr_filter_predicates() {
 
 #[test]
 fn parse_workflow_filters_legacy_search_attr_is_unchanged_string_containment() {
-    // Legacy shorthand stays byte-for-byte: value is always a JSON string,
+    // Legacy shorthand: the value is always a JSON string,
     // not coerced to a number.
     let filters = parse_workflow_filters(&pairs(&[("search_attr", "customer_id:42")]))
         .expect("legacy search_attr parses");
@@ -2728,7 +2707,7 @@ fn parse_workflow_filters_ignores_unknown_query_keys() {
 
 #[test]
 fn parse_workflow_filters_parses_sla_breached_flag() {
-    // Absent → false (issue #487).
+    // Absent → false.
     let absent = parse_workflow_filters(&pairs(&[])).expect("empty filters parse");
     assert!(!absent.sla_breached);
 
@@ -2750,7 +2729,7 @@ fn parse_workflow_filters_parses_sla_breached_flag() {
 
 #[test]
 fn parse_workflow_filters_parses_nd_blocked_flag() {
-    // Absent → false (issue #603).
+    // Absent → false.
     let absent = parse_workflow_filters(&pairs(&[])).expect("empty filters parse");
     assert!(!absent.nd_blocked);
 
@@ -2772,7 +2751,7 @@ fn parse_workflow_filters_parses_nd_blocked_flag() {
 
 #[test]
 fn parse_workflow_filters_parses_legal_hold_flag() {
-    // Absent → false (issue #747).
+    // Absent → false.
     let absent = parse_workflow_filters(&pairs(&[])).expect("empty filters parse");
     assert!(!absent.legal_hold);
 
@@ -2792,7 +2771,7 @@ fn parse_workflow_filters_parses_legal_hold_flag() {
 
 #[test]
 fn parse_workflow_filters_parses_start_source() {
-    // Absent → None (issue #740).
+    // Absent → None.
     let absent = parse_workflow_filters(&pairs(&[])).expect("empty filters parse");
     assert!(absent.start_source.is_none());
 
@@ -2858,8 +2837,8 @@ fn parse_workflow_children_filters_accepts_continued_as_new() {
 
 #[test]
 fn parse_workflow_children_filters_accepts_paused() {
-    // PAUSED is a non-terminal active state (issue #383): it must be a valid
-    // child-status filter so operators can narrow children to paused runs.
+    // PAUSED is a non-terminal active state: it must be a valid child-status filter so operators
+    // can narrow children to paused runs.
     let filters = parse_workflow_children_filters(&pairs(&[("status", "Paused")]))
         .expect("Paused is a valid workflow execution state");
 
@@ -2990,7 +2969,7 @@ fn parse_reuse_policy_unknown_value_is_not_silent_fallback() {
     );
 }
 
-// -- conflict_policy parsing (issue #685) --
+// -- conflict_policy parsing --
 
 #[test]
 fn parse_conflict_policy_none_and_empty_and_unspecified_default_to_unspecified() {
@@ -3035,7 +3014,7 @@ fn parse_conflict_policy_unknown_value_returns_400_error() {
     );
 }
 
-// -- conflict_from precision (issue #1445 review) --
+// -- conflict_from precision --
 
 #[test]
 fn conflict_from_maps_already_terminal_config_to_409() {
@@ -3052,12 +3031,10 @@ fn conflict_from_maps_already_terminal_config_to_409() {
 
 #[test]
 fn conflict_from_excludes_the_retry_chain_max_depth_guard() {
-    // `resolve_live_attempt_id`'s retry-chain max-depth guard (issue #843)
-    // is surfaced on the cancel/pause live-attempt-routing call path via
-    // its own typed variant (issue #1445), not `Config`. It must NOT be
-    // reported as a 409 resource-state conflict. It is an
-    // operational/corrupted-chain failure, not "the workflow already
-    // finished."
+    // `resolve_live_attempt_id`'s retry-chain max-depth guard is surfaced on the cancel/pause
+    // live-attempt-routing call path via its own typed variant, not `Config`. It must NOT be
+    // reported as a 409 resource-state conflict. It is an operational/corrupted-chain failure, not
+    // "the workflow already finished."
     let err = HarvestError::RetryChainMaxDepthExceeded {
         exec_id: ExecutionId::new_for_shard(ShardId::new(0)),
         max_depth: 256,
@@ -3070,12 +3047,10 @@ fn conflict_from_excludes_the_retry_chain_max_depth_guard() {
 
 #[test]
 fn conflict_from_excludes_an_invalid_parent_close_policy() {
-    // `apply_parent_close_cascade`'s parse of a corrupted stored
-    // `parent_close_policy` column (issue #1445) is reached from the same
-    // cancel/terminate transaction as a genuine "already terminal"
-    // conflict. It can fire even on a still-`RUNNING` parent. It must
-    // NOT be reported as a 409 resource-state conflict. It is a
-    // data-integrity fault, not proof the workflow already finished.
+    // `apply_parent_close_cascade`'s parse of a corrupted stored `parent_close_policy` column is
+    // reached from the same cancel/terminate transaction as a genuine "already terminal" conflict.
+    // It can fire even on a still-`RUNNING` parent. It must NOT be reported as a 409 resource-state
+    // conflict. It is a data-integrity fault, not proof the workflow already finished.
     let err = HarvestError::InvalidParentClosePolicy {
         child_exec_id: ExecutionId::new_for_shard(ShardId::new(0)),
         raw: "not-a-real-policy".to_string(),
@@ -3088,11 +3063,10 @@ fn conflict_from_excludes_an_invalid_parent_close_policy() {
 
 #[test]
 fn conflict_from_still_maps_other_state_conflicts_to_409() {
-    // Callers besides cancel/pause/rerun route their own distinct
-    // state-conflict messages through this same helper as `Config`
-    // (issue #1445). One example: `POST /admin/build-routing/ramp`
-    // without a base policy. `conflict_from` must default every `Config`
-    // to 409, excluding only `RetryChainMaxDepthExceeded` above.
+    // Callers besides cancel/pause/rerun route their own distinct state-conflict messages through
+    // this same helper as `Config`. One example: `POST /admin/build-routing/ramp` without a base
+    // policy. `conflict_from` must default every `Config` to 409, excluding only
+    // `RetryChainMaxDepthExceeded` above.
     let err = HarvestError::Config(
         "cannot set a build ramp for queue 'no-base-policy': no base build policy is \
              configured"
@@ -3106,13 +3080,11 @@ fn conflict_from_still_maps_other_state_conflicts_to_409() {
 
 #[test]
 fn conflict_from_config_is_not_spoofable_by_interpolated_text() {
-    // Issue #1445 finding: a message-content match on `Config` is
-    // spoofable. Caller-controlled text can land inside an unrelated
-    // conflict, e.g. a queue name containing "exceeds the maximum walk
-    // depth". The retry-chain guard is now excluded by its own typed
-    // variant, not by inspecting message text. A `Config` conflict
-    // carrying that exact phrase still maps to 409. The classification
-    // no longer reads the message at all.
+    // A message-content match on `Config` is spoofable. Caller-controlled text can land inside an
+    // unrelated conflict, e.g. a queue name containing "exceeds the maximum walk depth". The
+    // retry-chain guard is excluded by its own typed variant, not by inspecting message text. A
+    // `Config` conflict carrying that exact phrase still maps to 409. The classification does not
+    // read the message at all.
     let err = HarvestError::Config(
         "cannot set a build ramp for queue 'exceeds the maximum walk depth of 256': no base \
              build policy is configured"
@@ -3220,7 +3192,7 @@ fn harvest_api_state_stale_threshold_can_be_overridden() {
     );
 }
 
-// Issue #1821: only `NotFound` with a known row returns that row.
+// Only `NotFound` with a known row returns that row.
 #[test]
 fn last_known_on_not_found_swallows_only_not_found_1821() {
     let last = stub_workflow_execution();
@@ -3231,7 +3203,7 @@ fn last_known_on_not_found_swallows_only_not_found_1821() {
     assert!(last_known_on_not_found(HarvestError::Config("x".into()), Some(last)).is_err());
 }
 
-// Issue #1821: stored update ids depend on these exact namespace bytes.
+// Stored update ids depend on these exact namespace bytes.
 #[test]
 fn update_id_namespace_keeps_its_bytes_1821() {
     assert_eq!(
@@ -3240,7 +3212,7 @@ fn update_id_namespace_keeps_its_bytes_1821() {
     );
 }
 
-// Issue #1821: one poisoned state cell must not fail every later request.
+// One poisoned state cell must not fail every later request.
 #[test]
 fn harvest_api_state_survives_a_poisoned_cell_1821() {
     let state = HarvestApiState::new();
@@ -3260,7 +3232,7 @@ fn harvest_api_state_survives_a_poisoned_cell_1821() {
     );
 }
 
-// -- Drain: AC #2 -- default deadline from shutdown timeout
+// -- Drain: default deadline from shutdown timeout
 
 #[test]
 fn harvest_api_state_shutdown_timeout_defaults_to_the_worker_default() {
@@ -3418,13 +3390,12 @@ async fn workflow_result_immediate_snapshot_does_not_require_listener_config() {
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 }
 
-/// Regression test (issue #597, PR #908). `start_harvest_runtime` in
-/// `Plugin::build` calls `install_storage_pool` before an `.await` that
-/// yields (the boot-time admission-gate load). It calls `install(runtime)`
-/// only after that. So a request can reach `admit_update` with a working
-/// storage pool while `api_state.runtime()` still errors. This test builds
-/// that state (storage pool installed, runtime never installed). It asserts
-/// that `admit_update` fails closed and does not skip the validator check.
+/// `start_harvest_runtime` in `Plugin::build` calls `install_storage_pool` before
+/// an `.await` that yields (the boot-time admission-gate load). It calls `install(runtime)` only
+/// after that. So a request can reach `admit_update` with a working storage pool while
+/// `api_state.runtime()` still errors. This test builds that state (storage pool installed, runtime
+/// never installed). It asserts that `admit_update` fails closed and does not skip the validator
+/// check.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn admit_update_fails_closed_when_storage_pool_ready_but_runtime_not_installed() {
@@ -3541,16 +3512,14 @@ async fn admit_update_fails_closed_when_storage_pool_ready_but_runtime_not_insta
     );
 }
 
-/// Regression test (issue #610, PR #1092). The plain signal-send route
-/// (`POST /workflows/{id}/signal/{name}`) gates its #610 payload schema
-/// validation and #252 payload cap on `api_state.runtime()`. During plugin
-/// startup (storage pool installed, `install(runtime)` not complete),
-/// `runtime()` errors. An `if let Ok(runtime)` guard would skip both checks.
-/// `send_signal_idempotent` would then durably enqueue an unvalidated,
-/// uncapped payload. This test builds that state and asserts that
-/// `signal_workflow` fails closed, like `admit_update` above.
+/// The plain signal-send route (`POST /workflows/{id}/signal/{name}`) gates its
+/// payload schema validation and payload cap on `api_state.runtime`. During plugin startup (storage
+/// pool installed, `install(runtime)` not complete), `runtime` errors. An `if let Ok(runtime)`
+/// guard would skip both checks. `send_signal_idempotent` would then durably enqueue an
+/// unvalidated, uncapped payload. This test builds that state and asserts that `signal_workflow`
+/// fails closed, like `admit_update` above.
 #[tokio::test]
-#[allow(clippy::too_many_lines)] // #685: required conflict_policy field tips this pre-existing literal-heavy test to 101 lines
+#[allow(clippy::too_many_lines)] // The required conflict_policy field puts this literal-heavy test at 101 lines
 async fn signal_workflow_fails_closed_when_storage_pool_ready_but_runtime_not_installed() {
     #[derive(diesel::QueryableByName)]
     struct CountRow {
@@ -3675,14 +3644,10 @@ async fn signal_workflow_fails_closed_when_storage_pool_ready_but_runtime_not_in
     );
 }
 
-/// Issue #605/#777 (PR #1152): consider the plugin-startup boot window
-/// (storage pool installed, `install(runtime)` not yet complete). There,
-/// the runtime lookup of `rerun_workflow` returned an error WITHOUT
-/// writing the failed `workflow.rerun` audit row. Every other rejection
-/// path in this handler audits through the caller's own connection
-/// (`conn`/`exec_id_str` are already in scope by this point). Reproduce
-/// that exact state and assert the audit row is
-/// now written, mirroring the sibling boot-window tests above.
+/// In the plugin-startup boot window, the storage pool exists but `install(runtime)` has not
+/// finished. The runtime lookup of `rerun_workflow` fails there, and it must still write the failed
+/// `workflow.rerun` audit row. Every other rejection path in this handler audits through the
+/// caller's own connection. This test reproduces that state and asserts the audit row.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // matches the sibling boot-window tests above
 async fn rerun_workflow_audits_failure_when_runtime_not_installed() {
@@ -3783,10 +3748,8 @@ async fn rerun_workflow_audits_failure_when_runtime_not_installed() {
         "expected the runtime-not-started error, got: {body_text}"
     );
 
-    // The regression under test: this rejection must write a failed
-    // `workflow.rerun` audit row, like each other rejection path in the
-    // handler. This branch used to return before it called
-    // `audit_rerun_failure_on`.
+    // This rejection must write a failed `workflow.rerun` audit row, like each other rejection
+    // path in the handler. An early return before `audit_rerun_failure_on` would skip it.
     let rows: Vec<AuditRow> = diesel::sql_query(
         "SELECT status FROM harvest_audit_log WHERE operation = $1 AND target_id = $2",
     )
@@ -3838,15 +3801,13 @@ async fn setup_workflow_result_database() -> Option<(String, ContainerAsync<Post
     Some((database_url, container))
 }
 
-// ── #798: the exported deadline is re-read, never trusted ───────────────
+// ── The exported deadline is re-read, never trusted ───────────────
 
-/// Candidate discovery and the per-candidate history fetch are separate
-/// round-trips. `deadline_at` moves between them when a `PAUSED` execution
-/// resumes (#383 shifts it forward by the pause span). A fixture with the
-/// stale, *earlier* value reports less remaining budget than the live
-/// worker saw. So `should_continue_as_new()` (#772) can fire in replay and
-/// emit a `ContinueAsNew` that the recorded history cannot contain. That
-/// false divergence blocks an unchanged candidate build.
+/// Candidate discovery and the per-candidate history fetch are separate round-trips. `deadline_at`
+/// moves between them when a `PAUSED` execution resumes (shifts it forward by the pause span). A
+/// fixture with the stale, *earlier* value reports less remaining budget than the live worker saw.
+/// So `should_continue_as_new()` can fire in replay and emit a `ContinueAsNew` that the recorded
+/// history cannot contain. That false divergence blocks an unchanged candidate build.
 ///
 /// This drives the export with a candidate whose deadline is wrong on
 /// purpose. The exported document must carry the *current* value of the
@@ -4080,7 +4041,7 @@ fn history_export_candidate_query_filters_updated_window_by_latest_event_timesta
     );
 }
 
-// ── Stratified in-flight sample export (issue #798) ───────────────────────
+// ── Stratified in-flight sample export ───────────────────────
 
 fn sample_row(
     workflow_name: &str,
@@ -4112,9 +4073,8 @@ fn sample_base() -> jiff::Timestamp {
         .expect("valid timestamp")
 }
 
-/// AC1: the per-type cap applies **per workflow name**. So a noisy type can
-/// never crowd a quiet one out of the sample, which a plain global `LIMIT`
-/// does.
+/// The per-type cap applies **per workflow name**. So a noisy type can never crowd a quiet one out
+/// of the sample, which a plain global `LIMIT` does.
 #[test]
 fn stratify_sample_rows_caps_each_workflow_type_independently() {
     let base = sample_base();
@@ -4156,8 +4116,8 @@ fn stratify_sample_rows_caps_each_workflow_type_independently() {
     );
 }
 
-/// AC1: the cap is re-applied **globally** after the cross-shard union, so
-/// two shards each returning their own top-N cannot yield 2N.
+/// The cap is re-applied **globally** after the cross-shard union, so two shards each returning
+/// their own top-N cannot yield 2N.
 #[test]
 fn stratify_sample_rows_reapplies_the_cap_across_the_shard_union() {
     let base = sample_base();
@@ -4298,9 +4258,8 @@ fn stratify_sample_rows_leaves_the_per_type_cap_alone_under_the_global_budget() 
     assert_eq!(rows.len(), 12, "3 types x the per-type cap of 4");
 }
 
-/// The window `COUNT(*)` is constant within a workflow-name partition. So
-/// the population is read once per name, with the part beyond the cap that
-/// the shard did not return (AC2).
+/// The window `COUNT(*)` is constant within a workflow-name partition. So the population is read
+/// once per name, with the part beyond the cap that the shard did not return.
 #[test]
 fn shard_population_reports_the_full_partition_count_per_type() {
     let base = sample_base();
@@ -4341,10 +4300,9 @@ fn shard_population_of_no_rows_is_empty() {
 /// `schedule_run_state_summary` and `non_terminal_counts_by_workflow_name`
 /// all carry `WHERE shard_id = $N`).
 ///
-/// Without the predicate, the cross-shard fan-out runs the same statement
-/// twice against the same rows. That corrupts the manifest in both
-/// directions. `in_flight_total` doubles, so the denominator AC2 exists to
-/// state honestly becomes a lie. Each execution is sampled twice, which
+/// Without the predicate, the cross-shard fan-out runs the same statement twice against the same
+/// rows. That corrupts the manifest in both directions. `in_flight_total` doubles, so the
+/// denominator the manifest exists to state honestly becomes a lie. Each execution is sampled twice, which
 /// halves real per-type coverage while the count looks unchanged.
 #[test]
 fn history_sample_sql_scopes_to_one_logical_shard() {
@@ -4361,9 +4319,9 @@ fn history_sample_sql_scopes_to_one_logical_shard() {
     }
 }
 
-/// The built-in liveness canary (issue #796) is engine-internal. No user
-/// gate binary registers `__harvest_canary_probe*`. A sampled canary lands in
-/// `blocked` and pins the gate at exit 2 forever when the canary is enabled.
+/// The built-in liveness canary is engine-internal. No user gate binary registers
+/// `__harvest_canary_probe*`. A sampled canary lands in `blocked` and pins the gate at exit 2
+/// forever when the canary is enabled.
 ///
 /// `starts_with`, not `LIKE '…%'`. The prefix has many underscores, and `_`
 /// is a single-character wildcard in `LIKE`, so a `LIKE` form over-matches
@@ -4475,9 +4433,9 @@ fn sample_query() -> HistorySampleExportQuery {
     }
 }
 
-/// AC2, the load-bearing half: a type whose **entire** sample failed to
-/// export (each candidate blew the size ceiling) must still appear in the
-/// manifest. It shows `sampled: 0` and its **real** `in_flight_total`.
+/// The load-bearing half of the coverage record. A type whose **entire** sample failed to export
+/// must still appear in the manifest, for example when each candidate exceeds the size ceiling.
+/// It shows `sampled: 0` and its **real** `in_flight_total`.
 ///
 /// This pins the worst failure mode a coverage record can have. If
 /// `per_workflow` dropped such a type, the manifest would read as if the
@@ -4728,14 +4686,12 @@ fn manifest_reports_candidates_the_export_dropped() {
 /// A shard that dies **after** discovery selected a candidate must be
 /// recorded as a dropped candidate, not merely an unhealthy shard.
 ///
-/// The two signals gate differently, and that is the point. The shard note
-/// only flips `status` to `partial`. The #798 replay gate honours that only
-/// under the opt-in `require_complete_coverage(true)`. The failure entry
-/// makes `export_failures > 0`, which blocks the gate unconditionally
-/// (exit 2).
+/// The two signals gate differently, and that is the point. The shard note only flips `status` to
+/// `partial`. The replay gate honours that only under the opt-in `require_complete_coverage(true)`.
+/// The failure entry makes `export_failures > 0`, which blocks the gate unconditionally (exit 2).
 ///
-/// With only the shard note, a bundle with at least one survivor replayed
-/// clean and exited `0`. It silently omitted selected executions: a biased
+/// With only the shard note, a bundle with at least one survivor would replay
+/// clean and exit `0`. It would silently omit selected executions: a biased
 /// subset presented as a passing gate. A DB test cannot inject the
 /// reacquire race that triggers this, so the decision is pinned here.
 #[test]
@@ -5008,7 +4964,7 @@ fn parse_schedule_expr_with_tz_cron_tz_prefix_malformed_is_rejected() {
 
 #[test]
 fn parse_schedule_expr_with_tz_interval_over_the_cap_is_rejected() {
-    // Adding this period to a timestamp overflows (issue #2048).
+    // Adding this period to a timestamp overflows.
     let err = parse_schedule_expr_with_tz("interval:9000000000000000", "UTC")
         .expect_err("a period over the cap must be rejected");
     assert!(err.contains("must not exceed"), "{err}");
@@ -5085,7 +5041,7 @@ fn schedule_entry_timezone_field_is_serialized() {
     );
 }
 
-// ── Schedule next-fires preview API (issue #348) ─────────────────────────
+// ── Schedule next-fires preview API ─────────────────────────
 
 #[test]
 fn schedule_preview_query_accepts_from_parameter() {
@@ -5150,8 +5106,7 @@ fn candidate_schedule_preview_request_parses_minimal() {
     assert!(req.from.is_none());
 }
 
-/// An omitted `jitter_secs` gets the cron default; an explicit 0 opts out
-/// (issue #1792).
+/// An omitted `jitter_secs` gets the cron default; an explicit 0 opts out.
 #[test]
 fn requested_jitter_defaults_only_when_omitted() {
     let cron = Schedule::Cron("0 9 * * *".to_string());
@@ -5390,7 +5345,7 @@ fn build_preview_entry_jitter_latest_at_is_none_for_oversized_jitter() {
     );
 }
 
-// ── Shared remaining-run-budget derivation (issue #543 / #478) ─────────────
+// ── Shared remaining-run-budget derivation ─────────────
 
 #[test]
 fn remaining_runs_budget_subtracts_runs_started() {
@@ -5405,17 +5360,15 @@ fn remaining_runs_budget_clamps_to_zero_when_runs_started_exceeds_max() {
     assert_eq!(remaining_runs_budget(3, 5), 0);
 }
 
-// ── Backfill atomic-reservation budget decision (issue #688) ──────────────
+// ── Backfill atomic-reservation budget decision ──────────────
 
 #[test]
 fn transition_backfill_exhausted_generates_the_live_row_guarded_update() {
-    // Shape-check the exhaustion transition UPDATE without a DB (issue #688).
-    // It must read max_runs/runs_started FROM THE ROW, not from a
-    // request-start snapshot. It guards on
-    // `max_runs IS NOT NULL AND max_runs > 0 AND runs_started >= max_runs`
-    // plus exhausted_at IS NULL, and sets exhausted_at/exhausted_reason. The
-    // live `transition_backfill_exhausted_if_reached` runs the SAME macro, so
-    // an edit to the guard or the SET clause there breaks this test.
+    // Shape-check the exhaustion transition UPDATE without a DB. It must read max_runs/runs_started
+    // FROM THE ROW, not from a request-start snapshot. It guards on `max_runs IS NOT NULL AND
+    // max_runs > 0 AND runs_started >= max_runs` plus exhausted_at IS NULL, and sets
+    // exhausted_at/exhausted_reason. The live `transition_backfill_exhausted_if_reached` runs the
+    // SAME macro, so an edit to the guard or the SET clause there breaks this test.
     let at = jiff::Timestamp::now();
     let stmt = transition_backfill_exhausted_stmt!(uuid::Uuid::nil(), at);
     let sql = diesel::debug_query::<diesel::pg::Pg, _>(&stmt).to_string();
@@ -5439,12 +5392,11 @@ fn transition_backfill_exhausted_generates_the_live_row_guarded_update() {
 
 #[test]
 fn reserve_backfill_budget_slot_generates_the_guarded_conditional_update() {
-    // Shape-check the atomic reservation UPDATE without a DB (issue #688).
-    // It must increment runs_started and guard on exhausted_at IS NULL and
-    // the max_runs budget. It must RETURN the post-increment runs_started,
-    // so the caller can decide exhaustion. The live
-    // `reserve_backfill_budget_slot` runs the SAME macro, so an edit to the
-    // guard, the increment or the RETURNING clause there breaks this test.
+    // Shape-check the atomic reservation UPDATE without a DB. It must increment runs_started and
+    // guard on exhausted_at IS NULL and the max_runs budget. It must RETURN the post-increment
+    // runs_started, so the caller can decide exhaustion. The live `reserve_backfill_budget_slot`
+    // runs the SAME macro, so an edit to the guard, the increment or the RETURNING clause there
+    // breaks this test.
     let at = jiff::Timestamp::now();
     let stmt = reserve_backfill_budget_slot_stmt!(uuid::Uuid::nil(), at);
     let sql = diesel::debug_query::<diesel::pg::Pg, _>(&stmt).to_string();
@@ -5468,13 +5420,11 @@ fn reserve_backfill_budget_slot_generates_the_guarded_conditional_update() {
 
 #[test]
 fn clear_stale_max_runs_exhaustion_generates_the_guarded_clear_update() {
-    // Shape-check the release-path clear UPDATE without a DB (issue #688).
-    // It must guard on exhausted_reason = 'max_runs_exhausted', so an end_at
-    // exhaustion never comes back. It also guards on exhausted_at IS NOT NULL
-    // and the below-cap predicate, and must NULL
-    // exhausted_at/exhausted_reason. The live `release_backfill_budget_slot`
-    // runs the SAME macro, so an edit to the guard or the SET clause there
-    // breaks this test.
+    // Shape-check the release-path clear UPDATE without a DB. It must guard on exhausted_reason =
+    // 'max_runs_exhausted', so an end_at exhaustion never comes back. It also guards on
+    // exhausted_at IS NOT NULL and the below-cap predicate, and must NULL
+    // exhausted_at/exhausted_reason. The live `release_backfill_budget_slot` runs the SAME macro,
+    // so an edit to the guard or the SET clause there breaks this test.
     let at = jiff::Timestamp::now();
     let stmt = clear_stale_max_runs_exhaustion_stmt!(uuid::Uuid::nil(), at);
     let sql = diesel::debug_query::<diesel::pg::Pg, _>(&stmt).to_string();
@@ -5502,12 +5452,11 @@ fn clear_stale_max_runs_exhaustion_generates_the_guarded_clear_update() {
 
 #[test]
 fn rearm_backfill_next_run_generates_the_guarded_rearm_update() {
-    // Shape-check the release-path re-arm UPDATE without a DB (issue #688).
-    // After the clear un-exhausts a max_runs_exhausted row, it re-arms
-    // next_run_at only when that is NULL and the row is un-exhausted
-    // (exhausted_at IS NULL). It must SET next_run_at. The live
-    // `release_backfill_budget_slot` runs the SAME macro, so an edit to the
-    // guard or the SET clause there breaks this test.
+    // Shape-check the release-path re-arm UPDATE without a DB. After the clear un-exhausts a
+    // max_runs_exhausted row, it re-arms next_run_at only when that is NULL and the row is
+    // un-exhausted (exhausted_at IS NULL). It must SET next_run_at. The live
+    // `release_backfill_budget_slot` runs the SAME macro, so an edit to the guard or the SET clause
+    // there breaks this test.
     let at = jiff::Timestamp::now();
     let next = at + jiff::SignedDuration::from_secs(120);
     let stmt = rearm_backfill_next_run_stmt!(uuid::Uuid::nil(), next, at);
@@ -5526,7 +5475,7 @@ fn rearm_backfill_next_run_generates_the_guarded_rearm_update() {
     );
 }
 
-// ── Preview bound truncation (issue #543 — end_at / remaining-run budget) ──
+// ── Preview bound truncation (end_at / remaining-run budget) ──
 
 fn preview_entry_at(fire: jiff::Timestamp, fires: bool) -> ScheduleFirePreviewEntry {
     use autumn_harvest::calendar::ScheduleFirePreview;
@@ -6078,7 +6027,7 @@ fn truncate_preview_entries_zero_budget_yields_no_entries() {
 
 #[test]
 fn truncate_preview_entries_calendar_skipped_entry_after_budget_exhausted_is_dropped() {
-    // Regression test: a calendar-suppressed entry (effective_at.is_none())
+    // A calendar-suppressed entry (effective_at.is_none())
     // consumes no budget. But it must not slip past the budget-exhausted
     // cutoff once a prior entry spent the last unit. The schedule is
     // terminal at that point, skipped or not.
@@ -6120,7 +6069,7 @@ fn management_api_response_fields_includes_post_schedule_preview() {
     );
 }
 
-// ── Candidate preview handler validation (issue #348 follow-up) ──────────
+// ── Candidate preview handler validation ──────────
 
 #[test]
 fn candidate_request_invalid_skip_policy_fails_deserialization_gracefully() {
@@ -6184,7 +6133,7 @@ fn parse_schedule_error_bad_cron_attributed_to_schedule_expr() {
     );
 }
 
-// ── issue #373: registered workflow schema endpoint tests ─────────────────
+// ── Registered workflow schema endpoint tests ─────────────────
 
 fn make_schema_registry() -> Arc<HandlerRegistry> {
     fn my_input_schema() -> serde_json::Value {
@@ -6355,7 +6304,7 @@ fn schema_violation_serialises_with_field_path() {
     assert_eq!(json["field_path"], "/name");
 }
 
-// ── update-with-start route registration (issue #479) ────────────────────
+// ── update-with-start route registration ────────────────────
 
 #[test]
 fn management_api_routes_includes_post_update_with_start() {
@@ -6407,7 +6356,7 @@ fn management_api_response_fields_includes_update_with_start() {
     );
 }
 
-// ── Issue #498: cursor pagination + time-range filters ──────────────────
+// ── Cursor pagination + time-range filters ──────────────────
 
 #[test]
 fn parse_workflow_filters_parses_started_after() {
@@ -6516,7 +6465,7 @@ fn parse_workflow_filters_page_size_wins_over_limit_regardless_of_order() {
 
 #[test]
 fn parse_workflow_filters_cursor_sets_paginated() {
-    // We do not test the cursor body here (the round-trip test does that),
+    // This does not test the cursor body (the round-trip test does that),
     // just that a `cursor` param flips the paginated flag.
     let encoded = encode_workflow_list_cursor_raw(
         &"2026-06-18T10:00:00Z".parse::<jiff::Timestamp>().unwrap(),
@@ -6606,7 +6555,7 @@ fn parse_workflow_filters_without_pagination_params_not_paginated() {
     );
 }
 
-// ── Synthetic liveness canary list exclusion (issue #796, AC8) ───────────
+// ── Synthetic liveness canary list exclusion ───────────
 
 #[test]
 fn exclude_canary_from_list_hides_canaries_by_default() {
@@ -6627,13 +6576,12 @@ fn exclude_canary_from_list_includes_canaries_when_explicitly_filtered() {
     )));
 }
 
-// ── Read-path payload decoding (issue #608) ──────────────────────────────
+// ── Read-path payload decoding ──────────────────────────────
 
 #[test]
 fn decode_gate_requires_flag_and_admin() {
-    // AC1 + AC6 truth table: the decoder is obtainable only when the
-    // deployment-level opt-in flag is set AND the request has
-    // harvest-admin access. Any refactor flipping either leg is a
+    // Truth table: the decoder is obtainable only when the deployment-level opt-in flag
+    // is set AND the request has harvest-admin access. Any refactor flipping either leg is a
     // security regression.
     assert!(decode_gate(true, true), "flag on + admin ⇒ decode");
     assert!(
@@ -6663,7 +6611,7 @@ fn api_state_decode_payloads_on_read_defaults_off() {
     assert!(!state.decode_payloads_on_read());
 }
 
-// ── Read-only operator role (issue #776) ─────────────────────────────────
+// ── Read-only operator role ─────────────────────────────────
 
 fn session_with(pairs: &[(&str, &str)]) -> Session {
     let mut data = std::collections::HashMap::new();
@@ -6725,7 +6673,7 @@ async fn readonly_access_recognizes_readonly_markers_and_rejects_admin() {
 
 #[tokio::test]
 async fn readonly_access_normalizes_marker_case_and_truthy_spellings() {
-    // F2: a case-mismatched read-only marker must still be recognized —
+    // A case-mismatched read-only marker must still be recognized —
     // failing to would fail OPEN (an embedder intending restriction
     // silently grants admin). Mixed-case / padded role values.
     for role in [
@@ -6818,7 +6766,7 @@ fn classify_route_matches_class_and_precedence() {
         classify_route(&Method::GET, "/health"),
         RouteClass::PublicSafe
     );
-    // Newly-classified #776 mutations.
+    // Newly-classified mutations.
     assert_eq!(
         classify_route(&Method::POST, "/admin/circuits/act/force-open"),
         RouteClass::Mutating
@@ -6904,7 +6852,6 @@ fn route_class_matchers_build_without_conflict() {
 
 #[test]
 fn requires_admin_scope_matches_only_token_management() {
-    // Issue #1803.
     let id = "0b7e6a52-4a3c-4f62-9d55-1f6a1c0a7e11";
     assert!(requires_admin_scope(
         &axum::http::Method::POST,
@@ -6945,7 +6892,7 @@ fn requires_admin_scope_matches_only_token_management() {
 #[test]
 fn execution_id_in_path_decodes_only_execution_params() {
     use autumn_harvest::types::{ExecutionId, ShardId};
-    // Issue #1803: only execution-id positions yield a shard.
+    // Only execution-id positions yield a shard.
     let exec = ExecutionId::new_for_shard(ShardId::new(7));
     for path in [
         format!("/workflows/{exec}"),
@@ -7004,9 +6951,9 @@ fn normalize_route_template_rewrites_params_positionally() {
     );
 }
 
-/// issue #1353: a literal trailing slash must survive normalization as a
-/// distinct template, or its `matchit` insert collides with the no-slash
-/// sibling (`route_class_matchers_build_without_conflict` catches this).
+/// A literal trailing slash must survive normalization as a distinct template, or its `matchit`
+/// insert collides with the no-slash sibling (`route_class_matchers_build_without_conflict` catches
+/// this).
 #[test]
 fn normalize_route_template_preserves_a_trailing_slash() {
     assert_eq!(
@@ -7054,8 +7001,8 @@ fn sse_frame_data_decodes_envelope_when_decoder_active_and_is_identity_when_none
         "fixture sanity: the stored frame carries a codec envelope"
     );
 
-    // Decoder inactive (flag off / non-admin): identical to today's
-    // sse_data closure — the raw inner `data` object, envelope included.
+    // Decoder inactive (flag off or non-admin): the frame is the raw inner
+    // `data` object, envelope included.
     let raw_frame = sse_frame_data(&event_data, None);
     let raw: serde_json::Value = serde_json::from_str(&raw_frame).expect("frame is JSON");
     assert_eq!(
@@ -7073,7 +7020,7 @@ fn sse_frame_data_decodes_envelope_when_decoder_active_and_is_identity_when_none
     );
 }
 
-// ── issue #780: the run-graph readers must see DECODED payloads ────────
+// ── The run-graph readers must see DECODED payloads ────────
 //
 // `dag_retry::is_compensation_dispatch` reads `ActivityScheduled.input`, a
 // payload-bearing field. On a codec-encrypting or payload-offloading
@@ -7103,9 +7050,8 @@ fn compensation_dispatch_event() -> autumn_harvest::WorkflowEvent {
     }
 }
 
-/// The forward dispatch of node `a`, which is what makes the compensation
-/// envelope's `dag_compensate` corroborate (issue #780: the
-/// corroboration is *dispatch*, not completion).
+/// The forward dispatch of node `a`, which is what makes the compensation envelope's
+/// `dag_compensate` corroborate (the corroboration is *dispatch*, not completion).
 fn forward_dispatch_event(name: &str) -> autumn_harvest::WorkflowEvent {
     autumn_harvest::WorkflowEvent::ActivityScheduled {
         activity_id: autumn_harvest::types::ActivityExecId::new(),
@@ -7117,9 +7063,8 @@ fn forward_dispatch_event(name: &str) -> autumn_harvest::WorkflowEvent {
 
 #[test]
 fn graph_history_needs_inflation_detects_opaque_payload_fields() {
-    // A plain history needs no inflation pass at all — the default
-    // deployment (identity codecs, no payload store) must stay byte-for-byte
-    // on the pre-#780 path.
+    // A plain history needs no inflation pass at all — the default deployment (identity codecs, no
+    // payload store) must skip the pass.
     let clean = vec![forward_dispatch_event("a"), compensation_dispatch_event()];
     assert!(
         !graph_history_needs_inflation(&clean),
@@ -7160,17 +7105,15 @@ fn graph_history_needs_inflation_detects_opaque_payload_fields() {
     );
 }
 
-/// An offload reference that survives the pass must FAIL the retry, not
-/// silently pass through as an opaque payload (issue #780).
+/// An offload reference that survives the pass must FAIL the retry, not silently pass through as an
+/// opaque payload.
 ///
-/// The reachable shape is a *configuration removal*. A deployment with a
-/// `PayloadStore` offloaded an oversized compensation envelope. The store
-/// was then unregistered, or failed to construct at boot. On the next read
-/// `offloader` is `None`, so the inflate pass is skipped. `decode_event`
-/// returns the reference verbatim, and nothing else rejects it, because it
-/// is not a codec envelope. The issue #780 signal-2 guard then looks for
-/// `dag_compensate` inside `{"_harvest_offload_envelope": 1, ...}` and finds
-/// nothing. So a run that fully rolled back reads as retryable.
+/// The reachable shape is a *configuration removal*. A deployment with a `PayloadStore` offloaded
+/// an oversized compensation envelope. The store was then unregistered, or failed to construct at
+/// boot. On the next read `offloader` is `None`, so the inflate pass is skipped. `decode_event`
+/// returns the reference verbatim, and nothing else rejects it, because it is not a codec envelope.
+/// The signal-2 guard then looks for `dag_compensate` inside `{"_harvest_offload_envelope": 1,...}`
+/// and finds nothing. So a run that fully rolled back reads as retryable.
 #[tokio::test]
 async fn a_residual_offload_reference_fails_closed_when_no_store_is_configured() {
     use autumn_harvest::WorkflowEvent;
@@ -7203,8 +7146,8 @@ async fn a_residual_offload_reference_fails_closed_when_no_store_is_configured()
     );
 }
 
-/// The default deployment — no payload store, no offloaded payloads — must
-/// stay byte-for-byte on the path that predates the surviving-reference check.
+/// The default deployment has no payload store and no offloaded payloads. It must skip the
+/// surviving-reference check.
 #[tokio::test]
 async fn a_plain_history_still_passes_with_no_store_configured() {
     let codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
@@ -7232,8 +7175,8 @@ async fn a_codec_encoded_compensation_dispatch_is_only_recognised_after_decoding
         .map(|e| serde_json::from_value(codecs.encode_event(e).expect("encode")).expect("re-deser"))
         .collect();
 
-    // RED without the fix: the predicate cannot see through the envelope, so
-    // the compensator reads as an ordinary forward dispatch.
+    // Without the pass, the predicate cannot see through the envelope, so the compensator reads as
+    // an ordinary forward dispatch.
     let stored_dispatched = crate::dag_retry::dispatched_activity_names(&stored);
     let WorkflowEvent::ActivityScheduled { input, .. } = &stored[1] else {
         panic!("fixture");
@@ -7244,8 +7187,8 @@ async fn a_codec_encoded_compensation_dispatch_is_only_recognised_after_decoding
              precisely why the caller must decode before applying the filter"
     );
 
-    // GREEN: after the caller's in-memory pass the predicate sees the real
-    // envelope and excludes the compensator.
+    // After the caller's in-memory pass, the predicate sees the real envelope and excludes the
+    // compensator.
     let decoded = inflate_and_decode_events(&stored, &codecs, None)
         .await
         .expect("decode must succeed with the codec registered");
@@ -7268,8 +7211,8 @@ async fn a_codec_encoded_compensation_dispatch_is_only_recognised_after_decoding
     );
 }
 
-/// Byte-reversal test codec + envelope fixtures shared by the #608 unit
-/// tests below (the SSE frame test above keeps its own local copy).
+/// Byte-reversal test codec + envelope fixtures shared by the unit tests below (the SSE frame test
+/// above keeps its own local copy).
 #[derive(Debug)]
 struct ReverseReadPathCodec;
 
@@ -7289,7 +7232,7 @@ impl autumn_harvest::payload_codec::PayloadCodec for ReverseReadPathCodec {
     }
 }
 
-// ── issue #809 / PR #1188: decode exactly what is surfaced ──────────────
+// ── Decode exactly what is surfaced ──────────────
 //
 // The per-row activity facts carry `last_error` RAW so a LOSING row's
 // encrypted error is never decrypted and never written to the
@@ -7439,7 +7382,7 @@ fn eligibility_honours_declared_build_compatibility() {
         &compat,
         ""
     ));
-    // An empty-build worker cannot claim a pinned task (issue #1805).
+    // An empty-build worker cannot claim a pinned task.
     let legacy = vec![eligibility_worker(
         "w-legacy",
         &["default"],
@@ -7778,8 +7721,8 @@ fn a_losing_rows_error_is_never_decoded_or_audited() {
     use autumn_harvest::stall_diagnosis::BlockedOn;
 
     let codecs = reversing_codecs();
-    // The fan-out case (issue #809): a retrying row loses precedence to a
-    // paused-queue row, so its error never reaches the caller.
+    // The fan-out case: a retrying row loses precedence to a paused-queue row, so its error never
+    // reaches the caller.
     let mut winner = BlockedOn::ActivityQueuePaused {
         queue: "payments".to_string(),
         activity_name: Some("charge_card".to_string()),
@@ -8001,9 +7944,8 @@ fn decode_workflow_execution_fields_counts_failures_per_field() {
 
 #[test]
 fn pending_activity_input_field_is_omitted_when_none() {
-    // The AC1 byte-identity guarantee for /stack hangs on this serde
-    // contract. `input: None` (flag off or non-admin) must not emit the key,
-    // so pre-#608 responses stay byte-for-byte identical.
+    // The flag-off shape of /stack hangs on this serde contract. `input: None` (flag off or
+    // non-admin) must not emit the key.
     let off = pending_with_checkpoint(None);
     assert!(off.input.is_none(), "fixture sanity: input starts None");
     let off_json = serde_json::to_string(&off).expect("serialize");
@@ -8011,8 +7953,7 @@ fn pending_activity_input_field_is_omitted_when_none() {
         !off_json.contains("\"input\""),
         "flag-off PendingActivity JSON must omit the input key entirely: {off_json}"
     );
-    // The input-budget companion fields (PR #936 review) share the same
-    // contract: absent (None) with decoding off.
+    // The input-budget companion fields share the same contract: absent (None) with decoding off.
     for key in ["input_truncated", "input_omitted_for_budget", "input_bytes"] {
         assert!(
             !off_json.contains(key),
@@ -8041,7 +7982,7 @@ fn pending_activity_input_field_is_omitted_when_none() {
     );
 }
 
-// ── #773: last_failure on PendingActivity / PendingLocalActivity ──────────
+// ── Last_failure on PendingActivity / PendingLocalActivity ──────────
 
 #[test]
 fn latest_failures_by_activity_keeps_latest_per_activity() {
@@ -8088,7 +8029,7 @@ fn latest_failures_by_activity_keeps_latest_per_activity() {
     let map = latest_failures_by_activity(&events);
     assert_eq!(map.len(), 2, "one entry per distinct activity_id");
 
-    // AC4: the LATEST recorded failure (highest event_id) wins for act_a.
+    // the LATEST recorded failure (highest event_id) wins for act_a.
     let a = map.get(&act_a.as_uuid()).expect("act_a present");
     assert_eq!(a.attempt, 3);
     assert_eq!(a.error, "attempt 3 failed");
@@ -8170,8 +8111,8 @@ fn latest_failures_by_activity_ignores_non_local_failed_events() {
 
 #[test]
 fn pending_activity_last_failure_field_is_omitted_when_none() {
-    // AC3: a never-failed pending activity omits `last_failure` entirely so
-    // the healthy-run response is byte-identical to pre-#773 builds.
+    // A never-failed pending activity omits `last_failure` entirely, so the healthy-run response
+    // has no such key.
     let off = pending_with_checkpoint(None);
     assert!(off.last_failure.is_none(), "fixture sanity");
     let off_json = serde_json::to_string(&off).expect("serialize");
@@ -8180,8 +8121,8 @@ fn pending_activity_last_failure_field_is_omitted_when_none() {
         "flag-off PendingActivity JSON must omit the last_failure key: {off_json}"
     );
 
-    // Regular (task-row) path shape: failed_at=None and details=None, so
-    // BOTH are omitted; the remaining AC2 keys are present.
+    // Regular (task-row) path shape: failed_at=None and details=None, so BOTH are omitted; the
+    // remaining keys are present.
     let on = PendingActivity {
         last_failure: Some(LastFailure {
             error_type: "Error".to_string(),
@@ -8373,15 +8314,13 @@ async fn respond_with_workflow_result_decodes_output_and_error_fields() {
     );
 }
 
-/// Issue #810: the optional `condition` field of the registration request.
-/// It rides the request as raw JSON, so a bad condition never trips the axum
-/// Json extractor into a 422 plain-text rejection. The handler decodes it
-/// with `decode_trigger_condition`. That gives the AC-mandated 400 for
-/// unknown operators, over-cap trees and malformed paths alike. A legacy
-/// body without the field still deserializes (`None`).
+/// The optional `condition` field of the registration request. It rides the request as raw JSON, so
+/// a bad condition never trips the axum Json extractor into a 422 plain-text rejection. The handler
+/// decodes it with `decode_trigger_condition`. That gives a 400 for unknown operators, over-cap
+/// trees and malformed paths alike. A body without the field still deserializes (`None`).
 #[test]
 fn create_completion_trigger_request_condition_serde() {
-    // Legacy body (no condition key) → None, decoded to no guard.
+    // A body with no condition key gives `None`, which decodes to no guard.
     let legacy: CreateCompletionTriggerRequest = serde_json::from_value(serde_json::json!({
         "source_workflow_name": "a",
         "target_workflow_name": "b",
@@ -8458,19 +8397,16 @@ fn format_prometheus_metrics_formats_correctly() {
 
     let out = format_prometheus_metrics(&signals);
 
-    // Assert backlog
     assert!(out.contains("# HELP harvest_queue_backlog Count of pending tasks ready for execution (scheduled_at <= NOW)"));
     assert!(out.contains("# TYPE harvest_queue_backlog gauge"));
     assert!(out.contains("harvest_queue_backlog{queue=\"default\"} 10"));
     assert!(out.contains("harvest_queue_backlog{queue=\"emails_\\\"escaped\\\"_\\\\test\"} 100"));
 
-    // Assert in_flight
     assert!(out.contains("# HELP harvest_queue_in_flight Count of currently executing tasks"));
     assert!(out.contains("# TYPE harvest_queue_in_flight gauge"));
     assert!(out.contains("harvest_queue_in_flight{queue=\"default\"} 5"));
     assert!(out.contains("harvest_queue_in_flight{queue=\"emails_\\\"escaped\\\"_\\\\test\"} 20"));
 
-    // Assert scheduled
     assert!(out.contains(
         "# HELP harvest_queue_scheduled Count of future-scheduled tasks (scheduled_at > NOW)"
     ));
@@ -8478,7 +8414,6 @@ fn format_prometheus_metrics_formats_correctly() {
     assert!(out.contains("harvest_queue_scheduled{queue=\"default\"} 2"));
     assert!(out.contains("harvest_queue_scheduled{queue=\"emails_\\\"escaped\\\"_\\\\test\"} 50"));
 
-    // Assert active_workers
     assert!(out.contains("# HELP harvest_queue_active_workers Count of healthy, non-draining worker processes polling this queue"));
     assert!(out.contains("# TYPE harvest_queue_active_workers gauge"));
     assert!(out.contains("harvest_queue_active_workers{queue=\"default\"} 3"));
@@ -8487,8 +8422,8 @@ fn format_prometheus_metrics_formats_correctly() {
     );
 }
 
-// ── issue #756: cross-shard fan-out pool resolution + merge during
-// shard degradation ──────────────────────────────────────────────────────
+// ── Cross-shard fan-out pool resolution + merge during shard degradation
+// ──────────────────────────────────────────────────────
 
 /// A `WorkflowExecution` stub with a deterministic id + `created_at`.
 fn exec_at(id_byte: u8, created_at: jiff::Timestamp) -> WorkflowExecution {
@@ -8567,12 +8502,11 @@ fn sched_named(
 
 #[test]
 fn resolve_expected_shard_pools_flags_poolless_shard_not_default_fallback() {
-    // Mid a shard-add rollout, `expected_shards` surfaces shard 1 but this
-    // process has no pool for it. Resolution MUST return None for shard 1 —
-    // NOT the default shard's pool (which `ShardedDbPool::pool_for` would
-    // return). A default fallback would query the wrong DB, duplicate
-    // default-shard rows, and let `status` falsely read `complete`
-    // (issue #756 review). The pool never connects; `.build()` is lazy.
+    // Mid a shard-add rollout, `expected_shards` surfaces shard 1 but this process has no pool for
+    // it. Resolution MUST return None for shard 1 — NOT the default shard's pool (which
+    // `ShardedDbPool::pool_for` would return). A default fallback would query the wrong DB,
+    // duplicate default-shard rows, and let `status` falsely read `complete`. The pool never
+    // connects; `.build()` is lazy.
     let live_shard_pool = workflow_result_test_pool("postgres://harvest:harvest@127.0.0.1:1/never");
     let mut pools = BTreeMap::new();
     pools.insert(0, live_shard_pool);
@@ -8650,11 +8584,9 @@ fn build_workflow_fanout_page_paginates_during_degradation() {
 
 #[test]
 fn a_staging_pair_collapses_to_the_live_row_by_default() {
-    // Issue #1317 review: the default per-shard predicate excludes
-    // `MIGRATED` but not `MIGRATING`. A mid-migration execution can
-    // therefore reach this merge step twice under the SAME id -- the
-    // source's live row and the target's staged copy. The default
-    // listing must show it once, as the live row.
+    // The default per-shard predicate excludes `MIGRATED` but not `MIGRATING`. A mid-migration
+    // execution can therefore reach this merge step twice under the SAME id -- the source's live
+    // row and the target's staged copy. The default listing must show it once, as the live row.
     let t = jiff::Timestamp::now();
     let mut live = exec_at(1, t);
     live.state = "RUNNING".to_string();
@@ -8672,11 +8604,10 @@ fn a_staging_pair_collapses_to_the_live_row_by_default() {
 
 #[test]
 fn an_orphaned_migrating_copy_stays_visible_with_no_live_counterpart() {
-    // Issue #1317 review: if the process crashes between `commit_cutover`
-    // and `activate_target`, the source has already sealed to `MIGRATED`
-    // (excluded upstream). The target is the SOLE surviving copy, still
-    // `MIGRATING`. It must not also be dropped here, or the execution
-    // becomes invisible for as long as that window lasts.
+    // If the process crashes between `commit_cutover` and `activate_target`, the source has already
+    // sealed to `MIGRATED` (excluded upstream). The target is the SOLE surviving copy, still
+    // `MIGRATING`. It must not also be dropped here, or the execution becomes invisible for as long
+    // as that window lasts.
     let t = jiff::Timestamp::now();
     let mut staged = exec_at(1, t);
     staged.state = "MIGRATING".to_string();
@@ -8692,10 +8623,9 @@ fn an_orphaned_migrating_copy_stays_visible_with_no_live_counterpart() {
 
 #[test]
 fn an_explicit_state_filter_skips_the_staging_dedupe() {
-    // The dedupe is scoped to the default listing (issue #1317 review).
-    // An operator who explicitly asked for both states wants to see
-    // both rows. This mirrors the diagnostic `state=MIGRATED` escape
-    // hatch already preserved for the sealed-source case.
+    // The dedupe is scoped to the default listing. An operator who explicitly asked for both states
+    // wants to see both rows. This mirrors the diagnostic `state=MIGRATED` escape hatch already
+    // preserved for the sealed-source case.
     let t = jiff::Timestamp::now();
     let mut live = exec_at(1, t);
     live.state = "RUNNING".to_string();
@@ -8775,7 +8705,7 @@ fn build_history_bloat_fanout_sorts_by_count_descending_and_names_down_shard() {
     assert_eq!(page.rows.len(), 2);
     assert_eq!(page.rows[0].history_event_count, Some(9_000));
     assert_eq!(page.rows[1].history_event_count, Some(500));
-    // (d) partial + shard 1 named (issue #756).
+    // (d) partial + shard 1 named.
     assert_eq!(page.status, FanoutStatus::Partial);
     assert_eq!(page.unavailable_shards.len(), 1);
     assert_eq!(page.unavailable_shards[0].shard_id, 1);
@@ -8869,11 +8799,11 @@ fn build_schedule_fanout_sorts_and_names_down_shard_during_degradation() {
     assert_eq!(page.unavailable_shards[0].shard_id, 1);
 }
 
-// ── issue #697: explicit shard placement parsing (pure, no DB) ──────────
+// ── Explicit shard placement parsing (pure, no DB) ──────────
 
 #[test]
 fn placement_defaults_to_auto_when_neither_field_is_supplied() {
-    // AC1: omitting both fields must be byte-for-byte today's behaviour.
+    // Omitting both fields gives automatic placement.
     let placement = parse_shard_placement(None, None).expect("no placement is valid");
     assert_eq!(placement, ShardPlacement::Auto);
     assert!(placement.is_auto());
@@ -8938,8 +8868,8 @@ fn placement_rejects_a_blank_residency_key() {
     }
 }
 
-// ── issue #743: DAG-level execution_timeout/sla -- schedule API surfacing (AC9),
-//    pure (no DB): resolve_schedule_deadline_secs directly. ──────────────────
+// ── DAG-level execution_timeout/sla -- schedule API surfacing, pure (no DB):
+// resolve_schedule_deadline_secs directly. ──────────────────
 
 fn deadline_info_fixture(
     name: &'static str,
@@ -9013,9 +8943,8 @@ fn resolve_schedule_deadline_secs_propagates_declared_values_verbatim() {
 
 #[test]
 fn resolve_schedule_deadline_secs_clamps_sla_to_execution_timeout() {
-    // AC5's read-side manifestation: sla (10h) > execution_timeout (1h)
-    // must resolve CLAMPED to the 1h ceiling, mirroring the same clamp
-    // `clamp_info_default_sla` applies at start time.
+    // Read side of the SLA clamp. With sla (10h) > execution_timeout (1h), the read must resolve
+    // CLAMPED to the 1h ceiling. `clamp_info_default_sla` applies the same clamp at start time.
     let registry = HandlerRegistry::new(
         vec![deadline_info_fixture(
             "clamp_wf",
@@ -9033,8 +8962,7 @@ fn resolve_schedule_deadline_secs_clamps_sla_to_execution_timeout() {
 
 #[test]
 fn resolve_schedule_deadline_secs_leaves_undeclared_fields_none() {
-    // AC7: zero regression -- a workflow declaring neither attribute
-    // resolves to (None, None), identical to a pre-#743 schedule read.
+    // A workflow declaring neither attribute resolves to (None, None).
     let registry =
         HandlerRegistry::new(vec![deadline_info_fixture("plain_wf", None, None)], vec![]);
     assert_eq!(
@@ -9045,12 +8973,10 @@ fn resolve_schedule_deadline_secs_leaves_undeclared_fields_none() {
 
 #[test]
 fn resolve_schedule_deadline_secs_applies_fleet_wide_ceiling() {
-    // Issue #743 (PR #1141): the resolver used to report the RAW declared
-    // execution_timeout/sla. With a fleet-wide
-    // `max_workflow_execution_timeout` ceiling, that disagrees with what a
-    // real fire sets on deadline_at/sla_deadline_at. The advertised timeout
-    // AND the sla (clamped against the CEILED timeout, not the raw one) must
-    // show the 1h ceiling, never the raw 10h/8h declarations.
+    // Reporting the RAW declared execution_timeout/sla would be wrong. With a fleet-wide
+    // `max_workflow_execution_timeout` ceiling, that disagrees with what a real fire sets on
+    // deadline_at/sla_deadline_at. The advertised timeout AND the sla (clamped against the CEILED
+    // timeout, not the raw one) must show the 1h ceiling, never the raw 10h/8h declarations.
     let registry = HandlerRegistry::new(
         vec![deadline_info_fixture(
             "ceiling_wf",
@@ -9090,16 +9016,12 @@ fn resolve_schedule_deadline_secs_ceiling_never_widens_a_smaller_declared_value(
 
 #[test]
 fn schedule_entry_from_row_resolves_execution_timeout_and_sla_for_a_dag_schedule() {
-    // Closes the gap left by the 5 tests above, which use only
-    // plain-workflow-named schedules. The `name` of a `kind: "dag"` row
-    // resolves to `s.dag_name` (see the `(kind, name)` derivation in
-    // `schedule_entry_from_row`). `HarvestBuilder::dags(...)` auto-registers
-    // the shadow `WorkflowInfo` of a unified DAG under that SAME name in
-    // `registry.workflows` (`DagInfo::as_workflow_info()` ->
-    // `self.workflows.push(workflow_info)`). So `resolve_schedule_deadline_secs`
-    // must resolve `kind: "dag"` schedules like plain-workflow ones. That is
-    // the "ONE lookup covers both schedule kinds identically" claim on
-    // `resolve_schedule_deadline_secs`.
+    // The tests above use only plain-workflow schedules. The `name` of a `kind: "dag"` row resolves
+    // to `s.dag_name` (see the `(kind, name)` derivation in `schedule_entry_from_row`).
+    // `HarvestBuilder::dags(...)` registers the shadow `WorkflowInfo` of a unified DAG under that
+    // SAME name in `registry.workflows` (`DagInfo::as_workflow_info()`). So
+    // `resolve_schedule_deadline_secs` must resolve `kind: "dag"` schedules like plain-workflow
+    // ones, with one lookup for both kinds.
     let registry = HandlerRegistry::new(
         vec![deadline_info_fixture(
             "nightly_reconciliation",
@@ -9127,7 +9049,7 @@ fn schedule_entry_from_row_resolves_execution_timeout_and_sla_for_a_dag_schedule
     assert_eq!(entry.sla_secs, Some(10_800));
 }
 
-// ── Stall diagnosis (issue #809) — derivation helpers ──────────────────
+// ── Stall diagnosis — derivation helpers ──────────────────
 
 #[test]
 fn circuit_cooldown_until_derives_an_absolute_deadline() {
@@ -9229,9 +9151,8 @@ fn contributing_reasons_skip_claim_gates_for_a_claimed_row() {
 #[test]
 fn contributing_reasons_report_an_orphaned_claimed_row() {
     use autumn_harvest::stall_diagnosis::PendingActivityFacts;
-    // The converse: a claimed row whose fleet is gone (issue #367) is an
-    // orphan. Worker liveness is not a claim-time gate, so it holds for a
-    // claimed row too.
+    // The converse: a claimed row whose fleet is gone is an orphan. Worker liveness is not a
+    // claim-time gate, so it holds for a claimed row too.
     let facts = PendingActivityFacts {
         activity_name: Some("send_email".to_string()),
         queue: "email".to_string(),
@@ -9298,10 +9219,9 @@ fn contributing_reasons_use_claimant_liveness_for_a_held_row() {
 #[test]
 fn contributing_reasons_report_an_orphan_even_when_an_active_peer_covers_the_queue() {
     use autumn_harvest::stall_diagnosis::PendingActivityFacts;
-    // The mirror image: the recorded claimant is gone (a poison-pill orphan,
-    // issue #367) while a healthy Active peer still covers the queue. A peer
-    // cannot pick up an already-claimed row, so the classifier reports
-    // `activity_no_worker` and the reason code must be present.
+    // The mirror image: the recorded claimant is gone (a poison-pill orphan) while a healthy Active
+    // peer still covers the queue. A peer cannot pick up an already-claimed row, so the classifier
+    // reports `activity_no_worker` and the reason code must be present.
     let facts = PendingActivityFacts {
         activity_name: Some("send_email".to_string()),
         queue: "email".to_string(),
@@ -9334,9 +9254,8 @@ fn contributing_reasons_report_an_orphan_even_when_an_active_peer_covers_the_que
 #[test]
 fn contributing_reasons_omit_circuit_open_once_the_organic_cooldown_clears_by_dispatch() {
     use autumn_harvest::stall_diagnosis::{BlockingCircuitPhase, PendingActivityFacts};
-    // Issue #1371: the headline verdict already skips `circuit_open` for
-    // an organic trip whose cooldown clears by the row's own effective
-    // dispatch instant. The reason codes must agree, or the response
+    // The headline verdict already skips `circuit_open` for an organic trip whose cooldown clears
+    // by the row's own effective dispatch instant. The reason codes must agree, or the response
     // contradicts its documented "currently holds" contract.
     let now = jiff::Timestamp::now();
     let facts = PendingActivityFacts {
@@ -9501,29 +9420,28 @@ fn effective_capabilities_are_none_when_neither_source_has_any() {
 /// verdict.
 #[test]
 fn local_circuit_snapshot_is_authoritative_only_for_a_sole_local_eligible_worker() {
-    // Sole eligible worker, and it is us: our breaker IS the one that will
-    // be consulted at dispatch.
+    // The local worker is the sole eligible worker, so its breaker is the one dispatch consults.
     assert!(local_circuit_snapshot_is_authoritative(
         &["w-local"],
         Some("w-local")
     ));
 
-    // A peer is also eligible: its breaker may be closed, so our local
-    // snapshot cannot support a fleet-wide verdict.
+    // A peer is also eligible. Its breaker may be closed, so the local snapshot cannot support a
+    // fleet-wide verdict.
     assert!(!local_circuit_snapshot_is_authoritative(
         &["w-local", "w-peer"],
         Some("w-local")
     ));
 
-    // The sole eligible worker is someone else entirely — our breaker is
-    // irrelevant to this task.
+    // The sole eligible worker is a different worker, so the local breaker does not apply to this
+    // task.
     assert!(!local_circuit_snapshot_is_authoritative(
         &["w-peer"],
         Some("w-local")
     ));
 
-    // No co-located worker in this process (an API-only replica): nothing
-    // drives our registry, so it describes no dispatcher at all.
+    // No worker runs in this process (an API-only replica). Nothing drives the local registry, so
+    // it describes no dispatcher.
     assert!(!local_circuit_snapshot_is_authoritative(&["w-peer"], None));
 
     // No eligible worker at all -- `activity_no_worker` outranks the
@@ -9622,12 +9540,11 @@ fn registry_fallback_binds_only_to_a_worker_on_the_local_build() {
 
     // The default, no-build-routing deployment: no worker (nor this process)
     // advertises a build identity. So they count as one build, and the
-    // fallback binds exactly as it did before.
+    // fallback binds.
     assert!(registry_fallback_binds("", ""));
 
-    // Rolling deploy: the worker runs a DIFFERENT build, whose handler may
-    // declare no requirement at all. We have no evidence about it, so the
-    // fallback must not be used to reject it.
+    // Rolling deploy: the worker runs a DIFFERENT build, whose handler may declare no requirement
+    // at all. Nothing shows what that build requires, so the fallback must not reject the worker.
     assert!(!registry_fallback_binds("build-old", "build-new"));
 
     // One side unidentified is still not evidence of a shared build.
@@ -9698,9 +9615,8 @@ fn registry_fallback_does_not_gate_a_worker_on_a_different_build() {
         "a worker on another build must not be rejected on OUR registry's requirement"
     );
 
-    // Control 1 -- the registry fallback (issue #809) still applies. A worker
-    // on the SAME build is still gated by the fallback, because the local
-    // registry does describe its handler.
+    // Control 1 -- the registry fallback still applies. A worker on the SAME build is still gated
+    // by the fallback, because the local registry does describe its handler.
     let same_build = vec![eligibility_worker(
         "w-new",
         &["payments"],
@@ -9748,7 +9664,7 @@ fn registry_fallback_does_not_gate_a_worker_on_a_different_build() {
     );
 }
 
-// ── issue #1190: build-scope the rate-limit bypass ──────────────────────
+// ── Build-scope the rate-limit bypass ──────────────────────
 
 /// Build the `worker_build_ids` map `rate_limit_gate_applies` and
 /// `every_eligible_worker_is_on_the_local_build` expect, exactly as
@@ -9784,9 +9700,8 @@ fn every_eligible_worker_is_on_the_local_build_requires_unanimous_agreement() {
         "build-new",
     ));
 
-    // The default, no-build-routing deployment: no worker (nor this process)
-    // advertises a build identity. So it behaves exactly like a single-build
-    // fleet. This is the AC3 regression pin.
+    // The default, no-build-routing deployment: no worker (nor this process) advertises a build
+    // identity. So it behaves exactly like a single-build fleet.
     let no_build_routing = vec![
         eligibility_worker("w-a", &["payments"], "", serde_json::json!({})),
         eligibility_worker("w-b", &["payments"], "", serde_json::json!({})),
@@ -9797,10 +9712,9 @@ fn every_eligible_worker_is_on_the_local_build_requires_unanimous_agreement() {
         "",
     ));
 
-    // Vacuously TRUE for no eligible workers (issue #1190). With no
-    // candidate worker, there is no OTHER build to disagree with.
-    // `contributing_reason_codes` still needs a genuine rate-limit fact to
-    // survive, even when `activity_no_worker` wins the headline verdict.
+    // Vacuously TRUE for no eligible workers. With no candidate worker, there is no OTHER build to
+    // disagree with. `contributing_reason_codes` still needs a genuine rate-limit fact to survive,
+    // even when `activity_no_worker` wins the headline verdict.
     assert!(every_eligible_worker_is_on_the_local_build(
         &[],
         &ids,
@@ -9818,19 +9732,15 @@ fn every_eligible_worker_is_on_the_local_build_requires_unanimous_agreement() {
     ));
 }
 
-/// AC1: a task whose activity is breaker-tracked locally, but whose only
-/// eligible worker is on another build, must not get that local fact. The
-/// local tracked/untracked fact is unreliable off-build, so the gate does
-/// not apply. Per the endpoint's direction-of-safety rule, it is not reported
-/// as a rate-limit block either.
+/// A task whose activity is breaker-tracked locally, but whose only eligible worker is on another
+/// build, must not get that local fact. The local tracked/untracked fact is unreliable off-build,
+/// so the gate does not apply. Per the endpoint's direction-of-safety rule, it is not reported as a
+/// rate-limit block either.
 ///
-/// Note the short-circuit: `rate_limit_gate_applies` returns `false` here on
-/// `!locally_tracked` alone, without a check of build agreement. There is
-/// no cross-process breaker registry to consult (see the "why it was not
-/// fixed on #1188" section of issue #1190). So a build mismatch on this
-/// side cannot become a positive detection. It can only be kept from being
-/// masked by a build check that would wrongly vouch for it. The bucket is
-/// consulted here no more and no less than before this fix. The residual
+/// Note the short-circuit: `rate_limit_gate_applies` returns `false` here on `!locally_tracked`
+/// alone, without a check of build agreement. There is no cross-process breaker registry to
+/// consult. So a build mismatch on this side cannot become a positive detection. It can only be
+/// kept from being masked by a build check that would wrongly vouch for it. The residual
 /// false-negative risk is accepted, like the fleet-wide breaker outage that
 /// `local_circuit_snapshot_is_authoritative` already declines to detect.
 #[test]
@@ -9849,12 +9759,11 @@ fn rate_limit_gate_does_not_apply_when_tracked_locally_but_eligible_peer_differs
     ));
 }
 
-/// AC2: take a task whose activity is NOT breaker-tracked locally, with its
-/// only eligible worker on another build. The bucket must not be its
-/// verdict either. The build of that peer may track the breaker. Its real
-/// gate is then dispatch-time, not this bucket. A report of
-/// `activity_rate_limited` / `activity_rate_limit_bucket_missing` would be a
-/// false positive on a `stalled` verdict, the worse direction.
+/// A task whose activity is NOT breaker-tracked locally, with its only eligible worker on another
+/// build. The bucket must not be its verdict either. The build of that peer may track the breaker.
+/// Its real gate is then dispatch-time, not this bucket. A report of `activity_rate_limited` /
+/// `activity_rate_limit_bucket_missing` would be a false positive on a `stalled` verdict, the worse
+/// direction.
 #[test]
 fn rate_limit_gate_does_not_apply_when_untracked_locally_but_eligible_peer_differs_build() {
     let workers = vec![eligibility_worker(
@@ -9871,9 +9780,9 @@ fn rate_limit_gate_does_not_apply_when_untracked_locally_but_eligible_peer_diffe
     ));
 }
 
-/// AC3: a single-build fleet behaves exactly as before this fix. So does a
-/// deployment with no build ids, where each worker and this process
-/// advertise `""`. The gate applies iff the activity is not locally tracked.
+/// A single-build fleet uses the plain rule: the gate applies iff the activity is not locally
+/// tracked. So does a deployment with no build ids, where each worker and this process advertise
+/// `""`.
 #[test]
 fn rate_limit_gate_applies_exactly_as_before_on_a_single_build_fleet() {
     let workers = vec![
