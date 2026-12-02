@@ -77,7 +77,7 @@ dependencies = [
  "deadpool",
  "diesel",
  "diesel-async",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "serde",
  "serde_json",
  "tempfile",
@@ -422,7 +422,7 @@ dependencies = [
  "autumn-harvest-agent",
  "autumn-harvest-sqlite",
  "clap",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "proptest",
  "rustix",
  "serde",
@@ -456,11 +456,11 @@ dependencies = [
  "futures",
  "ghash",
  "hmac 0.13.0",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "jiff-diesel",
  "libc",
  "loom",
- "lru 0.19.0",
+ "lru 0.19.2",
  "metrics",
  "percent-encoding",
  "polyval",
@@ -511,7 +511,7 @@ dependencies = [
  "diesel-async",
  "flate2",
  "futures",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "jiff-diesel",
  "proptest",
  "reqwest",
@@ -539,7 +539,7 @@ dependencies = [
  "crossterm",
  "diesel-async",
  "futures",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "percent-encoding",
  "ratatui",
  "reqwest",
@@ -563,7 +563,7 @@ dependencies = [
  "deadpool",
  "diesel",
  "diesel-async",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "serde_json",
  "testcontainers",
  "testcontainers-modules",
@@ -602,7 +602,7 @@ dependencies = [
  "diesel_migrations",
  "ed25519-dalek 3.0.0",
  "futures",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "jiff-diesel",
  "jsonwebtoken",
  "matchit 0.9.2",
@@ -639,7 +639,7 @@ dependencies = [
  "deadpool",
  "diesel",
  "diesel-async",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "jiff-diesel",
  "rcgen",
  "redis",
@@ -669,7 +669,7 @@ name = "autumn-harvest-sqlite"
 version = "0.11.0"
 dependencies = [
  "autumn-harvest",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "rusqlite",
  "serde",
  "serde_json",
@@ -687,7 +687,7 @@ version = "0.11.0"
 dependencies = [
  "autumn-harvest",
  "clap",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "proc-macro2",
  "serde",
  "serde_json",
@@ -798,11 +798,11 @@ dependencies = [
  "hyper-util",
  "indexmap 2.14.2",
  "inventory",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "jsonwebtoken",
  "libsqlite3-sys",
  "loom",
- "lru 0.19.0",
+ "lru 0.19.2",
  "matchit 0.8.4",
  "maud",
  "moka",
@@ -1822,9 +1822,9 @@ dependencies = [
 
 [[package]]
 name = "clap"
-version = "4.6.8"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac230478587d0269d8d6998b82ae69ea51509d55df66d9e92edd1f986904cd4a"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
  "clap_builder",
  "clap_derive",
@@ -1832,9 +1832,9 @@ dependencies = [
 
 [[package]]
 name = "clap_builder"
-version = "4.6.7"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1844,9 +1844,9 @@ dependencies = [
 
 [[package]]
 name = "clap_derive"
-version = "4.6.8"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "895c9d8d2ac2dd8b8a29f3724a14e72aaaa6debcf8c38c82f97305c6a172767a"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -3757,7 +3757,7 @@ dependencies = [
  "autumn-harvest-sqlite",
  "diesel",
  "diesel-async",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "rusqlite",
  "serde_json",
  "tempfile",
@@ -4284,13 +4284,13 @@ dependencies = [
 
 [[package]]
 name = "jiff"
-version = "1.0.1"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5d126d72eb017f10b302e73bdeca446bea405ee449af4d9e7866d6b082d83e"
+checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
 dependencies = [
  "arbitrary",
- "jiff-core 1.0.1",
- "jiff-static 1.0.1",
+ "jiff-core 1.0.2",
+ "jiff-static 1.0.3",
  "jiff-tzdb 1.0.0",
  "jiff-tzdb-platform 1.0.0",
  "log",
@@ -4312,9 +4312,9 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "1.0.1"
+version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6b46a105a9874634dd96231021526bf24ca04955a5998c59a9c7666e634b7b8"
+checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
 dependencies = [
  "arbitrary",
  "log",
@@ -4327,7 +4327,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6b5ecd45a915436964f1bc65d62b1a32e9212dc10bf3af42ab051cfcfb5e0ee"
 dependencies = [
  "diesel",
- "jiff 1.0.1",
+ "jiff 1.0.3",
 ]
 
 [[package]]
@@ -4344,11 +4344,11 @@ dependencies = [
 
 [[package]]
 name = "jiff-static"
-version = "1.0.1"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0127e9bde3c6130d6169e7d8d68676e4be69c4bf7573c308b6f960a5089c428"
+checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
 dependencies = [
- "jiff-core 1.0.1",
+ "jiff-core 1.0.2",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -4639,9 +4639,9 @@ dependencies = [
 
 [[package]]
 name = "lru"
-version = "0.19.0"
+version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a9f71e3591c7ec44d3e563e87bf14ddc2bada8519dca046e5b0e560cd004e2d"
+checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
 dependencies = [
  "hashbrown 0.17.1",
 ]
@@ -6194,7 +6194,7 @@ dependencies = [
  "autumn-harvest-agent",
  "autumn-harvest-sqlite",
  "clap",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "tempfile",
  "tokio",
  "tracing-subscriber",
@@ -6202,9 +6202,9 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "1.8.2"
+version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4bef8fa589dd53a8a379a7856de1365d0a1be50c6b8aebb5c01c1ec441a2c509"
+checksum = "c85db9332bbc47e826283f0a6058d747c478ed2278976279cefd22154d541b98"
 dependencies = [
  "arc-swap",
  "arcstr",
@@ -6276,9 +6276,9 @@ dependencies = [
 
 [[package]]
 name = "regex"
-version = "1.13.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -6288,9 +6288,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.18"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -6305,9 +6305,9 @@ checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
@@ -6457,7 +6457,7 @@ version = "0.11.0"
 dependencies = [
  "autumn-harvest",
  "autumn-harvest-sqlite",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "rhai",
  "rusqlite",
  "serde",
@@ -6701,7 +6701,7 @@ name = "saga-choreography"
 version = "0.11.0"
 dependencies = [
  "autumn-harvest",
- "jiff 1.0.1",
+ "jiff 1.0.3",
  "serde_json",
  "tokio",
 ]
@@ -7723,7 +7723,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -8158,9 +8158,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.2.1+spec-1.1.0"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5755c51863cdac711f1956baf8eb9588e060755f7d3c4c979e70ea1e1f32cd7"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap 2.14.2",
  "serde_core",
@@ -8194,9 +8194,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.5+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
@@ -8692,9 +8692,9 @@ dependencies = [
 
 [[package]]
 name = "walkdir"
-version = "2.5.0"
+version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29790946404f91d9c5d06f9874efddea1dc06c5efe94541a7d6863108e3a5e4b"
+checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
@@ -9680,9 +9680,9 @@ dependencies = [
 
 [[package]]
 name = "zeroize"
-version = "1.9.1"
+version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 dependencies = [
  "zeroize_derive",
 ]
