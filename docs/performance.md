@@ -3181,7 +3181,7 @@ standalone note rather than part of the claim-path attribution table above:
   — each scheduler tick read the stored row of each registered workflow
   schedule twice, also on a converged shard. The pass now reads them with one
   statement (statements per idle tick 110, 410 and 1,610 to 11 for 50, 200
-  and 800 schedules, buffers -90.5% to -98.4%, `pg_stat_statements`).
+  and 800 schedules, buffers -92.3% to -98.4%, `pg_stat_statements`).
 * [`docs/performance-redundant-index-drop.md`](performance-redundant-index-drop.md)
   — an audit of the 73 indexes of the three hot tables (issue #2684). Five
   indexes of `harvest_events` and `harvest_workflow_executions` duplicated

@@ -954,7 +954,7 @@ async fn workflow_registration_is_converged(
     codecs: &crate::payload_codec::PayloadCodecs,
     rows: &mut RegisteredRows<'_>,
 ) -> HarvestResult<bool> {
-    let rows = rows.get(conn).await?;
+    let rows = rows.get(conn, ws).await?;
     Ok(converged_workflow_row(rows, ws, codecs, Timestamp::now()).is_some())
 }
 
@@ -1039,31 +1039,56 @@ fn converged_workflow_row<'r>(
 /// The stored rows of the schedules of one registration pass.
 ///
 /// A converged pass reads them with one statement, not two for each
-/// schedule. A check that goes on to the write path clears the snapshot.
-/// The next check then reads the rows again, so it sees each earlier write
-/// of the pass.
+/// schedule. A write in the pass drops the snapshot for the rest of the
+/// pass. Each later check then reads the rows of its own schedule only, so
+/// it sees each earlier write. A pass with many writes thus reads each row a
+/// bounded number of times, not once for each write.
 struct RegisteredRows<'a> {
     schedules: Vec<&'a WorkflowSchedule>,
-    rows: Option<Vec<HarvestSchedule>>,
+    snapshot: Snapshot,
+}
+
+/// The state of a [`RegisteredRows`].
+enum Snapshot {
+    /// Nothing is read yet.
+    Unread,
+    /// The rows of every schedule of the pass, read with one statement.
+    Batch(Vec<HarvestSchedule>),
+    /// A write happened. Each check reads the rows of its own schedule.
+    PerSchedule(Vec<HarvestSchedule>),
 }
 
 impl<'a> RegisteredRows<'a> {
     const fn new(schedules: Vec<&'a WorkflowSchedule>) -> Self {
         Self {
             schedules,
-            rows: None,
+            snapshot: Snapshot::Unread,
         }
     }
 
-    async fn get(&mut self, conn: &mut AsyncPgConnection) -> HarvestResult<&[HarvestSchedule]> {
-        if self.rows.is_none() {
-            self.rows = Some(load_registered_rows(conn, &self.schedules).await?);
+    /// The rows that the check of `ws` needs.
+    async fn get(
+        &mut self,
+        conn: &mut AsyncPgConnection,
+        ws: &WorkflowSchedule,
+    ) -> HarvestResult<&[HarvestSchedule]> {
+        match self.snapshot {
+            Snapshot::Unread => {
+                self.snapshot = Snapshot::Batch(load_registered_rows(conn, &self.schedules).await?);
+            }
+            Snapshot::PerSchedule(_) => {
+                self.snapshot = Snapshot::PerSchedule(load_registered_rows(conn, &[ws]).await?);
+            }
+            Snapshot::Batch(_) => {}
         }
-        Ok(self.rows.as_deref().unwrap_or_default())
+        match &self.snapshot {
+            Snapshot::Batch(rows) | Snapshot::PerSchedule(rows) => Ok(rows),
+            Snapshot::Unread => Ok(&[]),
+        }
     }
 
     fn invalidate(&mut self) {
-        self.rows = None;
+        self.snapshot = Snapshot::PerSchedule(Vec::new());
     }
 }
 

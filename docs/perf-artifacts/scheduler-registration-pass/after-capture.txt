@@ -4,27 +4,27 @@ One shard, 10 idle ticks of `tick_once_sharded_with_backoff`, pg_stat_statements
 
 ## 50 registered schedules
 
-Heap 24576 bytes, TOAST 0 bytes. The converging tick sent 560 statements.
+Heap 16384 bytes, TOAST 0 bytes. The converging tick sent 560 statements.
 
 | ticks | total buffers | hit | read | total calls | calls per tick | WAL bytes | temp blocks written |
 |--:|--:|--:|--:|--:|--:|--:|--:|
-| 10 | 160 | 160 | 0 | 110 | 11.0 | 0 | 0 |
+| 10 | 130 | 130 | 0 | 110 | 11.0 | 0 | 0 |
 
-Registration reads: 10 calls (9.1% of calls, 1.0 per tick), 30 buffers (18.8% of buffers).
+Registration reads: 10 calls (9.1% of calls, 1.0 per tick), 20 buffers (15.4% of buffers).
 
-harvest_schedules over the window: seq_scan 30, seq_tup_read 1500, idx_scan 0, idx_tup_fetch 0, heap blocks 90, index blocks 120, TOAST blocks 0.
+harvest_schedules over the window: seq_scan 30, seq_tup_read 1500, idx_scan 0, idx_tup_fetch 0, heap blocks 60, index blocks 120, TOAST blocks 0.
 
-Full digest before the window `0b6d16b87e782198493a76b64651fd03`, after `0b6d16b87e782198493a76b64651fd03`. Normalized digest converged `8fed2dbd5c82a5cc58e02f844ac896bf`, after the drift tick `db065c596c8cd523cd67c1d849b47669`. The drift tick sent 33 statements.
+Full digest before the window `d38562de90ea79c619c22c07ac4c414d`, after `d38562de90ea79c619c22c07ac4c414d`. Normalized digest converged `8fed2dbd5c82a5cc58e02f844ac896bf`, after the drift tick `db065c596c8cd523cd67c1d849b47669`. The drift tick sent 80 statements.
 
 ### Top 10 by buffers
 
 | buffers | % | calls | rows | statement |
 |--:|--:|--:|--:|---|
-| 40 | 25.0 | 10 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
-| 30 | 18.8 | 10 | 500 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
-| 30 | 18.8 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
-| 30 | 18.8 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
-| 30 | 18.8 | 10 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
+| 40 | 30.8 | 10 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
+| 30 | 23.1 | 10 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
+| 20 | 15.4 | 10 | 500 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 20 | 15.4 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 20 | 15.4 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
 | 0 | 0.0 | 10 | 0 | `SELECT "harvest_activity_default_overrides"."activity_name", "harvest_activity_default_overrides"."retry_max_attempts", "harvest_a` |
 | 0 | 0.0 | 10 | 0 | `SELECT "harvest_run_default_overrides"."workflow_name", "harvest_run_default_overrides"."sla_secs", "harvest_run_default_overrides` |
 | 0 | 0.0 | 10 | 0 | `SELECT "harvest_schedule_overrides"."kind", "harvest_schedule_overrides"."name", "harvest_schedule_overrides"."schedule_expr", "ha` |
@@ -39,9 +39,9 @@ Full digest before the window `0b6d16b87e782198493a76b64651fd03`, after `0b6d16b
 | 10 | 9.1 | 40 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
 | 10 | 9.1 | 0 | 0 | `SELECT "harvest_run_default_overrides"."workflow_name", "harvest_run_default_overrides"."sla_secs", "harvest_run_default_overrides` |
 | 10 | 9.1 | 0 | 0 | `SELECT "harvest_schedule_overrides"."kind", "harvest_schedule_overrides"."name", "harvest_schedule_overrides"."schedule_expr", "ha` |
-| 10 | 9.1 | 30 | 500 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
-| 10 | 9.1 | 30 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
-| 10 | 9.1 | 30 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 9.1 | 20 | 500 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 9.1 | 20 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 9.1 | 20 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
 | 10 | 9.1 | 0 | 10 | `SELECT $1` |
 | 10 | 9.1 | 30 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
 | 10 | 9.1 | 0 | 0 | `SET CLIENT_ENCODING TO 'UTF8'` |
@@ -52,27 +52,27 @@ None.
 
 ## 200 registered schedules
 
-Heap 57344 bytes, TOAST 0 bytes. The converging tick sent 2210 statements.
+Heap 49152 bytes, TOAST 0 bytes. The converging tick sent 2210 statements.
 
 | ticks | total buffers | hit | read | total calls | calls per tick | WAL bytes | temp blocks written |
 |--:|--:|--:|--:|--:|--:|--:|--:|
-| 10 | 280 | 280 | 0 | 110 | 11.0 | 0 | 0 |
+| 10 | 250 | 250 | 0 | 110 | 11.0 | 0 | 0 |
 
-Registration reads: 10 calls (9.1% of calls, 1.0 per tick), 70 buffers (25.0% of buffers).
+Registration reads: 10 calls (9.1% of calls, 1.0 per tick), 60 buffers (24.0% of buffers).
 
-harvest_schedules over the window: seq_scan 30, seq_tup_read 6000, idx_scan 0, idx_tup_fetch 0, heap blocks 210, index blocks 120, TOAST blocks 0.
+harvest_schedules over the window: seq_scan 30, seq_tup_read 6000, idx_scan 0, idx_tup_fetch 0, heap blocks 180, index blocks 120, TOAST blocks 0.
 
-Full digest before the window `af18d269c7390f3b3de20abd6d193bb4`, after `af18d269c7390f3b3de20abd6d193bb4`. Normalized digest converged `0ec191504e0a1b4bccba20709e4522d0`, after the drift tick `2a26809d0ccd73f7b3fddb9682c70855`. The drift tick sent 88 statements.
+Full digest before the window `cc6d3ead7260efb4d5bb983c2e5b517c`, after `cc6d3ead7260efb4d5bb983c2e5b517c`. Normalized digest converged `0ec191504e0a1b4bccba20709e4522d0`, after the drift tick `2a26809d0ccd73f7b3fddb9682c70855`. The drift tick sent 280 statements.
 
 ### Top 10 by buffers
 
 | buffers | % | calls | rows | statement |
 |--:|--:|--:|--:|---|
-| 70 | 25.0 | 10 | 2000 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
-| 70 | 25.0 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
-| 70 | 25.0 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
-| 40 | 14.3 | 10 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
-| 30 | 10.7 | 10 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
+| 60 | 24.0 | 10 | 2000 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 60 | 24.0 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 60 | 24.0 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 40 | 16.0 | 10 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
+| 30 | 12.0 | 10 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
 | 0 | 0.0 | 10 | 0 | `SELECT "harvest_activity_default_overrides"."activity_name", "harvest_activity_default_overrides"."retry_max_attempts", "harvest_a` |
 | 0 | 0.0 | 10 | 0 | `SELECT "harvest_run_default_overrides"."workflow_name", "harvest_run_default_overrides"."sla_secs", "harvest_run_default_overrides` |
 | 0 | 0.0 | 10 | 0 | `SELECT "harvest_schedule_overrides"."kind", "harvest_schedule_overrides"."name", "harvest_schedule_overrides"."schedule_expr", "ha` |
@@ -87,9 +87,9 @@ Full digest before the window `af18d269c7390f3b3de20abd6d193bb4`, after `af18d26
 | 10 | 9.1 | 40 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
 | 10 | 9.1 | 0 | 0 | `SELECT "harvest_run_default_overrides"."workflow_name", "harvest_run_default_overrides"."sla_secs", "harvest_run_default_overrides` |
 | 10 | 9.1 | 0 | 0 | `SELECT "harvest_schedule_overrides"."kind", "harvest_schedule_overrides"."name", "harvest_schedule_overrides"."schedule_expr", "ha` |
-| 10 | 9.1 | 70 | 2000 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
-| 10 | 9.1 | 70 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
-| 10 | 9.1 | 70 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 9.1 | 60 | 2000 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 9.1 | 60 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 9.1 | 60 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
 | 10 | 9.1 | 0 | 10 | `SELECT $1` |
 | 10 | 9.1 | 30 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
 | 10 | 9.1 | 0 | 0 | `SET CLIENT_ENCODING TO 'UTF8'` |
@@ -108,9 +108,9 @@ Heap 196608 bytes, TOAST 0 bytes. The converging tick sent 8810 statements.
 
 Registration reads: 10 calls (9.1% of calls, 1.0 per tick), 240 buffers (30.4% of buffers).
 
-harvest_schedules over the window: seq_scan 30, seq_tup_read 24000, idx_scan 0, idx_tup_fetch 0, heap blocks 720, index blocks 120, TOAST blocks 0.
+harvest_schedules over the window: seq_scan 32, seq_tup_read 25600, idx_scan 0, idx_tup_fetch 0, heap blocks 1033, index blocks 215, TOAST blocks 0.
 
-Full digest before the window `ec7ba092eb85b7b6f4a012765768ffc4`, after `ec7ba092eb85b7b6f4a012765768ffc4`. Normalized digest converged `7da823b73025c41cf069ff22ca1f253e`, after the drift tick `0502fd2dd4483f6797c914d90e80104a`. The drift tick sent 308 statements.
+Full digest before the window `a6b966db893e9dfe601301800e33f084`, after `a6b966db893e9dfe601301800e33f084`. Normalized digest converged `7da823b73025c41cf069ff22ca1f253e`, after the drift tick `0502fd2dd4483f6797c914d90e80104a`. The drift tick sent 1080 statements.
 
 ### Top 10 by buffers
 

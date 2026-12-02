@@ -11,9 +11,11 @@ worker.
 
 The pass now reads the stored rows of all its schedules with one statement,
 `load_registered_rows`. It checks each schedule in memory with
-`converged_workflow_row`, the same two lookups as before. A check that goes on
-to the write path clears the snapshot. The next check then reads the rows
-again, so it sees each earlier write of the pass.
+`converged_workflow_row`, the same two lookups as before. A write in the pass
+drops the snapshot for the rest of that pass. Each later check then reads the
+rows of its own schedule only, one statement of at most two rows, so it sees
+each earlier write. A pass with many writes reads each row a bounded number of
+times, not once for each write.
 
 > **This is a reference measurement, not an SLO.** It comes from one machine
 > with one Postgres 16 configuration. Reproduce it before you design against
@@ -26,13 +28,14 @@ again, so it sees each earlier write of the pass.
   `pg_stat_statements` calls over 10 ticks.
 * **The registration reads were 90.9%, 97.6% and 99.4% of all calls** of the
   tick, and 92.1%, 97.7% and 98.9% of its buffers.
-* **Total buffers of the window fall 90.5%, 96.6% and 98.4%**: 1,693 → 160,
-  8,190 → 280 and 48,550 → 790 for 10 ticks.
+* **Total buffers of the window fall 92.3%, 96.9% and 98.4%**: 1,693 → 130,
+  8,190 → 250 and 48,550 → 790 for 10 ticks.
 * **`idx_scan` on `harvest_schedules` falls from 16,000 to 0** for the window
   at 800 schedules. Heap blocks fall from 16,751 to 1,033, and index blocks
   from 32,510 to 215.
-* **A drift tick also sends fewer statements**: 132 → 33, 487 → 88 and
-  1,907 → 308, when each tenth schedule has a new input.
+* **A drift tick also sends fewer statements**: 132 → 80, 487 → 280 and
+  1,907 → 1,080, when each tenth schedule has a new input. After the first
+  write, each check reads its own rows, one statement instead of two.
 * **Results are identical.** The normalized digest of the table is the same
   before and after the change, at each size, after the converged window and
   after the drift tick. The window writes no row: the full digest of the table
@@ -111,8 +114,8 @@ Tool: `pg_stat_statements`, one database per size, 10 idle ticks.
 
 | schedules | calls/tick before | calls/tick after | buffers before | buffers after | Δ buffers | WAL bytes before / after | temp blocks |
 |--:|--:|--:|--:|--:|--:|--:|--:|
-| 50 | 110 | 11 | 1,693 | 160 | -90.5% | 0 / 0 | 0 / 0 |
-| 200 | 410 | 11 | 8,190 | 280 | -96.6% | 0 / 0 | 0 / 0 |
+| 50 | 110 | 11 | 1,693 | 130 | -92.3% | 0 / 0 | 0 / 0 |
+| 200 | 410 | 11 | 8,190 | 250 | -96.9% | 0 / 0 | 0 / 0 |
 | 800 | 1,610 | 11 | 48,550 | 790 | -98.4% | 0 / 0 | 0 / 0 |
 
 An earlier after capture showed 103 WAL bytes at 50 schedules, from the
@@ -132,8 +135,12 @@ The converging tick, which inserts every row, sends the same 560, 2,210 and
 * The batched read returns each row whose `workflow_name` or `dag_name` names
   a schedule of the pass. Each lookup is keyed by one of those names, so no
   row outside the result can change an answer.
-* A write path clears the snapshot. The check of each later schedule reads the
-  rows again, so it sees the write, as the separate reads did.
+* A write path drops the snapshot. The check of each later schedule reads its
+  own rows again, so it sees the write, as the separate reads did. An earlier
+  revision reloaded the whole batch after each write. That made the row
+  transfer of a pass with many writes quadratic, about 320,000 rows for 800 new
+  schedules, while the statement count stayed the same. The per-schedule reads
+  after a write bound it again.
 * `find_converged_workflow_schedule`, which the upsert and the public
   registration entry points call, uses the same function over a one-schedule
   read. So the tick and the upsert agree by construction.
