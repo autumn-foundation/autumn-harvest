@@ -111,6 +111,14 @@ Lower a floor only when code leaves the module, or when a test moves to a
 suite that the nightly does not measure. Edit the baseline by hand and
 state the reason in the PR.
 
+`cargo-llvm-cov` ignores each file named `tests.rs` or `*_tests.rs` by
+default. An inline `#[cfg(test)]` module counts, because it is part of its
+source file. So a split that moves inline tests into a `tests.rs` file
+lowers the line coverage of the module, but no code loses a test. Measure
+the module again after such a split, and set its floor from the new run.
+The `worker.rs` split (#2836) moved 10,348 test lines out of the report.
+Its floor went from 92.02 to 90.07 (#2846).
+
 ### Add or remove a critical module
 
 Edit the baseline and `CRITICAL` in `coverage_nightly_wiring.rs` in one PR.
