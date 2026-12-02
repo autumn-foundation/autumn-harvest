@@ -894,3 +894,10 @@ harness = false
 [[bench]]
 name = "retry_storm_profile"
 harness = false
+
+# Deterministic instruction/allocation harness for
+# `throttle_forecast::forecast_schedules`. Drive it under
+# `valgrind --tool=callgrind` / `--tool=dhat`.
+[[bench]]
+name = "throttle_forecast_profile"
+harness = false
