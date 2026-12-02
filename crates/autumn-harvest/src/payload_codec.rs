@@ -4824,7 +4824,7 @@ mod tests {
         assert_eq!(moved, expected, "{}", event.type_name());
         assert_eq!(
             json_encode(codecs, event),
-            expected,
+            reparsed(&expected),
             "{}",
             event.type_name()
         );
@@ -4834,6 +4834,30 @@ mod tests {
     fn json_encode(codecs: &PayloadCodecs, event: &crate::event::WorkflowEvent) -> Value {
         let text = codecs.encode_event_json(event).expect("text encode");
         serde_json::from_slice(&text).expect("the text is JSON")
+    }
+
+    /// `value` written as text and parsed again, as the `jsonb` bind does.
+    ///
+    /// The parser of `serde_json` can round the last bit of a float. So a
+    /// test compares two parsed texts, never a parsed text with a `Value`.
+    /// Both texts write each float with the same shortest digits.
+    fn reparsed(value: &Value) -> Value {
+        serde_json::from_slice(&serde_json::to_vec(value).expect("write")).expect("parse")
+    }
+
+    /// The text encode writes a float with the digits of the `Value` encode.
+    #[test]
+    fn the_text_encode_writes_each_float_like_the_value_encode() {
+        let codecs = PayloadCodecs::default();
+        let event = started(json!({"f": 8.751_974_992_468_053e38, "g": 0.1}));
+        let text = codecs.encode_event_json(&event).expect("text encode");
+        let value =
+            serde_json::to_vec(&codecs.encode_event(&event).expect("encode")).expect("write");
+        let text = String::from_utf8(text).expect("UTF-8");
+        let value = String::from_utf8(value).expect("UTF-8");
+        assert!(text.contains("8.751974992468053e+38"), "{text}");
+        assert!(value.contains("8.751974992468053e+38"), "{value}");
+        assert!(text.contains("0.1"), "{text}");
     }
 
     // ── encode to text without a copy (issue #2804) ──────────────────────
