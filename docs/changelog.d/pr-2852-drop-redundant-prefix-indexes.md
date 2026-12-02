@@ -1,4 +1,4 @@
-## Ledger: drop four redundant prefix indexes (issue #2795)
+## Ledger: drop four redundant prefix indexes (issue #2795, PR #2852)
 
 A catalog audit of all 75 tables found four non-unique indexes whose key is
 the leading prefix of another index on the same table. Neither index of a
