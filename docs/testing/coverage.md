@@ -76,6 +76,10 @@ coverage short, so a drop in that run is noise. The summary of such a run
 shows "Ratchet skipped", and the failed job fails the run. A shard that
 fails every night therefore turns the gate off. Fix that shard first.
 
+The ratchet step also reads the merged LCOV. For each failed module, its log
+lists the missed lines of each file, most missed first. That list names the
+code that needs a test.
+
 A failed scheduled run opens the issue "Coverage nightly: a scheduled run
 failed", or comments on it. The comment names the result of each job.
 

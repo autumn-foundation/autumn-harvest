@@ -10,8 +10,8 @@ use smop::prelude::*;
 
 use super::pyjson::{self, Value};
 use super::{
-    BranchKey, FileRow, check, files_markdown, from_export, merge, parse_lcov, raised,
-    ratchet_markdown, render_lcov, round_down, summarize, summary_value,
+    BranchKey, FileRow, check, files_markdown, from_export, merge, missed_report, parse_lcov,
+    raised, ratchet_markdown, render_lcov, round_down, summarize, summary_value,
 };
 
 /// The first shard of the merge fixture.
@@ -398,6 +398,28 @@ fn ratchet_rules(files: &BTreeMap<String, FileRow>) -> Result<()> {
     check_that!(
         missing.len() == 1 && missing[0].contains("no coverage data"),
         "an empty directory: {missing:?}"
+    );
+
+    // A failed module names its missed lines, most missed file first.
+    let missed = parse_lcov(
+        "SF:d/a.rs\nDA:1,1\nDA:2,0\nDA:4,0\nDA:5,3\nDA:9,0\nend_of_record\n\
+         SF:d/b.rs\nDA:1,0\nDA:2,0\nDA:3,0\nend_of_record\n\
+         SF:d/c.rs\nDA:1,1\nend_of_record\n\
+         SF:e.rs\nDA:1,0\nend_of_record\n",
+        "",
+    )?;
+    let report = missed_report(&missed, "d/");
+    check_that!(
+        report
+            == "Missed lines under d/, most missed first:\n  \
+                d/a.rs: 3 of 5 lines missed: 2-4, 9\n  \
+                d/b.rs: 3 of 3 lines missed: 1-3\n",
+        "a directory report: {report:?}"
+    );
+    let report = missed_report(&missed, "d/c.rs");
+    check_that!(
+        report.ends_with("  none\n"),
+        "a file with no missed line: {report:?}"
     );
 
     // Float error must not move a floor or the tolerance edge.
