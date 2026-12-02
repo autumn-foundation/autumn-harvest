@@ -461,6 +461,7 @@ dependencies = [
  "libc",
  "loom",
  "lru 0.19.2",
+ "memchr",
  "metrics",
  "percent-encoding",
  "polyval",

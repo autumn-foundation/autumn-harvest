@@ -102,6 +102,8 @@ async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `memmem` scans encoded event text for the codec envelope key (issue #2804).
+memchr = "2.7"
 base64 = "0.23"
 sha2 = "0.11"
 hmac = "0.13"
@@ -730,6 +732,14 @@ harness = false
 # (no DB access). See `benches/payload_codec_profile.rs`.
 [[bench]]
 name = "payload_codec_profile"
+harness = false
+
+# Deterministic instruction/allocation-count profile of the append-row encode
+# (issue #2804): `encode_event` plus a `Value` bind against
+# `encode_event_json` plus a text bind. No feature requirement. See
+# `benches/event_row_encode_profile.rs`.
+[[bench]]
+name = "event_row_encode_profile"
 harness = false
 
 # Deterministic (non-criterion) instruction/allocation-count profiling harness
