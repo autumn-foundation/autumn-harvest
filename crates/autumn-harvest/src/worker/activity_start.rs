@@ -207,7 +207,27 @@ pub(super) async fn lock_workflow_execution_row_and_load_history(
     exec_id: ExecutionId,
     codecs: &crate::payload_codec::PayloadCodecs,
 ) -> HarvestResult<(WorkflowExecution, store::EventHistory)> {
-    let execution = harvest_workflow_executions::table
+    let execution = lock_workflow_execution_row(conn, exec_id).await?;
+
+    // Codec-aware, NOT `store::load_history`. The worker writes encode through
+    // the configured registry. So an identity read here raises
+    // `UnknownCodecKey` on the first keyed envelope. On the activity start
+    // path, that means no activity can start at all under a keyed codec.
+    let history = store::load_history_with_codecs(conn, exec_id, codecs).await?;
+    Ok((execution, history))
+}
+
+/// Locks the execution row `FOR UPDATE` and returns it.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::NotFound`] when the execution row is gone, and a
+/// database error when the lock fails.
+async fn lock_workflow_execution_row(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+) -> HarvestResult<WorkflowExecution> {
+    harvest_workflow_executions::table
         .find(exec_id.as_uuid())
         .for_update()
         .select(WorkflowExecution::as_select())
@@ -218,14 +238,209 @@ pub(super) async fn lock_workflow_execution_row_and_load_history(
         .await
         .optional()
         .map_err(crate::error::database_error)?
-        .ok_or_else(|| HarvestError::NotFound(format!("workflow execution {exec_id}")))?;
+        .ok_or_else(|| HarvestError::NotFound(format!("workflow execution {exec_id}")))
+}
 
-    // Codec-aware, NOT `store::load_history`. The worker writes encode through
-    // the configured registry. So an identity read here raises
-    // `UnknownCodecKey` on the first keyed envelope. On the activity start
-    // path, that means no activity can start at all under a keyed codec.
-    let history = store::load_history_with_codecs(conn, exec_id, codecs).await?;
-    Ok((execution, history))
+crate::const_sql! {
+    /// The `activity_id` of a stored event, as text (issue #2784).
+    ///
+    /// No payload codec encodes this field, so it is readable without a
+    /// decode. The usage report reads the same path, and
+    /// `idx_harvest_events_activity_started_lookup` indexes it.
+    EventActivityId: diesel::sql_types::Nullable<diesel::sql_types::Text> =
+        "event_data #>> '{data,activity_id}'"
+}
+
+crate::const_sql! {
+    /// The `name` of a stored `ActivityScheduled` event, as text (issue #2784).
+    EventActivityName: diesel::sql_types::Nullable<diesel::sql_types::Text> =
+        "event_data #>> '{data,name}'"
+}
+
+crate::const_sql! {
+    /// Keeps the event types that decide whether an activity id is pending
+    /// (issue #2784).
+    ///
+    /// The list is literal text, not a bind. So a generic plan can still use
+    /// a partial index on these types.
+    pub(super) EventIsActivityPendingType: diesel::sql_types::Bool = "event_type IN \
+        ('ActivityScheduled', 'ActivityCompleted', 'ActivityFailed', 'ActivityTimedOut')"
+}
+
+/// The stored event types that decide whether an activity id is pending.
+///
+/// They are the variants that [`pending_activity_id_for_task`] matches on an
+/// activity id. [`EventIsActivityPendingType`] holds the same list as SQL.
+#[cfg(test)]
+pub(super) const ACTIVITY_PENDING_EVENT_TYPES: [&str; 4] = [
+    "ActivityScheduled",
+    "ActivityCompleted",
+    "ActivityFailed",
+    "ActivityTimedOut",
+];
+
+/// One stored event of an activity id: its type, and its `name` field.
+pub(super) type ActivityEventRow = (String, Option<String>);
+
+/// Reads the stored events of one activity id, in event order (issue #2784).
+///
+/// It reads two fields of each event and decodes no payload. A full history
+/// load reads and decodes every event of the run. Each activity start and
+/// each completion ran that load under the execution row lock. So a run of
+/// `n` sequential activities read about `3n²` rows.
+///
+/// # Errors
+///
+/// Returns a database error when the read fails.
+async fn load_activity_events(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    activity_id: ActivityExecId,
+) -> HarvestResult<Vec<ActivityEventRow>> {
+    use crate::cached_stmt::ConstSql;
+    use crate::schema::harvest_events;
+    use diesel::{ExpressionMethods as _, QueryDsl as _};
+
+    harvest_events::table
+        .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
+        .filter(ConstSql::<EventIsActivityPendingType>::new())
+        .filter(ConstSql::<EventActivityId>::new().eq(activity_id.as_uuid().to_string()))
+        .order(harvest_events::event_id.asc())
+        .select((
+            harvest_events::event_type,
+            ConstSql::<EventActivityName>::new(),
+        ))
+        .cache_prepared()
+        .load(conn)
+        .await
+        .map_err(crate::error::database_error)
+}
+
+/// Returns the next event id of the run: one past its largest event id.
+///
+/// The unique `(workflow_exec_id, event_id)` index answers it with one index
+/// descent, whatever the length of the history.
+///
+/// # Errors
+///
+/// Returns a database error when the read fails.
+async fn load_next_event_id(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+) -> HarvestResult<i32> {
+    use crate::schema::harvest_events;
+    use diesel::{ExpressionMethods as _, QueryDsl as _};
+
+    let max_id: Option<i32> = harvest_events::table
+        .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
+        .select(diesel::dsl::max(harvest_events::event_id))
+        .cache_prepared()
+        .get_result(conn)
+        .await
+        .map_err(crate::error::database_error)?;
+    Ok(max_id.map_or(0, |id| id.saturating_add(1)))
+}
+
+/// [`pending_activity_id_for_task`] for a task row with an activity id, over
+/// the rows of [`load_activity_events`] (issue #2784).
+///
+/// It gives the same answer and the same errors as the full history scan.
+///
+/// # Errors
+///
+/// Returns a non-determinism error when a schedule of `activity_id` names
+/// another activity. Returns [`HarvestError::NotFound`] when no event
+/// schedules `activity_id`.
+pub(super) fn pending_activity_from_events(
+    events: &[ActivityEventRow],
+    activity_id: ActivityExecId,
+    activity_name: &str,
+) -> HarvestResult<Option<ActivityExecId>> {
+    if events
+        .iter()
+        .any(|(event_type, _)| event_type != "ActivityScheduled")
+    {
+        return Ok(None);
+    }
+    for (_, name) in events {
+        let name = name.as_deref().unwrap_or_default();
+        if name != activity_name {
+            return Err(HarvestError::non_deterministic_simple(format!(
+                "activity task id '{}' was scheduled for '{name}', not '{activity_name}'",
+                activity_id.as_uuid()
+            )));
+        }
+    }
+    if events.is_empty() {
+        return Err(HarvestError::NotFound(format!(
+            "no scheduled activity '{activity_name}' with id '{}' in workflow history",
+            activity_id.as_uuid()
+        )));
+    }
+    Ok(Some(activity_id))
+}
+
+/// The activity that a task starts or finishes, read under the execution row
+/// lock (issue #2784).
+pub(super) struct PendingActivity {
+    /// The locked execution row.
+    pub(super) execution: WorkflowExecution,
+    /// The pending activity id of the task.
+    pub(super) activity_id: ActivityExecId,
+    /// The event id of the next append.
+    pub(super) next_event_id: i32,
+}
+
+/// Locks the execution row `FOR UPDATE`, then finds the pending activity of
+/// `task` (issue #2784).
+///
+/// Returns `None` when the activity already has a terminal event.
+///
+/// A task row with an activity id reads only the events of that id, and the
+/// largest event id. No payload is decoded. A task row without one is older
+/// than activity ids on task rows. It matches by name, so it still loads the
+/// full history.
+///
+/// The caller must run inside a transaction, so the lock outlives this call.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::NotFound`] when the execution row is gone or no
+/// pending schedule matches. Returns a non-determinism error when the name
+/// does not match the recorded schedule, or the name alone is ambiguous.
+/// Returns a database or codec error when a read fails.
+pub(super) async fn lock_workflow_execution_and_find_pending_activity(
+    conn: &mut AsyncPgConnection,
+    exec_id: ExecutionId,
+    task: &TaskQueueItem,
+    activity_name: &str,
+    codecs: &crate::payload_codec::PayloadCodecs,
+) -> HarvestResult<Option<PendingActivity>> {
+    let Some(activity_id) = task.activity_id.map(ActivityExecId::from_uuid) else {
+        let (execution, history) =
+            lock_workflow_execution_row_and_load_history(conn, exec_id, codecs).await?;
+        return Ok(
+            pending_activity_id_for_task(&history.events, task, activity_name)?.map(
+                |activity_id| PendingActivity {
+                    execution,
+                    activity_id,
+                    next_event_id: history.next_event_id,
+                },
+            ),
+        );
+    };
+    let execution = lock_workflow_execution_row(conn, exec_id).await?;
+    let events = load_activity_events(conn, exec_id, activity_id).await?;
+    let Some(activity_id) = pending_activity_from_events(&events, activity_id, activity_name)?
+    else {
+        return Ok(None);
+    };
+    let next_event_id = load_next_event_id(conn, exec_id).await?;
+    Ok(Some(PendingActivity {
+        execution,
+        activity_id,
+        next_event_id,
+    }))
 }
 
 /// Take the execution row's `FOR UPDATE` lock **without** loading history.
@@ -717,10 +932,18 @@ async fn append_activity_started_if_pending(
 ) -> HarvestResult<Option<StartedActivity>> {
     Box::pin(
         conn.transaction::<Option<StartedActivity>, HarvestError, _>(async |conn| {
-            let (execution, history) =
-                lock_workflow_execution_row_and_load_history(conn, exec_id, codecs).await?;
-            let Some(activity_id) =
-                pending_activity_id_for_task(&history.events, task, activity_name)?
+            let Some(PendingActivity {
+                execution,
+                activity_id,
+                next_event_id,
+            }) = lock_workflow_execution_and_find_pending_activity(
+                conn,
+                exec_id,
+                task,
+                activity_name,
+                codecs,
+            )
+            .await?
             else {
                 return Ok(None);
             };
@@ -747,7 +970,7 @@ async fn append_activity_started_if_pending(
                 conn,
                 exec_id,
                 &[started_event],
-                history.next_event_id,
+                next_event_id,
                 codecs,
             )
             .await?;

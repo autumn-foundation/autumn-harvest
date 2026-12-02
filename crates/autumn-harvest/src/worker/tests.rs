@@ -17230,3 +17230,143 @@ async fn join_reports_a_task_panic() {
 
     assert!(joined.is_err_and(|error| error.is_panic()));
 }
+
+/// Issue #2784: the narrow pending-activity read.
+mod pending_activity_read {
+    use super::super::activity_start::{
+        ACTIVITY_PENDING_EVENT_TYPES, ActivityEventRow, pending_activity_from_events,
+        pending_activity_id_for_task,
+    };
+    use super::retry_after_test_task;
+    use crate::error::{HarvestError, HarvestResult, TimeoutType};
+    use crate::event::WorkflowEvent;
+    use crate::models::TaskQueueItem;
+    use crate::types::{ActivityExecId, WorkerId};
+    use proptest::prelude::*;
+
+    const NAMES: [&str; 2] = ["charge", "refund"];
+
+    /// The rows that the stored JSON of `history` gives to
+    /// `load_activity_events`.
+    ///
+    /// It serializes each event as the identity codec stores it. It then
+    /// reads the same paths as the SQL filter and the SQL select.
+    fn stored_rows(
+        history: &[WorkflowEvent],
+        activity_id: ActivityExecId,
+    ) -> Vec<ActivityEventRow> {
+        let wanted = activity_id.as_uuid().to_string();
+        history
+            .iter()
+            .map(|event| serde_json::to_value(event).expect("event serializes"))
+            .filter_map(|stored| {
+                let event_type = stored["type"].as_str()?.to_string();
+                let data = &stored["data"];
+                (ACTIVITY_PENDING_EVENT_TYPES.contains(&event_type.as_str())
+                    && data["activity_id"].as_str() == Some(wanted.as_str()))
+                .then(|| (event_type, data["name"].as_str().map(str::to_string)))
+            })
+            .collect()
+    }
+
+    /// One event of an activity, by shape: 0 schedules, 1 starts, 2
+    /// completes, 3 fails, 4 times out.
+    fn event(shape: u8, activity_id: ActivityExecId, name: &str) -> WorkflowEvent {
+        match shape {
+            0 => WorkflowEvent::ActivityScheduled {
+                activity_id,
+                name: name.to_string(),
+                input: serde_json::json!({"n": 1}),
+                queue: "q".to_string(),
+            },
+            1 => WorkflowEvent::ActivityStarted {
+                activity_id,
+                worker_id: WorkerId::new("w"),
+            },
+            2 => WorkflowEvent::ActivityCompleted {
+                activity_id,
+                output: serde_json::json!({"ok": true}),
+            },
+            3 => WorkflowEvent::ActivityFailed {
+                activity_id,
+                error: "boom".to_string(),
+                attempt: 1,
+                error_type: "Error".to_string(),
+                non_retryable: false,
+                details: None,
+            },
+            _ => WorkflowEvent::ActivityTimedOut {
+                activity_id,
+                timeout_type: TimeoutType::StartToClose,
+            },
+        }
+    }
+
+    fn task_for(activity_id: ActivityExecId) -> TaskQueueItem {
+        TaskQueueItem {
+            activity_id: Some(activity_id.as_uuid()),
+            ..retry_after_test_task(1, 3)
+        }
+    }
+
+    /// The outcome with the error flattened to its variant and its text.
+    fn outcome(
+        result: HarvestResult<Option<ActivityExecId>>,
+    ) -> Result<Option<ActivityExecId>, String> {
+        result.map_err(|error| match error {
+            HarvestError::NotFound(message) => format!("not found: {message}"),
+            other => format!("{other}"),
+        })
+    }
+
+    proptest! {
+        /// The narrow read and the full history scan agree on every history
+        /// (issue #2784): same id, same `None`, same error text.
+        #[test]
+        fn narrow_read_matches_full_history_scan(
+            ops in prop::collection::vec((0_u8..5, 0_usize..3, 0_usize..2), 0..12),
+            task_name in 0_usize..2,
+        ) {
+            let ids = [ActivityExecId::new(), ActivityExecId::new(), ActivityExecId::new()];
+            let history: Vec<WorkflowEvent> = ops
+                .iter()
+                .map(|&(shape, id, name)| event(shape, ids[id], NAMES[name]))
+                .collect();
+            let target = ids[0];
+            let name = NAMES[task_name];
+
+            let full = pending_activity_id_for_task(&history, &task_for(target), name);
+            let narrow = pending_activity_from_events(&stored_rows(&history, target), target, name);
+
+            prop_assert_eq!(outcome(narrow), outcome(full));
+        }
+    }
+
+    /// The SQL filter names exactly the types of the Rust list.
+    #[test]
+    fn the_sql_filter_names_the_pending_event_types() {
+        use crate::cached_stmt::ConstSqlFragment as _;
+        let sql = super::super::activity_start::EventIsActivityPendingType::SQL;
+        for event_type in ACTIVITY_PENDING_EVENT_TYPES {
+            assert!(
+                sql.contains(&format!("'{event_type}'")),
+                "{sql} misses {event_type}"
+            );
+        }
+        assert_eq!(
+            sql.matches('\'').count(),
+            2 * ACTIVITY_PENDING_EVENT_TYPES.len()
+        );
+    }
+
+    #[test]
+    fn a_missing_name_is_a_mismatch() {
+        let id = ActivityExecId::new();
+        let rows = vec![("ActivityScheduled".to_string(), None)];
+        let result = pending_activity_from_events(&rows, id, "charge");
+        assert!(
+            matches!(result, Err(HarvestError::NonDeterministic { .. })),
+            "a schedule with no stored name must not match: {result:?}"
+        );
+    }
+}

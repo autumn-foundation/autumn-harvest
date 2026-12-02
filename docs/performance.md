@@ -2816,6 +2816,9 @@ standalone note rather than part of the claim-path attribution table above:
 * [`docs/performance-cold-decision-lent-history.md`](performance-cold-decision-lent-history.md)
   — the Postgres worker lends its history to each replay, and a parked run
   shares that one history with its resident workflow.
+* [`docs/performance-activity-pending-read.md`](performance-activity-pending-read.md)
+  — an activity start, completion and failure read the events of their own
+  activity id, not the full history of the run (issue #2784).
 * [`docs/performance-redis-claim-roundtrip.md`](performance-redis-claim-roundtrip.md)
   — a duplicate `ensure_group` round trip on every `RedisTaskQueue::claim`
   poll, measured in socket-syscall counts (PR #1387).

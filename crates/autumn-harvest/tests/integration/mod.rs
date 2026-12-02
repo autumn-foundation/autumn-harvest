@@ -15,6 +15,8 @@ mod activity_default_timeout_tests;
 mod activity_enqueue_batch_perf;
 mod activity_failure_tests;
 #[cfg(feature = "db")]
+mod activity_history_read_tests;
+#[cfg(feature = "db")]
 mod activity_info_tests;
 mod activity_interceptor_tests;
 mod activity_outcome_metrics_tests;
