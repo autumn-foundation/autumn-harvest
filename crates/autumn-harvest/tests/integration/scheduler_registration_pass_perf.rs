@@ -138,11 +138,11 @@ fn schedule(i: usize, generation: u32) -> WorkflowSchedule {
         0 => Schedule::Cron(format!("{} {} * * *", i % 60, i % 24)),
         1 => Schedule::Interval(Duration::from_secs(3_600 * (1 + (i as u64 % 12)))),
         2 => Schedule::Cron(format!("{} {} * * {}", i % 60, i % 24, i % 7)),
-        _ => Schedule::Interval(Duration::from_secs(86_400)),
+        _ => Schedule::Interval(Duration::from_hours(24)),
     };
     let mut ws = WorkflowSchedule::new(format!("sched_reg_wf_{i:05}"), cadence);
-    if i % 3 == 0 {
-        let pad = if i % 5 == 0 {
+    if i.is_multiple_of(3) {
+        let pad = if i.is_multiple_of(5) {
             "x".repeat(2_000)
         } else {
             String::new()
@@ -153,7 +153,7 @@ fn schedule(i: usize, generation: u32) -> WorkflowSchedule {
             "pad": pad,
         });
     }
-    if i % 7 == 0 {
+    if i.is_multiple_of(7) {
         ws.jitter = Duration::from_secs(30);
     }
     ws.queue_name = format!("queue-{}", i % 5);
@@ -167,7 +167,7 @@ fn fixture(n: usize, generation: u32) -> Vec<WorkflowSchedule> {
 /// The fixture after drift: each tenth schedule has a new input.
 fn drifted(n: usize) -> Vec<WorkflowSchedule> {
     (0..n)
-        .map(|i| schedule(i, if i % 10 == 0 { 1 } else { 0 }))
+        .map(|i| schedule(i, u32::from(i.is_multiple_of(10))))
         .collect()
 }
 
@@ -369,7 +369,7 @@ async fn table_counters(conn: &mut AsyncPgConnection) -> TableCounters {
     .expect("read the table counters")
 }
 
-fn delta(after: TableCounters, before: TableCounters) -> TableCounters {
+const fn delta(after: TableCounters, before: TableCounters) -> TableCounters {
     TableCounters {
         seq_scan: after.seq_scan - before.seq_scan,
         seq_tup_read: after.seq_tup_read - before.seq_tup_read,
@@ -632,7 +632,7 @@ fn report(c: &Capture) -> String {
         );
     }
     let mut by_wal: Vec<&Statement> = c.window.iter().filter(|s| s.wal_bytes > 0).collect();
-    by_wal.sort_by(|a, b| b.wal_bytes.cmp(&a.wal_bytes));
+    by_wal.sort_by_key(|s| std::cmp::Reverse(s.wal_bytes));
     let _ = writeln!(out, "\n### Statements with WAL\n");
     if by_wal.is_empty() {
         let _ = writeln!(out, "None.");
