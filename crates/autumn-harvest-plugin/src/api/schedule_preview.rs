@@ -15,8 +15,6 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 
-// ── Schedule next-fires preview API (issues #337, #348) ──────────────────────
-
 /// Query parameters for `GET /admin/schedules/{id}/preview`.
 #[derive(Debug, Deserialize)]
 pub(super) struct SchedulePreviewQuery {
@@ -32,7 +30,7 @@ const fn default_preview_count() -> usize {
     10
 }
 
-/// A single enriched entry in the schedule next-fires preview (issue #348).
+/// A single enriched entry in the schedule next-fires preview.
 #[derive(Debug, Clone, Serialize)]
 pub struct ScheduleFirePreviewEntry {
     /// UTC wall-clock instant the cron/interval computed.
@@ -69,7 +67,7 @@ pub struct ScheduleFirePreviewEntry {
 /// Request body for `POST /admin/schedules/preview` — validate a candidate schedule
 /// config and preview its next N fire times without persisting anything.
 ///
-/// Same field set as `CreateWorkflowScheduleRequest` (issue #348).
+/// Same field set as `CreateWorkflowScheduleRequest`.
 #[derive(Debug, Deserialize)]
 pub(super) struct CandidateSchedulePreviewRequest {
     pub(super) schedule_expr: String,
@@ -104,9 +102,8 @@ pub(super) struct CandidateSchedulePreviewRequest {
     pub(super) from: Option<String>,
 }
 
-/// Convert a raw `ScheduleFirePreview` (from calendar.rs) into the enriched API entry
-/// format required by issue #348. This is the pure transformation function that tests
-/// exercise directly.
+/// Convert a raw `ScheduleFirePreview` (from calendar.rs) into the enriched API entry format
+/// required. This is the pure transformation function that tests exercise directly.
 ///
 /// `pre_jitter_base` is the calendar-adjusted fire time BEFORE jitter was applied
 /// (i.e., `effective_at` from the original unmodified entry). Jitter bounds are
@@ -170,7 +167,7 @@ pub(super) fn build_preview_entry(
     }
 }
 
-/// Truncate preview entries at a schedule's `end_at` and run budget (issue #543 / #478).
+/// Truncate preview entries at a schedule's `end_at` and run budget.
 ///
 /// Entries are in time order, so the first entry at or after `end_at` drops
 /// with everything after it. `remaining_budget` is `max_runs - runs_started`.
@@ -277,35 +274,31 @@ pub(super) fn parse_from_param(from: Option<&str>) -> Result<jiff::Timestamp, St
     )
 }
 
-/// The `GET /admin/schedules/{id}/preview` payload (issue #348).
+/// The `GET /admin/schedules/{id}/preview` payload.
 ///
-/// Typed, so the Vantage schedules page (issue #951) renders exactly what the
-/// API returns. It does not re-derive bounded-run truncation or pause and
-/// exhaustion handling. So the UI and the API cannot disagree about *why a
-/// schedule will not fire*. The field set and JSON key names match the original
+/// Typed, so the Vantage schedules page renders exactly what the API returns. It does not re-derive
+/// bounded-run truncation or pause and exhaustion handling. So the UI and the API cannot disagree
+/// about *why a schedule will not fire*. The field set and JSON key names match the original
 /// hand-built object.
 #[derive(Debug, Clone, Serialize)]
 pub struct SchedulePreview {
-    /// The projected fire times, already truncated by `end_at` / the remaining
-    /// run budget (issues #478 / #543). Empty for a paused, exhausted, or
-    /// unparseable schedule.
+    /// The projected fire times, already truncated by `end_at` / the remaining run budget. Empty
+    /// for a paused, exhausted, or unparseable schedule.
     pub entries: Vec<ScheduleFirePreviewEntry>,
     /// Whether the schedule is paused (a paused schedule previews zero entries).
     pub is_paused: bool,
-    /// The recorded pause reason — surfaced **only** while `is_paused`, so a
-    /// stale reason left on an active row is never leaked. An auto-paused row
-    /// gets a generated reason instead (#360).
+    /// The recorded pause reason — surfaced **only** while `is_paused`, so a stale reason left on
+    /// an active row is never leaked. An auto-paused row gets a generated reason instead.
     pub pause_reason: Option<String>,
     /// The instant the preview was projected from.
     pub from: jiff::Timestamp,
     /// The requested entry count, after clamping.
     pub count_requested: usize,
-    /// Absolute cutoff for this schedule (issue #478), echoed so a caller can see
-    /// why a preview is short.
+    /// Absolute cutoff for this schedule, echoed so a caller can see why a preview is short.
     pub end_at: Option<jiff::Timestamp>,
-    /// Remaining run budget (issue #478), `None` when the schedule is unlimited.
+    /// Remaining run budget, `None` when the schedule is unlimited.
     pub remaining_runs: Option<i32>,
-    /// Machine-readable exhaustion reason (issue #478), `None` when not exhausted.
+    /// Machine-readable exhaustion reason, `None` when not exhausted.
     pub exhausted_reason: Option<String>,
 }
 
@@ -322,9 +315,8 @@ pub(super) fn empty_preview_response(
     from: jiff::Timestamp,
     count: usize,
 ) -> SchedulePreview {
-    // `is_paused` mirrors the column. An auto-paused row has it `false` but
-    // still previews empty, so the reason explains why a healthy-looking
-    // schedule projects nothing (#360).
+    // `is_paused` mirrors the column. An auto-paused row has it `false` but still previews empty,
+    // so the reason explains why a healthy-looking schedule projects nothing.
     let pause_reason = if schedule.is_paused {
         schedule.pause_reason.clone()
     } else if schedule.auto_paused_at.is_some() {
@@ -347,8 +339,8 @@ pub(super) fn empty_preview_response(
     }
 }
 
-/// `GET /admin/schedules/{id}/preview?count=N&from=<ISO8601>` — preview the next N
-/// planned firing instants for a saved schedule (issue #348 supersedes issue #337).
+/// `GET /admin/schedules/{id}/preview?count=N&from=<ISO8601>` — preview the next N planned firing
+/// instants for a saved schedule.
 pub(super) async fn preview_schedule_firings_handler(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<uuid::Uuid>,

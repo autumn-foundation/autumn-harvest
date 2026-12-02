@@ -26,8 +26,8 @@ use axum::{Extension, Json};
 
 /// The body of `GET /admin/retention`.
 ///
-/// `placed_elsewhere` is in the body only when it is `true` (issue #2478).
-/// So every other body is the plain `RetentionStatus`, as before.
+/// `placed_elsewhere` is in the body only when it is `true`. So every other body is the plain
+/// `RetentionStatus`.
 #[derive(serde::Serialize)]
 pub(super) struct RetentionStatusBody {
     #[serde(flatten)]
@@ -55,7 +55,7 @@ pub(super) async fn retention_status(
     }))
 }
 
-/// The 503 of `run-now` on a process with no placed janitor (issue #2478).
+/// The 503 of `run-now` on a process with no placed janitor.
 const RETENTION_PLACED_ELSEWHERE_MESSAGE: &str = "retention run-now unavailable: this \
      process does not run the retention janitor. Set harvest.retention.run_on = \"all\" to run \
      retention here";
@@ -150,8 +150,7 @@ pub(super) async fn retention_run_now(
     Ok(Json(BasicAck { ok: true }))
 }
 
-/// The build id **this process** is configured with, for the two in-process
-/// replay gates (issue #798).
+/// The build id **this process** is configured with, for the two in-process replay gates.
 ///
 /// The deploy replay canary and the replay-diagnosis endpoint run inside the
 /// deployed candidate. They ask what *the currently deployed code* does with a
@@ -195,20 +194,17 @@ pub(super) async fn run_replay_canary_handler(
     let pool = api_state.storage_pool().map_err(map_error)?;
     let runtime = api_state.runtime().map_err(map_error)?;
 
-    // Issue #806: thread the runtime's shared state, like the single-execution
-    // replay-diagnosis route below. A workflow can read typed shared state during
-    // replay, as `ctx.state::<BusinessCalendars>()` does. Without this it sees an
-    // empty map and fails a prologue guard. The canary would then report
-    // `workflow_failed` for code that replays cleanly on every real worker.
+    // Thread the runtime's shared state, like the single-execution replay-diagnosis route below. A
+    // workflow can read typed shared state during replay, as `ctx.state::<BusinessCalendars>()`
+    // does. Without this it sees an empty map and fails a prologue guard. The canary would then
+    // report `workflow_failed` for code that replays cleanly on every real worker.
     let mut replayer = WorkflowReplayer::new().with_shared_state(runtime.registry().shared_state());
-    // Issue #798: thread this process's own configured build id. The canary runs
-    // *inside* the deployed candidate, so `WorkerConfig::build_id` here IS the
-    // candidate build. The live worker reports that same value through span
-    // metadata, never the execution's recorded `assigned_build_id`. Without it,
-    // `ctx.build_id()` is `None` during the canary. A candidate-only branch such
-    // as `if ctx.build_id() == Some("v2")` is then unreachable, and the historical
-    // path replays clean. The canary reports success for code that diverges the
-    // moment it takes traffic.
+    // Thread this process's own configured build id. The canary runs *inside* the deployed
+    // candidate, so `WorkerConfig::build_id` here IS the candidate build. The live worker reports
+    // that same value through span metadata, never the execution's recorded `assigned_build_id`.
+    // Without it, `ctx.build_id()` is `None` during the canary. A candidate-only branch such as `if
+    // ctx.build_id() == Some("v2")` is then unreachable, and the historical path replays clean. The
+    // canary reports success for code that diverges the moment it takes traffic.
     if let Some(build_id) = running_build_id(&runtime) {
         replayer = replayer.with_build_id(build_id);
     }
@@ -274,25 +270,22 @@ pub(super) async fn run_replay_canary_handler(
     }
 }
 
-/// `POST /workflows/{id}/replay-diagnosis` (issue #614) — read-only, single-
-/// execution replay diagnosis.
+/// `POST /workflows/{id}/replay-diagnosis` — read-only, single-execution replay diagnosis.
 ///
-/// Loads ONE execution's recorded history from its owning shard. Replays it
-/// against the currently registered `#[workflow]` handler via
-/// [`WorkflowReplayer`](autumn_harvest::testing::WorkflowReplayer). Returns a
-/// structured verdict: clean, diverged, `workflow_failed`, `not_registered` or
-/// `not_replayable_dag`. It tells an operator whether this run will diverge, or
-/// did, under the code deployed right now. The #480/#603 non-determinism-block
-/// incident signal raises that question fleet-wide. This route scopes it to one
-/// execution. The headline use is a PAUSED or nd-blocked RUNNING run. A terminal
-/// FAILED run also qualifies, for retroactive forensics (AC4). The `divergence`
-/// object mirrors the #603 block diagnostic vocabulary (`kind` / `event_index` /
-/// `expected` / `actual`). An operator can compare it directly against a blocked
-/// run's `search_attrs`.
+/// Loads ONE execution's recorded history from its owning shard. Replays it against the currently
+/// registered `#[workflow]` handler via
+/// [`WorkflowReplayer`](autumn_harvest::testing::WorkflowReplayer). Returns a structured verdict:
+/// clean, diverged, `workflow_failed`, `not_registered` or `not_replayable_dag`. It tells an
+/// operator whether this run will diverge, or did, under the code deployed right now. The
+/// non-determinism-block incident signal raises that question fleet-wide. This route scopes it to
+/// one execution. The headline use is a PAUSED or nd-blocked RUNNING run. A terminal FAILED run
+/// also qualifies, for retroactive forensics. The `divergence` object mirrors the block diagnostic
+/// vocabulary (`kind` / `event_index` / `expected` / `actual`). An operator can compare it directly
+/// against a blocked run's `search_attrs`.
 ///
 /// Status contract:
 ///   * `200` — a structured verdict for EVERY reachable diagnosis, including the
-///     two "not replayable on this node" verdicts (AC5). The diagnosis, not the
+///     two "not replayable on this node" verdicts. The diagnosis, not the
 ///     HTTP status, carries the answer.
 ///   * `400` — malformed execution id.
 ///   * `404` — unknown execution.
@@ -301,26 +294,26 @@ pub(super) async fn run_replay_canary_handler(
 ///     function that busy-loops synchronously without ever `.await`-ing is out
 ///     of scope, as for the live executor. A large but healthy history is
 ///     not at risk. The executor suspends only when the handler is pending on
-///     a parked Harvest future (issue #1797). It never cuts off a CPU-bound
+///     a parked Harvest future. It never cuts off a CPU-bound
 ///     replay that consumes recorded events. A completed history therefore
 ///     replays to its verdict, bounded only by this outer `query_timeout`. That
-///     gives ample headroom for the ~<200 ms/10k-event replay budget (issue #135).
+///     gives ample headroom for the ~<200 ms/10k-event replay budget.
 ///   * `410` — history unavailable. Either a terminal execution has an
-///     incomplete recorded history, or its payloads were PII-erased (issue #495).
+///     incomplete recorded history, or its payloads were PII-erased.
 ///     Retention pruning, or a release on reset, can truncate a history before
 ///     its terminal seal. Both cases would yield a misleading verdict. So they
-///     are refused, mirroring the #612 terminal-query path.
+///     are refused, mirroring the terminal-query path.
 ///
-/// Read-only (AC3): the DB connection is dropped before user code runs. The
-/// replay is pure and in memory. It appends no events and changes no workflow
-/// state. The one write is the audit row of [`audit_decoded_read`] (issue #608).
-/// That row is written only when read-path decoding decodes a codec envelope.
+/// Read-only: the DB connection is dropped before user code runs. The replay is pure and in memory.
+/// It appends no events and changes no workflow state. The one write is the audit row of
+/// [`audit_decoded_read`]. That row is written only when read-path decoding decodes a codec
+/// envelope.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn replay_diagnosis(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,
-    // Issue #608 (PR #1107): gates and audits read-path codec decoding of this
-    // execution's payloads (see the load block below).
+    // Gates and audits read-path codec decoding of this execution's payloads (see the load block
+    // below).
     headers: axum::http::HeaderMap,
     maybe_session: Option<Extension<Session>>,
 ) -> Result<Json<crate::replay_diagnosis::ReplayDiagnosisResponse>, AutumnError> {
@@ -341,11 +334,10 @@ pub(super) async fn replay_diagnosis(
     let workflow_name = execution.workflow_name.clone();
     let state = execution.state.clone();
 
-    // 410 — a PII-erased terminal execution (issue #495) replays structurally,
-    // but over `{"_harvest_erased": true}` payload tombstones. Any verdict would
-    // use scrubbed inputs and mislead. Erasure is terminal-only and always
-    // tombstones the row's own `input` column, so this O(1) check is
-    // authoritative. Mirrors hydrate_ctx_for_query (#612).
+    // 410 — a PII-erased terminal execution replays structurally, but over `{"_harvest_erased":
+    // true}` payload tombstones. Any verdict would use scrubbed inputs and mislead. Erasure is
+    // terminal-only and always tombstones the row's own `input` column, so this O(1) check is
+    // authoritative. Mirrors hydrate_ctx_for_query.
     if is_terminal_state(&execution.state) && erase::execution_input_is_erased(&execution.input) {
         return Err(map_error(HarvestError::HistoryUnavailable {
             exec_id,
@@ -353,10 +345,9 @@ pub(super) async fn replay_diagnosis(
         }));
     }
 
-    // AC5 registration pre-check, BEFORE loading history / replaying. A workflow
-    // type not registered on this node has no handler to replay against; a classic
-    // (non-unified) DAG is not on the replay path. Both are 200 verdicts ("this
-    // node cannot answer"), never errors.
+    // Registration pre-check, BEFORE loading history / replaying. A workflow type not registered on
+    // this node has no handler to replay against. A classic (non-unified) DAG is not on the replay
+    // path. Both are 200 verdicts ("this node cannot answer"), never errors.
     if !runtime
         .registry
         .workflows
@@ -388,34 +379,27 @@ pub(super) async fn replay_diagnosis(
         .expect("workflow presence just checked above")
         .handler;
 
-    // Load the recorded history as the live worker loads it for replay.
-    // Codec-decode payloads (#608) and inflate offloaded payloads via the
-    // registry's offloader (#524). An encrypted or offloaded history then replays
-    // faithfully. It does not hard-error on ciphertext or false-diverge on an
-    // offload reference envelope. Then DROP the DB connection before driving user
-    // code. WorkflowReplayer needs no DB. Holding a pool slot for the whole replay
-    // would starve other management and worker DB operations (the #612 pool-slot
-    // discipline).
+    // Load the recorded history as the live worker loads it for replay. Codec-decode payloads and
+    // inflate offloaded payloads via the registry's offloader. An encrypted or offloaded history
+    // then replays faithfully. It does not hard-error on ciphertext or false-diverge on an offload
+    // reference envelope. Then DROP the DB connection before driving user code. WorkflowReplayer
+    // needs no DB. Holding a pool slot for the whole replay would starve other management and
+    // worker DB operations (the pool-slot discipline).
     //
-    // #608 read-path decode gate (PR #1107): decoding is gated behind the
-    // deployment opt-in (`decode_payloads_on_read`) and admin. That is the exact
-    // `read_path_decoder` predicate of every other #608 read surface. The merged
-    // endpoint decoded with the runtime's codecs UNCONDITIONALLY. On a
-    // non-identity-codec deployment that had two faults. (a) It decoded encrypted
-    // payloads with the decode gate OFF and surfaced them via `failure.error`,
-    // `divergence.expected` and `divergence.actual`. (b) It dropped the connection
-    // without the required `payload.decode_read` audit row. This route is already
-    // admin-gated (`require_admin`), so in practice the gate is the
-    // `decode_payloads_on_read` flag. Offload inflation (#524) is NOT a #608
-    // concern: it is a storage indirection, not decryption. Both branches keep it,
-    // so an offloaded history replays faithfully regardless of the decode gate.
-    // That matches the closest #608 replay-driving sibling.
+    // Read-path decode gate: decoding is gated behind the deployment opt-in
+    // (`decode_payloads_on_read`) and admin. That is the exact `read_path_decoder` predicate of
+    // every other read surface. An ungated decode would surface encrypted payloads via
+    // `failure.error`, `divergence.expected` and `divergence.actual` with the decode gate OFF. It
+    // would also skip the required `payload.decode_read` audit row. This route is already
+    // admin-gated (`require_admin`), so in practice the gate is the `decode_payloads_on_read` flag.
+    // Offload inflation is not gated: it is a storage indirection, not decryption. Both branches
+    // keep it, so an offloaded history replays faithfully regardless of the decode gate. That
+    // matches the closest replay-driving sibling.
     //
-    // Design choice: build a HistorySnapshot from the loaded execution row and
-    // this history, and replay via `replay_canary_snapshot` (drop-first).
-    // `WorkflowReplayer::replay_from_db` instead reloads history and meta and
-    // holds its connection across the whole replay. Both are correct. Drop-first
-    // keeps the pool slot free for the bounded replay duration.
+    // Design choice: build a HistorySnapshot from the loaded execution row and this history, and
+    // replay via `replay_canary_snapshot` (drop-first). `WorkflowReplayer::replay_from_db` instead
+    // reloads history and meta and holds its connection across the whole replay. Both are correct.
+    // Drop-first keeps the pool slot free for the bounded replay duration.
     let offloader = runtime.registry.payload_offloader();
     // Decode ON (deployment opt-in + admin): decode with the runtime's real
     // codecs as the live worker does. Write the audit row when ≥1 codec envelope
@@ -438,17 +422,15 @@ pub(super) async fn replay_diagnosis(
                 }
             }
         }
-        // The replay below decodes the header cell too. The audit counts it,
-        // so a run whose payloads are all offloaded still leaves a record
-        // (issue #2043).
+        // The replay below decodes the header cell too. The audit counts it, so a run whose
+        // payloads are all offloaded still leaves a record.
         if let Some(cell) = execution.context_headers.as_ref() {
             let mut cell = cell.clone();
             outcome = outcome.merged(codecs.decode_value_lossy(&mut cell));
         }
         let target = exec_id.to_string();
-        // Reuse the handler's own (execution-shard) connection, like the
-        // history-export audit. A second pool acquire while it is live can stall
-        // a size-1 pool (PR #936 review).
+        // Reuse the handler's own (execution-shard) connection, like the history-export audit. A
+        // second pool acquire while it is live can stall a size-1 pool.
         audit_decoded_read(
             &api_state,
             Some(&mut conn),
@@ -456,7 +438,7 @@ pub(super) async fn replay_diagnosis(
             TARGET_WORKFLOW,
             Some(&target),
             "POST /workflows/{id}/replay-diagnosis",
-            // The row's own residence, not the id's origin (issue #1317).
+            // The row's own residence, not the id's origin.
             Some(ShardId::new(execution.shard_id)),
             outcome,
             None,
@@ -465,16 +447,13 @@ pub(super) async fn replay_diagnosis(
         drop(conn);
         history
     } else {
-        // Decode OFF (or non-admin): do NOT codec-decode. Load with the identity
-        // codec, which still inflates offloaded refs. On an identity-codec
-        // deployment this is byte-identical to the merged behavior. No envelopes
-        // exist, so all 16 identity-deployment integration tests are unaffected.
-        // On a non-identity deployment the identity decode hard-errors
-        // `UnknownPayloadCodec` on the first encrypted envelope. Map that to an
-        // HONEST 410 via `HistoryUnavailable`, the endpoint's existing "history
-        // not diagnosable" contract. Never leak ciphertext into the verdict,
-        // false-diverge, or return 503. The operator must enable read-path
-        // decoding (admin) to diagnose an encrypted execution.
+        // Decode OFF (or non-admin): do NOT codec-decode. Load with the identity codec, which still
+        // inflates offloaded refs. An identity-codec deployment has no envelopes, so the result is
+        // the same as a full decode. On a non-identity deployment the identity decode hard-errors
+        // `UnknownPayloadCodec` on the first encrypted envelope. Map that to an HONEST 410 via
+        // `HistoryUnavailable`, the endpoint's existing "history not diagnosable" contract. Never
+        // leak ciphertext into the verdict, false-diverge, or return 503. The operator must enable
+        // read-path decoding (admin) to diagnose an encrypted execution.
         let identity = PayloadCodecs::default();
         match store::load_history_inflated(&mut conn, exec_id, &identity, offloader).await {
             Ok(history) => {
@@ -493,20 +472,17 @@ pub(super) async fn replay_diagnosis(
         }
     };
 
-    // Whether the recorded history reached its terminal seal (issue #614 FIX 3).
-    // The sealed-mid-await reclassification below needs it. Compute it before
-    // `history.events` moves into the snapshot.
+    // Whether the recorded history reached its terminal seal. The sealed-mid-await reclassification
+    // below needs it. Compute it before `history.events` moves into the snapshot.
     let history_reached_seal = history_reached_terminal_seal(&history.events);
     let terminal_state = is_terminal_state(&state);
 
-    // 410 — a TERMINAL execution whose recorded event rows end BEFORE the
-    // terminal lifecycle event (pruned by retention, released on reset, or
-    // otherwise incomplete). Such a prefix-only history replays to a frontier
-    // suspension, which canary treats as `clean`. That falsely implies "no
-    // divergence, safe to rule out" for a run whose real seal is no longer
-    // visible. Refuse it, as the #612 sibling terminal-query path does, and
-    // serve no misleading verdict. There `classify_terminal_query` maps a
-    // terminal execution with no seal to `HistoryUnavailable`.
+    // 410 — a TERMINAL execution whose recorded event rows end BEFORE the terminal lifecycle event
+    // (pruned by retention, released on reset, or otherwise incomplete). Such a prefix-only history
+    // replays to a frontier suspension, which canary treats as `clean`. That falsely implies "no
+    // divergence, safe to rule out" for a run whose real seal is no longer visible. Refuse it, as
+    // the sibling terminal-query path does, and serve no misleading verdict. There
+    // `classify_terminal_query` maps a terminal execution with no seal to `HistoryUnavailable`.
     //
     // Gate ONLY terminal executions. A seal-less prefix is the NORMAL shape of a
     // healthy in-flight RUNNING/PAUSED/SUSPENDED run, the endpoint's headline
@@ -521,14 +497,11 @@ pub(super) async fn replay_diagnosis(
         }));
     }
 
-    // Thread the execution row's own execution_timeout, deadline_at, parent id,
-    // workflow_id and context headers into the snapshot (issues #772, #698,
-    // #481). hydrate_ctx_for_query threads exactly these values for the query
-    // path. A deadline-aware, parent-aware, or header-branching run then replays
-    // cleanly, without FALSE non-determinism.
-    // The headers decode under the same gate as the history. A cell this
-    // caller may not decode makes the run undiagnosable. It never replays
-    // without its headers (issue #2043).
+    // Thread the execution row's own execution_timeout, deadline_at, parent id, workflow_id and
+    // context headers into the snapshot. hydrate_ctx_for_query threads exactly these values for the
+    // query path. A deadline-aware, parent-aware, or header-branching run then replays cleanly,
+    // without FALSE non-determinism. The headers decode under the same gate as the history. A cell
+    // this caller may not decode makes the run undiagnosable. It never replays without its headers.
     let context_headers = decode_codecs
         .clone()
         .unwrap_or_default()
@@ -549,7 +522,7 @@ pub(super) async fn replay_diagnosis(
         context_headers,
         execution_timeout: execution.execution_timeout,
         deadline_at: execution.deadline_at,
-        // Issue #2082: carry the row's start source and predecessor.
+        // Carry the row's start source and predecessor.
         start_provenance: Some(autumn_harvest::types::StartProvenance::from_row(
             execution.start_source.as_deref(),
             execution.continued_from_exec_id,
@@ -559,38 +532,32 @@ pub(super) async fn replay_diagnosis(
         queue_name: None,
     };
 
-    // Register ONLY the target handler and replay in CANARY mode. Strict replay
-    // classifies a frontier suspension as `NonDeterminismDetected`, a false
-    // `diverged`. Every healthy in-flight RUNNING/SUSPENDED/PAUSED run parks at
-    // such a frontier, and that is the endpoint's headline use case. Canary
-    // excepts exactly that frontier suspension as `clean`. A genuine mid-history
-    // divergence still surfaces, because it resolves synchronously during the
-    // drive. Bound by `query_timeout` (the #612 contract): when the timer wins,
-    // return 408.
-    // Thread the runtime registry's shared state into the diagnosis replay. It
-    // then sees the SAME typed state as the live worker's replay path
-    // (`registry.shared_state()`, `worker.rs`). Without this the replayer
-    // defaults to `empty_shared_state()`. A workflow that reads `ctx.state::<T>()`
-    // during replay would find nothing and falsely report `workflow_failed` or
-    // `diverged`. The same execution replays cleanly on the worker (PR #1107).
-    // Thread the runtime registry's history policy as well (PR #1107). The
+    // Register ONLY the target handler and replay in CANARY mode. Strict replay classifies a
+    // frontier suspension as `NonDeterminismDetected`, a false `diverged`. Every healthy in-flight
+    // RUNNING/SUSPENDED/PAUSED run parks at such a frontier, and that is the endpoint's headline
+    // use case. Canary excepts exactly that frontier suspension as `clean`. A genuine mid-history
+    // divergence still surfaces, because it resolves synchronously during the drive. Bound by
+    // `query_timeout` (the contract): when the timer wins, return 408. Thread the runtime
+    // registry's shared state into the diagnosis replay. It then sees the SAME typed state as the
+    // live worker's replay path (`registry.shared_state()`, `worker.rs`). Without this the replayer
+    // defaults to `empty_shared_state()`. A workflow that reads `ctx.state::<T>()` during replay
+    // would find nothing and falsely report `workflow_failed` or `diverged`. The same execution
+    // replays cleanly on the worker. Thread the runtime registry's history policy as well. The
     // diagnosis replay then uses the SAME `continue_as_new_threshold` and
-    // `continue_as_new_deadline_fraction` as the live worker's replay
-    // (`registry.history_policy()`, worker.rs). Without this the canary replay
-    // defaults to `WorkflowHistoryPolicy::default()`. A workflow that branches
-    // command-affecting control flow on `ctx.should_continue_as_new()` would
-    // emit a different command set than it did live. Under a non-default policy
-    // it would falsely report `diverged` or `workflow_failed`, though the same
-    // execution replays cleanly on the worker.
+    // `continue_as_new_deadline_fraction` as the live worker's replay (`registry.history_policy()`,
+    // worker.rs). Without this the canary replay defaults to `WorkflowHistoryPolicy::default()`. A
+    // workflow that branches command-affecting control flow on `ctx.should_continue_as_new()` would
+    // emit a different command set than it did live. Under a non-default policy it would falsely
+    // report `diverged` or `workflow_failed`, though the same execution replays cleanly on the
+    // worker.
     let mut replayer = autumn_harvest::testing::WorkflowReplayer::new()
         .with_shared_state(runtime.registry().shared_state())
         .with_history_policy(runtime.registry().history_policy())
         .register_fn(execution.workflow_name.clone(), handler);
-    // Issue #798: same reasoning as the replay canary. Diagnosis asks whether
-    // this execution diverges under the code deployed *right now*. So the replay
-    // context must report the build id this process is configured with. Left
-    // unset, `ctx.build_id()` is `None` and a build-gated branch takes the wrong
-    // path, so the diagnosis verdict describes code that will not run.
+    // Same reasoning as the replay canary. Diagnosis asks whether this execution diverges under the
+    // code deployed *right now*. So the replay context must report the build id this process is
+    // configured with. Left unset, `ctx.build_id()` is `None` and a build-gated branch takes the
+    // wrong path, so the diagnosis verdict describes code that will not run.
     if let Some(build_id) = running_build_id(&runtime) {
         replayer = replayer.with_build_id(build_id);
     }
@@ -610,15 +577,13 @@ pub(super) async fn replay_diagnosis(
         }
     };
 
-    // Reclassify a false `diverged` into `clean` on a terminal run that was
-    // externally sealed mid-await: TIMED_OUT, externally cancelled, or
-    // terminated (issue #614 FIX 3). The workflow replayed its recorded history
-    // faithfully. It then issued the next command exactly where the external
-    // terminal seal sits. That is no code divergence: an outside force killed
-    // the run. A genuine mid-history divergence is never masked. Nor is new code
-    // that does MORE work than a COMPLETED or FAILED run. There the divergence's
-    // `actual` names a real command event or the workflow's own outcome seal,
-    // not an external seal. See `reclassify_sealed_mid_await`.
+    // Reclassify a false `diverged` into `clean` on a terminal run that was externally sealed
+    // mid-await: TIMED_OUT, externally cancelled, or terminated. The workflow replayed its recorded
+    // history faithfully. It then issued the next command exactly where the external terminal seal
+    // sits. That is no code divergence: an outside force killed the run. A genuine mid-history
+    // divergence is never masked. Nor is new code that does MORE work than a COMPLETED or FAILED
+    // run. There the divergence's `actual` names a real command event or the workflow's own outcome
+    // seal, not an external seal. See `reclassify_sealed_mid_await`.
     let response = crate::replay_diagnosis::reclassify_sealed_mid_await(
         crate::replay_diagnosis::report_to_response(exec_id, workflow_name, state, report),
         terminal_state,

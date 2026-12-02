@@ -14,8 +14,6 @@ use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-// ── Schedule herd forecast ────────────────────────────────────────────────────
-
 /// The longest window of `GET /admin/schedules/herd`, in hours: 31 days.
 const HERD_MAX_HOURS: u32 = 744;
 

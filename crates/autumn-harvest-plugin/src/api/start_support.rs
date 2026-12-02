@@ -58,10 +58,9 @@ pub(super) fn parse_delay_duration(raw: &str) -> Result<std::time::Duration, Aut
     parse_duration_amount(value, "delay", std::time::Duration::from_secs)
 }
 
-/// Resolve a workflow's declared default SLA, clamped against its declared
-/// `execution_timeout` (issue #487). An SLA softer than the hard timeout could
-/// never fire (the timeout kills the run first), so cap it. Returns the
-/// effective SLA, or `None` when the workflow declares no SLA.
+/// Resolve a workflow's declared default SLA, clamped against its declared `execution_timeout`. An
+/// SLA softer than the hard timeout could never fire (the timeout kills the run first), so cap it.
+/// Returns the effective SLA, or `None` when the workflow declares no SLA.
 pub fn clamp_info_default_sla(
     info_sla: Option<std::time::Duration>,
     info_execution_timeout: Option<std::time::Duration>,
@@ -77,12 +76,11 @@ pub fn clamp_info_default_sla(
 
 /// Whether `workflow_name` has a debounce policy whose key resolves for `input`.
 ///
-/// Debounce admission (issue #499) is owned exclusively by
-/// `POST /workflows/{name}/start`. The other start entry points reject
-/// debounced workflows rather than silently bypass the quiet-window collapse.
-/// They are signal-with-start, update-with-start, `batch_start` and the typed
-/// client stubs. No coherent way exists to defer an atomic
-/// start+signal/start+update or a bulk start through the trailing-edge gate.
+/// Debounce admission is owned exclusively by `POST /workflows/{name}/start`. The other start entry
+/// points reject debounced workflows rather than silently bypass the quiet-window collapse. They
+/// are signal-with-start, update-with-start, `batch_start` and the typed client stubs. No coherent
+/// way exists to defer an atomic start+signal/start+update or a bulk start through the
+/// trailing-edge gate.
 pub(super) fn workflow_has_resolving_debounce(
     registry: &HandlerRegistry,
     workflow_name: &str,
@@ -97,7 +95,7 @@ pub(super) fn workflow_has_resolving_debounce(
         })
 }
 
-/// Resolve an applicable start-throttle policy for a workflow start (issue #607).
+/// Resolve an applicable start-throttle policy for a workflow start.
 ///
 /// Returns `Some((policy, resolved_key))` when a throttle applies:
 /// - a **keyed** throttle applies only when its key resolves against the input
@@ -122,8 +120,7 @@ pub(super) fn workflow_resolving_throttle(
     )
 }
 
-/// Maximum accepted length (in bytes, after trimming) for a request-scoped
-/// `idempotency_key` (issue #808).
+/// Maximum accepted length (in bytes, after trimming) for a request-scoped `idempotency_key`.
 ///
 /// The key is half of the composite PRIMARY KEY `(workflow_name,
 /// idempotency_key)` on `harvest_start_idempotency`. An oversized key would
@@ -133,16 +130,15 @@ pub(super) fn workflow_resolving_throttle(
 /// a clean `400` at the API boundary instead.
 const MAX_START_IDEMPOTENCY_KEY_LEN: usize = 512;
 
-/// Reject an explicitly-empty `workflow_id` (issue #1353), shared by
-/// `start_workflow`, `signal_with_start_workflow`, `update_with_start_workflow`,
-/// and `rerun_workflow`'s override field. Omitting the field is untouched:
-/// `None` still auto-generates a UUID, or reuses the source's key on a
-/// rerun. An explicit empty string is different -- a degenerate business id
-/// the by-id route family cannot address consistently. Reject it at the
-/// boundary instead of accepting it as a live, addressable identifier.
+/// Reject an explicitly-empty `workflow_id`, shared by `start_workflow`,
+/// `signal_with_start_workflow`, `update_with_start_workflow`, and `rerun_workflow`'s override
+/// field. Omitting the field is untouched: `None` still auto-generates a UUID, or reuses the
+/// source's key on a rerun. An explicit empty string is different -- a degenerate business id the
+/// by-id route family cannot address consistently. Reject it at the boundary instead of accepting
+/// it as a live, addressable identifier.
 ///
-/// A whitespace-only id is out of scope. It is a normal, non-empty final
-/// path segment, so it does not trigger the router gap this issue addresses.
+/// A whitespace-only id is out of scope. It is a normal, non-empty final path segment, so the by-id
+/// routes can address it.
 #[allow(clippy::result_large_err)]
 pub fn reject_empty_workflow_id(raw: Option<&str>) -> Result<(), axum::response::Response> {
     use axum::response::IntoResponse as _;
@@ -159,7 +155,7 @@ pub fn reject_empty_workflow_id(raw: Option<&str>) -> Result<(), axum::response:
     Ok(())
 }
 
-/// Trims and validates a request-scoped `idempotency_key` (issue #808).
+/// Trims and validates a request-scoped `idempotency_key`.
 ///
 /// The `Idempotency-Key` header and the body field both use it, so the two never diverge.
 /// `Ok(None)` means no key. `Ok(Some(k))` is a valid trimmed key. `Err(resp)` is a `400`
@@ -201,7 +197,7 @@ pub(super) fn validate_start_idempotency_key(
     }
 }
 
-/// Refuse an engine-reserved idempotency key from a caller (issue #944 review).
+/// Refuse an engine-reserved idempotency key from a caller.
 ///
 /// A broker connector derives its dedupe key from stable broker coordinates. That key
 /// must be unclaimable from outside. The derived keys share a durable uniqueness scope
@@ -231,11 +227,10 @@ pub fn reject_reserved_idempotency_key(key: &str) -> Option<axum::response::Resp
     )
 }
 
-/// Extract the `Idempotency-Key` HEADER value (issue #808), applying the same
-/// trim/empty/length-cap rules as the body field via
-/// [`validate_start_idempotency_key`]. `Err` is a `400` (invalid UTF-8, empty,
-/// or over-long); `Ok(None)` = header absent. Independent of the request body,
-/// so it is usable even when the JSON body failed to deserialize.
+/// Extract the `Idempotency-Key` HEADER value, applying the same trim/empty/length-cap rules as the
+/// body field via [`validate_start_idempotency_key`]. `Err` is a `400` (invalid UTF-8, empty, or
+/// over-long); `Ok(None)` = header absent. Independent of the request body, so it is usable even
+/// when the JSON body failed to deserialize.
 #[allow(clippy::result_large_err)]
 pub(super) fn extract_start_idempotency_header_key(
     headers: &axum::http::HeaderMap,
@@ -261,7 +256,7 @@ pub(super) fn extract_start_idempotency_header_key(
     validate_start_idempotency_key(raw, false)
 }
 
-/// Read-only committed-replay dedup probe (issue #808).
+/// Read-only committed-replay dedup probe.
 ///
 /// On `shard`, look up a live idempotency claim for `(workflow_name, key)`. On a hit,
 /// load the claimed execution and return a `200` no-op response. A hit also writes a
@@ -269,9 +264,8 @@ pub(super) fn extract_start_idempotency_header_key(
 /// (retention-deleted in the gap), or any read error. The caller then falls through to
 /// the fresh-start path, or to the extractor rejection for a malformed body.
 ///
-/// Standard idempotency-key semantics apply. A hit returns the original execution
-/// verbatim, and the retry's body is irrelevant. Body-mismatch detection is out of scope
-/// for #808.
+/// Standard idempotency-key semantics apply. A hit returns the original execution verbatim, and the
+/// retry's body is irrelevant. Body-mismatch detection is out of scope.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn probe_committed_start_replay(
     api_state: &HarvestApiState,
@@ -282,12 +276,11 @@ pub(super) async fn probe_committed_start_replay(
     source: &str,
     request_id: Option<&str>,
     route: &'static str,
-    // `report_shard`: shard to echo on the replay response (issue #697). `Some`
-    // only when the *retry* carried an explicit placement, so an unpinned keyed
-    // replay keeps its pre-#697 response shape byte-for-byte.
+    // `report_shard`: shard to echo on the replay response. `Some` only when the *retry* carried an
+    // explicit placement, so an unpinned keyed replay omits the shard.
     report_shard: Option<i32>,
-    // The verified tenant of the caller (issue #1977). A claim on a run of
-    // another tenant is a miss, so the engine refuses the start.
+    // The verified tenant of the caller. A claim on a run of another tenant is a miss, so the
+    // engine refuses the start.
     tenant: Option<&str>,
 ) -> Option<axum::response::Response> {
     use axum::response::IntoResponse as _;
@@ -370,13 +363,11 @@ pub(super) async fn probe_committed_start_replay(
 
 /// Read-only committed-replay probe for `signal-with-start` (keyed requests only).
 ///
-/// INVARIANT: a retry of an already-committed keyed signal-with-start replays to its
-/// documented `200 signal_delivered: false` no-op. It does so BEFORE any
-/// fresh-start-only validation runs: the #610 signal-payload schema gate, the #373
-/// `start_input` schema gate, and the #252 cap. Otherwise a schema or cap tightened
-/// between the original delivery and the retry would wrongly reject a retry that
-/// creates no new work. This mirrors the plain `start_workflow` probe (issue #808) and
-/// the plain signal route (PR #1092).
+/// INVARIANT: a retry of an already-committed keyed signal-with-start replays to its documented
+/// `200 signal_delivered: false` no-op. It does so BEFORE any fresh-start-only validation runs: the
+/// signal-payload schema gate, the `start_input` schema gate, and the cap. Otherwise a schema or
+/// cap tightened between the original delivery and the retry would wrongly reject a retry that
+/// creates no new work. This mirrors the plain `start_workflow` probe and the plain signal route.
 ///
 /// This probe runs only when an `idempotency_key` is present. On a miss the caller falls
 /// through to the untouched authoritative in-lock path. That path reserves the
@@ -403,18 +394,16 @@ pub(super) async fn probe_committed_sws_replay(
 ) -> Option<axum::response::Response> {
     use axum::response::IntoResponse as _;
     let pool = api_state.storage_pool().ok()?;
-    // Fail CLOSED on an inconclusive shard error (three-state: hit / clean-miss /
-    // inconclusive). A transient conn-acquire or lookup failure on the shard that
-    // owns a committed key must NOT masquerade as a dedup miss. That would fall
-    // through to fresh-start validation. It could then reject a committed replay
-    // under a transient error, which breaks THIS PR's core invariant: tightened
+    // Fail CLOSED on an inconclusive shard error (three-state: hit / clean-miss / inconclusive). A
+    // transient conn-acquire or lookup failure on the shard that owns a committed key must NOT
+    // masquerade as a dedup miss. That would fall through to fresh-start validation, which could
+    // reject a committed replay. The core invariant of this probe forbids that: tightened
     // validation never rejects a committed replay. This is deliberately MORE
-    // conservative than #808's plain-start probe, which swallows the error. (a) The
-    // sibling `found_shard` scan in this handler already fails closed (503) on the
-    // same error class. (b) Failing closed keeps the never-reject invariant under a
-    // transient owning-shard error. A keyed client retries a 503 idempotently. Keep
-    // scanning the remaining shards first, because a later shard may hold the hit.
-    // Return 503 only when the whole fan-out found no hit at all.
+    // conservative than the plain-start probe, which swallows the error. (a) The sibling
+    // `found_shard` scan in this handler already fails closed (503) on the same error class. (b)
+    // Failing closed keeps the never-reject invariant under a transient owning-shard error. A keyed
+    // client retries a 503 idempotently. Keep scanning the remaining shards first, because a later
+    // shard may hold the hit. Return 503 only when the whole fan-out found no hit at all.
     let mut had_error = false;
     for (shard, shard_pool) in pool.iter_shards() {
         let Ok(mut probe_conn) = acquire_conn(shard_pool).await else {
@@ -484,31 +473,29 @@ pub(super) async fn probe_committed_sws_replay(
 
 /// Read-only committed-replay probe for `update-with-start` (keyed requests only).
 ///
-/// INVARIANT (mirrors [`probe_committed_sws_replay`]): a retry of an already-committed
-/// keyed update-with-start replays to its cached admission. It does so BEFORE any
-/// fresh-start-only validation runs: the #373 `start_input` schema gate, the #610
-/// update-arg schema gate, and the #684 semantic validator. Otherwise a tightened
-/// schema, or a validator that would now reject the same args, would wrongly reject a
-/// retry that admits no new update. Keyed-only. A miss falls through to the
+/// INVARIANT (mirrors [`probe_committed_sws_replay`]): a retry of an already-committed keyed
+/// update-with-start replays to its cached admission. It does so BEFORE any fresh-start-only
+/// validation runs: the `start_input` schema gate, the update-arg schema gate, and the semantic
+/// validator. Otherwise a tightened schema, or a validator that would now reject the same args,
+/// would wrongly reject a retry that admits no new update. Keyed-only. A miss falls through to the
 /// authoritative in-lock path.
 ///
-/// Unlike the signal probe it returns the resolved [`UpdateWithStartOutcome`], not a
-/// full response. The outcome then flows through the handler's existing `Ok` arm. That
-/// arm polls for the cached update result under `wait_for_stage = "completed"` and
-/// writes the SUCCEEDED audit. So a committed replay gets the SAME behavior as a fresh
-/// admission. `update_admitted: false` marks the cache hit.
+/// Unlike the signal probe it returns the resolved [`UpdateWithStartOutcome`], not a full response.
+/// The outcome then flows through the handler's existing `Ok` arm. That arm polls for the cached
+/// update result under `wait_for_stage = "completed"` and writes the SUCCEEDED audit. So a
+/// committed replay gets the SAME behavior as a fresh admission. `update_admitted: false` marks the
+/// cache hit.
 ///
-/// Three-state result. `Ok(Some(outcome))` is a committed-replay HIT and flows through
-/// the handler's `Ok` arm. `Ok(None)` is a genuine clean all-shard MISS and falls
-/// through to the authoritative in-lock path. `Err(resp)` is an INCONCLUSIVE shard
-/// error and fails closed with a 503.
+/// Three-state result. `Ok(Some(outcome))` is a committed-replay HIT and flows through the
+/// handler's `Ok` arm. `Ok(None)` is a genuine clean all-shard MISS and falls through to the
+/// authoritative in-lock path. `Err(resp)` is an INCONCLUSIVE shard error and fails closed with a
+/// 503.
 ///
-/// Failing closed on a transient conn/lookup error is deliberately MORE conservative
-/// than the plain-start probe of #808, which swallows it. (a) The sibling `found_shard`
-/// scan in this handler already fails closed (503) on the same error class. (b) Failing
-/// closed keeps THIS PR's core invariant under a transient owning-shard error: tightened
-/// validation never rejects a committed replay. A keyed client retries a 503
-/// idempotently.
+/// Failing closed on a transient conn/lookup error is deliberately MORE conservative than the
+/// plain-start probe, which swallows it. (a) The sibling `found_shard` scan in this handler already
+/// fails closed (503) on the same error class. (b) Failing closed keeps the core invariant of this
+/// probe under a transient owning-shard error: tightened validation never rejects a committed
+/// replay. A keyed client retries a 503 idempotently.
 #[allow(clippy::result_large_err)]
 pub(super) async fn probe_committed_uws_replay(
     api_state: &HarvestApiState,
@@ -566,27 +553,25 @@ pub(super) async fn probe_committed_uws_replay(
     Ok(None)
 }
 
-/// Handle a `start_workflow` request whose JSON body failed to deserialize (issue #808).
+/// Handle a `start_workflow` request whose JSON body failed to deserialize.
 ///
-/// axum rejects a malformed `Json<T>` body before the handler runs. A retry may carry
-/// its exactly-once key in the `Idempotency-Key` HEADER, and its body is irrelevant on a
-/// committed-key hit. Such a retry must still return the advertised `200` no-op rather
-/// than the extractor's `400`/`422`.
+/// axum rejects a malformed `Json<T>` body before the handler runs. A retry may carry its
+/// exactly-once key in the `Idempotency-Key` HEADER, and its body is irrelevant on a committed-key
+/// hit. Such a retry must still return the advertised `200` no-op rather than the extractor's
+/// `400`/`422`.
 ///
-/// With a valid header key, the probe reads the committed claim routed by the KEY. The
-/// body is unparsed, so `workflow_id` is unknown and the `workflow_id`-aware routing
-/// rule cannot apply here. The call site documents that residual. On a hit the function
-/// returns the `200` no-op. On a miss or with no header key, it returns the exact axum
-/// rejection. An over-long or invalid-UTF-8 header key surfaces as its own `400`. So the
-/// malformed-body wire response is byte-for-byte what axum produces today (AC1: the
-/// no-key path is unchanged).
+/// With a valid header key, the probe reads the committed claim routed by the KEY. The body is
+/// unparsed, so `workflow_id` is unknown and the `workflow_id`-aware routing rule cannot apply
+/// here. The call site documents that residual. On a hit the function returns the `200` no-op. On a
+/// miss or with no header key, it returns the exact axum rejection. An over-long or invalid-UTF-8
+/// header key surfaces as its own `400`. So the malformed-body wire response is exactly what axum
+/// produces.
 ///
-/// This fallback recognizes only the HEADER key. A key supplied only in the body
-/// `idempotency_key` field cannot be recovered from an undeserializable body, because
-/// `JsonRejection` carries no raw bytes. So by design a body-field key needs a
-/// structurally-valid body to be recognized on retry. Use the `Idempotency-Key` header
-/// for body-independent replay recognition. See the no-header-key arm below and
-/// docs/getting-started/06-idempotency.md.
+/// This fallback recognizes only the HEADER key. A key supplied only in the body `idempotency_key`
+/// field cannot be recovered from an undeserializable body, because `JsonRejection` carries no raw
+/// bytes. So by design a body-field key needs a structurally-valid body to be recognized on retry.
+/// Use the `Idempotency-Key` header for body-independent replay recognition. See the no-header-key
+/// arm below and docs/getting-started/06-idempotency.md.
 pub(super) async fn handle_malformed_start_body(
     api_state: &HarvestApiState,
     workflow_name: &str,
@@ -600,34 +585,30 @@ pub(super) async fn handle_malformed_start_body(
         Err(resp) => return resp,
     };
     let Some(key) = header_key else {
-        // No header key → the exact axum rejection (AC1: byte-for-byte no-key
-        // malformed-body behavior).
+        // No header key → the exact axum rejection.
         //
-        // NOTE (issue #808): this fallback probes the HEADER key ONLY. A key supplied
-        // solely in the body `idempotency_key` field is NOT recovered here.
-        // `JsonRejection` does not carry the raw request bytes. Reading that field would
-        // mean dropping the clean `Result<Json, JsonRejection>` extractor for raw-byte
-        // parsing. It would also mean replicating axum's exact per-variant rejection
-        // responses to keep the AC1 byte-for-byte no-key wire behavior. The
+        // NOTE: this fallback probes the HEADER key ONLY. A key supplied solely in the body
+        // `idempotency_key` field is NOT recovered here. `JsonRejection` does not carry the raw
+        // request bytes. Reading that field would mean dropping the clean `Result<Json,
+        // JsonRejection>` extractor for raw-byte parsing. It would also mean replicating axum's
+        // exact per-variant rejection responses to keep the no-key wire behavior exact. The
         // `Idempotency-Key` header is the body-independent mechanism. See
         // docs/getting-started/06-idempotency.md.
         return rejection.into_response();
     };
     let Ok(runtime) = api_state.runtime() else {
-        // Runtime not installed → surface the body error unchanged; we cannot
-        // route without the router.
+        // Runtime not installed → surface the body error unchanged; the probe cannot route without
+        // the router.
         return rejection.into_response();
     };
-    // NOTE (issue #808, residual): route the probe by the KEY only. The body is
-    // unparsed, so `workflow_id` is unknown. So the explicit-`workflow_id` →
-    // route-by-`workflow_id` rule (see the shard resolution at the main call site)
-    // cannot apply here. Suppose the ORIGINAL delivery supplied an explicit
-    // `workflow_id`. It was then routed to, and claimed on, the `workflow_id`-derived
-    // shard. This key-routed fallback does not find that committed replay, so it still
-    // returns the extractor rejection. This is safe: never a false dedup, never a
-    // duplicate run. It is also narrow. The common header-key usage omits
-    // `workflow_id` (auto-generated), which routes by the key and IS found. A
-    // well-behaved client sends a consistent valid body on retries.
+    // NOTE (residual): route the probe by the KEY only. The body is unparsed, so `workflow_id` is
+    // unknown. So the explicit-`workflow_id` → route-by-`workflow_id` rule (see the shard
+    // resolution at the main call site) cannot apply here. Suppose the ORIGINAL delivery supplied
+    // an explicit `workflow_id`. It was then routed to, and claimed on, the `workflow_id`-derived
+    // shard. This key-routed fallback does not find that committed replay, so it still returns the
+    // extractor rejection. This is safe: never a false dedup, never a duplicate run. It is also
+    // narrow. The common header-key usage omits `workflow_id` (auto-generated), which routes by the
+    // key and IS found. A well-behaved client sends a consistent valid body on retries.
     let shard = runtime.router.pick_for_idempotency_key(workflow_name, &key);
     let (actor, source, request_id) = audit_context(headers, api_state);
     let route = "POST /workflows/{workflow_name}/start";
@@ -655,9 +636,9 @@ pub(super) async fn handle_malformed_start_body(
 mod reserved_idempotency_key_tests {
     use super::*;
 
-    /// The plugin's HTTP-shaped validator must refuse an engine-derived key.
-    /// Otherwise a caller can squat it, and the broker's own delivery is acked
-    /// as an idempotent replay that never dispatches (issue #944).
+    /// The plugin's HTTP-shaped validator must refuse an engine-derived key. Otherwise a caller can
+    /// squat it, and the broker's own delivery is acked as an idempotent replay that never
+    /// dispatches.
     #[test]
     fn the_start_route_validator_refuses_a_derived_key() {
         let derived = "conn:L6:orders:L0::L10:orders:0:7".to_string();
@@ -728,8 +709,8 @@ mod reserved_idempotency_key_tests {
         );
     }
 
-    /// The length cap must still win where it applies, so this guard did not
-    /// reorder the existing rejections.
+    /// The length cap must still win where it applies, so this guard does not reorder the existing
+    /// rejections.
     #[test]
     fn the_existing_empty_and_length_rejections_still_apply() {
         assert!(validate_start_idempotency_key(Some("   ".to_string()), false).is_err());

@@ -30,20 +30,17 @@ use autumn_web::reexports::axum;
 use axum::extract::Path;
 use axum::{Extension, Json};
 
-/// `PATCH /admin/schedules/{id}` — partial in-place update of an existing
-/// workflow schedule (issue #771).
+/// `PATCH /admin/schedules/{id}` — partial in-place update of an existing workflow schedule.
 ///
-/// Only provided fields change; the `schedule_id` (and therefore #488
-/// carryover lineage, the `sched:{schedule_id}:…` workflow-id namespace, and
-/// #534 run history) is never changed. `workflow_name` is not editable
-/// (400). DAG schedule rows are owned by `PATCH /dags/{dag_name}` (400).
-/// The merged spec is validated before any write, and a 400 writes nothing.
-/// A live #350 fire claim yields 409, so an edit never races an in-flight fire.
+/// Only provided fields change. The `schedule_id` never changes, and with it the carryover lineage,
+/// the `sched:{schedule_id}:…` workflow-id namespace and the run history. `workflow_name` is not
+/// editable (400). DAG schedule rows are owned by `PATCH /dags/{dag_name}` (400). The merged spec
+/// is validated before any write, and a 400 writes nothing. A live fire claim yields 409, so an
+/// edit never races an in-flight fire.
 ///
-/// A schedule declared in code converges to its code value on every tick.
-/// So a patch of one writes an operator override instead of a row edit
-/// (issue #2386). The tick applies the override before it converges the row.
-/// The override stores `input` under the write codec.
+/// A schedule declared in code converges to its code value on every tick. So a patch of one writes
+/// an operator override instead of a row edit. The tick applies the override before it converges
+/// the row. The override stores `input` under the write codec.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn update_schedule_handler(
     Extension(api_state): Extension<HarvestApiState>,
@@ -110,7 +107,6 @@ pub(super) async fn update_schedule_handler(
         return Err(AutumnError::bad_request_msg(err_summary));
     }
 
-    // Locate the row and its owning shard.
     let (existing, shard) = match load_schedule_by_id_with_shard(&api_state, id).await {
         Ok(found) => found,
         Err(e) => {
@@ -141,8 +137,8 @@ pub(super) async fn update_schedule_handler(
         return Err(AutumnError::bad_request_msg(err_summary));
     }
 
-    // Issue #2386: a schedule declared in code takes an override, because the
-    // tick reverts a row edit. The runtime holds the code catalog.
+    // A schedule declared in code takes an override, because the tick reverts a row edit. The
+    // runtime holds the code catalog.
     let code_schedule = code_declared_schedule(&api_state, &existing);
     if let Err(err_summary) = check_override_fields(&request, code_schedule.as_ref(), id) {
         schedule_update_audit_failed(
@@ -276,10 +272,9 @@ pub(super) async fn update_schedule_handler(
         None => None,
     };
 
-    // Catchup policy (issue #484): tri-state with window merging. A provided
-    // mode takes the provided window, else the stored one. A window-only
-    // change re-windows an already-"window" policy and is otherwise ignored,
-    // as on create.
+    // Catchup policy: tri-state with window merging. A provided mode takes the provided window,
+    // else the stored one. A window-only change re-windows an already-"window" policy and is
+    // otherwise ignored, as on create.
     let catchup_policy = match &request.catchup_policy {
         Some(Some(mode)) => {
             let window = request.catchup_window_secs.or(existing.catchup_window_secs);
@@ -306,7 +301,7 @@ pub(super) async fn update_schedule_handler(
         None => match request.catchup_window_secs {
             Some(window) if existing.catchup_policy.as_deref() == Some("window") => {
                 // Re-window an already-"window" policy. `from_user_input`
-                // cannot fail for the "window" mode today. This still returns
+                // cannot fail for the "window" mode. This still returns
                 // an explicit 400 like the sibling branch. An `.ok()` would give
                 // `Some(None)` on a future validation failure and silently clear
                 // the stored policy.
@@ -377,8 +372,7 @@ pub(super) async fn update_schedule_handler(
         retry_policy: request.retry_policy.clone(),
     };
 
-    // The registry holds the write codec. The API mirror serves the read path
-    // (issue #2043).
+    // The registry holds the write codec. The API mirror serves the read path.
     let write_codecs = api_state.runtime().map_or_else(
         |_| api_state.payload_codecs(),
         |rt| rt.registry.payload_codecs().clone(),
@@ -422,19 +416,17 @@ pub(super) async fn update_schedule_handler(
                 .await
                 .remove(&row.id)
                 .map(BackfillSummary::from);
-            // A non-cadence patch preserves `next_run_at`, so the row may still
-            // be overdue. Compute the shard-local overdue inputs (at-capacity §2 +
-            // calendar-adjusted fire time, #696), so the field is accurate.
-            // Keyed by id from the same shard-local pass the read uses,
-            // so it agrees with the gauge.
+            // A non-cadence patch preserves `next_run_at`, so the row may still be overdue. Compute
+            // the shard-local overdue inputs (at-capacity §2 + calendar-adjusted fire time), so the
+            // field is accurate. Keyed by id from the same shard-local pass the read uses, so it
+            // agrees with the gauge.
             let aux = load_schedule_overdue_aux_by_shard(&api_state)
                 .await
                 .get(&row.id)
                 .copied()
                 .unwrap_or_default();
-            // issue #743 AC9: surface the effective DAG/workflow
-            // execution_timeout/sla, reflecting any workflow-name-independent
-            // patch (e.g. `input`) immediately.
+            // Surface the effective DAG/workflow execution_timeout/sla, reflecting any
+            // workflow-name-independent patch (e.g. `input`) immediately.
             let patch_runtime = api_state.runtime().ok();
             let patch_registry = patch_runtime.as_ref().map(|rt| rt.registry.as_ref());
             Ok(Json(schedule_entry_from_row(

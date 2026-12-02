@@ -14,8 +14,7 @@ use autumn_web::error::AutumnError;
 use diesel::{ExpressionMethods, QueryDsl, SelectableHelper};
 use diesel_async::RunQueryDsl;
 
-/// Fan-out the full schedule listing across every shard, merged by effective
-/// name (issue #756).
+/// Fan-out the full schedule listing across every shard, merged by effective name.
 ///
 /// Partial availability: an unreachable shard is folded into the returned
 /// [`FanoutRows`] rather than failing the whole request. This is the single
@@ -40,8 +39,8 @@ pub(super) async fn load_schedules_from_shards(
 /// Fan-out `dlq::list_dead_letters` across all shards, merged newest-first and
 /// truncated to `limit`.
 ///
-/// Partial availability (issue #756): an unreachable shard is folded into the
-/// returned [`FanoutRows`] rather than failing the whole request.
+/// Partial availability: an unreachable shard is folded into the returned [`FanoutRows`] rather
+/// than failing the whole request.
 pub(super) async fn load_dead_letters_from_shards(
     api_state: &HarvestApiState,
     limit: i64,
@@ -61,8 +60,7 @@ pub(super) async fn load_dead_letters_from_shards(
     Ok(build_dead_letter_fanout(observations, limit))
 }
 
-/// Merge, sort newest-first, and truncate per-shard dead-letter observations
-/// (pure, no DB) — issue #756.
+/// Merge, sort newest-first, and truncate per-shard dead-letter observations (pure, no DB).
 pub(super) fn build_dead_letter_fanout(
     observations: Vec<ShardObservation<DeadLetter>>,
     limit: i64,

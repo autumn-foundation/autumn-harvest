@@ -28,11 +28,10 @@ use diesel::{OptionalExtension, QueryDsl};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use jiff_diesel::ToDiesel;
 
-// `decoder`/`outcome`: read-path payload decoding (issue #608) is applied
-// *inside* the export, before the `max_bytes` measurement. So
-// `size_limit.actual_bytes` and the size rejection always reflect the decoded
-// bytes the caller receives, never a stale pre-decode measurement (PR #936
-// review). The decoder is ignored under the Redacted policy.
+// `decoder`/`outcome`: read-path payload decoding is applied *inside* the export, before the
+// `max_bytes` measurement. So `size_limit.actual_bytes` and the size rejection always reflect the
+// decoded bytes the caller receives, never a stale pre-decode measurement. The decoder is ignored
+// under the Redacted policy.
 pub(super) fn export_history_for_execution(
     execution: &WorkflowExecution,
     events: Vec<WorkflowEvent>,
@@ -40,8 +39,8 @@ pub(super) fn export_history_for_execution(
     decoder: Option<&PayloadCodecs>,
     outcome: &mut LossyDecodeOutcome,
 ) -> Result<HistoryExportDocument, HistoryExportError> {
-    // A cell the caller may not decode stays out of the export (issue #2043).
-    // The Redacted policy drops the headers, so it decodes nothing.
+    // A cell the caller may not decode stays out of the export. The Redacted policy drops the
+    // headers, so it decodes nothing.
     let context_headers = autumn_harvest::history_export::export_headers(
         execution.context_headers.as_ref(),
         decoder.filter(|_| query.payload_policy != HistoryPayloadPolicy::Redacted),
@@ -50,15 +49,13 @@ pub(super) fn export_history_for_execution(
     export_history_decoded(
         HistoryExportRequest {
             workflow_name: execution.workflow_name.clone(),
-            // Issue #698: carry the business `workflow_id`, so an exported
-            // history round-trips `ctx.info().workflow_id` into the JSON /
-            // `harvest-replay` replay path. Like `parent_execution_id`, the
-            // column lives in no `WorkflowEvent`.
+            // Carry the business `workflow_id`, so an exported history round-trips
+            // `ctx.info().workflow_id` into the JSON / `harvest-replay` replay path. Like
+            // `parent_execution_id`, the column lives in no `WorkflowEvent`.
             workflow_id: Some(execution.workflow_id.clone()),
-            // Issue #798: carry the execution's task queue. A workflow that
-            // branches on `ctx.queue_name()` then replays against the queue it
-            // ran on, not "". The live worker sets it from the task row, so it
-            // lives in no `WorkflowEvent`.
+            // Carry the execution's task queue. A workflow that branches on `ctx.queue_name()` then
+            // replays against the queue it ran on, not "". The live worker sets it from the task
+            // row, so it lives in no `WorkflowEvent`.
             queue_name: Some(execution.queue_name.clone()),
             execution_id: ExecutionId::from_uuid(execution.id),
             shard_id: execution.shard_id,
@@ -68,21 +65,18 @@ pub(super) fn export_history_for_execution(
             payload_policy: query.payload_policy,
             max_bytes: Some(query.max_bytes),
             context_headers,
-            // Issue #772: carry the deadline-aware replay metadata so an
-            // exported history round-trips the continue-as-new budget into the
-            // JSON / `harvest-replay` replay path.
+            // Carry the deadline-aware replay metadata so an exported history round-trips the
+            // continue-as-new budget into the JSON / `harvest-replay` replay path.
             execution_timeout: execution.execution_timeout,
             deadline_at: execution.deadline_at,
-            // Issue #2082: carry the row's start source and predecessor.
+            // Carry the row's start source and predecessor.
             start_provenance: Some(autumn_harvest::types::StartProvenance::from_row(
                 execution.start_source.as_deref(),
                 execution.continued_from_exec_id,
             )),
-            // Issue #698: carry the spawning parent's execution id, so an
-            // exported child history round-trips its parent into the JSON /
-            // `harvest-replay` replay path. Like `execution_timeout` and
-            // `deadline_at`, `parent_id` lives in no `WorkflowEvent`. `None` for
-            // a top-level run.
+            // Carry the spawning parent's execution id, so an exported child history round-trips
+            // its parent into the JSON / `harvest-replay` replay path. Like `execution_timeout` and
+            // `deadline_at`, `parent_id` lives in no `WorkflowEvent`. `None` for a top-level run.
             parent_execution_id: execution.parent_id.map(ExecutionId::from_uuid),
         },
         decoder,
@@ -100,13 +94,11 @@ fn export_history_for_candidate(
     export_history_decoded(
         HistoryExportRequest {
             workflow_name: candidate.workflow_name.clone(),
-            // Issue #698: carry the business `workflow_id`, which the batch
-            // candidate query now SELECTs. A batch-exported history then
-            // round-trips `ctx.info().workflow_id` into the replay path, as the
-            // single-execution export does.
+            // Carry the business `workflow_id`, which the batch candidate query SELECTs. A
+            // batch-exported history then round-trips `ctx.info().workflow_id` into the replay
+            // path, as the single-execution export does.
             workflow_id: Some(candidate.workflow_id.clone()),
-            // Issue #798: carry the execution's task queue — parity with the
-            // single-execution export.
+            // Carry the execution's task queue — parity with the single-execution export.
             queue_name: Some(candidate.queue_name.clone()),
             execution_id: ExecutionId::from_uuid(candidate.id),
             shard_id: candidate.shard_id,
@@ -115,28 +107,24 @@ fn export_history_for_candidate(
             exported_at: jiff::Timestamp::now(),
             payload_policy: query.payload_policy,
             max_bytes: Some(query.max_bytes),
-            // Issue #798: carry the execution's own ambient headers. A
-            // header-branching workflow then replays against what the live run
-            // saw. An empty map would be a FALSE divergence.
+            // Carry the execution's own ambient headers. A header-branching workflow then replays
+            // against what the live run saw. An empty map would be a FALSE divergence.
             context_headers: autumn_harvest::history_export::export_headers(
                 candidate.context_headers.as_ref(),
                 decoder.filter(|_| query.payload_policy != HistoryPayloadPolicy::Redacted),
                 outcome,
             ),
-            // Issue #772: carry the deadline-aware replay metadata, which the
-            // batch candidate query now SELECTs (`execution_timeout`/`deadline_at`).
-            // A batch-exported deadline-aware history then round-trips its
-            // continue-as-new budget into the JSON / `harvest-replay` replay path,
+            // Carry the deadline-aware replay metadata, which the batch candidate query SELECTs
+            // (`execution_timeout`/`deadline_at`). A batch-exported deadline-aware history then
+            // round-trips its continue-as-new budget into the JSON / `harvest-replay` replay path,
             // as `export_history_for_execution` does.
             execution_timeout: candidate.execution_timeout,
             deadline_at: candidate.deadline_at,
-            // Issue #698: carry the spawning parent's execution id, which the
-            // batch candidate query now SELECTs (`parent_id`). A batch-exported
-            // child history then round-trips its parent into the JSON /
-            // `harvest-replay` replay path, as the single-execution export does.
+            // Carry the spawning parent's execution id, which the batch candidate query SELECTs
+            // (`parent_id`). A batch-exported child history then round-trips its parent into the
+            // JSON / `harvest-replay` replay path, as the single-execution export does.
             parent_execution_id: candidate.parent_id.map(ExecutionId::from_uuid),
-            // Issue #2082: carry the start source and predecessor — parity with
-            // the single-execution export.
+            // Carry the start source and predecessor — parity with the single-execution export.
             start_provenance: Some(autumn_harvest::types::StartProvenance::from_row(
                 candidate.start_source.as_deref(),
                 candidate.continued_from_exec_id,
@@ -226,20 +214,18 @@ async fn export_selected_history_candidates(
 /// Re-read the execution's **mutable** deadline metadata, so a fixture pairs a
 /// history and a deadline observed at the same point in the execution's life.
 ///
-/// `deadline_at` is the one candidate field that moves after discovery: pause
-/// (#383) suspends the SLA clock and resume pushes `deadline_at` forward by the
-/// pause span. Candidate discovery and the per-candidate fetch are separate
-/// round-trips. The whole export loop runs between them (up to
-/// `MAX_SAMPLE_TOTAL` candidates). So a `PAUSED` execution resumed inside that
-/// window leaves the discovery-time value *stale and earlier* than its history.
+/// `deadline_at` is the one candidate field that moves after discovery: pause suspends the SLA
+/// clock and resume pushes `deadline_at` forward by the pause span. Candidate discovery and the
+/// per-candidate fetch are separate round-trips. The whole export loop runs between them (up to
+/// `MAX_SAMPLE_TOTAL` candidates). So a `PAUSED` execution resumed inside that window leaves the
+/// discovery-time value *stale and earlier* than its history.
 ///
-/// That direction is the harmful one. `should_continue_as_new()` (#772) reads
-/// the live shifted `deadline_at`. An earlier deadline reports **less**
-/// remaining budget. So replay can trip the checkpoint fraction and emit
-/// `ContinueAsNew` where the resumed live worker, seeing the extended deadline,
-/// did not. A sampled execution is non-terminal by definition. So its recorded
-/// history can never contain that command. The gate then reports a divergence
-/// the candidate build did not cause, and goes falsely red.
+/// That direction is the harmful one. `should_continue_as_new()` reads the live shifted
+/// `deadline_at`. An earlier deadline reports **less** remaining budget. So replay can trip the
+/// checkpoint fraction and emit `ContinueAsNew` where the resumed live worker, seeing the extended
+/// deadline, did not. A sampled execution is non-terminal by definition. So its recorded history
+/// can never contain that command. The gate then reports a divergence the candidate build did not
+/// cause, and goes falsely red.
 ///
 /// Calling this *after* the history load is therefore not merely a narrower
 /// window — it flips the residual READ COMMITTED race into the safe direction. A
@@ -289,10 +275,9 @@ pub(super) async fn export_history_candidate(
             return;
         }
     };
-    // Raw (codec-untransformed) load, mirroring the single-execution export
-    // handler. The batch export applies the same downstream payload policy. So
-    // an encrypted history must not fail the whole entry with
-    // `UnknownPayloadCodec` before that policy runs (PR #936 review).
+    // Raw (codec-untransformed) load, mirroring the single-execution export handler. The batch
+    // export applies the same downstream payload policy. So an encrypted history must not fail the
+    // whole entry with `UnknownPayloadCodec` before that policy runs.
     let history = match store::load_history_undecoded(&mut conn, exec_id).await {
         Ok(history) => history,
         Err(error) => {
@@ -329,9 +314,8 @@ pub(super) async fn export_history_candidate(
             );
             return;
         }
-        // Same treatment as the history-load error immediately above: a
-        // candidate we selected but cannot export soundly is a failure, not a
-        // silent omission.
+        // Same treatment as the history-load error immediately above: a selected candidate that
+        // cannot be exported soundly is a failure, not a silent omission.
         Err(error) => {
             work.failures.push(HistoryExportFailure {
                 execution_id: Some(exec_id.to_string()),
@@ -447,9 +431,7 @@ async fn load_history_export_candidates(
         .map_err(database_error)
 }
 
-// ---------------------------------------------------------------------------
-// Stratified in-flight sample export (issue #798)
-// ---------------------------------------------------------------------------
+// ── Stratified in-flight sample export ──────────────────────────────
 
 /// Take at most `$3` in-flight executions **per workflow type**, oldest first,
 /// and report each type's full in-flight population on this shard.
@@ -463,7 +445,7 @@ async fn load_history_export_candidates(
 ///   sample was drawn from. Computing it in the *same* statement makes
 ///   `sampled <= in_flight_total` true by construction. A second query could
 ///   observe a different snapshot and report a sample larger than its own
-///   population (AC2).
+///   population.
 ///
 /// Deliberately no `harvest_events` join. The batch export needs one for
 /// `last_history_event_at`, but only as a sort key; the column never reaches
@@ -473,12 +455,12 @@ async fn load_history_export_candidates(
 /// Two clauses in the `WHERE` are load-bearing beyond the caller's filters:
 /// * `w.shard_id = $4::INT4`. Two **logical** shards may share one physical
 ///   database. A fan-out without it would run this statement twice over the
-///   same rows. `in_flight_total` would double, corrupting the denominator AC2
-///   exists to state honestly. And every execution would be sampled twice,
-///   halving real per-type coverage. Mirrors the same predicate on
+///   same rows. `in_flight_total` would double, corrupting the denominator the
+///   manifest exists to state honestly. And every execution would be sampled
+///   twice, halving real per-type coverage. Mirrors the same predicate on
 ///   `execution::COUNT_WHERE_CLAUSE` and `schedule_run_state_summary`.
 /// * `NOT starts_with(w.workflow_name, '__harvest_canary_probe')`. The built-in
-///   liveness canary (issue #796) is engine-internal, and no user gate binary
+///   liveness canary is engine-internal, and no user gate binary
 ///   registers it. So a sampled probe would land in `blocked` and pin the gate
 ///   at exit 2 on every deployment that enables it. `starts_with`, not
 ///   `LIKE '…%'`: the prefix is underscore-heavy and `_` is a single-character
@@ -509,19 +491,19 @@ async fn load_history_export_candidates(
 ///   sees. So its share (`MAX/types_shard`) is never *smaller* than the global
 ///   share (`MAX/types_union`) the stratifier will apply. Each shard therefore
 ///   still returns a superset of its contribution to the global top-N, which is
-///   exactly the property the cross-shard union already relied on.
+///   the property the cross-shard union relies on.
 /// * **The population census survives.** `GREATEST(…, 1)` floors the limit at
 ///   one row per type. `shard_population` reads `in_flight_total` from the
 ///   first row of each name partition. So no type can drop out of the
 ///   manifest, and `zero_coverage_types` and the coverage denominator depend
 ///   on that.
-/// * **The common case is byte-identical.** The global budget only binds at
+/// * **The common case is unaffected.** The global budget only binds at
 ///   `types × per_workflow > MAX_SAMPLE_TOTAL`; below that `LEAST` selects
-///   `per_workflow` and the statement behaves exactly as before.
+///   the caller's own `per_workflow`.
 ///
-/// The database-side work is unchanged either way: `COUNT(*) OVER (PARTITION
+/// The database-side work is the same either way: `COUNT(*) OVER (PARTITION
 /// BY …)` already scans every in-flight row. So this narrows what crosses the
-/// wire and lands in process memory, which is where the cost was.
+/// wire and lands in process memory, which is where the cost is.
 const HISTORY_SAMPLE_CANDIDATES_OLDEST_SQL: &str = r"
 WITH ranked AS (
     SELECT
@@ -644,8 +626,8 @@ async fn load_history_sample_candidates(
 
 #[derive(Debug, Default)]
 pub(super) struct HistorySampleExportWork {
-    /// Reused wholesale so the sample export shares one export pipeline with
-    /// the batch export (payload policy, #608 decoding, `max_bytes`, failures).
+    /// Reused wholesale so the sample export shares one export pipeline with the batch export
+    /// (payload policy, decoding, `max_bytes`, failures).
     pub(super) batch: HistoryBatchExportWork,
     /// One entry per shard: the in-flight population per workflow type on that
     /// shard. Summed into the manifest denominator after the fan-out.
@@ -691,14 +673,13 @@ pub(super) fn shard_population(
 
 /// Re-apply the per-type cap **globally** after the cross-shard union.
 ///
-/// Each shard already returned its own top-`per_workflow`. So the union is a
-/// superset of the global top-`per_workflow`: an execution in the global top-N
-/// is necessarily in its own shard's top-N. Re-sorting by the same key and
-/// truncating therefore yields exactly the global stratified sample. The
-/// per-type cap in AC1 is then a fleet-wide cap, not a per-shard one.
+/// Each shard already returned its own top-`per_workflow`. So the union is a superset of the global
+/// top-`per_workflow`: an execution in the global top-N is necessarily in its own shard's top-N.
+/// Re-sorting by the same key and truncating therefore yields exactly the global stratified sample.
+/// The per-type cap is then a fleet-wide cap, not a per-shard one.
 ///
-/// `MAX_SAMPLE_TOTAL` additionally bounds the whole response; the resulting
-/// shortfall is visible in the manifest as `sampled < in_flight_total` (AC2).
+/// `MAX_SAMPLE_TOTAL` additionally bounds the whole response; the resulting shortfall is visible in
+/// the manifest as `sampled < in_flight_total`.
 pub(super) fn stratify_sample_rows(
     rows: &mut Vec<HistorySampleCandidate>,
     per_workflow: usize,
@@ -944,10 +925,9 @@ impl SampleByteBudget {
 
 /// Merge the per-shard populations and count what was actually exported.
 ///
-/// A workflow type whose entire sample failed the size limit still appears with
-/// `sampled: 0` and its real `in_flight_total`. So an operator never mistakes
-/// "nothing was exported for this type" for "this type has nothing in flight"
-/// (AC2).
+/// A workflow type whose entire sample failed the size limit still appears with `sampled: 0` and
+/// its real `in_flight_total`. So an operator never mistakes "nothing was exported for this type"
+/// for "this type has nothing in flight".
 pub(super) fn build_sample_manifest(
     query: &HistorySampleExportQuery,
     work: &HistorySampleExportWork,

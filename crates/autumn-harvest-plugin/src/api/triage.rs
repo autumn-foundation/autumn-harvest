@@ -21,27 +21,22 @@ use axum::extract::rejection::JsonRejection;
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 
-// ── Operator-mutable triage tags (issue #759) ─────────────────────────────────
-
-/// Request body for `PATCH /workflows/{id}/triage` (issue #759).
+/// Request body for `PATCH /workflows/{id}/triage`.
 ///
-/// Each field is optional and tri-state, like the
-/// `UpdateWorkflowScheduleRequest` (issue #771) PATCH contract. Absent means
-/// unchanged, JSON `null` means clear, and a value means set.
+/// Each field is optional and tri-state, like the `UpdateWorkflowScheduleRequest` PATCH contract.
+/// Absent means unchanged, JSON `null` means clear, and a value means set.
 ///
 /// `deny_unknown_fields`: a misspelt field name (`"onwer"`) otherwise
 /// deserializes to an all-`None` body and returns 200 with no change. The
 /// rejection is a structured 400 instead (see [`annotate_workflow_handler`]).
 ///
-/// The `From<TriageWorkflowRequest> for TriagePatch` boundary truncates a set
-/// value to [`OPERATOR_REASON_MAX_CHARS`]. These fields are runtime strings
-/// from the HTTP caller, unlike the `&'static str` defaults from issue #372.
-/// They persist durably and go into the audit log. So they get the same cap
-/// as every other free-text operator field on this router.
+/// The `From<TriageWorkflowRequest> for TriagePatch` boundary truncates a set value to
+/// [`OPERATOR_REASON_MAX_CHARS`]. These fields are runtime strings from the HTTP caller, unlike the
+/// `&'static str` defaults. They persist durably and go into the audit log. So they get the same
+/// cap as every other free-text operator field on this router.
 ///
-/// `owner`/`severity` are also trimmed and, if empty after
-/// trimming, folded into an explicit clear -- see [`normalize_triage_label`].
-/// `note` is not trimmed. It has no filter (issue #759 scope), so no
+/// `owner`/`severity` are also trimmed and, if empty after trimming, folded into an explicit clear
+/// -- see [`normalize_triage_label`]. `note` is not trimmed. It has no filter (scope), so no
 /// read-side trim contract applies to it.
 #[allow(clippy::option_option)]
 #[derive(Debug, Default, Deserialize)]
@@ -55,8 +50,7 @@ pub(super) struct TriageWorkflowRequest {
     note: Option<Option<String>>,
 }
 
-/// Trim and length-cap a triage `owner`/`severity` label before it is
-/// persisted (issue #759 review).
+/// Trim and length-cap a triage `owner`/`severity` label before it is persisted.
 ///
 /// `GET /workflows?owner=...&severity=...` (`parse_workflow_filters`) trims
 /// the query value and treats an all-whitespace value as "no filter". So the
@@ -103,8 +97,8 @@ impl From<TriageWorkflowRequest> for TriagePatch {
     }
 }
 
-/// Response body for `PATCH /workflows/{id}/triage` (issue #759) — the
-/// execution's current triage view after applying the patch (AC4/AC7).
+/// Response body for `PATCH /workflows/{id}/triage` — the execution's current triage view after
+/// applying the patch.
 #[derive(Debug, Serialize)]
 pub(super) struct TriageWorkflowResponse {
     execution_id: String,
@@ -114,7 +108,7 @@ pub(super) struct TriageWorkflowResponse {
     severity: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
-    /// Field names this call changed (issue #759 AC4).
+    /// Field names this call changed.
     ///
     /// Empty on an idempotent repeat, such as an identical value or an empty
     /// patch.
@@ -133,8 +127,7 @@ impl From<TriageOutcome> for TriageWorkflowResponse {
     }
 }
 
-/// Render one triage field's old/new value for the audit diff summary
-/// (issue #759 review).
+/// Render one triage field's old/new value for the audit diff summary.
 ///
 /// Every real value is double-quoted with `"` and `\` escaped; the unset
 /// sentinel renders as the bare, unquoted `(none)`. This closes two
@@ -151,9 +144,9 @@ fn escape_triage_audit_value(value: Option<&str>) -> String {
     )
 }
 
-/// Build a compact `old -> new` diff summary for the triage audit row (issue
-/// #759, AC5). `None` when the call changed nothing (an idempotent repeat),
-/// matching the pause/resume "no `error_summary` on a no-op success" style.
+/// Build a compact `old -> new` diff summary for the triage audit row. `None` when the call changed
+/// nothing (an idempotent repeat), matching the pause/resume "no `error_summary` on a no-op
+/// success" style.
 fn triage_diff_summary(changed: &[TriageFieldChange]) -> Option<String> {
     if changed.is_empty() {
         return None;
@@ -174,18 +167,15 @@ fn triage_diff_summary(changed: &[TriageFieldChange]) -> Option<String> {
     )
 }
 
-/// `PATCH /workflows/{id}/triage` — set, update, or clear an execution's
-/// operator-mutable triage tags: `owner`, `severity`, and a free-text `note`
-/// (issue #759).
+/// `PATCH /workflows/{id}/triage` — set, update, or clear an execution's operator-mutable triage
+/// tags: `owner`, `severity`, and a free-text `note`.
 ///
-/// A plain metadata update on `harvest_workflow_executions` — appends no
-/// `WorkflowEvent`, never read by the workflow function, zero
-/// replay-determinism impact (AC2). Works on any non-purged execution
-/// regardless of lifecycle state — RUNNING, PAUSED, FAILED, COMPLETED, … are
-/// all annotated identically (AC6). Admin-guarded, shard-routed via
-/// `exec_id.shard()`, idempotent (AC4). Returns 404 only for an unknown
-/// execution id (AC6); 400 for a malformed execution id or an unparseable /
-/// unknown-field request body.
+/// A plain metadata update on `harvest_workflow_executions` — appends no `WorkflowEvent`, never
+/// read by the workflow function, zero replay-determinism impact. Works on any non-purged execution
+/// regardless of lifecycle state — RUNNING, PAUSED, FAILED, COMPLETED, … are all annotated
+/// identically. Admin-guarded, shard-routed via `exec_id.shard`, idempotent. Returns 404 only for
+/// an unknown execution id; 400 for a malformed execution id or an unparseable / unknown-field
+/// request body.
 pub(super) async fn annotate_workflow_handler(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,
@@ -196,18 +186,15 @@ pub(super) async fn annotate_workflow_handler(
     let route = "PATCH /workflows/{id}/triage";
 
     let exec_id = parse_execution_id(&id)?;
-    // This uses the exact shard resolver, not the lenient
-    // `db_conn_for_execution` (issue #759 review), because this route mutates.
-    // The lenient resolver falls back to the default shard when the owning
-    // shard has no pool on this node, as during a shard add. For a write,
-    // that fallback is worse than a false 404 on a read. It can report a
-    // false 404 for a real execution on the unreachable shard. Or, if the
-    // default shard holds an unrelated row with the same UUID, it mutates
-    // the wrong database. This mirrors `GET /workflows/{id}/tree` (see
-    // `db_conn_for_execution_exact`). `Err` maps to `503` when the owning
-    // shard is known but unreachable. `Ok(None)` means that no known shard
-    // can host the id. There is then no shard to audit against, so this
-    // returns `404` directly, not through the audited-failure path.
+    // This uses the exact shard resolver, not the lenient `db_conn_for_execution`, because this
+    // route mutates. The lenient resolver falls back to the default shard when the owning shard has
+    // no pool on this node, as during a shard add. For a write, that fallback is worse than a false
+    // 404 on a read. It can report a false 404 for a real execution on the unreachable shard. Or,
+    // if the default shard holds an unrelated row with the same UUID, it mutates the wrong
+    // database. This mirrors `GET /workflows/{id}/tree` (see `db_conn_for_execution_exact`). `Err`
+    // maps to `503` when the owning shard is known but unreachable. `Ok(None)` means that no known
+    // shard can host the id. There is then no shard to audit against, so this returns `404`
+    // directly, not through the audited-failure path.
     let Some(mut conn) = db_conn_for_execution_exact(&api_state, exec_id).await? else {
         return Err(AutumnError::not_found_msg(format!(
             "workflow execution {exec_id} not found"
@@ -215,12 +202,10 @@ pub(super) async fn annotate_workflow_handler(
     };
     let exec_id_str = exec_id.to_string();
 
-    // The handler unwraps the body itself, not through a bare `Json`
-    // extractor. So a rejected body becomes this route's structured 400 with
-    // a failed audit row, not axum's plain-text 422. The key case is an
-    // unknown field: every real field is optional, so a misspelt name would
-    // otherwise silently do nothing. This mirrors `update_schedule_handler`
-    // (issue #771).
+    // The handler unwraps the body itself, not through a bare `Json` extractor. So a rejected body
+    // becomes this route's structured 400 with a failed audit row, not axum's plain-text 422. The
+    // key case is an unknown field: every real field is optional, so a misspelt name would
+    // otherwise silently do nothing. This mirrors `update_schedule_handler`.
     let request = match request {
         Ok(Json(request)) => request,
         Err(rejection) => {
@@ -272,13 +257,11 @@ pub(super) async fn annotate_workflow_handler(
         Ok(outcome) => Ok(Json(outcome.into())),
         // `conflict_from`, not the bare `map_error`, matches every sibling
         // audited-mutation handler. `annotate_workflow_execution` returns only
-        // `NotFound`/`Database` today, and both pass through unchanged. A
+        // `NotFound`/`Database`, and both pass through unchanged. A
         // future `Config` error ("execution is purged") then maps to 409.
         Err(e) => Err(conflict_from(e)),
     }
 }
-
-// ── PII Erasure (issue #495) ──────────────────────────────────────────────────
 
 #[derive(Debug, serde::Deserialize, Default)]
 pub(super) struct EraseWorkflowPayloadsRequest {
@@ -321,16 +304,15 @@ pub(super) async fn erase_workflow_payloads_handler(
     let exec_id = parse_execution_id(&id)?;
     let exec_id_str = exec_id.to_string();
 
-    // Cross-residence (issue #964): a rebalanced execution's payloads exist on
-    // the sealed source shard and on the live target. An erasure of only the
-    // routed shard leaves a readable copy of the data on another database.
+    // Cross-residence: a rebalanced execution's payloads exist on the sealed source shard and on
+    // the live target. An erasure of only the routed shard leaves a readable copy of the data on
+    // another database.
     //
-    // No connection is held around this call. The helper checks out its own
-    // connection for each residence, the live one first. With a live pool of
-    // the minimum size of one, a held audit connection makes the request wait
-    // on its own slot. That wedges every erasure until checkout times out. So
-    // the audit connection is acquired after the erase returns. The
-    // cross-shard cancel path keeps the same one-connection rule (issue #688).
+    // No connection is held around this call. The helper checks out its own connection for each
+    // residence, the live one first. With a live pool of the minimum size of one, a held audit
+    // connection makes the request wait on its own slot. That wedges every erasure until checkout
+    // times out. So the audit connection is acquired after the erase returns. The cross-shard
+    // cancel path keeps the same one-connection rule.
     let result = match api_state.storage_pool() {
         Ok(pool) => {
             autumn_harvest::erase::erase_workflow_payloads_all_residences(
@@ -369,8 +351,6 @@ pub(super) async fn erase_workflow_payloads_handler(
     }
 }
 
-// ── Legal hold (issue #747) ───────────────────────────────────────────────────
-
 #[derive(Debug, serde::Deserialize, Default)]
 pub(super) struct SetLegalHoldRequest {
     /// Operator-supplied justification for the hold (e.g. "litigation hold —
@@ -382,12 +362,11 @@ pub(super) struct SetLegalHoldRequest {
     hold_until: Option<String>,
 }
 
-/// `POST /workflows/{id}/legal-hold` — place (or refresh) a per-execution legal
-/// hold (issue #747). Admin-guarded. Exempts the execution's history from
-/// retention deletion and PII erasure until released or auto-expired. Idempotent:
-/// re-holding an actively-held execution returns the existing hold unchanged
-/// (`newly_held: false`) without overwriting provenance. Returns 200 on success,
-/// 404 if the execution is not found, 400 on a malformed `hold_until`.
+/// `POST /workflows/{id}/legal-hold` — place (or refresh) a per-execution legal hold.
+/// Admin-guarded. Exempts the execution's history from retention deletion and PII erasure until
+/// released or auto-expired. Idempotent: re-holding an actively-held execution returns the existing
+/// hold unchanged (`newly_held: false`) without overwriting provenance. Returns 200 on success, 404
+/// if the execution is not found, 400 on a malformed `hold_until`.
 pub(super) async fn set_legal_hold_handler(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,
@@ -420,10 +399,9 @@ pub(super) async fn set_legal_hold_handler(
         })?),
     };
 
-    // Reject a `hold_until` already in the past (issue #747). For a compliance
-    // primitive, the worst failure is `held: true` for a hold that is already
-    // inactive, so open to deletion or erasure. A clear 400 returns before any
-    // DB round-trip.
+    // Reject a `hold_until` already in the past. For a compliance primitive, the worst failure is
+    // `held: true` for a hold that is already inactive, so open to deletion or erasure. A clear 400
+    // returns before any DB round-trip.
     if let Some(until) = hold_until
         && until <= now
     {
@@ -434,10 +412,9 @@ pub(super) async fn set_legal_hold_handler(
     let exec_id_str = exec_id.to_string();
     let pool = api_state.storage_pool().map_err(map_error)?;
 
-    // Issue #1405: `set_legal_hold` refuses a row a concurrent cutover sealed
-    // out from under it, rather than writing the hold onto the sealed
-    // tombstone. The `_forwarded` sibling follows the pointer and retries,
-    // and reports the shard it landed on.
+    // `set_legal_hold` refuses a row a concurrent cutover sealed out from under it, rather than
+    // writing the hold onto the sealed tombstone. The `_forwarded` sibling follows the pointer and
+    // retries, and reports the shard it landed on.
     let result = ::autumn_harvest::shard_rebalance::set_legal_hold_forwarded(
         pool.sharded_pool(),
         exec_id,
@@ -465,16 +442,13 @@ pub(super) async fn set_legal_hold_handler(
         shard_id: None,
         source: &source,
     };
-    // Best-effort, on its own connection: an audit-log failure here must not
-    // mask the write's outcome from the caller (issue #1405 review). On
-    // success the write already reports the shard it landed on, so this
-    // reuses that instead of re-walking the forwarding pointer from
-    // scratch. `ShardUnavailable` means the write itself could not resolve
-    // a working shard. Retrying that same resolution here
-    // would cost the caller a second pool-checkout wait on an
-    // already-unavailable shard. This skips the audit write in that one
-    // case. Every other error is cheap to retry a checkout for and still
-    // worth auditing (e.g. `NotFound`).
+    // Best-effort, on its own connection: an audit-log failure here must not mask the write's
+    // outcome from the caller. On success the write already reports the shard it landed on, so this
+    // reuses that instead of re-walking the forwarding pointer from scratch. `ShardUnavailable`
+    // means the write itself could not resolve a working shard. Retrying that same resolution here
+    // would cost the caller a second pool-checkout wait on an already-unavailable shard. This skips
+    // the audit write in that one case. Every other error is cheap to retry a checkout for and
+    // still worth auditing (e.g. `NotFound`).
     let audit_conn = match &result {
         Ok((_, shard)) => {
             ::autumn_harvest::shard_rebalance::conn_for_shard(pool.sharded_pool(), *shard)
@@ -494,10 +468,9 @@ pub(super) async fn set_legal_hold_handler(
     }
 }
 
-/// `POST /workflows/{id}/legal-hold/release` — release a per-execution legal
-/// hold (issue #747). Admin-guarded. Idempotent: releasing an execution with no
-/// active hold returns `released: false` (200 no-op). Returns 200 on success,
-/// 404 if the execution is not found.
+/// `POST /workflows/{id}/legal-hold/release` — release a per-execution legal hold. Admin-guarded.
+/// Idempotent: releasing an execution with no active hold returns `released: false` (200 no-op).
+/// Returns 200 on success, 404 if the execution is not found.
 pub(super) async fn release_legal_hold_handler(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,
@@ -518,7 +491,7 @@ pub(super) async fn release_legal_hold_handler(
     let exec_id_str = exec_id.to_string();
     let pool = api_state.storage_pool().map_err(map_error)?;
 
-    // Issue #1405: see the same-shaped comment in set_legal_hold_handler.
+    // See the same-shaped comment in set_legal_hold_handler.
     let result = ::autumn_harvest::shard_rebalance::release_legal_hold_forwarded(
         pool.sharded_pool(),
         exec_id,

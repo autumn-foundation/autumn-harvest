@@ -17,14 +17,12 @@ use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::Value;
 
-// ── Audit export to an external sink (issue #953) ────────────────────────────
-//
-// Two routes: a read-only status view and an admin-gated, audited redrive.
-// Both are shard-aware because the export cursor is per-shard, living in that
-// shard's own database alongside the audit rows it tracks.
+// Two routes: a read-only status view and an admin-gated, audited redrive. Both are shard-aware
+// because the export cursor is per-shard, living in that shard's own database alongside the audit
+// rows it tracks.
 
-/// `GET /admin/audit-export` — per-shard audit-export cursor position, lag,
-/// delivery state, and last error (issue #953 AC7).
+/// `GET /admin/audit-export` — per-shard audit-export cursor position, lag, delivery state, and
+/// last error.
 ///
 /// Cross-shard and `shard_fanout`-based like every other admin read. An
 /// unreachable shard degrades the response to `partial` and is named in
@@ -105,8 +103,7 @@ pub(super) struct AuditExportRedriveRequest {
 const TRUNCATED_NOTE: &str = "; retention already purged records at or after the requested \
                               instant, so the window is incomplete";
 
-/// What `rewind_cursor_locked` decided, plus how much of it the database can
-/// actually deliver (issue #1267).
+/// What `rewind_cursor_locked` decided, plus how much of it the database can actually deliver.
 ///
 /// `recoverable_records` and `already_purged_records` are `0` unless
 /// `outcome` is [`RewindOutcome::Rewound`][rw]; a refused rewind moved
@@ -117,13 +114,12 @@ struct RedriveApplied {
     outcome: ::autumn_harvest::audit_export::RewindOutcome,
     recoverable_records: i64,
     already_purged_records: i64,
-    /// Retention purged records a `before` request named (issue #1508).
+    /// Retention purged records a `before` request named.
     window_truncated: bool,
 }
 
-/// `POST /admin/audit-export/redrive` — rewind one shard's export cursor so
-/// already-delivered audit records are re-exported after sink-side data loss
-/// (issue #953 AC6).
+/// `POST /admin/audit-export/redrive` — rewind one shard's export cursor so already-delivered audit
+/// records are re-exported after sink-side data loss.
 ///
 /// Exactly one of `to_seq` or `before` must be supplied. Re-exported records
 /// are **byte-identical**. The export sequence is never re-stamped. So a record
@@ -135,10 +131,9 @@ struct RedriveApplied {
 /// mark records as delivered that never were. That is the exact gap this
 /// feature exists to make impossible.
 ///
-/// **The rewind and its audit record are one transaction on one connection**
-/// (issue #953). The audit row goes through the connection that holds the
-/// cursor lock, into the `harvest_audit_log` of the *target shard*. Every
-/// other audited route here writes to the default shard instead. This route
+/// **The rewind and its audit record are one transaction on one connection**. The audit row goes
+/// through the connection that holds the cursor lock, into the `harvest_audit_log` of the *target
+/// shard*. Every other audited route here writes to the default shard instead. This route
 /// deliberately does not, for two reasons:
 ///
 /// 1. **Atomicity is real, not approximate.** A second connection's insert
@@ -155,13 +150,11 @@ struct RedriveApplied {
 /// and carries that shard's id. That shard's own exporter picks it up, so it
 /// reaches the SIEM like every other audit record.
 ///
-/// **The response reports what it can actually deliver, not the full window
-/// asked for** (issue #1267). Retention does not take the cursor row's lock.
-/// A sweep can read the pre-rewind cursor and purge part of the window this
-/// redrive is about to promise back. `recoverable_records` counts, inside
-/// this same transaction, the `(to, from]` rows that still exist.
-/// `already_purged_records` is the rest of the window. Those records are
-/// gone before this redrive could reach them.
+/// **The response reports what it can actually deliver, not the full window asked for**. Retention
+/// does not take the cursor row's lock. A sweep can read the pre-rewind cursor and purge part of
+/// the window this redrive is about to promise back. `recoverable_records` counts, inside this same
+/// transaction, the `(to, from]` rows that still exist. `already_purged_records` is the rest of the
+/// window. Those records are gone before this redrive could reach them.
 #[allow(clippy::too_many_lines)] // one mutation + its bound audit write
 pub(super) async fn audit_export_redrive_handler(
     headers: axum::http::HeaderMap,
@@ -213,19 +206,15 @@ pub(super) async fn audit_export_redrive_handler(
                 let source = source.clone();
                 let request_id = request_id.clone();
                 let target_label = target_label.clone();
-                // Pinned to READ COMMITTED, not inherited (issue #1267,
-                // matching `queue::claim_task`, `activity_pause`,
-                // `queue_pause`, the timeout enforcer, and the scheduler).
-                // The recoverable-records count below depends on seeing a
-                // retention purge that commits after this transaction's
-                // first statement. Under READ COMMITTED each statement gets
-                // a fresh snapshot, so that holds. Under REPEATABLE READ (or
-                // SERIALIZABLE), every statement shares one snapshot instead,
-                // taken at the cursor's `FOR UPDATE`. A purge committed after
-                // that point would stay invisible to the count. It would
-                // silently report full recovery of records already gone.
-                // Pinning the level on `BEGIN` keeps the guarantee
-                // independent of an operator's
+                // Pinned to READ COMMITTED, not inherited (matching `queue::claim_task`,
+                // `activity_pause`, `queue_pause`, the timeout enforcer, and the scheduler). The
+                // recoverable-records count below depends on seeing a retention purge that commits
+                // after this transaction's first statement. Under READ COMMITTED each statement
+                // gets a fresh snapshot, so that holds. Under REPEATABLE READ (or SERIALIZABLE),
+                // every statement shares one snapshot instead, taken at the cursor's `FOR UPDATE`.
+                // A purge committed after that point would stay invisible to the count. It would
+                // silently report full recovery of records already gone. Pinning the level on
+                // `BEGIN` keeps the guarantee independent of an operator's
                 // `default_transaction_isolation` setting.
                 let mut tx = conn.build_transaction().read_committed();
                 Box::pin(tx.run::<
@@ -241,17 +230,16 @@ pub(super) async fn audit_export_redrive_handler(
                     )
                     .await?;
 
-                    // A rewind that moved the cursor promises to redeliver
-                    // `(to, from]`. Retention does not take the cursor row's
-                    // lock. Part of that window can already be gone (issue
-                    // #1267). Count what survives, in this same transaction,
-                    // before the response claims anything.
+                    // A rewind that moved the cursor promises to redeliver `(to, from]`. Retention
+                    // does not take the cursor row's lock. Part of that window can already be gone.
+                    // Count what survives, in this same transaction, before the response claims
+                    // anything.
                     let (recoverable_records, already_purged_records) =
                         ::autumn_harvest::audit_export::redrive_recovery_counts(conn, outcome)
                             .await?;
 
-                    // A `before` window comes from surviving rows, so the
-                    // counts above cannot see a purged prefix (issue #1508).
+                    // A `before` window comes from surviving rows, so the counts above cannot see a
+                    // purged prefix.
                     let window_truncated = ::autumn_harvest::audit_export::redrive_window_truncated(
                         conn, target, outcome,
                     )
@@ -397,8 +385,7 @@ pub(super) async fn audit_export_redrive_handler(
     }
 }
 
-/// Body of `POST /admin/audit-export/decommission` and
-/// `POST /admin/audit-export/reactivate` (issue #1273).
+/// Body of `POST /admin/audit-export/decommission` and `POST /admin/audit-export/reactivate`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct AuditExportShardRequest {
@@ -406,48 +393,37 @@ pub(super) struct AuditExportShardRequest {
     shard: i32,
 }
 
-/// `POST /admin/audit-export/decommission` — retire one shard's audit-export
-/// cursor, permitting retention to purge its aged records (issue #953, issue
-/// #1273).
+/// `POST /admin/audit-export/decommission` — retire one shard's audit-export cursor, permitting
+/// retention to purge its aged records.
 ///
-/// This is the audited front door for what `audit_export::decommission_cursor`
-/// used to be a bare library call for. Retirement discards the compliance
-/// guarantee over any record the shard has not yet shipped. An auditor must
-/// be able to name who authorised that. This route makes the action
-/// admin-gated and audited, exactly like [`audit_export_redrive_handler`].
+/// This is the audited front door for `audit_export::decommission_cursor`. Retirement discards the
+/// compliance guarantee over any record the shard has not yet shipped. An auditor must be able to
+/// name who authorised that. This route makes the action admin-gated and audited, exactly like
+/// [`audit_export_redrive_handler`].
 ///
-/// **The retirement and its audit record are one transaction on one
-/// connection**, on the *target shard's* connection. Same reasons as the
-/// redrive route: a second connection's insert would commit independently
-/// (breaking atomicity). Also, a second connection from the default pool,
-/// while holding one from the target's, can self-deadlock when the target
-/// IS the default shard.
+/// **The retirement and its audit record are one transaction on one connection**, on the *target
+/// shard's* connection. Same reasons as the redrive route: a second connection's insert would
+/// commit independently (breaking atomicity). Also, a second connection from the default pool,
+/// while holding one from the target's, can self-deadlock when the target IS the default shard.
 ///
-/// A shard already retired, or never configured, changes nothing but is
-/// still audited. An auditor needs the record of the request, not only of
-/// requests that had an effect.
+/// A shard already retired, or never configured, changes nothing but is still audited. An auditor
+/// needs the record of the request, not only of requests that had an effect.
 ///
-/// **The atomic record above lands on the shard whose own exporter this
-/// call just stopped** (issue #1273). So it can never reach the SIEM. In a
-/// single-shard deployment that shard is also the only one there is, so there
-/// is no other exportable destination to fall back to.
+/// **The atomic record above lands on the shard whose own exporter this call just stopped**. So it
+/// can never reach the SIEM. In a single-shard deployment that shard is also the only one there is,
+/// so there is no other exportable destination to fall back to.
 ///
-/// What makes this route's guarantee true anyway is
-/// [`crate::audit::purge_old_audit_records`]: it never purges an
-/// `audit_export.decommission` or `.reactivate` row, on any shard, live or
-/// retired. So the atomic record survives forever and stays readable via
-/// `GET /audit` on the target shard, even though it may never leave that
-/// shard's own database.
+/// What makes this route's guarantee true anyway is [`crate::audit::purge_old_audit_records`]: it
+/// never purges an `audit_export.decommission` or `.reactivate` row, on any shard, live or retired.
+/// So the atomic record survives forever and stays readable via `GET /audit` on the target shard,
+/// even though it may never leave that shard's own database.
 ///
-/// **A genuine retirement also writes a second, best-effort audit record on
-/// the default shard**, when that differs from the target. The default
-/// shard keeps exporting, so its copy has a real chance of reaching the
-/// SIEM. This is an opportunistic improvement, not the correctness
-/// guarantee: a failure here is logged and does not fail the request. The
-/// atomic record's permanence, above, already makes this action's
-/// compliance trail durable on its own. Skipped when the target already IS
-/// the default shard, where a second copy would be redundant with the
-/// first.
+/// **A genuine retirement also writes a second, best-effort audit record on the default shard**,
+/// when that differs from the target. The default shard keeps exporting, so its copy has a real
+/// chance of reaching the SIEM. This is an opportunistic improvement, not the correctness
+/// guarantee: a failure here is logged and does not fail the request. The atomic record's
+/// permanence, above, already makes this action's compliance trail durable on its own. Skipped when
+/// the target already IS the default shard, where a second copy would be redundant with the first.
 #[allow(clippy::too_many_lines)] // one mutation + its bound audit write
 pub(super) async fn audit_export_decommission_handler(
     headers: axum::http::HeaderMap,
@@ -561,12 +537,11 @@ pub(super) async fn audit_export_decommission_handler(
         }
     };
 
-    // A genuine retirement stops the TARGET shard's own exporter. So the
-    // atomic record above can never reach the SIEM from there (issue #1273).
-    // `purge_old_audit_records` never purges this operation, on any shard, so
-    // that record is permanent regardless. This is a durability guarantee, not
-    // an export one. In a single-shard deployment the target IS the only shard,
-    // so permanence is all this route can ever promise there.
+    // A genuine retirement stops the TARGET shard's own exporter. So the atomic record above can
+    // never reach the SIEM from there. `purge_old_audit_records` never purges this operation, on
+    // any shard, so that record is permanent regardless. This is a durability guarantee, not an
+    // export one. In a single-shard deployment the target IS the only shard, so permanence is all
+    // this route can ever promise there.
     //
     // Where a DIFFERENT shard still exports, attempt a second, best-effort
     // copy there for an actual shot at reaching the SIEM. A failure here is
@@ -640,17 +615,13 @@ pub(super) async fn audit_export_decommission_handler(
     }
 }
 
-/// `POST /admin/audit-export/reactivate` — reactivate one shard's retired
-/// audit-export cursor, resuming from the preserved sequence high-water mark
-/// (issue #1273).
+/// `POST /admin/audit-export/reactivate` — reactivate one shard's retired audit-export cursor,
+/// resuming from the preserved sequence high-water mark.
 ///
-/// The inverse of [`audit_export_decommission_handler`], audited the same
-/// way. Resuming export used to be an implicit side effect of the
-/// exporter's next scanner tick. That raced a concurrent decommission
-/// (issue #1273 finding 1) and left no record of who decided to resume it
-/// (finding 2). This route replaces both: `ensure_cursor_row` no longer
-/// reactivates a retired cursor under any circumstance. So this is now the
-/// only path back from `RETIRED` to live.
+/// The inverse of [`audit_export_decommission_handler`], audited the same way. `ensure_cursor_row`
+/// never reactivates a retired cursor, so this is the only path back from `RETIRED` to live. An
+/// implicit resume on the next scanner tick would race a concurrent decommission and leave no
+/// record of who decided to resume.
 #[allow(clippy::too_many_lines)] // one mutation + its bound audit write
 pub(super) async fn audit_export_reactivate_handler(
     headers: axum::http::HeaderMap,

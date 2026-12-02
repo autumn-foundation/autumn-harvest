@@ -176,10 +176,6 @@ pub(super) async fn get_aggregated_scaling_signals(
     Ok(signals)
 }
 
-// ---------------------------------------------------------------------------
-// PATCH /tasks/{id} — re-prioritize a pending task (issue #249)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Deserialize)]
 pub(super) struct PatchTaskPriorityRequest {
     priority: Priority,
@@ -209,7 +205,6 @@ pub(super) async fn patch_task_priority(
 
     let pool = api_state.storage_pool().map_err(map_error)?;
 
-    // First pass: attempt the update across all shards.
     for (_shard, shard_pool) in pool.iter_shards() {
         let mut conn = acquire_conn(shard_pool).await?;
         let updated =

@@ -12,8 +12,6 @@ use autumn_web::reexports::axum;
 use axum::extract::Query;
 use axum::{Extension, Json};
 
-// ── Audit trail read endpoint (issue #158) ────────────────────────────────────
-
 #[derive(Debug, serde::Deserialize)]
 pub(super) struct AuditListQuery {
     actor: Option<String>,
@@ -25,8 +23,8 @@ pub(super) struct AuditListQuery {
     since: Option<String>,
     /// ISO 8601 timestamp upper bound (exclusive).
     before: Option<String>,
-    /// Row id tiebreaker for `before` (issue #1408). Pass the prior page's
-    /// last row id to page past rows tied on `before`.
+    /// Row id tiebreaker for `before`. Pass the prior page's last row id to page past rows tied on
+    /// `before`.
     before_id: Option<uuid::Uuid>,
     limit: Option<i64>,
 }
@@ -64,12 +62,12 @@ pub(super) async fn list_audit_records(
     };
 
     let store = api_state.auth_store().ok_or_else(|| {
-        // The answer of the Postgres path before issue #2469.
+        // The answer of the Postgres path.
         map_error(HarvestError::Config(
             "harvest storage pool is not configured".to_string(),
         ))
     })?;
-    // Issue #2469: the store merges the shards, newest first.
+    // The store merges the shards, newest first.
     let records = store.list_audit(&filters).await.map_err(|e| match e {
         crate::auth_store::StoreError::Unavailable(e) => e,
         crate::auth_store::StoreError::Failed(e) => map_error(e),
@@ -84,8 +82,6 @@ pub(super) fn parse_audit_datetime(raw: &str) -> Result<jiff::Timestamp, AutumnE
         ))
     })
 }
-
-// ── Audit emission helpers ─────────────────────────────────────────────────────
 
 /// Extract audit context (`actor`, `source`, `request_id`) from request headers.
 pub fn audit_context(

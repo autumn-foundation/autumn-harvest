@@ -19,8 +19,6 @@ use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-// ── External activity completion (issue #92) ──────────────────────────────────
-
 #[derive(Debug, Deserialize)]
 pub(super) struct CompleteExternalActivityRequest {
     output: Option<Value>,
@@ -289,9 +287,9 @@ pub(super) fn parse_external_token(raw: &str) -> Result<ExternalActivityToken, A
         .map_err(|_| AutumnError::bad_request_msg(format!("invalid external task token '{raw}'")))
 }
 
-/// Scan all shards for the external task identified by `token`, then invoke
-/// `action` on the shard that owns it.  Returns `true` if the state transition
-/// happened, plus the current durable handoff state.
+/// Scan all shards for the external task identified by `token`, then invoke `action` on the shard
+/// that owns it. Returns `true` if the state transition happened, plus the current durable handoff
+/// state.
 async fn resolve_external_on_shards<F>(
     api_state: &HarvestApiState,
     token: ExternalActivityToken,

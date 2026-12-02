@@ -149,7 +149,7 @@ pub(super) async fn reset_workflow(
     }
 }
 
-/// `POST /workflows/{id}/fork` — non-destructive fork of a run (issue #2000).
+/// `POST /workflows/{id}/fork` — non-destructive fork of a run.
 ///
 /// The source stays unchanged. The fork defaults to recorded effects, so it
 /// never runs an effect for real unless the body sets `"effects": "live"`.
@@ -375,8 +375,7 @@ fn fork_error_response(error: WorkflowForkError) -> axum::response::Response {
 
     let status = match error {
         WorkflowForkError::InvalidPoint(invalid) => return reset_invalid_point_response(invalid),
-        // A fork is a fresh admission (issue #2000), so a gate answers as it
-        // does for a start or a rerun.
+        // A fork is a fresh admission, so a gate answers as it does for a start or a rerun.
         WorkflowForkError::Harvest(HarvestError::AdmissionBlocked { gate_id, reason }) => {
             return (
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -450,8 +449,8 @@ pub(super) fn reset_error_response(error: WorkflowResetError) -> axum::response:
             }),
         )
             .into_response(),
-        // Every fork refuses an erased source (issue #1999). DAG retry maps
-        // this case to its own message in `dag_retry_reset_error_response`.
+        // Every fork refuses an erased source. DAG retry maps this case to its own message in
+        // `dag_retry_reset_error_response`.
         WorkflowResetError::ErasedSource { exec_id } => (
             axum::http::StatusCode::CONFLICT,
             Json(ResetErrorResponse {
@@ -462,7 +461,7 @@ pub(super) fn reset_error_response(error: WorkflowResetError) -> axum::response:
             }),
         )
             .into_response(),
-        // A reset of a fork that could never run one task (issue #2000).
+        // A reset of a fork that could never run one task.
         WorkflowResetError::HistoryCapReached { .. } => (
             axum::http::StatusCode::CONFLICT,
             Json(ResetErrorResponse {
@@ -470,7 +469,7 @@ pub(super) fn reset_error_response(error: WorkflowResetError) -> axum::response:
             }),
         )
             .into_response(),
-        // A reset of a fork walks its lineage as a fork does (issue #2000).
+        // A reset of a fork walks its lineage as a fork does.
         WorkflowResetError::ForkLineage { exec_id, reason } => (
             axum::http::StatusCode::CONFLICT,
             Json(ResetErrorResponse {

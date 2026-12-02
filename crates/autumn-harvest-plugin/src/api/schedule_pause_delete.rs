@@ -101,12 +101,11 @@ pub(super) async fn set_schedule_paused(
             .map_err(database_error)
             .map_err(map_error)?
         } else {
-            // Resume: clear manual-pause metadata AND auto-pause state (issue #360).
-            // Reset consecutive_failure_count to 0 so the counter starts fresh
-            // and does not immediately re-trigger auto-pause on the next tick.
-            // The filter matches `is_paused = true OR auto_paused_at IS NOT NULL`
-            // so an auto-paused schedule can be resumed even when `is_paused = false`,
-            // while a fully-active schedule receives no unnecessary UPDATE.
+            // Resume: clear manual-pause metadata AND auto-pause state. Reset
+            // consecutive_failure_count to 0 so the counter starts fresh and does not immediately
+            // re-trigger auto-pause on the next tick. The filter matches `is_paused = true OR
+            // auto_paused_at IS NOT NULL` so an auto-paused schedule can be resumed even when
+            // `is_paused = false`, while a fully-active schedule receives no unnecessary UPDATE.
             diesel::update(
                 dsl::harvest_schedules.find(id).filter(
                     dsl::is_paused
@@ -139,7 +138,7 @@ pub(super) async fn set_schedule_paused(
                 .map_err(map_error)?;
 
             if !exists {
-                continue; // not on this shard — try the next one
+                continue;
             }
             // Already in the requested state: idempotent no-op.
         }
@@ -395,8 +394,6 @@ pub(super) async fn delete_schedule(
     }
     Ok(Json(BasicAck { ok: true }))
 }
-
-// ── Schedule trigger-now (issue #343) ─────────────────────────────────────────
 
 /// Optional request body for `POST /admin/schedules/{id}/trigger`.
 #[derive(Debug, Default, Deserialize)]

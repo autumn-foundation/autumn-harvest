@@ -16,20 +16,19 @@ use axum::{Extension, Json};
 use diesel::{BoolExpressionMethods, ExpressionMethods, QueryDsl, SelectableHelper};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
-/// Upper bound on the number of legacy `WorkflowContinuedAsNew` event hops the
-/// run-chain gather will walk forward (issue #701). Bounds the best-effort
-/// legacy path so a corrupt or unusually long chain can never spin.
+/// Upper bound on the number of legacy `WorkflowContinuedAsNew` event hops the run-chain gather
+/// will walk forward. Bounds the best-effort legacy path so a corrupt or unusually long chain can
+/// never spin.
 pub const MAX_RUN_CHAIN_HOPS: usize = 128;
 
-/// Upper bound on same-`workflow_id` candidate rows the legacy backward
-/// reconstruction (issue #701) will scan. A pre-feature chain queried from its
-/// tail has no back-link metadata. So reconstruction loads each candidate's
-/// history to read its `WorkflowContinuedAsNew` linkage. This cap bounds that,
-/// so a heavily id-reused `workflow_id` can never trigger an unbounded scan.
-/// Above the cap the chain is served best-effort with `head_unknown = true`.
+/// Upper bound on same-`workflow_id` candidate rows the legacy backward reconstruction will scan. A
+/// pre-feature chain queried from its tail has no back-link metadata. So reconstruction loads each
+/// candidate's history to read its `WorkflowContinuedAsNew` linkage. This cap bounds that, so a
+/// heavily id-reused `workflow_id` can never trigger an unbounded scan. Above the cap the chain is
+/// served best-effort with `head_unknown = true`.
 pub const MAX_LEGACY_CANDIDATES: usize = 256;
 
-/// Outcome of legacy backward reconstruction (issue #701).
+/// Outcome of legacy backward reconstruction.
 enum LegacyReconstruction {
     /// The chain was reconstructed from `WorkflowContinuedAsNew` linkage. `rows`
     /// are the ordered members and `head` is the resolved origin `exec_id`.
@@ -43,8 +42,8 @@ enum LegacyReconstruction {
     Overflowed,
 }
 
-/// Reconstruct a legacy continue-as-new chain by walking `WorkflowContinuedAsNew`
-/// linkage across same-`workflow_id` rows, id-reuse-safe (issue #701).
+/// Reconstruct a legacy continue-as-new chain by walking `WorkflowContinuedAsNew` linkage across
+/// same-`workflow_id` rows, id-reuse-safe.
 ///
 /// Triggered only for a run with no back-link metadata (`first_exec_id` and
 /// `continued_from_exec_id` both `NULL`). The indexed gather also could not
@@ -147,15 +146,14 @@ fn run_row_from_execution(execution: &WorkflowExecution) -> autumn_harvest::run_
     }
 }
 
-/// Read the successor execution id from a `WorkflowContinuedAsNew` event in
-/// `exec_id`'s recorded history, reusing the caller's already-held connection.
+/// Read the successor execution id from a `WorkflowContinuedAsNew` event in `exec_id`'s recorded
+/// history, reusing the caller's already-held connection.
 ///
-/// Deliberately does NOT call [`load_continue_as_new_successor`], which
-/// acquires its own pool connection. The run-chain gather holds a connection
-/// across the whole walk, so a nested acquire would self-deadlock at pool
-/// size 1 (the issue #601 precedent). Codec-untransformed load: only the typed
-/// `new_exec_id` field is read, never a payload. So an encrypted history's
-/// codec envelopes ride along as opaque values and cannot fail the walk.
+/// Deliberately does NOT call [`load_continue_as_new_successor`], which acquires its own pool
+/// connection. The run-chain gather holds a connection across the whole walk, so a nested acquire
+/// would self-deadlock at pool size 1. Codec-untransformed load: only the typed `new_exec_id` field
+/// is read, never a payload. So an encrypted history's codec envelopes ride along as opaque values
+/// and cannot fail the walk.
 async fn continue_as_new_successor_on_conn(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
@@ -170,23 +168,20 @@ async fn continue_as_new_successor_on_conn(
     }))
 }
 
-/// Load every execution in the continue-as-new chain whose origin is
-/// `head_exec_id`, shard-locally (issue #701).
+/// Load every execution in the continue-as-new chain whose origin is `head_exec_id`, shard-locally.
 ///
 /// Primary path (post-feature rows): one indexed query selects the origin
 /// (`id = head`) plus every successor (`first_exec_id = head`). This is
 /// complete for any chain written after the feature landed. For a standalone
 /// never-continued run it returns just that one row.
 ///
-/// Legacy forward-fallback (AC5): rows written before issue #701 carry no
-/// back-links. So a `CONTINUED_AS_NEW` run that no gathered row continues from
-/// is walked forward through its `WorkflowContinuedAsNew` events. That picks up
-/// the legacy successors. Each `CONTINUED_AS_NEW` frontier run is walked at
-/// most once (tracked in `walked`). So the walk is linear in chain length and
-/// bounded overall by [`MAX_RUN_CHAIN_HOPS`]. A post-feature chain never
-/// enters the walk: every `CONTINUED_AS_NEW` run already has an in-set
-/// back-linked successor. A mid-chain missing successor is swallowed: the
-/// chain is served best-effort, never a 500.
+/// Legacy forward-fallback: rows written by a build without back-links carry none. So a
+/// `CONTINUED_AS_NEW` run that no gathered row continues from is walked forward through its
+/// `WorkflowContinuedAsNew` events. That picks up the legacy successors. Each `CONTINUED_AS_NEW`
+/// frontier run is walked at most once (tracked in `walked`). So the walk is linear in chain length
+/// and bounded overall by [`MAX_RUN_CHAIN_HOPS`]. A back-linked chain never enters the walk: every
+/// `CONTINUED_AS_NEW` run already has an in-set back-linked successor. A mid-chain missing
+/// successor is swallowed: the chain is served best-effort, never a 500.
 async fn gather_run_chain_rows(
     conn: &mut AsyncPgConnection,
     head_exec_id: ExecutionId,
@@ -248,11 +243,10 @@ async fn gather_run_chain_rows(
     Ok(rows.into_values().collect())
 }
 
-/// `GET /workflows/{id}/run-chain` (issue #701): reconstruct the ordered
-/// continue-as-new run chain that `id` belongs to, from any one member. The
-/// whole chain lives on one shard (a successor inherits the predecessor's
-/// shard), so this is a single shard-local gather — never a cross-shard
-/// fan-out. Read-only: no events are appended and no state is mutated.
+/// `GET /workflows/{id}/run-chain`: reconstruct the ordered continue-as-new run chain that `id`
+/// belongs to, from any one member. The whole chain lives on one shard (a successor inherits the
+/// predecessor's shard), so this is a single shard-local gather — never a cross-shard fan-out.
+/// Read-only: no events are appended and no state is mutated.
 pub(super) async fn get_run_chain(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,
@@ -279,15 +273,13 @@ pub(super) async fn get_run_chain(
         .await
         .map_err(map_error)?;
 
-    // Legacy backward reconstruction (issue #701). A pre-feature chain
-    // queried from its TAIL (or a MIDDLE run) has no back-link metadata. So the
-    // indexed gather above finds only the queried run, plus any legacy
-    // successors reachable via its own forward CAN events, never its
-    // predecessors. Fall back to `workflow_id`-scoped reconstruction only when
-    // two conditions hold. The queried run carries no back-link metadata. The
-    // fast gather did not already resolve a post-feature chain. A post-feature
-    // origin's successors carry `first_exec_id = queried.id`, so it stays on
-    // the cheap indexed path.
+    // Legacy backward reconstruction. A pre-feature chain queried from its TAIL (or a MIDDLE run)
+    // has no back-link metadata. So the indexed gather above finds only the queried run, plus any
+    // legacy successors reachable via its own forward CAN events, never its predecessors. Fall back
+    // to `workflow_id`-scoped reconstruction only when two conditions hold. The queried run carries
+    // no back-link metadata. The fast gather did not already resolve a post-feature chain. A
+    // post-feature origin's successors carry `first_exec_id = queried.id`, so it stays on the cheap
+    // indexed path.
     let mut head_uuid = head_exec_id.as_uuid();
     let mut force_head_unknown = false;
     let mut rows = rows;

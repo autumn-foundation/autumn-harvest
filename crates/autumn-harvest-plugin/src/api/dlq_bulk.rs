@@ -242,7 +242,7 @@ pub(super) async fn bulk_discard_dead_letters_handler(
     }
 }
 
-/// The `spread_secs` each shard gets in a DLQ fan-out (issue #1832).
+/// The `spread_secs` each shard gets in a DLQ fan-out.
 ///
 /// The default window scales with the rows in one call. Each shard sees only
 /// its own rows. So with N shards, each shard gets a shorter window, and the
@@ -343,8 +343,8 @@ async fn bulk_replay_from_shards(
     Ok(total)
 }
 
-/// `POST /dlq/redrive` (issue #510): re-enqueue dead-lettered work matching a
-/// filter, reactivating `FAILED` owning executions. Idempotent and shard-aware.
+/// `POST /dlq/redrive`: re-enqueue dead-lettered work matching a filter, reactivating `FAILED`
+/// owning executions. Idempotent and shard-aware.
 pub(super) async fn redrive_dead_letters_handler(
     Extension(api_state): Extension<HarvestApiState>,
     headers: axum::http::HeaderMap,
@@ -575,8 +575,8 @@ async fn count_api_bulk_filter_matches(
 ) -> HarvestResult<i64> {
     let mut query = harvest_dead_letters::table.into_boxed();
     query = apply_api_bulk_filters(query, selector);
-    // Cause dimensions (issue #613) are compute-on-read: load the SQL-filtered
-    // `error` strings and count the ones passing the cause post-filter.
+    // Cause dimensions are compute-on-read: load the SQL-filtered `error` strings and count the
+    // ones passing the cause post-filter.
     if selector.filter.has_cause_filter() {
         let errors: Vec<String> = query
             .select(harvest_dead_letters::error)
@@ -596,10 +596,9 @@ async fn query_dead_letters_for_api_bulk(
     conn: &mut AsyncPgConnection,
     selector: &DlqBulkSelector,
 ) -> HarvestResult<Vec<DeadLetter>> {
-    // Cause dimensions (issue #613) are compute-on-read, so the SQL row limit
-    // cannot precede the post-filter (it would clip pre-filter rows). Drop the
-    // SQL limit, order oldest-first, then post-filter and `take` the limit — so
-    // the cause post-filter precedes the limit.
+    // Cause dimensions are compute-on-read, so the SQL row limit cannot precede the post-filter (it
+    // would clip pre-filter rows). Drop the SQL limit, order oldest-first, then post-filter and
+    // `take` the limit — so the cause post-filter precedes the limit.
     let cause = selector.filter.has_cause_filter();
     let mut query = harvest_dead_letters::table
         .into_boxed()
@@ -687,7 +686,7 @@ async fn bulk_replay_dead_letters_for_selector(
         });
     }
 
-    // The core batch spreads the replayed tasks over a window (issue #1832).
+    // The core batch spreads the replayed tasks over a window.
     let ids: Vec<uuid::Uuid> = rows.iter().map(|row| row.id).collect();
     let mut result =
         dlq::replay_dead_letter_batch(conn, &ids, selector.filter.spread_secs, registry).await?;
@@ -717,23 +716,20 @@ async fn bulk_discard_dead_letters_for_selector(
         return Ok(result);
     }
 
-    // One statement replaces one DELETE per row (issue #1421).
-    // `dlq::discard_dead_letters_batch` binds `id = ANY($1)` as a single
-    // array parameter. A 1,000-row bulk discard -- the endpoint's own
+    // One statement replaces one DELETE per row. `dlq::discard_dead_letters_batch` binds `id =
+    // ANY($1)` as a single array parameter. A 1,000-row bulk discard -- the endpoint's own
     // `MAX_BULK_LIMIT` -- costs one round trip, not 1,000. See
     // `docs/performance-dlq-bulk-discard.md`.
     //
-    // A batch failure (statement timeout, lock contention) goes into
-    // `result.failures` and does not propagate with `?` (PR #1422).
-    // `bulk_discard_from_shards` calls this once per shard and stops
-    // at the first `Err`. Raising here would abort every later shard. It
-    // would also discard already-accumulated totals from earlier shards, for
-    // a single Postgres-side hiccup on one shard's one statement, not a
-    // per-row business failure. Returning `Ok` with `failures` populated
-    // lets that loop move on to the next shard. It also lets the handler's
-    // existing failures-aware status logic apply to discard exactly as it
-    // already does for replay. That logic returns 500 only when nothing in
-    // the whole request succeeded, and 200-with-failures otherwise.
+    // A batch failure (statement timeout, lock contention) goes into `result.failures` and does not
+    // propagate with `?`. `bulk_discard_from_shards` calls this once per shard and stops at the
+    // first `Err`. Raising here would abort every later shard. It would also discard
+    // already-accumulated totals from earlier shards, for a single Postgres-side hiccup on one
+    // shard's one statement, not a per-row business failure. Returning `Ok` with `failures`
+    // populated lets that loop move on to the next shard. It also lets the handler's existing
+    // failures-aware status logic apply to discard exactly as it already does for replay. That
+    // logic returns 500 only when nothing in the whole request succeeded, and 200-with-failures
+    // otherwise.
     let ids: Vec<uuid::Uuid> = rows.iter().map(|row| row.id).collect();
     match dlq::discard_dead_letters_batch(conn, &ids).await {
         Ok(deleted_ids) => {

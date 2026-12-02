@@ -60,8 +60,8 @@ pub(super) async fn list_workflow_children(
     }))
 }
 
-/// Query one shard for `parent_id`'s direct children, folding any failure into
-/// the observation rather than propagating it (issue #956).
+/// Query one shard for `parent_id`'s direct children, folding any failure into the observation
+/// rather than propagating it.
 ///
 /// An unreachable shard contributes zero rows and a named reason, which
 /// `collect_fanout_rows` turns into a `partial` status — never a `500`.
@@ -193,14 +193,12 @@ async fn load_workflow_children_tree_from_shards(
             break;
         }
 
-        // Batch the WHOLE frontier into one `parent_id = ANY($1)` query per
-        // shard per depth level, not one query per *parent*. That costs
-        // `O(depth × shards)` round trips instead of `O(nodes × shards)`. It
-        // mirrors `load_workflow_children_batch`, the batching that
-        // `GET /workflows/{id}/tree` (issue #621) uses for this traversal shape.
-        // The parent of a given child is never needed here. The next frontier
-        // is the union of all children, deduped by `seen`, and result filters
-        // inspect only the row itself.
+        // Batch the WHOLE frontier into one `parent_id = ANY($1)` query per shard per depth level,
+        // not one query per *parent*. That costs `O(depth × shards)` round trips instead of
+        // `O(nodes × shards)`. It mirrors `load_workflow_children_batch`, the batching that `GET
+        // /workflows/{id}/tree` uses for this traversal shape. The parent of a given child is never
+        // needed here. The next frontier is the union of all children, deduped by `seen`, and
+        // result filters inspect only the row itself.
         let parent_uuids: Vec<uuid::Uuid> = frontier.iter().map(ExecutionId::as_uuid).collect();
         let mut next_frontier = Vec::new();
         let observations = futures::future::join_all(expected.iter().map(|shard_id| {
@@ -258,8 +256,6 @@ async fn load_workflow_children_tree_from_shards(
         unavailable_shards,
     })
 }
-
-// ── Recursive cross-shard lineage tree (issue #621) ───────────────────────────
 
 /// `GET /workflows/{id}/tree` — the full recursive descendant tree rooted at
 /// `id`, across all readable shards.
@@ -379,19 +375,16 @@ pub fn parse_lineage_query(pairs: &[(String, String)]) -> Result<LineageQueryPar
 
 /// Drive the bounded lineage walk level by level across every expected shard.
 ///
-/// Each level runs two batched queries, not one query per parent per shard. The
-/// first reads the children of the whole frontier. The second, run once, is an
-/// existence probe over the unexpanded leaves. That keeps a ~200-node/8-shard
-/// tree inside the issue's p95 < 500 ms budget.
+/// Each level runs two batched queries, not one query per parent per shard. The first reads the
+/// children of the whole frontier. The second, run once, is an existence probe over the unexpanded
+/// leaves. That keeps a ~200-node/8-shard tree inside a p95 budget of 500 ms.
 ///
-/// Never fails wholesale on an unreachable shard (issue #756). The reachable
-/// shards' rows still flow, the shard is named in `unavailable_shards`, and
-/// `status` degrades to `partial`/`unavailable`. A cross-shard triage read
-/// must not 500 during the very incident it exists to diagnose.
+/// Never fails wholesale on an unreachable shard. The reachable shards' rows still flow, the shard
+/// is named in `unavailable_shards`, and `status` degrades to `partial`/`unavailable`. A
+/// cross-shard triage read must not 500 during the very incident it exists to diagnose.
 ///
-/// **Consistency:** shards are read independently, so a deep tree may be
-/// marginally time-skewed across shards. That is acceptable for triage and is
-/// documented on the endpoint.
+/// **Consistency:** shards are read independently, so a deep tree may be marginally time-skewed
+/// across shards. That is acceptable for triage and is documented on the endpoint.
 async fn build_lineage_report(
     api_state: &HarvestApiState,
     root_row: &store::LineageChildRow,
@@ -461,11 +454,10 @@ async fn build_lineage_report(
         walk.record_probe_result(&parents);
     }
 
-    // Retained-summary probe (issue #752). A terminal child can be demoted
-    // into `harvest_execution_summaries` while its parent is still live. Its
-    // execution row is then collected, so the walk above cannot see it. Probe
-    // EVERY admitted id, not just the unexpanded frontier. Such a child can
-    // hang off any node in the tree, not only a leaf.
+    // Retained-summary probe. A terminal child can be demoted into `harvest_execution_summaries`
+    // while its parent is still live. Its execution row is then collected, so the walk above cannot
+    // see it. Probe EVERY admitted id, not just the unexpanded frontier. Such a child can hang off
+    // any node in the tree, not only a leaf.
     let summary_targets = walk.admitted_ids();
     if !summary_targets.is_empty() {
         let observations = futures::future::join_all(expected.iter().map(|shard_id| {
@@ -493,9 +485,9 @@ async fn build_lineage_report(
 
 /// Why a shard could not contribute to the lineage walk.
 ///
-/// It folds every failure mode into a `ShardObservation` error: no pool for a
-/// router-known shard, connection acquire, and query. So an unreachable shard
-/// degrades the report to `partial` instead of failing the whole call (#756).
+/// It folds every failure mode into a `ShardObservation` error: no pool for a router-known shard,
+/// connection acquire, and query. So an unreachable shard degrades the report to `partial` instead
+/// of failing the whole call.
 const fn lineage_shard_unavailable<R>(shard_id: i32, reason: String) -> ShardObservation<R> {
     ShardObservation {
         shard_id,
@@ -563,7 +555,7 @@ async fn lineage_probe_on_shard(
     }
 }
 
-/// One shard's contribution to the **retained-summary** probe (issue #752).
+/// One shard's contribution to the **retained-summary** probe.
 ///
 /// It names the given nodes with a child demoted into
 /// `harvest_execution_summaries`, which is absent from the tree.
@@ -780,7 +772,7 @@ pub fn encode_workflow_children_cursor(row: &store::WorkflowChildRow) -> String 
     )
 }
 
-// ── Issue #498: workflow list keyset cursor ──────────────────────────────────
+// ── Workflow list keyset cursor ──────────────────────────────────
 
 /// Encode a `(created_at, exec_id)` cursor pair into the opaque token format
 /// `"<rfc3339_micros>|<uuid>"`.

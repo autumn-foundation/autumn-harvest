@@ -11,28 +11,23 @@ use autumn_web::reexports::axum;
 use axum::{Extension, Json};
 use serde_json::Value;
 
-/// `GET /admin/quotas` — usage-vs-limit per resolved `(workflow_name,
-/// quota_key)` pair (issue #946 AC5).
+/// `GET /admin/quotas` — usage-vs-limit per resolved `(workflow_name, quota_key)` pair.
 ///
-/// Cross-shard and `shard_fanout`-based, like every other sensitive per-key
-/// admin read (`/admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`).
-/// An unreachable shard degrades the response to `partial`/`unavailable` and
-/// never fails the whole read with a `500`.
+/// Cross-shard and `shard_fanout`-based, like every other sensitive per-key admin read
+/// (`/admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`). An unreachable shard
+/// degrades the response to `partial`/`unavailable` and never fails the whole read with a `500`.
 ///
-/// **Quota enforcement is shard-LOCAL by design (issue #946 AC8).** Unlike a
-/// fleet-wide pause, the SAME `(workflow_name, quota_key)` pair can carry
-/// genuinely independent usage on every shard that a tenant's traffic lands on.
-/// Shard routing hashes on `workflow_id`, not the quota key. So the effective
-/// cap across the fleet is `per-shard-limit × shards touched`. The response
-/// therefore does NOT collapse a key's shards into one count. It sums them for
-/// a fleet-wide-total convenience field, like the cross-shard sum of
-/// `/admin/concurrency`. It also always lists the full per-shard breakdown. An
-/// operator can then see exactly which shard(s) a tenant is capped on.
+/// **Quota enforcement is shard-LOCAL by design.** Unlike a fleet-wide pause, the SAME
+/// `(workflow_name, quota_key)` pair can carry genuinely independent usage on every shard that a
+/// tenant's traffic lands on. Shard routing hashes on `workflow_id`, not the quota key. So the
+/// effective cap across the fleet is `per-shard-limit × shards touched`. The response therefore
+/// does NOT collapse a key's shards into one count. It sums them for a fleet-wide-total convenience
+/// field, like the cross-shard sum of `/admin/concurrency`. It also always lists the full per-shard
+/// breakdown. An operator can then see exactly which shard(s) a tenant is capped on.
 ///
-/// `limits` holds the effective caps, after the operator override of issue
-/// #2408. `code_limits` and `override` show where each cap comes from.
-/// `workflow_types` lists each type with an admission cap, so an override
-/// shows before its type has usage.
+/// `limits` holds the effective caps, after the operator override. `code_limits` and `override`
+/// show where each cap comes from. `workflow_types` lists each type with an admission cap, so an
+/// override shows before its type has usage.
 pub(super) async fn list_quotas_handler(
     Extension(api_state): Extension<HarvestApiState>,
 ) -> Result<Json<Value>, AutumnError> {
@@ -72,8 +67,7 @@ pub(super) async fn list_quotas_handler(
     })))
 }
 
-/// The stored quota override of one type, as `GET /admin/quotas` names it
-/// (issue #2408).
+/// The stored quota override of one type, as `GET /admin/quotas` names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct QuotaOverrideView {
     pub(super) limits: ::autumn_harvest::quota::QuotaLimits,
@@ -82,7 +76,7 @@ pub(super) struct QuotaOverrideView {
     pub(super) updated_at: Option<jiff::Timestamp>,
 }
 
-/// The stored quota overrides, by type, and their source (issue #2408).
+/// The stored quota overrides, by type, and their source.
 ///
 /// The read takes the table on the default shard, so the view never shows a
 /// stale override. The source is then `table`. When that read fails, the
@@ -138,8 +132,8 @@ async fn load_quota_overrides(
     }
 }
 
-/// The quota overrides in the cache of this process, by registered type
-/// (issue #2408). The cache holds no reason, actor or time.
+/// The quota overrides in the cache of this process, by registered type. The cache holds no reason,
+/// actor or time.
 fn cached_quota_overrides(
     registry: &HandlerRegistry,
 ) -> std::collections::HashMap<String, QuotaOverrideView> {
@@ -161,13 +155,11 @@ fn cached_quota_overrides(
         .collect()
 }
 
-/// The `limits`, `code_limits` and `override` of one type (issues #946 and
-/// #2408).
+/// The `limits`, `code_limits` and `override` of one type.
 ///
-/// `limits` follows the same rule as admission. Each cap of the override
-/// replaces the code cap. A type with no admission cap keeps its code caps.
-/// A type with no quota policy reports null caps. `override.applies` is
-/// `false` when the type has no admission cap, so the override changes
+/// `limits` follows the same rule as admission. Each cap of the override replaces the code cap. A
+/// type with no admission cap keeps its code caps. A type with no quota policy reports null caps.
+/// `override.applies` is `false` when the type has no admission cap, so the override changes
 /// nothing.
 pub(super) fn quota_limit_fields(
     policy: Option<::autumn_harvest::quota::QuotaPolicy>,
@@ -196,7 +188,7 @@ pub(super) fn quota_limit_fields(
     fields
 }
 
-/// Each registered type with a quota admission cap, by name (issue #2408).
+/// Each registered type with a quota admission cap, by name.
 fn quota_workflow_types(
     registry: &HandlerRegistry,
     overrides: &std::collections::HashMap<String, QuotaOverrideView>,
@@ -219,15 +211,13 @@ fn quota_workflow_types(
         .collect()
 }
 
-/// Merge per-shard quota usage rows into one entry per `(workflow_name,
-/// quota_key)` pair, summing for a fleet-wide total while preserving each
-/// shard's own count (issue #946 AC5).
+/// Merge per-shard quota usage rows into one entry per `(workflow_name, quota_key)` pair, summing
+/// for a fleet-wide total while preserving each shard's own count.
 ///
-/// The declared `limits` resolve from the CURRENT registered
-/// `WorkflowInfo.quota` for `workflow_name`. They are never persisted with the
-/// usage rows. So a policy edited after a key accrued usage is reported
-/// against the live policy, not a stale snapshot. The operator override of
-/// issue #2408 then applies, as at admission.
+/// The declared `limits` resolve from the CURRENT registered `WorkflowInfo.quota` for
+/// `workflow_name`. They are never persisted with the usage rows. So a policy edited after a key
+/// accrued usage is reported against the live policy, not a stale snapshot. The operator override
+/// then applies, as at admission.
 fn merge_quota_rows(
     rows: Vec<(i32, ::autumn_harvest::quota::QuotaKeyUsage)>,
     registry: &HandlerRegistry,

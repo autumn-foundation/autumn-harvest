@@ -26,11 +26,9 @@ pub fn parse_reuse_policy(raw: Option<&str>) -> Result<WorkflowIdReusePolicy, Au
     }
 }
 
-/// Parse the active-prior conflict policy (issue #685). Mirrors
-/// [`parse_reuse_policy`]. Omitted / empty / `unspecified` → `Unspecified`
-/// (each reuse policy's native active behavior, byte-for-byte identical to
-/// today). An unknown value returns `400 Bad Request` with the offending value
-/// echoed, never a silent fallback.
+/// Parse the active-prior conflict policy. Mirrors [`parse_reuse_policy`]. Omitted / empty /
+/// `unspecified` → `Unspecified` (each reuse policy's native active behavior). An unknown value returns `400 Bad Request` with the offending value echoed,
+/// never a silent fallback.
 pub(super) fn parse_conflict_policy(
     raw: Option<&str>,
 ) -> Result<WorkflowIdConflictPolicy, AutumnError> {
@@ -56,7 +54,7 @@ pub(super) struct StartFailureAudit<'a> {
     pub(super) route: &'static str,
     pub(super) request_id: Option<&'a str>,
     pub(super) source: &'a str,
-    /// The shard the caller *requested*, when they requested one (issue #697).
+    /// The shard the caller *requested*, when they requested one.
     ///
     /// Recorded so an operator can answer "who repeatedly tried to pin
     /// EU-tagged work at the US shard and was refused?" from the audit log
@@ -67,9 +65,9 @@ pub(super) struct StartFailureAudit<'a> {
 
 /// Write a best-effort `FAILED` audit row for a rejected workflow start.
 ///
-/// Mirrors the inline audit blocks the reuse-policy / conflict-policy `400`
-/// paths already use. It is extracted so the issue-#697 placement rejections
-/// record the same trail without a third copy of the boilerplate.
+/// Mirrors the inline audit blocks the reuse-policy / conflict-policy `400` paths already use. It
+/// is extracted so the placement rejections record the same trail without a third copy of the
+/// boilerplate.
 pub(super) async fn audit_start_failure(
     api_state: &HarvestApiState,
     ctx: &StartFailureAudit<'_>,
@@ -102,12 +100,12 @@ pub(super) async fn audit_start_failure(
 /// `400` body. `input` has a payload cap; this field otherwise had none.
 const MAX_RESIDENCY_KEY_LEN: usize = 128;
 
-/// Parse the optional explicit shard placement (issue #697).
+/// Parse the optional explicit shard placement.
 ///
 /// `shard_id` and `residency_key` are mutually exclusive placement sources;
 /// supplying both is ambiguous and rejected rather than silently preferring
-/// one. Omitting both yields [`ShardPlacement::Auto`] — today's rendezvous
-/// routing, byte-for-byte.
+/// one. Omitting both yields [`ShardPlacement::Auto`] — the default rendezvous
+/// routing.
 ///
 /// This validates only the *shape* of the request. Whether the requested shard
 /// actually exists (and is writable), or the residency key is declared, is the
@@ -234,11 +232,10 @@ pub const OPERATOR_REASON_MAX_CHARS: usize = 500;
 
 /// Truncate an operator-supplied `reason` at the API boundary.
 ///
-/// The core then never persists an arbitrarily long string. The reason is
-/// written durably into event messages, `details.reason`, task-row envelopes
-/// and audit rows. Char-based (`.chars().take(..)`), so multi-byte UTF-8 input
-/// can never be split mid-codepoint. Shared by the erase-payloads (#495) and
-/// activity fail-now (#765) handlers.
+/// The core then never persists an arbitrarily long string. The reason is written durably into
+/// event messages, `details.reason`, task-row envelopes and audit rows. Char-based
+/// (`.chars().take(..)`), so multi-byte UTF-8 input can never be split mid-codepoint. Shared by the
+/// erase-payloads and activity fail-now handlers.
 pub fn truncate_operator_reason(reason: &str) -> String {
     reason.chars().take(OPERATOR_REASON_MAX_CHARS).collect()
 }
@@ -288,10 +285,9 @@ mod operator_reason_tests {
         assert!(truncated.chars().all(|c| c == '\u{2603}'));
     }
 
-    /// Issue #619: truncating a reason validated *before* normalization can
-    /// produce a whitespace-only value. The core then rejects it on every
-    /// shard: an opaque 500 with the queue still dispatching, where the route
-    /// promises an audited 400.
+    /// Truncating a reason validated *before* normalization can produce a whitespace-only value.
+    /// The core then rejects it on every shard: an opaque 500 with the queue still dispatching,
+    /// where the route promises an audited 400.
     ///
     /// `parse_pause_request` closes this by trimming at the point of validation.
     /// This pins the composition it relies on: once trimmed, no non-empty prefix

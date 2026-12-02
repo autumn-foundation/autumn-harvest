@@ -16,23 +16,20 @@ pub struct StartWorkflowResponse {
     pub(super) workflow_name: String,
     pub(super) workflow_id: String,
     pub(super) state: String,
-    /// `true` when this request created the execution, `false` when it
-    /// deduplicated onto an earlier same-`idempotency_key` start (issue #808).
-    /// Populated only on the idempotency-key path; omitted (byte-identical to a
-    /// pre-#808 response) otherwise.
+    /// `true` when this request created the execution, `false` when it deduplicated onto an earlier
+    /// same-`idempotency_key` start. Populated only on the idempotency-key path; omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) started_fresh: Option<bool>,
-    /// `true` when this request was a no-op that returned an existing execution
-    /// via a matching `idempotency_key` (issue #808). Omitted on the no-key path.
+    /// `true` when this request was a no-op that returned an existing execution via a matching
+    /// `idempotency_key`. Omitted on the no-key path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) deduplicated: Option<bool>,
-    /// The shard this execution was placed on (issue #697).
+    /// The shard this execution was placed on.
     ///
-    /// Populated only when the request supplied an explicit `shard_id` or
-    /// `residency_key`. An operator then sees where a pinned start landed,
-    /// without decoding the `execution_id` UUID. Omitted for unpinned starts,
-    /// so their response stays byte-identical to a pre-#697 build. The
-    /// execution row's `shard_id` column and `GET /workflows/{id}` also show it.
+    /// Populated only when the request supplied an explicit `shard_id` or `residency_key`. An
+    /// operator then sees where a pinned start landed, without decoding the `execution_id` UUID.
+    /// Omitted for unpinned starts. The execution row's `shard_id` column and `GET /workflows/{id}`
+    /// also show it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) shard_id: Option<i32>,
 }
@@ -53,7 +50,7 @@ pub struct SignalQuery {
 }
 
 impl SignalQuery {
-    /// A query that carries `key`, for the MCP Tasks route (issue #2005).
+    /// A query that carries `key`, for the MCP Tasks route.
     #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub(crate) fn with_key(key: impl Into<String>) -> Self {
         Self {
@@ -64,26 +61,22 @@ impl SignalQuery {
 
 /// Response for the standalone signal route.
 ///
-/// `signal_delivered` is `true` when a signal row was freshly queued and
-/// `false` when an idempotency-key collision deduplicated the delivery. Unkeyed
-/// deliveries always report `true`, matching the legacy at-least-once behavior.
+/// `signal_delivered` is `true` when a signal row was freshly queued and `false` when an
+/// idempotency-key collision deduplicated the delivery. Unkeyed deliveries always report `true`,
+/// because unkeyed delivery is at-least-once.
 #[derive(Debug, Serialize)]
 pub struct SignalAck {
     pub(super) ok: bool,
     pub(super) signal_delivered: bool,
-    /// The execution that received the signal, when it differs from the
-    /// requested id (issue #843). That happens when the workflow-level retry
-    /// chain (#523) has advanced and the request goes to the live attempt.
-    ///
-    /// Omitted entirely when no routing occurred, so an unretried workflow's
-    /// response stays byte-identical to a pre-#843 build.
+    /// The execution that received the signal, when it differs from the requested id. That happens
+    /// when the workflow-level retry chain has advanced and the request goes to the live attempt.
+    /// Omitted entirely when no routing occurred.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) routed_execution_id: Option<String>,
 }
 
-/// The routed live attempt, reported only when routing actually moved the
-/// target (issue #843). `None` keeps a non-routed response byte-identical to
-/// its pre-#843 shape.
+/// The routed live attempt, reported only when routing actually moved the target. `None` omits the
+/// field from a non-routed response.
 pub(super) fn routed_execution_id(
     requested: autumn_harvest::ExecutionId,
     routed: autumn_harvest::ExecutionId,
@@ -133,7 +126,7 @@ pub struct CancelWorkflowResponse {
     pub(super) reason: String,
     pub(super) newly_cancelled: bool,
     pub(super) failed_task_count: usize,
-    /// An open non-cancellable block deferred the cancel (issue #1984).
+    /// An open non-cancellable block deferred the cancel.
     pub(super) deferred: bool,
 }
 
@@ -147,7 +140,7 @@ pub(super) struct TerminateWorkflowResponse {
     pub(super) failed_task_count: usize,
 }
 
-/// Response for `POST /workflows/{id}/rerun` (issue #777).
+/// Response for `POST /workflows/{id}/rerun`.
 ///
 /// Deliberately carries NO `input` field: the payload may be sensitive, and a
 /// re-run response has no reason to echo it back.
@@ -173,8 +166,8 @@ pub(super) struct PauseWorkflowResponse {
     pub(super) reason: Option<String>,
     pub(super) actor: String,
     pub(super) newly_paused: bool,
-    /// When the pause took effect (issue #609): this request's timestamp for a
-    /// fresh pause, the original pause instant for an idempotent repeat.
+    /// When the pause took effect: this request's timestamp for a fresh pause, the original pause
+    /// instant for an idempotent repeat.
     pub(super) paused_at: Option<jiff::Timestamp>,
 }
 
@@ -185,8 +178,8 @@ pub(super) struct ResumeWorkflowResponse {
     pub(super) state: String,
     pub(super) actor: String,
     pub(super) pause_duration_secs: f64,
-    /// `false` when the execution was not paused and nothing was mutated —
-    /// resume is an idempotent success no-op for non-paused runs (issue #609).
+    /// `false` when the execution was not paused and nothing was mutated — resume is an idempotent
+    /// success no-op for non-paused runs.
     pub(super) newly_resumed: bool,
 }
 
@@ -222,7 +215,7 @@ pub(super) struct FailActivityNowResponse {
     pub(super) error_type: &'static str,
 }
 
-/// Response row for `GET /workflows/{id}/completion-deliveries` (issue #605).
+/// Response row for `GET /workflows/{id}/completion-deliveries`.
 #[derive(Debug, Serialize)]
 pub(super) struct CompletionDeliveryResponse {
     delivery_id: uuid::Uuid,
@@ -311,7 +304,7 @@ pub(super) struct ResetErrorResponse {
     pub(super) message: String,
 }
 
-/// Request body for `POST /dags/{dag_name}/runs/{run_exec_id}/retry` (issue #366).
+/// Request body for `POST /dags/{dag_name}/runs/{run_exec_id}/retry`.
 #[derive(Debug, Deserialize)]
 pub(super) struct DagRetryRequest {
     /// Non-empty list of declared DAG node names to retry from.
@@ -342,7 +335,7 @@ pub struct DagRetryResponse {
     pub(crate) dag_name: String,
     /// The source DAG run execution id.
     pub(crate) source_run_exec_id: String,
-    /// The resolved 0-based reset event id passed to the #148 reset primitive.
+    /// The resolved 0-based reset event id passed to the reset primitive.
     pub(crate) reset_to_event_id: i64,
     /// Nodes that will (re-)execute on the new run, sorted.
     pub(crate) nodes_to_re_execute: Vec<String>,
@@ -367,19 +360,16 @@ pub struct StartWorkflowRequest {
     /// Soft SLA in seconds. Emits `harvest.workflow.sla_breached` once when exceeded;
     /// never terminates the run. Falls back to `WorkflowInfo::sla` when omitted.
     pub(super) sla_secs: Option<i64>,
-    /// How to handle a duplicate `(workflow_name, workflow_id)` collision.
-    /// Omitted or `null` → `AllowDuplicate` (preserves existing wire behaviour).
-    /// An unknown string value returns `400 Bad Request` with the offending value
+    /// How to handle a duplicate `(workflow_name, workflow_id)` collision. Omitted or `null` →
+    /// `AllowDuplicate`. An unknown string value returns `400 Bad Request` with the offending value
     /// echoed in the response body.
     pub(super) reuse_policy: Option<String>,
-    /// How to handle a collision with a currently-active (RUNNING/PAUSED) prior
-    /// (issue #685). Orthogonal to `reuse_policy` (which governs *terminal*
-    /// priors). Omitted or `null` → `unspecified` (each reuse policy's native
-    /// active behavior, byte-for-byte identical to today). One of:
-    /// `unspecified`, `fail`, `use_existing`, `terminate_existing`. An unknown
-    /// value returns `400 Bad Request`. A throttle, debounce or batch policy
-    /// with it also returns `400`. Such a start is deferred, so it has no
-    /// active prior to resolve at request time.
+    /// How to handle a collision with a currently-active (RUNNING/PAUSED) prior. Orthogonal to
+    /// `reuse_policy` (which governs *terminal* priors). Omitted or `null` → `unspecified` (each
+    /// reuse policy's native active behavior). One of: `unspecified`, `fail`, `use_existing`,
+    /// `terminate_existing`. An unknown value returns `400 Bad Request`. A throttle, debounce or
+    /// batch policy with it also returns `400`. Such a start is deferred, so it has no active prior
+    /// to resolve at request time.
     pub(super) conflict_policy: Option<String>,
     #[serde(
         default,
@@ -391,38 +381,33 @@ pub struct StartWorkflowRequest {
     pub(super) batch_key: Option<String>,
     pub(super) batch_max_size: Option<usize>,
     pub(super) batch_max_wait: Option<String>,
-    /// Per-execution completion-callback targets (issue #605): a JSON array
-    /// of `{url, filter}` objects (see
-    /// `autumn_harvest::completion_callback::CallbackTarget`). The operator's
-    /// SSRF host allowlist validates each URL before admission. A target off
-    /// the allowlist rejects the start with `422` and a machine-readable reason.
+    /// Per-execution completion-callback targets: a JSON array of `{url, filter}` objects (see
+    /// `autumn_harvest::completion_callback::CallbackTarget`). The operator's SSRF host allowlist
+    /// validates each URL before admission. A target off the allowlist rejects the start with `422`
+    /// and a machine-readable reason.
     pub(super) completion_callbacks: Option<Value>,
     /// Caller-supplied trace/correlation headers threaded onto the execution row.
     pub(super) context_headers: Option<std::collections::HashMap<String, String>>,
     /// Dispatch priority for this execution's tasks. Omitted defaults to `Normal`.
     pub(super) priority: Option<autumn_harvest::types::Priority>,
-    /// The fairness key of the run (issue #1976). Omitted takes the quota key.
+    /// The fairness key of the run. Omitted takes the quota key.
     pub(super) fairness_key: Option<String>,
-    /// Request-scoped idempotency key (issue #808). Two starts with the same
-    /// key within the retention window (default 24h) converge on one
-    /// execution. The second returns the same `execution_id` as a no-op
-    /// (`200`), with no second `WorkflowStarted` event. Dedup scope is
-    /// `(workflow_name, idempotency_key)`, independent of `workflow_id`. The
-    /// `Idempotency-Key` request header takes precedence over this field.
-    /// Mutually exclusive with a throttle / debounce / batch policy.
+    /// Request-scoped idempotency key. Two starts with the same key within the retention window
+    /// (default 24h) converge on one execution. The second returns the same `execution_id` as a
+    /// no-op (`200`), with no second `WorkflowStarted` event. Dedup scope is `(workflow_name,
+    /// idempotency_key)`, independent of `workflow_id`. The `Idempotency-Key` request header takes
+    /// precedence over this field. Mutually exclusive with a throttle / debounce / batch policy.
     #[serde(default)]
     pub(super) idempotency_key: Option<String>,
-    /// Pin this workflow to a concrete shard (issue #697).
+    /// Pin this workflow to a concrete shard.
     ///
-    /// Mutually exclusive with [`Self::residency_key`]. Omitting both keeps
-    /// today's rendezvous routing byte-for-byte. Each of these returns `400`:
-    /// a shard outside the deployment's `readable_shards`, one drained out of
-    /// `writable_shards`, a negative value, or the reserved routing sentinel.
-    /// None of them silently falls back to the default shard.
+    /// Mutually exclusive with [`Self::residency_key`]. Omitting both uses rendezvous routing. Each
+    /// of these returns `400`: a shard outside the deployment's `readable_shards`, one drained out
+    /// of `writable_shards`, a negative value, or the reserved routing sentinel. None of them
+    /// silently falls back to the default shard.
     #[serde(default)]
     pub(super) shard_id: Option<i32>,
-    /// Pin this workflow via an operator-declared residency key (issue #697),
-    /// e.g. `"eu"`.
+    /// Pin this workflow via an operator-declared residency key, e.g. `"eu"`.
     ///
     /// Mutually exclusive with [`Self::shard_id`]. Resolved through the
     /// router's declared residency map; an undeclared key returns `400` rather
@@ -430,8 +415,8 @@ pub struct StartWorkflowRequest {
     /// process restarts and across any widening of the shard set.
     #[serde(default)]
     pub(super) residency_key: Option<String>,
-    /// Internal opt-in marking `idempotency_key` as **engine-derived**, so the
-    /// reserved-namespace guard admits it (issue #944).
+    /// Internal opt-in marking `idempotency_key` as **engine-derived**, so the reserved-namespace
+    /// guard admits it.
     ///
     /// A broker connector derives its dedupe key from stable broker
     /// coordinates and delegates through this handler. The guard that stops a
@@ -441,21 +426,20 @@ pub struct StartWorkflowRequest {
     /// `WorkflowResetRequest::allow_terminal_source`.
     #[serde(default, skip)]
     pub(super) engine_derived_idempotency_key: bool,
-    /// Internal workflow-start provenance override (issue #740). Set by
-    /// [`Self::from_webhook`] so a webhook-delegated start records `webhook`
-    /// provenance instead of the default `api`. `#[serde(skip)]` so it is
-    /// never part of the public JSON request body.
+    /// Internal workflow-start provenance override. Set by [`Self::from_webhook`] so a
+    /// webhook-delegated start records `webhook` provenance instead of the default `api`.
+    /// `#[serde(skip)]` so it is never part of the public JSON request body.
     #[serde(default, skip)]
     pub(super) start_source_override: Option<autumn_harvest::StartSource>,
-    /// Internal provenance correlation ref override (issue #740), paired with
-    /// [`Self::start_source_override`]. Never part of the public JSON body.
+    /// Internal provenance correlation ref override, paired with [`Self::start_source_override`].
+    /// Never part of the public JSON body.
     #[serde(default, skip)]
     pub(super) start_source_ref_override: Option<String>,
 }
 
 impl StartWorkflowRequest {
-    /// Minimal request carrying only the workflow input — used by the MCP
-    /// start tool (issue #597), which exposes no other start options.
+    /// Minimal request carrying only the workflow input — used by the MCP start tool, which exposes
+    /// no other start options.
     ///
     /// Only `mcp_tools.rs` calls this, and the `mcp` cargo feature gates that
     /// file. A default build then has no caller. Without this `allow`, clippy
@@ -492,11 +476,9 @@ impl StartWorkflowRequest {
 
     /// Request carrying the `workflow_id` a `#[webhook]` mapping returned.
     ///
-    /// [`Self::from_input`] lets `start_workflow` mint a random UUID, which
-    /// suits the always-fresh MCP `start_{wf}` tool. A webhook `Starts` target
-    /// needs the caller-chosen id (issue #344). A redelivered event then
-    /// resolves to the same execution under the default `AllowDuplicate`
-    /// reuse policy.
+    /// [`Self::from_input`] lets `start_workflow` mint a random UUID, which suits the always-fresh
+    /// MCP `start_{wf}` tool. A webhook `Starts` target needs the caller-chosen id. A redelivered
+    /// event then resolves to the same execution under the default `AllowDuplicate` reuse policy.
     ///
     /// Only `webhook_receiver.rs` calls this, and the `webhooks` cargo feature
     /// gates that file. A default build then has no caller. Without this
@@ -528,7 +510,7 @@ impl StartWorkflowRequest {
             idempotency_key: None,
             shard_id: None,
             residency_key: None,
-            // Webhook-delegated starts record `webhook` provenance (#740/#344).
+            // Webhook-delegated starts record `webhook` provenance.
             engine_derived_idempotency_key: false,
             start_source_override: Some(autumn_harvest::StartSource::Webhook),
             start_source_ref_override: None,
@@ -536,16 +518,15 @@ impl StartWorkflowRequest {
         }
     }
 
-    /// Request carrying the deterministic `workflow_id` a broker connector's
-    /// mapping function returned (issue #944).
+    /// Request carrying the deterministic `workflow_id` a broker connector's mapping function
+    /// returned.
     ///
-    /// Differs from [`Self::from_webhook`] in one way. The connector may also
-    /// supply a start `idempotency_key` (issue #808) from the message's broker
-    /// coordinates. A redelivery then converges on one execution, even when
-    /// the mapper's `workflow_id` is not a stable event identity. The key is
-    /// `None` when the binding resolved to `IdempotencyMode::WorkflowId`. A
-    /// keyed start with a throttle, debounce or batch policy returns `400`. So
-    /// a target with deferred admission dedupes on the mapper's `workflow_id`.
+    /// Differs from [`Self::from_webhook`] in one way. The connector may also supply a start
+    /// `idempotency_key` from the message's broker coordinates. A redelivery then converges on one
+    /// execution, even when the mapper's `workflow_id` is not a stable event identity. The key is
+    /// `None` when the binding resolved to `IdempotencyMode::WorkflowId`. A keyed start with a
+    /// throttle, debounce or batch policy returns `400`. So a target with deferred admission
+    /// dedupes on the mapper's `workflow_id`.
     ///
     /// `start_source_ref_override` carries the rendered broker coordinates
     /// (`orders:3:91`), so an operator can trace an execution back to the exact
@@ -583,7 +564,7 @@ impl StartWorkflowRequest {
             idempotency_key,
             shard_id: None,
             residency_key: None,
-            // Broker-delegated starts record `broker` provenance (#740/#944).
+            // Broker-delegated starts record `broker` provenance.
             engine_derived_idempotency_key: true,
             start_source_override: Some(autumn_harvest::StartSource::Broker),
             start_source_ref_override: coordinates,
@@ -599,7 +580,7 @@ pub(super) struct AlreadyExistsResponse {
     pub(super) existing_state: String,
 }
 
-/// Request body for `POST /workflows/{workflow_name}/signal-with-start` (issue #244).
+/// Request body for `POST /workflows/{workflow_name}/signal-with-start`.
 #[derive(Debug, Deserialize)]
 pub struct SignalWithStartRequest {
     pub(super) workflow_id: String,
@@ -626,8 +607,8 @@ pub struct SignalWithStartRequest {
     /// GitHub `X-GitHub-Delivery`, etc.).
     #[serde(default)]
     pub(super) idempotency_key: Option<String>,
-    /// Internal opt-in marking `idempotency_key` as **engine-derived**, so the
-    /// reserved-namespace guard admits it (issue #944).
+    /// Internal opt-in marking `idempotency_key` as **engine-derived**, so the reserved-namespace
+    /// guard admits it.
     ///
     /// A broker connector derives its dedupe key from stable broker
     /// coordinates and delegates through this handler. The guard that stops a
@@ -637,18 +618,16 @@ pub struct SignalWithStartRequest {
     /// `WorkflowResetRequest::allow_terminal_source`.
     #[serde(default, skip)]
     pub(super) engine_derived_idempotency_key: bool,
-    /// Internal workflow-start provenance override (issue #740). Set by
-    /// [`Self::from_webhook`] so a webhook-delegated `SignalsWithStart` fresh
-    /// run records `webhook` instead of the default `signal_with_start`.
-    /// `#[serde(skip)]` so it is never part of the public JSON body.
+    /// Internal workflow-start provenance override. Set by [`Self::from_webhook`] so a
+    /// webhook-delegated `SignalsWithStart` fresh run records `webhook` instead of the default
+    /// `signal_with_start`. `#[serde(skip)]` so it is never part of the public JSON body.
     #[serde(default, skip)]
     pub(super) start_source_override: Option<autumn_harvest::StartSource>,
-    /// Internal workflow-start provenance *reference* override (issue #740).
-    /// [`Self::from_broker`] sets it to the rendered broker coordinates. So a
-    /// broker-triggered fresh run records the same `start_source_ref` shape
-    /// for each binding kind (issue #944). Without it, the signal-with-start
-    /// path uses the connector's derived, bounded idempotency key.
-    /// `#[serde(skip)]` so it is never part of the public JSON body.
+    /// Internal workflow-start provenance *reference* override. [`Self::from_broker`] sets it to
+    /// the rendered broker coordinates. So a broker-triggered fresh run records the same
+    /// `start_source_ref` shape for each binding kind. Without it, the signal-with-start path uses
+    /// the connector's derived, bounded idempotency key. `#[serde(skip)]` so it is never part of
+    /// the public JSON body.
     #[serde(default, skip)]
     pub(super) start_source_ref_override: Option<String>,
 }
@@ -656,9 +635,8 @@ pub struct SignalWithStartRequest {
 impl SignalWithStartRequest {
     /// Request for the `SignalsWithStart` target of the webhook receiver.
     ///
-    /// It carries the deterministic `workflow_id`, the signal name and
-    /// payload, and an optional queue override (issue #344). The idempotency
-    /// key is the verified webhook delivery ID.
+    /// It carries the deterministic `workflow_id`, the signal name and payload, and an optional
+    /// queue override. The idempotency key is the verified webhook delivery ID.
     ///
     /// Only `webhook_receiver.rs` calls this, and the `webhooks` cargo feature
     /// gates that file. A default build then has no caller. Without this
@@ -682,18 +660,16 @@ impl SignalWithStartRequest {
             execution_timeout_secs: None,
             id_reuse_policy: None,
             idempotency_key,
-            // Webhook-delegated signal-with-start records `webhook` provenance
-            // on a fresh run (#740/#344).
+            // Webhook-delegated signal-with-start records `webhook` provenance on a fresh run.
             engine_derived_idempotency_key: false,
             start_source_override: Some(autumn_harvest::StartSource::Webhook),
-            // Unchanged for webhooks: the core's default (the idempotency key,
-            // i.e. the verified delivery id) is already the right reference.
+            // For webhooks the core's default (the idempotency key, i.e. the verified delivery id)
+            // is already the right reference.
             start_source_ref_override: None,
         }
     }
 
-    /// Request built by a broker connector's `SignalsWithStart` binding
-    /// (issue #944).
+    /// Request built by a broker connector's `SignalsWithStart` binding.
     ///
     /// The `idempotency_key` is the connector's derived key. The binding and
     /// signal name namespace it, as the webhook receiver namespaces
@@ -723,8 +699,7 @@ impl SignalWithStartRequest {
             execution_timeout_secs: None,
             id_reuse_policy: None,
             idempotency_key,
-            // Broker-delegated signal-with-start records `broker` provenance on
-            // a fresh run (#740/#944).
+            // Broker-delegated signal-with-start records `broker` provenance on a fresh run.
             engine_derived_idempotency_key: true,
             start_source_override: Some(autumn_harvest::StartSource::Broker),
             // ...and the rendered coordinates, so the documented provenance
@@ -759,7 +734,7 @@ impl SignalWithStartResponse {
     }
 }
 
-/// Request body for `POST /workflows/{workflow_name}/update-with-start` (issue #479).
+/// Request body for `POST /workflows/{workflow_name}/update-with-start`.
 #[derive(Debug, Deserialize)]
 pub(super) struct UpdateWithStartRequest {
     pub(super) workflow_id: String,
@@ -846,7 +821,7 @@ pub struct CancelWorkflowRequest {
 }
 
 impl CancelWorkflowRequest {
-    /// A cancel request with `reason`, for the MCP Tasks route (issue #2005).
+    /// A cancel request with `reason`, for the MCP Tasks route.
     #[cfg_attr(not(feature = "mcp"), allow(dead_code))]
     pub(crate) fn with_reason(reason: impl Into<String>) -> Self {
         Self {
@@ -860,7 +835,7 @@ pub(super) struct TerminateWorkflowRequest {
     pub(super) reason: Option<String>,
 }
 
-/// Optional body for `POST /workflows/{id}/rerun` (issue #777).
+/// Optional body for `POST /workflows/{id}/rerun`.
 ///
 /// `input` is a serde TRI-STATE (`Option<Option<Value>>` via
 /// [`deserialize_tristate`]). A plain `Option<Value>` cannot express the three
@@ -894,8 +869,7 @@ pub(super) struct PauseWorkflowRequest {
     pub(super) reason: Option<String>,
 }
 
-/// Optional body for `POST /workflows/{id}/activities/{activity_exec_id}/fail-now`
-/// (issue #765).
+/// Optional body for `POST /workflows/{id}/activities/{activity_exec_id}/fail-now`.
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct FailActivityNowRequest {
     #[serde(default)]
@@ -904,9 +878,8 @@ pub(super) struct FailActivityNowRequest {
 
 /// Request body for `PATCH /dags/{dag_name}`.
 ///
-/// `paused` pauses or resumes the DAG schedule. The other fields set an
-/// operator override (issue #2385). An override wins over the code value
-/// and survives a restart.
+/// `paused` pauses or resumes the DAG schedule. The other fields set an operator override. An
+/// override wins over the code value and survives a restart.
 ///
 /// Each override field is tri-state. An absent field keeps the stored
 /// override. A JSON `null` returns the field to its code value. A value
@@ -945,7 +918,7 @@ pub(super) struct DagPatchRequest {
 }
 
 impl DagPatchRequest {
-    /// The override patch that this request carries (issue #2385).
+    /// The override patch that this request carries.
     ///
     /// # Errors
     ///

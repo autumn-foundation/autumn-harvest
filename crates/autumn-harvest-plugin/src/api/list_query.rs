@@ -31,11 +31,9 @@ use std::collections::BTreeMap;
 ///
 /// `load_workflows`, `load_stalled_workflows` and the WHERE-clause threshold
 /// check in `load_history_bloat_workflows` share it. So all three apply one
-/// bounded predicate. They used to hold three hand-copied instances of an
-/// unbounded one: `(SELECT COUNT(*) FROM harvest_events WHERE workflow_exec_id
-/// = id) >= min_events`.
+/// bounded predicate.
 ///
-/// # Why `COUNT(*)` was the wrong tool
+/// # Why not `(SELECT COUNT(*) FROM harvest_events ...) >= min_events`
 ///
 /// A workflow this filter is meant to *find* has an unusually large recorded
 /// history. That is exactly the case where `COUNT(*)` is most expensive.
@@ -58,7 +56,7 @@ use std::collections::BTreeMap;
 /// has no early exit. So every one of the 448,175 matching rows still has to
 /// be visited to confirm the threshold.
 ///
-/// # The fix
+/// # The bounded form
 ///
 /// `EXISTS (SELECT 1 FROM harvest_events WHERE workflow_exec_id = id ORDER BY
 /// event_id OFFSET min_events - 1 LIMIT 1)` is the replacement. It is
@@ -90,7 +88,7 @@ use std::collections::BTreeMap;
 ///
 /// `min_events == 0` and `min_events == None` both leave `query` unfiltered. A
 /// zero threshold is always true for a non-negative count. `None` means the
-/// filter was not requested. That matches the old `COUNT(*)` form exactly.
+/// filter was not requested. That matches the `COUNT(*)` form exactly.
 /// `min_events == 0` is handled explicitly rather than emitting `OFFSET -1`,
 /// which Postgres rejects.
 pub(super) fn apply_min_history_events_filter(
@@ -119,23 +117,19 @@ pub(super) fn apply_min_history_events_filter(
     )
 }
 
-/// Apply the legacy `search_attr` containment predicates, the typed
-/// `search_attr_filter` comparison/set predicates (issue #506) and the
-/// `filter` expressions (issue #1982) to a boxed
-/// `harvest_workflow_executions` query. `visibility_query::SqlFilter` holds
-/// the SQL for all three.
+/// Apply the legacy `search_attr` containment predicates, the typed `search_attr_filter`
+/// comparison/set predicates and the `filter` expressions to a boxed `harvest_workflow_executions`
+/// query. `visibility_query::SqlFilter` holds the SQL for all three.
 ///
-/// All three list loaders share this helper, so each list path filters the
-/// same way. Before issue #506, the `no_progress_minutes` (stalled) path
-/// ignored every search-attribute filter.
+/// All three list loaders share this helper, so each list path filters the same way. That includes
+/// the `no_progress_minutes` (stalled) path.
 ///
-/// Every fragment stays on an index path. `@>` (containment) and `?` (key
-/// existence) both hit the existing `idx_harvest_we_search` GIN index.
-/// Comparison ops narrow on `?`, then recheck a `::numeric` cast. The key is
-/// always a *bound* `Text` param (never interpolated), so dynamic keys are
-/// injection-safe; the `Cmp` operator literal comes from the fixed `CmpOp` enum.
-/// Columns are qualified with `harvest_workflow_executions.` so the fragments
-/// are unambiguous inside the stalled loader's correlated-subquery context.
+/// Every fragment stays on an index path. `@>` (containment) and `?` (key existence) both hit the
+/// existing `idx_harvest_we_search` GIN index. Comparison ops narrow on `?`, then recheck a
+/// `::numeric` cast. The key is always a *bound* `Text` param (never interpolated), so dynamic keys
+/// are injection-safe; the `Cmp` operator literal comes from the fixed `CmpOp` enum. Columns are
+/// qualified with `harvest_workflow_executions.` so the fragments are unambiguous inside the
+/// stalled loader's correlated-subquery context.
 pub(super) fn apply_search_attr_filters<'a>(
     mut query: harvest_workflow_executions::BoxedQuery<'a, diesel::pg::Pg>,
     legacy: &[Value],
@@ -152,16 +146,14 @@ pub(super) fn apply_search_attr_filters<'a>(
     for predicate in predicates {
         query = query.filter(SqlFilter::from_attr(predicate));
     }
-    // The `filter` grammar (issue #1982). Its attribute leaves compile to the
-    // same SQL as the predicates above.
+    // The `filter` grammar. Its attribute leaves compile to the same SQL as the predicates above.
     for expr in exprs {
         query = query.filter(SqlFilter::from_expr(expr));
     }
     query
 }
 
-/// Whether the default `GET /workflows` list should hide synthetic liveness
-/// canary runs (issue #796, AC8).
+/// Whether the default `GET /workflows` list should hide synthetic liveness canary runs.
 ///
 /// Canary rows are excluded by default. A caller that explicitly filters to a
 /// canary `workflow_name` opts back in and sees them. Such a name is one that
@@ -170,8 +162,7 @@ pub(super) fn exclude_canary_from_list(workflow_name: Option<&str>) -> bool {
     !workflow_name.is_some_and(autumn_harvest::canary::is_canary_workflow)
 }
 
-/// Apply the synthetic liveness canary list exclusion to a workflow-list query
-/// (issue #796, AC8).
+/// Apply the synthetic liveness canary list exclusion to a workflow-list query.
 ///
 /// When [`exclude_canary_from_list`] is true, filters out rows whose
 /// `workflow_name` starts with the reserved canary prefix, so canary runs never
@@ -181,8 +172,8 @@ pub(super) fn exclude_canary_from_list(workflow_name: Option<&str>) -> bool {
 /// correlated-subquery context. The prefix is always a *bound* `Text` param,
 /// never interpolated.
 ///
-/// A `filter` expression that names a canary workflow with `=` or `IN` also
-/// opts back in (issue #1982). Only the canary names that it names pass.
+/// A `filter` expression that names a canary workflow with `=` or `IN` also opts back in. Only the
+/// canary names that it names pass.
 pub(super) fn apply_canary_list_exclusion<'a>(
     query: harvest_workflow_executions::BoxedQuery<'a, diesel::pg::Pg>,
     filters: &WorkflowFilters,
@@ -224,8 +215,8 @@ pub async fn load_workflows(
         .map_err(database_error)
 }
 
-/// Runs `EXPLAIN` on the default `GET /workflows` query for `raw_query`
-/// (issue #1982). Returns one line of the plan for each row.
+/// Runs `EXPLAIN` on the default `GET /workflows` query for `raw_query`. Returns one line of the
+/// plan for each row.
 ///
 /// A test hook. It parses the query string the same way as the route, and it
 /// explains the same SQL that `load_workflows` runs.
@@ -292,7 +283,7 @@ fn workflow_list_query(
 
     let mut query = harvest_workflow_executions::table.into_boxed();
 
-    // Apply sort direction (issue #498).
+    // Apply sort direction.
     query = match filters.order {
         WorkflowSortOrder::Desc => query
             .order(harvest_workflow_executions::created_at.desc())
@@ -303,8 +294,8 @@ fn workflow_list_query(
     };
     query = query.limit(fetch_limit);
 
-    // Keyset predicate for cursor-based pagination (issue #498).
-    // Uses explicit OR form so it composes cleanly with the boxed query builder.
+    // Keyset predicate for cursor-based pagination. Uses explicit OR form so it composes cleanly
+    // with the boxed query builder.
     if let Some(cursor) = &filters.cursor {
         let ts = cursor.created_at;
         let id = cursor.exec_id;
@@ -331,34 +322,28 @@ fn workflow_list_query(
     }
 
     if filters.states.is_empty() {
-        // Issue #964: a completed migration leaves TWO rows with the same `id`
-        // and the same copied `created_at`. One is `MIGRATED` on the source; the
-        // other is the live `RUNNING` copy on the target. This listing fans out
-        // across every shard. Returning both would show one logical execution
-        // twice. Worse, the keyset cursor derives from `(created_at, id)`, which
-        // is byte-identical for the two copies. A page boundary between them
-        // makes the strict next-page predicate skip the other one permanently.
-        // That can leave only the stale `MIGRATED` state visible.
+        // A completed migration leaves TWO rows with the same `id` and the same copied
+        // `created_at`. One is `MIGRATED` on the source; the other is the live `RUNNING` copy on
+        // the target. This listing fans out across every shard. Returning both would show one
+        // logical execution twice. Worse, the keyset cursor derives from `(created_at, id)`, which
+        // is byte-identical for the two copies. A page boundary between them makes the strict
+        // next-page predicate skip the other one permanently. That can leave only the stale
+        // `MIGRATED` state visible.
         //
-        // The sealed source is a forwarding tombstone, not a workflow, so the
-        // DEFAULT listing collapses residences to the live row by excluding it.
-        // An explicit `state=MIGRATED` filter still returns it. That keeps the
-        // diagnostic view an operator needs mid-decommission. That branch cannot
-        // double-count, because it excludes the live copy by the same predicate.
+        // The sealed source is a forwarding tombstone, not a workflow, so the DEFAULT listing
+        // collapses residences to the live row by excluding it. An explicit `state=MIGRATED` filter
+        // still returns it. That keeps the diagnostic view an operator needs mid-decommission. That
+        // branch cannot double-count, because it excludes the live copy by the same predicate.
         //
-        // `MIGRATING` has the identical hazard during the staging window
-        // (issue #1317). The source still holds the live `RUNNING`/`PAUSED`
-        // row, while the target holds a staged `MIGRATING` copy with the
-        // same `id` and `created_at`. It is NOT excluded here, unlike
-        // `MIGRATED` (review). If the process crashes between
-        // `commit_cutover` and `activate_target`, the source is already
-        // `MIGRATED` and excluded, leaving the `MIGRATING` target as the
-        // SOLE copy. Excluding it too would make the execution invisible
-        // for as long as that repairable window lasts. The staging-window
-        // duplicate this would otherwise double-count is instead collapsed
-        // post-merge, in `build_workflow_fanout_page`. It can tell a real
-        // duplicate (a live counterpart is also in the page) from an
-        // orphaned sole copy (it is not).
+        // `MIGRATING` has the identical hazard during the staging window. The source still holds
+        // the live `RUNNING`/`PAUSED` row, while the target holds a staged `MIGRATING` copy with
+        // the same `id` and `created_at`. It is NOT excluded here, unlike `MIGRATED`. If the
+        // process crashes between `commit_cutover` and `activate_target`, the source is already
+        // `MIGRATED` and excluded, leaving the `MIGRATING` target as the SOLE copy. Excluding it
+        // too would make the execution invisible for as long as that repairable window lasts. The
+        // staging-window duplicate this would otherwise double-count is instead collapsed
+        // post-merge, in `build_workflow_fanout_page`. It can tell a real duplicate (a live
+        // counterpart is also in the page) from an orphaned sole copy (it is not).
         query = query.filter(harvest_workflow_executions::state.ne("MIGRATED"));
     } else {
         query = query.filter(harvest_workflow_executions::state.eq_any(filters.states.clone()));
@@ -366,8 +351,8 @@ fn workflow_list_query(
     if let Some(name) = &filters.workflow_name {
         query = query.filter(harvest_workflow_executions::workflow_name.eq(name.clone()));
     }
-    // Issue #796 (AC8): hide synthetic liveness canary runs from the default
-    // list unless the caller explicitly filters to a canary workflow name.
+    // Hide synthetic liveness canary runs from the default list unless the caller explicitly
+    // filters to a canary workflow name.
     query = apply_canary_list_exclusion(query, filters);
     if let Some(after) = filters.started_after {
         query = query.filter(harvest_workflow_executions::started_at.ge(after.to_diesel()));
@@ -388,9 +373,8 @@ fn workflow_list_query(
     if let Some(severity) = &filters.severity {
         query = query.filter(harvest_workflow_executions::severity.eq(severity.clone()));
     }
-    // Legacy `search_attr` containment + typed `search_attr_filter` predicates
-    // (issue #506). Centralized so the stalled-workflow loader applies the exact
-    // same filtering — see `apply_search_attr_filters`.
+    // Legacy `search_attr` containment + typed `search_attr_filter` predicates. Centralized so the
+    // stalled-workflow loader applies the exact same filtering — see `apply_search_attr_filters`.
     query = apply_search_attr_filters(
         query,
         &filters.search_attrs,
@@ -405,17 +389,16 @@ fn workflow_list_query(
         query = query.filter(harvest_workflow_executions_ext::sla_breached.eq(true));
     }
     if filters.nd_blocked {
-        // Only RUNNING rows: operator cancel/terminate escape hatches
-        // intentionally leave the marker in place, and a closed run is no
-        // longer "blocked" (issue #603).
+        // Only RUNNING rows: operator cancel/terminate escape hatches intentionally leave the
+        // marker in place, and a closed run is no longer "blocked".
         query = query
             .filter(harvest_workflow_executions::nd_blocked_at.is_not_null())
             .filter(harvest_workflow_executions::state.eq("RUNNING"));
     }
     if filters.legal_hold {
-        // Active-hold predicate (issue #747, mirrors `legal_hold_active`):
-        // set_at IS NOT NULL AND (until IS NULL OR until > now). Plain column
-        // predicates, cross-shard safe. Composes (AND) with all other filters.
+        // Active-hold predicate (mirrors `legal_hold_active`): set_at IS NOT NULL AND (until IS
+        // NULL OR until > now). Plain column predicates, cross-shard safe. Composes (AND) with all
+        // other filters.
         let now = jiff::Timestamp::now();
         query = query
             .filter(harvest_workflow_executions_ext::legal_hold_set_at.is_not_null())
@@ -426,11 +409,10 @@ fn workflow_list_query(
             );
     }
     if let Some(src) = &filters.start_source {
-        // Issue #740: provenance filter. "unknown" matches NULL / pre-upgrade
-        // rows *or* a literal "unknown". A workflow-level retry of a pre-upgrade
-        // NULL predecessor round-trips through from_str→Unknown→as_str()="unknown"
-        // and could store the literal string. Any other value is an exact column
-        // match. Plain column predicate, cross-shard safe.
+        // Provenance filter. "unknown" matches NULL / pre-upgrade rows *or* a literal "unknown". A
+        // workflow-level retry of a pre-upgrade NULL predecessor round-trips through
+        // from_str→Unknown→as_str()="unknown" and could store the literal string. Any other value
+        // is an exact column match. Plain column predicate, cross-shard safe.
         if src == "unknown" {
             query = query.filter(
                 harvest_workflow_executions::start_source
@@ -442,39 +424,33 @@ fn workflow_list_query(
         }
     }
     // Correlated existence check bounded to `min_events` rows (see
-    // `apply_min_history_events_filter`) rather than an unbounded
-    // `COUNT(*)`. No schema migration is required — it reads from the
-    // existing `harvest_events` table via the existing composite index.
+    // `apply_min_history_events_filter`) rather than an unbounded `COUNT(*)`. It reads the existing
+    // composite index of `harvest_events`.
     apply_min_history_events_filter(query, filters.min_history_events)
 }
 
-// ── Issue #756: partial-availability for cross-shard fan-out reads ───────────
+// ── Partial-availability for cross-shard fan-out reads ───────────
 //
-// A single unreachable shard used to `?`-propagate into a whole-request `500`
-// on every cross-shard *read* endpoint (`GET /workflows`, `/workers`,
-// `/admin/schedules`, `/dead-letters`, …). These helpers make those fan-outs
-// collect-and-continue. A reachable shard's rows still flow, and an unreachable
-// shard is named in `unavailable_shards`. The endpoint returns `200 OK` with
-// the union plus a `status` verdict rather than failing wholesale. Writes keep
-// strict `?` semantics.
+// These helpers make every cross-shard *read* endpoint (`GET /workflows`, `/workers`,
+// `/admin/schedules`, `/dead-letters`, …) collect-and-continue. A reachable shard's rows still
+// flow, and an unreachable shard is named in `unavailable_shards`. The endpoint returns `200 OK`
+// with the union plus a `status` verdict rather than a whole-request `500`. Writes keep strict `?`
+// semantics.
 
 /// Resolve each expected shard to its EXACT pool (no default fallback).
 ///
-/// [`shard_fanout::expected_shards`] deliberately surfaces a shard the router
-/// advertises even when this process has no pool for it yet (mid a shard-add
-/// rollout). That shard resolves to `None` here, so the caller folds it into
-/// `unavailable_shards`. Resolving through [`ShardedDbPool::pool_for`] instead
-/// would be a bug. Its default-shard fallback would silently query the DEFAULT
-/// shard's DB in the poolless shard's place. That duplicates default-shard rows
-/// and lets `status` read `complete` though that shard was never inspected
-/// (issue #756 review). This mirrors the exact-resolution
-/// `pools.get(&shard_id)` guard `resolve_workflow_by_business_id` already uses.
+/// [`shard_fanout::expected_shards`] deliberately surfaces a shard the router advertises even when
+/// this process has no pool for it yet (mid a shard-add rollout). That shard resolves to `None`
+/// here, so the caller folds it into `unavailable_shards`. Resolving through
+/// [`ShardedDbPool::pool_for`] instead would be a bug. Its default-shard fallback would silently
+/// query the DEFAULT shard's DB in the poolless shard's place. That duplicates default-shard rows
+/// and lets `status` read `complete` though that shard was never inspected. This mirrors the
+/// exact-resolution `pools.get(&shard_id)` guard `resolve_workflow_by_business_id` already uses.
 ///
-/// `pub(crate)` so the Vantage Workers-page pause loader resolves shards through
-/// this exact function rather than a second copy of the rule. Iterating only
-/// `pool.iter_shards()` there would give a router-known-but-poolless shard no
-/// future at all. It could then never be reported unreadable. That is the same
-/// presence-vs-coverage gap, reached from the UI side (issue #619).
+/// `pub(crate)` so the Vantage Workers-page pause loader resolves shards through this exact
+/// function rather than a second copy of the rule. Iterating only `pool.iter_shards()` there would
+/// give a router-known-but-poolless shard no future at all. It could then never be reported
+/// unreadable. That is the same presence-vs-coverage gap, reached from the UI side.
 pub fn resolve_expected_shard_pools<'a>(
     expected: &std::collections::BTreeSet<i32>,
     pools: &'a BTreeMap<i32, DbPool>,
@@ -503,13 +479,10 @@ where
     F: Fn(i32, PoolConn) -> Fut,
     Fut: std::future::Future<Output = Result<Vec<R>, String>>,
 {
-    // Total storage-layer unavailability is an honest 503, NOT "one shard
-    // down". It means no pool is installed at all: a misconfiguration or the
-    // boot window. Shards cannot even be enumerated then, so a bare `200 []`
-    // would silently mask a whole-storage outage. Trunk `?`-propagated the
-    // `storage_pool()` error here. This keeps that fail-closed behavior and
-    // makes it an explicit 503 (issue #756 review). Per-SHARD unreachability
-    // below still degrades to `200 partial`.
+    // Total storage-layer unavailability is an honest 503, NOT "one shard down". It means no pool
+    // is installed at all: a misconfiguration or the boot window. Shards cannot even be enumerated
+    // then, so a bare `200 []` would silently mask a whole-storage outage. So this fails closed
+    // with an explicit 503. Per-SHARD unreachability below still degrades to `200 partial`.
     if api_state.storage_pool().is_err() {
         return Err(AutumnError::service_unavailable_msg(
             "harvest storage pool is not configured".to_string(),
@@ -557,21 +530,17 @@ where
     Ok(observations)
 }
 
-/// Serialize a list-style cross-shard fan-out result (issue #756).
+/// Serialize a list-style cross-shard fan-out result.
 ///
-/// On the happy path (`status == Complete`, every expected shard inspected),
-/// the **bare array** is returned unchanged. So existing clients and the legacy
-/// response contract are byte-for-byte preserved (AC3). Otherwise a degraded
-/// envelope is returned, still `200 OK` (AC1/AC2):
-/// `{ <items_key>: [...], "status": "...", "unavailable_shards": [...] }`.
-/// The machine-readable partiality indicator appears on every degraded response.
-/// AC2 specifies exactly that: "*every degraded* response carries [the indicator]".
+/// On the happy path (`status == Complete`, every expected shard inspected), the **bare array** is
+/// returned, the base response contract. Otherwise a degraded envelope is returned, still `200 OK`:
+/// `{ <items_key>: [...], "status": "...", "unavailable_shards": [...] }`. So every degraded
+/// response carries the machine-readable partiality indicator.
 ///
-/// Keying on `status != Complete` (not `unavailable_shards.is_empty()`) is
-/// deliberate and load-bearing. An `Unavailable` verdict can carry an *empty*
-/// `unavailable_shards` list, for example when no expected shard could be
-/// resolved. It must still surface as an envelope, not a silently-empty bare
-/// `[]` (issue #756 review).
+/// Keying on `status != Complete` (not `unavailable_shards.is_empty()`) is deliberate and
+/// load-bearing. An `Unavailable` verdict can carry an *empty* `unavailable_shards` list, for
+/// example when no expected shard could be resolved. It must still surface as an envelope, not a
+/// silently-empty bare `[]`.
 pub(super) fn fanout_list_json<T: serde::Serialize>(
     items_key: &'static str,
     rows: Vec<T>,
@@ -597,20 +566,19 @@ pub(super) fn fanout_list_json<T: serde::Serialize>(
     }
 }
 
-/// Load workflows from all shards with keyset pagination support (issue #498).
+/// Load workflows from all shards with keyset pagination support.
 ///
-/// Each shard is queried for `limit+1` rows beyond the cursor (the extra row is
-/// the overflow probe).  After the k-way merge, if the total exceeds `limit` a
-/// `next_cursor` is derived from the last kept row and the extra row is dropped.
-/// The full execution set is therefore reachable across successive pages.
+/// Each shard is queried for `limit+1` rows beyond the cursor (the extra row is the overflow
+/// probe). After the k-way merge, if the total exceeds `limit` a `next_cursor` is derived from the
+/// last kept row and the extra row is dropped. The full execution set is therefore reachable across
+/// successive pages.
 ///
-/// Cross-shard contract: with N shards, up to `N * (limit+1)` rows are read per
-/// page but at most `limit` rows are returned.
+/// Cross-shard contract: with N shards, up to `N * (limit+1)` rows are read per page but at most
+/// `limit` rows are returned.
 ///
-/// Partial availability (issue #756): a single unreachable shard no longer
-/// fails the whole request. Its `unavailable_shards` entry rides on the
-/// returned [`WorkflowFanoutPage`], and reachable shards' rows still merge and
-/// paginate normally.
+/// Partial availability: a single unreachable shard does not fail the whole request. Its
+/// `unavailable_shards` entry rides on the returned [`WorkflowFanoutPage`], and reachable shards'
+/// rows still merge and paginate normally.
 pub async fn load_workflows_from_shards(
     api_state: &HarvestApiState,
     filters: &WorkflowFilters,
@@ -638,8 +606,7 @@ pub async fn load_workflows_from_shards(
     ))
 }
 
-/// A merged, paginated page of workflows plus a cross-shard completeness
-/// verdict (issue #756).
+/// A merged, paginated page of workflows plus a cross-shard completeness verdict.
 pub struct WorkflowFanoutPage {
     /// Merged, sorted, truncated executions.
     pub(crate) executions: Vec<WorkflowExecution>,
@@ -651,8 +618,7 @@ pub struct WorkflowFanoutPage {
     pub(crate) unavailable_shards: Vec<UnavailableShard>,
 }
 
-/// Collapse a staging-window migration's source/target pair to the live row
-/// (issue #1317 review).
+/// Collapse a staging-window migration's source/target pair to the live row.
 ///
 /// `load_workflows`'s default-listing predicate excludes `MIGRATED` but not
 /// `MIGRATING`. A mid-migration execution can therefore appear twice in
@@ -675,11 +641,9 @@ fn dedupe_staging_migration_pairs(rows: Vec<WorkflowExecution>) -> Vec<WorkflowE
 
 /// Merge, sort, and paginate per-shard workflow observations (pure, no DB).
 ///
-/// Ordering, keyset cursor and truncation apply over the union of
-/// **reachable** shards' rows. That is identical to the pre-#756 behavior when
-/// every shard is reachable. A folded [`FanoutStatus`]/`unavailable_shards`
-/// lets the caller answer `200 partial` instead of `500` on an unreachable
-/// shard.
+/// Ordering, keyset cursor and truncation apply over the union of **reachable** shards' rows. A
+/// folded [`FanoutStatus`]/`unavailable_shards` lets the caller answer `200 partial` instead of
+/// `500` on an unreachable shard.
 pub fn build_workflow_fanout_page(
     observations: Vec<ShardObservation<WorkflowExecution>>,
     order: WorkflowSortOrder,

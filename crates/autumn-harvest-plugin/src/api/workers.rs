@@ -23,20 +23,14 @@ use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::Value;
 
-// ---------------------------------------------------------------------------
-// Worker fleet observability (issue #100)
-// ---------------------------------------------------------------------------
-
 /// Deduplicate worker rows across shards, keeping the freshest snapshot per `worker_id`.
 ///
-/// A multi-shard worker has a row in each assigned shard's `harvest_workers`
-/// table, with its own heartbeat. So the same `worker_id` appears once per
-/// shard, with possibly different health. The first-seen row could let a stale
-/// copy on a lower shard mask a healthy heartbeat on a higher one. The
-/// per-shard filter matches the advertised `shard_assignments` JSON, not the
-/// source shard. So it could even return a non-source copy for `?shard_id=`
-/// queries (issue #522). The freshest row has the latest `last_heartbeat_at`
-/// and shows the true liveness.
+/// A multi-shard worker has a row in each assigned shard's `harvest_workers` table, with its own
+/// heartbeat. So the same `worker_id` appears once per shard, with possibly different health. The
+/// first-seen row could let a stale copy on a lower shard mask a healthy heartbeat on a higher one.
+/// The per-shard filter matches the advertised `shard_assignments` JSON, not the source shard. So
+/// it could even return a non-source copy for `?shard_id=` queries. The freshest row has the latest
+/// `last_heartbeat_at` and shows the true liveness.
 pub fn dedup_workers_by_freshest(rows: Vec<WorkerRow>) -> Vec<WorkerRow> {
     dedup_worker_sources_by_freshest(rows.into_iter().map(|row| (0, row)).collect())
         .into_iter()
@@ -44,15 +38,13 @@ pub fn dedup_workers_by_freshest(rows: Vec<WorkerRow>) -> Vec<WorkerRow> {
         .collect()
 }
 
-/// Deduplicate worker rows fanned out across shards, keeping the freshest
-/// snapshot per `worker_id` **and** the shard id that snapshot was read from.
+/// Deduplicate worker rows fanned out across shards, keeping the freshest snapshot per `worker_id`
+/// **and** the shard id that snapshot was read from.
 ///
-/// [`dedup_workers_by_freshest`] discards the source shard. Its callers do
-/// not need it. Fleet health's `by_shard` tally does. An empty-array
-/// (auto/legacy) `shard_assignments` row covers whatever shard it was read
-/// from (issue #1150). Dedup collapses a multi-shard fan-out to one row per
-/// worker, so that row must still say which shard it came from (issue
-/// #1208).
+/// [`dedup_workers_by_freshest`] discards the source shard. Its callers do not need it. Fleet
+/// health's `by_shard` tally does. An empty-array (auto/legacy) `shard_assignments` row covers
+/// whatever shard it was read from. Dedup collapses a multi-shard fan-out to one row per worker, so
+/// that row must still say which shard it came from.
 pub fn dedup_worker_sources_by_freshest(rows: Vec<(i32, WorkerRow)>) -> Vec<(i32, WorkerRow)> {
     let mut by_id: std::collections::HashMap<String, (i32, WorkerRow)> =
         std::collections::HashMap::new();
@@ -71,11 +63,10 @@ pub fn dedup_worker_sources_by_freshest(rows: Vec<(i32, WorkerRow)>) -> Vec<(i32
 
 /// Tally worker counts per shard from a deduped, source-tagged worker list.
 ///
-/// An empty `shard_assignments` array covers whatever shard the row was read
-/// from, so it is attributed to `source_shard_id`. A non-empty array is the
-/// worker's own explicit claim. It is attributed to every shard it names,
-/// regardless of source — unchanged since before issue #1208. A malformed
-/// (non-array) value is corrupt, not legacy, and is attributed to nothing.
+/// An empty `shard_assignments` array covers whatever shard the row was read from, so it is
+/// attributed to `source_shard_id`. A non-empty array is the worker's own explicit claim. It is
+/// attributed to every shard it names, regardless of source. A malformed (non-array) value is
+/// corrupt, not legacy, and is attributed to nothing.
 pub(super) fn tally_by_shard(rows: &[(i32, WorkerRow)]) -> std::collections::HashMap<i32, usize> {
     let mut by_shard: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
     for (source_shard_id, row) in rows {
@@ -103,18 +94,15 @@ pub(super) async fn list_workers_handler(
     let filters = parse_worker_filters_api(&pairs)?;
     let stale_threshold = api_state.worker_stale_threshold();
 
-    // The per-shard load drops the snapshot filters (status, health, build_id,
-    // deployment_name) and applies them after dedup (issue #522). The shard
-    // rows of one worker can disagree on status or health. A per-shard filter
-    // could keep a stale Active copy and drop the freshest Draining row. That
-    // returns the obsolete snapshot. The queue filter stays here, because it
-    // reads the advertised JSON, which is the same on every row. `shard_id` is
-    // dropped here and reapplied later, source-aware (issue #1213). It is NOT
-    // shard-invariant. An empty-array (auto/legacy) row covers whatever shard
-    // it was read from. The fan-out reads such rows from every other shard too,
-    // so a check against the requested shard would match falsely. The
-    // per-shard limit is i64::MAX, so `list_workers` truncates nothing before
-    // the global sort and truncate below.
+    // The per-shard load drops the snapshot filters (status, health, build_id, deployment_name) and
+    // applies them after dedup. The shard rows of one worker can disagree on status or health. A
+    // per-shard filter could keep a stale Active copy and drop the freshest Draining row. That
+    // returns the obsolete snapshot. The queue filter stays here, because it reads the advertised
+    // JSON, which is the same on every row. `shard_id` is dropped here and reapplied later,
+    // source-aware. It is NOT shard-invariant. An empty-array (auto/legacy) row covers whatever
+    // shard it was read from. The fan-out reads such rows from every other shard too, so a check
+    // against the requested shard would match falsely. The per-shard limit is i64::MAX, so
+    // `list_workers` truncates nothing before the global sort and truncate below.
     let requested_shard_id = filters.shard_id;
     let per_shard_filters = WorkerFilters {
         limit: i64::MAX,
@@ -125,18 +113,17 @@ pub(super) async fn list_workers_handler(
         shard_id: None,
         ..filters.clone()
     };
-    // Issue #756: collect-and-continue so an unreachable shard degrades to a
-    // `200 partial` naming `unavailable_shards` rather than a `500`.
+    // Collect-and-continue so an unreachable shard degrades to a `200 partial` naming
+    // `unavailable_shards` rather than a `500`.
     let observations = observe_shards(&api_state, |source_shard_id, mut conn| {
         let per_shard_filters = per_shard_filters.clone();
         async move {
             let mut rows = list_workers(&mut conn, &per_shard_filters, stale_threshold)
                 .await
                 .map_err(|e| e.to_string())?;
-            // Issue #1213: evaluate shard coverage against the shard this row
-            // was actually read from. Do not evaluate it blindly against the
-            // caller's requested shard. See the source-aware predicate doc
-            // above.
+            // Evaluate shard coverage against the shard this row was actually read from. Do not
+            // evaluate it blindly against the caller's requested shard. See the source-aware
+            // predicate doc above.
             if let Some(requested) = requested_shard_id {
                 rows.retain(|r| {
                     autumn_harvest::workers::shard_assignments_cover_from_source(
@@ -222,8 +209,8 @@ pub(super) async fn list_workers_handler(
     // real limit globally.
     results.sort_by(|a, b| a.worker.worker_id.cmp(&b.worker.worker_id));
     results.truncate(usize::try_from(filters.limit).unwrap_or(usize::MAX));
-    // Issue #756: bare array on the happy path (AC3); degraded envelope naming
-    // `unavailable_shards` when a shard was unreachable (AC1/AC2).
+    // Bare array on the happy path; degraded envelope naming `unavailable_shards` when a shard was
+    // unreachable.
     fanout_list_json("workers", results, status, &unavailable_shards)
 }
 
@@ -234,12 +221,10 @@ pub(super) async fn get_worker_handler(
     let stale_threshold = api_state.worker_stale_threshold();
     let pool = api_state.storage_pool().map_err(map_error)?;
 
-    // Fan out across all shards. A multi-shard worker has a row per shard, each
-    // with its own status, health and RUNNING task ids. Keep the freshest row
-    // (max last_heartbeat_at) and union active_task_ids over every shard. The
-    // detail view is then current and complete (issue #522). Skip an
-    // unavailable shard rather than return 500. The worker may live on a
-    // reachable shard.
+    // Fan out across all shards. A multi-shard worker has a row per shard, each with its own
+    // status, health and RUNNING task ids. Keep the freshest row (max last_heartbeat_at) and union
+    // active_task_ids over every shard. The detail view is then current and complete. Skip an
+    // unavailable shard rather than return 500. The worker may live on a reachable shard.
     let mut freshest: Option<WorkerRow> = None;
     let mut active_task_ids: Vec<uuid::Uuid> = Vec::new();
     for (_shard, shard_pool) in pool.iter_shards() {
@@ -275,10 +260,9 @@ pub(super) async fn get_worker_handler(
 
 /// `GET /workers/{worker_id}/pinned`
 ///
-/// Lists executions soft-pinned to the worker by sticky routing (issue #235).
-/// An execution appears while its `sticky_worker_id` points at this worker.
-/// That starts when the worker parks a follow-up task for it. It ends when the
-/// execution completes, or another worker reclaims it after lease expiry.
+/// Lists executions soft-pinned to the worker by sticky routing. An execution appears while its
+/// `sticky_worker_id` points at this worker. That starts when the worker parks a follow-up task for
+/// it. It ends when the execution completes, or another worker reclaims it after lease expiry.
 ///
 /// Returns an empty array (not 404) if the worker exists but has no pinned
 /// executions.
@@ -310,14 +294,13 @@ pub(super) async fn workers_health(
         ..WorkerFilters::default()
     };
 
-    // Collect worker rows from every shard, tagged with the source shard. Dedup
-    // by worker_id, so a multi-shard worker counts once in the
-    // healthy/stale/draining/by_shard totals. The source tag survives dedup
-    // (issue #1208). `by_shard` needs it to attribute an empty-array
-    // (auto/legacy) row to its real shard.
+    // Collect worker rows from every shard, tagged with the source shard. Dedup by worker_id, so a
+    // multi-shard worker counts once in the healthy/stale/draining/by_shard totals. The source tag
+    // survives dedup. `by_shard` needs it to attribute an empty-array (auto/legacy) row to its real
+    // shard.
     //
-    // Issue #756: an unreachable shard is named in `unavailable_shards`. The
-    // totals cover the reachable shards, and the check does not fail with `500`.
+    // An unreachable shard is named in `unavailable_shards`. The totals cover the reachable shards,
+    // and the check does not fail with `500`.
     let observations = observe_shards(&api_state, |source_shard_id, mut conn| {
         let per_shard_filters = per_shard_filters.clone();
         async move {
@@ -334,8 +317,8 @@ pub(super) async fn workers_health(
         unavailable_shards,
     } = collect_fanout_rows(observations);
 
-    // Keep the freshest snapshot per worker_id. A stale copy on one shard then
-    // never masks a healthy heartbeat on another (issue #522).
+    // Keep the freshest snapshot per worker_id. A stale copy on one shard then never masks a
+    // healthy heartbeat on another.
     let all_workers = dedup_worker_sources_by_freshest(all_workers);
 
     let mut combined = FleetHealth {
@@ -363,10 +346,9 @@ pub(super) async fn workers_health(
         }
     }
 
-    // Issue #756: `FleetHealth`'s existing fields (`healthy`/`stale`/…) stay at
-    // the top level (additive, no wrapping); `status` + `unavailable_shards` ride
-    // alongside. `FleetHealth` has none of those field names, so there is no
-    // collision. Empty/`complete` on the happy path.
+    // `FleetHealth`'s existing fields (`healthy`/`stale`/…) stay at the top level (additive, no
+    // wrapping); `status` + `unavailable_shards` ride alongside. `FleetHealth` has none of those
+    // field names, so there is no collision. Empty/`complete` on the happy path.
     let mut value =
         serde_json::to_value(&combined).map_err(|e| map_error(HarvestError::from(e)))?;
     if let Value::Object(map) = &mut value {
@@ -389,10 +371,6 @@ pub(super) fn parse_worker_filters_api(
 ) -> Result<WorkerFilters, AutumnError> {
     parse_worker_filters(pairs).map_err(AutumnError::bad_request_msg)
 }
-
-// ---------------------------------------------------------------------------
-// Remote drain controls (issue #170)
-// ---------------------------------------------------------------------------
 
 /// Request body for `POST /workers/{worker_id}/drain`.
 #[derive(Debug, Deserialize)]
@@ -448,7 +426,7 @@ pub(super) async fn request_drain_handler(
     let stale_threshold = api_state.worker_stale_threshold();
     let pool = api_state.storage_pool().map_err(map_error)?;
 
-    // Track whether the deadline is operator-supplied so we can avoid
+    // Track whether the deadline is operator-supplied, to avoid
     // shortening an existing window when re-draining without --deadline.
     let (deadline_at, deadline_is_explicit) = if let Some(raw) = &request.deadline_at {
         let dt = autumn_harvest::time::parse::rfc3339(raw).map_err(|_| {
@@ -491,12 +469,11 @@ pub(super) async fn request_drain_handler(
         earliest.or(deadline_at)
     };
 
-    // Fan the drain out to EVERY reachable shard with a row for this worker
-    // (issue #522). A multi-shard worker runs one heartbeat per shard, and any
-    // of them starts graceful shutdown when it sees `Draining`. If only the
-    // first row changed, a broken heartbeat to that shard could leave the worker
-    // polling while another shard's row stays `Active`. A connection failure on
-    // one shard is recorded as unavailable and does not abort the request (AC #8).
+    // Fan the drain out to EVERY reachable shard with a row for this worker. A multi-shard worker
+    // runs one heartbeat per shard, and any of them starts graceful shutdown when it sees
+    // `Draining`. If only the first row changed, a broken heartbeat to that shard could leave the
+    // worker polling while another shard's row stays `Active`. A connection failure on one shard is
+    // recorded as unavailable and does not abort the request.
     let mut unavailable_shards: Vec<i32> = Vec::new();
     let mut aggregate: Option<DrainResponse> = None;
     for (shard_id, shard_pool) in pool.iter_shards() {
@@ -621,14 +598,13 @@ pub(super) async fn drain_preview_handler(
     let stale_threshold = api_state.worker_stale_threshold();
     let pool = api_state.storage_pool().map_err(map_error)?;
 
-    // Load worker rows per shard WITHOUT snapshot-dependent filters, and dedup by
-    // freshest snapshot, exactly as /workers does. Otherwise a stale Active copy
-    // on one shard could be retained. The fresher Draining/Stopped row on another
-    // shard would then be filtered out before dedup (issue #522 review). The preview's own
-    // filters (default-Active status plus any requested status/health/build/
-    // deployment) and the limit are applied globally against the freshest row.
-    // `shard_id` is dropped here and reapplied source-aware below, exactly as
-    // `/workers` does (issue #1213) — see the comment in `list_workers_handler`.
+    // Load worker rows per shard WITHOUT snapshot-dependent filters, and dedup by freshest
+    // snapshot, exactly as /workers does. Otherwise a stale Active copy on one shard could be
+    // retained. The fresher Draining/Stopped row on another shard would then be filtered out before
+    // dedup. The preview's own filters (default-Active status plus any requested
+    // status/health/build/ deployment) and the limit are applied globally against the freshest row.
+    // `shard_id` is dropped here and reapplied source-aware below, exactly as `/workers` does — see
+    // the comment in `list_workers_handler`.
     let requested_shard_id = filters.shard_id;
     let per_shard_filters = WorkerFilters {
         limit: i64::MAX,

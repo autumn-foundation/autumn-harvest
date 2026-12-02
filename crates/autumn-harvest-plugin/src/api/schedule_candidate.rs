@@ -24,9 +24,9 @@ use axum::{Extension, Json};
 
 /// The body of `GET /admin/schedules/{id}/preview`.
 ///
-/// The Vantage preview drill-down (issue #951) renders the *same* projection
-/// the API returns, not a second implementation. That includes the #478/#543
-/// bounded-run truncation and the paused/exhausted zero-entry branches.
+/// The Vantage preview drill-down renders the *same* projection the API returns, not a second
+/// implementation. That includes the bounded-run truncation and the paused/exhausted zero-entry
+/// branches.
 ///
 /// Read-only: it loads the schedule row and (when a calendar is attached) that
 /// calendar's exclusions, and writes nothing.
@@ -47,11 +47,10 @@ pub async fn compute_schedule_preview(
 
 /// [`compute_schedule_preview`] for a caller that has already resolved the row.
 ///
-/// `load_schedule_by_id` stops at the first shard whose connection fails. A
-/// caller that resolved the row through the resilient
-/// [`resolve_schedule_with_shard`], such as the Vantage drill-downs (issue #951),
-/// must not look it up again by id. In a multi-shard deployment with an earlier
-/// shard down, that second lookup fails on a row the caller already holds.
+/// `load_schedule_by_id` stops at the first shard whose connection fails. A caller that resolved
+/// the row through the resilient [`resolve_schedule_with_shard`], such as the Vantage drill-downs,
+/// must not look it up again by id. In a multi-shard deployment with an earlier shard down, that
+/// second lookup fails on a row the caller already holds.
 ///
 /// # Errors
 ///
@@ -73,17 +72,15 @@ pub async fn compute_schedule_preview_for(
 
     // Paused schedules return zero entries with a paused reason summary.
     //
-    // Exhausted schedules (issue #478 / #543: `end_at` reached or run budget
-    // spent) never fire again. So the preview reports zero entries, not fire
-    // times the scheduler will never dispatch. A budget already at zero takes
-    // the same path, even before the row gets `exhausted_at`. The scheduler
-    // sets that eagerly, so this check is a cheap safeguard.
-    // `truncate_preview_entries_by_bounds` returns an empty list for `Some(0)`
-    // anyway. This check only skips the schedule parsing and calendar reads.
-    // `auto_paused_at` stops firing just as `is_paused` does. The due-list
-    // filters on `auto_paused_at IS NULL` (#360), so an auto-paused schedule
-    // does not fire although its `is_paused` is false. Fire times for it would
-    // tell an operator that a stopped schedule has upcoming firings.
+    // Exhausted schedules (`end_at` reached or run budget spent) never fire again. So the preview
+    // reports zero entries, not fire times the scheduler will never dispatch. A budget already at
+    // zero takes the same path, even before the row gets `exhausted_at`. The scheduler sets that
+    // eagerly, so this check is a cheap safeguard. `truncate_preview_entries_by_bounds` returns an
+    // empty list for `Some(0)` anyway. This check only skips the schedule parsing and calendar
+    // reads. `auto_paused_at` stops firing just as `is_paused` does. The due-list filters on
+    // `auto_paused_at IS NULL`, so an auto-paused schedule does not fire although its `is_paused`
+    // is false. Fire times for it would tell an operator that a stopped schedule has upcoming
+    // firings.
     if schedule.is_paused
         || schedule.auto_paused_at.is_some()
         || schedule.exhausted_at.is_some()
@@ -162,8 +159,8 @@ pub async fn compute_schedule_preview_for(
         })
         .collect();
 
-    // Truncate at `end_at` and the run budget (issue #543 / #478). The preview
-    // then never shows a fire time the scheduler would refuse to dispatch.
+    // Truncate at `end_at` and the run budget. The preview then never shows a fire time the
+    // scheduler would refuse to dispatch.
     let entries = truncate_preview_entries_by_bounds(entries, schedule.end_at, remaining_runs);
 
     Ok(SchedulePreview {
@@ -178,8 +175,8 @@ pub async fn compute_schedule_preview_for(
     })
 }
 
-/// `POST /admin/schedules/preview` — validate a candidate schedule config and return
-/// the next N firing instants without persisting anything (issue #348).
+/// `POST /admin/schedules/preview` — validate a candidate schedule config and return the next N
+/// firing instants without persisting anything.
 ///
 /// Returns `400 Bad Request` when the `schedule_expr` or `timezone` is invalid,
 /// so operators get an actionable parse error before committing the config.

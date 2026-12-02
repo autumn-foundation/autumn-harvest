@@ -45,11 +45,11 @@ pub(super) async fn list_dead_letters(
     maybe_session: Option<Extension<Session>>,
 ) -> Result<Json<Value>, AutumnError> {
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
-    // Read-path payload decoding (issue #608): the route is admin-gated, so
-    // an arriving request passes the same predicate the decoder re-checks.
+    // Read-path payload decoding: the route is admin-gated, so an arriving request passes the same
+    // predicate the decoder re-checks.
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
-    // Issue #756: partial availability — an unreachable shard degrades to a
-    // `200 partial` envelope naming `unavailable_shards` rather than a `500`.
+    // Partial availability — an unreachable shard degrades to a `200 partial` envelope naming
+    // `unavailable_shards` rather than a `500`.
     let FanoutRows {
         rows: mut dead_letters,
         status,
@@ -64,8 +64,7 @@ pub(super) async fn list_dead_letters(
             outcome = outcome.merged(decode_error_field(codecs, &mut dl.error));
         }
         // No live connection here: the per-shard DLQ loads are scoped inside
-        // `load_dead_letters_from_shards`, so the pool-acquiring branch is
-        // safe (PR #936 review).
+        // `load_dead_letters_from_shards`, so the pool-acquiring branch is safe.
         audit_decoded_read(
             &api_state,
             None,
@@ -100,9 +99,9 @@ pub(super) async fn list_dead_letters(
         for (shard, ids) in by_shard {
             use autumn_harvest::schema::harvest_workflow_executions::dsl as wf_dsl;
             let shard_pool = pool.pool_for(shard);
-            // Best-effort runbook enrichment (issue #756). A shard that becomes
-            // unreachable after the DLQ load must not `500` the whole request.
-            // Skip it. The dead-letter rows still return, without runbook links.
+            // Best-effort runbook enrichment. A shard that becomes unreachable after the DLQ load
+            // must not `500` the whole request. Skip it. The dead-letter rows still return, without
+            // runbook links.
             let Ok(mut conn) = acquire_conn(shard_pool).await else {
                 continue;
             };
@@ -139,18 +138,16 @@ pub(super) async fn list_dead_letters(
     fanout_list_json("dead_letters", responses, status, &unavailable_shards)
 }
 
-/// `GET /dead-letters/aggregate` — root-cause aggregation for DLQ triage
-/// (issue #385).
+/// `GET /dead-letters/aggregate` — root-cause aggregation for DLQ triage.
 ///
 /// Groups dead-letter rows by a named set of dimensions (`workflow_name`,
 /// `activity_name`, `queue_name`, `task_type`, `time_bucket`, `failure_signature`).
 /// Returns per-group counts and a few representative `dead_letter_id`s. Fans out
 /// across shards and merges the partials.
 ///
-/// Partial availability (issue #756): an unreachable shard does not turn the
-/// request into a `500`. The merge runs over the partials of reachable shards.
-/// The response carries additive `status` and `unavailable_shards` fields
-/// (empty and `complete` on the happy path).
+/// Partial availability: an unreachable shard does not turn the request into a `500`. The merge
+/// runs over the partials of reachable shards. The response carries additive `status` and
+/// `unavailable_shards` fields (empty and `complete` on the happy path).
 pub(super) async fn aggregate_dead_letters(
     Extension(api_state): Extension<HarvestApiState>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
@@ -349,15 +346,15 @@ struct BulkDlqApiBody {
 
 /// The replay-only fields of a `POST /dead-letters/replay` JSON body.
 ///
-/// Discard shares [`BulkDlqApiBody`] and has no use for `spread_secs`
-/// (issue #1832). So the replay route reads this second view of its body.
+/// Discard shares [`BulkDlqApiBody`] and has no use for `spread_secs`. So the replay route reads
+/// this second view of its body.
 #[derive(Debug, Deserialize)]
 struct ReplayOnlyApiBody {
     #[serde(default)]
     spread_secs: Option<u64>,
 }
 
-/// Read `spread_secs` from a bulk-replay JSON body (issue #1832).
+/// Read `spread_secs` from a bulk-replay JSON body.
 fn replay_spread_secs(body: &[u8]) -> Result<Option<u64>, AutumnError> {
     serde_json::from_slice::<ReplayOnlyApiBody>(body)
         .map(|replay| replay.spread_secs)
@@ -415,7 +412,7 @@ impl BulkDlqApiBody {
     }
 }
 
-/// Normalize a compute-on-read cause filter value (issue #613).
+/// Normalize a compute-on-read cause filter value.
 ///
 /// An absent value stays absent. A present value is trimmed. An empty trimmed
 /// value gets `400` and is never silently downgraded to "no filter". "No
@@ -436,16 +433,14 @@ fn normalize_cause_filter(value: Option<String>) -> Result<Option<String>, Autum
     )
 }
 
-/// Validate a bulk-DLQ `min_attempts` filter (issue #613).
+/// Validate a bulk-DLQ `min_attempts` filter.
 ///
-/// The aggregate read parser (`DlqAggregateParams::from_query_pairs`) rejects
-/// only negatives. The bulk replay and discard paths are destructive, so they
-/// are stricter. Attempt counts are 1-based, so a `min_attempts` below `1`
-/// matches every DLQ row. That is no real narrowing criterion. It must not
-/// satisfy the substantive-filter safety guard (AC8). Otherwise a malformed
-/// request slips past `BulkDlqFilter::is_empty()` and acts on the whole DLQ.
-/// Reject it at the request boundary, like `normalize_cause_filter`, and leave
-/// the SQL predicate alone. Require `>= 1`.
+/// The aggregate read parser (`DlqAggregateParams::from_query_pairs`) rejects only negatives. The
+/// bulk replay and discard paths are destructive, so they are stricter. Attempt counts are 1-based,
+/// so a `min_attempts` below `1` matches every DLQ row. That is no real narrowing criterion. It
+/// must not satisfy the substantive-filter safety guard. Otherwise a malformed request slips past
+/// `BulkDlqFilter::is_empty` and acts on the whole DLQ. Reject it at the request boundary, like
+/// `normalize_cause_filter`, and leave the SQL predicate alone. Require `>= 1`.
 pub(super) fn validate_bulk_min_attempts(value: i32) -> Result<i32, AutumnError> {
     if value < 1 {
         Err(AutumnError::bad_request_msg(format!(
@@ -456,9 +451,8 @@ pub(super) fn validate_bulk_min_attempts(value: i32) -> Result<i32, AutumnError>
     }
 }
 
-/// Parsed `POST /dlq/redrive` request (issue #510): the core filter plus the
-/// API-only shard target and reason (which are not part of the shard-local
-/// `RedriveFilter`).
+/// Parsed `POST /dlq/redrive` request: the core filter plus the API-only shard target and reason
+/// (which are not part of the shard-local `RedriveFilter`).
 pub(super) struct RedriveRequest {
     pub(super) filter: dlq::RedriveFilter,
     pub(super) shard_id: Option<i32>,
@@ -554,9 +548,9 @@ fn parse_bulk_dlq_form(body: &[u8]) -> Result<ParsedBulkDlqRequest, AutumnError>
     for (key, value) in parse_urlencoded_form(raw)? {
         let field = key.trim();
         let value = value.trim();
-        // Cause filters (issue #613) must be rejected, not silently skipped,
-        // when empty. An accidental empty form value then cannot widen the
-        // cohort. The generic empty-value skip below would otherwise drop them.
+        // Cause filters must be rejected, not silently skipped, when empty. An accidental empty
+        // form value then cannot widen the cohort. The generic empty-value skip below would
+        // otherwise drop them.
         if matches!(field, "error_class" | "dlq_reason" | "failure_signature") {
             let normalized = normalize_cause_filter(Some(value.to_string()))?;
             match field {

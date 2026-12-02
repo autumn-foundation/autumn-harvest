@@ -20,8 +20,6 @@ use diesel_async::RunQueryDsl;
 use jiff_diesel::ToDiesel;
 use serde::{Deserialize, Serialize};
 
-// ── Stuck-task triage eligibility explainer structures (issue #380) ──────────
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueueEligibilityResponse {
     pub queue_name: String,
@@ -96,12 +94,11 @@ pub struct TaskEligibilityResponse {
 /// is alphabetical too, so a task held by *both* a queue pause and an activity
 /// pause reports them deterministically.
 ///
-/// [`task_intrinsic_impediment_reasons`] pushes the pause codes first. But
-/// *both* eligibility merges collapse the per-task lists through a `HashSet`,
-/// which destroys insertion order, and then re-sort. A plain `sort()` puts
-/// `concurrency_saturated` ahead of `queue_paused`, so the documented priority
-/// never reached the response (issue #619). Both merge sites call *this*
-/// function, so they cannot drift.
+/// [`task_intrinsic_impediment_reasons`] pushes the pause codes first. But *both* eligibility
+/// merges collapse the per-task lists through a `HashSet`, which destroys insertion order, and then
+/// re-sort. A plain `sort()` puts `concurrency_saturated` ahead of `queue_paused`, so the
+/// documented priority never reached the response. Both merge sites call *this* function, so they
+/// cannot drift.
 pub(super) fn sort_reason_codes(reason_codes: &mut [String]) {
     reason_codes.sort_by(|a, b| {
         let rank = |code: &str| u8::from(!is_operator_pause_reason(code));
@@ -115,9 +112,8 @@ pub(super) fn sort_reason_codes(reason_codes: &mut [String]) {
 /// cannot disagree about the string that carries the priority.
 const QUEUE_PAUSED_REASON_CODE: &str = "queue_paused";
 
-/// The eligibility reason code for a task held by an operator activity pause
-/// (issue #807), the per-activity-type sibling of
-/// [`QUEUE_PAUSED_REASON_CODE`].
+/// The eligibility reason code for a task held by an operator activity pause, the per-activity-type
+/// sibling of [`QUEUE_PAUSED_REASON_CODE`].
 const ACTIVITY_PAUSED_REASON_CODE: &str = "activity_paused";
 
 /// Every reason code that is a deliberate *operator hold*, not a capacity or
@@ -134,7 +130,7 @@ fn is_operator_pause_reason(code: &str) -> bool {
     OPERATOR_PAUSE_REASON_CODES.contains(&code)
 }
 
-/// Whether an activity pause holds this task (issue #807).
+/// Whether an activity pause holds this task.
 ///
 /// **Mirrors the authoritative claim gate in `queue::claim_task` exactly.** If
 /// it drifts, the explainer lies about why a task is not moving:
@@ -158,31 +154,27 @@ pub(super) fn task_is_activity_paused(
         && activity_name.is_some_and(|name| paused_activities.contains(name))
 }
 
-/// Which operator holds apply to one task, for
-/// [`task_intrinsic_impediment_reasons`].
+/// Which operator holds apply to one task, for [`task_intrinsic_impediment_reasons`].
 ///
-/// A struct, not two more positional `bool`s. The helper already takes three
-/// (`has_cb`, `concurrency_saturated`, and formerly `queue_paused`). A fourth
-/// bare boolean in a row invites a silent transposition that no type check
-/// catches. The struct also keeps the argument count at the clippy
-/// `too_many_arguments` threshold, with no `allow`.
+/// A struct, not more positional `bool`s. The helper already takes two (`has_cb`,
+/// `concurrency_saturated`). More bare booleans in a row invite a silent transposition that no type
+/// check catches. The struct also keeps the argument count at the clippy `too_many_arguments`
+/// threshold, with no `allow`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct OperatorPauseHolds {
-    /// The task's queue is held by an operator queue pause (issue #619).
+    /// The task's queue is held by an operator queue pause.
     pub(super) queue: bool,
-    /// The task's activity type is held by an operator activity pause
-    /// (issue #807).
+    /// The task's activity type is held by an operator activity pause.
     pub(super) activity: bool,
 }
 
 /// Whether a worker's only *worker-level* impediment is that it is draining.
 ///
-/// The [`OPERATOR_PAUSE_REASON_CODES`] are filtered out because they describe
-/// the WORK, not the worker. The `all_draining` diagnosis is about fleet state.
-/// It stays true when an operator also holds the queue (issue #619) or one of
-/// its activity types (issue #807). So a pause never silently downgrades the
-/// diagnosis. The independent facts surface on their own channels: the
-/// diagnosis and the worker's `reason_codes`.
+/// The [`OPERATOR_PAUSE_REASON_CODES`] are filtered out because they describe the WORK, not the
+/// worker. The `all_draining` diagnosis is about fleet state. It stays true when an operator also
+/// holds the queue or one of its activity types. So a pause never silently downgrades the
+/// diagnosis. The independent facts surface on their own channels: the diagnosis and the worker's
+/// `reason_codes`.
 ///
 /// `activity_paused` is a *task*-level fact, not a queue-level one. It is
 /// filtered for the same reason as `queue_paused`. The worker-reason
@@ -197,26 +189,22 @@ fn is_worker_draining_only(reason_codes: &[String]) -> bool {
     worker_level == ["worker_draining"]
 }
 
-/// Compute the reason codes that depend only on the task and shared runtime
-/// state, not on a worker (issue #611).
+/// Compute the reason codes that depend only on the task and shared runtime state, not on a worker.
 ///
-/// These impediments block *every* worker equally. They are a saturated
-/// per-key concurrency cap, an exhausted rate-limit bucket, and an OPEN or
-/// HALF-OPEN circuit breaker on the next activity. The caller computes the
-/// worker-specific reasons (`build_incompatible`,
-/// `sticky_owned_by_other_worker`, `unsatisfied_requirement:*`) and appends
-/// them, which keeps the multi-reason behaviour (AC5).
+/// These impediments block *every* worker equally. They are a saturated per-key concurrency cap, an
+/// exhausted rate-limit bucket, and an OPEN or HALF-OPEN circuit breaker on the next activity. The
+/// caller computes the worker-specific reasons (`build_incompatible`,
+/// `sticky_owned_by_other_worker`, `unsatisfied_requirement:*`) and appends them, which keeps the
+/// multi-reason behaviour.
 ///
-/// Rate-limit suppression (issue #369): an activity with a circuit breaker
-/// (`has_cb`) is rate-limited at dispatch, not at claim. So a stale
-/// `rate_limit_exhausted` reason never surfaces for it. Its impediment is the
-/// circuit reason.
+/// Rate-limit suppression: an activity with a circuit breaker (`has_cb`) is rate-limited at
+/// dispatch, not at claim. So a stale `rate_limit_exhausted` reason never surfaces for it. Its
+/// impediment is the circuit reason.
 ///
-/// Operator pauses (issues #619 and #807): a held queue reports
-/// `queue_paused` and a held activity type reports `activity_paused`. They come
-/// first, because they are the *operator's own deliberate action*. A triaging
-/// operator should see them first. Both are reported when both apply. A pause
-/// reorders the array and never suppresses a co-occurring impediment.
+/// Operator pauses: a held queue reports `queue_paused` and a held activity type reports
+/// `activity_paused`. They come first, because they are the *operator's own deliberate action*. A
+/// triaging operator should see them first. Both are reported when both apply. A pause reorders the
+/// array and never suppresses a co-occurring impediment.
 pub(super) fn task_intrinsic_impediment_reasons(
     activity_name: Option<&str>,
     rate_limit_key: Option<&str>,
@@ -228,10 +216,9 @@ pub(super) fn task_intrinsic_impediment_reasons(
 ) -> Vec<String> {
     let mut reasons = Vec::new();
 
-    // Issues #619 / #807: an operator pause blocks every worker equally. Without
-    // these codes, the explainer would report an EMPTY reason set for a held
-    // task. That is a false "no impediment" during the idle-worker triage this
-    // endpoint exists for.
+    // An operator pause blocks every worker equally. Without these codes, the explainer would
+    // report an EMPTY reason set for a held task. That is a false "no impediment" during the
+    // idle-worker triage this endpoint exists for.
     //
     // Push them in the alphabetical order that `sort_reason_codes` restores
     // after the merges. The producer and the response then agree even for a
@@ -247,9 +234,8 @@ pub(super) fn task_intrinsic_impediment_reasons(
         reasons.push("concurrency_saturated".to_string());
     }
 
-    // CB activities are rate-limited at dispatch, not at claim (issue #369). So
-    // a saturated bucket never surfaces here for them. The circuit reason below
-    // is the accurate impediment.
+    // CB activities are rate-limited at dispatch, not at claim. So a saturated bucket never
+    // surfaces here for them. The circuit reason below is the accurate impediment.
     if !has_cb
         && let Some(rlk) = rate_limit_key
         && saturated_rate_limits.contains(rlk)
@@ -452,12 +438,11 @@ async fn evaluate_eligibility_for_shard(
         })
         .unwrap_or_default();
 
-    // Observable circuit-breaker phase per tracked activity (issue #611).
-    // `list()` prunes the rolling failure window of each breaker and reads its
-    // phase. It never transitions phase, because only dispatch drives
-    // Open→HalfOpen. So an open breaker reads "open" through the cooldown until
-    // a probe is admitted. This diagnostic endpoint can read it safely. It
-    // calls only `list()`/`snapshot`, never `on_dispatch`/`on_result`/`force_*`.
+    // Observable circuit-breaker phase per tracked activity. `list()` prunes the rolling failure
+    // window of each breaker and reads its phase. It never transitions phase, because only dispatch
+    // drives Open→HalfOpen. So an open breaker reads "open" through the cooldown until a probe is
+    // admitted. This diagnostic endpoint can read it safely. It calls only `list()`/`snapshot`,
+    // never `on_dispatch`/`on_result`/`force_*`.
     let cb_phase: HashMap<String, &'static str> = api_state
         .runtime()
         .ok()
@@ -494,21 +479,16 @@ async fn evaluate_eligibility_for_shard(
             effective_tokens: f64,
         }
 
-        // Issue #945: this used to compute "tokens available now" in Rust with
-        // a flat `elapsed * effective.refill_rate`. That applies the rate in
-        // effect AT THE READ to the WHOLE elapsed interval.
-        // `queue::token_accrual_expr` fixes that class of bug for the claim-time
-        // SQL gate. An operator override can expire mid-interval with no write
-        // to settle the bucket. The baseline rate then applies retroactively to
-        // the part of the interval that the override still throttled. That
-        // produces a phantom refill. This diagnostic could then report a key as
-        // available while `claim_task` still treats it as saturated (or the
-        // reverse). So the whole computation goes to
-        // `queue::effective_available_tokens_expr`. The claim-time gate, the
-        // dispatch-time debit and the refund use the SAME expression. So this
-        // diagnostic cannot drift from what `claim_task` enforces. That follows
-        // the `check_throttled_keys` convention of doing the override and
-        // accrual computation in SQL.
+        // Compute the available tokens in SQL, not in Rust. A flat `elapsed *
+        // effective.refill_rate` applies the rate in effect AT THE READ to the WHOLE elapsed
+        // interval. An operator override can expire mid-interval with no write to settle the
+        // bucket. The baseline rate then applies retroactively to the part of the interval that the
+        // override still throttled. That produces a phantom refill. This diagnostic could then
+        // report a key as available while `claim_task` still treats it as saturated (or the
+        // reverse). So the whole computation goes to `queue::effective_available_tokens_expr`. The
+        // claim-time gate, the dispatch-time debit and the refund use the SAME expression. So this
+        // diagnostic cannot drift from what `claim_task` enforces. That follows the
+        // `check_throttled_keys` convention of doing the override and accrual computation in SQL.
         let effective_tokens_expr =
             queue::effective_available_tokens_expr("harvest_rate_limit_buckets");
         let rows: Vec<RateLimitRow> = diesel::sql_query(format!(
@@ -528,9 +508,8 @@ async fn evaluate_eligibility_for_shard(
         }
     }
 
-    // Issue #619: an operator pause makes a queue unclaimable for a reason
-    // unrelated to worker capacity. So surface it, not an empty (falsely
-    // "unimpeded") reason set.
+    // An operator pause makes a queue unclaimable for a reason unrelated to worker capacity. So
+    // surface it, not an empty (falsely "unimpeded") reason set.
     //
     // The lookup PROPAGATES a failure and does not default to empty. This
     // explainer answers "why is nothing being claimed?" during an incident. A
@@ -543,10 +522,9 @@ async fn evaluate_eligibility_for_shard(
             .into_iter()
             .collect();
 
-    // Issue #807: the per-activity-type sibling of the read above, and
-    // propagating for the same reason. Unfiltered by `queue_name`, matching the
-    // `paused_activities` CTE in `queue::claim_task`: an activity pause holds
-    // that activity type across every queue on the shard.
+    // The per-activity-type sibling of the read above, and propagating for the same reason.
+    // Unfiltered by `queue_name`, matching the `paused_activities` CTE in `queue::claim_task`: an
+    // activity pause holds that activity type across every queue on the shard.
     let paused_activities: std::collections::HashSet<String> =
         autumn_harvest::activity_pause::paused_activity_names(&mut conn)
             .await
@@ -573,10 +551,9 @@ async fn evaluate_eligibility_for_shard(
         })
         .collect();
 
-    // Issue #807, for the worker-reason short-circuit below. It has no per-task
-    // context, unlike the per-task loop. The queue-level form of "this task is
-    // held" is "the backlog contains a held task". That is a true and
-    // actionable reason why nothing dispatches.
+    // For the worker-reason short-circuit below. It has no per-task context, unlike the per-task
+    // loop. The queue-level form of "this task is held" is "the backlog contains a held task". That
+    // is a true and actionable reason why nothing dispatches.
     let any_pending_task_activity_paused = pending_tasks.iter().any(|t| {
         task_is_activity_paused(&t.task_type, t.activity_name.as_deref(), &paused_activities)
     });
@@ -623,15 +600,13 @@ async fn evaluate_eligibility_for_shard(
             worker_reasons.push("wrong_queue_subscription".to_string());
         }
 
-        // Issue #1150 / #961: the canonical predicate, not literal membership.
-        // An empty array is the auto (no sharded pool) / legacy shape. It
-        // covers whatever shard the row was read from. Reading it as covering
-        // nothing would report a healthy worker on this database as
-        // `wrong_shard_assignment`.
-        // This reads the raw JSON value, not the decoded `Vec<i32>` above. That
-        // decode maps a *malformed* (non-array) value to an empty vec, which the
-        // predicate would read as the permissive empty/legacy shape. The raw
-        // value keeps malformed == covers nothing, like every other consumer.
+        // The canonical predicate, not literal membership. An empty array is the auto (no sharded
+        // pool) / legacy shape. It covers whatever shard the row was read from. Reading it as
+        // covering nothing would report a healthy worker on this database as
+        // `wrong_shard_assignment`. This reads the raw JSON value, not the decoded `Vec<i32>`
+        // above. That decode maps a *malformed* (non-array) value to an empty vec, which the
+        // predicate would read as the permissive empty/legacy shape. The raw value keeps malformed
+        // == covers nothing, like every other consumer.
         if !autumn_harvest::workers::shard_assignments_cover(
             &w.worker.shard_assignments,
             shard_id.as_i32(),
@@ -648,12 +623,11 @@ async fn evaluate_eligibility_for_shard(
         }
 
         if !worker_reasons.is_empty() {
-            // Issue #619: a queue pause blocks every worker equally, so this
-            // path reports it too. This path returns before the per-task loop
-            // below. Without it, a fleet that is all unsubscribed, off-shard,
-            // draining or stopped would never show the operator's own hold. That
-            // fleet can be drained for the same outage the operator paused for.
-            // This endpoint is the one that answers "why is nothing being claimed?".
+            // A queue pause blocks every worker equally, so this path reports it too. This path
+            // returns before the per-task loop below. Without it, a fleet that is all unsubscribed,
+            // off-shard, draining or stopped would never show the operator's own hold. That fleet
+            // can be drained for the same outage the operator paused for. This endpoint is the one
+            // that answers "why is nothing being claimed?".
             //
             // `queue_name` is the right key in both call paths. The queue
             // endpoint filters tasks to it, and the single-task endpoint passes
@@ -661,14 +635,13 @@ async fn evaluate_eligibility_for_shard(
             if queue_is_paused {
                 worker_reasons.push(QUEUE_PAUSED_REASON_CODE.to_string());
             }
-            // Issue #807: same argument, one level down. A fleet drained for the
-            // very outage the operator paused an *activity type* for would
-            // otherwise never surface that hold either.
+            // Same argument, one level down. A fleet drained for the very outage the operator
+            // paused an *activity type* for would otherwise never surface that hold either.
             if any_pending_task_activity_paused {
                 worker_reasons.push(ACTIVITY_PAUSED_REASON_CODE.to_string());
             }
-            // The per-task path below sorts; this one did not, so the pauses
-            // would trail the worker reasons alphabetically instead of leading.
+            // Sort here too, as the per-task path does, so the pauses lead the worker reasons
+            // instead of trailing them alphabetically.
             sort_reason_codes(&mut worker_reasons);
             ineligible_workers.push(IneligibleWorkerInfo {
                 worker_id: w_id,
@@ -700,10 +673,9 @@ async fn evaluate_eligibility_for_shard(
                     }
                 }
 
-                // Task-intrinsic impediments (issue #611): per-key concurrency
-                // saturation, rate-limit exhaustion, and circuit-breaker phase.
-                // These block every worker equally; they are computed once per
-                // task and appended alongside the worker-specific reasons above.
+                // Task-intrinsic impediments: per-key concurrency saturation, rate-limit
+                // exhaustion, and circuit-breaker phase. These block every worker equally; they are
+                // computed once per task and appended alongside the worker-specific reasons above.
                 let concurrency_saturated =
                     if let (Some(key), Some(cap)) = (&t.concurrency_key, t.concurrency_cap) {
                         let running = running_map
@@ -806,9 +778,9 @@ async fn evaluate_eligibility_for_shard(
                     }
                 }
                 let mut reason_codes: Vec<String> = merged_reasons.into_iter().collect();
-                // `merged_reasons` is a HashSet, so the producer's ordering is
-                // already gone; this restores the documented queue-pause
-                // priority rather than sorting plain-alphabetically (#619).
+                // `merged_reasons` is a HashSet, so the producer's ordering is already gone; this
+                // restores the documented queue-pause priority rather than sorting
+                // plain-alphabetically.
                 sort_reason_codes(&mut reason_codes);
                 if reason_codes.is_empty() {
                     reason_codes.push("unknown".to_string());
@@ -992,9 +964,8 @@ pub(super) async fn get_queue_eligibility(
             eligible_workers.push(w_info.clone());
         } else if let Some(reasons_set) = shard_ineligible.get(&w_id) {
             let mut reason_codes: Vec<String> = reasons_set.iter().cloned().collect();
-            // Second destructive merge (cross-shard): the per-shard arrays are
-            // unioned through another HashSet, so the priority has to be
-            // re-established here too (#619).
+            // Second destructive merge (cross-shard): the per-shard arrays are unioned through
+            // another HashSet, so the priority has to be re-established here too.
             sort_reason_codes(&mut reason_codes);
             ineligible_workers.push(IneligibleWorkerInfo {
                 worker_id: w_id,
@@ -1092,9 +1063,8 @@ mod eligibility_reason_tests {
         pairs.iter().map(|(n, s)| ((*n).to_string(), *s)).collect()
     }
 
-    /// Issue #619: a queue held by an operator pause surfaces first as
-    /// `queue_paused`. It must not suppress the other task-intrinsic
-    /// impediments.
+    /// A queue held by an operator pause surfaces first as `queue_paused`. It must not suppress the
+    /// other task-intrinsic impediments.
     #[test]
     fn queue_paused_is_reported_first_and_composes_with_other_reasons() {
         let saturated = std::collections::HashSet::new();
@@ -1133,9 +1103,8 @@ mod eligibility_reason_tests {
         assert!(unpaused.is_empty(), "an unpaused queue contributes nothing");
     }
 
-    /// Issue #807: an activity held by an operator pause surfaces as
-    /// `activity_paused` and leads the array, like its queue-level sibling. It
-    /// never suppresses a co-occurring impediment.
+    /// An activity held by an operator pause surfaces as `activity_paused` and leads the array,
+    /// like its queue-level sibling. It never suppresses a co-occurring impediment.
     #[test]
     fn activity_paused_is_reported_first_and_composes_with_other_reasons() {
         let saturated = std::collections::HashSet::new();
@@ -1189,7 +1158,7 @@ mod eligibility_reason_tests {
         );
     }
 
-    /// A task held by BOTH pauses reports BOTH codes (issue #807).
+    /// A task held by BOTH pauses reports BOTH codes.
     ///
     /// The two holds are independent. An operator can pause a queue and an
     /// activity type in one incident. So one code must never mask the other.
@@ -1223,8 +1192,7 @@ mod eligibility_reason_tests {
         );
     }
 
-    /// The explainer must key on `task_type` exactly as `queue::claim_task`'s
-    /// gate does (issue #807).
+    /// The explainer must key on `task_type` exactly as `queue::claim_task`'s gate does.
     ///
     /// A **workflow** task can carry a non-NULL `activity_name`, because the
     /// engine stamps the `'mixed_signal_suspension'` sentinel there. The claim
@@ -1261,8 +1229,8 @@ mod eligibility_reason_tests {
         ));
     }
 
-    // AC1: a task deferred solely because its rate-limit bucket is exhausted
-    // reports `rate_limit_exhausted` — never `concurrency_saturated`.
+    // A task deferred solely because its rate-limit bucket is exhausted reports
+    // `rate_limit_exhausted` — never `concurrency_saturated`.
     #[test]
     fn rate_limit_only_reports_rate_limit_exhausted() {
         let reasons = task_intrinsic_impediment_reasons(
@@ -1277,8 +1245,7 @@ mod eligibility_reason_tests {
         assert_eq!(reasons, vec!["rate_limit_exhausted".to_string()]);
     }
 
-    // AC2: a genuinely concurrency-capped task reports `concurrency_saturated`
-    // and nothing else.
+    // A genuinely concurrency-capped task reports `concurrency_saturated` and nothing else.
     #[test]
     fn concurrency_only_reports_concurrency_saturated() {
         let reasons = task_intrinsic_impediment_reasons(
@@ -1293,8 +1260,8 @@ mod eligibility_reason_tests {
         assert_eq!(reasons, vec!["concurrency_saturated".to_string()]);
     }
 
-    // AC3: a task whose next activity is gated by an OPEN breaker reports
-    // `circuit_open` (never an empty/unknown impediment set for that cause).
+    // A task whose next activity is gated by an OPEN breaker reports `circuit_open` (never an
+    // empty/unknown impediment set for that cause).
     #[test]
     fn open_circuit_reports_circuit_open() {
         let reasons = task_intrinsic_impediment_reasons(
@@ -1312,8 +1279,7 @@ mod eligibility_reason_tests {
         );
     }
 
-    // AC4: a HALF-OPEN breaker (task is not the probe) reports
-    // `circuit_half_open`.
+    // A HALF-OPEN breaker (task is not the probe) reports `circuit_half_open`.
     #[test]
     fn half_open_circuit_reports_circuit_half_open() {
         let reasons = task_intrinsic_impediment_reasons(
@@ -1331,7 +1297,7 @@ mod eligibility_reason_tests {
         );
     }
 
-    // AC4: a CLOSED breaker contributes no reason.
+    // A CLOSED breaker contributes no reason.
     #[test]
     fn closed_circuit_contributes_no_reason() {
         let reasons = task_intrinsic_impediment_reasons(
@@ -1346,8 +1312,8 @@ mod eligibility_reason_tests {
         assert!(reasons.is_empty(), "expected no reasons, got {reasons:?}");
     }
 
-    // #369 suppression preserved: a CB activity with a saturated bucket reports
-    // `circuit_open` and never a stale `rate_limit_exhausted`.
+    // Rate-limit suppression holds: a CB activity with a saturated bucket reports `circuit_open`
+    // and never a stale `rate_limit_exhausted`.
     #[test]
     fn cb_activity_suppresses_rate_limit_and_reports_circuit() {
         let reasons = task_intrinsic_impediment_reasons(
@@ -1369,7 +1335,7 @@ mod eligibility_reason_tests {
         );
     }
 
-    // AC5: multiple impediments list all applicable reason codes.
+    // Multiple impediments list all applicable reason codes.
     #[test]
     fn concurrency_and_circuit_report_both() {
         let reasons = task_intrinsic_impediment_reasons(
@@ -1406,11 +1372,10 @@ mod eligibility_reason_tests {
         assert!(reasons.is_empty(), "expected no reasons, got {reasons:?}");
     }
 
-    // Documented #369 boundary: a CB activity with a CLOSED breaker and an
-    // exhausted rate-limit bucket shows NO claim-time impediment. A CB activity
-    // is rate-limited at dispatch, not at claim. Its stall shows on the dispatch
-    // side (`GET /admin/circuits/{activity}` and the token bucket), never in
-    // this explainer.
+    // Documented boundary: a CB activity with a CLOSED breaker and an exhausted rate-limit bucket
+    // shows NO claim-time impediment. A CB activity is rate-limited at dispatch, not at claim. Its
+    // stall shows on the dispatch side (`GET /admin/circuits/{activity}` and the token bucket),
+    // never in this explainer.
     #[test]
     fn cb_activity_closed_breaker_with_exhausted_bucket_reports_nothing() {
         let reasons = task_intrinsic_impediment_reasons(
@@ -1425,10 +1390,9 @@ mod eligibility_reason_tests {
         assert!(reasons.is_empty(), "expected no reasons, got {reasons:?}");
     }
 
-    /// The `all_draining` diagnosis describes the WORKER fleet, so an operator's
-    /// queue hold must not downgrade it (issue #619). Surfacing `queue_paused`
-    /// on the worker-reason short-circuit would otherwise flip the diagnosis to
-    /// the vaguer `no_eligible_workers` for an unrelated reason.
+    /// The `all_draining` diagnosis describes the WORKER fleet, so an operator's queue hold must
+    /// not downgrade it. Surfacing `queue_paused` on the worker-reason short-circuit would
+    /// otherwise flip the diagnosis to the vaguer `no_eligible_workers` for an unrelated reason.
     #[test]
     fn draining_only_ignores_a_queue_pause_but_not_a_real_worker_reason() {
         let owned =
@@ -1442,8 +1406,8 @@ mod eligibility_reason_tests {
             "worker_draining"
         ])));
 
-        // Issue #807: the activity-level hold is filtered for the same reason,
-        // alone and alongside its queue-level sibling.
+        // The activity-level hold is filtered for the same reason, alone and alongside its
+        // queue-level sibling.
         assert!(super::is_worker_draining_only(&owned(&[
             "activity_paused",
             "worker_draining"

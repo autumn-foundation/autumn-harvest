@@ -18,8 +18,6 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 
-// ── Calendar management (issue #337) ─────────────────────────────────────────
-
 /// Response body for calendar CRUD endpoints.
 #[derive(Debug, Serialize)]
 struct CalendarResponse {
@@ -105,7 +103,7 @@ pub(super) async fn create_calendar_handler(
         ));
     }
     let pool = api_state.storage_pool().map_err(map_error)?;
-    // Track whether at least one shard performed a fresh insert so we can
+    // Track whether at least one shard performed a fresh insert, to
     // distinguish a successful new create from a duplicate-name conflict.
     let mut fresh_insert_cal: Option<_> = None;
     let mut conflict_cal: Option<_> = None;
@@ -115,7 +113,7 @@ pub(super) async fn create_calendar_handler(
             Ok(c) => c,
             Err(e) => {
                 // Connection failure: continue so later shards are attempted;
-                // collect the error so we can surface it if nothing succeeded.
+                // collect the error to surface it if nothing succeeded.
                 shard_errors.push(format!("shard {shard_id}: {e}"));
                 continue;
             }
@@ -128,7 +126,7 @@ pub(super) async fn create_calendar_handler(
             }
             // "Already exists" on a later shard is an idempotent retry-safe no-op
             // (the shard already has the calendar from a prior attempt). Record
-            // the existing row so we can return it if no shard performed a fresh
+            // the existing row to return it if no shard performed a fresh
             // insert.
             Err(autumn_harvest::HarvestError::Config(ref msg))
                 if msg.contains("already exists") =>

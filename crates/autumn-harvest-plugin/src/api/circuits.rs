@@ -16,8 +16,6 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use serde::Deserialize;
 
-// ── Circuit Breaker Management (issue #369) ─────────────────────────────────
-
 /// `GET /admin/circuits` — current state of every activity circuit breaker.
 ///
 /// Reflects the in-process, per-shard breaker state observed by this runtime's
@@ -94,8 +92,8 @@ async fn force_circuit(
         breakers.force_close(activity_name);
     }
 
-    // Audit the manual action (best-effort): circuit state itself is in-process,
-    // but the operator decision belongs in the audit trail (#158).
+    // Audit the manual action (best-effort): circuit state itself is in-process, but the operator
+    // decision belongs in the audit trail.
     let (actor, source, request_id) = audit_context(headers, api_state);
     let (operation, route) = if open {
         (
@@ -137,10 +135,6 @@ async fn force_circuit(
             ))
         })
 }
-
-// ---------------------------------------------------------------------------
-// Worker-pool scaling signal and Prometheus metrics (KEDA/HPA autoscalers)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ScalingQuery {

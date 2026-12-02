@@ -142,9 +142,8 @@ pub(super) async fn retry_activity_now(
     }
 }
 
-/// `POST /workflows/{id}/activities/{activity_exec_id}/fail-now` — force-fail
-/// exactly one hung in-flight (RUNNING) activity task (issue #765).
-/// Admin-guarded.
+/// `POST /workflows/{id}/activities/{activity_exec_id}/fail-now` — force-fail exactly one hung
+/// in-flight (RUNNING) activity task. Admin-guarded.
 ///
 /// Appends `ActivityFailed` with the `OperatorForceFailed` error type and no
 /// new event variant. It skips every remaining retry. It wakes the parked
@@ -292,9 +291,9 @@ pub(super) async fn fail_activity_now(
     }
 }
 
-/// `GET /workflows/{id}/completion-deliveries` — list pending/failed
-/// (and delivered) completion-callback deliveries for an execution (issue
-/// #605). Read-only; no audit record, matching `GET /dead-letters`.
+/// `GET /workflows/{id}/completion-deliveries` — list pending, failed and delivered
+/// completion-callback deliveries for an execution. Read-only, with no audit record, like `GET
+/// /dead-letters`.
 pub(super) async fn list_completion_deliveries(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,
@@ -310,14 +309,12 @@ pub(super) async fn list_completion_deliveries(
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
 
-/// `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive` —
-/// manually redrive a dead-lettered completion-callback delivery after the
-/// receiver is fixed (issue #605). Admin-guarded. Self-contained: resets
-/// only the `harvest_completion_deliveries` row (same `delivery_id`, fresh
+/// `POST /workflows/{id}/completion-deliveries/{delivery_id}/redrive` — manually redrive a
+/// dead-lettered completion-callback delivery after the receiver is fixed. Admin-guarded.
+/// Self-contained: resets only the `harvest_completion_deliveries` row (same `delivery_id`, fresh
 /// retry budget) and clears its `harvest_dead_letters` entry; never touches
-/// `harvest_workflow_executions`. Idempotent-shaped: redriving a delivery
-/// that is not currently `FAILED` returns `200` with `outcome: "not_failed"`
-/// rather than erroring.
+/// `harvest_workflow_executions`. Idempotent-shaped: redriving a delivery that is not currently
+/// `FAILED` returns `200` with `outcome: "not_failed"` rather than erroring.
 pub(super) async fn redrive_completion_delivery(
     Extension(api_state): Extension<HarvestApiState>,
     Path((id, delivery_id)): Path<(String, String)>,

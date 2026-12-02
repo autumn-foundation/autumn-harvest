@@ -37,15 +37,14 @@ pub(super) async fn get_workflow(
     maybe_session: Option<Extension<Session>>,
 ) -> Result<Json<WorkflowDetailsResponse>, AutumnError> {
     let exec_id = parse_execution_id(&id)?;
-    // Read-path payload decoding (issue #608): decode-only-when-admin.
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
     let mut conn = db_conn_for_execution(&api_state, exec_id).await?;
     let execution = load_execution(&mut conn, exec_id)
         .await
         .map_err(map_error)?;
 
-    // Use paged loading bounded to DEFAULT_HISTORY_PAGE events (issue #529).
-    // Totals are not needed for the details view — skip the extra aggregate query.
+    // Use paged loading bounded to DEFAULT_HISTORY_PAGE events. Totals are not needed for the
+    // details view — skip the extra aggregate query.
     let history_page = autumn_harvest::store::load_history_page(
         &mut conn,
         exec_id,
@@ -105,8 +104,8 @@ pub(super) async fn get_workflow(
     let mut last_completion_result = last_completion_result;
     let mut last_error = last_error;
     if let Some(codecs) = decoder.as_ref() {
-        // Decode the response copies only — stored rows are never touched
-        // (issue #608). One audit row per request that touched ≥1 envelope.
+        // Decode the response copies only — stored rows are never touched. One audit row per
+        // request that touched ≥1 envelope.
         let mut outcome = decode_workflow_execution_fields(&mut execution, codecs);
         for event in &mut events {
             outcome = outcome.merged(codecs.decode_value_lossy(event));
@@ -118,7 +117,7 @@ pub(super) async fn get_workflow(
             outcome = outcome.merged(decode_error_field(codecs, error));
         }
         let target = exec_id.to_string();
-        // Reuse the handler's own (execution-shard) connection (PR #936 review).
+        // Reuse the handler's own (execution-shard) connection.
         audit_decoded_read(
             &api_state,
             Some(&mut conn),
@@ -126,7 +125,7 @@ pub(super) async fn get_workflow(
             TARGET_WORKFLOW,
             Some(&target),
             "GET /workflows/{id}",
-            // The row's own residence, not the id's origin (issue #1317).
+            // The row's own residence, not the id's origin.
             Some(ShardId::new(execution.shard_id)),
             outcome,
             None,
@@ -245,7 +244,6 @@ pub(super) async fn get_workflow_history(
     let pairs = crate::strict_query::decode_or_autumn_error(raw_query.as_deref())?;
     let exec_id = parse_execution_id(&id)?;
     let (limit, after_id, event_types) = parse_workflow_history_query(&pairs)?;
-    // Read-path payload decoding (issue #608): decode-only-when-admin.
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
 
     let (mut conn, exec_shard) = db_conn_for_execution_with_shard(&api_state, exec_id).await?;
@@ -304,14 +302,14 @@ pub(super) async fn get_workflow_history(
     }
 
     if let Some(codecs) = decoder.as_ref() {
-        // Decode the page's event payload copies (issue #608); one bad
-        // envelope degrades to a marker and the page still returns 200.
+        // Decode the page's event payload copies; one bad envelope degrades to a marker and the
+        // page still returns 200.
         let mut outcome = LossyDecodeOutcome::default();
         for entry in &mut entries {
             outcome = outcome.merged(codecs.decode_value_lossy(&mut entry.data));
         }
         let target = exec_id.to_string();
-        // Reuse the handler's own (execution-shard) connection (PR #936 review).
+        // Reuse the handler's own (execution-shard) connection.
         audit_decoded_read(
             &api_state,
             Some(&mut conn),
@@ -319,11 +317,9 @@ pub(super) async fn get_workflow_history(
             TARGET_WORKFLOW,
             Some(&target),
             "GET /workflows/{id}/history",
-            // The row's own residence, not the id's origin (issue #1317
-            // review). `exec_shard` above already resolved it, so `conn`
-            // stays the only checkout this handler ever makes. A second
-            // resolution here would deadlock a pool-size-one shard against
-            // the connection this call still holds.
+            // The row's own residence, not the id's origin. `exec_shard` above already resolved it,
+            // so `conn` stays the only checkout this handler ever makes. A second resolution here
+            // would deadlock a pool-size-one shard against the connection this call still holds.
             Some(exec_shard),
             outcome,
             None,
@@ -341,10 +337,9 @@ pub(super) async fn get_workflow_history(
 
 /// Read the archived history of `exec_id` from the runtime's archiver.
 ///
-/// Issue #1983. The API route and the Vantage page share this. Payload
-/// fields decode only when `decoder` is `Some`, under the same gate as live
-/// history. A decoded read is audited. `source` overrides the audit source,
-/// for example `SOURCE_UI` for the Vantage page.
+/// The API route and the Vantage page share this. Payload fields decode only when `decoder` is
+/// `Some`, under the same gate as live history. A decoded read is audited. `source` overrides the
+/// audit source, for example `SOURCE_UI` for the Vantage page.
 ///
 /// # Errors
 ///
@@ -411,7 +406,7 @@ pub async fn fetch_archived_history(
     Ok(doc)
 }
 
-/// `GET /workflows/{id}/archived-history` (issue #1983).
+/// `GET /workflows/{id}/archived-history`.
 ///
 /// Returns the `HistoryExportDocument` that retention archived for a run.
 /// The route reads the archiver only. It does not need the run in Postgres.
@@ -455,7 +450,6 @@ pub(super) async fn get_workflow_result(
         Ok(wait) => wait,
         Err(error) => return error.into_response(),
     };
-    // Read-path payload decoding (issue #608): decode-only-when-admin.
     let decoder = read_path_decoder(&api_state, extension_session(maybe_session)).await;
     if wait.is_zero() {
         // Storage-only path: no listener/LISTEN-NOTIFY required.
@@ -558,16 +552,16 @@ pub(super) async fn get_workflow_result(
 
 /// Resolve `exec_id` to the effective execution row by transparently
 /// following:
-/// 1. the workflow-level retry chain (issue #523) so a transient `FAILED` +
+/// 1. the workflow-level retry chain so a transient `FAILED` +
 ///    retry successor is not surfaced as the final answer;
-/// 2. `ContinuedAsNew` → successor chains (issue #527) so callers get the
+/// 2. `ContinuedAsNew` → successor chains so callers get the
 ///    row that actually carries the final logical output/error.
 ///
 /// Only a `NotFound` on a mid-chain successor row is swallowed. It returns the
 /// last-seen `CONTINUED_AS_NEW` row rather than a confusing 404. All other
-/// errors propagate, so callers see the 5xx. The `/result` HTTP endpoint (issue
-/// #527) and the MCP `{wf}_status`/`{wf}_watch` tools (issue #597) share it.
-/// So both surfaces resolve a continued-as-new chain identically.
+/// errors propagate, so callers see the 5xx. The `/result` HTTP endpoint and
+/// the MCP `{wf}_status`/`{wf}_watch` tools share it. So both surfaces resolve
+/// a continued-as-new chain identically.
 pub async fn resolve_terminal_workflow_execution(
     api_state: &HarvestApiState,
     exec_id: ExecutionId,
@@ -624,21 +618,18 @@ async fn workflow_result_snapshot_following_can(
     Ok(WorkflowResult::from_execution(&execution))
 }
 
-/// Load the effective execution for `exec_id` along the retry chain (issue #523).
+/// Load the effective execution for `exec_id` along the retry chain.
 ///
 /// While the current row is `FAILED` and a successor with
 /// `retry_of_exec_id = id` exists, it advances to that successor. Returns the
 /// deepest (most recent) execution. Uses only DB reads — no listener required.
 ///
-/// Delegates to the single canonical walker
-/// [`autumn_harvest::execution::resolve_live_attempt`] so the management API and
-/// the core `WorkflowHandle` cannot drift on what "the live attempt" means
-/// (issue #843).
+/// Delegates to the single canonical walker [`autumn_harvest::execution::resolve_live_attempt`] so
+/// the management API and the core `WorkflowHandle` cannot drift on what "the live attempt" means.
 ///
-/// Resolves `exec_id`'s residence WITH its shard (issue #1596 review), not
-/// just a connection. A retry successor found mid-walk can itself have been
-/// rebalanced away from that shard. The walker must follow it there, rather
-/// than trust the origin-side `MIGRATED` stub it would otherwise read.
+/// Resolves `exec_id`'s residence WITH its shard, not just a connection. A retry successor found
+/// mid-walk can itself have been rebalanced away from that shard. The walker must follow it there,
+/// rather than trust the origin-side `MIGRATED` stub it would otherwise read.
 async fn load_execution_following_retries(
     api_state: &HarvestApiState,
     exec_id: ExecutionId,
@@ -647,12 +638,10 @@ async fn load_execution_following_retries(
     let (mut conn, shard) = db_conn_for_execution_with_shard(api_state, exec_id)
         .await
         .map_err(|e| HarvestError::Database(e.to_string()))?;
-    // Only the row is needed here (issue #1596 follow-up review, comment
-    // 4052389744). Every caller reads fields off it directly. A caller that
-    // must follow up against the resolved execution's own id resolves its
-    // own fresh connection for that id, instead of reusing this one. That
-    // fresh resolve already follows the id's own forwarding pointer
-    // correctly.
+    // Only the row is needed here. Every caller reads fields off it directly. A caller that must
+    // follow up against the resolved execution's own id resolves its own fresh connection for that
+    // id, instead of reusing this one. That fresh resolve already follows the id's own forwarding
+    // pointer correctly.
     autumn_harvest::execution::resolve_live_attempt(&mut conn, pool.sharded_pool(), shard, exec_id)
         .await
         .map(|(execution, _shard)| execution)
@@ -665,10 +654,9 @@ async fn load_continue_as_new_successor(
     exec_id: ExecutionId,
 ) -> Result<Option<ExecutionId>, AutumnError> {
     let mut conn = db_conn_for_execution(api_state, exec_id).await?;
-    // Raw (codec-untransformed) load: only the typed `new_exec_id` field is
-    // read, never a payload field. Codec envelopes ride along as opaque
-    // `Value`s, so an encrypted history cannot fail the `/result` / MCP status
-    // chain walk with `UnknownPayloadCodec` (PR #936).
+    // Raw (codec-untransformed) load: only the typed `new_exec_id` field is read, never a payload
+    // field. Codec envelopes ride along as opaque `Value`s, so an encrypted history cannot fail the
+    // `/result` / MCP status chain walk with `UnknownPayloadCodec`.
     let history = store::load_history_undecoded(&mut conn, exec_id)
         .await
         .map_err(map_error)?;
@@ -682,7 +670,7 @@ async fn load_continue_as_new_successor(
     Ok(successor)
 }
 
-/// Decode and audit a compact result, then build its HTTP response (issue #608).
+/// Decode and audit a compact result, then build its HTTP response.
 ///
 /// With read-path decoding active, it decodes the `output` (JSONB) and `error`
 /// (TEXT) fields. It writes the best-effort `payload.decode_read` audit row
@@ -709,9 +697,8 @@ pub(super) async fn respond_with_workflow_result(
         // walk resolved (same logical run, same shard). Documented in the audit-contract
         // section of docs/operations/read-path-decode.md.
         let target = exec_id.to_string();
-        // No caller of this helper holds a live pooled connection here. The
-        // chain-walk helpers scope theirs internally, so the pool-acquiring
-        // branch is safe (PR #936).
+        // No caller of this helper holds a live pooled connection here. The chain-walk helpers
+        // scope theirs internally, so the pool-acquiring branch is safe.
         audit_decoded_read(
             api_state,
             None,
@@ -719,9 +706,8 @@ pub(super) async fn respond_with_workflow_result(
             TARGET_WORKFLOW,
             Some(&target),
             "GET /workflows/{id}/result",
-            // The row's own residence, not the id's origin (issue #1317).
-            // With `conn: None` just above, a stale origin would make the
-            // pool-acquiring branch below write the audit row to the WRONG
+            // The row's own residence, not the id's origin. With `conn: None` just above, a stale
+            // origin would make the pool-acquiring branch below write the audit row to the WRONG
             // database entirely. Not merely mislabel it.
             resolve_shard_best_effort(api_state, exec_id).await,
             outcome,
@@ -740,7 +726,7 @@ pub(super) fn workflow_result_response(result: WorkflowResult) -> axum::response
     }
 }
 
-/// The `429` response for a start that load shedding refused (issue #1794).
+/// The `429` response for a start that load shedding refused.
 ///
 /// `Retry-After` carries the policy delay in whole seconds. The body names the
 /// shed queue. The `429` status tells a caller that overload refused the
@@ -769,9 +755,9 @@ pub(super) fn load_shed_response(
 
 /// Returns `secs` seconds, or `None` past `i64::MAX` milliseconds.
 ///
-/// That bound is the range of `chrono::Duration::try_seconds`, which the start
-/// routes used before jiff. A jiff duration holds more. The bound stays, so a
-/// start route accepts exactly the request values that it accepted before.
+/// That bound is the range of `chrono::Duration::try_seconds`. A jiff duration
+/// holds more, but the start routes keep the chrono range, so clients see the
+/// same accepted values.
 pub(super) fn try_seconds(secs: i64) -> Option<jiff::SignedDuration> {
     const MAX_SECS: i64 = i64::MAX / 1_000;
     (-MAX_SECS..=MAX_SECS)

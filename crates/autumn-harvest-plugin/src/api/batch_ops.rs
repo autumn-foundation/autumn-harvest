@@ -43,9 +43,9 @@ pub(super) struct SubmitBatchOperationRequest {
     /// Optional caller identity (e.g. the on-call handle) for audit.
     #[serde(default)]
     created_by: Option<String>,
-    /// When `true`, resolve the filter and return a read-only preview (200)
-    /// with the exact blast radius instead of submitting a job (issue #769).
-    /// Omitting it (`false`) submits a real batch, byte-for-byte unchanged.
+    /// When `true`, resolve the filter and return a read-only preview (200) with the exact blast
+    /// radius instead of submitting a job. Omitting it (`false`) submits a real batch,
+    /// byte-for-byte unchanged.
     #[serde(default)]
     dry_run: bool,
 }
@@ -55,17 +55,17 @@ struct SubmitBatchOperationResponse {
     batch_job_id: String,
 }
 
-/// Global cap on the dry-run preview sample size across all shards (issue #769).
+/// Global cap on the dry-run preview sample size across all shards.
 const BATCH_DRY_RUN_SAMPLE_CAP: usize = 100;
 
-/// Per-shard matched-count breakdown in a dry-run preview (issue #769).
+/// Per-shard matched-count breakdown in a dry-run preview.
 #[derive(Debug, Serialize)]
 pub(super) struct ShardMatchCount {
     pub(super) shard_id: i32,
     pub(super) matched_count: usize,
 }
 
-/// Read-only dry-run preview of a batch operation's blast radius (issue #769).
+/// Read-only dry-run preview of a batch operation's blast radius.
 #[derive(Debug, Serialize)]
 struct BatchOperationPreview {
     /// Always `true` — echoes that this was a preview, not a submission.
@@ -97,7 +97,7 @@ struct BatchOperationPreview {
     unavailable_shards: Vec<UnavailableShard>,
 }
 
-/// One shard's contribution to a dry-run preview (issue #769).
+/// One shard's contribution to a dry-run preview.
 ///
 /// It is an exact count with a sample, possibly empty, or an unavailable shard
 /// with a reason. The plugin handler builds a `Vec` of these during the DB
@@ -116,7 +116,7 @@ pub(super) enum ShardPreviewOutcome {
     Unavailable { shard_id: i32, reason: String },
 }
 
-/// The cross-shard parts of a dry-run preview (issue #769).
+/// The cross-shard parts of a dry-run preview.
 ///
 /// A pure fold of per-shard [`ShardPreviewOutcome`]s builds them, with no DB.
 /// So unit tests cover the multi-shard sum, the global sample cap and the
@@ -133,12 +133,10 @@ pub(super) struct FoldedBatchPreview {
 
 /// Fold per-shard preview outcomes into the cross-shard preview parts.
 ///
-/// It sums the exact counts of reachable shards (issue #769). It fills the
-/// GLOBAL `sample_cap` across shards, NOT per shard, and computes
-/// `sample_truncated`. It degrades to `status = "partial"` and names each
-/// unavailable shard, as `POST /workflows/batch_reset` does. `matched_count`
-/// covers reachable shards only, so it is a lower bound when a shard is
-/// unavailable.
+/// It sums the exact counts of reachable shards. It fills the GLOBAL `sample_cap` across shards,
+/// NOT per shard, and computes `sample_truncated`. It degrades to `status = "partial"` and names
+/// each unavailable shard, as `POST /workflows/batch_reset` does. `matched_count` covers reachable
+/// shards only, so it is a lower bound when a shard is unavailable.
 pub(super) fn fold_batch_shard_previews(
     outcomes: Vec<ShardPreviewOutcome>,
     sample_cap: usize,
@@ -209,8 +207,8 @@ pub(super) async fn submit_batch_operation(
     let action: BatchAction = match request.action.parse() {
         Ok(a) => a,
         Err(err_msg) => {
-            // A dry-run is a read-only preview and writes NO audit row for any
-            // outcome, including a rejected request (issue #769).
+            // A dry-run is a read-only preview and writes NO audit row for any outcome, including a
+            // rejected request.
             if !request.dry_run {
                 batch_submit_audit_failed(
                     &api_state,
@@ -247,13 +245,12 @@ pub(super) async fn submit_batch_operation(
         }
     }
 
-    // Dry-run preview (issue #769). Resolve the SAME filter across every shard
-    // with the `apply_batch_filters` predicate of the real submit. Return a
-    // 200 preview with an exact matched_count, a per-shard breakdown, and a
-    // bounded sample. It performs ZERO writes: no job row, no transitions, no
-    // signals, and, per the read-only contract, no audit row. It skips the
-    // Signal `signal_name` requirement and the signal-payload cap on purpose.
-    // The preview reports blast radius, not signal validity.
+    // Dry-run preview. Resolve the SAME filter across every shard with the `apply_batch_filters`
+    // predicate of the real submit. Return a 200 preview with an exact matched_count, a per-shard
+    // breakdown, and a bounded sample. It performs ZERO writes: no job row, no transitions, no
+    // signals, and, per the read-only contract, no audit row. It skips the Signal `signal_name`
+    // requirement and the signal-payload cap on purpose. The preview reports blast radius, not
+    // signal validity.
     if request.dry_run {
         if request.filter.is_empty() {
             return Err(AutumnError::bad_request_msg(batch::BATCH_EMPTY_FILTER_ERR));
@@ -265,13 +262,11 @@ pub(super) async fn submit_batch_operation(
         // or misconfigured storage return the storage error, not an empty
         // fan-out.
         let _pool = api_state.storage_pool().map_err(map_error)?;
-        // Fan out across the ROUTER-KNOWN shard set — every shard with a live
-        // pool AND every shard the router advertises via
-        // `readable_shards`/`default_shard`. In a shard-add rollout, a shard
-        // with no pool here yet goes into `unavailable_shards`, so `status`
-        // becomes `partial` (issue #769). Silently omitting it would let
-        // `status` read `complete` for a shard that was never queried. Mirrors
-        // `observe_shards`/`workflow_count`.
+        // Fan out across the ROUTER-KNOWN shard set — every shard with a live pool AND every shard
+        // the router advertises via `readable_shards`/`default_shard`. In a shard-add rollout, a
+        // shard with no pool here yet goes into `unavailable_shards`, so `status` becomes
+        // `partial`. Silently omitting it would let `status` read `complete` for a shard that was
+        // never queried. Mirrors `observe_shards`/`workflow_count`.
         let pools = crate::shard_fanout::pools_by_shard(&api_state);
         let expected = crate::shard_fanout::expected_shards(&api_state, &pools);
         // Track how many sample rows are already pulled, to SKIP the sample
@@ -378,8 +373,8 @@ pub(super) async fn submit_batch_operation(
     // Persist the row on the default shard. The executor will fan out across
     // every configured shard at run time via iter_shards().
     let mut conn = acquire_conn(pool.default_pool()).await?;
-    // The registry holds the write codec (issue #2043). The API mirror serves
-    // the read path, and it defaults to the identity registry.
+    // The registry holds the write codec. The API mirror serves the read path, and it defaults to
+    // the identity registry.
     let write_codecs = api_state.runtime().map_or_else(
         |_| api_state.payload_codecs(),
         |rt| rt.registry.payload_codecs().clone(),

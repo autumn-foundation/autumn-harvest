@@ -32,13 +32,11 @@ pub(super) async fn list_workflows(
     use axum::response::IntoResponse as _;
     let pairs = crate::strict_query::decode_or_autumn_error(raw_query.as_deref())?;
     let filters = parse_workflow_filters(&pairs)?;
-    // PR #1139: `no_progress_minutes` (stalled-workflow discovery, issue #486)
-    // and `history_bloat_min_events` (history-bloat discovery, issue #704) are
-    // mutually exclusive discovery paths. Each sorts by a different value
-    // (staleness vs. current history size) that the other loader ignores.
-    // Letting one win would silently drop the other filter. Reject the
-    // combination with a clear `400`, as the pagination combo below does
-    // (AC7: never a silent, mis-filtered page).
+    // `no_progress_minutes` (stalled-workflow discovery) and `history_bloat_min_events`
+    // (history-bloat discovery) are mutually exclusive discovery paths. Each sorts by a different
+    // value (staleness vs. current history size) that the other loader ignores. Letting one win
+    // would silently drop the other filter. Reject the combination with a clear `400`, as the
+    // pagination combo below does (never a silent, mis-filtered page).
     if filters.no_progress_minutes.is_some() && filters.history_bloat_min_events.is_some() {
         return Err(AutumnError::bad_request_msg(
             "no_progress_minutes and history_bloat_min_events are two separate discovery paths \
@@ -46,10 +44,9 @@ pub(super) async fn list_workflows(
         ));
     }
     if filters.no_progress_minutes.is_some() {
-        // Stalled-workflow discovery (issue #486). The happy path returns a
-        // bare array, with no cursor pagination. An unreachable shard (issue
-        // #756) degrades it to the `{ workflows, status, unavailable_shards }`
-        // envelope instead of a `500`.
+        // Stalled-workflow discovery. The happy path returns a bare array, with no cursor
+        // pagination. An unreachable shard degrades it to the `{ workflows, status,
+        // unavailable_shards }` envelope instead of a `500`.
         let page = load_stalled_workflows_from_shards(&api_state, &filters).await?;
         return Ok(fanout_list_json(
             "workflows",
@@ -60,14 +57,12 @@ pub(super) async fn list_workflows(
         .into_response());
     }
     if filters.history_bloat_min_events.is_some() {
-        // Early-warning discovery for history bloat (issue #704, AC1). A
-        // dedicated non-terminal-only path, sorted by size; see
-        // `load_history_bloat_workflows`. It is a separate param from
-        // `min_history_events` (issue #493), so that filter still composes with
-        // `state=`/pagination; see `WorkflowFilters::min_history_events`.
-        // The sort value is computed, with no keyset column. So cursor
-        // pagination fails up front with a clear `400`, never a silent,
-        // wrongly-ordered page (AC7).
+        // Early-warning discovery for history bloat. A dedicated non-terminal-only path, sorted by
+        // size; see `load_history_bloat_workflows`. It is a separate param from
+        // `min_history_events`, so that filter still composes with `state=`/pagination; see
+        // `WorkflowFilters::min_history_events`. The sort value is computed, with no keyset column.
+        // So cursor pagination fails up front with a clear `400`, never a silent, wrongly-ordered
+        // page.
         if filters.paginated {
             return Err(AutumnError::bad_request_msg(
                 "history_bloat_min_events is not supported together with cursor/page_size/order \
@@ -91,10 +86,9 @@ pub(super) async fn list_workflows(
         .map(StalledWorkflowRow::from)
         .collect();
     if filters.paginated {
-        // Opt-in envelope: callers that passed cursor/page_size/order get the
-        // paginated response shape { workflows, next_cursor }. The partial-
-        // availability fields (issue #756) are additive here — the object
-        // already exists — so they are always present (empty on the happy path).
+        // Opt-in envelope: callers that passed cursor/page_size/order get the paginated response
+        // shape { workflows, next_cursor }. The partial- availability fields are additive here —
+        // the object already exists — so they are always present (empty on the happy path).
         Ok(Json(WorkflowListPage {
             workflows: rows,
             next_cursor: page.next_cursor,
@@ -103,9 +97,8 @@ pub(super) async fn list_workflows(
         })
         .into_response())
     } else {
-        // Legacy default: bare array on the happy path (byte-for-byte unchanged,
-        // AC3); the `{ workflows, status, unavailable_shards }` envelope only on
-        // shard degradation (issue #756, AC1/AC2).
+        // Legacy default: bare array on the happy path (byte-for-byte unchanged). The `{ workflows,
+        // status, unavailable_shards }` envelope appears only on shard degradation.
         Ok(
             fanout_list_json("workflows", rows, page.status, &page.unavailable_shards)?
                 .into_response(),
@@ -113,17 +106,16 @@ pub(super) async fn list_workflows(
     }
 }
 
-// ── Issue #752: tiered/summary retention list route ──────────────────────────
+// ── Tiered/summary retention list route ──────────────────────────
 
 const DEFAULT_SUMMARY_LIMIT: i64 = 50;
 const MAX_SUMMARY_LIMIT: i64 = 500;
 
-/// Parsed query params for `GET /workflows/summaries` (issue #752).
+/// Parsed query params for `GET /workflows/summaries`.
 ///
-/// Mirrors the `GET /workflows` filter vocabulary against the summary tier:
-/// `workflow_name`, `workflow_id`, `state`, a completed-time range and
-/// `search_attr` containment. It uses the same keyset-cursor pagination
-/// (issue #498), keyed on `(completed_at, execution_id)`.
+/// Mirrors the `GET /workflows` filter vocabulary against the summary tier: `workflow_name`,
+/// `workflow_id`, `state`, a completed-time range and `search_attr` containment. It uses the same
+/// keyset-cursor pagination, keyed on `(completed_at, execution_id)`.
 #[derive(Debug, Default, Clone)]
 pub struct SummaryListFilters {
     pub(crate) limit: i64,
@@ -134,12 +126,11 @@ pub struct SummaryListFilters {
     pub(crate) completed_after: Option<jiff::Timestamp>,
     pub(crate) completed_before: Option<jiff::Timestamp>,
     pub(crate) cursor: Option<(jiff::Timestamp, uuid::Uuid)>,
-    /// Sort direction (issue #752, AC4 — parity with `GET /workflows`). Defaults
-    /// to `Desc` (newest-first).
+    /// Sort direction, as on `GET /workflows`. Defaults to `Desc` (newest-first).
     pub(crate) order: WorkflowSortOrder,
 }
 
-/// Parse `GET /workflows/summaries` query params (issue #752).
+/// Parse `GET /workflows/summaries` query params.
 ///
 /// Malformed params return `400` with a JSON error body (never `500`, never a
 /// silent empty match). `limit` clamps to `[1, MAX_SUMMARY_LIMIT]` (default
@@ -223,14 +214,14 @@ pub fn parse_summary_filters(
                 filters.completed_before = Some(dt);
             }
             "cursor" => {
-                // Reuse the `<rfc3339>|<uuid>` opaque cursor format (issue #498);
-                // here the timestamp is `completed_at` rather than `created_at`.
+                // Reuse the `<rfc3339>|<uuid>` opaque cursor format; here the timestamp is
+                // `completed_at` rather than `created_at`.
                 let decoded = parse_workflow_cursor(value.trim())?;
                 filters.cursor = Some((decoded.created_at, decoded.exec_id));
             }
             "order" => {
-                // AC4 parity with `GET /workflows`: accept only `asc`/`desc`,
-                // 400 on anything else (never a silent fallback to desc).
+                // Same rule as `GET /workflows`: accept only `asc`/`desc`, 400 on anything else
+                // (never a silent fallback to desc).
                 filters.order = match value.trim().to_ascii_lowercase().as_str() {
                     "asc" => WorkflowSortOrder::Asc,
                     "desc" => WorkflowSortOrder::Desc,
@@ -254,11 +245,11 @@ pub fn parse_summary_filters(
     Ok(filters)
 }
 
-/// One row of `GET /workflows/summaries` (issue #752).
+/// One row of `GET /workflows/summaries`.
 ///
-/// Flattens the [`ExecutionSummary`] columns and adds `summarized: true` +
-/// `history_available: false` so a summary is unambiguously distinguishable
-/// from a live execution returned by `GET /workflows` (AC4).
+/// Flattens the [`ExecutionSummary`] columns and adds `summarized: true` + `history_available:
+/// false` so a summary is unambiguously distinguishable from a live execution returned by `GET
+/// /workflows`.
 #[derive(Debug, Serialize)]
 pub struct SummaryListItem {
     #[serde(flatten)]
@@ -270,22 +261,20 @@ pub struct SummaryListItem {
     pub(crate) history_available: bool,
 }
 
-/// Response envelope for `GET /workflows/summaries` (issue #752), mirroring the
-/// paginated `GET /workflows` shape `{ ..., next_cursor }`.
+/// Response envelope for `GET /workflows/summaries`, mirroring the paginated `GET /workflows` shape
+/// `{..., next_cursor }`.
 #[derive(Debug, Serialize)]
 pub struct SummaryListPage {
     pub(crate) summaries: Vec<SummaryListItem>,
     pub(crate) next_cursor: Option<String>,
 }
 
-/// `GET /workflows/summaries` — list retention-demoted execution summaries
-/// (issue #752). Admin-guarded (summaries can carry retained/redacted
-/// payloads).
+/// `GET /workflows/summaries` — list retention-demoted execution summaries. Admin-guarded
+/// (summaries can carry retained/redacted payloads).
 ///
-/// Cross-shard fan-out + merge with the same `(completed_at DESC,
-/// execution_id DESC)` keyset ordering and opaque cursor as `GET /workflows`
-/// (issue #498). Each item carries `summarized: true` / `history_available:
-/// false` so a summary is never mistaken for a live execution.
+/// Cross-shard fan-out + merge with the same `(completed_at DESC, execution_id DESC)` keyset
+/// ordering and opaque cursor as `GET /workflows`. Each item carries `summarized: true` /
+/// `history_available: false` so a summary is never mistaken for a live execution.
 pub(super) async fn list_workflow_summaries(
     Extension(api_state): Extension<HarvestApiState>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
@@ -307,12 +296,12 @@ pub(super) async fn list_workflow_summaries(
     }))
 }
 
-/// Load execution summaries from every shard with keyset pagination (issue
-/// #752), mirroring `load_workflows_from_shards`.
+/// Load execution summaries from every shard with keyset pagination, mirroring
+/// `load_workflows_from_shards`.
 ///
-/// Each shard is over-fetched by one probe row; after the cross-shard merge and
-/// truncation a `next_cursor` is derived from the last kept row. An unreachable
-/// shard hard-fails the call (matching `GET /workflows`).
+/// Each shard is over-fetched by one probe row; after the cross-shard merge and truncation a
+/// `next_cursor` is derived from the last kept row. An unreachable shard hard-fails the call
+/// (matching `GET /workflows`).
 async fn load_summaries_from_shards(
     api_state: &HarvestApiState,
     filters: &SummaryListFilters,
@@ -374,7 +363,7 @@ async fn load_summaries_from_shards(
     Ok((rows, next_cursor))
 }
 
-/// `GET /workflows/count` — grouped execution-count fleet snapshot (issue #544).
+/// `GET /workflows/count` — grouped execution-count fleet snapshot.
 ///
 /// Groups `harvest_workflow_executions` rows by `state` and/or `workflow_name`
 /// (default: `state`) with a real per-shard SQL `GROUP BY … COUNT(*)`, summed
@@ -397,7 +386,7 @@ pub(super) async fn count_workflows(
     ))
 }
 
-/// `GET /admin/usage` — historical per-tenant/per-workflow usage report (issue #596).
+/// `GET /admin/usage` — historical per-tenant/per-workflow usage report.
 ///
 /// The historical companion to the point-in-time `GET /admin/concurrency`
 /// endpoint. It aggregates durable data (`harvest_workflow_executions` and
@@ -421,8 +410,8 @@ pub(super) async fn usage_report(
     Ok(Json(response))
 }
 
-/// `GET /workflows/registered` — list all registered workflow types with
-/// their optional JSON Schema, description, and type information (issue #373).
+/// `GET /workflows/registered` — list all registered workflow types with their optional JSON
+/// Schema, description, and type information.
 ///
 /// Returns an array of [`RegisteredWorkflowRecord`] objects sorted by name.
 /// Workflows that have not opted into schema publishing return `null` for
@@ -441,8 +430,8 @@ pub(super) async fn list_registered_workflows(
     Ok(Json(records))
 }
 
-/// `GET /workflows/registered/{name}/schema` — return the schema record for a
-/// single registered workflow type (issue #373).
+/// `GET /workflows/registered/{name}/schema` — return the schema record for a single registered
+/// workflow type.
 ///
 /// Returns `200` with the [`RegisteredWorkflowRecord`] when the workflow is
 /// known, or `404` when the name is not registered.
@@ -469,8 +458,8 @@ pub(super) async fn get_registered_workflow_schema(
     )
 }
 
-/// `GET /workflows/registered/{name}/interface`: a registered workflow type's
-/// signal, query and update handlers (issue #610).
+/// `GET /workflows/registered/{name}/interface`: a registered workflow type's signal, query and
+/// update handlers.
 ///
 /// Each handler carries an optional argument/response JSON Schema and
 /// description. Returns `200` with a [`WorkflowInterfaceRecord`], or `404`
@@ -532,14 +521,13 @@ pub(super) async fn get_registered_workflow_interface(
     .into_response()
 }
 
-/// Build a `400 Bad Request` response for an interaction payload that failed
-/// its published `arg_schema` (issue #610).
+/// Build a `400 Bad Request` response for an interaction payload that failed its published
+/// `arg_schema`.
 ///
-/// Mirrors the `POST /workflows/{name}/start` input-validation response shape
-/// (issue #373): `{ "error": "...", "violations": [{ "message", "field_path" }] }`
-/// where each `field_path` is a JSON Pointer (RFC 6901). Used by the signal,
-/// signal-with-start, and update HTTP entry points to reject a structurally
-/// invalid payload *before* it is durably enqueued.
+/// Mirrors the `POST /workflows/{name}/start` input-validation response shape: `{ "error": "...",
+/// "violations": [{ "message", "field_path" }] }` where each `field_path` is a JSON Pointer (RFC
+/// 6901). Used by the signal, signal-with-start, and update HTTP entry points to reject a
+/// structurally invalid payload *before* it is durably enqueued.
 pub(super) fn schema_validation_response(
     error: &'static str,
     violations: Vec<autumn_harvest::info::SchemaViolation>,
@@ -557,7 +545,7 @@ pub(super) fn schema_validation_response(
         .into_response()
 }
 
-/// Coerce a raw predicate token to a typed JSON scalar (issue #506).
+/// Coerce a raw predicate token to a typed JSON scalar.
 ///
 /// A token that parses as a number becomes a number with all its digits. The
 /// exact literals `true`/`false` become a `Bool`. Everything else stays a
@@ -583,8 +571,7 @@ pub fn coerce_scalar(raw: &str) -> JsonText {
     .into()
 }
 
-/// Parse a single `search_attr_filter=key:op:value` query value into a typed
-/// predicate (issue #506).
+/// Parse a single `search_attr_filter=key:op:value` query value into a typed predicate.
 ///
 /// Format: `key:op[:value]`. The value is the `splitn(3, ':')` remainder so it
 /// may itself contain `:` (RFC 3339 timestamps) and `,` (set members). Only
@@ -651,8 +638,8 @@ pub fn parse_search_attr_filter(raw: &str) -> Result<SearchAttrPredicate, Autumn
     };
 
     match op {
-        // Trim the value before coercion so whitespace cannot silently flip the
-        // inferred type (matches the `in`/comparison ops, issue #506 review).
+        // Trim the value before coercion so whitespace cannot silently flip the inferred type, as
+        // the `in` and comparison ops do.
         "eq" => Ok(SearchAttrPredicate::Eq {
             key: key.to_string(),
             value: coerce_scalar(require_value(raw, "eq")?.trim()),
@@ -702,12 +689,11 @@ pub fn parse_search_attr_filter(raw: &str) -> Result<SearchAttrPredicate, Autumn
 
 /// Parse the management-API query string into a `WorkflowFilters`.
 ///
-/// State values are comma-separated (or repeated `state=`) and validated
-/// against `KNOWN_WORKFLOW_STATES`. `search_attr=` values must be `key:value`
-/// and are repeatable; each entry contributes a separate JSONB containment
-/// predicate so repeats narrow rather than widen. `search_attr_filter=` values
-/// are typed comparison/set predicates (issue #506), also repeatable and
-/// combined with `AND`.
+/// State values are comma-separated (or repeated `state=`) and validated against
+/// `KNOWN_WORKFLOW_STATES`. `search_attr=` values must be `key:value` and are repeatable; each
+/// entry contributes a separate JSONB containment predicate so repeats narrow rather than widen.
+/// `search_attr_filter=` values are typed comparison/set predicates, also repeatable and combined
+/// with `AND`.
 #[allow(clippy::too_many_lines)]
 pub fn parse_workflow_filters(pairs: &[(String, String)]) -> Result<WorkflowFilters, AutumnError> {
     let mut limit_raw: Option<i64> = None;
@@ -773,7 +759,7 @@ pub fn parse_workflow_filters(pairs: &[(String, String)]) -> Result<WorkflowFilt
                 object.insert(attr_key.to_string(), Value::String(raw_val.to_string()));
                 filters.search_attrs.push(Value::Object(object));
             }
-            // Issue #506: typed comparison/set predicates. Repeatable; ANDed.
+            // Typed comparison/set predicates. Repeatable; ANDed.
             "search_attr_filter" => {
                 let predicate = parse_search_attr_filter(value)?;
                 filters.search_attr_predicates.push(predicate);
@@ -834,14 +820,12 @@ pub fn parse_workflow_filters(pairs: &[(String, String)]) -> Result<WorkflowFilt
                 filters.legal_hold = value.trim().eq_ignore_ascii_case("true");
             }
             "start_source" => {
-                // Issue #740: bounded provenance filter. Accept any known
-                // `StartSource` variant or the literal "unknown" (matches
-                // NULL / pre-upgrade rows). A blank/whitespace-only value is
-                // treated as absent (no filter), matching the state/workflow_name/
-                // owner siblings. A non-empty *invalid* value is rejected with a
-                // 400 (never a silent empty match, never a 500). `from_str` maps
-                // unrecognized input to `Unknown`, so a non-"unknown" value
-                // that parses to `Unknown` is an invalid source string.
+                // Bounded provenance filter. Accept any known `StartSource` variant or the literal
+                // "unknown" (matches NULL / pre-upgrade rows). A blank/whitespace-only value is
+                // treated as absent (no filter), matching the state/workflow_name/ owner siblings.
+                // A non-empty *invalid* value is rejected with a 400 (never a silent empty match,
+                // never a 500). `from_str` maps unrecognized input to `Unknown`, so a non-"unknown"
+                // value that parses to `Unknown` is an invalid source string.
                 let trimmed = value.trim().to_ascii_lowercase();
                 if !trimmed.is_empty() {
                     let parsed = autumn_harvest::StartSource::from_str(&trimmed);
@@ -862,9 +846,8 @@ pub fn parse_workflow_filters(pairs: &[(String, String)]) -> Result<WorkflowFilt
                 filters.min_history_events = Some(parsed);
             }
             "history_bloat_min_events" => {
-                // Issue #704, AC1/AC7: deliberately a distinct query param from
-                // `min_history_events` above (issue #493) — see the field doc
-                // comment on `WorkflowFilters::history_bloat_min_events`.
+                // Deliberately a distinct query param from `min_history_events` above — see the
+                // field doc comment on `WorkflowFilters::history_bloat_min_events`.
                 let parsed = value.trim().parse::<u64>().map_err(|_| {
                     AutumnError::bad_request_msg(format!(
                         "invalid history_bloat_min_events '{value}'; expected a non-negative integer"
@@ -872,7 +855,7 @@ pub fn parse_workflow_filters(pairs: &[(String, String)]) -> Result<WorkflowFilt
                 })?;
                 filters.history_bloat_min_events = Some(parsed);
             }
-            // ── Issue #498: time-range, prefix, and pagination params ────────
+            // ── Time-range, prefix, and pagination params ────────
             "started_after" => {
                 let dt = autumn_harvest::time::parse::rfc3339(value.trim())
                     .map_err(|_| {
@@ -915,8 +898,8 @@ pub fn parse_workflow_filters(pairs: &[(String, String)]) -> Result<WorkflowFilt
                         "invalid page_size '{value}'; expected a positive integer"
                     ))
                 })?;
-                // Tracked separately from `limit` so `page_size` always wins
-                // regardless of query-parameter order (issue #498 review).
+                // Tracked separately from `limit` so `page_size` always wins regardless of
+                // query-parameter order.
                 page_size_raw = Some(parsed);
                 filters.paginated = true;
             }

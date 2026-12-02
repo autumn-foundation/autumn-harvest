@@ -23,17 +23,16 @@ use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use serde_json::Value;
 
-// ── Per-activity-type pause / resume (issue #807) ────────────────────────────
+// ── Per-activity-type pause / resume ────────────────────────────
 //
-// The queue-pause sibling (#619) is the direct prior art for every helper in
-// this block. The shapes are deliberately identical, one granularity down. They
-// share the fleet-wide fan-out and the per-shard loop that collects rather than
-// aborts. They share the 207 partial-application contract, the earliest-hold /
-// longest-hold provenance rules and the audited-rejection path. A genuinely
-// feature-neutral helper is REUSED, not copied. See
-// `queue_pause_partial_status`, `queue_pause_attach_partial`,
-// `HoldGroupFold`/`ReleasedHoldGroup` and `released_holds_audit_reason`. So the
-// two features can never drift on the parts an operator reads.
+// The queue-pause sibling is the direct prior art for every helper in this block. The shapes are
+// deliberately identical, one granularity down. They share the fleet-wide fan-out and the per-shard
+// loop that collects rather than aborts. They share the 207 partial-application contract, the
+// earliest-hold / longest-hold provenance rules and the audited-rejection path. A genuinely
+// feature-neutral helper is REUSED, not copied. See `queue_pause_partial_status`,
+// `queue_pause_attach_partial`, `HoldGroupFold`/`ReleasedHoldGroup` and
+// `released_holds_audit_reason`. So the two features can never drift on the parts an operator
+// reads.
 //
 // The one structural difference is the read side. A queue is visible only
 // through its pause row. An activity **type** has a registered catalogue, so
@@ -92,21 +91,19 @@ pub struct ResumeActivityRequest {}
 /// rendering bug.
 const DEFAULT_ACTIVITY_PAUSE_REASON: &str = "operator pause (no reason given)";
 
-/// Resolve every shard an activity pause/resume must touch, plus any shard the
-/// router knows about that this process has no pool for.
+/// Resolve every shard an activity pause/resume must touch, plus any shard the router knows about
+/// that this process has no pool for.
 ///
-/// Always fleet-wide. Issue #807's contract is that a hold "applies on every
-/// shard and every worker". The queue sibling exposes a `shard_id` scope. Here
-/// there is no per-shard variant to resolve and no `unknown shard_id`
-/// rejection. The core still carries a `scope_shard_id` column, which a future
-/// scoped surface or the CLI can write. So the read and mutation responses
-/// report it verbatim. This route always writes `NULL`.
+/// Always fleet-wide: the contract is that a hold "applies on every shard and every worker". The
+/// queue sibling exposes a `shard_id` scope. Here there is no per-shard variant to resolve and no
+/// `unknown shard_id` rejection. The core still carries a `scope_shard_id` column, which a future
+/// scoped surface or the CLI can write. So the read and mutation responses report it verbatim. This
+/// route always writes `NULL`.
 ///
-/// The expected-shard set comes from [`shard_fanout::expected_shards`], not the
-/// local pool map. The router may know a shard that this process has no pool
-/// for yet, during a shard-add rollout. Such a shard must be *reported*, never
-/// silently omitted. Omitting it would let a hold return an unqualified success
-/// while that shard kept dispatching into the outage.
+/// The expected-shard set comes from [`shard_fanout::expected_shards`], not the local pool map. The
+/// router may know a shard that this process has no pool for yet, during a shard-add rollout. Such
+/// a shard must be *reported*, never silently omitted. Omitting it would let a hold return an
+/// unqualified success while that shard kept dispatching into the outage.
 fn activity_pause_target_pools(
     api_state: &HarvestApiState,
 ) -> Result<QueuePauseTargets, AutumnError> {
@@ -277,7 +274,7 @@ async fn write_activity_pause_audit(
     }
 }
 
-/// Emit the issue #807 pause/resume counter, best-effort.
+/// Emit the pause/resume counter, best-effort.
 ///
 /// `changed_state` implements [`METRIC_ACTIVITY_PAUSE_ACTIONS`]'s documented
 /// emission contract: count only when the action genuinely flipped the hold,
@@ -301,15 +298,13 @@ fn record_activity_pause_metric(
         return;
     }
     if let Ok(runtime) = api_state.runtime() {
-        // Bucket an UNREGISTERED name to the sentinel before it becomes a metric
-        // label. The pause routes accept unregistered names on purpose. An
-        // operator must be able to pre-pause an activity before its fleet rolls
-        // out, and a paused-but-unregistered hold must stay inspectable. So the
-        // raw name is caller-controlled free text. It is bounded in length, but
-        // not in CARDINALITY, which is what ADR-0001 §7 forbids. A remediation
-        // script templating a tenant id into the name would otherwise mint one
-        // permanent series per tenant. Same fix as the #684 update-name label.
-        // The durable row and the read API keep the raw name.
+        // Bucket an UNREGISTERED name to the sentinel before it becomes a metric label. The pause
+        // routes accept unregistered names on purpose. An operator must be able to pre-pause an
+        // activity before its fleet rolls out, and a paused-but-unregistered hold must stay
+        // inspectable. So the raw name is caller-controlled free text. It is bounded in length, but
+        // not in CARDINALITY, which is what ADR-0001 §7 forbids. A remediation script templating a
+        // tenant id into the name would otherwise mint one permanent series per tenant. Same fix as
+        // the update-name label. The durable row and the read API keep the raw name.
         let label = if runtime.registry.activities.contains_key(activity_name) {
             activity_name
         } else {
@@ -612,8 +607,7 @@ fn resolve_pause_operator_label(requested: Option<&str>, actor: &str) -> (String
     (paused_by, on_behalf_of)
 }
 
-/// `POST /activities/{activity_name}/pause` — hold dispatch for one activity
-/// type, fleet-wide (issue #807).
+/// `POST /activities/{activity_name}/pause` — hold dispatch for one activity type, fleet-wide.
 ///
 /// Held tasks stay `PENDING`: a pause never fails, retries, or dead-letters
 /// work, and never aborts an already-`RUNNING` activity. Idempotent —
@@ -689,13 +683,12 @@ pub(super) async fn pause_activity_handler(
     };
 
     let partial = (!failures.is_empty()).then(|| failures.join("; "));
-    // Carry the reason into the audit row: the pause row that holds it is
-    // deleted on resume, so this is its only permanent home. It is the
-    // EFFECTIVE provenance, not the request's. `pause_activity` preserves each
-    // shard's original row on an idempotent re-pause. Echoing the request would
-    // record a reason in effect on no shard at all (issue #807 review).
-    // `on_behalf_of` stays request-scoped by contrast. It records what THIS
-    // caller claimed, a security fact about the request, not the hold.
+    // Carry the reason into the audit row: the pause row that holds it is deleted on resume, so
+    // this is its only permanent home. It is the EFFECTIVE provenance, not the request's.
+    // `pause_activity` preserves each shard's original row on an idempotent re-pause. Echoing the
+    // request would record a reason in effect on no shard at all. `on_behalf_of` stays
+    // request-scoped by contrast. It records what THIS caller claimed, a security fact about the
+    // request, not the hold.
     let audit_context = activity_pause_audit_context(
         held_holds_audit_reason(&provenance.held_groups).as_deref(),
         on_behalf_of.as_deref(),
@@ -855,7 +848,7 @@ fn activity_pause_audit_context(
     (!parts.is_empty()).then(|| parts.join(" | "))
 }
 
-/// `POST /activities/{activity_name}/resume` — release the hold (issue #807).
+/// `POST /activities/{activity_name}/resume` — release the hold.
 ///
 /// Held tasks become claimable again at once. The time they spent held is
 /// credited back to `scheduled_at`, so the thaw does not retroactively
@@ -1003,9 +996,8 @@ fn activity_resume_response(
 /// type, independent of whether it is paused.
 #[derive(Clone, Copy)]
 pub(super) struct ActivityCatalogEntry {
-    /// The queue this activity dispatches on (`"default"` when undeclared).
-    /// An operator needs it to choose between this per-type hold and the
-    /// coarser queue pause (#619).
+    /// The queue this activity dispatches on (`"default"` when undeclared). An operator needs it to
+    /// choose between this per-type hold and the coarser queue pause.
     pub(super) queue_name: &'static str,
     /// Local activities run inline on the workflow worker and never take a
     /// `harvest_task_queue` row, so a pause cannot hold one. Reported so the
@@ -1039,14 +1031,12 @@ fn registered_activity_catalog(
 ///
 /// # Why a pause on a local activity must be refused, not recorded
 ///
-/// A `local = true` activity (issue #98) runs **inline on the workflow worker**
-/// inside the workflow task. It never takes a `harvest_task_queue` row. So the
-/// claim-path gate this feature is built on has nothing to skip. The pause row
-/// is written, the read model reports a hold, and every new invocation keeps
-/// running. Answering `ok: true` / `newly_paused: true` there is worse than
-/// answering nothing. During an incident it is the single call an operator
-/// makes to stop a broken dependency, and nobody re-reads a mutation that said
-/// it worked.
+/// A `local = true` activity runs **inline on the workflow worker** inside the workflow task. It
+/// never takes a `harvest_task_queue` row. So the claim-path gate this feature is built on has
+/// nothing to skip. The pause row is written, the read model reports a hold, and every new
+/// invocation keeps running. Answering `ok: true` / `newly_paused: true` there is worse than
+/// answering nothing. During an incident it is the single call an operator makes to stop a broken
+/// dependency, and nobody re-reads a mutation that said it worked.
 ///
 /// [`::autumn_harvest::activity_pause::validate_activity_name`] rejects a
 /// whitespace-padded name rather than trimming it, for the same reason. Only
@@ -1080,8 +1070,8 @@ pub(super) fn local_activity_pause_refusal(
         })
 }
 
-/// [`prepare_activity_pause_targets`] plus the pause-only refusal of an
-/// activity a hold could not possibly reach (issue #807 review).
+/// [`prepare_activity_pause_targets`] plus the pause-only refusal of an activity a hold could not
+/// possibly reach.
 ///
 /// The refusal runs AFTER name validation, so a malformed name still reports
 /// the malformation rather than this. It runs BEFORE any pause row is written,
@@ -1096,7 +1086,7 @@ pub(super) fn local_activity_pause_refusal(
 /// as remote matches how an unregistered name is already handled. Failing
 /// closed would refuse EVERY pause during the boot window. That includes the
 /// ordinary remote ones an operator needs most mid-incident. The case it would
-/// guard is merely today's behaviour.
+/// guard, a local pause in the boot window, is then accepted without the check.
 #[allow(clippy::result_large_err)]
 async fn prepare_activity_pause_targets_checked(
     api_state: &HarvestApiState,
@@ -1217,20 +1207,18 @@ fn insert_activity_pause_fields(
     );
 }
 
-/// A single-activity read found nothing: is that a definitive "does not exist",
-/// or an unanswerable question?
+/// A single-activity read found nothing: is that a definitive "does not exist", or an unanswerable
+/// question?
 ///
-/// Returning `404` asserts nonexistence. That holds only when every expected
-/// shard was inspected. A pause row living **only** on an unreachable shard
-/// produces the same empty result. The routes deliberately accept unregistered
-/// names, since a management node need not register every activity the fleet
-/// runs. So this state is reachable, not theoretical. A `404` there tells an
-/// operator the hold does not exist while it holds work on the unread shard.
+/// Returning `404` asserts nonexistence. That holds only when every expected shard was inspected. A
+/// pause row living **only** on an unreachable shard produces the same empty result. The routes
+/// deliberately accept unregistered names, since a management node need not register every activity
+/// the fleet runs. So this state is reachable, not theoretical. A `404` there tells an operator the
+/// hold does not exist while it holds work on the unread shard.
 ///
-/// So the read fails **closed** with `503` while any shard is unaccounted for,
-/// and names those shards. The `(workflow_name, workflow_id)` resolver (issue
-/// #805) applies the same rule for the same reason: "fail closed with 503
-/// rather than risk a false 404".
+/// So the read fails **closed** with `503` while any shard is unaccounted for, and names those
+/// shards. The `(workflow_name, workflow_id)` resolver applies the same rule for the same reason:
+/// "fail closed with 503 rather than risk a false 404".
 pub(super) fn activity_missing_error(
     activity_name: &str,
     status: shard_fanout::FanoutStatus,
@@ -1255,10 +1243,9 @@ pub(super) fn activity_missing_error(
 
 /// The shard set a hold is expected to span, as a sorted `Vec`.
 ///
-/// One definition shared by the queue-pause (#619) and activity-pause (#807)
-/// read models. Both derive real coverage from the shards the fleet is
-/// *supposed* to have. Computing that two ways is how the two surfaces would
-/// come to disagree on whether one partially-applied hold is fleet-wide.
+/// One definition shared by the queue-pause and activity-pause read models. Both derive real
+/// coverage from the shards the fleet is *supposed* to have. Computing that two ways is how the two
+/// surfaces would come to disagree on whether one partially-applied hold is fleet-wide.
 pub(super) fn expected_shard_ids(api_state: &HarvestApiState) -> Vec<i32> {
     let pools = shard_fanout::pools_by_shard(api_state);
     shard_fanout::expected_shards(api_state, &pools)
@@ -1290,17 +1277,15 @@ pub(super) fn expected_shard_ids(api_state: &HarvestApiState) -> Vec<i32> {
 /// - `provenance_uniform` compares `(reason, paused_by, scope_shard_id)`. It
 ///   deliberately skips `paused_at`, since each shard stamps its own `NOW()`.
 ///
-/// `effective_scope` reports how much of the fleet the hold is **actually** in
-/// effect on. It derives from `expected_shards`, not from the stored
-/// `scope_shard_id` (issue #807 review). The distinction is load-bearing. A
-/// fleet-wide pause that only reached some shards returns 207 at mutation time.
-/// But the rows it *did* write are byte-identical to a complete hold
-/// (`scope_shard_id = NULL`), and the shards it missed hold no row at all. A
-/// later read that reaches every shard then has a `complete` status and rows
-/// that agree. Reading intent alone would present a clean fleet-wide hold while
-/// part of the fleet keeps dispatching the very activity the operator believes
-/// they stopped. An activity that is not held reports `null`: there is no hold,
-/// so there is no coverage, mirroring the other null provenance fields.
+/// `effective_scope` reports how much of the fleet the hold is **actually** in effect on. It
+/// derives from `expected_shards`, not from the stored `scope_shard_id`. The distinction is
+/// load-bearing. A fleet-wide pause that only reached some shards returns 207 at mutation time. But
+/// the rows it *did* write are byte-identical to a complete hold (`scope_shard_id = NULL`), and the
+/// shards it missed hold no row at all. A later read that reaches every shard then has a `complete`
+/// status and rows that agree. Reading intent alone would present a clean fleet-wide hold while
+/// part of the fleet keeps dispatching the very activity the operator believes they stopped. An
+/// activity that is not held reports `null`: there is no hold, so there is no coverage, mirroring
+/// the other null provenance fields.
 pub(super) fn merge_activity_catalog_rows(
     catalog: &std::collections::BTreeMap<String, ActivityCatalogEntry>,
     rows: Vec<(i32, ::autumn_harvest::activity_pause::PausedActivity)>,
@@ -1374,8 +1359,7 @@ async fn observe_activity_pause_rows(
     Ok(collect_fanout_rows(observations))
 }
 
-/// `GET /activities` — every registered activity type with its pause state
-/// (issue #807).
+/// `GET /activities` — every registered activity type with its pause state.
 pub(super) async fn list_activities_handler(
     Extension(api_state): Extension<HarvestApiState>,
 ) -> Result<Json<Value>, AutumnError> {
@@ -1391,8 +1375,7 @@ pub(super) async fn list_activities_handler(
     })))
 }
 
-/// `GET /activities/{activity_name}` — one activity type's pause state
-/// (issue #807).
+/// `GET /activities/{activity_name}` — one activity type's pause state.
 ///
 /// `404` when the name is neither registered on this node **nor** currently
 /// paused anywhere the read could reach. The pause arm of that rule matters. An

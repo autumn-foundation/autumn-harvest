@@ -41,15 +41,13 @@ use serde::{Deserialize, Serialize};
 /// Undo the pre-incremented `runs_started` slot of `trigger_schedule_now` when
 /// the trigger produced no run.
 ///
-/// The causes are a start failure, or an oversized input or throttle-admission
-/// error before the start primitive runs (issue #607). Do not guard the
-/// decrement on `exhausted_at IS NULL`. A scheduler tick can set
-/// `exhausted_at` after the pre-increment. The guard would then skip the
-/// rollback and leave `runs_started` inflated (issue #478). If the decrement
-/// brought `runs_started` below `max_runs`, clear any exhaustion the
-/// pre-increment caused. `next_run_at` is not restored here. A later
-/// `upsert_workflow_schedule` call recalculates it, such as on restart for a
-/// code-declared schedule.
+/// The causes are a start failure, or an oversized input or throttle-admission error before the
+/// start primitive runs. Do not guard the decrement on `exhausted_at IS NULL`. A scheduler tick can
+/// set `exhausted_at` after the pre-increment. The guard would then skip the rollback and leave
+/// `runs_started` inflated. If the decrement brought `runs_started` below `max_runs`, clear any
+/// exhaustion the pre-increment caused. `next_run_at` is not restored here. A later
+/// `upsert_workflow_schedule` call recalculates it, such as on restart for a code-declared
+/// schedule.
 pub(super) async fn rollback_manual_trigger_budget(
     sched_conn: &mut diesel_async::AsyncPgConnection,
     schedule_id: uuid::Uuid,
@@ -84,8 +82,7 @@ pub(super) async fn rollback_manual_trigger_budget(
     .await;
 }
 
-/// Build the atomic reservation UPDATE statement for a backfill dispatch
-/// (issue #688).
+/// Build the atomic reservation UPDATE statement for a backfill dispatch.
 ///
 /// This is a macro because the diesel `UpdateStatement` type with
 /// `.set(..).returning(..)` cannot be named cleanly or boxed here. The live
@@ -104,8 +101,8 @@ macro_rules! reserve_backfill_budget_slot_stmt {
             sdsl::harvest_schedules
                 .find($schedule_id)
                 .filter(sdsl::exhausted_at.is_null())
-                // Diesel does not group a raw fragment, and AND binds tighter than OR.
-                // Without the parentheses the guard matches other schedules (issue #2423).
+                // Diesel does not group a raw fragment, and AND binds tighter than OR. Without the
+                // parentheses the guard matches other schedules.
                 .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
                     "(max_runs IS NULL OR max_runs <= 0 OR runs_started < max_runs)",
                 )),
@@ -121,16 +118,14 @@ macro_rules! reserve_backfill_budget_slot_stmt {
 pub(super) use reserve_backfill_budget_slot_stmt;
 
 /// Build the "clear a stale `max_runs_exhausted` exhaustion" UPDATE used by
-/// `release_backfill_budget_slot` when a decrement drops `runs_started` back
-/// below the cap (issue #688 review). A macro (like
-/// `reserve_backfill_budget_slot_stmt!`) so the live path and the no-DB shape
-/// test share one source of truth. It is guarded on `exhausted_reason =
-/// 'max_runs_exhausted'`, so an `end_at` exhaustion set by a concurrent tick is
-/// NEVER resurrected. It is also guarded on `exhausted_at IS NOT NULL` and on
-/// the below-cap predicate, where `max_runs <= 0` means unlimited as in the
-/// reservation guard. It clears `exhausted_at`/`exhausted_reason` only. It does
-/// NOT touch `next_run_at`. The backfill transition no longer nulls it, so it
-/// keeps the tick's last valid forward pointer.
+/// `release_backfill_budget_slot` when a decrement drops `runs_started` back below the cap. A macro
+/// (like `reserve_backfill_budget_slot_stmt!`) so the live path and the no-DB shape test share one
+/// source of truth. It is guarded on `exhausted_reason = 'max_runs_exhausted'`, so an `end_at`
+/// exhaustion set by a concurrent tick is NEVER resurrected. It is also guarded on `exhausted_at IS
+/// NOT NULL` and on the below-cap predicate, where `max_runs <= 0` means unlimited as in the
+/// reservation guard. It clears `exhausted_at`/`exhausted_reason` only. It does NOT touch
+/// `next_run_at`. The backfill transition never nulls it, so it keeps the tick's last valid forward
+/// pointer.
 macro_rules! clear_stale_max_runs_exhaustion_stmt {
     ($schedule_id:expr, $at:expr) => {{
         use autumn_harvest::schema::harvest_schedules::dsl as sdsl;
@@ -139,8 +134,8 @@ macro_rules! clear_stale_max_runs_exhaustion_stmt {
                 .find($schedule_id)
                 .filter(sdsl::exhausted_at.is_not_null())
                 .filter(sdsl::exhausted_reason.eq("max_runs_exhausted"))
-                // Diesel does not group a raw fragment, and AND binds tighter than OR.
-                // Without the parentheses the guard matches other schedules (issue #2423).
+                // Diesel does not group a raw fragment, and AND binds tighter than OR. Without the
+                // parentheses the guard matches other schedules.
                 .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
                     "(max_runs IS NULL OR max_runs <= 0 OR runs_started < max_runs)",
                 )),
@@ -155,9 +150,8 @@ macro_rules! clear_stale_max_runs_exhaustion_stmt {
 #[cfg(test)]
 pub(super) use clear_stale_max_runs_exhaustion_stmt;
 
-/// Build the "re-arm `next_run_at`" UPDATE used by `release_backfill_budget_slot`
-/// (issue #688 review) after the clear above un-exhausts a
-/// `max_runs_exhausted` row.
+/// Build the "re-arm `next_run_at`" UPDATE used by `release_backfill_budget_slot` after the clear
+/// above un-exhausts a `max_runs_exhausted` row.
 ///
 /// A scheduler *tick* that exhausts the schedule nulls `next_run_at`
 /// (`tick_one_workflow_schedule` in scheduler.rs). The due-list query requires
@@ -187,12 +181,11 @@ macro_rules! rearm_backfill_next_run_stmt {
 #[cfg(test)]
 pub(super) use rearm_backfill_next_run_stmt;
 
-/// Atomically reserve one `max_runs` slot for a backfill dispatch (issue #688),
-/// mirroring `trigger_schedule_now`'s pre-increment. Runs on the schedule's own
-/// shard. Returns `Ok(Some(new_runs_started))` when a slot was reserved (the
-/// post-increment value), `Ok(None)` when the budget is exhausted (0 rows), or a
-/// DB error. Unlimited schedules (`max_runs IS NULL`) always reserve and
-/// increment for observability, matching the prior post-loop batch increment.
+/// Atomically reserve one `max_runs` slot for a backfill dispatch, mirroring
+/// `trigger_schedule_now`'s pre-increment. Runs on the schedule's own shard. Returns
+/// `Ok(Some(new_runs_started))` when a slot was reserved (the post-increment value), `Ok(None)`
+/// when the budget is exhausted (0 rows), or a DB error. Unlimited schedules (`max_runs IS NULL`)
+/// always reserve and increment, for observability.
 async fn reserve_backfill_budget_slot(
     sched_conn: &mut diesel_async::AsyncPgConnection,
     schedule_id: uuid::Uuid,
@@ -204,40 +197,34 @@ async fn reserve_backfill_budget_slot(
         .optional()
 }
 
-/// Release a `max_runs` slot reserved by `reserve_backfill_budget_slot` when the
-/// dispatch did not ultimately happen (issue #688). Decrement of `runs_started`,
-/// then a *guarded* clear of a `max_runs_exhausted` exhaustion when the decrement
-/// drops back below the cap.
+/// Release a `max_runs` slot reserved by `reserve_backfill_budget_slot` when the dispatch did not
+/// ultimately happen. Decrement of `runs_started`, then a *guarded* clear of a `max_runs_exhausted`
+/// exhaustion when the decrement drops back below the cap.
 ///
-/// The clear is guarded on `exhausted_reason = 'max_runs_exhausted'`. So an
-/// `end_at` exhaustion set by a concurrent tick is NEVER resurrected. A blanket
-/// clear could revive a *foreign* exhaustion. The target case is two
-/// concurrent near-cap backfill reservations that both increment
-/// `runs_started`. One transitions the row to `max_runs_exhausted` on the
-/// temporary count. The other slot then releases back below the cap
-/// (`AlreadyExists`, oversized input or admission error). A decrement-only
-/// release would leave the schedule stuck exhausted with a free slot.
-/// Neither UPDATE touches `next_run_at`. `transition_backfill_exhausted_if_reached`
-/// no longer nulls it. So the row keeps the tick's last valid forward pointer
-/// and returns to the due-list once un-exhausted.
+/// The clear is guarded on `exhausted_reason = 'max_runs_exhausted'`. So an `end_at` exhaustion set
+/// by a concurrent tick is NEVER resurrected. A blanket clear could revive a *foreign* exhaustion.
+/// The target case is two concurrent near-cap backfill reservations that both increment
+/// `runs_started`. One transitions the row to `max_runs_exhausted` on the temporary count. The
+/// other slot then releases back below the cap (`AlreadyExists`, oversized input or admission
+/// error). A decrement-only release would leave the schedule stuck exhausted with a free slot.
+/// Neither UPDATE touches `next_run_at`, and `transition_backfill_exhausted_if_reached` never nulls
+/// it. So the row keeps the tick's last valid forward pointer and returns to the due-list once
+/// un-exhausted.
 ///
-/// Conservative by design: at worst a released slot leaves the schedule marked
-/// exhausted with a spare slot (never an over-run). All UPDATEs are best-effort
-/// and warn on error so a leaked `+1` or a stale exhaustion is diagnosable rather
-/// than silently drifting.
+/// Conservative by design: at worst a released slot leaves the schedule marked exhausted with a
+/// spare slot (never an over-run). All UPDATEs are best-effort and warn on error so a leaked `+1`
+/// or a stale exhaustion is diagnosable rather than silently drifting.
 ///
-/// `rearm_next` (issue #688 review): a concurrent scheduler *tick* can exhaust
-/// a row mid-backfill and null its `next_run_at`. When the clear above
-/// un-exhausts that row, re-arm the forward pointer. The schedule then returns
-/// to the due-list and is not stranded until an unrelated PATCH or restart.
-/// `rearm_next` is the pre-tick due `next_run_at` snapshot from backfill
-/// request start. It is NOT a recompute from the release timestamp. It is
-/// `None` for a manual schedule with no due slot, so there is no re-arm.
-/// A recompute from `now` would advance PAST an already-due slot the tick
-/// skipped. That drops the run for a catchup schedule. The snapshot restores
-/// the exact slot to retry, and the tick refines it on its next firing. The
-/// guard (see `rearm_backfill_next_run_stmt!`) makes the common intra-backfill
-/// case a no-op, because the backfill transition never nulls `next_run_at`.
+/// `rearm_next`: a concurrent scheduler *tick* can exhaust a row mid-backfill and null its
+/// `next_run_at`. When the clear above un-exhausts that row, re-arm the forward pointer. The
+/// schedule then returns to the due-list and is not stranded until an unrelated PATCH or restart.
+/// `rearm_next` is the pre-tick due `next_run_at` snapshot from backfill request start. It is NOT a
+/// recompute from the release timestamp. It is `None` for a manual schedule with no due slot, so
+/// there is no re-arm. A recompute from `now` would advance PAST an already-due slot the tick
+/// skipped. That drops the run for a catchup schedule. The snapshot restores the exact slot to
+/// retry, and the tick refines it on its next firing. The guard (see
+/// `rearm_backfill_next_run_stmt!`) makes the common intra-backfill case a no-op, because the
+/// backfill transition never nulls `next_run_at`.
 async fn release_backfill_budget_slot(
     sched_conn: &mut diesel_async::AsyncPgConnection,
     schedule_id: uuid::Uuid,
@@ -259,9 +246,8 @@ async fn release_backfill_budget_slot(
             "issue #688: failed to release a reserved backfill max_runs slot; runs_started may be transiently inflated"
         );
     }
-    // If the decrement dropped runs_started back below the cap, clear a
-    // max_runs exhaustion from the transition of a *concurrent* near-cap
-    // backfill reservation (issue #688 review). Guarded so an end_at
+    // If the decrement dropped runs_started back below the cap, clear a max_runs exhaustion from
+    // the transition of a *concurrent* near-cap backfill reservation. Guarded so an end_at
     // exhaustion is never resurrected.
     match clear_stale_max_runs_exhaustion_stmt!(schedule_id, at)
         .execute(sched_conn)
@@ -296,24 +282,20 @@ async fn release_backfill_budget_slot(
     }
 }
 
-/// Build the "transition a backfill schedule to exhausted" UPDATE (issue #688).
+/// Build the "transition a backfill schedule to exhausted" UPDATE.
 ///
-/// A macro (like `reserve_backfill_budget_slot_stmt!` /
-/// `clear_stale_max_runs_exhaustion_stmt!` / `rearm_backfill_next_run_stmt!`) so
-/// the live path (`transition_backfill_exhausted_if_reached`) and the no-DB shape
-/// test share one source of truth. The WHERE clause reads `max_runs` and
-/// `runs_started` FROM THE ROW ITSELF, not a request-start snapshot. So it
-/// matches the same live row as the reservation UPDATE. That makes exhaustion
-/// race-safe against a concurrent `PATCH /admin/schedules/{id}` (issue #771)
-/// between the reservation and this call. A raised or removed cap no longer
-/// wrongly exhausts. A lowered cap correctly exhausts an at-cap row.
-/// `max_runs <= 0`/NULL are UNLIMITED (never exhaust), matching the reservation
-/// guard. Guarded on `exhausted_at IS NULL`, so there is no double-exhaust race
-/// with the tick. `next_run_at` is NOT touched. Backfill dispatches historical
-/// slots and does not own the forward-cadence pointer; the scheduler tick does.
-/// The `exhausted_at IS NULL` due-list filter already excludes an exhausted
-/// row. A null pointer would strand the schedule off the due-list once
-/// `release_backfill_budget_slot` clears the exhaustion.
+/// A macro (like `reserve_backfill_budget_slot_stmt!` / `clear_stale_max_runs_exhaustion_stmt!` /
+/// `rearm_backfill_next_run_stmt!`) so the live path (`transition_backfill_exhausted_if_reached`)
+/// and the no-DB shape test share one source of truth. The WHERE clause reads `max_runs` and
+/// `runs_started` FROM THE ROW ITSELF, not a request-start snapshot. So it matches the same live
+/// row as the reservation UPDATE. That makes exhaustion race-safe against a concurrent `PATCH
+/// /admin/schedules/{id}` between the reservation and this call. A raised or removed cap does not
+/// exhaust. A lowered cap correctly exhausts an at-cap row. `max_runs <= 0`/NULL are UNLIMITED
+/// (never exhaust), matching the reservation guard. Guarded on `exhausted_at IS NULL`, so there is
+/// no double-exhaust race with the tick. `next_run_at` is NOT touched. Backfill dispatches
+/// historical slots and does not own the forward-cadence pointer; the scheduler tick does. The
+/// `exhausted_at IS NULL` due-list filter already excludes an exhausted row. A null pointer would
+/// strand the schedule off the due-list once `release_backfill_budget_slot` clears the exhaustion.
 macro_rules! transition_backfill_exhausted_stmt {
     ($schedule_id:expr, $at:expr) => {{
         use autumn_harvest::schema::harvest_schedules::dsl as sdsl;
@@ -335,16 +317,14 @@ macro_rules! transition_backfill_exhausted_stmt {
 #[cfg(test)]
 pub(super) use transition_backfill_exhausted_stmt;
 
-/// After a successful `reserve_backfill_budget_slot`, transition the schedule to
-/// exhausted iff the LIVE row is at/over its LIVE `max_runs` cap (issue #688).
+/// After a successful `reserve_backfill_budget_slot`, transition the schedule to exhausted iff the
+/// LIVE row is at/over its LIVE `max_runs` cap.
 ///
-/// The UPDATE reads `max_runs` and `runs_started` from the row, not from a
-/// request-start snapshot. That makes it race-safe against a concurrent
-/// `PATCH /admin/schedules/{id}` (issue #771) between the reservation and this
-/// call. The reservation UPDATE also uses live row values, so both budget
-/// decisions are snapshot-free. Best-effort but visible. A failed transition
-/// heals itself, because the next tick or backfill re-detects
-/// `runs_started >= max_runs`. The failure is still logged (issue #688).
+/// The UPDATE reads `max_runs` and `runs_started` from the row, not from a request-start snapshot.
+/// That makes it race-safe against a concurrent `PATCH /admin/schedules/{id}` between the
+/// reservation and this call. The reservation UPDATE also uses live row values, so both budget
+/// decisions are snapshot-free. Best-effort but visible. A failed transition heals itself, because
+/// the next tick or backfill re-detects `runs_started >= max_runs`. The failure is still logged.
 async fn transition_backfill_exhausted_if_reached(
     sched_conn: &mut diesel_async::AsyncPgConnection,
     schedule_id: uuid::Uuid,
@@ -362,7 +342,7 @@ async fn transition_backfill_exhausted_if_reached(
     }
 }
 
-// ── Schedule backfill (issue #177) ────────────────────────────────────────────
+// ── Schedule backfill ────────────────────────────────────────────
 
 /// Request body for `POST /admin/schedules/{id}/backfill`.
 #[derive(Debug, Deserialize)]
@@ -462,8 +442,8 @@ pub(super) async fn schedule_backfill(
 
 /// The run cap that a backfill enforces for `schedule`.
 ///
-/// `AllowAll` ignores `max_active_runs` (issue #1985), so its backfill has no
-/// run cap. The `max_runs` budget and the backfill count limit still apply.
+/// `AllowAll` ignores `max_active_runs`, so its backfill has no run cap. The `max_runs` budget and
+/// the backfill count limit still apply.
 pub(super) fn backfill_max_active(schedule: &autumn_harvest::models::HarvestSchedule) -> i64 {
     if autumn_harvest::OverlapPolicy::from_db(&schedule.overlap_policy)
         == autumn_harvest::OverlapPolicy::AllowAll
@@ -477,10 +457,9 @@ pub(super) fn backfill_max_active(schedule: &autumn_harvest::models::HarvestSche
 /// The backfill implementation, with the audited `route_or_command` supplied by
 /// the caller.
 ///
-/// The Vantage backfill launcher (issue #951) shares this body. So it inherits
-/// every guard, the `harvest_backfill_log` row and the audit record. It passes
-/// its **own** route string. A dashboard backfill is then recorded as
-/// `POST /ui/schedules/{id}/backfill`, not as an API call. Mirrors how
+/// The Vantage backfill launcher shares this body. So it inherits every guard, the
+/// `harvest_backfill_log` row and the audit record. It passes its **own** route string. A dashboard
+/// backfill is then recorded as `POST /ui/schedules/{id}/backfill`, not as an API call. Mirrors how
 /// `retry_dag_run_inner` is shared with `dag_retry_commit_ui`.
 ///
 /// # Errors
@@ -517,9 +496,9 @@ pub async fn schedule_backfill_inner(
         )));
     }
 
-    // Reject exhausted schedules — bounds have been reached and no more runs
-    // should start via any path (issue #478). Also check live bounds in case
-    // the scheduler has not yet processed an already-violated row.
+    // Reject exhausted schedules — bounds have been reached and no more runs should start via any
+    // path. Also check live bounds in case the scheduler has not yet processed an already-violated
+    // row.
     {
         let now = jiff::Timestamp::now();
         let live_end_at_exceeded = schedule.end_at.is_some_and(|end| now >= end);
@@ -580,10 +559,10 @@ pub async fn schedule_backfill_inner(
         .map(|ts| (ts, ts))
         .collect()
     };
-    // Filter out any timestamp pairs whose effective fire time is at or past
-    // end_at (issue #478). This is a second guard. The exhaustion check above
-    // already rejects a schedule whose end_at passed at request time. But a
-    // tight end_at window can still hold some past-cutoff slots in a valid batch.
+    // Filter out any timestamp pairs whose effective fire time is at or past end_at. This is a
+    // second guard. The exhaustion check above already rejects a schedule whose end_at passed at
+    // request time. But a tight end_at window can still hold some past-cutoff slots in a valid
+    // batch.
     let timestamp_pairs: Vec<_> = if let Some(end_at) = schedule.end_at {
         timestamp_pairs
             .into_iter()
@@ -614,9 +593,8 @@ pub async fn schedule_backfill_inner(
     }
 
     let max_active = backfill_max_active(&schedule);
-    // `AllowAll` has no run cap, so the shard-wide counts below are not
-    // needed. Skipping them also stops a shard outage from failing the
-    // whole backfill (issue #1985).
+    // `AllowAll` has no run cap, so the shard-wide counts below are not needed. Skipping them also
+    // stops a shard outage from failing the whole backfill.
     let uncapped = max_active == i64::MAX;
 
     if schedule.is_paused && request.include_paused && kind == ScheduleKind::Dag && !request.dry_run
@@ -636,8 +614,8 @@ pub async fn schedule_backfill_inner(
             count_existing_in_window(&pool, &kind, schedule_id, &name, &original_slots).await;
         let remaining = total.saturating_sub(already_exists);
         let available_slots = usize::try_from((max_active - running).max(0)).unwrap_or(0);
-        // Mirror the dispatch loop's gates so the preview matches the real path: the
-        // max_runs budget is checked first (#478), then max_active_runs concurrency.
+        // Mirror the dispatch loop's gates so the preview matches the real path: the max_runs
+        // budget is checked first, then max_active_runs concurrency.
         let budget_remaining: Option<usize> = schedule.max_runs.and_then(|max| {
             (max > 0)
                 .then(|| {
@@ -749,7 +727,7 @@ pub async fn schedule_backfill_inner(
         });
 
     // Count running executions once before the loop; track dispatched_this_call separately
-    // so we do not re-query on every timestamp. This value gates max_active_runs,
+    // so the loop does not re-query on every timestamp. This value gates max_active_runs,
     // so non-dry-run dispatch must not treat count failures as zero.
     let running_at_start = if uncapped {
         0
@@ -808,16 +786,14 @@ pub async fn schedule_backfill_inner(
             }
         }
     };
-    // A throttled scheduled or backfill fire (issue #607) durably defers before
-    // any `harvest_workflow_executions` row exists. So `running_at_start` alone
-    // undercounts the in-flight commitment of a workflow schedule. A later
-    // backfill request would not see the pending deferred slots of an earlier
-    // one, because they never became RUNNING/PAUSED executions. It could then
-    // dispatch past `max_active_runs`. The throttle scanner later fires those
-    // pending rows without the overlap gate, so nothing else catches it (issue
-    // #607). DAG schedules have no throttle field (`DagInfo` carries none). So
-    // this applies only to workflow schedules. Throttle-aware overlap counting
-    // in scheduler.rs (`tick_one_workflow_schedule`,
+    // A throttled scheduled or backfill fire durably defers before any
+    // `harvest_workflow_executions` row exists. So `running_at_start` alone undercounts the
+    // in-flight commitment of a workflow schedule. A later backfill request would not see the
+    // pending deferred slots of an earlier one, because they never became RUNNING/PAUSED
+    // executions. It could then dispatch past `max_active_runs`. The throttle scanner later fires
+    // those pending rows without the overlap gate, so nothing else catches it. DAG schedules have
+    // no throttle field (`DagInfo` carries none). So this applies only to workflow schedules.
+    // Throttle-aware overlap counting in scheduler.rs (`tick_one_workflow_schedule`,
     // `drain_buffered_schedule_runs`) has the same scope.
     let running_at_start = if kind == ScheduleKind::Workflow && !uncapped {
         match query_pending_throttle_count(&pool, &name).await {
@@ -878,24 +854,20 @@ pub async fn schedule_backfill_inner(
     };
     let mut dispatched_this_call: i64 = 0;
     let mut budget_hit = false;
-    // Atomic per-slot max_runs reservation runs on the schedule's OWN shard
-    // (issue #688). A schedule row may live on another shard than the
-    // execution, as in the budget accounting of trigger_schedule_now.
+    // Atomic per-slot max_runs reservation runs on the schedule's OWN shard. A schedule row may
+    // live on another shard than the execution, as in the budget accounting of
+    // trigger_schedule_now.
     //
-    // Pool-connection safety (issue #688 review): each loop arm below chooses
-    // the schedule-shard connection for budget accounting. In a SINGLE-shard
-    // deployment the schedule shard and the execution shard are the SAME pool.
-    // So the loop must NOT hold a second schedule connection while each slot
-    // also checks out a per-slot exec `conn`. With a web pool of size 1
-    // (pool.rs forbids only size 0), that self-deadlocks. The route waits on a
-    // connection it already holds. The pre-#688 backfill held one connection at
-    // a time and was safe at pool size 1. To keep that, when
-    // `schedule_shard == exec_shard` (`same_pool`), budget ops reuse the
-    // per-slot exec `conn`. All budget statements are then sequential, never two
-    // concurrent connections. Only a GENUINELY different pool (multi-shard) holds a separate
-    // schedule connection across the loop. Concurrent holds across distinct pools
-    // do not contend. Assumption: distinct ShardIds map to distinct
-    // pools in standard single/multi-shard topologies (single-shard always has
+    // Pool-connection safety: each loop arm below chooses the schedule-shard connection for budget
+    // accounting. In a SINGLE-shard deployment the schedule shard and the execution shard are the
+    // SAME pool. So the loop must NOT hold a second schedule connection while each slot also checks
+    // out a per-slot exec `conn`. With a web pool of size 1 (pool.rs forbids only size 0), that
+    // self-deadlocks. The route waits on a connection it already holds. To stay safe at pool size
+    // 1, when `schedule_shard == exec_shard` (`same_pool`), budget ops reuse the per-slot exec
+    // `conn`. All budget statements are then sequential, never two concurrent connections. Only a
+    // GENUINELY different pool (multi-shard) holds a separate schedule connection across the loop.
+    // Concurrent holds across distinct pools do not contend. Assumption: distinct ShardIds map to
+    // distinct pools in standard single/multi-shard topologies (single-shard always has
     // schedule_shard == exec_shard).
 
     match kind {
@@ -924,23 +896,18 @@ pub async fn schedule_backfill_inner(
                 Some(acquire_conn(pool.pool_for(schedule_shard)).await?)
             };
             for (original_slot, _fire_time) in &timestamp_pairs {
-                // Once the atomic DB max_runs reservation (issue #688) fails for one
-                // slot, the budget is exhausted for every remaining slot too. Report
-                // each as skipped without another DB round-trip. The authoritative
-                // budget check is the atomic conditional UPDATE below, after the
-                // admission gate. It is race-safe against a concurrent backfill or
-                // `trigger_schedule_now`, because both use the same guarded UPDATE.
-                // It is NOT race-safe against the scheduler tick. The tick still gates
-                // `max_runs` with an in-memory `live_runs_started` snapshot
-                // (`tick_one_workflow_schedule` in `scheduler.rs`). So a tick that
-                // fires a due slot on a near-capacity schedule can still jointly
-                // over-run the budget. That gap predates #688 and also exists for
-                // `trigger_schedule_now` against the tick. #688 fixes only the
-                // backfill-vs-backfill race. A complete fix converts the in-loop
-                // budget gate of the tick to the same atomic reserve. The atomic
-                // UPDATE replaces a stale in-memory
-                // `runs_started + dispatched_this_call` check. That check let two
-                // concurrent requests both pass with one slot left (PR #677).
+                // Once the atomic DB max_runs reservation fails for one slot, the budget is
+                // exhausted for every remaining slot too. Report each as skipped without another DB
+                // round-trip. The authoritative budget check is the atomic conditional UPDATE
+                // below, after the admission gate. It is race-safe against a concurrent backfill or
+                // `trigger_schedule_now`, because both use the same guarded UPDATE. An in-memory
+                // `runs_started + dispatched_this_call` check would let two concurrent requests
+                // both pass with one slot left. The UPDATE is NOT race-safe against the scheduler
+                // tick. The tick still gates `max_runs` with an in-memory `live_runs_started`
+                // snapshot (`tick_one_workflow_schedule` in `scheduler.rs`). So a tick that fires a
+                // due slot on a near-capacity schedule can still jointly over-run the budget. The
+                // same gap exists for `trigger_schedule_now` against the tick. A complete fix
+                // converts the in-loop budget gate of the tick to the same atomic reserve.
                 if budget_hit {
                     skipped += 1;
                     *skipped_reasons
@@ -948,14 +915,14 @@ pub async fn schedule_backfill_inner(
                         .or_insert(0) += 1;
                     continue;
                 }
-                // In-memory budget attribution gate (issue #688): the atomic reservation below
-                // is the authoritative race-safe gate, but it runs after the prior-run/max_active/
-                // admission checks. Keep this cheap snapshot gate at loop position 1. A slot
-                // blocked only because the single-request budget is spent is then attributed
-                // `max_runs_exhausted` and skipped BEFORE those later gates. That keeps the
-                // pre-#688 single-request skipped_reasons/status envelope. The gate is stale
-                // under concurrency, because it cannot see the reservations of another
-                // request. So the atomic reservation and the `budget_hit` fast path remain.
+                // In-memory budget attribution gate: the atomic reservation below is the
+                // authoritative race-safe gate, but it runs after the
+                // prior-run/max_active/admission checks. Keep this cheap snapshot gate at loop
+                // position 1. A slot blocked only because the single-request budget is spent is
+                // then attributed `max_runs_exhausted` and skipped BEFORE those later gates. So the
+                // skipped_reasons and status of a single request name the budget as the cause. The
+                // gate is stale under concurrency, because it cannot see the reservations of
+                // another request. So the atomic reservation and the `budget_hit` fast path remain.
                 if schedule.max_runs.is_some_and(|max| {
                     max > 0
                         && i64::from(schedule.runs_started) + dispatched_this_call >= i64::from(max)
@@ -1027,9 +994,8 @@ pub async fn schedule_backfill_inner(
                     }
                 }
 
-                // A stored input that does not decode never starts a run. A
-                // slot that already ran needs no input, so the prior-run check
-                // above comes first (issue #2043).
+                // A stored input that does not decode never starts a run. A slot that already ran
+                // needs no input, so the prior-run check above comes first.
                 let input = match schedule.workflow_input.as_ref() {
                     Some(stored) => {
                         let Ok(plain) = runtime.registry.payload_codecs().decode_column(stored)
@@ -1059,7 +1025,7 @@ pub async fn schedule_backfill_inner(
                             info.execution_timeout,
                         )
                     });
-                // Issues #2387 and #2406: an operator override wins over the declared value.
+                // An operator override wins over the declared value.
                 let (info_execution_timeout, info_sla) =
                     runtime
                         .registry
@@ -1067,23 +1033,21 @@ pub async fn schedule_backfill_inner(
                 let info_chain_execution_timeout =
                     runtime.registry.chain_execution_timeout(&wf_name);
                 let sla = clamp_info_default_sla(info_sla, info_execution_timeout);
-                // Issue #1412: thread the declared execution_timeout and the
-                // fleet-wide ceiling into the start below, via the same shared
-                // lookup the DAG branch uses right below. `info_execution_timeout`
-                // above still separately feeds the `sla` clamp on the raw
-                // `std::time::Duration` form -- `resolve_dispatch_deadline` returns
-                // an unclamped `sla` too, so it is discarded here.
+                // Thread the declared execution_timeout and the fleet-wide ceiling into the start
+                // below, via the same shared lookup the DAG branch uses right below.
+                // `info_execution_timeout` above still separately feeds the `sla` clamp on the raw
+                // `std::time::Duration` form -- `resolve_dispatch_deadline` returns an unclamped
+                // `sla` too, so it is discarded here.
                 let DispatchDeadline {
                     execution_timeout: workflow_execution_timeout,
                     max_execution_timeout_ceiling: workflow_max_execution_timeout_ceiling,
                     ..
                 } = runtime.registry.resolve_dispatch_deadline(&wf_name);
 
-                // issue #377: check admission gates before firing a backfill run.
-                // Workflow backfill writes to pool.default_pool() and creates
-                // ExecutionId::new() (ShardId::UNENCODED). That resolves to the
-                // configured default shard, so use that shard ID here. A
-                // hard-coded 0 is wrong when the default shard has another ID.
+                // Check admission gates before firing a backfill run. Workflow backfill writes to
+                // pool.default_pool() and creates ExecutionId::new() (ShardId::UNENCODED). That
+                // resolves to the configured default shard, so use that shard ID here. A hard-coded
+                // 0 is wrong when the default shard has another ID.
                 if let Some((gate_id, gate_reason, scope_kind)) = api_state.gate_cache().check(
                     &wf_name,
                     dispatch_queue,
@@ -1107,11 +1071,10 @@ pub async fn schedule_backfill_inner(
                     continue;
                 }
 
-                // Atomically reserve one max_runs slot on the schedule's own shard
-                // BEFORE committing to a start (issue #688). It follows the prior-run
-                // and admission checks, so only a run that will try to start reserves
-                // a slot. Every non-committing path below releases it through
-                // `release_backfill_budget_slot`.
+                // Atomically reserve one max_runs slot on the schedule's own shard BEFORE
+                // committing to a start. It follows the prior-run and admission checks, so only a
+                // run that will try to start reserves a slot. Every non-committing path below
+                // releases it through `release_backfill_budget_slot`.
                 let now = jiff::Timestamp::now();
                 // Re-arm target for a release that clears a tick-nulled exhaustion.
                 // Restore the pre-tick due `next_run_at` snapshot from backfill request
@@ -1122,9 +1085,8 @@ pub async fn schedule_backfill_inner(
                 // case is a no-op. It fires only after the clear un-exhausted a
                 // `max_runs_exhausted` row.
                 let rearm_next = schedule.next_run_at;
-                // The reserved `runs_started` value is unused. The exhaustion
-                // transition below re-evaluates the LIVE row (issue #688). So no
-                // request-start snapshot is threaded through.
+                // The reserved `runs_started` value is unused. The exhaustion transition below
+                // re-evaluates the LIVE row. So no request-start snapshot is threaded through.
                 {
                     // same_pool → reuse the per-slot exec `conn`; else the separate
                     // schedule connection. `conn` is not otherwise borrowed here.
@@ -1150,15 +1112,13 @@ pub async fn schedule_backfill_inner(
                     }
                 }
 
-                // Start-throttle admission (issue #607): pace backfill admissions,
-                // defer the excess rather than admitting an entire backfill window
-                // at once. A deferred slot counts as dispatched, and the throttle
-                // scanner admits it later. Its timestamp is consumed. Its
-                // schedule_id/scheduled_for/origin=backfill persist, so carryover
-                // (#488) and run-history (#534) lineage survive the deferral. Mirrors
-                // the throttle block of `tick_one_workflow_schedule` (scheduler.rs)
-                // and its size-check ordering, as at the other three call sites
-                // (issue #607).
+                // Start-throttle admission: pace backfill admissions, defer the excess rather than
+                // admitting an entire backfill window at once. A deferred slot counts as
+                // dispatched, and the throttle scanner admits it later. Its timestamp is consumed.
+                // Its schedule_id/scheduled_for/origin=backfill persist, so carryover and
+                // run-history lineage survive the deferral. Mirrors the throttle block of
+                // `tick_one_workflow_schedule` (scheduler.rs) and its size-check ordering, as at
+                // the other three call sites.
                 let mut backfill_throttle_bucket: Option<String> = None;
                 if let Some((throttle_policy, resolved_throttle_key)) =
                     workflow_resolving_throttle(&runtime.registry, &wf_name, &input)
@@ -1206,7 +1166,7 @@ pub async fn schedule_backfill_inner(
                             continue;
                         }
                     }
-                    // A schedule policy carries its source (issue #2409).
+                    // A schedule policy carries its source.
                     let effective_retry = autumn_harvest::workflow_retry::schedule_retry_value(
                         schedule.retry_policy.as_ref(),
                         runtime
@@ -1217,11 +1177,10 @@ pub async fn schedule_backfill_inner(
                     );
                     let start_options = autumn_harvest::debounce::DebounceStartOptions {
                         reuse_policy: Some("reject_duplicate".to_string()),
-                        // Issue #743 review (PR #1141, Finding #5): a throttled
-                        // (deferred) backfill fire must ALSO carry the declared
-                        // execution_timeout and the fleet-wide ceiling. This
-                        // matches the non-throttled backfill start path above
-                        // and the `chain_execution_timeout_secs` field below.
+                        // A throttled (deferred) backfill fire must ALSO carry the declared
+                        // execution_timeout and the fleet-wide ceiling. This matches the
+                        // non-throttled backfill start path above and the
+                        // `chain_execution_timeout_secs` field below.
                         execution_timeout_secs: workflow_execution_timeout.map(|d| d.as_secs()),
                         memo: None,
                         search_attrs: None,
@@ -1236,10 +1195,9 @@ pub async fn schedule_backfill_inner(
                         severity: severity.map(str::to_string),
                         max_execution_timeout_ceiling_secs: workflow_max_execution_timeout_ceiling
                             .map(|d| d.as_secs()),
-                        // Chain-scoped lifetime cap (issue #617): capture the
-                        // workflow-type default and the fleet-wide ceiling. A
-                        // throttled backfill fire then keeps the cap, like the
-                        // non-throttled backfill start path.
+                        // Chain-scoped lifetime cap: capture the workflow-type default and the
+                        // fleet-wide ceiling. A throttled backfill fire then keeps the cap, like
+                        // the non-throttled backfill start path.
                         chain_execution_timeout_secs: info_chain_execution_timeout
                             .and_then(autumn_harvest::time::from_std_bounded)
                             .map(|d| d.as_secs()),
@@ -1257,8 +1215,8 @@ pub async fn schedule_backfill_inner(
                         schedule_id: Some(schedule_id),
                         scheduled_for: Some(*original_slot),
                         origin: Some(autumn_harvest::execution::ORIGIN_BACKFILL.to_string()),
-                        // Schedule backfill (issue #740): provenance is
-                        // `backfill`, referencing the schedule id, operator.
+                        // Schedule backfill: provenance is `backfill`, referencing the schedule id,
+                        // operator.
                         start_source: Some(
                             autumn_harvest::StartSource::Backfill.as_str().to_string(),
                         ),
@@ -1300,16 +1258,13 @@ pub async fn schedule_backfill_inner(
                                 )
                                 .await;
                             } else {
-                                // A repeated backfill call can cover a slot
-                                // still durably deferred from an earlier call.
-                                // It resolves to the *same* pending row through
-                                // the idempotency shortcut of
-                                // `reserve_or_defer`, not a new admission. Report it as
-                                // already-consumed rather than a fresh
-                                // dispatch. A repeated identical backfill
-                                // request then cannot double-count the slot
-                                // as dispatched. Nor can it double-spend
-                                // max_runs budget for it (issue #607).
+                                // A repeated backfill call can cover a slot still durably deferred
+                                // from an earlier call. It resolves to the *same* pending row
+                                // through the idempotency shortcut of `reserve_or_defer`, not a new
+                                // admission. Report it as already-consumed rather than a fresh
+                                // dispatch. A repeated identical backfill request then cannot
+                                // double-count the slot as dispatched. Nor can it double-spend
+                                // max_runs budget for it.
                                 let budget_conn = sched_conn_opt.as_mut().unwrap_or(&mut conn);
                                 release_backfill_budget_slot(
                                     budget_conn,
@@ -1350,11 +1305,10 @@ pub async fn schedule_backfill_inner(
                     }
                 }
 
-                // Provenance for a non-throttled workflow backfill (issue #740):
-                // `backfill`, referencing the schedule id and the operator actor —
-                // matching the throttled branch above.
+                // Provenance for a non-throttled workflow backfill: `backfill`, referencing the
+                // schedule id and the operator actor — matching the throttled branch above.
                 let schedule_id_str = schedule_id.to_string();
-                // A schedule policy wins and carries its source (issue #2409).
+                // A schedule policy wins and carries its source.
                 let (backfill_retry_policy, backfill_retry_source) =
                     autumn_harvest::workflow_retry::schedule_retry_policy(
                         schedule.retry_policy.as_ref(),
@@ -1370,10 +1324,9 @@ pub async fn schedule_backfill_inner(
                         execution_timeout: workflow_execution_timeout,
                         reuse_policy: WorkflowIdReusePolicy::RejectDuplicate,
                         max_execution_timeout_ceiling: workflow_max_execution_timeout_ceiling,
-                        // Chain-scoped lifetime cap (issue #617): backfilled runs
-                        // inherit the workflow-type default and the fleet-wide
-                        // ceiling-as-default. So a whole scheduled chain is capped
-                        // even when a workflow under-specifies (AC4).
+                        // Chain-scoped lifetime cap: backfilled runs inherit the workflow-type
+                        // default and the fleet-wide ceiling-as-default. So a whole scheduled chain
+                        // is capped even when a workflow under-specifies.
                         chain_execution_timeout: info_chain_execution_timeout
                             .and_then(autumn_harvest::time::from_std_bounded),
                         max_workflow_chain_timeout_ceiling: api_state
@@ -1396,7 +1349,7 @@ pub async fn schedule_backfill_inner(
                         runbook_url,
                         severity,
                         sla,
-                        // Backfilled runs share the schedule's carryover lineage (issue #488).
+                        // Backfilled runs share the schedule's carryover lineage.
                         schedule_id: Some(schedule_id),
                         scheduled_for: Some(*original_slot),
                         workflow_retry_policy: backfill_retry_policy,
@@ -1404,7 +1357,7 @@ pub async fn schedule_backfill_inner(
                         max_workflow_attempts_ceiling: runtime
                             .registry
                             .max_workflow_attempts_ceiling,
-                        // Distinguish a backfill storm from normal cadence (issue #534).
+                        // Distinguish a backfill storm from normal cadence.
                         origin: Some(autumn_harvest::execution::ORIGIN_BACKFILL),
                         start_source: autumn_harvest::StartSource::Backfill,
                         start_source_ref: Some(&schedule_id_str),
@@ -1431,11 +1384,10 @@ pub async fn schedule_backfill_inner(
                             .await;
                     }
                     Ok(_) | Err(HarvestError::AlreadyExists { .. }) => {
-                        // AC-a: an id-reuse short-circuit consumed no admission.
-                        // Refund the reserved throttle token FIRST. That `&mut conn`
-                        // borrow must end before `budget_conn` re-borrows `conn` in
-                        // the same_pool case. Then release the reserved max_runs
-                        // slot (issue #688).
+                        // An id-reuse short-circuit consumed no admission. Refund the reserved
+                        // throttle token FIRST. That `&mut conn` borrow must end before
+                        // `budget_conn` re-borrows `conn` in the same_pool case. Then release the
+                        // reserved max_runs slot.
                         if let Some(ref bucket) = backfill_throttle_bucket {
                             let _ =
                                 autumn_harvest::queue::refund_rate_limit_token(&mut conn, bucket)
@@ -1451,8 +1403,8 @@ pub async fn schedule_backfill_inner(
                     }
                     Err(e) => {
                         // No run admitted — refund the reserved throttle token FIRST
-                        // (borrow-ordering, as above), then release the reserved
-                        // max_runs slot (issue #688) before propagating the failure.
+                        // (borrow-ordering, as above), then release the reserved max_runs slot
+                        // before propagating the failure.
                         if let Some(ref bucket) = backfill_throttle_bucket {
                             let _ =
                                 autumn_harvest::queue::refund_rate_limit_token(&mut conn, bucket)
@@ -1485,13 +1437,11 @@ pub async fn schedule_backfill_inner(
             };
 
             for (original_slot, _fire_time) in &timestamp_pairs {
-                // Once the atomic DB max_runs reservation (issue #688) fails for one
-                // slot, the budget is exhausted for every remaining slot too. See the
-                // workflow loop. The atomic reservation below is race-safe against a
-                // concurrent backfill or `trigger_schedule_now`, but NOT the scheduler
-                // tick. Its in-memory `live_runs_started` gate can still jointly over-run
-                // a near-capacity schedule. That gap predates #688 and is out of its
-                // scope. Replaces the prior stale in-memory snapshot check.
+                // Once the atomic DB max_runs reservation fails for one slot, the budget is
+                // exhausted for every remaining slot too. See the workflow loop. The atomic
+                // reservation below is race-safe against a concurrent backfill or
+                // `trigger_schedule_now`, but NOT the scheduler tick. Its in-memory
+                // `live_runs_started` gate can still jointly over-run a near-capacity schedule.
                 if budget_hit {
                     skipped += 1;
                     *skipped_reasons
@@ -1499,14 +1449,14 @@ pub async fn schedule_backfill_inner(
                         .or_insert(0) += 1;
                     continue;
                 }
-                // In-memory budget attribution gate (issue #688): the atomic reservation below
-                // is the authoritative race-safe gate, but it runs after the prior-run/max_active/
-                // admission checks. Keep this cheap snapshot gate at loop position 1. A slot
-                // blocked only because the single-request budget is spent is then attributed
-                // `max_runs_exhausted` and skipped BEFORE those later gates. That keeps the
-                // pre-#688 single-request skipped_reasons/status envelope. The gate is stale
-                // under concurrency, because it cannot see the reservations of another
-                // request. So the atomic reservation and the `budget_hit` fast path remain.
+                // In-memory budget attribution gate: the atomic reservation below is the
+                // authoritative race-safe gate, but it runs after the
+                // prior-run/max_active/admission checks. Keep this cheap snapshot gate at loop
+                // position 1. A slot blocked only because the single-request budget is spent is
+                // then attributed `max_runs_exhausted` and skipped BEFORE those later gates. So the
+                // skipped_reasons and status of a single request name the budget as the cause. The
+                // gate is stale under concurrency, because it cannot see the reservations of
+                // another request. So the atomic reservation and the `budget_hit` fast path remain.
                 if schedule.max_runs.is_some_and(|max| {
                     max > 0
                         && i64::from(schedule.runs_started) + dispatched_this_call >= i64::from(max)
@@ -1517,7 +1467,7 @@ pub async fn schedule_backfill_inner(
                         .or_insert(0) += 1;
                     continue;
                 }
-                // Respect max_active_runs for DAGs (now counted via workflow executions).
+                // Respect max_active_runs for DAGs.
                 if running_at_start + dispatched_this_call >= max_active {
                     skipped += 1;
                     *skipped_reasons
@@ -1591,29 +1541,28 @@ pub async fn schedule_backfill_inner(
                             )
                         });
 
-                // Issue #1412: a DAG backfill must thread the DAG's declared
-                // execution_timeout/sla/ceiling. The scheduler tick's dispatch path
-                // and the manual/MCP trigger (`trigger_unified_dag`) already do this.
-                // One shared lookup resolves these fields from the DAG's own shadow
-                // `WorkflowInfo`. `DagInfo::as_workflow_info()` registers this shadow
-                // entry under `dag_name` in `registry.workflows`.
+                // A DAG backfill must thread the DAG's declared execution_timeout/sla/ceiling. The
+                // scheduler tick's dispatch path and the manual/MCP trigger (`trigger_unified_dag`)
+                // already do this. One shared lookup resolves these fields from the DAG's own
+                // shadow `WorkflowInfo`. `DagInfo::as_workflow_info()` registers this shadow entry
+                // under `dag_name` in `registry.workflows`.
                 //
                 // This lookup stays separate from the `(owner, runbook_url, severity)`
                 // tuple above. That tuple comes from `runtime.dags()`. Keeping the
-                // lookups separate scopes this fix to the deadline fields only; it
+                // lookups separate confines this lookup to the deadline fields; it
                 // never touches classic-DAG behavior for those three unrelated fields.
                 //
-                // `chain_execution_timeout` stays `None` for a DAG start (issue #617).
-                // DAGs carry no chain-scoped lifetime cap. This matches
-                // `DagInfo::as_workflow_info()`'s own `chain_execution_timeout: None`.
+                // `chain_execution_timeout` stays `None` for a DAG start. DAGs carry no
+                // chain-scoped lifetime cap. This matches `DagInfo::as_workflow_info()`'s own
+                // `chain_execution_timeout: None`.
                 let DispatchDeadline {
                     execution_timeout: dag_execution_timeout,
                     sla: dag_sla,
                     max_execution_timeout_ceiling: dag_max_execution_timeout_ceiling,
                 } = runtime.registry.resolve_dispatch_deadline(&dag_name);
 
-                // issue #377: enforce admission gates for DAG backfills, mirroring
-                // the workflow backfill branch gate check.
+                // Enforce admission gates for DAG backfills, mirroring the workflow backfill branch
+                // gate check.
                 if let Some((gate_id, gate_reason, scope_kind)) =
                     api_state
                         .gate_cache()
@@ -1636,9 +1585,9 @@ pub async fn schedule_backfill_inner(
                     continue;
                 }
 
-                // Atomically reserve one max_runs slot on the schedule's own shard
-                // BEFORE committing to a start (issue #688). Placed after the prior-run
-                // and admission checks; every non-committing path below releases it.
+                // Atomically reserve one max_runs slot on the schedule's own shard BEFORE
+                // committing to a start. Placed after the prior-run and admission checks; every
+                // non-committing path below releases it.
                 let now = jiff::Timestamp::now();
                 // Re-arm target for a release that clears a tick-nulled exhaustion.
                 // Restore the pre-tick due `next_run_at` snapshot from backfill request
@@ -1649,9 +1598,8 @@ pub async fn schedule_backfill_inner(
                 // case is a no-op. It fires only after the clear un-exhausted a
                 // `max_runs_exhausted` row.
                 let rearm_next = schedule.next_run_at;
-                // The reserved `runs_started` value is unused. The exhaustion
-                // transition below re-evaluates the LIVE row (issue #688). So no
-                // request-start snapshot is threaded through.
+                // The reserved `runs_started` value is unused. The exhaustion transition below
+                // re-evaluates the LIVE row. So no request-start snapshot is threaded through.
                 {
                     // same_pool → reuse the per-slot exec `conn`; else the separate
                     // schedule connection. `conn` is not otherwise borrowed here.
@@ -1677,11 +1625,10 @@ pub async fn schedule_backfill_inner(
                     }
                 }
 
-                // Provenance for a non-throttled DAG backfill (issue #740):
-                // `backfill`, referencing the schedule id and the operator actor.
+                // Provenance for a non-throttled DAG backfill: `backfill`, referencing the schedule
+                // id and the operator actor.
                 let schedule_id_str = schedule_id.to_string();
-                // A DAG declares no retry policy. A schedule policy carries its
-                // source (issue #2409).
+                // A DAG declares no retry policy. A schedule policy carries its source.
                 let (dag_retry_policy, dag_retry_source) =
                     autumn_harvest::workflow_retry::schedule_retry_policy(
                         schedule.retry_policy.as_ref(),
@@ -1699,7 +1646,7 @@ pub async fn schedule_backfill_inner(
                         runbook_url,
                         severity,
                         sla: dag_sla,
-                        // Backfilled runs share the schedule's carryover lineage (issue #488).
+                        // Backfilled runs share the schedule's carryover lineage.
                         schedule_id: Some(schedule_id),
                         scheduled_for: Some(*original_slot),
                         workflow_retry_policy: dag_retry_policy,
@@ -1707,7 +1654,7 @@ pub async fn schedule_backfill_inner(
                         max_workflow_attempts_ceiling: runtime
                             .registry
                             .max_workflow_attempts_ceiling,
-                        // Distinguish a backfill storm from normal cadence (issue #534).
+                        // Distinguish a backfill storm from normal cadence.
                         origin: Some(autumn_harvest::execution::ORIGIN_BACKFILL),
                         start_source: autumn_harvest::StartSource::Backfill,
                         start_source_ref: Some(&schedule_id_str),
@@ -1734,7 +1681,7 @@ pub async fn schedule_backfill_inner(
                             .await;
                     }
                     Ok(_) => {
-                        // RejectDuplicate → already exists; release the reserved slot (#688).
+                        // RejectDuplicate → already exists; release the reserved slot.
                         let budget_conn = sched_conn_opt.as_mut().unwrap_or(&mut conn);
                         release_backfill_budget_slot(budget_conn, schedule_id, now, rearm_next)
                             .await;
@@ -1767,10 +1714,9 @@ pub async fn schedule_backfill_inner(
         }
     }
 
-    // Budget is now consumed per-slot atomically via `reserve_backfill_budget_slot`
-    // (issue #688) inside the dispatch loops, replacing the prior post-loop batch
-    // increment which raced against concurrent requests. `dispatched_this_call`
-    // still gates `max_active_runs` above, but no longer drives budget accounting.
+    // Budget is consumed per slot atomically via `reserve_backfill_budget_slot` inside the dispatch
+    // loops. A post-loop batch increment would race concurrent requests. `dispatched_this_call`
+    // gates `max_active_runs` above, but does not drive budget accounting.
 
     let status = if shard_failures.is_empty() && failed == 0 {
         "complete"
@@ -1835,14 +1781,12 @@ pub async fn schedule_backfill_inner(
     })
 }
 
-/// Count active (RUNNING or PAUSED) workflow executions or DAG runs for the
-/// named entity. A PAUSED run still occupies an active slot for
-/// `max_active_runs`/overlap enforcement (issue #383), matching the scheduler.
-/// The `schedule_id` disjunct (issue #1160) also counts a cross-type
-/// continue-as-new successor of this schedule, matching
-/// `scheduler::schedule_running_basis`.
-/// Returns the total count across all shards, or all shard failures that made
-/// the count unsafe to use for `max_active_runs` enforcement.
+/// Count active (RUNNING or PAUSED) workflow executions or DAG runs for the named entity. A PAUSED
+/// run still occupies an active slot for `max_active_runs`/overlap enforcement, matching the
+/// scheduler. The `schedule_id` disjunct also counts a cross-type continue-as-new successor of this
+/// schedule, matching `scheduler::schedule_running_basis`. Returns the total count across all
+/// shards, or all shard failures that made the count unsafe to use for `max_active_runs`
+/// enforcement.
 pub(super) async fn query_running_count(
     pool: &HarvestDbPool,
     kind: &ScheduleKind,
@@ -1860,8 +1804,8 @@ pub(super) async fn query_running_count(
             });
             continue;
         };
-        // Both DAG and Workflow kinds query harvest_workflow_executions since
-        // DAGs are now unified as workflows (issue #256 step 5).
+        // Both DAG and Workflow kinds query harvest_workflow_executions, because a unified DAG run
+        // is a workflow execution.
         let count_result = harvest_workflow_executions::table
             .filter(
                 harvest_workflow_executions::workflow_name
@@ -1890,8 +1834,8 @@ pub(super) async fn query_running_count(
     }
 }
 
-/// Dry-run uses the running-count estimate for operator preview only, so it
-/// stays best-effort and preserves the historical conservative response shape.
+/// Dry-run uses the running-count estimate for operator preview only, so it stays best-effort and
+/// keeps a conservative response shape.
 async fn query_running_count_best_effort(
     pool: &HarvestDbPool,
     kind: &ScheduleKind,
@@ -1903,14 +1847,12 @@ async fn query_running_count_best_effort(
         .unwrap_or(0)
 }
 
-/// Fan out across shards summing pending (not-yet-fired) start-throttle rows
-/// (issue #607) for workflow `name`, mirroring `query_running_count`'s shape
-/// and shard scope. Used to fold a workflow schedule's already-deferred
-/// backfill slots into `running_at_start`. The deferred slots of an earlier
-/// request can still sit in the throttle queue. They have not yet become a
-/// real execution that `query_running_count` alone would see. The fold stops
-/// a subsequent, separate backfill request from dispatching (and deferring)
-/// past `max_active_runs` meanwhile.
+/// Fan out across shards summing pending (not-yet-fired) start-throttle rows for workflow `name`,
+/// mirroring `query_running_count`'s shape and shard scope. Used to fold a workflow schedule's
+/// already-deferred backfill slots into `running_at_start`. The deferred slots of an earlier
+/// request can still sit in the throttle queue. They have not yet become a real execution that
+/// `query_running_count` alone would see. The fold stops a subsequent, separate backfill request
+/// from dispatching (and deferring) past `max_active_runs` meanwhile.
 async fn query_pending_throttle_count(
     pool: &HarvestDbPool,
     name: &str,
@@ -2093,17 +2035,16 @@ pub(super) async fn load_schedule_by_id(
     Ok(schedule)
 }
 
-/// Like [`load_schedule_by_id`] but also returns the [`ShardId`] of the shard
-/// the schedule was found on, so callers can route subsequent writes correctly.
+/// Like [`load_schedule_by_id`] but also returns the [`ShardId`] of the shard the schedule was
+/// found on, so callers can route subsequent writes correctly.
 ///
-/// Delegates to [`resolve_schedule_with_shard`], so one rule governs every
-/// schedule lookup. A down shard must not hide a schedule on a later healthy
-/// shard. The earlier code `?`-propagated the first `acquire_conn` failure. That
-/// broke `GET /admin/schedules/{id}/preview` and `POST /admin/schedules/{id}/backfill`
-/// (and the Vantage drill-downs) for readable rows. The shared resolver keeps
-/// scanning and returns the row when any shard has it. It tells an authoritative
-/// `404` from a `503` when a shard could not be checked. It never returns a bare
-/// "not found" during an outage.
+/// Delegates to [`resolve_schedule_with_shard`], so one rule governs every schedule lookup. A down
+/// shard must not hide a schedule on a later healthy shard. Propagating the first `acquire_conn`
+/// failure with `?` would break `GET /admin/schedules/{id}/preview` and `POST
+/// /admin/schedules/{id}/backfill` (and the Vantage drill-downs) for readable rows. The shared
+/// resolver keeps scanning and returns the row when any shard has it. It tells an authoritative
+/// `404` from a `503` when a shard could not be checked. It never returns a bare "not found" during
+/// an outage.
 pub(super) async fn load_schedule_by_id_with_shard(
     api_state: &HarvestApiState,
     schedule_id: uuid::Uuid,

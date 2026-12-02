@@ -19,32 +19,12 @@ use axum::{Extension, Json};
 use serde::Serialize;
 use serde_json::Value;
 
-// Issue #1609: this handler used to reset the deployment profile from
-// `AppState::profile()` on every call.
-//
-// The reset was redundant on the `HarvestPlugin` path. `plugin.rs`'s
-// `start_harvest_runtime` sets the profile once at startup, before this
-// handler can run.
-//
-// The reset was harmful on a standalone mount. The admin gate
-// (`require_admin`, a `route_layer`) reads the profile before this handler
-// runs. The reset here can never open the gate for its own request.
-//
-// The reset could also close a gate an embedder had opened. Some mounts use
-// a placeholder `AppState`, for example `AppState::for_test()`. Its
-// `profile()` method returns `"default"`. A first request could pass
-// through a profile the embedder set with
-// `HarvestApiState::set_deployment_profile`. The handler would then
-// overwrite that profile with `"default"` as a side effect of the response.
-// Every later request would then fail the gate.
-//
-// A preflight check reports the current profile. It must not also change
-// the profile.
-//
-// Issue #1606: that reset was also the only reader of the router's
-// `autumn_web::AppState`. Removing it is what lets both routers be
-// `Router<()>`, so an embedder no longer constructs an `AppState` it has no
-// other use for.
+// A preflight check reports the deployment profile. It must not set it. `start_harvest_runtime`
+// sets the profile once at startup. The admin gate reads the profile before this handler runs, so a
+// reset here cannot open the gate for its own request. A reset can close a gate that an embedder
+// opened. A placeholder `AppState`, such as `AppState::for_test()`, reports `"default"`. A reset
+// from it overwrites a profile set with `HarvestApiState::set_deployment_profile`, and every later
+// request fails the gate.
 pub(super) async fn preflight(
     Extension(api_state): Extension<HarvestApiState>,
 ) -> Json<PreflightReport> {
@@ -58,23 +38,20 @@ pub(super) async fn shards_health(
     Json(build_shard_health_report(&api_state, query.candidate_shard).await)
 }
 
-/// `GET /admin/queue-coverage` — report task queues with pending work but
-/// zero live workers polling them (issue #774).
+/// `GET /admin/queue-coverage` — report task queues with pending work but zero live workers polling
+/// them.
 ///
-/// Read-only, admin-gated, and infallible with respect to shard reachability.
-/// It fans out across every readable shard. A per-shard failure becomes that
-/// shard's inspection error and does not fail the request. The module docs of
-/// [`crate::queue_coverage`] give the coverage definition and the paused-queue
-/// exclusion. They also tell it from build-id reachability (#171) and shard
-/// health (#522).
+/// Read-only, admin-gated, and infallible with respect to shard reachability. It fans out across
+/// every readable shard. A per-shard failure becomes that shard's inspection error and does not
+/// fail the request. The module docs of [`crate::queue_coverage`] give the coverage definition and
+/// the paused-queue exclusion. They also tell it from build-id reachability and shard health.
 ///
-/// The one thing this endpoint *does* reject outright is a malformed query
-/// string. [`crate::strict_query::parse_raw_query_pairs_strict`] parses the
-/// raw query, not the `Query<Vec<(String, String)>>` extractor of axum. So an
-/// invalid percent-encoded byte sequence (e.g. `?queue_name=%FF`) returns the
-/// documented `400` JSON error. It does not silently become `U+FFFD` and give
-/// a false-clean result for a scoped deploy gate (issue #774). Issue #1151
-/// applied this to every other raw-pairs route.
+/// The one thing this endpoint *does* reject outright is a malformed query string.
+/// [`crate::strict_query::parse_raw_query_pairs_strict`] parses the raw query, not the
+/// `Query<Vec<(String, String)>>` extractor of axum. So an invalid percent-encoded byte sequence
+/// (e.g. `?queue_name=%FF`) returns the documented `400` JSON error. It does not silently become
+/// `U+FFFD` and give a false-clean result for a scoped deploy gate. Every other raw-pairs route
+/// parses the same way.
 pub(super) async fn queue_coverage(
     Extension(api_state): Extension<HarvestApiState>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
@@ -89,7 +66,7 @@ pub(super) async fn queue_coverage(
         .into_response()
 }
 
-/// `GET /admin/status` — rolled-up management health summary (issue #679).
+/// `GET /admin/status` — rolled-up management health summary.
 ///
 /// Composes five existing read models (workers, shards, dead-letters, queues,
 /// stalled workflows) into one JSON document with a single worst-of verdict.
@@ -101,8 +78,7 @@ pub(super) async fn admin_status(
     Json(crate::status_summary::build_status_report(&api_state, &thresholds).await)
 }
 
-/// `GET /admin/config` — return the resolved effective runtime configuration,
-/// secret-free (issue #695).
+/// `GET /admin/config` — return the resolved effective runtime configuration, secret-free.
 ///
 /// Read-only, admin-gated. Serves the [`EffectiveConfigView`] carried by the
 /// installed runtime. Secret-bearing configuration (notification URLs, sharded
@@ -117,8 +93,8 @@ pub(super) async fn admin_status(
 /// fails closed. For an incident-triage endpoint, a plausible but wrong config
 /// is worse than an honest error.
 ///
-/// The body also carries `overrides`, the count of the stored operator
-/// overrides (issue #2388). It is `null` when the runtime has no storage pool.
+/// The body also carries `overrides`, the count of the stored operator overrides. It is `null` when
+/// the runtime has no storage pool.
 ///
 /// [`EffectiveConfigView`]: autumn_harvest::effective_config::EffectiveConfigView
 pub(super) async fn effective_config(
@@ -145,7 +121,7 @@ pub(super) struct EffectiveConfigResponse {
     overrides: Option<crate::overrides_api::OverrideCounts>,
 }
 
-/// `GET /admin/canary` — synthetic liveness canary freshness report (issue #796).
+/// `GET /admin/canary` — synthetic liveness canary freshness report.
 ///
 /// Read-only and admin-gated. Reports, per `(queue, shard)`, the age of the
 /// latest COMPLETED built-in probe run. An operator or a staleness alert can
@@ -156,17 +132,15 @@ pub(super) struct EffectiveConfigResponse {
 /// `status` drops to `partial`/`unavailable`. The call does not fail.
 /// When the canary is disabled an empty `complete` report is returned.
 ///
-/// **Distinct from the #512 replay canary** (`POST /admin/workflows/replay-canary`),
-/// which validates *code changes* by replaying histories — this reports the
-/// *running pipeline*'s liveness.
+/// **Distinct from the replay canary** (`POST /admin/workflows/replay-canary`), which validates
+/// *code changes* by replaying histories — this reports the *running pipeline*'s liveness.
 pub(super) async fn admin_canary(
     Extension(api_state): Extension<HarvestApiState>,
 ) -> Json<crate::canary::CanaryReport> {
     Json(crate::canary::build_canary_report_from_shards(&api_state).await)
 }
 
-/// `GET /admin/codec/rotation` — report payload-codec key rotation progress
-/// per shard (issue #948, AC7).
+/// `GET /admin/codec/rotation` — report payload-codec key rotation progress per shard.
 ///
 /// Read-only and side-effect-free: it runs the per-key census and reads the
 /// sweep's resume cursor; it never rewrites a row and never advances the sweep.
@@ -254,8 +228,8 @@ pub(super) async fn version_gate_retirement_check(
     }
 }
 
-/// `GET /admin/workflow-types/reachability` — report per-workflow-type handler
-/// reachability so an operator can gate safe handler removal (issue #520).
+/// `GET /admin/workflow-types/reachability` — report per-workflow-type handler reachability so an
+/// operator can gate safe handler removal.
 ///
 /// Read-only and side-effect-free: counts non-terminal executions per workflow
 /// type across all shards and joins against the in-memory handler registry.

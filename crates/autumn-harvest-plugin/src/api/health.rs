@@ -76,14 +76,14 @@ pub(super) async fn health(
         .into_response()
 }
 
-/// Total budget for the readiness database checks (issue #1812).
+/// Total budget for the readiness database checks.
 ///
 /// One deadline covers `SELECT 1` and the shard report together. It is below
 /// the probe `timeoutSeconds` in `docs/operations/kubernetes-probes.md`, so the
 /// replica answers 503 before the kubelet stops waiting.
 const READY_DATABASE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Lifetime of a cached readiness database result (issue #1812).
+/// Lifetime of a cached readiness database result.
 ///
 /// The probe is public. The cache limits its database work to one check per
 /// interval, whatever the request rate.
@@ -125,7 +125,7 @@ pub struct ReadyDatabaseVerdict {
     reason: Option<&'static str>,
 }
 
-/// `GET /health/live` (issue #1812). It does no I/O and always returns 200.
+/// `GET /health/live`. It does no I/O and always returns 200.
 pub(super) async fn health_live(
     Extension(api_state): Extension<HarvestApiState>,
 ) -> Json<HarvestLiveness> {
@@ -135,7 +135,7 @@ pub(super) async fn health_live(
     })
 }
 
-/// `GET /health/ready` (issue #1812).
+/// `GET /health/ready`.
 ///
 /// The checks run in order. A failed runtime or drain check skips the
 /// database checks, so a stopping replica does no extra I/O.
@@ -312,7 +312,7 @@ mod health_probe_tests {
             .unwrap_or_default()
     }
 
-    /// Issue #1812 AC1: readiness fails before the runtime starts.
+    /// Readiness fails before the runtime starts.
     #[tokio::test]
     async fn ready_is_503_before_the_runtime_starts() {
         let api_state = HarvestApiState::new();
@@ -324,7 +324,7 @@ mod health_probe_tests {
         assert_eq!(reasons(&body), vec!["runtime_not_started"]);
     }
 
-    /// Issue #1812: `/health` keeps its old status for compatibility.
+    /// `/health` keeps its old status for compatibility.
     #[tokio::test]
     async fn legacy_health_is_unchanged_before_the_runtime_starts() {
         let api_state = HarvestApiState::new();
@@ -342,7 +342,7 @@ mod health_probe_tests {
         assert_eq!(body["draining"], false);
     }
 
-    /// Issue #1812 AC2: drain fails readiness and keeps liveness.
+    /// Drain fails readiness and keeps liveness.
     #[tokio::test]
     async fn draining_drops_ready_but_not_live() {
         let api_state = HarvestApiState::new();

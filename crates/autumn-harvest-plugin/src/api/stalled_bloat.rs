@@ -21,7 +21,7 @@ use diesel::{BoolExpressionMethods, ExpressionMethods, QueryDsl, SelectableHelpe
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use jiff_diesel::ToDiesel;
 
-/// Per-shard stall-discovery query (issue #486).
+/// Per-shard stall-discovery query.
 ///
 /// Returns executions in a non-terminal state whose most recent
 /// `harvest_events` row is older than `no_progress_minutes`. By default,
@@ -90,12 +90,11 @@ pub async fn load_stalled_workflows(
     if let Some(name) = &filters.workflow_name {
         query = query.filter(harvest_workflow_executions::workflow_name.eq(name.as_str()));
     }
-    // Issue #796 (AC8): hide synthetic liveness canary runs from the stalled
-    // view too, unless the caller explicitly filters to a canary workflow name.
-    // Without this, a canary stuck RUNNING would surface in
-    // `GET /workflows?no_progress_minutes=N`, the same endpoint AC8 excludes.
-    // A wedged timeout scanner, a failure the canary exists to detect, causes
-    // exactly that.
+    // Hide synthetic liveness canary runs from the stalled view too, unless the caller explicitly
+    // filters to a canary workflow name. Without this, a canary stuck RUNNING would surface in `GET
+    // /workflows?no_progress_minutes=N`, although the default list of that endpoint excludes
+    // canaries. A wedged timeout scanner, a failure the canary exists to detect, causes exactly
+    // that.
     query = apply_canary_list_exclusion(query, filters);
     if let Some(owner) = &filters.owner {
         query = query.filter(harvest_workflow_executions::owner.eq(owner.as_str()));
@@ -103,21 +102,21 @@ pub async fn load_stalled_workflows(
     if let Some(severity) = &filters.severity {
         query = query.filter(harvest_workflow_executions::severity.eq(severity.as_str()));
     }
-    // Honor the soft-SLA filter on the stalled path too (issue #487): without
-    // this, `?sla_breached=true&no_progress_minutes=N` would return unbreached
-    // stalled rows because this loader bypasses `load_workflows`.
+    // Honor the soft-SLA filter on the stalled path too: without this,
+    // `?sla_breached=true&no_progress_minutes=N` would return unbreached stalled rows because this
+    // loader bypasses `load_workflows`.
     if filters.sla_breached {
         query = query.filter(harvest_workflow_executions_ext::sla_breached.eq(true));
     }
-    // Honor the ND-block filter on the stalled path too (issue #603), for the
-    // same bypass reason as sla_breached above.
+    // Honor the ND-block filter on the stalled path too, for the same bypass reason as sla_breached
+    // above.
     if filters.nd_blocked {
         query = query
             .filter(harvest_workflow_executions::nd_blocked_at.is_not_null())
             .filter(harvest_workflow_executions::state.eq("RUNNING"));
     }
-    // Honor the legal-hold filter on the stalled path too (issue #747), for the
-    // same bypass reason as sla_breached/nd_blocked above.
+    // Honor the legal-hold filter on the stalled path too, for the same bypass reason as
+    // sla_breached/nd_blocked above.
     if filters.legal_hold {
         let now = jiff::Timestamp::now();
         query = query
@@ -128,10 +127,10 @@ pub async fn load_stalled_workflows(
                     .or(harvest_workflow_executions::legal_hold_until.gt(now.to_diesel())),
             );
     }
-    // Honor the start_source provenance filter (issue #740) on the stalled path
-    // too, for the same bypass reason as sla_breached/nd_blocked/legal_hold above.
-    // "unknown" matches NULL / pre-upgrade rows or a literal "unknown" (a retry of
-    // a NULL predecessor could store the literal string); see load_workflows.
+    // Honor the start_source provenance filter on the stalled path too, for the same bypass reason
+    // as sla_breached/nd_blocked/legal_hold above. "unknown" matches NULL / pre-upgrade rows or a
+    // literal "unknown" (a retry of a NULL predecessor could store the literal string); see
+    // load_workflows.
     if let Some(src) = &filters.start_source {
         if src == "unknown" {
             query = query.filter(
@@ -143,10 +142,9 @@ pub async fn load_stalled_workflows(
             query = query.filter(harvest_workflow_executions::start_source.eq(src.clone()));
         }
     }
-    // Honor the time-range and exec-id-prefix filters (issue #498) on the
-    // stalled path too. This loader bypasses `load_workflows`. Without these,
-    // `?no_progress_minutes=N&started_after=…` (or `&exec_id_prefix=…`) would
-    // return rows outside the requested bounds.
+    // Honor the time-range and exec-id-prefix filters on the stalled path too. This loader bypasses
+    // `load_workflows`. Without these, `?no_progress_minutes=N&started_after=…` (or
+    // `&exec_id_prefix=…`) would return rows outside the requested bounds.
     if let Some(after) = filters.started_after {
         query = query.filter(harvest_workflow_executions::started_at.ge(after.to_diesel()));
     }
@@ -162,10 +160,9 @@ pub async fn load_stalled_workflows(
     // `apply_min_history_events_filter`.
     query = apply_min_history_events_filter(query, filters.min_history_events);
 
-    // Honor the search-attribute filters on the stalled path too (issue #506
-    // review). This loader bypasses `load_workflows`. Without this,
-    // `?no_progress_minutes=N&search_attr_filter=…` (or the legacy
-    // `&search_attr=…`) returned every stalled row.
+    // Honor the search-attribute filters on the stalled path too. This loader bypasses
+    // `load_workflows`. Without this, `?no_progress_minutes=N&search_attr_filter=…` (or the legacy
+    // `&search_attr=…`) would return every stalled row.
     query = apply_search_attr_filters(
         query,
         &filters.search_attrs,
@@ -239,21 +236,18 @@ pub async fn load_stalled_workflows(
         .filter_map(|(id, ts)| ts.map(|t| (id, t.to_jiff())))
         .collect();
 
-    // Issue #704 (PR #1139 review): `history_event_count` is populated ONLY
-    // when the request set `history_bloat_min_events`, per
-    // `docs/api-contract.json`. That is the dedicated AC2 discovery path,
-    // served by `load_history_bloat_workflows`. `list_workflows` routes to that
-    // loader *instead of* this one. The two are mutually exclusive: a request
-    // with both `history_bloat_min_events` and `no_progress_minutes` gets 400.
+    // `history_event_count` is populated ONLY when the request set `history_bloat_min_events`, per
+    // `docs/api-contract.json`. That is the dedicated discovery path, served by
+    // `load_history_bloat_workflows`. `list_workflows` routes to that loader *instead of* this one.
+    // The two are mutually exclusive: a request with both `history_bloat_min_events` and
+    // `no_progress_minutes` gets 400.
     //
-    // This function (`load_stalled_workflows`, the `no_progress_minutes` path)
-    // must therefore NEVER populate the field. That holds even when the general
-    // `min_history_events` filter (issue #493) is also supplied. It composes as
-    // a pure row FILTER here (applied above) and never changes the response
-    // shape. An earlier cut ran an extra batch `COUNT(*)` query and populated
-    // `history_event_count` whenever `min_history_events` was set. That changed
-    // the JSON shape for existing `?no_progress_minutes=N&min_history_events=M`
-    // callers and paid for a query the response never needed.
+    // This function (`load_stalled_workflows`, the `no_progress_minutes` path) must therefore NEVER
+    // populate the field. That holds even when the general `min_history_events` filter is also
+    // supplied. It composes as a pure row FILTER here (applied above) and never changes the
+    // response shape. Populating the field here would change the JSON shape for
+    // `?no_progress_minutes=N&min_history_events=M` callers, and pay for a batch `COUNT(*)` query
+    // the response never needs.
 
     // ── Step 3: any runnable task queue row (activity or workflow type) ────────
     // Checking all task_type values mirrors the sleeping-filter predicate. So an
@@ -351,39 +345,32 @@ pub async fn load_stalled_workflows(
                 last_event_at,
                 last_event_age_seconds,
                 stall_reason,
-                // Never populated on this (`no_progress_minutes`) path. See the
-                // issue #704 note above.
+                // Never populated on this (`no_progress_minutes`) path. See the note above.
                 history_event_count: None,
             }
         })
         .collect())
 }
 
-// ── Issue #704: operator early-warning discovery for workflow history bloat
-// ─────────────────────────────────────────────────────────────────────────
+// ── Operator early-warning discovery for workflow history bloat ──
 //
-// A dedicated `history_bloat_min_events` discovery path. Its query parameter
-// is DISTINCT from the general `min_history_events` filter (issue #493), which
-// already composes on `load_workflows`/`load_stalled_workflows`. AC1 requires
-// the response be (a) restricted to live (non-terminal) executions and (b)
-// sorted by history size descending. The general filter does neither. It
-// composes with the caller's own `state=`/`order=`/pagination choice, and must
-// keep doing so. A separate param is deliberate: repurposing
-// `min_history_events` for this behavior broke callers combining it with
-// `state=`/pagination (see the PR #1139 review). This path mirrors
-// `load_stalled_workflows`'s multi-step-query shape rather than retrofitting
-// the general loader. So the existing `min_history_events` composition on the
-// default/stalled paths stays byte-for-byte unchanged.
+// A dedicated `history_bloat_min_events` discovery path. Its query parameter is DISTINCT from the
+// general `min_history_events` filter, which already composes on
+// `load_workflows`/`load_stalled_workflows`. This response must be (a) restricted to live
+// (non-terminal) executions and (b) sorted by history size descending. The general filter does
+// neither. It composes with the caller's own `state=`/`order=`/pagination choice, and must keep
+// doing so. A separate param is deliberate: repurposing `min_history_events` for this behavior
+// would break callers that combine it with `state=`/pagination. This path mirrors
+// `load_stalled_workflows`'s multi-step-query shape rather than retrofitting the general loader.
+// So the `min_history_events` composition on the default/stalled paths is untouched.
 
-/// Per-shard history-bloat discovery query (issue #704, AC1/AC2).
+/// Per-shard history-bloat discovery query.
 ///
-/// Returns non-terminal (live) executions whose current recorded
-/// `harvest_events` count is `>= filters.history_bloat_min_events`. When
-/// `filters.min_history_events` is also supplied, the count must meet it too.
-/// The two thresholds compose; neither silently overrides the other (PR #1139
-/// review). Each row carries its `history_event_count`, so the caller can
-/// rank/triage without a second round-trip. Returns `Ok(vec![])` immediately
-/// when `history_bloat_min_events` is unset.
+/// Returns non-terminal (live) executions whose current recorded `harvest_events` count is `>=
+/// filters.history_bloat_min_events`. When `filters.min_history_events` is also supplied, the count
+/// must meet it too. The two thresholds compose; neither silently overrides the other. Each row
+/// carries its `history_event_count`, so the caller can rank/triage without a second round-trip.
+/// Returns `Ok(vec![])` immediately when `history_bloat_min_events` is unset.
 ///
 /// Non-terminal is enforced unconditionally (`state NOT IN` the six terminal
 /// states), in addition to any caller-supplied `state=` filter. The two AND
@@ -391,13 +378,11 @@ pub async fn load_stalled_workflows(
 /// `state=COMPLETED` request yields zero rows (an incompatible combination)
 /// rather than silently overriding the caller's explicit choice.
 ///
-/// Bounded per-shard (PR #1139 review). Rows are ordered by the current event
-/// count descending, with an `id` ascending tie-break matching
-/// [`build_history_bloat_fanout`]'s cross-shard merge order. They are limited
-/// to `filters.limit` rows *before* any full [`WorkflowExecution`] row loads.
-/// Otherwise a shard with a large live population could make this query
-/// materialize, transfer and JSON-decode rows that the final, truncated
-/// response never shows.
+/// Bounded per-shard. Rows are ordered by the current event count descending, with an `id`
+/// ascending tie-break matching [`build_history_bloat_fanout`]'s cross-shard merge order. They are
+/// limited to `filters.limit` rows *before* any full [`WorkflowExecution`] row loads. Otherwise a
+/// shard with a large live population could make this query materialize, transfer and JSON-decode
+/// rows that the final, truncated response never shows.
 #[allow(clippy::too_many_lines)]
 pub async fn load_history_bloat_workflows(
     conn: &mut AsyncPgConnection,
@@ -406,26 +391,22 @@ pub async fn load_history_bloat_workflows(
     use diesel::dsl::sql;
     use diesel::sql_types::{BigInt, Bool, Jsonb, Text};
 
-    // Correlated subquery computing each candidate's EXACT current recorded
-    // event count, for the `SELECT`/`ORDER BY` pair below. AC2 needs the real
-    // number for ranking/reporting, so this instance is inherent: there is no
-    // threshold to bound it against. `ORDER BY` references the `SELECT`'s
-    // output alias (`HISTORY_EVENT_COUNT_ALIAS`, below) rather than re-stating
-    // the subquery text, so the two share exactly one evaluation.
+    // Correlated subquery computing each candidate's EXACT current recorded event count, for the
+    // `SELECT`/`ORDER BY` pair below. Ranking and reporting need the real number, so this instance
+    // is inherent: there is no threshold to bound it against. `ORDER BY` references the `SELECT`'s
+    // output alias (`HISTORY_EVENT_COUNT_ALIAS`, below) rather than re-stating the subquery text,
+    // so the two share exactly one evaluation.
     //
     // The WHERE-clause threshold check below is a SEPARATE, bounded predicate
-    // (`apply_min_history_events_filter`). Postgres evaluates WHERE before the
-    // SELECT list/ORDER BY in logical processing order. Sharing one physical
-    // scan across that boundary would need a `LATERAL`/CTE join. That rewrite
-    // was judged too invasive for this fix (PR #1139 review). The two
-    // count-threshold filters in WHERE (this parameter and the composed
-    // `min_history_events`) collapse into ONE combined, bounded existence
-    // check. So a non-bloated candidate (the common case) is rejected by a scan
-    // capped at `effective_min_events` rows, not two unbounded `COUNT(*)`
-    // scans. A bloated candidate still pays one EXACT count afterward, for
-    // ranking. That is inherent to what this endpoint reports. See
-    // `apply_min_history_events_filter`'s doc comment for the mechanism and
-    // measurements.
+    // (`apply_min_history_events_filter`). Postgres evaluates WHERE before the SELECT list/ORDER BY
+    // in logical processing order. Sharing one physical scan across that boundary would need a
+    // `LATERAL`/CTE join, a larger rewrite than the saving justifies. The two count-threshold
+    // filters in WHERE (this parameter and the composed `min_history_events`) collapse into ONE
+    // combined, bounded existence check. So a non-bloated candidate (the common case) is rejected
+    // by a scan capped at `effective_min_events` rows, not two unbounded `COUNT(*)` scans. A
+    // bloated candidate still pays one EXACT count afterward, for ranking. That is inherent to what
+    // this endpoint reports. See `apply_min_history_events_filter`'s doc comment for the mechanism
+    // and measurements.
     const HISTORY_EVENT_COUNT_SUBQUERY: &str = "(SELECT COUNT(*) FROM harvest_events \
          WHERE workflow_exec_id = harvest_workflow_executions.id)";
     const HISTORY_EVENT_COUNT_ALIAS: &str = "history_event_count";
@@ -433,24 +414,22 @@ pub async fn load_history_bloat_workflows(
     let Some(min_events) = filters.history_bloat_min_events else {
         return Ok(vec![]);
     };
-    // PR #1139 review: `count >= a AND count >= b` is exactly
-    // `count >= max(a, b)`. So the stricter of the two count-threshold filters
-    // always wins, whichever parameter supplies it. It is computed here, in
-    // Rust, rather than as two ANDed SQL predicates. One predicate halves the
-    // WHERE-clause evaluation count when both filters are supplied. The
-    // semantics are identical either way.
+    // `count >= a AND count >= b` is exactly `count >= max(a, b)`. So the stricter of the two
+    // count-threshold filters always wins, whichever parameter supplies it. It is computed here, in
+    // Rust, rather than as two ANDed SQL predicates. One predicate halves the WHERE-clause
+    // evaluation count when both filters are supplied. The semantics are identical either way.
     let effective_min_events = filters
         .min_history_events
         .map_or(min_events, |min_history| min_history.max(min_events));
 
-    // ── Step 1: find candidate executions, bounded per-shard (AC1/AC2) ──────
-    // PR #1139 review: each shard used to `.load()` every live match, unbounded.
-    // It truncated only after the cross-shard merge. A shard with a large live
-    // population could then materialize thousands of full `WorkflowExecution`
-    // rows, JSON payload columns included. All but `filters.limit` of them were
-    // then discarded.
+    // ── Step 1: find candidate executions, bounded per-shard ──────
     //
-    // The fix orders by the same count expression the final merge sorts by
+    // Consider an unbounded per-shard `.load` that truncates only after the cross-shard
+    // merge. A shard with a large live population would then materialize thousands of
+    // full `WorkflowExecution` rows, JSON payload columns included. All but
+    // `filters.limit` of them would then be discarded.
+    //
+    // So this orders by the same count expression the final merge sorts by
     // (`build_history_bloat_fanout`), with the identical `id` ASC tie-break. It
     // applies `.limit(filters.limit)` per shard. That is a correct
     // top-K-per-partition-then-merge. A row outside a shard's local
@@ -459,11 +438,10 @@ pub async fn load_history_bloat_workflows(
     // the merge, and excluding it here changes nothing in the final result.
     let mut query = harvest_workflow_executions::table
         .into_boxed()
-        // AC1: "live (non-terminal)", unconditional, ANDed with any explicit
-        // `state=` filter below. Derives from `erase::TERMINAL_STATES`, the
-        // engine's single source of truth for terminal states. So this filter
-        // never drifts from the states that `is_terminal_state` and
-        // `resolve_execution_id_by_workflow_id` (issue #805) treat as terminal.
+        // "live (non-terminal)", unconditional, ANDed with any explicit `state=` filter below.
+        // Derives from `erase::TERMINAL_STATES`, the engine's single source of truth for terminal
+        // states. So this filter never drifts from the states that `is_terminal_state` and
+        // `resolve_execution_id_by_workflow_id` treat as terminal.
         .filter(harvest_workflow_executions::state.ne_all(erase::TERMINAL_STATES));
     // Bounded existence check — see `apply_min_history_events_filter`. Reads
     // at most `effective_min_events` rows from `harvest_events` regardless of
@@ -477,8 +455,8 @@ pub async fn load_history_bloat_workflows(
     if let Some(name) = &filters.workflow_name {
         query = query.filter(harvest_workflow_executions::workflow_name.eq(name.as_str()));
     }
-    // Issue #796 (AC8): hide synthetic liveness canary runs unless the caller
-    // explicitly filters to a canary workflow name.
+    // Hide synthetic liveness canary runs unless the caller explicitly filters to a canary workflow
+    // name.
     query = apply_canary_list_exclusion(query, filters);
     if let Some(owner) = &filters.owner {
         query = query.filter(harvest_workflow_executions::owner.eq(owner.as_str()));
@@ -492,10 +470,9 @@ pub async fn load_history_bloat_workflows(
         &filters.search_attr_predicates,
         &filters.filter,
     );
-    // PR #1139 review: mirror `load_workflows`'s `failure_cause` handling.
-    // Omitting it broadened the result to unrelated bloated executions when the
-    // two filters are combined. It must narrow to the ones blocked by the named
-    // cause (e.g. non-determinism).
+    // Mirror `load_workflows`'s `failure_cause` handling. Omitting it would broaden the result to
+    // unrelated bloated executions when the two filters are combined. It must narrow to the ones
+    // blocked by the named cause (e.g. non-determinism).
     if let Some(cause) = &filters.failure_cause {
         let predicate = serde_json::json!({ "failure_cause": cause });
         query = query.filter(sql::<Bool>("search_attrs @> ").bind::<Jsonb, _>(predicate));
@@ -540,15 +517,13 @@ pub async fn load_history_bloat_workflows(
         query = query.filter(sql::<Bool>("CAST(id AS TEXT) ILIKE ").bind::<Text, _>(pattern));
     }
 
-    // ── Step 2: order by history size, bound, and fetch the count alongside
-    // each row in the SAME query (AC2). There is no separate batch-count round
-    // trip, and no full row materializes beyond the per-shard `LIMIT`.
-    // `ORDER BY` references the `SELECT`'s output alias by name (PR #1139
-    // review) rather than re-stating the correlated subquery. Postgres
-    // documents that a bare, simple-name `ORDER BY` expression resolves to a
-    // matching output column. It falls back to a same-named input column only
-    // when no output alias matches. So the two clauses share exactly one
-    // evaluation of the subquery per candidate row.
+    // ── Step 2: order by history size, bound, and fetch the count alongside each row in the SAME
+    // query. There is no separate batch-count round trip, and no full row materializes beyond the
+    // per-shard `LIMIT`. `ORDER BY` references the `SELECT`'s output alias by name rather than
+    // re-stating the correlated subquery. Postgres documents that a bare, simple-name `ORDER BY`
+    // expression resolves to a matching output column. It falls back to a same-named input column
+    // only when no output alias matches. So the two clauses share exactly one evaluation of the
+    // subquery per candidate row.
     let rows: Vec<(WorkflowExecution, i64)> = query
         .order(sql::<BigInt>(HISTORY_EVENT_COUNT_ALIAS).desc())
         .then_order_by(harvest_workflow_executions::id.asc())
@@ -575,13 +550,11 @@ pub async fn load_history_bloat_workflows(
         .collect())
 }
 
-/// Fan-out `load_history_bloat_workflows` across all configured shards and
-/// merge results sorted by `history_event_count` descending, truncated to
-/// `filters.limit` (issue #704, AC1).
+/// Fan-out `load_history_bloat_workflows` across all configured shards and merge results sorted by
+/// `history_event_count` descending, truncated to `filters.limit`.
 ///
-/// Partial availability (issue #756): an unreachable shard is folded into the
-/// returned [`FanoutRows`] rather than failing the whole request. Reachable
-/// shards' rows still merge, sort, and truncate normally.
+/// Partial availability: an unreachable shard is folded into the returned [`FanoutRows`] rather
+/// than failing the whole request. Reachable shards' rows still merge, sort, and truncate normally.
 pub async fn load_history_bloat_workflows_from_shards(
     api_state: &HarvestApiState,
     filters: &WorkflowFilters,
@@ -599,13 +572,12 @@ pub async fn load_history_bloat_workflows_from_shards(
     Ok(build_history_bloat_fanout(observations, filters.limit))
 }
 
-/// Merge, sort by `history_event_count` descending, and truncate per-shard
-/// history-bloat observations (pure, no DB) — issue #704.
+/// Merge, sort by `history_event_count` descending, and truncate per-shard history-bloat
+/// observations (pure, no DB).
 ///
-/// Ties break on `execution.id` for a total, deterministic order across
-/// repeated calls. A row with no computed count sorts as `0` and never panics.
-/// That is unreachable in practice: every candidate is fetched with its count
-/// in the same loader pass.
+/// Ties break on `execution.id` for a total, deterministic order across repeated calls. A row with
+/// no computed count sorts as `0` and never panics. That is unreachable in practice: every
+/// candidate is fetched with its count in the same loader pass.
 pub fn build_history_bloat_fanout(
     observations: Vec<ShardObservation<StalledWorkflowRow>>,
     limit_raw: i64,
@@ -633,9 +605,8 @@ pub fn build_history_bloat_fanout(
 /// Fan-out `load_stalled_workflows` across all configured shards and merge
 /// results sorted oldest-stall-first, truncated to `filters.limit`.
 ///
-/// Partial availability (issue #756): an unreachable shard is folded into the
-/// returned [`FanoutRows`] rather than failing the whole request. Reachable
-/// shards' rows still merge, sort, and truncate normally.
+/// Partial availability: an unreachable shard is folded into the returned [`FanoutRows`] rather
+/// than failing the whole request. Reachable shards' rows still merge, sort, and truncate normally.
 pub async fn load_stalled_workflows_from_shards(
     api_state: &HarvestApiState,
     filters: &WorkflowFilters,
@@ -653,8 +624,7 @@ pub async fn load_stalled_workflows_from_shards(
     Ok(build_stalled_fanout(observations, filters.limit))
 }
 
-/// Merge, sort oldest-stall-first, and truncate per-shard stalled observations
-/// (pure, no DB) — issue #756.
+/// Merge, sort oldest-stall-first, and truncate per-shard stalled observations (pure, no DB).
 pub fn build_stalled_fanout(
     observations: Vec<ShardObservation<StalledWorkflowRow>>,
     limit_raw: i64,

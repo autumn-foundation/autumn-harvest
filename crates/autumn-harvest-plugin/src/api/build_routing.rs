@@ -19,10 +19,6 @@ use autumn_web::reexports::axum;
 use axum::Extension;
 use axum::response::IntoResponse;
 
-// ---------------------------------------------------------------------------
-// Build routing management (issue #362)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, serde::Serialize)]
 struct BuildRoutingResponse {
     policies: Vec<autumn_harvest::build_routing::BuildPolicy>,
@@ -96,9 +92,9 @@ pub(super) async fn list_build_routing_handler(
         Vec::new();
     let mut shard_errors: Vec<serde_json::Value> = Vec::new();
 
-    // Read policies AND reachability from every shard so we can detect divergence.
+    // Read policies AND reachability from every shard to detect divergence.
     // Policy mutations fan out to all shards; a partial-write leaves some shards
-    // with a stale or absent policy row. We surface inconsistencies as `diverged_queues`.
+    // with a stale or absent policy row. The handler reports inconsistencies as `diverged_queues`.
     //
     // Divergence cases detected:
     // 1. Two responding shards have different build_id for the same queue name.
@@ -235,8 +231,8 @@ pub(super) async fn set_build_policy_handler(
     let deployment = body.deployment_name.as_deref().filter(|s| !s.is_empty());
     let (actor, source, request_id) = audit_context(&headers, &api_state);
 
-    // One ramp id for every shard, so a retained ramp keeps one identity
-    // (issue #1814). A retry with the same `Idempotency-Key` reuses it.
+    // One ramp id for every shard, so a retained ramp keeps one identity. A retry with the same
+    // `Idempotency-Key` reuses it.
     let ramp_id = match fan_out_ramp_id(
         &headers,
         "policy",
@@ -272,8 +268,8 @@ pub(super) async fn set_build_policy_handler(
         }
     }
 
-    // A later write superseded this keyed request on every shard that holds
-    // it (issue #1814). That is a conflict, not an outage.
+    // A later write superseded this keyed request on every shard that holds it. That is a conflict,
+    // not an outage.
     if last_policy.is_none()
         && shard_errors.is_empty()
         && let Some(conflict) = last_conflict
@@ -368,7 +364,7 @@ pub(super) async fn set_build_policy_handler(
     }
 }
 
-/// A caller `ramp_id` derived from the parts of one request (issue #1814).
+/// A caller `ramp_id` derived from the parts of one request.
 ///
 /// Each part has a length prefix, and a missing part has its own marker. So
 /// no two different part lists give one id.
@@ -387,7 +383,7 @@ pub fn derived_ramp_id(parts: &[Option<&str>]) -> uuid::Uuid {
     uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, name.as_bytes())
 }
 
-/// The `ramp_id` of one build-routing fan-out (issue #1814).
+/// The `ramp_id` of one build-routing fan-out.
 ///
 /// A request with an `Idempotency-Key` header gets an id derived from the
 /// route, the queue, the key and the payload. A retry after a partial
@@ -409,17 +405,14 @@ pub(super) fn fan_out_ramp_id(
     Ok(derived_ramp_id(&parts))
 }
 
-/// Refuse a keyed ramp whose generation the ramp guard aborted (issue
-/// #1814).
+/// Refuse a keyed ramp whose generation the ramp guard aborted.
 ///
-/// A keyed retry derives the same `ramp_id`. A retry after an abort, for
-/// example after a lost response, would otherwise restore the aborted ramp.
-/// The check runs before any write, so no shard gets the ramp back. Each
-/// shard checks its abort markers for the generation id of its own base.
-/// The audit pool then checks its report ledger, which outlives the
-/// markers. The check fails closed with `503`. A shard that cannot be read
-/// could hold an aborted generation whose markers are pruned, and only the
-/// audit pool can then refuse it.
+/// A keyed retry derives the same `ramp_id`. A retry after an abort, for example after a lost
+/// response, would otherwise restore the aborted ramp. The check runs before any write, so no shard
+/// gets the ramp back. Each shard checks its abort markers for the generation id of its own base.
+/// The audit pool then checks its report ledger, which outlives the markers. The check fails closed
+/// with `503`. A shard that cannot be read could hold an aborted generation whose markers are
+/// pruned, and only the audit pool can then refuse it.
 #[allow(clippy::result_large_err)]
 async fn refuse_aborted_ramp(
     pool: &HarvestDbPool,
@@ -482,8 +475,7 @@ pub(super) struct SetBuildRampBody {
     ramp_percent: i32,
 }
 
-/// `POST /admin/build-routing/ramp` — set (or update) a queue's percentage
-/// build ramp (issue #604).
+/// `POST /admin/build-routing/ramp` — set (or update) a queue's percentage build ramp.
 ///
 /// Fans out to all shards so every shard's `get_build_policy()` call sees
 /// the new ramp when resolving `assigned_build_id` at workflow-start time.
@@ -514,9 +506,8 @@ pub(super) async fn set_build_ramp_handler(
         Err(e) => return e.into_response(),
     };
     let (actor, source, request_id) = audit_context(&headers, &api_state);
-    // One id for this ramp on every shard. The ramp guard matches its abort
-    // markers to a ramp by this id, not by clocks (issue #1814). A retry with
-    // the same `Idempotency-Key` reuses it.
+    // One id for this ramp on every shard. The ramp guard matches its abort markers to a ramp by
+    // this id, not by clocks. A retry with the same `Idempotency-Key` reuses it.
     let percent = body.ramp_percent.to_string();
     let ramp_id = match fan_out_ramp_id(
         &headers,
@@ -573,8 +564,8 @@ pub(super) async fn set_build_ramp_handler(
     {
         return conflict_from(conflict).into_response();
     }
-    // A conflict on one shard while another shard takes the ramp leaves the
-    // fan-out divergent. Report it as a partial failure (issue #1814).
+    // A conflict on one shard while another shard takes the ramp leaves the fan-out divergent.
+    // Report it as a partial failure.
     shard_errors.extend(shard_conflicts);
 
     // If every shard write failed, return 503 before attempting audit.
@@ -663,8 +654,7 @@ pub(super) async fn set_build_ramp_handler(
     }
 }
 
-/// `DELETE /admin/build-routing/ramp/{queue_name}` — clear a queue's
-/// percentage build ramp (issue #604).
+/// `DELETE /admin/build-routing/ramp/{queue_name}` — clear a queue's percentage build ramp.
 ///
 /// Fans out to all shards. Returns `404 Not Found` when no policy row exists
 /// for `queue_name` on any shard (nothing to clear). Clearing an

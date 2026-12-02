@@ -70,16 +70,14 @@ pub async fn cancel_workflow(
     let exec_id_str = exec_id.to_string();
 
     let metrics_ref = metrics_recorder_or_noop(&api_state);
-    // Issue #843: route to the LIVE attempt of the workflow-level retry chain
-    // (#523). Without this, a cancel issued against the id returned by `start`
-    // no-ops against the sealed `FAILED` predecessor while the retry keeps
-    // running. That is the sharpest correctness gap this routing closes. The
-    // response's `execution_id` reports the attempt actually cancelled. For a
-    // workflow with no retry policy this is exactly `cancel_workflow_execution`.
+    // Route to the LIVE attempt of the workflow-level retry chain. Without this, a cancel issued
+    // against the id returned by `start` no-ops against the sealed `FAILED` predecessor while the
+    // retry keeps running. That is the sharpest correctness gap this routing closes. The response's
+    // `execution_id` reports the attempt actually cancelled. For a workflow with no retry policy
+    // this is exactly `cancel_workflow_execution`.
     //
-    // `cancel_live_attempt` binds each resolved hop to its own real shard
-    // internally (issue #1596 follow-up review, comment 4052389744), rather
-    // than trusting `conn` to already be there.
+    // `cancel_live_attempt` binds each resolved hop to its own real shard internally, rather than
+    // trusting `conn` to already be there.
     let cancel_result = autumn_harvest::execution::cancel_live_attempt(
         &mut conn,
         exec_id,
@@ -107,13 +105,11 @@ pub async fn cancel_workflow(
             Err(conflict_from(e))
         }
         Ok(cancelled) => {
-            // Issue #843: the audit record's subject is the execution actually
-            // mutated, which after routing may be a retry successor rather than
-            // the addressed id. Keying on the mutated row lets an auditor who asks
-            // "who terminated/cancelled A3?" find this row. The addressed id stays
-            // reconstructible either way, because the `retry_of_exec_id` chain is
-            // durable. The failure path above keeps the addressed id, since nothing
-            // was mutated.
+            // The audit record's subject is the execution actually mutated, which after routing may
+            // be a retry successor rather than the addressed id. Keying on the mutated row lets an
+            // auditor who asks "who terminated/cancelled A3?" find this row. The addressed id stays
+            // reconstructible either way, because the `retry_of_exec_id` chain is durable. The
+            // failure path above keeps the addressed id, since nothing was mutated.
             let cancelled_id_str = cancelled.exec_id.to_string();
             let ar = NewAuditRecord {
                 actor: &actor,
@@ -147,16 +143,8 @@ pub async fn cancel_workflow(
     }
 }
 
-/// The runtime's metrics recorder, or a no-op when the runtime is not
-/// installed (the boot window).
-///
-/// Clone-class note (closed, PR #2576 origin): this function already
-/// claimed to be the one fallback path for every handler. Five call sites
-/// did not use it. `ui.rs`'s `cancel_workflow_ui`, `terminate_workflow_ui`,
-/// `pause_workflow_ui` and `resume_workflow_ui` each inlined the same
-/// fallback. `redrive_from_shards` below inlined it too. All six sites,
-/// including this one, landed in the same commit that added this doc
-/// comment. The UI handlers now call this function instead.
+/// The runtime's metrics recorder, or a no-op when the runtime is not installed (the boot window).
+/// Every handler, the UI handlers included, takes this one fallback.
 pub fn metrics_recorder_or_noop(
     api_state: &HarvestApiState,
 ) -> Arc<dyn autumn_harvest::telemetry::MetricsRecorder + Send + Sync> {
@@ -166,7 +154,7 @@ pub fn metrics_recorder_or_noop(
     )
 }
 
-/// Force-terminate a single workflow execution (issue #504).
+/// Force-terminate a single workflow execution.
 ///
 /// The forceful sibling of `cancel_workflow`. It delegates to the
 /// `terminate_workflow_execution` core primitive, which seals a live run in the
@@ -228,8 +216,7 @@ pub(super) async fn terminate_workflow(
     let exec_id_str = exec_id.to_string();
 
     let metrics_ref = metrics_recorder_or_noop(&api_state);
-    // `terminate_live_attempt` binds each resolved hop to its own real shard
-    // internally (issue #1596 follow-up review, comment 4052389744), rather
+    // `terminate_live_attempt` binds each resolved hop to its own real shard internally, rather
     // than trusting `conn` to already be there.
     let terminate_result = autumn_harvest::execution::terminate_live_attempt(
         &mut conn,
@@ -258,8 +245,7 @@ pub(super) async fn terminate_workflow(
             Err(map_error(e))
         }
         Ok(terminated) => {
-            // Issue #843: audit the execution actually sealed (see the cancel
-            // handler for the full rationale).
+            // Audit the execution actually sealed (see the cancel handler for the full rationale).
             let terminated_id_str = terminated.exec_id.to_string();
             let ar = NewAuditRecord {
                 actor: &actor,
@@ -322,14 +308,13 @@ const fn rerun_failure_record<'a>(
     }
 }
 
-/// Best-effort failed-audit on the CALLER'S connection (issue #777).
+/// Best-effort failed-audit on the CALLER'S connection.
 ///
-/// Every rejection after `db_conn_for_execution` succeeded must use this form. A
-/// second pool connection, acquired while the caller still holds one, stalls a
-/// size-1 pool until the checkout times out. The audit then silently no-ops. On a
-/// multi-shard deployment the pool-acquiring form also lands the row on the DEFAULT
-/// shard instead of the execution's own. This mirrors the connection-threading
-/// `audit_decoded_read` adopted for the same reason (issue #608).
+/// Every rejection after `db_conn_for_execution` succeeded must use this form. A second pool
+/// connection, acquired while the caller still holds one, stalls a size-1 pool until the checkout
+/// times out. The audit then silently no-ops. On a multi-shard deployment the pool-acquiring form
+/// also lands the row on the DEFAULT shard instead of the execution's own. This mirrors the
+/// connection-threading `audit_decoded_read` adopted for the same reason.
 async fn audit_rerun_failure_on(
     conn: &mut AsyncPgConnection,
     ctx: &RerunAuditCtx<'_>,
@@ -358,8 +343,7 @@ async fn audit_rerun_failure_via_pool(
     audit_rerun_failure_on(&mut conn, ctx, target_id, error_summary).await;
 }
 
-/// `POST /workflows/{id}/rerun` — operator re-run of a terminal workflow
-/// (issue #777).
+/// `POST /workflows/{id}/rerun` — operator re-run of a terminal workflow.
 ///
 /// Starts a BRAND-NEW execution from the source run's recorded start
 /// parameters. Admin-only, audited under [`OP_WORKFLOW_RERUN`] against the
@@ -386,12 +370,11 @@ pub(super) async fn rerun_workflow(
         route,
     };
 
-    // Parse the execution id FIRST (issue #777). Once a well-formed shard-encoded
-    // id is known, every later rejection can audit through the execution's OWNING
-    // shard via `db_conn_for_execution`. That includes a malformed body, below. The
-    // pool-acquiring default-shard fallback is the only form usable before an id is
-    // known at all. A malformed id (or a request malformed in both ways) still
-    // audits via the pool, unchanged.
+    // Parse the execution id FIRST. Once a well-formed shard-encoded id is known, every later
+    // rejection can audit through the execution's OWNING shard via `db_conn_for_execution`. That
+    // includes a malformed body, below. The pool-acquiring default-shard fallback is the only form
+    // usable before an id is known at all. A malformed id (or a request malformed in both ways)
+    // still audits via the pool, unchanged.
     let exec_id = match parse_execution_id(&id) {
         Ok(eid) => eid,
         Err(e) => {
@@ -413,15 +396,13 @@ pub(super) async fn rerun_workflow(
         match serde_json::from_slice(&body) {
             Ok(r) => r,
             Err(e) => {
-                // The id is well-formed, so route this audit through the
-                // execution's own shard rather than the default-shard pool fallback
-                // (issue #777). Suppose a multi-shard deployment has a healthy source
-                // shard but an unavailable default shard. The pool-acquiring form
-                // would then silently drop this audit, even though the owning
-                // connection could have recorded it. If the owning shard itself is
-                // unreachable, there is genuinely no connection to audit through.
-                // Skip, matching every other `db_conn_for_execution` failure in this
-                // handler (below).
+                // The id is well-formed, so route this audit through the execution's own shard
+                // rather than the default-shard pool fallback. Suppose a multi-shard deployment has
+                // a healthy source shard but an unavailable default shard. The pool-acquiring form
+                // would then silently drop this audit, even though the owning connection could have
+                // recorded it. If the owning shard itself is unreachable, there is genuinely no
+                // connection to audit through. Skip, matching every other `db_conn_for_execution`
+                // failure in this handler (below).
                 if let Ok(mut c) = db_conn_for_execution(&api_state, exec_id).await {
                     audit_rerun_failure_on(
                         &mut c,
@@ -437,9 +418,8 @@ pub(super) async fn rerun_workflow(
         }
     };
 
-    // issue #1353: reject an explicit empty workflow_id override before the
-    // main connection is acquired below. Mirrors the malformed-JSON-body
-    // audit just above: the id is well-formed, so audit through the
+    // Reject an explicit empty workflow_id override before the main connection is acquired below.
+    // Mirrors the malformed-JSON-body audit just above: the id is well-formed, so audit through the
     // execution's own shard.
     if let Err(resp) = reject_empty_workflow_id(request.workflow_id.as_deref()) {
         if let Ok(mut c) = db_conn_for_execution(&api_state, exec_id).await {
@@ -454,11 +434,10 @@ pub(super) async fn rerun_workflow(
         return resp;
     }
 
-    // From here on every failure audit rides the CALLER'S connection. Acquiring a
-    // second pool connection while this one is held deadlocks a size-1 pool, and
-    // the audit then silently no-ops. On a multi-shard deployment the
-    // pool-acquiring form also writes the row to the DEFAULT shard, not the
-    // execution's own. Mirrors `audit_decoded_read`'s conn-threading (#608).
+    // From here on every failure audit rides the CALLER'S connection. Acquiring a second pool
+    // connection while this one is held deadlocks a size-1 pool, and the audit then silently
+    // no-ops. On a multi-shard deployment the pool-acquiring form also writes the row to the
+    // DEFAULT shard, not the execution's own. Mirrors `audit_decoded_read`'s conn-threading.
     let mut conn = match db_conn_for_execution(&api_state, exec_id).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
@@ -474,11 +453,10 @@ pub(super) async fn rerun_workflow(
         }
     };
 
-    // Fail closed if the runtime is not installed (the boot window). `conn` and
-    // `exec_id_str` are already in scope. So, like every other rejection path in
-    // this handler, this audits through the caller's own connection. It never
-    // silently drops an observable mutation attempt from the trail
-    // (issue #605/#777).
+    // Fail closed if the runtime is not installed (the boot window). `conn` and `exec_id_str` are
+    // already in scope. So, like every other rejection path in this handler, this audits through
+    // the caller's own connection. It never silently drops an observable mutation attempt from the
+    // trail.
     let runtime = match api_state.runtime() {
         Ok(rt) => rt,
         Err(e) => {
@@ -527,13 +505,12 @@ pub(super) async fn rerun_workflow(
     // The EFFECTIVE input decides key resolution for every policy below.
     let input_override = request.input_override();
 
-    // issue #373: validate an explicitly supplied OVERRIDE against the target
-    // workflow's published input schema, at the edge, before anything is
-    // started. "Validate the override, not the clone": a VERBATIM clone is
-    // deliberately never re-validated. A run started under an older or looser
-    // schema must stay re-runnable. Re-validating the clone would silently strand
-    // every historical run of that workflow type once an author tightened the
-    // schema. That is exactly when re-running matters.
+    // Validate an explicitly supplied OVERRIDE against the target workflow's published input
+    // schema, at the edge, before anything is started. "Validate the override, not the clone": a
+    // VERBATIM clone is deliberately never re-validated. A run started under an older or looser
+    // schema must stay re-runnable. Re-validating the clone would silently strand every historical
+    // run of that workflow type once an author tightened the schema. That is exactly when
+    // re-running matters.
     if let Some(ref override_input) = input_override
         && let Some(info) = runtime.registry.workflows.get(&source.workflow_name)
         && let Err(violations) = info.validate_input(override_input)
@@ -555,8 +532,7 @@ pub(super) async fn rerun_workflow(
             .into_response();
     }
 
-    // The start path encodes the input itself, so it gets the plaintext
-    // (issue #1979).
+    // The start path encodes the input itself, so it gets the plaintext.
     let effective_input = if let Some(input) = input_override.clone() {
         input
     } else if let Ok(input) = api_state.payload_codecs().decode_column(&source.input) {
@@ -621,18 +597,16 @@ pub(super) async fn rerun_workflow(
         .into_response();
     }
 
-    // issue #605 (PR #1152): a re-run clones the source's stored
-    // `completion_callbacks` VERBATIM (below). A target may have been admissible
-    // when the source started but has since been dropped from the SSRF allowlist.
-    // Such a target must be re-validated here. Otherwise the rerun silently
-    // succeeds (201, possibly sealing the source), while the actual delivery
-    // attempt is skipped without error. That skip happens in the live-policy
-    // re-validation inside `enqueue_completion_deliveries`, which only emits a
-    // `tracing::warn!` and never tells the caller. Both
-    // `api_state.completion_callback_ssrf_policy()` and the process-global
+    // A re-run clones the source's stored `completion_callbacks` VERBATIM (below). A target may
+    // have been admissible when the source started but has since been dropped from the SSRF
+    // allowlist. Such a target must be re-validated here. Otherwise the rerun silently succeeds
+    // (201, possibly sealing the source), while the actual delivery attempt is skipped without
+    // error. That skip happens in the live-policy re-validation inside
+    // `enqueue_completion_deliveries`, which only emits a `tracing::warn!` and never tells the
+    // caller. Both `api_state.completion_callback_ssrf_policy()` and the process-global
     // `GLOBAL_CALLBACK_CONFIG` that scanner consults are installed from the SAME
-    // `built.completion_callback_config()` at plugin startup. So this check
-    // predicts the delivery-time outcome exactly.
+    // `built.completion_callback_config()` at plugin startup. So this check predicts the
+    // delivery-time outcome exactly.
     //
     // This is deliberately the OPPOSITE call from the input-schema decision above
     // ("validate the override, not the clone"). A run started under a now-looser
@@ -687,7 +661,7 @@ pub(super) async fn rerun_workflow(
         }
     }
 
-    // Effective input cap (issue #252): a per-workflow cap RAISES the global.
+    // Effective input cap: a per-workflow cap RAISES the global.
     let effective_wf_cap = runtime
         .registry
         .workflows
@@ -697,7 +671,7 @@ pub(super) async fn rerun_workflow(
             per_wf.max(runtime.registry.max_workflow_input_bytes)
         });
 
-    // Per-key concurrency (issue #247), resolved against the EFFECTIVE input.
+    // Per-key concurrency, resolved against the EFFECTIVE input.
     let (concurrency_key, concurrency_limit, concurrency_on_conflict) = runtime
         .registry
         .concurrency_policy(&source.workflow_name)
@@ -748,16 +722,15 @@ pub(super) async fn rerun_workflow(
 
     match result {
         Ok(outcome) => {
-            // Propagate a success-audit write failure (issue #777). This matches
-            // `cancel_workflow`/`terminate_workflow`, the adjacent single-execution
-            // admin mutations. Both `.map_err(map_error)?` this same insert rather
-            // than swallowing it. The re-run is already durable by this point. But
-            // an unrecorded success is an admin mutation missing from the audit
-            // trail. This row is also the ONLY durable place `source_prior_state`
-            // survives once the source is sealed to CONTINUED_AS_NEW. Losing the
-            // write silently would lose that detail for good. A client that sees
-            // this 500 and retries hits the state gate cleanly (the source is
-            // already sealed). So this can never double-start a run.
+            // Propagate a success-audit write failure. This matches
+            // `cancel_workflow`/`terminate_workflow`, the adjacent single-execution admin
+            // mutations. Both `.map_err(map_error)?` this same insert rather than swallowing it.
+            // The re-run is already durable by this point. But an unrecorded success is an admin
+            // mutation missing from the audit trail. This row is also the ONLY durable place
+            // `source_prior_state` survives once the source is sealed to CONTINUED_AS_NEW. Losing
+            // the write silently would lose that detail for good. A client that sees this 500 and
+            // retries hits the state gate cleanly (the source is already sealed). So this can never
+            // double-start a run.
             //
             // `error_summary` is the free-text detail column on a succeeded
             // row (precedent: the scheduler's `skipped_overlap` / `deferred`
@@ -844,7 +817,7 @@ pub(super) async fn rerun_workflow(
     }
 }
 
-/// Build a `409 Conflict` response from a state-conflict error (issue #383).
+/// Build a `409 Conflict` response from a state-conflict error.
 ///
 /// Many callers besides cancel/pause/rerun route their own distinct
 /// state-conflict messages through this same helper as `Config`. Examples:
@@ -852,19 +825,16 @@ pub(super) async fn rerun_workflow(
 /// on a non-`PENDING` task. So the match below defaults every `Config` to
 /// 409.
 ///
-/// Two known exceptions are surfaced on the same cancel/terminate call path.
-/// Both are operational or data-integrity failures, not resource-state
-/// conflicts. One is `resolve_live_attempt_id`'s retry-chain max-depth guard
-/// (issue #843). The other is `apply_parent_close_cascade`'s parse of a
-/// corrupted stored `parent_close_policy` column (issue #1445).
+/// Two known exceptions are surfaced on the same cancel/terminate call path. Both are operational
+/// or data-integrity failures, not resource-state conflicts. One is `resolve_live_attempt_id`'s
+/// retry-chain max-depth guard. The other is `apply_parent_close_cascade`'s parse of a corrupted
+/// stored `parent_close_policy` column.
 ///
-/// [`HarvestError::RetryChainMaxDepthExceeded`] and
-/// [`HarvestError::InvalidParentClosePolicy`] each exclude their case by its
-/// own distinct variant, not by inspecting message text (issue #1445). A
-/// substring match is spoofable: caller-controlled text can land inside an
-/// unrelated `Config` message, for example a queue name. That risks two
-/// failure directions -- wrongly admitting an unrelated conflict into 409,
-/// or wrongly excluding a genuine one.
+/// [`HarvestError::RetryChainMaxDepthExceeded`] and [`HarvestError::InvalidParentClosePolicy`] each
+/// exclude their case by its own distinct variant, not by inspecting message text. A substring
+/// match is spoofable: caller-controlled text can land inside an unrelated `Config` message, for
+/// example a queue name. That risks two failure directions -- wrongly admitting an unrelated
+/// conflict into 409, or wrongly excluding a genuine one.
 pub(super) fn conflict_from(error: HarvestError) -> AutumnError {
     match error {
         error @ (HarvestError::RetryChainMaxDepthExceeded { .. }
@@ -880,16 +850,15 @@ pub(super) fn conflict_from(error: HarvestError) -> AutumnError {
     }
 }
 
-/// `POST /workflows/{id}/pause` — halt new command dispatch for an execution
-/// (issue #383). Returns 200 on success, 409 if the workflow is already
-/// terminal, 404 if not found, 400 if the reason exceeds the length cap.
+/// `POST /workflows/{id}/pause` — halt new command dispatch for an execution. Returns 200 on
+/// success, 409 if the workflow is already terminal, 404 if not found, 400 if the reason exceeds
+/// the length cap.
 pub(super) async fn pause_workflow(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
-    // The body is optional (issue #383). A pause without a reason is the
-    // common case. A required `Json` extractor would reject a POST with no
-    // body or no content type.
+    // The body is optional. A pause without a reason is the common case. A required `Json`
+    // extractor would reject a POST with no body or no content type.
     request: Option<Json<PauseWorkflowRequest>>,
 ) -> Result<(axum::http::StatusCode, Json<PauseWorkflowResponse>), AutumnError> {
     let (actor, source, request_id) = audit_context(&headers, &api_state);
@@ -912,14 +881,12 @@ pub(super) async fn pause_workflow(
     let exec_id_str = exec_id.to_string();
     let metrics_ref = metrics_recorder_or_noop(&api_state);
 
-    // Issue #843: route to the live attempt of the retry chain (#523). Pause
-    // accepts only a `RUNNING`/`PAUSED` row. An unrouted pause of a retried
-    // run gets 409 from its sealed `FAILED` predecessor. That denies the
-    // operator the one reversible containment lever.
+    // Route to the live attempt of the retry chain. Pause accepts only a `RUNNING`/`PAUSED` row. An
+    // unrouted pause of a retried run gets 409 from its sealed `FAILED` predecessor. That denies
+    // the operator the one reversible containment lever.
     //
-    // `pause_live_attempt` binds each resolved hop to its own real shard
-    // internally (issue #1596 follow-up review, comment 4052389744), rather
-    // than trusting `conn` to already be there.
+    // `pause_live_attempt` binds each resolved hop to its own real shard internally, rather than
+    // trusting `conn` to already be there.
     let result = autumn_harvest::execution::pause_live_attempt(
         &mut conn,
         exec_id,
@@ -933,7 +900,7 @@ pub(super) async fn pause_workflow(
         Ok(_) => (STATUS_SUCCEEDED, None),
         Err(e) => (STATUS_FAILED, Some(e.to_string())),
     };
-    // Issue #843: audit the execution actually paused (see `cancel_workflow`).
+    // Audit the execution actually paused (see `cancel_workflow`).
     let audited_id = result
         .as_ref()
         .map_or_else(|_| exec_id_str.clone(), |p| p.exec_id.to_string());
@@ -969,11 +936,10 @@ pub(super) async fn pause_workflow(
     }
 }
 
-/// `POST /workflows/{id}/resume` — re-arm a paused execution (issue #383).
-/// Returns 200 on success and 404 if not found. A resume of a running or
-/// terminal execution is a 200 no-op with `newly_resumed: false` (issue #609,
-/// AC7). So an operator retry never errors after the run resumed or
-/// completed. Terminate's `newly_terminated: false` sets the precedent.
+/// `POST /workflows/{id}/resume` — re-arm a paused execution. Returns 200 on success and 404 if not
+/// found. A resume of a running or terminal execution is a 200 no-op with `newly_resumed: false`.
+/// So an operator retry never errors after the run resumed or completed. Terminate's
+/// `newly_terminated: false` sets the precedent.
 pub(super) async fn resume_workflow(
     Extension(api_state): Extension<HarvestApiState>,
     Path(id): Path<String>,
@@ -987,13 +953,12 @@ pub(super) async fn resume_workflow(
     let exec_id_str = exec_id.to_string();
     let metrics_ref = metrics_recorder_or_noop(&api_state);
 
-    // Issue #843: route to the live attempt of the retry chain (#523). Resume is
-    // an idempotent no-op on a non-paused row. An unrouted resume of a retried
-    // run reports success while the paused live attempt stays parked.
+    // Route to the live attempt of the retry chain. Resume is an idempotent no-op on a non-paused
+    // row. An unrouted resume of a retried run reports success while the paused live attempt stays
+    // parked.
     //
-    // `resume_live_attempt` binds each resolved hop to its own real shard
-    // internally (issue #1596 follow-up review, comment 4052389744), rather
-    // than trusting `conn` to already be there.
+    // `resume_live_attempt` binds each resolved hop to its own real shard internally, rather than
+    // trusting `conn` to already be there.
     let result = autumn_harvest::execution::resume_live_attempt(
         &mut conn,
         exec_id,
@@ -1006,7 +971,7 @@ pub(super) async fn resume_workflow(
         Ok(_) => (STATUS_SUCCEEDED, None),
         Err(e) => (STATUS_FAILED, Some(e.to_string())),
     };
-    // Issue #843: audit the execution actually resumed (see `cancel_workflow`).
+    // Audit the execution actually resumed (see `cancel_workflow`).
     let audited_id = result
         .as_ref()
         .map_or_else(|_| exec_id_str.clone(), |r| r.exec_id.to_string());
@@ -1045,10 +1010,8 @@ pub(super) async fn resume_workflow(
 mod metrics_recorder_or_noop_tests {
     use super::{HarvestApiState, metrics_recorder_or_noop};
 
-    // Pins the fallback that cancel/terminate/pause/resume share (clone
-    // class, PR #2576). Six call sites once resolved this fallback on their
-    // own. Five now call this function instead. This test pins the one
-    // behavior all six already agreed on.
+    // Pins the fallback that cancel/terminate/pause/resume share. Every caller relies on this one
+    // behavior.
     #[test]
     fn falls_back_to_a_disabled_recorder_before_the_runtime_attaches() {
         let state = HarvestApiState::new();

@@ -120,10 +120,9 @@ pub(super) async fn create_workflow_schedule(
         }
     };
 
-    // Reject unknown catchup_policy modes with 400 before storing (issue #484).
-    // `from_db` is lenient for backward compat; user input is validated strictly.
-    // `None` (omitted) preserves the legacy `catchup` bool and leaves the policy
-    // columns NULL.
+    // Reject unknown catchup_policy modes with 400 before storing. `from_db` is lenient for
+    // backward compat; user input is validated strictly. `None` (omitted) preserves the legacy
+    // `catchup` bool and leaves the policy columns NULL.
     let catchup_policy = match request.catchup_policy.as_deref() {
         Some(mode) => {
             match autumn_harvest::CatchupPolicy::from_user_input(mode, request.catchup_window_secs)
@@ -187,8 +186,8 @@ pub(super) async fn create_workflow_schedule(
         overlap_policy,
         buffer_all_max: request.buffer_all_max,
         execution_timeout: None,
-        // Chain-scoped lifetime cap default not exposed via this schedule API
-        // surface yet (issue #617); the workflow-type default still applies.
+        // Chain-scoped lifetime cap default not exposed via this schedule API surface yet; the
+        // workflow-type default still applies.
         chain_execution_timeout: None,
         calendar: request.calendar.clone(),
         skip_policy,
@@ -198,14 +197,13 @@ pub(super) async fn create_workflow_schedule(
         max_runs: request.max_runs.filter(|&n| n > 0),
         catchup_policy,
         retry_policy: request.retry_policy.clone(),
-        // Operator-created schedules keep single-shard placement; the
-        // per-writable-shard opt-in (issue #796) is set programmatically by the
-        // built-in synthetic liveness canary registration, not via this route.
+        // Operator-created schedules keep single-shard placement; the per-writable-shard opt-in is
+        // set programmatically by the built-in synthetic liveness canary registration, not via this
+        // route.
         all_writable_shards: false,
     };
-    // issue #743 AC9: surface the effective workflow execution_timeout/sla on
-    // the create response. `runtime` is already validated non-`Err` above
-    // (`reject_unknown_workflow_schedule_target` requires it).
+    // Surface the effective workflow execution_timeout/sla on the create response. `runtime` is
+    // already validated non-`Err` above (`reject_unknown_workflow_schedule_target` requires it).
     let entry = match upsert_workflow_schedule_and_read_back(
         &mut conn,
         &ws,
@@ -306,30 +304,26 @@ pub(super) fn reanchor_schedule_timezone(existing: &Schedule, tz: &str) -> Sched
     }
 }
 
-/// Resolve the effective hard `execution_timeout`/soft `sla` of a run this
-/// schedule fires (issue #743, whole seconds).
+/// Resolve the effective hard `execution_timeout`/soft `sla` of a run this schedule fires (whole
+/// seconds).
 ///
-/// The source is the registered `WorkflowInfo` for `name`. For `kind: Dag`
-/// this is the DAG's shadow `WorkflowInfo`. The `unified-dag-execution`
-/// feature registers it under the DAG's name in `registry.workflows`.
-/// `DagInfo::as_workflow_info()` copies `#[dag(execution_timeout = ...)]` and
-/// `#[dag(sla = ...)]` onto it. So one lookup covers both schedule kinds
-/// (AC9). A classic DAG has no shadow entry and resolves to `(None, None)`.
+/// The source is the registered `WorkflowInfo` for `name`. For `kind: Dag` this is the DAG's shadow
+/// `WorkflowInfo`. The `unified-dag-execution` feature registers it under the DAG's name in
+/// `registry.workflows`. `DagInfo::as_workflow_info` copies `#[dag(execution_timeout =...)]` and
+/// `#[dag(sla =...)]` onto it. So one lookup covers both schedule kinds. A classic DAG has no
+/// shadow entry and resolves to `(None, None)`.
 ///
-/// `sla` is clamped down to `execution_timeout` (AC5) by the same
-/// `clamp_info_default_sla` helper as the start path. So the read-back value
-/// always matches what a real fire sets on `deadline_at`/`sla_deadline_at`.
+/// `sla` is clamped down to `execution_timeout` by the same `clamp_info_default_sla` helper as the
+/// start path. So the read-back value always matches what a real fire sets on
+/// `deadline_at`/`sla_deadline_at`.
 ///
-/// The fleet-wide `HandlerRegistry::max_workflow_execution_timeout` ceiling
-/// (issue #743 review, PR #1141 Finding #3) applies before the sla clamp. This
-/// mirrors the `(Some(t), Some(ceiling)) => Some(t.min(ceiling))` rule of
-/// `start_or_load_workflow_execution`. A ceiling narrower than the declared
-/// `execution_timeout` shows in `execution_timeout_secs` and in the
-/// `sla_secs` clamp.
+/// The fleet-wide `HandlerRegistry::max_workflow_execution_timeout` ceiling applies before the sla
+/// clamp. This mirrors the `(Some(t), Some(ceiling)) => Some(t.min(ceiling))` rule of
+/// `start_or_load_workflow_execution`. A ceiling narrower than the declared `execution_timeout`
+/// shows in `execution_timeout_secs` and in the `sla_secs` clamp.
 ///
-/// `(None, None)` when the registry is unavailable, as in a scheduler-only
-/// process, or when the workflow/DAG declares neither. Never a panic, never
-/// a guessed value.
+/// `(None, None)` when the registry is unavailable, as in a scheduler-only process, or when the
+/// workflow/DAG declares neither. Never a panic, never a guessed value.
 pub(super) fn resolve_schedule_deadline_secs(
     registry: Option<&HandlerRegistry>,
     name: &str,
@@ -339,7 +333,7 @@ pub(super) fn resolve_schedule_deadline_secs(
         return (None, None);
     };
     let ceiling = registry.max_workflow_execution_timeout;
-    // Issue #2387: an operator override wins over the declared value.
+    // An operator override wins over the declared value.
     let (execution_timeout, sla) =
         registry.apply_run_defaults(name, info.execution_timeout, info.sla);
     let effective_execution_timeout = match (execution_timeout, ceiling) {
@@ -360,14 +354,12 @@ pub(super) fn schedule_entry_from_row(
     effective_fire_at: Option<jiff::Timestamp>,
     registry: Option<&HandlerRegistry>,
 ) -> ScheduleEntry {
-    // Overdue detection (issue #696): computed from the schedule's own
-    // `next_run_at` + cadence, never an externally-supplied interval. Rides the
-    // shared read fan-out, so it surfaces on both list and get automatically.
-    // The exclusions mirror the scheduler tick's exact semantics. A schedule is
-    // bounded out by raw end_at/max_runs/runs_started, not only by exhausted_at.
-    // The at-capacity suppression applies only to the tick's deferring config
-    // (Skip + catchup). The caller-resolved `effective_fire_at`
-    // carries the tick's calendar rebasing so a schedule deferred to a future
+    // Overdue detection: computed from the schedule's own `next_run_at` + cadence, never an
+    // externally-supplied interval. Rides the shared read fan-out, so it surfaces on both list and
+    // get automatically. The exclusions mirror the scheduler tick's exact semantics. A schedule is
+    // bounded out by raw end_at/max_runs/runs_started, not only by exhausted_at. The at-capacity
+    // suppression applies only to the tick's deferring config (Skip + catchup). The caller-resolved
+    // `effective_fire_at` carries the tick's calendar rebasing so a schedule deferred to a future
     // business day is not falsely flagged overdue.
     let overdue_schedule = s
         .schedule_expr
@@ -461,7 +453,7 @@ pub(super) fn schedule_entry_from_row(
     }
 }
 
-/// Shard-resolved overdue inputs for one schedule row (issue #696).
+/// Shard-resolved overdue inputs for one schedule row.
 ///
 /// Both the tick's `at_capacity` and the calendar-adjusted `effective_fire_at`
 /// resolve on the schedule's own shard connection. So the read agrees with the
@@ -474,9 +466,9 @@ pub(super) struct ScheduleOverdueAux {
     pub(super) effective_fire_at: Option<jiff::Timestamp>,
 }
 
-/// Build a per-schedule overdue-aux map (keyed by schedule id) for the overdue
-/// read's §2 suppression + calendar deferral. It is computed **shard-locally**,
-/// so the read agrees with the gauge and the tick (issue #696).
+/// Build a per-schedule overdue-aux map (keyed by schedule id) for the overdue read's §2
+/// suppression + calendar deferral. It is computed **shard-locally**, so the read agrees with the
+/// gauge and the tick.
 ///
 /// A schedule row lives on exactly one shard. The scheduler tick enforces
 /// `max_active_runs` shard-locally. It holds `next_run_at` in the past only
@@ -484,14 +476,13 @@ pub(super) struct ScheduleOverdueAux {
 /// shards over-suppressed. Same-named executions elsewhere could hide a real
 /// wedge, so the read disagreed with the alert-source gauge.
 ///
-/// Here each schedule's `at_capacity` uses the tick's exact basis on its own
-/// shard. That basis (`scheduler::schedule_running_basis`) is the shard-local
-/// `RUNNING`/`PAUSED` count plus the #607 pending-throttle backlog. Its
-/// `effective_fire_at` comes from `scheduler::resolve_effective_fire_at`, the
-/// tick's own calendar rebasing on the same shard conn. Each shard reads only
-/// its own schedule rows, so the result has no cross-shard divergence.
-/// An unreachable shard is skipped. Its schedules then get the `Default` aux,
-/// which keeps the wedge signal.
+/// Here each schedule's `at_capacity` uses the tick's exact basis on its own shard. That basis
+/// (`scheduler::schedule_running_basis`) is the shard-local `RUNNING`/`PAUSED` count plus the
+/// pending-throttle backlog. Its `effective_fire_at` comes from
+/// `scheduler::resolve_effective_fire_at`, the tick's own calendar rebasing on the same shard conn.
+/// Each shard reads only its own schedule rows, so the result has no cross-shard divergence. An
+/// unreachable shard is skipped. Its schedules then get the `Default` aux, which keeps the wedge
+/// signal.
 pub(super) async fn load_schedule_overdue_aux_by_shard(
     api_state: &HarvestApiState,
 ) -> std::collections::HashMap<uuid::Uuid, ScheduleOverdueAux> {
@@ -512,18 +503,15 @@ pub(super) async fn load_schedule_overdue_aux_by_shard(
             continue;
         };
 
-        // Batched, once per shard. Two grouped queries cover every schedule
-        // on the shard, in place of up to three round trips per row (issue
-        // #786-class N+1; Ledger perf pass). A failed running-basis batch
-        // degrades to "0 running" for every schedule. So it never suppresses
-        // an overdue wedge signal. The exclusions batch below is handled
-        // differently -- see the comment at its call site.
+        // Batched, once per shard. Two grouped queries cover every schedule on the shard, in place
+        // of up to three round trips per row. A failed running-basis batch degrades to "0 running"
+        // for every schedule. So it never suppresses an overdue wedge signal. The exclusions batch
+        // below is handled differently -- see the comment at its call site.
         //
-        // Keyed by (schedule_id, name), not name alone (issue #1160). The
-        // cross-type disjunct of `schedule_running_basis_batch` gives a
-        // result per schedule. A dag_name and another row's workflow_name can
-        // be the same string. The unique `s.id` key keeps two such schedules
-        // from sharing one basis lookup, so no BTreeSet dedup is needed.
+        // Keyed by (schedule_id, name), not name alone. The cross-type disjunct of
+        // `schedule_running_basis_batch` gives a result per schedule. A dag_name and another row's
+        // workflow_name can be the same string. The unique `s.id` key keeps two such schedules from
+        // sharing one basis lookup, so no BTreeSet dedup is needed.
         let schedule_names: Vec<(uuid::Uuid, &str)> = schedules
             .iter()
             .map(|s| {
@@ -548,26 +536,23 @@ pub(super) async fn load_schedule_overdue_aux_by_shard(
             .into_iter()
             .collect();
         // An `Err` here must not mean "every calendar is exclusion-free".
-        // `calendar_excludes_weekends` is a pure name check, whatever the
-        // query returned. So an empty map after a query failure could still
-        // let a "weekends-off" calendar rebase a weekend slot off its raw
-        // anchor. That hides a wedge (PR #1314). So a failed batch is tracked.
-        // Every calendar-bearing schedule on this shard then falls back to
-        // the raw anchor (`effective_fire_at = None`), like the failure arm
-        // of `resolve_effective_fire_at`.
+        // `calendar_excludes_weekends` is a pure name check, whatever the query returned. So an
+        // empty map after a query failure could still let a "weekends-off" calendar rebase a
+        // weekend slot off its raw anchor. That hides a wedge. So a failed batch is tracked. Every
+        // calendar-bearing schedule on this shard then falls back to the raw anchor
+        // (`effective_fire_at = None`), like the failure arm of `resolve_effective_fire_at`.
         let exclusions =
             autumn_harvest::calendar::load_exclusions_for_calendars(&mut conn, &calendar_names)
                 .await
                 .ok();
 
         for s in schedules {
-            // Tick-exact shard-local basis (RUNNING/PAUSED, cross-type #1160
-            // successors of this schedule_id included, + #607 pending throttle).
+            // Tick-exact shard-local basis (RUNNING/PAUSED, cross-type successors of this
+            // schedule_id included, + pending throttle).
             let at_capacity =
                 basis.get(&s.id).copied().unwrap_or(0) >= i64::from(s.max_active_runs);
-            // Calendar-adjusted fire time (issue #696), computed in-memory
-            // against the preloaded exclusions map of this shard. If that load
-            // failed, it is the raw anchor (`None`), never a silent "no
+            // Calendar-adjusted fire time, computed in-memory against the preloaded exclusions map
+            // of this shard. If that load failed, it is the raw anchor (`None`), never a silent "no
             // exclusions" guess.
             let effective_fire_at = exclusions.as_ref().and_then(|exclusions| {
                 s.calendar_name.as_deref().and_then(|cal_name| {
@@ -596,8 +581,7 @@ pub(super) async fn load_schedule_overdue_aux_by_shard(
     aux
 }
 
-/// The code value of a schedule row, when the row is declared in code
-/// (issue #2386).
+/// The code value of a schedule row, when the row is declared in code.
 ///
 /// The `DELETE /schedules` guard uses the same test. A runtime that is not
 /// attached has no code catalog, so its rows count as API-created.
@@ -617,7 +601,7 @@ pub(super) fn code_declared_schedule(
         .cloned()
 }
 
-/// Reject the fields that do not fit the kind of schedule (issue #2386).
+/// Reject the fields that do not fit the kind of schedule.
 ///
 /// A clear of the override of a code-declared schedule takes no other field.
 /// An API-created schedule has no override, so `clear_override` and `reason`

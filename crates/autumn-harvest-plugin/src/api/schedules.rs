@@ -54,8 +54,7 @@ pub fn add_jitter_offset(
     })
 }
 
-/// Derived remaining run budget (issue #478 / #543): `max_runs - runs_started`,
-/// clamped to zero.
+/// Derived remaining run budget: `max_runs - runs_started`, clamped to zero.
 ///
 /// Every `harvest_schedules` read site that surfaces this value uses it. Keep
 /// the scheduler's exhaustion check (`tick_one_workflow_schedule` in
@@ -85,9 +84,8 @@ pub fn schedule_remaining_runs(max_runs: Option<i32>, runs_started: i32) -> Opti
 pub(super) async fn list_schedules(
     Extension(api_state): Extension<HarvestApiState>,
 ) -> Result<Json<Value>, AutumnError> {
-    // Issue #756: fan out collect-and-continue so an unreachable shard degrades
-    // to a partial `200` naming `unavailable_shards`, not a `500`. Shared with
-    // `GET /dags` via `load_schedules_from_shards`.
+    // Fan out collect-and-continue so an unreachable shard degrades to a partial `200` naming
+    // `unavailable_shards`, not a `500`. Shared with `GET /dags` via `load_schedules_from_shards`.
     let FanoutRows {
         rows: schedules,
         status,
@@ -98,12 +96,11 @@ pub(super) async fn list_schedules(
 
     // Best-effort: load the most recent backfill log row for each schedule.
     let recent_backfills = load_recent_backfills(&api_state, &schedule_ids).await;
-    // Shard-local overdue inputs (at-capacity §2 + calendar-adjusted fire time,
-    // issue #696), keyed by schedule id so the read agrees with
-    // the gauge and the tick.
+    // Shard-local overdue inputs (at-capacity §2 + calendar-adjusted fire time), keyed by schedule
+    // id so the read agrees with the gauge and the tick.
     let overdue_aux = load_schedule_overdue_aux_by_shard(&api_state).await;
-    // issue #743 AC9: resolved once (not per row) and threaded through so the
-    // list reflects the effective DAG/workflow execution_timeout/sla.
+    // Resolved once (not per row) and threaded through so the list reflects the effective
+    // DAG/workflow execution_timeout/sla.
     let runtime = api_state.runtime().ok();
     let registry = runtime.as_ref().map(|rt| rt.registry.as_ref());
 
@@ -127,10 +124,9 @@ pub(super) async fn list_schedules(
     fanout_list_json("schedules", entries, status, &unavailable_shards)
 }
 
-/// Merge and sort per-shard schedule observations (pure, no DB) — issue #756.
+/// Merge and sort per-shard schedule observations (pure, no DB).
 ///
-/// Sort order matches the pre-#756 `load_schedules_from_shards`: by effective
-/// name (`dag_name` or `workflow_name`), tie-broken on `id`.
+/// Sort order is by effective name (`dag_name` or `workflow_name`), tie-broken on `id`.
 pub(super) fn build_schedule_fanout(
     observations: Vec<ShardObservation<HarvestSchedule>>,
 ) -> FanoutRows<HarvestSchedule> {
@@ -171,10 +167,10 @@ pub(super) async fn get_schedule(
     let pool = api_state.storage_pool().map_err(map_error)?;
 
     let mut found: Option<HarvestSchedule> = None;
-    // Computed shard-locally on the schedule's OWN shard (issue #696 §2), so the
-    // read agrees with the gauge and the tick — never a cross-shard sum.
+    // Computed shard-locally on the schedule's OWN shard (§2), so the read agrees with the gauge
+    // and the tick — never a cross-shard sum.
     let mut at_capacity = false;
-    // Calendar-adjusted fire time (issue #696), resolved on the same shard.
+    // Calendar-adjusted fire time, resolved on the same shard.
     let mut effective_fire_at: Option<jiff::Timestamp> = None;
     for (_shard, shard_pool) in pool.iter_shards() {
         let mut conn = acquire_conn(shard_pool).await?;
@@ -192,8 +188,8 @@ pub(super) async fn get_schedule(
                 .as_deref()
                 .or(sched.workflow_name.as_deref())
                 .unwrap_or("");
-            // Tick-exact shard-local basis (RUNNING/PAUSED, cross-type #1160
-            // successors of this schedule_id included, + #607 pending throttle).
+            // Tick-exact shard-local basis (RUNNING/PAUSED, cross-type successors of this
+            // schedule_id included, + pending throttle).
             at_capacity =
                 autumn_harvest::scheduler::schedule_running_basis(&mut conn, name, sched.id)
                     .await
@@ -219,7 +215,7 @@ pub(super) async fn get_schedule(
         .remove(&s.id)
         .map(BackfillSummary::from);
 
-    // issue #743 AC9: surface the effective DAG/workflow execution_timeout/sla.
+    // Surface the effective DAG/workflow execution_timeout/sla.
     let runtime = api_state.runtime().ok();
     let registry = runtime.as_ref().map(|rt| rt.registry.as_ref());
 
@@ -298,17 +294,16 @@ pub(super) async fn get_schedule_decisions(
     Ok(Json(records))
 }
 
-/// Resolve the schedule row on whichever shard owns it (issue #762).
+/// Resolve the schedule row on whichever shard owns it.
 ///
 /// The runs handler then echoes `next_run_at`. It also returns `404` for an
 /// unknown id, not a silently empty run list.
 ///
-/// A not-found result is `404` only when every *expected* shard answered.
-/// The expected shards are every shard with a live pool **and** every shard
-/// the router knows. If any expected shard could not be checked, existence is
-/// indeterminate. So it returns `503`, not a false `404` (issue #762 review).
-/// A shard goes unchecked when it has no pool yet during a shard add, when its
-/// connection is unreachable, or when its lookup fails. Never `500`.
+/// A not-found result is `404` only when every *expected* shard answered. The expected shards are
+/// every shard with a live pool **and** every shard the router knows. If any expected shard could
+/// not be checked, existence is indeterminate. So it returns `503`, not a false `404`. A shard goes
+/// unchecked when it has no pool yet during a shard add, when its connection is unreachable, or
+/// when its lookup fails. Never `500`.
 ///
 /// The 404-vs-503 decision itself is the pure [`resolve_not_found_outcome`] so
 /// it can be unit-tested without a database or shard fan-out.
@@ -324,9 +319,9 @@ async fn resolve_schedule_for_runs(
 /// [`resolve_schedule_for_runs`], also reporting which shard the row was found
 /// on.
 ///
-/// Shared with the Vantage schedule drill-downs (issue #951). A page opened
-/// during a shard outage then reports `503 indeterminate` like the API. It
-/// never tells an operator that a schedule in the list does not exist.
+/// Shared with the Vantage schedule drill-downs. A page opened during a shard outage then reports
+/// `503 indeterminate` like the API. It never tells an operator that a schedule in the list does
+/// not exist.
 ///
 /// # Errors
 ///
@@ -392,7 +387,7 @@ pub async fn resolve_schedule_with_shard(
     }
 }
 
-/// The 404-vs-503 decision for a not-found schedule lookup (issue #762 review).
+/// The 404-vs-503 decision for a not-found schedule lookup.
 ///
 /// Pure so it can be unit-tested without a database or shard fan-out.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -443,7 +438,7 @@ fn validate_run_filters(params: &schedule_runs::ScheduleRunsParams) -> Result<()
     Ok(())
 }
 
-/// Query one shard for its run list + cadence summary (issue #762).
+/// Query one shard for its run list + cadence summary.
 ///
 /// Returns a [`schedule_runs::ShardRunsObservation`], not an error. So one
 /// unreachable shard never fails the whole fan-out. The caller folds it into
@@ -500,7 +495,7 @@ pub(super) async fn observe_schedule_runs_shard(
     }
 }
 
-/// `GET /admin/schedules/{id}/runs` — per-schedule run history (issue #534).
+/// `GET /admin/schedules/{id}/runs` — per-schedule run history.
 ///
 /// Lists the executions a schedule launched, newest-first, each with its
 /// terminal outcome and dispatch `origin` (`scheduled`/`backfill`/
@@ -526,9 +521,9 @@ pub(super) async fn list_schedule_runs_handler(
 
 /// The body of `GET /admin/schedules/{id}/runs`.
 ///
-/// The Vantage run-history drill-down (issue #951) shares it. So the page gets
-/// the same keyset merge, cadence summary and `complete`/`partial`/`unavailable`
-/// status as the API. It never renders a truncated cross-shard list as whole.
+/// The Vantage run-history drill-down shares it. So the page gets the same keyset merge, cadence
+/// summary and `complete`/`partial`/`unavailable` status as the API. It never renders a truncated
+/// cross-shard list as whole.
 ///
 /// Read-only.
 ///
@@ -544,11 +539,10 @@ pub async fn load_schedule_runs(
 ) -> Result<schedule_runs::ScheduleRunsResponse, AutumnError> {
     validate_run_filters(&params)?;
 
-    // Existence + next_run_at resolution consults the full expected shard set
-    // (router ∪ pools). So it 503s rather than 404s when a shard could not be
-    // checked. The runs fan-out below uses the *same* expected shard set. Its
-    // partial/complete status can then never read `complete` while a
-    // router-known shard was never queried (issue #762).
+    // Existence + next_run_at resolution consults the full expected shard set (router ∪ pools). So
+    // it 503s rather than 404s when a shard could not be checked. The runs fan-out below uses the
+    // *same* expected shard set. Its partial/complete status can then never read `complete` while a
+    // router-known shard was never queried.
     let schedule = resolve_schedule_for_runs(api_state, schedule_id).await?;
     let next_run_at = schedule.next_run_at;
 
@@ -791,7 +785,7 @@ pub(super) async fn upsert_workflow_schedule_and_read_back(
     registry: Option<&HandlerRegistry>,
 ) -> Result<ScheduleEntry, AutumnError> {
     use autumn_harvest::schema::harvest_schedules::dsl;
-    // The registry holds the write codec (issue #2043).
+    // The registry holds the write codec.
     let identity_codecs = autumn_harvest::payload_codec::PayloadCodecs::default();
     let codecs = registry.map_or(&identity_codecs, HandlerRegistry::payload_codecs);
     autumn_harvest::register_workflow_schedules_with_codecs(conn, std::slice::from_ref(ws), codecs)
@@ -804,19 +798,16 @@ pub(super) async fn upsert_workflow_schedule_and_read_back(
         .await
         .map_err(database_error)
         .map_err(map_error)?;
-    // Compute the tick-exact, shard-local `at_capacity` for the returned row on
-    // its own shard. `conn` is already the schedule's shard connection. A
-    // same-cadence re-register keeps the existing `next_run_at`
-    // (`apply_workflow_schedule_update` recomputes it only on a cadence
-    // change). Consider a wedged-in-the-past Skip+catchup schedule
-    // at capacity. It would otherwise report `overdue == true` here, because the
-    // hardcoded `false` skipped the at-capacity suppression. The list/get reads
-    // and the `harvest.schedule.overdue` gauge correctly suppress it to `false`.
-    // That breaks the read == gauge == tick invariant (issue #696).
-    // Reuse the single-source `scheduler::schedule_running_basis` that list/get
-    // use. It is the shard-local `RUNNING`/`PAUSED` count, with cross-type #1160
-    // successors of this schedule_id included, + #607 pending-throttle backlog. A
-    // count failure falls back to `false` (do not suppress the wedge signal).
+    // Compute the tick-exact, shard-local `at_capacity` for the returned row on its own shard.
+    // `conn` is already the schedule's shard connection. A same-cadence re-register keeps the
+    // existing `next_run_at` (`apply_workflow_schedule_update` recomputes it only on a cadence
+    // change). Consider a wedged-in-the-past Skip+catchup schedule at capacity. With a hardcoded
+    // `false`, it would report `overdue == true` here, though the list/get reads and the
+    // `harvest.schedule.overdue` gauge suppress it to `false`. That breaks the read == gauge ==
+    // tick invariant. So reuse the single-source `scheduler::schedule_running_basis` that list/get
+    // use. It is the shard-local `RUNNING`/`PAUSED` count, with cross-type successors of this
+    // schedule_id included, + pending-throttle backlog. A count failure falls back to `false` (do
+    // not suppress the wedge signal).
     let name = row
         .dag_name
         .as_deref()
@@ -825,8 +816,8 @@ pub(super) async fn upsert_workflow_schedule_and_read_back(
     let at_capacity = autumn_harvest::scheduler::schedule_running_basis(conn, name, row.id)
         .await
         .is_ok_and(|basis| basis >= i64::from(row.max_active_runs));
-    // Calendar-adjusted fire time (issue #696), resolved on the same shard
-    // conn, so a re-registered calendar-deferred schedule is not falsely flagged.
+    // Calendar-adjusted fire time, resolved on the same shard conn, so a re-registered
+    // calendar-deferred schedule is not falsely flagged.
     let effective_fire_at = autumn_harvest::scheduler::resolve_effective_fire_at(
         conn,
         row.calendar_name.as_deref(),
