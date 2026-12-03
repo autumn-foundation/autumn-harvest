@@ -33,8 +33,8 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Every request times out, so a hung runner fails the test.
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
-    // Reqwest panics without a provider. An `Err` means that one is installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Reqwest panics without a provider. This installs the post-quantum one.
+    autumn_harvest::pq_tls::install_default();
     reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()

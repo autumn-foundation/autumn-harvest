@@ -777,6 +777,34 @@ when every client presents a certificate.
 
 ---
 
+## Post-quantum TLS key exchange (issue #2865)
+
+A quantum adversary breaks the classical key exchange of TLS (ECDHE over
+X25519, P-256 or P-384). Traffic recorded today can be decrypted later. The
+NSA advisory of 2 December 2026 asks for an immediate move to post-quantum
+cryptography. Epic #2870 tracks that move.
+
+Every TLS client that Harvest opens offers the hybrid `X25519MLKEM768` group
+first. It combines X25519 with ML-KEM-768 (FIPS 203), so a session stays
+secret while either part holds. The clients are the Postgres connections of
+`pg_tls` and `harvest migrate`, the Redis adapter, the plugin HTTP clients
+(webhooks, completion callbacks, connectors), the agent model providers and
+the CLI. `autumn_harvest::pq_tls` holds the provider.
+
+- The provider is `aws-lc-rs`. The `ring` provider has no post-quantum group.
+  A build therefore needs cmake and a C compiler.
+- A peer without ML-KEM answers with a `HelloRetryRequest`. The connection
+  then uses a classical group, so no existing server breaks. Postgres and
+  Redis servers built on OpenSSL 3.5 or later support `X25519MLKEM768`.
+- `MLKEM1024`, the CNSA 2.0 parameter set, is the second choice.
+- An application that installs its own process provider first keeps it.
+  Harvest logs a warning when that provider does not prefer a post-quantum
+  group.
+
+Inbound TLS is not covered yet. autumn-web terminates `[server.tls]` with the
+`ring` provider (issue #2868). A deployment that needs a post-quantum
+management API terminates TLS at a proxy that supports `X25519MLKEM768`.
+
 ## API rate limiting
 
 Issue #1827. One client or one leaked token can flood the start, signal and
