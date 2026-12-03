@@ -3980,6 +3980,8 @@ pub mod breaker_tape;
 pub mod debounce_tape;
 pub mod debug;
 pub mod debug_tui;
+/// Limit tape: replay a dependency capacity timeline through an adaptive limit.
+pub mod limit_tape;
 pub mod shed_tape;
 pub mod tui;
 
