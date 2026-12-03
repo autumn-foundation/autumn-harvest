@@ -118,12 +118,11 @@ pub async fn enforce_external_awaits_outbox(
                             .and_then(|lock| lock.clone())
                     });
 
-                // Compare RESIDENCES, not the shards the two ids encode. After a rebalance, an id names where its run
-                // ORIGINATED. A comparison of origins can call two connections
-                // to one database "cross-pool". It then takes the branch that
-                // acquires a second connection from the pool that drives this
-                // transaction. The lookup reads on the held connection for that
-                // same reason.
+                // Compare RESIDENCES, not the shards the two ids encode. After a rebalance, an id
+                // names where its run ORIGINATED. A comparison of origins can call two connections
+                // to one database "cross-pool". It then takes the branch that acquires a second
+                // connection from the pool that drives this transaction. The lookup reads on the
+                // held connection for that same reason.
                 let target_residence = match active_sharded_pool.as_ref() {
                     Some(pool) => {
                         crate::shard_rebalance::resolve_target_shard_holding(

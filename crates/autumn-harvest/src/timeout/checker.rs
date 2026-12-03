@@ -44,10 +44,10 @@ pub fn spawn_timeout_checker(
         max_workflow_history_events,
         session_worker_stale_secs,
         None,
-        // This single-shard entry point carries no codec registry. It drives the sweep with an empty one, which is an
-        // unconditional no-op. A deployment with key rotation reaches the
-        // sweep through `spawn_timeout_checker_for_shard`. `HarvestBuilder::build`
-        // wires it from `WorkerConfig::payload_codecs`.
+        // This single-shard entry point carries no codec registry. It drives the sweep with an
+        // empty one, which is an unconditional no-op. A deployment with key rotation reaches the
+        // sweep through `spawn_timeout_checker_for_shard`. `HarvestBuilder::build` wires it from
+        // `WorkerConfig::payload_codecs`.
         crate::payload_codec::PayloadCodecs::default(),
         0,
     )

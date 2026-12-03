@@ -59,11 +59,11 @@ struct CancelDeliveryAccumulators {
 /// A database error is logged and reported as `None` ("leave pending, retry
 /// on the next sweep"). It is not propagated. `attempt_signal_delivery` has
 /// the same contract: a transient failure of one row must not abort the scan.
-// `metrics` is threaded through to `cancel_workflow_execution_collect`. The trigger evaluation of this delivery
-// can recurse into a nested self-referential admission. That admission then
-// sees the real recorder. That puts the argument count one over the clippy
-// default ceiling. `CancelDeliveryAccumulators` is the wrong home for it:
-// that struct is a per-call OUTPUT accumulator, not shared input.
+// `metrics` is threaded through to `cancel_workflow_execution_collect`. The trigger evaluation of
+// this delivery can recurse into a nested self-referential admission. That admission then sees the
+// real recorder. That puts the argument count one over the clippy default ceiling.
+// `CancelDeliveryAccumulators` is the wrong home for it: that struct is a per-call OUTPUT
+// accumulator, not shared input.
 #[allow(clippy::too_many_arguments)]
 async fn attempt_cancel_delivery(
     conn: &mut AsyncPgConnection,
@@ -198,10 +198,10 @@ async fn attempt_cancel_delivery(
 /// spawned or recorded only after the step transaction commits. So trigger
 /// workflows never start for a cancellation that later rolls back. The
 /// trailing shard lets the post-commit loop route each deferred
-/// handler check to the connection that actually owns its execution id. For a cross-shard cancellation, the target and any
-/// cascade-closed children live on the TARGET shard, never on `conn`. A check
-/// routed through `conn` unconditionally would silently see zero events. It
-/// would never report a genuinely unfinished update handler.
+/// handler check to the connection that actually owns its execution id. For a cross-shard
+/// cancellation, the target and any cascade-closed children live on the TARGET shard, never on
+/// `conn`. A check routed through `conn` unconditionally would silently see zero events. It would
+/// never report a genuinely unfinished update handler.
 type CancelStepOutcome = (
     bool,
     Option<i64>,
@@ -364,12 +364,11 @@ pub async fn enforce_external_cancels_outbox(
 
                 // Completion-trigger / cascade follow-up starts + terminal
                 // metrics. For SAME-POOL delivery, they are spawned or
-                // recorded only after this step transaction commits. That work runs as a nested savepoint on `conn`, so it
-                // rolls back with the outer transaction. Nothing may act on it
-                // before that transaction commits. `attempt_cancel_delivery`
-                // uses the `_collect`-style deferred path for
-                // both branches. CROSS-POOL delivery is handled differently
-                // below; see the comment there.
+                // recorded only after this step transaction commits. That work runs as a nested
+                // savepoint on `conn`, so it rolls back with the outer transaction. Nothing may act
+                // on it before that transaction commits. `attempt_cancel_delivery` uses the
+                // `_collect`-style deferred path for both branches. CROSS-POOL delivery is handled
+                // differently below; see the comment there.
                 let mut acc = CancelDeliveryAccumulators {
                     deferred_starts: Vec::new(),
                     deferred_checks: Vec::new(),
@@ -721,9 +720,9 @@ pub async fn enforce_external_cancels_outbox(
                             // connection from the pool that lent it. That is
                             // the size-1 self-deadlock that this deferred path
                             // exists to avoid. A lookup through `pool` would
-                            // bring it back by the back door. When the id enters on the held database, read
-                            // the pointer on `conn`. Only a genuinely
-                            // different database resolves through the pool.
+                            // bring it back by the back door. When the id enters on the held
+                            // database, read the pointer on `conn`. Only a genuinely different
+                            // database resolves through the pool.
                             let resolved: crate::types::ShardId =
                                 if crate::external_target_location::same_underlying_pool(
                                     pool.pool_for(entry),

@@ -39,8 +39,8 @@ pub(super) async fn update_workflow_execution_timed_out(
 ) -> HarvestResult<()> {
     use crate::schema::harvest_workflow_executions::dsl;
 
-    // `worker::update_workflow_execution_completed` has the rationale. Read the pre-update block state. The search_attrs clear
-    // below then runs only for a blocked row, not on every timeout.
+    // `worker::update_workflow_execution_completed` has the rationale. Read the pre-update block
+    // state. The search_attrs clear below then runs only for a blocked row, not on every timeout.
     let was_nd_blocked = dsl::harvest_workflow_executions
         .find(exec_id.as_uuid())
         .select(dsl::nd_blocked_at.is_not_null())

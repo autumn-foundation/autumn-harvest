@@ -592,9 +592,9 @@ pub(super) enum TaskTimeoutDisposition {
 
 /// Classify the locked execution state for a task timeout.
 ///
-/// `PAUSED` is open, as on the quarantine and poison-pill paths. A terminal state never changes, so a late timeout cannot rewrite
-/// the recorded outcome of a run. That holds for an activity task too: its
-/// timeout appends no event to a sealed history and starts no new attempt.
+/// `PAUSED` is open, as on the quarantine and poison-pill paths. A terminal state never changes, so
+/// a late timeout cannot rewrite the recorded outcome of a run. That holds for an activity task
+/// too: its timeout appends no event to a sealed history and starts no new attempt.
 pub(super) fn task_timeout_disposition(state: &str) -> TaskTimeoutDisposition {
     match state {
         "RUNNING" | "PAUSED" => TaskTimeoutDisposition::Enforce,

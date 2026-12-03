@@ -123,8 +123,8 @@ pub async fn enforce_workflow_history_ceiling_with_codecs(
         // scanner claims one row per loop iteration, like the outbox sweeps
         // and the external-task timeout scanner. So
         // `buffered_settled_in_background` hands the hint to the non-blocking
-        // background publisher instead of awaiting it inline. Reconciliation is the durability fallback regardless
-        // of when the hint reaches the channel.
+        // background publisher instead of awaiting it inline. Reconciliation is the durability
+        // fallback regardless of when the hint reaches the channel.
         let (applied, deferred_starts, closed_children, pending_cancel_metrics) =
             crate::dispatch::buffered_settled_in_background(Box::pin(conn.transaction::<(
                 bool,

@@ -79,9 +79,9 @@ pub async fn enforce_timeouts_once(
 /// of checking out a second connection. See
 /// [`crate::shard::connect_or_reuse`].
 ///
-/// `metric_shards` are the `shard` labels of the pass's `scan` sample. They stay separate from `conn_shard`, because a checker without a
-/// pool shard still labels its samples with its assigned shards. See
-/// [`scan_metric_shards`].
+/// `metric_shards` are the `shard` labels of the pass's `scan` sample. They stay separate from
+/// `conn_shard`, because a checker without a pool shard still labels its samples with its assigned
+/// shards. See [`scan_metric_shards`].
 // `&Option` because the body forwards `sharded_pool` to many public
 // scanners that take `&Option<ShardedDbPool>`.
 #[allow(clippy::too_many_arguments, clippy::ref_option)]

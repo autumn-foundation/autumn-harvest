@@ -34,8 +34,8 @@ pub struct ForceFailActivityOutcome {
     pub already_forced: bool,
 }
 
-/// Pure classification of a task row for [`force_fail_activity`]. Decides, from the row's `task_type`, `state`, and stored `error`,
-/// which of the endpoint's outcomes applies:
+/// Pure classification of a task row for [`force_fail_activity`]. Decides, from the row's
+/// `task_type`, `state`, and stored `error`, which of the endpoint's outcomes applies:
 ///
 /// - `NotAnActivityTask` → `409` (only activity tasks are force-failable —
 ///   a workflow task existing at the id is a conflict, not a 404).

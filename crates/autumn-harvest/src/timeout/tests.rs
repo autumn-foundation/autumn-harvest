@@ -512,7 +512,8 @@ fn refill_query_reads_one_bounded_page_of_live_rows() {
 
 /// The column names of `harvest_task_queue`, read from the schema.
 ///
-/// The table splits over a core and an extension declaration. This reads both, so a moved column stays in the check.
+/// The table splits over a core and an extension declaration. This reads both, so a moved column
+/// stays in the check.
 fn task_queue_columns() -> Vec<String> {
     let schema = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/schema.rs"))
         .expect("read the schema");
@@ -1198,7 +1199,8 @@ fn the_two_deadline_queries_differ_only_by_for_update() {
 /// This query is a `const fn`, so it must hardcode its anti-join and not
 /// call the renderer. Pin the two together. Otherwise a fix to
 /// [`crate::activity_pause::activity_pause_anti_join`] silently misses
-/// this scan. It decides whether a held task is terminally failed, so it is the highest-consequence of the three copies.
+/// this scan. It decides whether a held task is terminally failed, so it is the highest-consequence
+/// of the three copies.
 #[test]
 fn schedule_to_start_scan_matches_the_shared_activity_pause_renderer() {
     let rendered = crate::activity_pause::activity_pause_anti_join("t");
@@ -1402,8 +1404,8 @@ fn workflow_history_ceiling_query_references_correct_columns() {
 /// exactly once in `workflow_history_ceiling_query()`. That is one
 /// `MATERIALIZED` CTE definition. The reported `event_count` column and
 /// the `WHERE event_count >= $1` filter both reference it, with no second
-/// evaluation. With two occurrences the query would evaluate the correlated `COUNT(*)` once per RUNNING row for the filter,
-/// and again for the projection. `docs/performance-history-ceiling.md`
+/// evaluation. With two occurrences the query would evaluate the correlated `COUNT(*)` once per
+/// RUNNING row for the filter, and again for the projection. `docs/performance-history-ceiling.md`
 /// measures and fixes exactly that shape.
 #[test]
 fn workflow_history_ceiling_query_counts_events_exactly_once_per_row() {
@@ -1424,13 +1426,12 @@ fn workflow_history_ceiling_query_counts_events_exactly_once_per_row() {
 
 #[test]
 fn schedule_to_start_timeout_query_excludes_only_frozen_paused_rows() {
-    // The pause-aware ScheduleToClose treatment creates a frozen state. A PENDING row of a PAUSED execution is past its
-    // unshifted schedule_to_close deadline, and unclaimable until resume
-    // shifts it. The ScheduleToStart scanner must spare exactly those
-    // frozen rows, and ONLY those. Activities are not pause-gated. So an
-    // unfrozen pending activity of a paused execution is still claimable.
-    // Its schedule_to_start signal (worker capacity) stays genuine and
-    // stays enforced.
+    // The pause-aware ScheduleToClose treatment creates a frozen state. A PENDING row of a PAUSED
+    // execution is past its unshifted schedule_to_close deadline, and unclaimable until resume
+    // shifts it. The ScheduleToStart scanner must spare exactly those frozen rows, and ONLY those.
+    // Activities are not pause-gated. So an unfrozen pending activity of a paused execution is
+    // still claimable. Its schedule_to_start signal (worker capacity) stays genuine and stays
+    // enforced.
     let sql = schedule_to_start_timeout_query();
     assert!(
         sql.contains("PAUSED"),
@@ -1527,8 +1528,8 @@ fn pause_recheck_suppresses_schedule_to_start_only_for_frozen_rows() {
 
 #[test]
 fn pause_recheck_keeps_in_flight_reasons_pause_blind() {
-    // Already-dispatched work runs to completion under pause: a hung in-flight activity of a paused execution still times
-    // out on its own merits.
+    // Already-dispatched work runs to completion under pause: a hung in-flight activity of a paused
+    // execution still times out on its own merits.
     let now = Timestamp::now();
     let elapsed = Some(now - jiff::SignedDuration::from_mins(1));
     assert!(!pause_suppresses_timeout_enforcement(

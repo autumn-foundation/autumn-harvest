@@ -479,10 +479,10 @@ impl TimeoutScanLane {
 /// Each refill reads at most one page of index entries, and each pass loads
 /// at most one batch. So the work of a pass does not grow with the backlog.
 ///
-/// Lanes at one clock and one position read their page in one refill. Lanes that start a sweep in one pass take one clock. So lanes that
-/// start in step stay in step while no lane has a backlog, and a pass reads
-/// the page once. A lane that falls behind refills on its own. On a sweep of
-/// one page it joins the others again at its next sweep.
+/// Lanes at one clock and one position read their page in one refill. Lanes that start a sweep in
+/// one pass take one clock. So lanes that start in step stay in step while no lane has a backlog,
+/// and a pass reads the page once. A lane that falls behind refills on its own. On a sweep of one
+/// page it joins the others again at its next sweep.
 ///
 /// A row that fails to enforce is tried again first in the next batch, for
 /// at most three passes in a row. So a leader that fails on it keeps failing

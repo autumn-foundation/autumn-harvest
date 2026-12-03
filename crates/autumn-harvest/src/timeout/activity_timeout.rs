@@ -193,9 +193,9 @@ pub(super) async fn enforce_activity_timeout(
             if !expected_task_states_for_timeout(reason).contains(&locked.state.as_str()) {
                 return Ok(None);
             }
-            // A start-to-close or heartbeat timeout judges one claim. When a later claim holds the row, the scan snapshot is
-            // stale and the new attempt has its own clock. A heartbeat that
-            // landed after the scan also cancels the timeout.
+            // A start-to-close or heartbeat timeout judges one claim. When a later claim holds the
+            // row, the scan snapshot is stale and the new attempt has its own clock. A heartbeat
+            // that landed after the scan also cancels the timeout.
             if reason.retries_per_policy()
                 && (!locked.scanned_claim
                     || (matches!(reason, TimeoutReason::Heartbeat) && !locked.heartbeat_expired))
@@ -252,13 +252,12 @@ pub(super) async fn enforce_activity_timeout(
                 return Ok(None);
             }
             // Authoritative PAUSED re-check under the execution row lock. The
-            // scan snapshot's PAUSED exclusions are non-locking. A pause can commit after the scan, or
-            // while this transaction waited on the lock that
-            // `pause_workflow_execution` itself holds. This check must honour
-            // it, or the timeout lands mid-pause. See
-            // `pause_suppresses_timeout_enforcement` for the per-reason
-            // scoping (schedule_to_close always; schedule_to_start only
-            // for a now-frozen row; heartbeat/start-to-close pause-blind).
+            // scan snapshot's PAUSED exclusions are non-locking. A pause can commit after the scan,
+            // or while this transaction waited on the lock that `pause_workflow_execution` itself
+            // holds. This check must honour it, or the timeout lands mid-pause. See
+            // `pause_suppresses_timeout_enforcement` for the per-reason scoping (schedule_to_close
+            // always; schedule_to_start only for a now-frozen row; heartbeat/start-to-close
+            // pause-blind).
             if pause_suppresses_timeout_enforcement(
                 reason,
                 &execution.state,

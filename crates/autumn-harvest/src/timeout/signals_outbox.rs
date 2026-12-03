@@ -167,8 +167,8 @@ pub async fn enforce_external_signals_outbox(
                     // delivery. Re-delivery is not idempotent without an
                     // idempotency key, so staying pending would duplicate the
                     // signal.
-                    // `reverify_after_cancel` is likewise unused. A signal reports a delivery to one run, never a
-                    // claim about the whole key. A run that starts during the
+                    // `reverify_after_cancel` is likewise unused. A signal reports a delivery to
+                    // one run, never a claim about the whole key. A run that starts during the
                     // fan-out does not falsify that.
                     DeliveryRoute::Caller {
                         expected_live,
