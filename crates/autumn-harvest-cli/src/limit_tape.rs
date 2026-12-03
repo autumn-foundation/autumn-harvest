@@ -9,8 +9,8 @@
 //! Real dependencies do not keep one knee. A database loses a replica. A
 //! vendor halves a rate limit. A cache goes cold, so every call is slower. The
 //! fixed point says where the cap ends. It does not say how long the cap
-//! takes to get there, how many attempts fail on the way, or how much
-//! goodput a stale baseline costs.
+//! takes to get there. It also does not say how many attempts fail on the
+//! way.
 //!
 //! This module answers one question for an operator: what would this policy
 //! do against this capacity timeline?
@@ -264,8 +264,9 @@ struct Running {
 ///
 /// # Errors
 ///
-/// Returns a [`TapeError`] when the tape has no phase, does not start at
-/// zero, is not sorted, or has a zero knee or base, or when `slots` is zero.
+/// Returns a [`TapeError`] for a tape with no phase or a late first phase.
+/// It also refuses unsorted phases, a zero knee, a zero base and zero
+/// `slots`.
 pub fn replay(
     policy: AdaptiveLimitPolicy,
     slots: u32,
