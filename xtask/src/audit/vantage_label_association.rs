@@ -2,7 +2,7 @@
 //! `docs/audits/vantage-label-association.py`.
 //!
 //! This is the form-label association audit for the Vantage dashboard
-//! (`crates/autumn-harvest-plugin/src/ui.rs`).
+//! (`crates/autumn-harvest-plugin/src/ui/`).
 //!
 //! The audit is deterministic and reproducible on any checkout. It needs no
 //! server, no browser and no network access.
@@ -51,10 +51,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use smop::prelude::*;
 
-use super::libpq_keyword_sync::py_read_text;
 use super::vantage_flash_live_region::{
-    captures_unpreceded, compile, is_word_dot_or_hyphen, is_word_or_hyphen, line_of,
-    search_unpreceded, ui_rs,
+    UiSource, captures_unpreceded, compile, is_word_dot_or_hyphen, is_word_or_hyphen, line_of,
+    search_unpreceded,
 };
 
 /// Arguments of `cargo xtask audit vantage-label-association`.
@@ -411,12 +410,11 @@ fn report(raw: &str, path: &str) -> Result<std::result::Result<(Vec<String>, boo
 /// Runs `cargo xtask audit vantage-label-association`.
 pub fn run(args: Args) -> Result<ExitCode> {
     let Args {} = args;
-    let path = ui_rs();
-    let raw = py_read_text(&path)?;
-    match report(&raw, &path.display().to_string())? {
+    let src = UiSource::read()?;
+    match report(&src.text, &UiSource::dir().display().to_string())? {
         Ok((lines, passed)) => {
             for line in lines {
-                println!("{line}");
+                println!("{}", src.locate(&line));
             }
             Ok(crate::util::gate_exit(passed))
         }
