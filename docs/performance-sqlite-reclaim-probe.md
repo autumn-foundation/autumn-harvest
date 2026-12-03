@@ -1,6 +1,8 @@
 # `SqliteRuntime` run reclaim: probe before the `UPDATE`
 
-**Status: baseline recorded. The change follows in the next commit.**
+**Outcome: shipped.** A short run allocates 42% fewer bytes and runs 3.3%
+fewer instructions. No stored format, query result or public signature
+changed.
 
 ## Workload
 
@@ -50,3 +52,56 @@ stays `RUNNING` only after a caller drops a drive future (issue #2024).
 | Allocations, memory | dhat | 1,455.8 |
 | `fsync` calls, file | `strace -c` | 8.195 |
 | `pwrite64` calls, file | `strace -c` | 138.08 |
+
+## Change
+
+`queue::reclaim_running_for_execution` now runs a read probe first:
+
+```sql
+SELECT EXISTS (SELECT 1 FROM harvest_tasks WHERE exec_id = ?1 AND state = 'RUNNING')
+```
+
+The probe is a covering seek on the same index and opens no ephemeral table.
+The `UPDATE` runs only when the probe finds a row, and it returns the same
+count as before. A drive holds `&mut SqliteRuntime`, so no other drive of
+this process changes the rows between the probe and the `UPDATE`. The
+`UPDATE` still checks its own `WHERE` clause.
+
+Two unit tests in `queue.rs` pin the change. One checks that the reclaim
+flips only the `RUNNING` rows of its own run. The other checks the plan: the
+probe seeks the index and has no `OpenEphemeral`, and the `UPDATE` still has
+one. If a later SQLite drops the ephemeral table, that test says the probe
+may be unneeded.
+
+## Measurement (per run, steady state, same machine and session)
+
+| Measure | Tool | Before | After | Change |
+|---|---|---:|---:|---:|
+| Bytes allocated, memory | dhat | 920,505 | 533,442 | **−42.0%** |
+| Allocations, memory | dhat | 1,455.8 | 1,428.7 | −1.9% |
+| Instructions, `blocked` mode, memory | callgrind | 1,839,903 | 1,779,706 | −3.3% |
+| Instructions, `idle` mode, memory | callgrind | 1,908,586 | 1,833,825 | −3.9% |
+| `fsync` calls, file | `strace -c` | 8.195 | 8.195 | 0 |
+| `pwrite64` calls, file | `strace -c` | 138.08 | 137.76 | −0.2% |
+
+The bytes clear the 10% allocation floor. The instruction change is real but
+under the 5% floor on its own. The change ships on the allocation result. The
+`fsync` count does not move, because a no-op `UPDATE` dirties no page.
+
+## Reproduce
+
+```sh
+cargo build --release -p autumn-harvest-sqlite --bench runtime_throughput_profile
+B=$(ls -t target/release/deps/runtime_throughput_profile-* | grep -v '\.d$' | head -1)
+for M in 100 300; do
+  SQLITE_THROUGHPUT_WORKFLOWS=$M valgrind --tool=callgrind --callgrind-out-file=cg.$M "$B"
+  SQLITE_THROUGHPUT_WORKFLOWS=$M SQLITE_THROUGHPUT_MODE=idle \
+    valgrind --tool=callgrind --callgrind-out-file=cgi.$M "$B"
+  SQLITE_THROUGHPUT_WORKFLOWS=$M valgrind --tool=dhat --dhat-out-file=dh.$M "$B"
+  mkdir -p db.$M && SQLITE_THROUGHPUT_WORKFLOWS=$M SQLITE_THROUGHPUT_DB=$PWD/db.$M \
+    strace -f -c -e trace=fsync,fdatasync,pwrite64 "$B" > /dev/null
+done
+```
+
+Subtract the `M = 100` totals from the `M = 300` totals and divide by 200.
+Check out the parent commit for the baseline.
