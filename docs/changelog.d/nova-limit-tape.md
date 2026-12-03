@@ -17,9 +17,9 @@ list of policies. The module lives in the CLI crate, not in core, and uses
 only the public adaptive-limit API. It is pure and in-memory. It adds no
 event, no migration and no query.
 
-Sixteen unit tests and one doctest in `limit_tape.rs` cover a steady
+Seventeen unit tests and one doctest in `limit_tape.rs` cover a steady
 dependency, a capacity loss, a capacity gain, a hard capacity, the error
 threshold against a hard capacity, a slower dependency, the slot bound,
 reproducibility, the first step, attempts in flight at the end, a phase past
-the end, the attempt bound, bad tapes, a sweep, the fixed-point clamp and the
+the end, the attempt bound, a truncated horizon, bad tapes, a sweep, the fixed-point clamp and the
 settled cap.

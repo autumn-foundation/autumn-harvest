@@ -218,6 +218,9 @@ pub struct LimitTapeReport {
     pub steps: Vec<CapStep>,
     /// The replay stopped at [`MAX_ATTEMPTS`] before the tape end.
     pub truncated: bool,
+    /// The end of the simulated time. It is the tape end, or the last
+    /// completion of a truncated replay. Phase reports stop here.
+    pub horizon: Duration,
 }
 
 impl LimitTapeReport {
@@ -347,16 +350,21 @@ pub fn replay(
         attempt.permit.complete(attempt.latency, attempt.outcome);
         record_cap(&mut steps, &registry, now);
     }
+    // A truncated replay simulated nothing after its last completion.
+    let horizon = if truncated { now } else { until };
     let report = LimitTapeReport {
         phases: Vec::new(),
         steps,
         truncated,
+        horizon,
     };
     let reports = phases
         .iter()
         .enumerate()
         .map(|(i, phase)| {
-            let to = phases.get(i + 1).map_or(until, |next| next.from.min(until));
+            let to = phases
+                .get(i + 1)
+                .map_or(horizon, |next| next.from.min(horizon));
             phase_report(&report, &policy, phase, to, tallies[i])
         })
         .collect();
@@ -447,6 +455,9 @@ fn phase_report(
     tally: Tally,
 ) -> PhaseReport {
     let fixed = fixed_point(policy, phase.knee);
+    if phase.from >= to {
+        return unvisited(phase, to, fixed);
+    }
     let lo = phase.knee.clamp(policy.min_limit, policy.max_limit);
     // The fixed point is finite and inside the policy bounds.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -488,6 +499,26 @@ fn phase_report(
             .unwrap_or(0),
         settled_cap: settled_cap(start_cap, &inside, phase.from, to),
         reached_band_after,
+    }
+}
+
+/// The report of a phase that starts at or after the simulated horizon.
+/// No cap held in it, so every cap field is zero.
+const fn unvisited(phase: &Phase, to: Duration, fixed_point: f64) -> PhaseReport {
+    PhaseReport {
+        from: phase.from,
+        to,
+        knee: phase.knee,
+        fixed_point,
+        answered: 0,
+        overloaded: 0,
+        mean_latency: None,
+        peak_concurrency: 0,
+        min_cap: 0,
+        max_cap: 0,
+        cap_at_end: 0,
+        settled_cap: 0,
+        reached_band_after: None,
     }
 }
 
@@ -655,6 +686,8 @@ mod tests {
         assert_eq!(late.to, ms(1_000));
         assert_eq!(late.answered, 0);
         assert!((late.goodput()).abs() < f64::EPSILON);
+        assert_eq!(late.settled_cap, 0);
+        assert_eq!(late.reached_band_after, None);
     }
 
     #[test]
@@ -663,6 +696,26 @@ mod tests {
         let report = replay(policy(), 200, &phases, Duration::from_secs(3_600)).unwrap();
         assert!(report.truncated);
         assert!(report.answered() <= MAX_ATTEMPTS);
+        assert!(report.horizon < Duration::from_secs(3_600));
+        // Goodput counts only the simulated time, not the requested hour.
+        assert_eq!(report.phases[0].to, report.horizon);
+        assert!(report.phases[0].goodput() > 100_000.0, "{report:?}");
+    }
+
+    #[test]
+    fn a_truncated_replay_leaves_later_phases_unvisited() {
+        let us = Duration::from_micros;
+        let phases = [
+            Phase::new(ms(0), us(1), 200),
+            Phase::new(Duration::from_mins(30), ms(10), 10),
+        ];
+        let report = replay(policy(), 200, &phases, Duration::from_secs(3_600)).unwrap();
+        assert!(report.truncated);
+        let late = &report.phases[1];
+        assert_eq!(late.answered, 0);
+        assert_eq!(late.settled_cap, 0);
+        assert_eq!(late.cap_at_end, 0);
+        assert_eq!(late.reached_band_after, None);
     }
 
     #[test]
