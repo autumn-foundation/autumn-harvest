@@ -24,14 +24,14 @@ use std::time::Duration;
 
 /// Sweep every timeout-related enforcement pass in one connection.
 ///
-/// `session_worker_stale_secs` bounds the worker-session broken-session scan
-/// (issue #606): a session's host is considered dead once its
+/// `session_worker_stale_secs` bounds the worker-session broken-session scan:
+/// a session's host is considered dead once its
 /// `harvest_workers` heartbeat is older than this many seconds. Mirrors the
 /// poison-pill reclaimer's `worker_stale_secs` convention (`2 ×
 /// worker_heartbeat_interval`, computed once by the caller).
 ///
 /// `payload_codecs` / `codec_rotation_batch_size` drive the lazy payload-codec
-/// re-encryption sweep (issue #948). The sweep is a no-op, with not one
+/// re-encryption sweep. The sweep is a no-op, with not one
 /// statement issued, unless the registry holds a keyed codec. So it costs
 /// nothing on a deployment that has not adopted key rotation. A batch size of
 /// `0` disables it outright.
@@ -52,7 +52,7 @@ pub async fn enforce_timeouts_once(
     payload_codecs: &crate::payload_codec::PayloadCodecs,
     codec_rotation_batch_size: i64,
 ) -> HarvestResult<usize> {
-    // Issue #1815: `conn` names no shard, so the scan carries each assigned
+    // `conn` names no shard, so the scan carries each assigned
     // shard, as the background checker on the single pool does.
     enforce_timeouts_once_on_conn_shard(
         conn,
@@ -79,8 +79,7 @@ pub async fn enforce_timeouts_once(
 /// of checking out a second connection. See
 /// [`crate::shard::connect_or_reuse`].
 ///
-/// `metric_shards` are the `shard` labels of the pass's `scan` sample (issue
-/// #1815). They stay separate from `conn_shard`, because a checker without a
+/// `metric_shards` are the `shard` labels of the pass's `scan` sample. They stay separate from `conn_shard`, because a checker without a
 /// pool shard still labels its samples with its assigned shards. See
 /// [`scan_metric_shards`].
 // `&Option` because the body forwards `sharded_pool` to many public
@@ -101,7 +100,7 @@ pub async fn enforce_timeouts_once_on_conn_shard(
     payload_codecs: &crate::payload_codec::PayloadCodecs,
     codec_rotation_batch_size: i64,
 ) -> HarvestResult<usize> {
-    // Issue #1815: one pass is one `scan` op, whether it succeeds or fails.
+    // One pass is one `scan` op, whether it succeeds or fails.
     let started = std::time::Instant::now();
     let result = Box::pin(enforce_timeouts_pass(
         conn,
@@ -125,8 +124,7 @@ pub async fn enforce_timeouts_once_on_conn_shard(
     result
 }
 
-/// The `shard` labels of a timeout checker's pool waits and scans (issue
-/// #1815).
+/// The `shard` labels of a timeout checker's pool waits and scans.
 ///
 /// A checker on a shard pool uses that shard. A checker on the single pool
 /// scans the database that serves every assigned shard. It then uses each
@@ -145,10 +143,9 @@ pub(super) fn scan_metric_shards(
 
 /// The body of one [`enforce_timeouts_once_on_conn_shard`] pass.
 ///
-/// It enforces all currently expired task timeouts against the database state.
-/// This mutates queue rows and workflow history so timed-out tasks are not
-/// retried indefinitely in the logs while the rest of the runtime remains
-/// oblivious.
+/// It enforces every expired timeout and runs the other shard-local
+/// residents of the scanner tick. It mutates queue rows and workflow history,
+/// so a timed-out task reaches a recorded outcome instead of waiting forever.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::ref_option)]
 async fn enforce_timeouts_pass(
     conn: &mut AsyncPgConnection,
@@ -164,15 +161,14 @@ async fn enforce_timeouts_pass(
     payload_codecs: &crate::payload_codec::PayloadCodecs,
     codec_rotation_batch_size: i64,
 ) -> HarvestResult<usize> {
-    // Off-box audit-record export (issue #953) used to run here, sharing
-    // this loop's connection and cadence. Issue #1269 moved it to its own
-    // task, `crate::audit_export::spawn_audit_export_checker_for_shard`. A
-    // slow sink no longer delays timeout enforcement, SLA checks, session
-    // cleanup, or codec rotation. A `max_size(1)` shard pool no longer
-    // needs a second connection while this loop still holds the first.
+    // Off-box audit-record export does not run here. It has its own task,
+    // `crate::audit_export::spawn_audit_export_checker_for_shard`. So a slow
+    // sink cannot delay timeout enforcement, SLA checks, session cleanup, or
+    // codec rotation. A `max_size(1)` shard pool also never needs a second
+    // connection while this loop holds the first.
     let mut count = 0usize;
     // Refresh this process's active codec key from the durable, fleet-wide
-    // `harvest_codec_key_state` table (issue #1244). Placed here, before the
+    // `harvest_codec_key_state` table. Placed here, before the
     // first `?`-propagating resident, deliberately.
     //
     // Every resident below this point can end the tick early with `?`.
@@ -202,7 +198,7 @@ async fn enforce_timeouts_pass(
         ),
     };
     count += timed_out.len();
-    // Issue #1795: in a batched pass, a row that fails is tried again on the
+    // In a batched pass, a row that fails is tried again on the
     // next pass, and the rest of the pass goes on. The pass still reports the
     // first error, so a leader that keeps failing gives up its lease.
     let mut first_error = None;
@@ -294,14 +290,14 @@ async fn enforce_timeouts_pass(
         payload_codecs,
     )
     .await?;
-    // Cross-shard child workflows (issue #956). Runs on this shard's own
+    // Cross-shard child workflows. Runs on this shard's own
     // `harvest_cross_shard_children` rows. It creates opt-in
     // cross-shard children on their target shard. It delivers their terminals
     // back to the parent parked here and relays parent-side cancels. It applies
     // the `ParentClosePolicy` cascade across the shard boundary. A no-op (one
     // indexed, empty-relation scan) in every deployment that never opts in.
     //
-    // Placed after the #492 outbox scanners on purpose. Those deliver signals
+    // Placed after the outbox scanners on purpose. Those deliver signals
     // and cancels that a workflow is parked on. A parent woken by this scanner
     // re-enters its decision cycle on the next claim either way. So the order
     // costs nothing, and the cheap always-empty scan stays last among the
@@ -356,9 +352,9 @@ async fn enforce_timeouts_pass(
     count +=
         crate::sessions::enforce_broken_sessions(conn, session_worker_stale_secs, payload_codecs)
             .await?;
-    // Sweep expired request-scoped start-idempotency claims (issue #808). Best
-    // effort table growth control; the reserve upsert overwrites an expired row
-    // in place regardless, so correctness does not depend on this running.
+    // Sweep expired request-scoped start-idempotency claims. Best-effort table
+    // growth control: the reserve upsert overwrites an expired row in place
+    // regardless, so correctness does not depend on this running.
     count += crate::start_idempotency::sweep_expired_start_idempotency_on_conn_shard(
         conn,
         conn_shard,
@@ -373,7 +369,7 @@ async fn enforce_timeouts_pass(
     if let Err(error) = crate::dlq::fold_dead_letter_counts(conn).await {
         tracing::warn!(error = %error, "dlq depth fold failed; continuing the timeout pass");
     }
-    // Lazy payload-codec re-encryption (issue #948): convert a bounded batch of
+    // Lazy payload-codec re-encryption: convert a bounded batch of
     // stored rows per shard from a retired key id onto the active one.
     //
     // ⚠️ This is the ONLY resident of this pass that mutates
@@ -391,14 +387,14 @@ async fn enforce_timeouts_pass(
     // and rotation itself.
     //
     // Isolated from the rest of the pass on purpose: a rotation failure is
-    // logged and skipped, never propagated. Rotation is new and optional. The
-    // durable-mutex lease reclamation below is neither. A workflow that waits
+    // logged and skipped, never propagated. Rotation is optional. The
+    // durable-mutex lease reclamation below is not. A workflow that waits
     // on a lease this pass would have freed stays stuck while the sweep keeps
     // failing. Missing grants on `harvest_codec_rotation_cursor` or on
     // `UPDATE harvest_events` are a persistent, deployment-shaped failure. It
     // repeats identically every tick. So a propagated error would not be a
     // transient blip. It would take mutex reclamation down on that shard
-    // indefinitely. A new feature must not be able to break an old one by
+    // indefinitely. An optional feature must not break a core one by
     // failing.
     match crate::codec_rotation::sweep_codec_reencryption(
         conn,
@@ -422,7 +418,7 @@ async fn enforce_timeouts_pass(
              timeout-pass residents"
         ),
     }
-    // Reclaim expired durable-mutex leases (crash recovery, issue #691) and wake
+    // Reclaim expired durable-mutex leases (crash recovery) and wake
     // each freed key's new head of line. Shard-local: it runs against this
     // connection's own database (like `enforce_broken_sessions`), and is a no-op
     // when the mutex tables are absent (guarded internally).

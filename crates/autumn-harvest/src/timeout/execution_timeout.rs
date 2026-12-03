@@ -31,7 +31,7 @@ use jiff_diesel::ToDiesel;
 ///
 /// The write carries its own state predicate. Only a `RUNNING` or `PAUSED` row
 /// changes, and any other state returns an error. A paused run also loses its
-/// pause record, so it cannot appear both terminal and paused (issue #383).
+/// pause record, so it cannot appear both terminal and paused.
 pub(super) async fn update_workflow_execution_timed_out(
     conn: &mut AsyncPgConnection,
     exec_id: crate::types::ExecutionId,
@@ -39,8 +39,7 @@ pub(super) async fn update_workflow_execution_timed_out(
 ) -> HarvestResult<()> {
     use crate::schema::harvest_workflow_executions::dsl;
 
-    // Issue #603: `worker::update_workflow_execution_completed` has the
-    // rationale. Read the pre-update block state. The search_attrs clear
+    // `worker::update_workflow_execution_completed` has the rationale. Read the pre-update block state. The search_attrs clear
     // below then runs only for a blocked row, not on every timeout.
     let was_nd_blocked = dsl::harvest_workflow_executions
         .find(exec_id.as_uuid())
@@ -64,10 +63,9 @@ pub(super) async fn update_workflow_execution_timed_out(
         dsl::paused_at.eq(None::<crate::time::sql::SqlTimestamp>),
         dsl::pause_reason.eq(None::<String>),
         dsl::pause_actor.eq(None::<String>),
-        // Belt-and-braces ND-block reset (issue #603). A TIMED_OUT
-        // execution closes out permanently, so a stale block marker must
-        // not survive on a terminal row. The two terminal writers in
-        // worker.rs do the same.
+        // Belt-and-braces ND-block reset. A TIMED_OUT execution closes out
+        // permanently, so a stale block marker must not survive on a terminal
+        // row. The two terminal writers in `worker` do the same.
         dsl::nd_blocked_at.eq(None::<crate::time::sql::SqlTimestamp>),
         SetExt(harvest_workflow_executions_ext::nd_block_reason.eq(None::<String>)),
         dsl::nd_block_count.eq(0),
@@ -103,7 +101,7 @@ pub(super) async fn wake_parent_for_child_timeout(
     child_exec_id: crate::types::ExecutionId,
     error: &str,
 ) -> HarvestResult<()> {
-    // Issue #956: a cross-shard parent is not on this connection. An append to
+    // A cross-shard parent is not on this connection. An append to
     // it here would fail `NotFound` and roll back the child's own timeout
     // transaction. The child would then stay non-terminal forever. The
     // cross-shard relay delivers this wake instead, from the parent's own
@@ -117,7 +115,7 @@ pub(super) async fn wake_parent_for_child_timeout(
         );
         return Ok(());
     }
-    // Issue #779: order any DUE child-timeout deadline BEFORE the child
+    // Order any DUE child-timeout deadline BEFORE the child
     // terminal, as worker::wake_parent_for_child_completion/_failure do. An
     // over-deadline child that hits its OWN execution timeout then resolves
     // the `spawn_child_workflow_timeout` of the parent to the timeout branch
@@ -146,17 +144,16 @@ async fn commit_workflow_execution_timeout(
     Vec<(ExecutionId, String)>,
     Vec<crate::execution::StartCancelledRun>,
 )> {
-    // `wake_parent_for_child_timeout` below raises a dispatch hint (issue
-    // #1429). The scope ties its publish to this transaction's commit, so
-    // a reader never probes a parent row before it is visible.
+    // `wake_parent_for_child_timeout` below raises a dispatch hint. The scope
+    // ties its publish to this transaction's commit, so a reader never probes
+    // a parent row before it is visible.
     //
     // `enforce_workflow_execution_timeouts` calls this once per expired
-    // execution in its own sweep loop (issue #1429). A
-    // synchronous per-row publish (`buffered_settled`) would pay a Redis
-    // round trip once per row. It would stall the sweep when the channel
-    // is slow, even though Postgres already committed. Hand hints to the
-    // background publisher instead, the same fix already applied to the
-    // outbox sweeps in this file.
+    // execution in its own sweep loop. A synchronous per-row publish
+    // (`buffered_settled`) would pay a Redis round trip once per row. It would
+    // stall the sweep when the channel is slow, even though Postgres already
+    // committed. So hints go to the background publisher, as in the outbox
+    // sweeps.
     crate::dispatch::buffered_settled_in_background(Box::pin(conn.transaction::<(
         bool,
         Vec<crate::completion_trigger::DeferredTriggerStart>,
@@ -166,7 +163,7 @@ async fn commit_workflow_execution_timeout(
         async |conn| {
             let timeout_event = timeout_event.clone();
             let error_msg = error_msg.to_owned();
-            // Re-check state under lock to guard against concurrent completion.
+            // Re-check state under lock to guard against a concurrent completion.
             let current_state: Option<String> = harvest_workflow_executions::table
                 .find(exec_id.as_uuid())
                 .for_update()
@@ -185,7 +182,7 @@ async fn commit_workflow_execution_timeout(
             update_workflow_execution_timed_out(conn, exec_id, &error_msg).await?;
 
             // Each open task did not finish before the run deadline. The claim
-            // skips such a task (issue #1824), so this write is its recorded
+            // skips such a task, so this write is its recorded
             // outcome. The prefix lets an operator find it.
             let task_error = format!("{}: {error_msg}", crate::queue::DEADLINE_EXCEEDED_ERROR);
             let _rows = diesel::update(
@@ -216,7 +213,7 @@ async fn commit_workflow_execution_timeout(
                 .await?;
             }
 
-            // Issue #1243: neither this cascade nor `timeout_event`
+            // Neither this cascade nor `timeout_event`
             // (`WorkflowExecutionTimedOut`) carries a payload-bearing field.
             // `enforce_workflow_execution_timeouts` also has no configured
             // registry threaded through its many test call sites. Identity is
@@ -225,7 +222,7 @@ async fn commit_workflow_execution_timeout(
                 apply_parent_close_cascade(conn, exec_id, &crate::store::DEFAULT_PAYLOAD_CODECS)
                     .await?;
             let mut pending_cancel_metrics = Vec::new();
-            // Issue #1243: same identity-registry rationale as this function's
+            // Same identity-registry rationale as this function's
             // `apply_parent_close_cascade` call above.
             let triggers =
                 crate::completion_trigger::evaluate_triggers_for_execution_collecting_with_codecs(
@@ -245,7 +242,7 @@ async fn commit_workflow_execution_timeout(
 }
 
 /// Enforce execution-level timeouts for RUNNING workflow executions whose
-/// `deadline_at` has elapsed (issue #243).
+/// per-run `deadline_at` or chain `chain_deadline_at` has elapsed.
 ///
 /// For each expired execution this function:
 /// 1. Appends `WorkflowEvent::WorkflowExecutionTimedOut` to the execution history.
@@ -265,8 +262,8 @@ pub async fn enforce_workflow_execution_timeouts(
     metrics: &(dyn MetricsRecorder + Send + Sync),
 ) -> HarvestResult<usize> {
     let now = Timestamp::now();
-    // Select rows where EITHER the per-run deadline (issue #243) OR the chain
-    // deadline (issue #617) has fired. The chain cap is carried verbatim across
+    // Select rows where EITHER the per-run deadline OR the chain deadline has
+    // fired. The chain cap is carried verbatim across
     // continue-as-new, so a runaway loop cannot escape it by continuing.
     let expired: Vec<WorkflowExecution> = harvest_workflow_executions::table
         .filter(harvest_workflow_executions::state.eq("RUNNING"))
@@ -290,7 +287,7 @@ pub async fn enforce_workflow_execution_timeouts(
 
     for execution in &expired {
         let exec_id = ExecutionId::from_uuid(execution.id);
-        // Chain deadline takes precedence when both fired (issue #617). A
+        // Chain deadline takes precedence when both fired. A
         // chain-only expiry has no per-run `deadline_at`.
         let Some((deadline, timeout_kind)) =
             classify_workflow_timeout(execution.deadline_at, execution.chain_deadline_at, now)
@@ -355,9 +352,8 @@ pub async fn enforce_workflow_execution_timeouts(
             continue;
         }
 
-        // issue #1197, item 1: emitted only now that
-        // `commit_workflow_execution_timeout`'s transaction has actually
-        // committed (`timed_out_applied` is true).
+        // Emitted only after the transaction of
+        // `commit_workflow_execution_timeout` commits (`timed_out_applied`).
         crate::execution::emit_start_cancel_metrics(metrics, &pending_cancel_metrics);
 
         for start in deferred_starts {
@@ -396,19 +392,18 @@ pub async fn enforce_workflow_execution_timeouts(
             "workflow execution timed out"
         );
 
-        // Synthetic liveness canary (issue #796, AC6). A probe that misses
-        // terminal completion within its per-probe timeout (its execution
-        // deadline) is a `harvest.canary.failure`, not a business
-        // timeout/terminal. Excluded from `harvest.workflow.timeout` and
-        // `harvest.workflow.terminal` (AC8). Distinct from the #512 replay
-        // canary. Labels: `queue` + `shard` only.
+        // Synthetic liveness canary. A probe that misses terminal completion
+        // within its per-probe timeout (its execution deadline) is a
+        // `harvest.canary.failure`, not a business timeout or terminal. It is
+        // excluded from `harvest.workflow.timeout` and
+        // `harvest.workflow.terminal`. It is distinct from the replay canary.
+        // Labels: `queue` + `shard` only.
         if crate::canary::is_canary_workflow(&workflow_name) {
             let canary_shard = u16::try_from(execution.shard_id).unwrap_or(0);
             metrics.record_canary_failure(&execution.queue_name, canary_shard);
         } else {
-            // The chain-vs-run distinction lives in the two timeout counters
-            // (issue #617, AC6), not in the terminal outcome — both emit
-            // `WorkflowStatus::TimedOut`.
+            // The chain-vs-run distinction lives in the two timeout counters,
+            // not in the terminal outcome. Both emit `WorkflowStatus::TimedOut`.
             match timeout_kind {
                 TimeoutKind::Chain => {
                     metrics.record_workflow_chain_timeout(&workflow_name, &execution.queue_name);

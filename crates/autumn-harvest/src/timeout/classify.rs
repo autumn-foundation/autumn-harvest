@@ -30,7 +30,7 @@ impl std::fmt::Display for TimeoutReason {
 }
 
 impl TimeoutReason {
-    /// Whether this timeout retries per the retry policy (issue #1809).
+    /// Whether this timeout retries per the retry policy.
     ///
     /// ADR 0005 records the rule. A start-to-close or heartbeat timeout ends
     /// one attempt, and the next attempt can succeed. A schedule-to-start
@@ -54,17 +54,17 @@ impl TimeoutReason {
 /// Which timeout deadline fired for a scanned, expired workflow execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeoutKind {
-    /// The per-run `execution_timeout` deadline (`deadline_at`) fired (issue #243).
+    /// The per-run `execution_timeout` deadline (`deadline_at`) fired.
     Run,
-    /// The chain-scoped lifetime cap deadline (`chain_deadline_at`) fired (issue #617).
+    /// The chain-scoped lifetime cap deadline (`chain_deadline_at`) fired.
     Chain,
 }
 
 /// Resolve the effective chain-scoped lifetime cap from the workflow-declared
-/// value and the fleet-wide builder ceiling (issue #617, AC4).
+/// value and the fleet-wide builder ceiling.
 ///
 /// The effective cap is the MINIMUM of any present values, and `None` only when
-/// BOTH are absent. This DIVERGES on purpose from the per-run ceiling of #243.
+/// BOTH are absent. This DIVERGES on purpose from the per-run ceiling.
 /// There the ceiling only caps a *specified* value (`(None, Some) => None`).
 /// Here the ceiling ALSO acts as a fleet-wide DEFAULT
 /// (`(None, Some) => Some(ceiling)`), so an operator can cap every chain even
@@ -77,21 +77,21 @@ pub fn effective_chain_timeout(
     match (workflow, ceiling) {
         (Some(w), Some(c)) => Some(w.min(c)),
         (Some(w), None) => Some(w),
-        // The #243 divergence: ceiling doubles as a fleet-wide default here.
+        // Unlike the per-run ceiling, this ceiling doubles as a fleet-wide default.
         (None, Some(c)) => Some(c),
         (None, None) => None,
     }
 }
 
 /// Given the two candidate deadlines on an expired scanned row and the scan
-/// instant, decide which deadline fired and return it (issue #617).
+/// instant, decide which deadline fired and return it.
 ///
 /// The chain deadline takes PRECEDENCE: if both fired, the run has exceeded its
 /// whole-chain lifetime and is terminated as a chain timeout. A chain-only expiry
 /// (no per-run deadline configured) is handled without panicking — the scanner
 /// selects rows on either disjunct, so `deadline_at` may be `None` here.
 ///
-/// Returns `None` when no deadline fired before `now` (issue #1821).
+/// Returns `None` when no deadline fired before `now`.
 #[must_use]
 pub fn classify_workflow_timeout(
     deadline_at: Option<jiff::Timestamp>,

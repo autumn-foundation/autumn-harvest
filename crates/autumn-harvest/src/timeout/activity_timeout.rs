@@ -24,9 +24,8 @@ use crate::types::ExecutionId;
 use diesel_async::AsyncPgConnection;
 use jiff::Timestamp;
 
-// The `dispatch::buffered_settled` wrap (issue #1429) added two lines over
-// the 100-line cap. The transaction below is one atomic unit; splitting it
-// would only move lines around, not shrink the function.
+// The transaction below is one atomic unit just over the 100-line cap.
+// Splitting it would only move lines around, not shrink the function.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn enforce_activity_timeout(
     conn: &mut AsyncPgConnection,
@@ -42,10 +41,7 @@ pub(super) async fn enforce_activity_timeout(
     };
     let error = timeout_error(activity_name, reason);
 
-    // Did the task time out (vs. a no-op because the task already moved on)?
-    // Only a real enforcement can count toward the breaker.
-    //
-    // Pinned `READ COMMITTED`, not the session default (issue #619). The
+    // Pinned `READ COMMITTED`, not the session default. The
     // queue advisory lock taken below is a `SELECT`, so it fixes the
     // snapshot of this transaction and *then* waits for an in-flight pause.
     // Under `REPEATABLE READ` that snapshot is the only one. After the pause
@@ -56,7 +52,7 @@ pub(super) async fn enforce_activity_timeout(
     // inherited level would let `default_transaction_isolation = repeatable
     // read` on the database or the role disable the guarantee from outside.
     let mut tx = conn.build_transaction().read_committed();
-    // Mark the claim before the transaction can requeue it (issue #1809).
+    // Mark the claim before the transaction can requeue it.
     // The handler can return as soon as the requeue commits. A result that
     // arrives while the mark is provisional is held. The code after the
     // transaction confirms the mark, which drops the held result, or rolls
@@ -76,21 +72,20 @@ pub(super) async fn enforce_activity_timeout(
     // owner cannot see its loss before the mark. This guard rolls the mark
     // back on every exit that does not confirm it.
     let current_mark = std::sync::Mutex::new(None::<ProvisionalTimeoutMark<'_>>);
-    // `wake_workflow_task` below raises a dispatch hint (issue #1429). The
-    // scope ties its publish to this transaction's commit.
+    // `wake_workflow_task` below raises a dispatch hint. The scope ties its
+    // publish to this transaction's commit.
     //
     // `enforce_timeouts_once_on_conn_shard` calls this once per timed-out
-    // activity task in its own sweep loop (issue #1429). A
-    // synchronous per-row publish (`buffered_settled`) would pay a Redis
-    // round trip once per row. It would stall the sweep when the channel
-    // is slow, even though Postgres already committed. Hand hints to the
-    // background publisher instead, the same fix already applied to the
-    // outbox sweeps in this file.
+    // activity task in its own sweep loop. A synchronous per-row publish
+    // (`buffered_settled`) would pay a Redis round trip once per row. It would
+    // stall the sweep when the channel is slow, even though Postgres already
+    // committed. So hints go to the background publisher, as in the outbox
+    // sweeps.
     let enforced = crate::dispatch::buffered_settled_in_background(Box::pin(
         tx.run::<TimeoutEnforcement, HarvestError, _>(async |conn| {
             let error = error.clone();
 
-            // Authoritative QUEUE-pause re-check (issue #619). The scan predicate
+            // Authoritative QUEUE-pause re-check. The scan predicate
             // is a non-locking snapshot. A queue pause that commits after the scan
             // would otherwise let this transaction fail, on schedule-to-start, the
             // very task the hold protects.
@@ -110,7 +105,7 @@ pub(super) async fn enforce_activity_timeout(
             // invert that order. Enforcement would hold a task row and wait on the
             // advisory lock. Resume would hold the advisory lock and wait on that
             // task row. Postgres would abort one of them, and fail either the
-            // timeout pass or the resume of the operator. Both paths now take
+            // timeout pass or the resume of the operator. Both paths take
             // advisory-then-rows. `enforce_external_task_timeouts` documents the
             // same convention for its `harvest_external_tasks` task-row ->
             // execution-row order.
@@ -135,7 +130,7 @@ pub(super) async fn enforce_activity_timeout(
                 ) {
                     return Ok(None);
                 }
-                // ACTIVITY-pause re-check (issue #807), the per-activity-type
+                // ACTIVITY-pause re-check, the per-activity-type
                 // sibling of the queue re-check above. Same staleness problem,
                 // same fix. The scan predicate is a non-locking snapshot. A pause
                 // that commits after the scan would otherwise let this
@@ -148,7 +143,7 @@ pub(super) async fn enforce_activity_timeout(
                 // `lock_workflow_execution_row_and_load_history`, can block for an
                 // UNBOUNDED period behind any other holder of that row.
                 // `pause_activity` shares no row with this transaction, so it
-                // commits freely during that wait (issue #807). The authoritative
+                // commits freely during that wait. The authoritative
                 // re-check therefore runs AFTER the row locks; see it below.
                 // Placed after the queue re-check so the two read coarse-to-fine,
                 // and before `schedule_to_start_still_expired_unlocked` so a held
@@ -158,8 +153,8 @@ pub(super) async fn enforce_activity_timeout(
                 // exactly. A *workflow* task can carry a non-NULL `activity_name`:
                 // the engine stamps the `'mixed_signal_suspension'` sentinel there.
                 // Without this scope, an activity paused under that name would
-                // suppress the schedule-to-start timeout of a workflow task. Today
-                // that is unreachable only because workflow tasks are enqueued with
+                // suppress the schedule-to-start timeout of a workflow task. That
+                // is unreachable only while workflow tasks are enqueued with
                 // `schedule_to_start: None`, so they never reach this scan. Reliance
                 // on that would make the enforcer disagree with its own scan
                 // predicate as soon as a workflow task gains one.
@@ -176,10 +171,10 @@ pub(super) async fn enforce_activity_timeout(
                 // above to suppress on, but resume has already credited the held
                 // time back into `scheduled_at`. Re-read the row-current deadline
                 // before trusting the scan snapshot, or a task is timed out the
-                // instant its deadline was extended. Covers both the queue (#619)
-                // and activity (#807) resume paths, which shift the same column.
+                // instant its deadline was extended. Covers both the queue and
+                // activity resume paths, which shift the same column.
                 //
-                // Unlocked here (issue #619): a lock on the task row before the
+                // Unlocked here: a lock on the task row before the
                 // execution row below would invert the documented
                 // execution-row -> task-row order. It would deadlock against
                 // `resume_workflow_execution`. This fast path skips the execution
@@ -198,8 +193,7 @@ pub(super) async fn enforce_activity_timeout(
             if !expected_task_states_for_timeout(reason).contains(&locked.state.as_str()) {
                 return Ok(None);
             }
-            // A start-to-close or heartbeat timeout judges one claim (issue
-            // #1809). When a later claim holds the row, the scan snapshot is
+            // A start-to-close or heartbeat timeout judges one claim. When a later claim holds the row, the scan snapshot is
             // stale and the new attempt has its own clock. A heartbeat that
             // landed after the scan also cancels the timeout.
             if reason.retries_per_policy()
@@ -221,7 +215,7 @@ pub(super) async fn enforce_activity_timeout(
                 return Ok(None);
             }
             // Authoritative ACTIVITY-pause re-check, AFTER the blocking row
-            // acquisitions above (issue #807).
+            // acquisitions above.
             //
             // The copy near the top of this transaction is a fast path only. Between
             // it and here sits `lock_workflow_execution_row_and_load_history`, a
@@ -229,9 +223,9 @@ pub(super) async fn enforce_activity_timeout(
             // transaction that holds the execution row blocks it. `pause_activity`
             // touches neither that row nor this task row. So an operator pause
             // commits during that wait and returns success. Without this re-check,
-            // the enforcer appended `ActivityTimedOut` and failed the very task the
-            // acknowledged hold protects. That happened seconds after the operator
-            // was told the brake had taken.
+            // the enforcer appends `ActivityTimedOut` and fails the very task the
+            // acknowledged hold protects, seconds after the operator was told the
+            // brake had taken.
             //
             // The queue path does not have this problem.
             // `lock_queue_for_timeout_recheck` takes a shared advisory lock at the
@@ -239,7 +233,7 @@ pub(super) async fn enforce_activity_timeout(
             // cannot interleave at all. The activity path takes no advisory lock on
             // purpose. A new keyspace would impose a fleet-wide
             // queue-before-activity ordering rule. It would also add an ABBA hazard
-            // on two paths that today take none. So a re-read after the last
+            // on two paths that take none. So a re-read after the last
             // blocking acquisition buys the same guarantee. That makes the
             // documented residual "bounded by this transaction's own remaining
             // work". Every statement from here to COMMIT touches only rows that
@@ -257,9 +251,8 @@ pub(super) async fn enforce_activity_timeout(
             {
                 return Ok(None);
             }
-            // Authoritative PAUSED re-check under the execution row lock
-            // (issue #609). The scan snapshot's PAUSED
-            // exclusions are non-locking. A pause can commit after the scan, or
+            // Authoritative PAUSED re-check under the execution row lock. The
+            // scan snapshot's PAUSED exclusions are non-locking. A pause can commit after the scan, or
             // while this transaction waited on the lock that
             // `pause_workflow_execution` itself holds. This check must honour
             // it, or the timeout lands mid-pause. See
@@ -274,7 +267,7 @@ pub(super) async fn enforce_activity_timeout(
             ) {
                 return Ok(None);
             }
-            // A late timeout must not change a sealed run (issue #1870). A
+            // A late timeout must not change a sealed run. A
             // workflow can end while its activity still runs. The timeout then
             // fails the orphan task only. It appends no event and wakes nothing,
             // as for a workflow task. A retry would run the handler again.
@@ -286,8 +279,6 @@ pub(super) async fn enforce_activity_timeout(
                 }
                 TaskTimeoutDisposition::Skip => return Ok(None),
             }
-            // (The queue-pause re-check runs at the TOP of this transaction, before
-            // the row locks above — see the lock-ordering note there.)
             let activity_id =
                 match pending_activity_id_for_task(&history.events, task, activity_name) {
                     Ok(Some(activity_id)) => activity_id,
@@ -307,7 +298,7 @@ pub(super) async fn enforce_activity_timeout(
                     handler_elapsed_secs: locked.current_handler_elapsed_secs,
                 })
             };
-            // Timeout retry (issue #1809, ADR 0005). A start-to-close or
+            // Timeout retry (ADR 0005). A start-to-close or
             // heartbeat timeout retries per the retry policy, as a handler
             // failure does. The check above confirmed the scanned claim, and
             // the requeue is fenced by it too. It appends no event: the
@@ -399,7 +390,7 @@ pub(super) async fn enforce_activity_timeout(
     let Some(enforced) = enforced? else {
         return Ok(());
     };
-    // Circuit breaker (issues #369, #1809). A timeout against a protected
+    // Circuit breaker. A timeout against a protected
     // downstream is a retryable, downstream-style failure. The handler-result
     // path never sees it, because the worker may be gone. The confirm counts
     // it out of band, so a hanging downstream trips the breaker as an
@@ -409,7 +400,7 @@ pub(super) async fn enforce_activity_timeout(
     // downstream. A task that waited after its claim made no call, and
     // neither did a `PENDING` task that timed out in the queue. Counting
     // them would let a backlog open the circuit and turn overload into
-    // failure (#1785). The confirm also fences a late result of this attempt.
+    // failure. The confirm also fences a late result of this attempt.
     //
     // A schedule-to-close timeout can end a later claim than the scanned
     // one. The scanned mark then rolls back, and the mark on the later claim
@@ -429,7 +420,7 @@ pub(super) async fn enforce_activity_timeout(
     if enforced.retried {
         metrics.record_activity_retried(activity_name, &task.queue_name);
     }
-    // The timed-out attempt is a failed attempt (issue #1809). Its handler
+    // The timed-out attempt is a failed attempt. Its handler
     // started, so it belongs in the success-rate denominator. A worker that
     // later reports this attempt finds its record and does not count it.
     //
@@ -465,7 +456,7 @@ pub(super) async fn enforce_activity_timeout(
     Ok(())
 }
 
-/// Record the timed-out claim on its row (issue #1809). The worker that held
+/// Record the timed-out claim on its row. The worker that held
 /// it can then tell this timeout from any other loss of its claim.
 ///
 /// The caller passes `started_at` only for a claim whose handler started.
@@ -483,7 +474,7 @@ async fn record_timed_out_claim(
     }
 }
 
-/// A provisional timeout mark on one claim (issue #1809).
+/// A provisional timeout mark on one claim.
 ///
 /// [`confirm`](Self::confirm) settles it as a timeout. Any other exit,
 /// including a dropped enforcement future, rolls it back. A held result then
@@ -559,7 +550,7 @@ impl Drop for ProvisionalTimeoutMark<'_> {
     }
 }
 
-/// Test seam for the activity timeout enforcer (issue #1809).
+/// Test seam for the activity timeout enforcer.
 ///
 /// [`enforce_timeouts_once`] scans and enforces in one call, so a test cannot
 /// hand it a stale scan snapshot. This enforces `reason` for `task` as the

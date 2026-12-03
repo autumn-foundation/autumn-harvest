@@ -7,8 +7,7 @@ use crate::types::ExecutionId;
 use crate::types::ExternalTarget;
 use diesel_async::AsyncPgConnection;
 
-/// Where an outbox delivery attempt for one external target should run
-/// (issue #1146).
+/// Where an outbox delivery attempt for one external target should run.
 ///
 /// Produced by [`resolve_delivery_route`], which is the single place the
 /// engine decides which database owns an [`ExternalTarget`].
@@ -28,12 +27,11 @@ pub(super) enum DeliveryRoute {
     CrossShard {
         /// The shard whose database holds the resolved run.
         shard: crate::types::ShardId,
-        /// The cross-shard resolution found a **live** run on `shard`
-        /// (issue #1146).
+        /// The cross-shard resolution found a **live** run on `shard`.
         ///
         /// The delivery attempt re-resolves shard-locally on `shard`. It must,
         /// to catch a continue-as-new that lands between resolution and
-        /// delivery (issue #751). But a *shard-local* re-read cannot see the
+        /// delivery. But a *shard-local* re-read cannot see the
         /// key move shards. The live run on `shard` can terminate while a new
         /// run of the same key starts on another shard in that window. That is
         /// reachable after writable-set drift or a placement change. The
@@ -46,14 +44,14 @@ pub(super) enum DeliveryRoute {
         /// **pending**, and the next sweep re-resolves globally and finds
         /// wherever the key went. This terminates. Once the key really is
         /// terminal everywhere, the global winner is terminal and this is
-        /// `false`. The shard-local verdict is then recorded as before.
+        /// `false`, and the shard-local verdict is recorded.
         ///
         /// `false` whenever no global resolution ran: `ExecutionId` targets,
         /// and the single-shard short-circuit (where "another shard" does not
-        /// exist). Both then behave exactly as they did pre-#1146.
+        /// exist). Both then record the shard-local verdict directly.
         expected_live: bool,
         /// May a terminal event assert something about the **whole business
-        /// key** from this resolution (issue #1146)?
+        /// key** from this resolution?
         ///
         /// `false` in the two cases that leave a live run of the key outside the
         /// answer. One is a shard that could not be inspected and **may** hold
@@ -75,7 +73,7 @@ pub(super) enum DeliveryRoute {
         /// the single-shard short-circuit — since neither case can arise.
         may_assert_key_state: bool,
         /// This resolution came from a **cross-shard fan-out**, so a cancel
-        /// that ends a live run must not report from it (issue #1313).
+        /// that ends a live run must not report from it.
         ///
         /// The fan-out reads each shard on its own connection to its own
         /// database. Postgres offers no cross-shard transaction and this engine
@@ -105,7 +103,7 @@ pub(super) enum DeliveryRoute {
     Retry {
         /// Operator-facing explanation for the log line.
         reason: String,
-        /// The shard(s) responsible, structured for metrics (issue #1307).
+        /// The shard(s) responsible, structured for metrics.
         ///
         /// Mirrors [`crate::external_target_location::TargetLocation::Indeterminate`]'s
         /// list when this came from an incomplete fan-out. When it came from
@@ -117,7 +115,7 @@ pub(super) enum DeliveryRoute {
         uninspected: Vec<crate::external_target_location::UninspectedShard>,
     },
     /// A keyed signal already landed on some shard for this business key,
-    /// found while resolving the target's location (issue #1318). No
+    /// found while resolving the target's location. No
     /// delivery attempt runs; the caller records `ExternalSignalDelivered`
     /// directly.
     ///
@@ -129,8 +127,8 @@ pub(super) enum DeliveryRoute {
 
 /// Where the run behind an `ExecutionId` currently lives.
 ///
-/// An id names the shard a run ORIGINATED on. Once a rebalance could move a
-/// run, that stopped being where it lives (issue #964). The `WorkflowId` route
+/// An id names the shard a run ORIGINATED on. A rebalance can move the run,
+/// so that is not always where it lives. The `WorkflowId` route
 /// resolves residence by observation, fanning out across shards. An id gets
 /// the cheaper equivalent: the durable forwarding pointer that the migration
 /// left on the sealed source row. Without it, delivery goes to that seal and
@@ -140,7 +138,7 @@ pub(super) enum DeliveryRoute {
 /// When the id enters on the same database, the pointer is read on the
 /// connection the caller already holds. A second connection from the pool
 /// that lent the first is the self-deadlock that this module documents. An
-/// unresolvable residence degrades to the entry shard, the pre-#964 behaviour.
+/// unresolvable residence degrades to the entry shard.
 async fn execution_id_residence(
     conn: &mut AsyncPgConnection,
     pool: &crate::shard::ShardedDbPool,
@@ -161,7 +159,7 @@ async fn execution_id_residence(
             .await
             .unwrap_or(entry)
     } else {
-        // `_holding`, not the bare hop-walk (issue #1324). A
+        // `_holding`, not the bare hop-walk. A
         // migration's forwarding pointer usually lands in one hop. But the
         // walk still checks out a connection to confirm no further hop
         // follows. A target rebalanced onto the caller's shard puts that
@@ -173,24 +171,22 @@ async fn execution_id_residence(
     }
 }
 
-/// Resolve which database an outbox delivery to `target` must run against
-/// (issue #1146).
+/// Resolve which database an outbox delivery to `target` must run against.
 ///
-/// Shared by the signal and cancel outbox sweeps, which previously each
-/// carried their own copy of this decision.
+/// Shared by the signal and cancel outbox sweeps, so the decision exists once.
 ///
 /// * An [`ExternalTarget::ExecutionId`] is authoritative. The id encodes the
 ///   shard the run started on. [`execution_id_residence`] follows the durable
-///   forwarding pointer that a rebalance leaves there (issue #964).
+///   forwarding pointer that a rebalance leaves there.
 /// * An [`ExternalTarget::WorkflowId`] is resolved by **observation**, not by
 ///   the rendezvous hash that a fresh start would use.
 ///   [`crate::external_target_location::resolve_location_by_workflow_id`]
 ///   fans out across every expected shard and merges the answers. The hash
 ///   predicts where *new* work goes. It is wrong for a workflow pinned by an
-///   explicit [`crate::shard::ShardPlacement`] (issue #697). It is also wrong
-///   for one left behind by a change to `writable_shards`. Both cases once
-///   resolved to a shard the target does not live on. They failed the
-///   request `target_unknown` while the target was running.
+///   explicit [`crate::shard::ShardPlacement`]. It is also wrong for one left
+///   behind by a change to `writable_shards`. A hash route in either case
+///   reaches a shard the target does not live on. It then fails the request
+///   `target_unknown` while the target is running.
 ///
 /// # Connection budget
 ///
@@ -198,11 +194,11 @@ async fn execution_id_residence(
 /// shard pool. It has an open transaction and a `FOR UPDATE` lock on the
 /// outbox row. A pool may have no deadpool `Timeouts`. Then a bare
 /// `pool.get()` from that same pool is an unbounded wait. It can park the
-/// whole timeout checker. That is the hazard `codec_rotation.rs` and
-/// `audit_export.rs` were both fixed for. Three things prevent it:
+/// whole timeout checker. `codec_rotation` and `audit_export` guard against
+/// the same hazard. Three things prevent it:
 ///
 /// * A deployment expecting **one** shard short-circuits here with no fan-out
-///   at all, so the single-shard default is exactly what it was pre-#1146.
+///   at all, so a single-shard deployment pays nothing for the fan-out.
 /// * The caller's own shard is probed on `conn` itself, never re-acquired.
 /// * Every other acquisition is bounded. A shard that fails becomes
 ///   `Indeterminate` (retry), memoized in `uninspectable`. So a backlog pays
@@ -223,8 +219,7 @@ pub(super) async fn resolve_delivery_route(
     uninspectable: &crate::external_target_location::UninspectableShards,
     metrics: &(dyn MetricsRecorder + Send + Sync),
     // `Some` only on the signal path, and only when the caller opted into a
-    // keyed delivery (issue #1318). Cancel always passes `None` — it has no
-    // idempotency-key concept.
+    // keyed delivery. Cancel always passes `None`: it has no idempotency key.
     idempotency_key: Option<&str>,
 ) -> DeliveryRoute {
     let Some(pool) = sharded_pool else {
@@ -236,7 +231,7 @@ pub(super) async fn resolve_delivery_route(
     };
 
     // The CURRENT residence of the caller, read off the connection this
-    // transaction already holds (issue #964). An `ExecutionId` encodes where a
+    // transaction already holds. An `ExecutionId` encodes where a
     // run ORIGINATED. A rebalanced caller would otherwise be compared against
     // the residence of the target below. Two connections to the same database
     // would then be judged "cross-shard". That branch acquires a second
@@ -249,7 +244,7 @@ pub(super) async fn resolve_delivery_route(
         _ => caller_exec_id.shard(),
     };
 
-    // Belt-and-braces (issue #1324). Fail loud here, not with `pool_for`'s
+    // Belt-and-braces. Fail loud here, not with `pool_for`'s
     // silent default-shard fallback below. `conn` came from `caller_shard`'s
     // pool by construction. A missing entry for it means this process does
     // not know the shard `conn` actually serves.
@@ -269,7 +264,7 @@ pub(super) async fn resolve_delivery_route(
             // Authoritative by construction: an id identifies exactly one run,
             // and the residence below is a durable fact, not a prediction. An
             // id names one run, never a business key, so no concurrent start
-            // can invalidate the answer (issue #1313).
+            // can invalidate the answer.
             (
                 execution_id_residence(conn, pool, *id, caller_shard).await,
                 false,
@@ -289,14 +284,13 @@ pub(super) async fn resolve_delivery_route(
             // `NoRunFound` when it is not. A fan-out would add a query on a
             // second connection from the pool that this transaction already
             // holds one from, for no information. Fall through to the pool
-            // comparison below with that single shard. That reproduces the
-            // pre-#1146 route exactly.
+            // comparison below with that single shard.
             if let [only] = expected.as_slice() {
                 // No global resolution ran, so no live-run expectation exists
                 // to compare a shard-local read against. With one shard, the
                 // key has nowhere else to be. One shard also means one
-                // snapshot, so the fan-out race of issue #1313 needs no second
-                // look here.
+                // snapshot, so the fan-out race of `reverify_after_cancel`
+                // needs no second look here.
                 (*only, false, true, false)
             } else {
                 match crate::external_target_location::resolve_location_by_workflow_id_with(
@@ -320,7 +314,7 @@ pub(super) async fn resolve_delivery_route(
                         // A live/terminal run was found, but not every
                         // expected shard could be inspected. A silently
                         // ambiguous SUCCESS, not a stall, since delivery
-                        // still proceeds (issue #1307). The log line lives in
+                        // still proceeds. The log line lives in
                         // `resolve_location_by_workflow_id_with`, next to the
                         // condition it counts. This is the metric twin.
                         if !uninspected.is_empty() {
@@ -329,8 +323,8 @@ pub(super) async fn resolve_delivery_route(
                             );
                         }
                         // The fan-out was complete, and it still saw a
-                        // second live run of this key (issue #1313). This
-                        // cannot catch the race the issue names -- a run
+                        // second live run of this key. This cannot catch the
+                        // fan-out race itself -- a run
                         // that starts mid fan-out is invisible to it by
                         // construction. It is evidence of the race's
                         // precondition: a key pinned to one shard while
@@ -351,7 +345,7 @@ pub(super) async fn resolve_delivery_route(
                             // cannot assert that nothing runs under the key either.
                             found.is_authoritative_for_key(),
                             // A fan-out ran, so a cancel that ends a live run
-                            // reports from a later one instead (issue #1313).
+                            // reports from a later one instead.
                             true,
                         )
                     }
@@ -361,7 +355,7 @@ pub(super) async fn resolve_delivery_route(
                     // The key was already delivered — on this shard or
                     // another one, it does not matter which. No location
                     // resolution is needed at all: the caller must record
-                    // delivery, never attempt a fresh insert (issue #1318).
+                    // delivery, never attempt a fresh insert.
                     crate::external_target_location::TargetLocation::AlreadyDelivered {
                         shard,
                         ..
@@ -408,14 +402,13 @@ pub(super) async fn resolve_delivery_route(
     // That comparison must be `same_underlying_pool`, NOT `std::ptr::eq` on the
     // two `&DbPool`s. `ShardedDbPool` stores the pool of each shard in its own
     // map slot. So pointer equality of the slots is really *shard-id*
-    // equality, and it reports two aliases of one pool as different (issue
-    // #1146). `external_target_location::same_underlying_pool` was extracted
-    // for the same trap.
-    // `caller_shard`, not `caller_exec_id` (issue #1324). The id's encoded
+    // equality, and it reports two aliases of one pool as different.
+    //
+    // `caller_shard`, not `caller_exec_id`. The id's encoded
     // shard names where the run STARTED. A rebalanced caller now lives
     // elsewhere. `caller_shard` above already read the real one off `conn`.
     // Comparing pools by the id instead brings back the held-pool
-    // mislabelling issue #964 fixed one level up.
+    // mislabelling that `caller_shard` exists to prevent.
     match (
         pool.exact_pool_for(target_shard),
         pool.exact_pool_for(caller_shard),
@@ -447,7 +440,7 @@ pub(super) async fn resolve_delivery_route(
 }
 
 /// What to do with a shard-local by-id delivery outcome, once the cross-shard
-/// resolution's view is taken into account (issue #1146).
+/// resolution's view is taken into account.
 ///
 /// A pure function for the same reason as
 /// `worker::classify_cross_shard_continue_as_new` and `classify_successor_slot`.
@@ -496,7 +489,7 @@ pub(super) const fn classify_by_id_outcome(
 }
 
 /// Whether a by-id fan-out's `other_live` observation should be counted as
-/// topology-drift evidence (issue #1313, review finding).
+/// topology-drift evidence.
 ///
 /// Pulled out as a pure predicate, for the same reason as
 /// `classify_by_id_outcome`. The interesting case needs a fan-out that is
@@ -517,7 +510,7 @@ pub(super) const fn should_record_other_live_observed(
 
 /// One pending outbox signal, bundled so [`attempt_signal_delivery`] stays under
 /// clippy's argument-count ceiling — the same shape
-/// [`CancelDeliveryAccumulators`] took for the cancel side (issue #751).
+/// [`CancelDeliveryAccumulators`] takes for the cancel side.
 pub(super) struct SignalDeliveryRequest<'a> {
     pub(super) target: &'a ExternalTarget,
     /// The caller's correlation id, echoed into the terminal event.
@@ -529,11 +522,11 @@ pub(super) struct SignalDeliveryRequest<'a> {
     /// Whether the cross-shard resolution saw a **live** run on the shard this
     /// attempt is running against — see [`DeliveryRoute::CrossShard`].
     pub(super) expected_live: bool,
-    /// The registry that encodes the stored payload (issue #1979).
+    /// The registry that encodes the stored payload.
     pub(super) codecs: &'a crate::payload_codec::PayloadCodecs,
 }
 
-/// Attempt one signal delivery to `target` on `conn` (issue #751).
+/// Attempt one signal delivery to `target` on `conn`.
 ///
 /// Shared by the same-pool and cross-pool branches of
 /// `enforce_external_signals_outbox`, so the `ExecutionId`-vs-`WorkflowId`
@@ -578,7 +571,7 @@ pub(super) async fn attempt_signal_delivery(
                     None
                 }
                 // A codec failure says nothing about the target, so the
-                // request stays pending for the next sweep (issue #2065).
+                // request stays pending for the next sweep.
                 Err(error) if error.is_codec_failure() => {
                     tracing::warn!(
                         %signal_id,
@@ -620,12 +613,12 @@ pub(super) async fn attempt_signal_delivery(
                 }
             }
             // The current run for this business key is already terminal. That
-            // is a genuine, immediate failure, never gated by the grace window
-            // (issue #751 AC4). Unlike a cancel, a terminal target never
-            // already meets the goal of a signal.
+            // is a genuine, immediate failure, never gated by the grace window.
+            // Unlike a cancel, a terminal target never already meets the goal
+            // of a signal.
             //
-            // UNLESS the cross-shard resolution just saw a LIVE run here
-            // (issue #1146). Then the two views disagree. The key moved shards
+            // UNLESS the cross-shard resolution just saw a LIVE run here.
+            // Then the two views disagree. The key moved shards
             // between the two reads, and this shard-local read cannot see where
             // it went. Leave the row pending, so the next sweep re-resolves
             // globally. Do not durably fail a signal whose target is alive
@@ -656,7 +649,7 @@ pub(super) async fn attempt_signal_delivery(
             // Raced to a CONTINUED_AS_NEW successor between resolution and
             // this delivery attempt: leave pending. NEVER convert it to a
             // grace-window failure. The target is alive, just momentarily
-            // unresolvable (issue #751 AC2/AC3). Any other error is likewise
+            // unresolvable. Any other error is likewise
             // left unresolved.
             Ok(crate::signal::ByIdSignalOutcome::RacedToSuccessor) | Err(_) => None,
         },
@@ -664,7 +657,7 @@ pub(super) async fn attempt_signal_delivery(
 }
 
 /// Age of the oldest pending by-id row a sweep left retrying, memoized for the
-/// length of that sweep (issue #1307).
+/// length of that sweep.
 ///
 /// Mirrors [`crate::external_target_location::UninspectableShards`]'s shape:
 /// an `Arc<Mutex<_>>` the per-row transaction closure can update by

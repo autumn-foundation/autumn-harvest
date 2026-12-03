@@ -17,14 +17,14 @@ use jiff::Timestamp;
 use std::time::Duration;
 
 /// Scan for `ExternalAwaitRequested` events without a matching terminal event
-/// and attempt to resolve the awaited target's terminal outcome (issue #757).
+/// and attempt to resolve the awaited target's terminal outcome.
 ///
 /// Observe-only: reads the target's terminal outcome via
 /// [`crate::execution::read_external_await_outcome`] and, when terminal, appends
 /// `ExternalAwaitResolved`/`ExternalAwaitFailed` to the **awaiter's** own history
 /// (inflated) and wakes it. A still-`RUNNING`/`PAUSED` target is left pending
-/// (retried next sweep — this is how "resolves within one poll interval after
-/// the target reaches terminal" is met). A `NotFound` target only becomes a
+/// and retried next sweep. So an await resolves within one poll interval after
+/// its target reaches a terminal state. A `NotFound` target only becomes a
 /// permanent `target_unknown` failure once the grace window has elapsed.
 ///
 /// Per-step outcome: `(processed, skipped_event_id)`.
@@ -59,12 +59,11 @@ pub async fn enforce_external_awaits_outbox(
         let excluded_clone = excluded_event_ids.clone();
 
         // The terminal-event append below can raise a dispatch hint through
-        // `wake_workflow_task` (issue #1429). The scope ties its publish to
-        // this step transaction's commit. This loop claims one outbox row
-        // per iteration. A synchronous per-row publish (`buffered_settled`)
-        // would pay a Redis round trip once per row. It would stall the
-        // sweep when the channel is slow (issue #1429). Hand
-        // hints to the background publisher instead.
+        // `wake_workflow_task`. The scope ties its publish to this step
+        // transaction's commit. This loop claims one outbox row per
+        // iteration. A synchronous per-row publish (`buffered_settled`) would
+        // pay a Redis round trip once per row, and would stall the sweep when
+        // the channel is slow. So hints go to the background publisher.
         let step_res: Result<Option<(bool, Option<i64>)>, HarvestError> = crate::dispatch::buffered_settled_in_background(Box::pin(conn
             .transaction::<Option<(bool, Option<i64>)>, HarvestError, _>(async |conn| {
                 let shards = shards_clone;
@@ -86,9 +85,9 @@ pub async fn enforce_external_awaits_outbox(
                 };
 
                 let caller_exec_id = crate::types::ExecutionId::from_uuid(row.workflow_exec_id);
-                // The CURRENT residence of the caller (issue #964), read off the
-                // held connection. The signal outbox above explains why the
-                // origin encoded in the id is the wrong basis for a pool check.
+                // The CURRENT residence of the caller, read off the held
+                // connection. The pool check below explains why the origin
+                // encoded in the id is the wrong basis.
                 let caller_shard = crate::shard_rebalance::shard_of_held_row(conn, caller_exec_id)
                     .await
                     .unwrap_or_else(|| caller_exec_id.shard());
@@ -119,8 +118,7 @@ pub async fn enforce_external_awaits_outbox(
                             .and_then(|lock| lock.clone())
                     });
 
-                // Issue #964: compare RESIDENCES, not the shards the two ids
-                // encode. After a rebalance, an id names where its run
+                // Compare RESIDENCES, not the shards the two ids encode. After a rebalance, an id names where its run
                 // ORIGINATED. A comparison of origins can call two connections
                 // to one database "cross-pool". It then takes the branch that
                 // acquires a second connection from the pool that drives this
@@ -141,7 +139,7 @@ pub async fn enforce_external_awaits_outbox(
 
                 let same_pool = active_sharded_pool.as_ref().is_none_or(|pool| {
                     // The caller side keeps the default-shard fallback of
-                    // `pool_for`. So a legacy caller with `ShardId::UNENCODED`
+                    // `pool_for`. So a pre-sharding caller with `ShardId::UNENCODED`
                     // resolves to the pool that serves it, not to a spurious
                     // cross-pool verdict. The target side stays exact: an
                     // unknown shard must fail, not silently deliver to the
@@ -158,7 +156,7 @@ pub async fn enforce_external_awaits_outbox(
                 // the awaiter, if any. The reader tells NotYetTerminal from
                 // NotFound directly, so no separate existence probe is needed.
                 // NotFound becomes a permanent `target_unknown` only once the
-                // grace window elapses, as in the cancel outbox (issue #492).
+                // grace window elapses, as in the cancel outbox.
                 let resolve =
                     |result: crate::execution::ExternalAwaitReadResult| -> Option<WorkflowEvent> {
                         use crate::execution::{ExternalAwaitOutcome, ExternalAwaitReadResult};
@@ -182,9 +180,7 @@ pub async fn enforce_external_awaits_outbox(
                                 details,
                                 non_retryable,
                             }),
-                            // Still running/paused → pending (retry next sweep).
                             ExternalAwaitReadResult::NotYetTerminal => None,
-                            // Not found → `target_unknown` only after grace.
                             ExternalAwaitReadResult::NotFound => {
                                 grace_expired.then(|| WorkflowEvent::ExternalAwaitFailed {
                                     await_id,
@@ -203,8 +199,7 @@ pub async fn enforce_external_awaits_outbox(
                 // the whole `enforce_timeouts_once` sweep for this tick. It
                 // would starve completion-triggers/debounce/throttle, which run
                 // after this pass. Like the cancel outbox, log and leave the
-                // row pending, so the sweep continues and retries next tick
-                // (issue #757).
+                // row pending, so the sweep continues and retries next tick.
                 let read_result = if same_pool {
                     match crate::execution::read_external_await_outcome_with_codecs(conn, target, &codecs).await {
                         Ok(r) => r,
@@ -225,11 +220,11 @@ pub async fn enforce_external_awaits_outbox(
                         );
                         return Ok(Some((false, Some(row.id))));
                     };
-                    // Bounded like the cross-shard delivery acquisitions
-                    // above (issue #1323, issue #1146). This read reaches a
-                    // peer pool while still holding a connection from
-                    // another pool in the same process. One timeout checker
-                    // runs per assigned shard. See
+                    // This read reaches a peer pool while it holds a
+                    // connection from another pool in the same process. One
+                    // timeout checker runs per assigned shard. An unbounded
+                    // wait lets two checkers hold each other's only
+                    // connection. See
                     // `external_target_location::peer_acquire_bound`.
                     let mut target_conn = match crate::replication::fenced_get_within(
                         pool,
@@ -267,7 +262,7 @@ pub async fn enforce_external_awaits_outbox(
                 if let Some(terminal_event) = terminal_opt {
                     // Take the awaiter row lock, the SAME serialization point
                     // that the inline path uses. Then re-check history for a
-                    // terminal already recorded for this await_id (issue #757).
+                    // terminal already recorded for this await_id.
                     // The inline re-park path may have resolved it between the
                     // claim-time NOT EXISTS filter and this lock. If present,
                     // skip the duplicate append. The inline path owns the wake
