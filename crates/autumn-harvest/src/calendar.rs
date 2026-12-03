@@ -1292,7 +1292,7 @@ mod tests {
         // (10 weekdays, weekends automatic) rejected at n = 0, while n = 1 on
         // the same anchor and calendar succeeded.
         //
-        // This matters because context.rs freezes the rejection into history:
+        // This matters because `context/` freezes the rejection into history:
         // recovery would need a workflow reset.
         let shutdown: std::collections::BTreeSet<jiff::civil::Date> = [
             "2025-12-22",

@@ -487,7 +487,7 @@ The writer classes, from the inventory of issue #2253:
 
 | Class | Writer | Wake | Evicts |
 |---|---|---|---|
-| Activity result | `worker/finalize.rs`: `finalize_activity_completion_write`, `finalize_activity_failure_write`. `worker/activity_timeout.rs`: `record_schedule_to_close_activity_timeout`. `context.rs`: `run_transactional` | `wake_workflow_task` | No |
+| Activity result | `worker/finalize.rs`: `finalize_activity_completion_write`, `finalize_activity_failure_write`. `worker/activity_timeout.rs`: `record_schedule_to_close_activity_timeout`. `context/activity/transaction.rs`: `run_transactional` | `wake_workflow_task` | No |
 | Activity start | `worker/activity_start.rs`: `append_activity_started_if_pending` | None. Nothing becomes claimable. | No |
 | Child terminal into parent | `worker/child_completion.rs`: `wake_parent_for_child_completion_with_codecs`, `wake_parent_for_child_failure`, `materialize_due_child_timeout_deadlines`. `execution.rs`: `notify_awaited_parent_of_child_terminal` | `wake_workflow_task` | No |
 | Activity and outbox timeouts | `timeout.rs`: `enforce_activity_timeout`, `force_fail_activity`, `enforce_external_task_timeouts`, `wake_parent_for_child_timeout`, `enforce_external_signals_outbox`, `enforce_external_cancels_outbox`, `enforce_external_awaits_outbox` | `wake_workflow_task` | No |

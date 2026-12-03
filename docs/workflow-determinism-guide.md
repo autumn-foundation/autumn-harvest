@@ -279,7 +279,7 @@ The workflow executor re-runs the function body from the top on every suspend/re
 
 #### The Harvest-safe alternative
 
-`ctx.logger()` returns a [`WorkflowLogger`](../crates/autumn-harvest/src/context.rs) that:
+`ctx.logger()` returns a [`WorkflowLogger`](../crates/autumn-harvest/src/context/logger.rs) that:
 - **Suppresses** all output when `ctx.is_replaying()` is `true` — so each log statement fires at most once per execution, regardless of replay depth.
 - **Auto-tags** every event with `workflow_id`, `execution_id`, `workflow_type`, and `replay = false` — so a single `loki | jq 'select(.execution_id == "…")'` returns a clean chronological narrative of the run.
 

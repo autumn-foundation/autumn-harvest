@@ -18,7 +18,7 @@ The execution follows a 4-step cycle:
 
 ## Core Components
 
-### 1. WorkflowContext (`context.rs`)
+### 1. WorkflowContext (`context/`)
 
 Passed to every workflow function. Behavior changes based on mode:
 
@@ -96,7 +96,7 @@ WorkflowCompleted { output }
 WorkflowFailed { error }
 ```
 
-## WorkflowCommand Types (`context.rs`)
+## WorkflowCommand Types (`context/command.rs`)
 
 Commands emitted during live (non-replay) execution:
 
