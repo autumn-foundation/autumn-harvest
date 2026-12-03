@@ -57,7 +57,7 @@ Statements: 2. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE "harvest_completion_deliveries" SET "payload" = $1 WHERE ("harvest_completion_deliveries"....` | `harvest_completion_deliveries`: Index Scan on `idx_harvest_completion_deliveries_exec`<br>`harvest_completion_deliveries`: ModifyTable |
+| 1 | `UPDATE "harvest_completion_deliveries" SET "payload" = $1 WHERE ("harvest_completion_deliveries"....` | `harvest_completion_deliveries`: Index Scan on `harvest_completion_deliveries_unique_target`<br>`harvest_completion_deliveries`: ModifyTable |
 | 2 | `UPDATE "harvest_dead_letters" SET "input" = $1 WHERE (("harvest_dead_letters"."workflow_exec_id" ...` | `harvest_dead_letters`: Index Scan on `idx_harvest_dl_workflow_exec_id`<br>`harvest_dead_letters`: ModifyTable |
 
 ## `db::scrub_cross_shard_child_spec`

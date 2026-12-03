@@ -3187,6 +3187,11 @@ standalone note rather than part of the claim-path attribution table above:
   indexes of `harvest_events` and `harvest_workflow_executions` duplicated
   or never served a query. Dropping them cuts WAL per run by 4.1% and an
   event insert by 7.1%. Throughput does not move.
+* [`docs/performance-redundant-prefix-indexes.md`](performance-redundant-prefix-indexes.md)
+  — a catalog audit of all 75 tables (issue #2795) found four indexes that
+  a longer index on the same table covers. Dropping them cuts the WAL of a
+  payload ref insert by 40.5%, and of a completion delivery insert or
+  outcome update by 23%. No reader gets more expensive.
 * [`docs/performance-retention-pass-statement-cache.md`](performance-retention-pass-statement-cache.md)
   — the retention candidate loop planned five statements per candidate.
   `cached_stmt` keeps them prepared (`pg_stat_statements`, `retention_reclaim_bench`).
