@@ -76,6 +76,10 @@ coverage short, so a drop in that run is noise. The summary of such a run
 shows "Ratchet skipped", and the failed job fails the run. A shard that
 fails every night therefore turns the gate off. Fix that shard first.
 
+The ratchet step also reads the merged LCOV. For each failed module, its log
+lists the missed lines of each file, most missed first. That list names the
+code that needs a test.
+
 A failed scheduled run opens the issue "Coverage nightly: a scheduled run
 failed", or comments on it. The comment names the result of each job.
 
@@ -106,6 +110,14 @@ branch to check the new floors.
 Lower a floor only when code leaves the module, or when a test moves to a
 suite that the nightly does not measure. Edit the baseline by hand and
 state the reason in the PR.
+
+`cargo-llvm-cov` ignores each file named `tests.rs` or `*_tests.rs` by
+default. An inline `#[cfg(test)]` module counts, because it is part of its
+source file. So a split that moves inline tests into a `tests.rs` file
+lowers the line coverage of the module, but no code loses a test. Measure
+the module again after such a split, and set its floor from the new run.
+The `worker.rs` split (#2836) moved 10,348 test lines out of the report.
+Its floor went from 92.02 to 90.07 (#2846).
 
 ### Add or remove a critical module
 
