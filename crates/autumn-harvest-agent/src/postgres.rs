@@ -762,6 +762,8 @@ fn approval_wait(timer_id: &str) -> Option<&str> {
 ///
 /// It sums the ledger rows of every run whose search attribute [`MESH_ATTR`]
 /// names the mesh, child runs included. It reads each physical database once.
+/// Each read touches only the runs that can hold a row in the window (issue
+/// #2841).
 /// The Postgres form of `sqlite::LedgerSpend`.
 #[derive(Debug, Clone)]
 pub struct LedgerSpend {
@@ -776,13 +778,10 @@ impl LedgerSpend {
     }
 
     async fn read(&self, mesh: &str, since: Timestamp) -> HarvestResult<Spend> {
-        let attrs = serde_json::json!({ MESH_ATTR: mesh });
         let mut spend = Spend::default();
         for shard in self.pg.group_shards() {
             let mut conn = self.pg.conn(shard).await?;
-            let total =
-                autumn_harvest::llm_ledger::spend_for_search_attrs(&mut conn, &attrs, since)
-                    .await?;
+            let total = autumn_harvest::llm_ledger::spend_for_mesh(&mut conn, mesh, since).await?;
             spend = Spend {
                 tokens: spend.tokens.saturating_add(total.tokens),
                 cost_usd_micros: spend.cost_usd_micros.saturating_add(total.cost_usd_micros),

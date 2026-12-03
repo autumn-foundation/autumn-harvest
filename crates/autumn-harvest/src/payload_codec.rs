@@ -572,6 +572,19 @@ fn payload_or_a_descendant_is_a_codec_envelope(payload: &Value) -> bool {
     }
 }
 
+/// Whether JSON `text` holds [`CODEC_ENVELOPE_KEY`] as a quoted string.
+///
+/// [`PayloadCodecs::encode_event_json`] uses this as a conservative test for
+/// an envelope shape. A `false` result proves that no object in `text` has
+/// the key.
+fn text_names_the_envelope_key(text: &[u8]) -> bool {
+    static QUOTED_KEY: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| {
+            memchr::memmem::Finder::new(format!("\"{CODEC_ENVELOPE_KEY}\"").as_bytes()).into_owned()
+        });
+    QUOTED_KEY.find(text).is_some()
+}
+
 /// Wrap `value` in an identity envelope when it, or anything nested in it,
 /// is shaped like a codec envelope (issue #1979). Returns `None` otherwise.
 ///
@@ -1404,6 +1417,50 @@ impl PayloadCodecs {
     /// fails. An error drops the event.
     pub fn encode_event_owned(&self, event: crate::event::WorkflowEvent) -> HarvestResult<Value> {
         Ok(self.encode_event_moving_payloads(event)?.0)
+    }
+
+    /// The JSON text of [`Self::encode_event`], from a borrowed event (issue
+    /// #2804).
+    ///
+    /// The append path binds this text as `jsonb`. The event stays with the
+    /// caller, so a `Value` result must copy each payload tree. Text needs
+    /// no copy.
+    ///
+    /// The fast path writes `event` straight to text. It runs only when the
+    /// encode cannot change the event: the active codec is the identity
+    /// codec, and no node is shaped like an envelope.
+    ///
+    /// The text proves the second condition. Each envelope shape needs an
+    /// object key equal to [`CODEC_ENVELOPE_KEY`]. The serializer writes
+    /// that key verbatim, because it holds no character that JSON escapes.
+    /// So text without the quoted key holds no envelope shape at any depth.
+    /// A string value that holds the key is a false alarm, and it only
+    /// costs the slow path.
+    ///
+    /// The slow path writes the text of [`Self::encode_event`]. Both paths
+    /// give the same JSON value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarvestError`] if event serialization or codec encoding
+    /// fails.
+    pub fn encode_event_json(&self, event: &crate::event::WorkflowEvent) -> HarvestResult<Vec<u8>> {
+        Ok(self.encode_event_json_tracked(event)?.0)
+    }
+
+    /// [`Self::encode_event_json`], plus `true` when the slow path ran.
+    fn encode_event_json_tracked(
+        &self,
+        event: &crate::event::WorkflowEvent,
+    ) -> HarvestResult<(Vec<u8>, bool)> {
+        if self.active_codec().1.codec_id() == "identity" {
+            let text = serde_json::to_vec(event)?;
+            if !text_names_the_envelope_key(&text) {
+                return Ok((text, false));
+            }
+        }
+        let value = self.encode_event(event)?;
+        Ok((serde_json::to_vec(&value)?, true))
     }
 
     /// [`Self::encode_event_owned`], plus `true` when the slow path ran.
@@ -4765,6 +4822,123 @@ mod tests {
             .encode_event_owned(event.clone())
             .expect("owned encode");
         assert_eq!(moved, expected, "{}", event.type_name());
+        assert_eq!(
+            json_encode(codecs, event),
+            reparsed(&expected),
+            "{}",
+            event.type_name()
+        );
+    }
+
+    /// The value of the text that [`PayloadCodecs::encode_event_json`] writes.
+    fn json_encode(codecs: &PayloadCodecs, event: &crate::event::WorkflowEvent) -> Value {
+        let text = codecs.encode_event_json(event).expect("text encode");
+        serde_json::from_slice(&text).expect("the text is JSON")
+    }
+
+    /// `value` written as text and parsed again, as the `jsonb` bind does.
+    ///
+    /// The parser of `serde_json` can round the last bit of a float. So a
+    /// test compares two parsed texts, never a parsed text with a `Value`.
+    /// Both texts write each float with the same shortest digits.
+    fn reparsed(value: &Value) -> Value {
+        serde_json::from_slice(&serde_json::to_vec(value).expect("write")).expect("parse")
+    }
+
+    /// The text encode writes a float with the digits of the `Value` encode.
+    #[test]
+    fn the_text_encode_writes_each_float_like_the_value_encode() {
+        let codecs = PayloadCodecs::default();
+        let event = started(json!({"f": 8.751_974_992_468_053e38, "g": 0.1}));
+        let text = codecs.encode_event_json(&event).expect("text encode");
+        let value =
+            serde_json::to_vec(&codecs.encode_event(&event).expect("encode")).expect("write");
+        let text = String::from_utf8(text).expect("UTF-8");
+        let value = String::from_utf8(value).expect("UTF-8");
+        assert!(text.contains("8.751974992468053e+38"), "{text}");
+        assert!(value.contains("8.751974992468053e+38"), "{value}");
+        assert!(text.contains("0.1"), "{text}");
+    }
+
+    // ── encode to text without a copy (issue #2804) ──────────────────────
+
+    /// The serializer writes the envelope key without an escape. The text
+    /// check in `text_names_the_envelope_key` depends on this.
+    #[test]
+    fn the_envelope_key_serializes_verbatim() {
+        let quoted = serde_json::to_string(CODEC_ENVELOPE_KEY).expect("serialize");
+        assert_eq!(quoted, format!("\"{CODEC_ENVELOPE_KEY}\""));
+    }
+
+    /// The identity codec writes plain events on the fast path, and the text
+    /// holds the same value as the `Value` encode.
+    #[test]
+    fn identity_text_encode_takes_the_fast_path() {
+        let codecs = PayloadCodecs::default();
+        let mut events = every_payload_bearing_event_with_trees();
+        events.push(crate::event::WorkflowEvent::WorkflowCancelled { reason: "r".into() });
+        for event in &events {
+            let (text, slow) = codecs.encode_event_json_tracked(event).expect("encode");
+            assert!(!slow, "{} took the slow path", event.type_name());
+            let value: Value = serde_json::from_slice(&text).expect("JSON");
+            assert_eq!(
+                value,
+                codecs.encode_event(event).unwrap(),
+                "{}",
+                event.type_name()
+            );
+        }
+    }
+
+    /// An envelope shape at any depth sends the text encode to the slow path,
+    /// which escapes it as the `Value` encode does.
+    #[test]
+    fn an_envelope_shape_sends_the_text_encode_to_the_slow_path() {
+        let codecs = PayloadCodecs::default();
+        for event in &edge_case_events()[3..5] {
+            let (text, slow) = codecs.encode_event_json_tracked(event).expect("encode");
+            assert!(slow, "{} took the fast path", event.type_name());
+            let value: Value = serde_json::from_slice(&text).expect("JSON");
+            assert_eq!(value, codecs.encode_event(event).unwrap());
+            assert!(
+                value.to_string().contains("\"codec_id\":\"identity\""),
+                "the shape is escaped: {value}"
+            );
+        }
+    }
+
+    /// The key inside a string is a false alarm. It costs the slow path, and
+    /// the stored value does not change.
+    #[test]
+    fn the_envelope_key_in_a_string_is_stored_unchanged() {
+        let codecs = PayloadCodecs::default();
+        let event = started(json!({"note": CODEC_ENVELOPE_KEY}));
+        let (text, slow) = codecs.encode_event_json_tracked(&event).expect("encode");
+        assert!(slow, "the scan sees the key");
+        let value: Value = serde_json::from_slice(&text).expect("JSON");
+        assert_eq!(value, serde_json::to_value(&event).unwrap());
+    }
+
+    /// A codec that is not the identity codec always takes the slow path.
+    #[test]
+    fn a_real_codec_sends_the_text_encode_to_the_slow_path() {
+        for codecs in identity_xor_and_keyed_codecs().into_iter().skip(1) {
+            let event = started(json!({"secret": "value"}));
+            let (text, slow) = codecs.encode_event_json_tracked(&event).expect("encode");
+            assert!(slow);
+            let value: Value = serde_json::from_slice(&text).expect("JSON");
+            assert!(is_codec_envelope(&value["data"]["input"]), "{value}");
+            assert_eq!(value, codecs.encode_event(&event).unwrap());
+        }
+    }
+
+    /// A codec failure fails the text encode, as it fails the `Value` encode.
+    #[test]
+    fn the_text_encode_reports_a_codec_failure() {
+        let err = broken_codecs()
+            .encode_event_json(&started(json!({"secret": 1})))
+            .expect_err("the codec fails");
+        assert!(err.is_codec_failure(), "{err:?}");
     }
 
     fn identity_xor_and_keyed_codecs() -> Vec<PayloadCodecs> {

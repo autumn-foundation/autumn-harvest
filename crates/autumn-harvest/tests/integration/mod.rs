@@ -260,6 +260,8 @@ mod macros_dag;
 mod macros_query_handlers;
 mod macros_webhook;
 mod macros_workflow;
+#[cfg(feature = "db")]
+mod mesh_spend_window_perf;
 mod metrics_coverage;
 mod metrics_integration;
 mod metrics_rs_adapter;

@@ -19,7 +19,7 @@ use jiff_diesel::ToDiesel;
 
 use crate::error::HarvestResult;
 use crate::event::WorkflowEvent;
-use crate::models::NewHarvestEvent;
+use crate::models::{EventInsertRow, EventJson, NewHarvestEvent};
 use crate::schema::{harvest_events, harvest_execution_summaries, harvest_workflow_executions};
 use crate::types::ExecutionId;
 
@@ -142,19 +142,49 @@ pub fn events_to_insert_rows_from_with_codecs<'a>(
         .iter()
         .enumerate()
         .map(|(i, event)| {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let i_i32 = i as i32;
-            let event_id = start_id.checked_add(i_i32).ok_or_else(|| {
-                crate::error::HarvestError::Database("Event ID overflow".to_string())
-            })?;
             Ok(NewHarvestEvent {
                 workflow_exec_id: exec_id.as_uuid(),
-                event_id,
+                event_id: event_id_at(start_id, i)?,
                 event_type: event.type_name(),
                 event_data: codecs.encode_event(event)?,
             })
         })
         .collect()
+}
+
+/// [`events_to_insert_rows_from_with_codecs`] for the append path, with each
+/// `event_data` as JSON text (issue #2804).
+///
+/// [`crate::payload_codec::PayloadCodecs::encode_event_json`] writes the
+/// text. On the common path it copies no payload tree. A caller that must
+/// edit `event_data` uses the `Value` rows instead.
+fn event_rows_from<'a>(
+    exec_id: ExecutionId,
+    events: &'a [WorkflowEvent],
+    start_id: i32,
+    codecs: &crate::payload_codec::PayloadCodecs,
+) -> HarvestResult<Vec<EventInsertRow<'a>>> {
+    events
+        .iter()
+        .enumerate()
+        .map(|(i, event)| {
+            Ok(EventInsertRow {
+                workflow_exec_id: exec_id.as_uuid(),
+                event_id: event_id_at(start_id, i)?,
+                event_type: event.type_name(),
+                event_data: EventJson::Text(codecs.encode_event_json(event)?),
+            })
+        })
+        .collect()
+}
+
+/// The event id of the event at `offset` in an append that starts at
+/// `start_id`.
+fn event_id_at(start_id: i32, offset: usize) -> HarvestResult<i32> {
+    i32::try_from(offset)
+        .ok()
+        .and_then(|offset| start_id.checked_add(offset))
+        .ok_or_else(|| crate::error::HarvestError::Database("Event ID overflow".to_string()))
 }
 
 /// Append events to a workflow's history in a single INSERT.
@@ -200,7 +230,7 @@ pub async fn append_events_with_codecs(
         return Ok(0);
     }
 
-    let rows = events_to_insert_rows_from_with_codecs(exec_id, events, start_id, codecs)?;
+    let rows = event_rows_from(exec_id, events, start_id, codecs)?;
     let (inserted, stamp) = insert_event_rows(conn, exec_id, &rows).await?;
 
     if let Some(last_event) = events.last() {
@@ -227,7 +257,7 @@ pub async fn append_events_with_codecs(
 async fn insert_event_rows(
     conn: &mut AsyncPgConnection,
     exec_id: ExecutionId,
-    rows: &[NewHarvestEvent<'_>],
+    rows: &[EventInsertRow<'_>],
 ) -> HarvestResult<(usize, Option<crate::notify::Stamp>)> {
     // Decide before the fence opens a transaction (issue #2125). Inside it, an
     // autocommit write would ask for a stamp. A failed stamp would then fail a
@@ -279,7 +309,7 @@ async fn insert_event_rows(
 /// stage of its note then sends no probe (issue #2125).
 async fn insert_events(
     conn: &mut AsyncPgConnection,
-    rows: &[NewHarvestEvent<'_>],
+    rows: &[EventInsertRow<'_>],
     stamped: bool,
 ) -> HarvestResult<(usize, Option<crate::notify::Stamp>)> {
     let _phase = crate::worker::PersistPhaseTimer::start(crate::telemetry::PersistPhase::Events);
@@ -346,12 +376,7 @@ pub(crate) async fn append_decision_boundary(
     if running_cap.is_some_and(|cap| after >= cap) {
         return Ok(false);
     }
-    let rows = events_to_insert_rows_from_with_codecs(
-        exec_id,
-        std::slice::from_ref(boundary),
-        next_id,
-        codecs,
-    )?;
+    let rows = event_rows_from(exec_id, std::slice::from_ref(boundary), next_id, codecs)?;
     let (_, stamp) = insert_event_rows(conn, exec_id, &rows).await?;
     crate::notify::notify_trailing_events_appended(
         conn,
@@ -438,6 +463,7 @@ pub async fn append_events_offloaded_with_codecs(
         all_refs.extend(refs);
     }
     crate::decision_owner::end_upload_allowance(conn).await?;
+    let rows: Vec<EventInsertRow<'_>> = rows.into_iter().map(EventInsertRow::from).collect();
 
     // The event INSERT and the ref INSERT share one transaction. A failed ref
     // INSERT then cannot leave events with offload envelopes but no matching
@@ -527,6 +553,7 @@ pub(crate) async fn append_events_offloaded_with_codecs_and_patch(
         crate::decision_owner::end_upload_allowance(conn).await?;
     }
     patch(&mut rows);
+    let rows: Vec<EventInsertRow<'_>> = rows.into_iter().map(EventInsertRow::from).collect();
 
     // One transaction for the fence, the events and the refs, for the reasons
     // `append_events_offloaded_with_codecs` gives. Decide on the stamp before
@@ -751,23 +778,23 @@ pub async fn append_new_execution_started_events_batch(
     for (start, end) in compute_event_chunk_bounds(events) {
         let chunk_shards = distinct_shards(&events[start..end]);
 
-        let mut rows: Vec<NewHarvestEvent<'_>> = events[start..end]
-            .iter()
-            .map(|(exec_id, event)| {
-                Ok(NewHarvestEvent {
-                    workflow_exec_id: exec_id.as_uuid(),
-                    event_id: 0,
-                    event_type: event.type_name(),
-                    event_data: codecs.encode_event(event)?,
-                })
-            })
-            .collect::<Result<_, crate::error::HarvestError>>()?;
-
         // Offload runs before the fenced transaction below, exactly like
         // `append_events_offloaded_with_codecs` (encode-then-offload,
-        // ADR-0003).
+        // ADR-0003). The offloader edits a `Value`. Without it, each row
+        // takes the JSON text form (issue #2804).
         let mut ref_rows: Vec<NewHarvestPayloadRef> = Vec::new();
-        if let Some(offloader) = offloader {
+        let rows: Vec<EventInsertRow<'_>> = if let Some(offloader) = offloader {
+            let mut rows: Vec<NewHarvestEvent<'_>> = events[start..end]
+                .iter()
+                .map(|(exec_id, event)| {
+                    Ok(NewHarvestEvent {
+                        workflow_exec_id: exec_id.as_uuid(),
+                        event_id: 0,
+                        event_type: event.type_name(),
+                        event_data: codecs.encode_event(event)?,
+                    })
+                })
+                .collect::<Result<_, crate::error::HarvestError>>()?;
             for row in &mut rows {
                 let refs = offloader.offload_event_value(&mut row.event_data).await?;
                 ref_rows.extend(refs.into_iter().map(|r| NewHarvestPayloadRef {
@@ -777,7 +804,20 @@ pub async fn append_new_execution_started_events_batch(
                     byte_len: i64::try_from(r.byte_len).unwrap_or(i64::MAX),
                 }));
             }
-        }
+            rows.into_iter().map(EventInsertRow::from).collect()
+        } else {
+            events[start..end]
+                .iter()
+                .map(|(exec_id, event)| {
+                    Ok(EventInsertRow {
+                        workflow_exec_id: exec_id.as_uuid(),
+                        event_id: 0,
+                        event_type: event.type_name(),
+                        event_data: EventJson::Text(codecs.encode_event_json(event)?),
+                    })
+                })
+                .collect::<HarvestResult<_>>()?
+        };
 
         Box::pin(
             conn.transaction::<(), crate::error::HarvestError, _>(async |conn| {
@@ -3390,6 +3430,48 @@ mod tests {
         assert_eq!(rows[1].event_type, "ActivityScheduled");
     }
 
+    /// An event id counts up from `start_id`, and an overflow is an error.
+    #[test]
+    fn event_id_at_counts_from_the_start_and_refuses_an_overflow() {
+        assert_eq!(event_id_at(5, 0).unwrap(), 5);
+        assert_eq!(event_id_at(5, 3).unwrap(), 8);
+        assert_eq!(event_id_at(i32::MAX, 0).unwrap(), i32::MAX);
+        assert!(event_id_at(i32::MAX, 1).is_err());
+        assert!(event_id_at(0, usize::MAX).is_err());
+    }
+
+    /// The text rows carry the ids and types of the `Value` rows, and their
+    /// text holds the same JSON (issue #2804).
+    #[test]
+    fn text_rows_match_the_value_rows() {
+        let exec_id = ExecutionId::new();
+        let events = vec![
+            WorkflowEvent::WorkflowStarted {
+                input: serde_json::json!({"a": [1, 2, {"b": null}]}),
+                timestamp: jiff::Timestamp::UNIX_EPOCH,
+                last_completion_result: None,
+                last_error: None,
+                scheduled_time: None,
+            },
+            WorkflowEvent::WorkflowCompleted {
+                output: serde_json::json!("done"),
+            },
+        ];
+        let values = events_to_insert_rows_from(exec_id, &events, 7).unwrap();
+        let texts = event_rows_from(exec_id, &events, 7, &DEFAULT_PAYLOAD_CODECS).unwrap();
+        assert_eq!(values.len(), texts.len());
+        for (value, text) in values.iter().zip(&texts) {
+            assert_eq!(text.workflow_exec_id, value.workflow_exec_id);
+            assert_eq!(text.event_id, value.event_id);
+            assert_eq!(text.event_type, value.event_type);
+            let EventJson::Text(bytes) = &text.event_data else {
+                panic!("the append path binds text");
+            };
+            let parsed: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(parsed, value.event_data);
+        }
+    }
+
     /// Pins [`NEW_HARVEST_EVENT_COLUMNS`], and therefore
     /// [`ROWS_PER_EVENT_INSERT_CHUNK`], to `NewHarvestEvent`'s real field
     /// count, by exhaustive destructure (issue #1589, mirrors
@@ -3412,6 +3494,19 @@ mod tests {
             event_type: _,
             event_data: _,
         } = sample;
+        // The append path inserts `EventInsertRow` (issue #2804). It must
+        // bind the same columns, so the chunk bound holds for it too.
+        let EventInsertRow {
+            workflow_exec_id: _,
+            event_id: _,
+            event_type: _,
+            event_data: _,
+        } = EventInsertRow::from(NewHarvestEvent {
+            workflow_exec_id: uuid::Uuid::nil(),
+            event_id: 0,
+            event_type: "WorkflowStarted",
+            event_data: serde_json::Value::Null,
+        });
         const {
             assert!(NEW_HARVEST_EVENT_COLUMNS == 4);
             assert!(

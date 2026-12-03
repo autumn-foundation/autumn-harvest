@@ -254,7 +254,13 @@ VALUES
      NOW() - INTERVAL '2 hours', NULL, 'other', NULL, NULL),
     -- A run with no ledger rows.
     ('10000000-0000-4000-8000-00000000000a', 'edge_agent', 'e10', 0, 'RUNNING', '{}',
-     NOW() - INTERVAL '1 hour', NULL, 'edge', NULL, NULL);
+     NOW() - INTERVAL '1 hour', NULL, 'edge', NULL, NULL),
+    -- Its worker clock trails the database by 40 minutes. The run ends 30
+    -- minutes before the window start by the worker clock. Its last row is
+    -- recorded 10 minutes after the window start by the database clock.
+    ('10000000-0000-4000-8000-00000000000b', 'edge_agent', 'e11', 0, 'COMPLETED', '{}',
+     NOW() - INTERVAL '2 days', NOW() - INTERVAL '1 day' - INTERVAL '30 minutes',
+     'edge', NULL, NULL);
 
 INSERT INTO harvest_shard_migrations (execution_id, source_shard, target_shard, phase)
 VALUES ('10000000-0000-4000-8000-000000000006', 0, 1, 'COMMITTED'),
@@ -286,11 +292,15 @@ VALUES
     ('10000000-0000-4000-8000-000000000006', 1, 0, 'a', 'm', 13, 13, 13, 1, NOW() - INTERVAL '1 hour'),
     ('10000000-0000-4000-8000-000000000007', 1, 0, 'a', 'm', 17, 17, 17, 1, NOW() - INTERVAL '1 hour'),
     ('10000000-0000-4000-8000-000000000008', 1, 0, 'a', 'm', 19, 19, 19, 1, NOW() - INTERVAL '1 hour'),
-    ('10000000-0000-4000-8000-000000000009', 1, 0, 'a', 'm', 23, 23, 23, 1, NOW() - INTERVAL '1 hour');
+    ('10000000-0000-4000-8000-000000000009', 1, 0, 'a', 'm', 23, 23, 23, 1, NOW() - INTERVAL '1 hour'),
+    -- e11: one row before the window, and its last row inside it.
+    ('10000000-0000-4000-8000-00000000000b', 1, 0, 'a', 'm', 41, 41, 41, 1, NOW() - INTERVAL '1 day 1 hour'),
+    ('10000000-0000-4000-8000-00000000000b', 2, 0, 'a', 'm', 37, 37, 37, 1,
+     NOW() - INTERVAL '1 day' + INTERVAL '10 minutes');
 ";
 
 /// Each run of the edge fixture, as a reading run.
-const EDGE_RUNS: [&str; 10] = [
+const EDGE_RUNS: [&str; 11] = [
     "10000000-0000-4000-8000-000000000001",
     "10000000-0000-4000-8000-000000000002",
     "10000000-0000-4000-8000-000000000003",
@@ -301,6 +311,7 @@ const EDGE_RUNS: [&str; 10] = [
     "10000000-0000-4000-8000-000000000008",
     "10000000-0000-4000-8000-000000000009",
     "10000000-0000-4000-8000-00000000000a",
+    "10000000-0000-4000-8000-00000000000b",
 ];
 
 #[tokio::test]
@@ -324,17 +335,19 @@ async fn llm_spend_covering_index_does_not_change_the_spend() {
     assert_eq!(without, with, "the index must not change any spend");
 
     // Pin the edge semantics, so a vacuous pass is impossible. The reading
-    // run sums e1 rows 3 to 5, e2 row 2, e4 and e6.
+    // run sums e1 rows 3 to 5, e2 row 2, e4, e6 and e11 row 2. e11 counts
+    // although its recorded end is before the window start: `completed_at`
+    // takes the worker clock, and `recorded_at` takes the database clock.
     let edge = with
         .iter()
         .find(|(id, with_tenant, _)| id == EDGE_RUNS[0] && *with_tenant)
         .map(|(_, _, spend)| *spend)
         .expect("the reading run");
     let e1_window = 200 + 2000 + 4000 + 2_000_000_000_000_i64;
-    assert_eq!(edge.tenant_tokens, e1_window + 60 + 28 + 26);
+    assert_eq!(edge.tenant_tokens, e1_window + 60 + 28 + 26 + 74);
     assert_eq!(
         edge.tenant_cost_usd_micros,
-        100 + 1000 + 1_000_000_000_000_000_i64 + 30 + 13
+        100 + 1000 + 1_000_000_000_000_000_i64 + 30 + 13 + 37
     );
     assert_eq!(edge.run_tokens, 2 + 20 + e1_window);
     let no_key = with
