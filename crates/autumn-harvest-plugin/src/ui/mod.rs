@@ -34,7 +34,11 @@ mod workflow_list_render;
 
 use crate::api::KNOWN_WORKFLOW_STATES;
 
+#[cfg(feature = "sqlite")]
+pub(crate) use common::{format_timestamp, json_card, kv, short_id, state_badge, url_encode};
 pub use router::harvest_ui_router;
+#[cfg(feature = "sqlite")]
+pub(crate) use style::STYLE;
 
 const DEFAULT_PAGE_SIZE: i64 = 25;
 
