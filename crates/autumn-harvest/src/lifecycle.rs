@@ -190,7 +190,7 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Running),
         Failed,
-        "timeout.rs",
+        "timeout/history_ceiling.rs",
         "enforce_workflow_history_ceiling_with_codecs",
     ),
     t(
@@ -258,13 +258,13 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Running),
         TimedOut,
-        "timeout.rs",
+        "timeout/execution_timeout.rs",
         "update_workflow_execution_timed_out",
     ),
     t(
         Some(Paused),
         TimedOut,
-        "timeout.rs",
+        "timeout/execution_timeout.rs",
         "update_workflow_execution_timed_out",
     ),
     t(

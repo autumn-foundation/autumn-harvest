@@ -2276,7 +2276,7 @@ mod tests {
     /// trigger evaluation.
     #[test]
     fn timeout_enforcement_never_takes_the_exclusive_queue_lock() {
-        let src = include_str!("timeout.rs");
+        let src = crate::module_source("timeout");
         assert!(
             !src.contains("queue_pause::lock_queue_for_pause("),
             "a timeout enforcement path is taking the EXCLUSIVE queue lock; that \

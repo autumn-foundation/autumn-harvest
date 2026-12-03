@@ -59,7 +59,7 @@ for each critical module:
 - `crates/autumn-harvest/src/poison_pill.rs`
 - `crates/autumn-harvest/src/queue.rs`
 - `crates/autumn-harvest/src/scheduler.rs`
-- `crates/autumn-harvest/src/timeout.rs`
+- `crates/autumn-harvest/src/timeout/`
 - `crates/autumn-harvest/src/worker/`
 
 A name that ends in `/` is a directory module. Its row sums the counts of
