@@ -59,7 +59,7 @@ for each critical module:
 - `crates/autumn-harvest/src/poison_pill.rs`
 - `crates/autumn-harvest/src/queue.rs`
 - `crates/autumn-harvest/src/scheduler.rs`
-- `crates/autumn-harvest/src/timeout.rs`
+- `crates/autumn-harvest/src/timeout/`
 - `crates/autumn-harvest/src/worker/`
 
 A name that ends in `/` is a directory module. Its row sums the counts of
@@ -118,6 +118,8 @@ lowers the line coverage of the module, but no code loses a test. Measure
 the module again after such a split, and set its floor from the new run.
 The `worker.rs` split (#2836) moved 10,348 test lines out of the report.
 Its floor went from 92.02 to 90.07 (#2846).
+The `timeout.rs` split (#2860) moved 1,868 test lines out. Its line floor
+went from 93.15 to 91.79. Its branch floor passed and stays.
 
 ### Add or remove a critical module
 

@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/timeout/execution_timeout.rs`. See `docs/ledger/README.md`.
+
+["commit_workflow_execution_timeout"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_task_queue", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/timeout.md"
+
+["enforce_workflow_execution_timeouts"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/timeout.md"
+
+["update_workflow_execution_timed_out"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/timeout.md"

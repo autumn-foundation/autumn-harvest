@@ -1062,9 +1062,13 @@ fn record_scanner_registered_has_a_noop_default() {
 fn every_spawned_loop_registers_ticks_and_deregisters() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     // Which file owns which scanner's loop. `sla` and `external_outbox` are
-    // ticked by the timeout loop that drives them, so they live in timeout.rs.
+    // ticked by the timeout loop that drives them, so they live in
+    // timeout/checker.rs.
     let owners = [
-        ("timeout.rs", &["Timeout", "Sla", "ExternalOutbox"][..]),
+        (
+            "timeout/checker.rs",
+            &["Timeout", "Sla", "ExternalOutbox"][..],
+        ),
         ("poison_pill.rs", &["PoisonPill"][..]),
         ("retention.rs", &["Retention"][..]),
         ("scheduler.rs", &["Schedule"][..]),
@@ -1114,12 +1118,14 @@ fn every_spawned_loop_registers_ticks_and_deregisters() {
 
     // The pure enforcement primitive must stay decoupled. It is `pub` and
     // driven by ~40 tests and by embedders. A tick there fabricates a scanner
-    // the process is not running, which then ages into `Wedged`.
-    let timeout_src = std::fs::read_to_string(src.join("timeout.rs")).expect("timeout.rs");
+    // the process is not running, which then ages into `Wedged`. The scan
+    // runs to the end of `timeout/pass.rs`, which holds the primitive and the
+    // pass that it drives.
+    let timeout_src =
+        std::fs::read_to_string(src.join("timeout/pass.rs")).expect("timeout/pass.rs");
     let enforce = timeout_src
         .split("pub async fn enforce_timeouts_once")
         .nth(1)
-        .and_then(|rest| rest.split("\npub ").next())
         .expect("enforce_timeouts_once must exist");
     assert!(
         !enforce.contains("record_scanner_tick("),

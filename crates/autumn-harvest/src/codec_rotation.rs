@@ -3741,9 +3741,10 @@ mod tests {
         // delegation between them is the thing every other file must not do.
         let worker = crate::worker_source();
         let context = crate::module_source("context");
+        let timeout = crate::module_source("timeout");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
-            ("timeout.rs", include_str!("timeout.rs")),
+            ("timeout/", timeout.as_str()),
             ("execution.rs", include_str!("execution.rs")),
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
@@ -3834,9 +3835,10 @@ mod tests {
 
         let worker = crate::worker_source();
         let context = crate::module_source("context");
+        let timeout = crate::module_source("timeout");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
-            ("timeout.rs", include_str!("timeout.rs")),
+            ("timeout/", timeout.as_str()),
             ("execution.rs", include_str!("execution.rs")),
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
@@ -4018,9 +4020,10 @@ mod tests {
         // count here could only go down.
         const KNOWN_PLAIN_WRITES: &[(&str, &str, usize)] = &[];
         let worker = crate::worker_source();
+        let timeout = crate::module_source("timeout");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
-            ("timeout.rs", include_str!("timeout.rs")),
+            ("timeout/", timeout.as_str()),
             ("execution.rs", include_str!("execution.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
             ("batch.rs", include_str!("batch.rs")),

@@ -49,7 +49,7 @@ const CRITICAL: &[&str] = &[
     "crates/autumn-harvest/src/poison_pill.rs",
     "crates/autumn-harvest/src/queue.rs",
     "crates/autumn-harvest/src/scheduler.rs",
-    "crates/autumn-harvest/src/timeout.rs",
+    "crates/autumn-harvest/src/timeout/",
     "crates/autumn-harvest/src/worker/",
 ];
 
