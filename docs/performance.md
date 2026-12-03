@@ -2970,6 +2970,11 @@ standalone note rather than part of the claim-path attribution table above:
   — `PayloadCodecs::encode_event_owned` moves each payload tree into the
   stored value, and `encode_event` clones instead of a serde copy (issue
   #2499). `payload_codec_profile` drops 19.4% of its instructions.
+* [`docs/performance-event-row-encode-text.md`](performance-event-row-encode-text.md)
+  — the append path binds each row as encoded JSON text from
+  `PayloadCodecs::encode_event_json`, so it no longer clones the event
+  (issue #2804). The row encode drops 61.0% of its instructions and 92.6%
+  of its allocation blocks in `event_row_encode_profile`.
 * [`docs/performance-parent-close-cascade-unfinished-handlers.md`](performance-parent-close-cascade-unfinished-handlers.md)
   — the per-child `harvest_events` N+1 in
   `check_and_report_unfinished_handlers`'s parent-close-cascade callers,

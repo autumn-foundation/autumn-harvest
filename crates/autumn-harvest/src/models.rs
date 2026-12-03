@@ -608,6 +608,68 @@ pub struct NewHarvestEvent<'a> {
     pub event_data: serde_json::Value,
 }
 
+/// The `event_data` of one appended event, in the form the encoder gave.
+///
+/// The append path writes most events straight to JSON text (issue #2804).
+/// The text needs no copy of a payload tree. An offloaded or patched row
+/// still edits a `Value`, so that form stays too. Both bind as `jsonb`.
+#[derive(Debug, diesel::expression::AsExpression)]
+#[diesel(sql_type = diesel::sql_types::Jsonb)]
+pub(crate) enum EventJson {
+    /// Encoded JSON text, from `PayloadCodecs::encode_event_json`.
+    Text(Vec<u8>),
+    /// An encoded JSON value.
+    Value(serde_json::Value),
+}
+
+impl diesel::serialize::ToSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for EventJson {
+    fn to_sql<'b>(
+        &'b self,
+        out: &mut diesel::serialize::Output<'b, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        use std::io::Write;
+        match self {
+            Self::Text(text) => {
+                // The binary `jsonb` form is a version byte, then the text.
+                out.write_all(&[JSONB_BINARY_VERSION])?;
+                out.write_all(text)?;
+                Ok(diesel::serialize::IsNull::No)
+            }
+            Self::Value(value) => <serde_json::Value as diesel::serialize::ToSql<
+                diesel::sql_types::Jsonb,
+                diesel::pg::Pg,
+            >>::to_sql(value, out),
+        }
+    }
+}
+
+/// The version byte of the binary `jsonb` wire form. Postgres accepts only 1.
+const JSONB_BINARY_VERSION: u8 = 1;
+
+/// The row that the append path inserts into `harvest_events` (issue #2804).
+///
+/// It has the columns of [`NewHarvestEvent`], but its `event_data` can be
+/// JSON text. A test in `store.rs` pins both column counts.
+#[derive(Debug, Insertable)]
+#[diesel(table_name = harvest_events)]
+pub(crate) struct EventInsertRow<'a> {
+    pub(crate) workflow_exec_id: Uuid,
+    pub(crate) event_id: i32,
+    pub(crate) event_type: &'a str,
+    pub(crate) event_data: EventJson,
+}
+
+impl<'a> From<NewHarvestEvent<'a>> for EventInsertRow<'a> {
+    fn from(row: NewHarvestEvent<'a>) -> Self {
+        Self {
+            workflow_exec_id: row.workflow_exec_id,
+            event_id: row.event_id,
+            event_type: row.event_type,
+            event_data: EventJson::Value(row.event_data),
+        }
+    }
+}
+
 // ── PayloadRef ────────────────────────────────────────────────────────────────
 
 /// A reference from a workflow execution to an offloaded payload blob (issue #524).

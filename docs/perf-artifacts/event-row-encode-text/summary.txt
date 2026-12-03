@@ -1,0 +1,19 @@
+event_row_encode_profile, PAYLOAD_CODEC_PROFILE_N=500 (2,270-event history)
+EVENT_ROW_ENCODE_REPS=0 is the setup cost (history build, fixture check).
+EVENT_ROW_ENCODE_REPS=20 encodes 45,400 events.
+
+callgrind --branch-sim=no --cache-sim=no, total Ir
+value reps=0    155,147,195
+value reps=20 1,004,435,117
+text  reps=0    155,147,181
+text  reps=20   486,231,041
+
+dhat totals
+value reps=0     31,025,267 bytes in   260,528 blocks
+value reps=20   212,189,988 bytes in 1,802,936 blocks
+text  reps=0     31,025,266 bytes in   260,528 blocks
+text  reps=20    63,430,448 bytes in   375,150 blocks
+
+payload_codec_profile, PAYLOAD_CODEC_PROFILE_REPS=20, total Ir
+trunk-dev c368ecb  848,471,627
+this branch        847,550,575

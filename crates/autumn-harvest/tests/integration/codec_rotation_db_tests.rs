@@ -4910,3 +4910,48 @@ async fn a_rotated_schedule_override_input_keeps_its_plaintext() {
         "the next fire starts on the rotated override input"
     );
 }
+
+/// The append path binds encoded JSON text, not a `Value` (issue #2804).
+///
+/// Each row must still hold what `encode_event` gives. A plain payload takes
+/// the fast path. An envelope shape and the envelope key in a string take the
+/// slow path. Each event also loads back unchanged.
+#[tokio::test]
+async fn the_text_append_stores_what_encode_event_gives() {
+    let (url, _c) = setup_isolated_db().await;
+    let mut conn = connect(&url).await;
+    let envelope = json!({
+        autumn_harvest::payload_codec::CODEC_ENVELOPE_KEY: 1,
+        "codec_id": "identity",
+        "data": "e30=",
+    });
+    let events = [
+        started(json!({"order": {"id": 7, "lines": [1, 2.5, "x", null]}})),
+        WorkflowEvent::SignalReceived {
+            signal_name: "s".to_string(),
+            payload: json!({"nested": envelope}),
+        },
+        completed(json!(autumn_harvest::payload_codec::CODEC_ENVELOPE_KEY)),
+    ];
+    for codecs in [PayloadCodecs::default(), two_key_registry()] {
+        let exec_id = insert_execution(&mut conn, "text-append").await;
+        store::append_events_with_codecs(&mut conn, exec_id, &events, 0, &codecs)
+            .await
+            .expect("append events");
+
+        let rows = raw_event_data(&mut conn, exec_id).await;
+        let expected: Vec<Value> = events
+            .iter()
+            .map(|event| codecs.encode_event(event).expect("encode"))
+            .collect();
+        assert_eq!(rows, expected);
+
+        let loaded = store::load_history_with_codecs(&mut conn, exec_id, &codecs)
+            .await
+            .expect("load history");
+        assert_eq!(
+            serde_json::to_value(&loaded.events).unwrap(),
+            serde_json::to_value(&events).unwrap()
+        );
+    }
+}
