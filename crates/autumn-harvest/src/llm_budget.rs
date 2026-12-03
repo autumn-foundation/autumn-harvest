@@ -206,6 +206,14 @@ impl LlmBudgetExceeded {
 // The ledger and the spend read
 // ---------------------------------------------------------------------------
 
+/// The clock margin of the end bound in [`LLM_SPEND_SQL`].
+///
+/// It covers a worker clock that trails the database clock by up to one
+/// hour. The statement holds the same literal, and a unit test keeps the two
+/// equal.
+#[cfg(feature = "db")]
+pub const TENANT_SPEND_CLOCK_MARGIN_SQL: &str = "INTERVAL '1 hour'";
+
 /// The spend of one run and of its tenant, in one round trip.
 ///
 /// `$1` is the run. `$2` is the tenant window in seconds. `$3` is false when
@@ -222,6 +230,13 @@ impl LlmBudgetExceeded {
 ///   `idx_harvest_we_llm_tenant` finds those runs. The `LATERAL` sum then
 ///   reads the ledger of each run by its key, so the read never scans the
 ///   rows of other tenants.
+/// - The two times come from two clocks. `recorded_at` is the database
+///   `NOW()`, and `completed_at` is the clock of the worker host. A worker
+///   clock that trails the database can stamp an end before the window start
+///   on a run whose last row is in the window. So the end bound starts
+///   [`TENANT_SPEND_CLOCK_MARGIN_SQL`] before the window. The margin adds
+///   only the runs that ended in that hour, and `l.recorded_at` still decides
+///   each row.
 /// - A run in a shard move counts on one shard only, as in the usage report
 ///   (issue #1996). The staged `MIGRATING` copy does not count. The sealed
 ///   `MIGRATED` source counts until the move is `DONE`.
@@ -257,7 +272,7 @@ pub const LLM_SPEND_SQL: &str = "\
         ) s \
         WHERE $3::BOOLEAN \
           AND COALESCE(w.completed_at, 'infinity'::timestamptz) \
-              >= NOW() - ($2::BIGINT * INTERVAL '1 second') \
+              >= NOW() - ($2::BIGINT * INTERVAL '1 second') - INTERVAL '1 hour' \
           AND ( \
               w.state NOT IN ('MIGRATING', 'MIGRATED') \
               OR (w.state = 'MIGRATED' AND EXISTS ( \
@@ -393,6 +408,16 @@ fn warn_unregistered_once(workflow_type: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_tenant_read_holds_the_clock_margin() {
+        let bound = format!(
+            "COALESCE(w.completed_at, 'infinity'::timestamptz) \
+              >= NOW() - ($2::BIGINT * INTERVAL '1 second') - {TENANT_SPEND_CLOCK_MARGIN_SQL}"
+        );
+        assert!(LLM_SPEND_SQL.contains(&bound), "{LLM_SPEND_SQL}");
+    }
 
     fn all_caps() -> QuotaPolicy {
         QuotaPolicy::new("tenant")
