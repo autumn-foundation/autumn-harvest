@@ -10,9 +10,9 @@
 //!   `schedule_to_start` has elapsed.
 //! - **Schedule-to-close**: a task whose cross-retry deadline has elapsed.
 //!
-//! The same pass enforces the workflow execution and chain deadlines, the
-//! history ceiling, soft SLA breaches, external task deadlines, and the
-//! external signal, cancel and await outboxes.
+//! The same pass enforces the workflow execution and chain deadlines and the
+//! history ceiling. It flags soft SLA breaches, times out external tasks, and
+//! drains the external signal, cancel and await outboxes.
 
 mod activity_timeout;
 mod awaits_outbox;

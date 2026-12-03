@@ -224,8 +224,8 @@ pub(super) async fn enforce_activity_timeout(
             // touches neither that row nor this task row. So an operator pause
             // commits during that wait and returns success. Without this re-check,
             // the enforcer appends `ActivityTimedOut` and fails the very task the
-            // acknowledged hold protects, seconds after the operator was told the
-            // brake had taken.
+            // acknowledged hold protects. The operator was told seconds before
+            // that the brake had taken.
             //
             // The queue path does not have this problem.
             // `lock_queue_for_timeout_recheck` takes a shared advisory lock at the
