@@ -801,6 +801,26 @@ the CLI. `autumn_harvest::pq_tls` holds the provider.
   Harvest logs a warning when that provider does not prefer a post-quantum
   group.
 
+### Crypto inventory (issue #2869)
+
+This table records each public surface, its algorithm, and its quantum
+status. Update it when a surface or an algorithm changes.
+
+| Surface | Algorithm | Quantum status | Tracking |
+|---|---|---|---|
+| Outbound TLS (Postgres, Redis, HTTP, model providers, CLI) | Hybrid `X25519MLKEM768`, classical fallback | Safe when the peer supports ML-KEM | #2865, policy in #2866 |
+| Inbound TLS (autumn-web `[server.tls]`, mTLS) | ECDHE through `ring` | Broken by a quantum adversary | #2868, needs autumn-web |
+| WASM module publisher signatures | Ed25519 | Broken by a quantum adversary | #2867 |
+| OIDC and JWT verification | RS256, ES256 or EdDSA, as the identity provider chooses | Broken by a quantum adversary | No change until providers ship ML-DSA for JOSE |
+| Release signing (Sigstore keyless, GitHub attestations) | ECDSA P-256 | Broken by a quantum adversary | Owned by Sigstore |
+| Kafka (`rdkafka`, vendored librdkafka) | The groups of the linked OpenSSL | Safe with OpenSSL 3.5 or later | None |
+| Payload codec, owner disk cache | AES-256-GCM | Safe | None |
+| Webhook, completion callback, audit chain and hot swap MACs | HMAC-SHA-256 | Safe | None |
+| API token hashes, content hashes | SHA-256 | Safe | None |
+
+Grover's algorithm halves the effective key length of a symmetric cipher.
+AES-256 and HMAC-SHA-256 therefore keep about 128 bits of security.
+
 Inbound TLS is not covered yet. autumn-web terminates `[server.tls]` with the
 `ring` provider (issue #2868). A deployment that needs a post-quantum
 management API terminates TLS at a proxy that supports `X25519MLKEM768`.
