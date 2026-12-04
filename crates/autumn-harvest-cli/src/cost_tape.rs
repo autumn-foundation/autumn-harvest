@@ -7,7 +7,7 @@
 //! - How much cost does the hold move out of the expensive windows?
 //! - How many held tasks does it lose? A `schedule_to_start` timer keeps
 //!   running during a hold, so a window longer than the deadline fails the
-//!   task. A signal that never falls strands the task.
+//!   task. A signal that never falls strands a task with no deadline.
 //!
 //! This module answers both for one trace of signal values and one trace of
 //! task arrivals. [`replay`] runs one threshold. [`sweep`] runs a list of
@@ -166,6 +166,9 @@ pub enum Outcome {
         at: Duration,
     },
     /// The signal never fell after the arrival, so the task never ran.
+    ///
+    /// Only a task with no `schedule_to_start` ends here. With a deadline,
+    /// the timeout scanner still expires the task, so it times out.
     Stranded,
 }
 
@@ -481,7 +484,11 @@ fn claim(
             return Outcome::Ran { at, cost: value };
         }
         let Some(fall) = signal.next_low_after(at) else {
-            return Outcome::Stranded;
+            return tape
+                .schedule_to_start
+                .map_or(Outcome::Stranded, |deadline| Outcome::TimedOut {
+                    at: arrived.saturating_add(deadline),
+                });
         };
         at = next_poll(arrived, fall, tape.poll);
     }
@@ -721,6 +728,16 @@ mod tests {
             ]
         );
         assert_eq!(report.longest_window(), h(1));
+    }
+
+    #[test]
+    fn a_signal_that_never_falls_times_out_a_task_with_a_deadline() {
+        let samples = periodic_samples(HOUR, &[520.0]);
+        let strict = tape(400.0).with_schedule_to_start(h(2));
+        let report = replay(&strict, &samples, &[train(h(1))]).expect("finite input");
+        assert_eq!(report.steps[0].outcome, Outcome::TimedOut { at: h(3) });
+        assert_eq!(report.stranded(), 0);
+        assert_eq!(report.timed_out(), 1);
     }
 
     #[test]
