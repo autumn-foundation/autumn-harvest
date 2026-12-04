@@ -711,7 +711,7 @@ harvest_mutex_contention_depth{workflow="apply_ledger_op"}
 
 The queries above are seed examples. A complete, versioned, importable
 Grafana dashboard covering **the full metric catalogue** (every `METRIC_*`
-constant in `telemetry.rs`, plus the literal-named concurrency gauges) ships
+constant in `telemetry/`, plus the literal-named concurrency gauges) ships
 at `docs/dashboards/starter-pack-v0.1.0.json`, with import instructions,
 prerequisites, and the alert-rule ↔ panel mapping table in
 `docs/dashboards/README.md`. Coverage is CI-enforced by
