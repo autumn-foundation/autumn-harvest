@@ -1,7 +1,7 @@
 //! One launch: the VM directory, the VMM command and the boot.
 //!
-//! A launch lays out its VM directory or jail, starts the checked VMM copy
-//! and boots the guest from a config file, the API socket or a snapshot.
+//! A launch lays out its VM directory or jail and starts the checked VMM
+//! copy. The guest boots from a config file, the API socket or a snapshot.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
