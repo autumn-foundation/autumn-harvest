@@ -111,7 +111,7 @@ const RISK_COUNT: usize = 5;
 const CITED_CODE: &[(&str, &str, &str)] = &[
     (
         "assert_decision_fence",
-        "crates/autumn-harvest/src/replication.rs",
+        "crates/autumn-harvest/src/replication/db/fence_assert.rs",
         "pub async fn assert_decision_fence(",
     ),
     (
@@ -166,12 +166,12 @@ const CITED_CODE: &[(&str, &str, &str)] = &[
     ),
     (
         "assert_fence",
-        "crates/autumn-harvest/src/replication.rs",
+        "crates/autumn-harvest/src/replication/db/fence_assert.rs",
         "pub async fn assert_fence(",
     ),
     (
         "bump_generation",
-        "crates/autumn-harvest/src/replication.rs",
+        "crates/autumn-harvest/src/replication/db/generation.rs",
         "pub async fn bump_generation(",
     ),
     (
