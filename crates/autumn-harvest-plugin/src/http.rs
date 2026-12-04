@@ -1,20 +1,20 @@
 //! The HTTP client builder for this crate.
 //!
 //! Reqwest 0.13 builds rustls with no crypto provider, by the
-//! `rustls-no-provider` feature. Its `rustls` feature adds `aws-lc-rs`, which
-//! needs cmake and a C compiler. The default build must not need them, so this
-//! crate selects `ring`, as the rest of the workspace does.
+//! `rustls-no-provider` feature. Reqwest reads the process default provider.
+//! This crate installs `autumn_harvest::pq_tls`, which offers a hybrid
+//! post-quantum key exchange first (issue #2865).
 //!
 //! Reqwest panics when it builds a client and no provider is installed. So every
 //! client in this crate starts from [`client_builder`].
 
 /// Return a [`reqwest::ClientBuilder`] with a process crypto provider in place.
 ///
-/// This installs `ring` when the process has no provider. A provider that an
-/// embedder installed first stays in place.
+/// This installs the post-quantum provider when the process has no provider.
+/// A provider that an embedder installed first stays in place, and a warning
+/// says so when it offers no post-quantum group first.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    // An `Err` means that a provider is already installed, which is sufficient.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    autumn_harvest::pq_tls::install_default();
     reqwest::Client::builder()
 }
 

@@ -21,7 +21,7 @@ const ALLOWED_FILES: [&str; 4] = [
     // The declaration, its builder method and its `Debug` output.
     "crates/autumn-harvest/src/info.rs",
     // The startup check of the declared durations.
-    "crates/autumn-harvest/src/builder.rs",
+    "crates/autumn-harvest/src/builder/validate_workflows.rs",
     // The `code` view of the run-defaults route.
     "crates/autumn-harvest-plugin/src/run_defaults_api.rs",
     // A unit test of the macro token helper.

@@ -182,7 +182,7 @@ async fn match_live_targets(
 
 /// Try to confirm each `MIGRATED`-seal-only key by following its
 /// forwarding chain, one round trip per distinct shard per hop (issue
-/// #1401). `shard_rebalance.rs` explicitly supports A -> B
+/// #1401). `shard_rebalance` explicitly supports A -> B
 /// -> C chains. A destination that is ITSELF an unreconciled seal
 /// keeps chasing its own `migrated_to_shard` rather than being
 /// accepted on sight. Bounded at `targets.len()` hops. A legitimate

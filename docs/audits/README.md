@@ -101,7 +101,7 @@ against the forms it must get right; CI runs it before the scan.
 **It does not cap comment length, and must not start.** The long rationale
 blocks in this tree are load-bearing: the ABBA lock-ordering argument at
 `materialize_due_child_timeout_deadlines`, the `cohort`-key argument in
-`partition.rs`, the codec-rotation scope guarantee `CLAUDE.md` cites as
+`partition/mod.rs`, the codec-rotation scope guarantee `CLAUDE.md` cites as
 the proof that engine exception #3 is safe. A word budget over a comment
 block would reward deleting precisely those. CH007 is measured per
 *sentence*, so a thorough rationale passes cleanly once it is written as

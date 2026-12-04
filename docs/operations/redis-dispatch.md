@@ -150,9 +150,10 @@ Two process-wide effects apply:
 - The client reads the platform store on every TLS connect, also when a
   private CA is set. An unreadable `SSL_CERT_FILE` therefore fails every TLS
   connect. That failure is closed, not open.
-- The first TLS connect installs `ring` as the process `rustls` provider, if
-  the application set none. An application that needs another provider, such
-  as a FIPS one, installs it before that connect.
+- The first TLS connect installs `autumn_harvest::pq_tls` as the process
+  `rustls` provider, if the application set none. It offers the hybrid
+  post-quantum `X25519MLKEM768` group first (issue #2865). An application that
+  needs another provider, such as a FIPS one, installs it before that connect.
 
 ## Key layout
 
