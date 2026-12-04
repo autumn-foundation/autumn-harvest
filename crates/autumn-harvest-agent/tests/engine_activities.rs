@@ -189,6 +189,160 @@ async fn the_tool_handler_runs_the_named_tool_with_its_context() {
     assert_eq!(recorder.runs(), vec![json!({"k": 1})]);
 }
 
+fn tool_request(name: &str) -> ToolCallRequest {
+    ToolCallRequest {
+        skill: None,
+        allowed_effects: None,
+        run_id: "run-1".into(),
+        session_id: None,
+        step: 0,
+        memory_scope: None,
+        read_only: false,
+        allowed_tools: None,
+        labels: None,
+        flow_labels: std::collections::BTreeSet::new(),
+        call: ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: json!({}),
+        },
+        workspace: None,
+        probe_effects: None,
+    }
+}
+
+/// A tool that answers the time left of its call, in whole seconds.
+fn clock_tool() -> Arc<dyn autumn_harvest_agent::Tool> {
+    autumn_harvest_agent::FnTool::with_context(
+        "clock",
+        "The time left.",
+        json!({"type": "object"}),
+        |_input, ctx| async move { Ok(json!(ctx.time_left().map(|left| left.as_secs()))) },
+    )
+    .effect(ToolEffect::ReadOnly)
+    .shared()
+}
+
+#[tokio::test]
+async fn the_tool_handler_hands_the_attempt_deadline_to_the_tool() {
+    let harness = AgentHarness::new(ScriptedModel::new(Vec::new())).tool(clock_tool());
+    let deadline = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(90);
+    let ctx = with_harness(harness).with_deadline(Some(deadline));
+    let raw = (agent_tool_call_info().handler)(
+        &ctx,
+        serde_json::to_value(tool_request("clock")).unwrap(),
+    )
+    .await
+    .unwrap();
+    let outcome: ToolOutcome = serde_json::from_value(raw).unwrap();
+    let left: u64 = serde_json::from_str(&outcome.content).unwrap();
+    assert!(
+        (80..=90).contains(&left),
+        "the tool sees the attempt deadline: {left}"
+    );
+}
+
+#[tokio::test]
+async fn an_attempt_without_a_deadline_gives_the_tool_none() {
+    let harness = AgentHarness::new(ScriptedModel::new(Vec::new())).tool(clock_tool());
+    let ctx = with_harness(harness);
+    let raw = (agent_tool_call_info().handler)(
+        &ctx,
+        serde_json::to_value(tool_request("clock")).unwrap(),
+    )
+    .await
+    .unwrap();
+    let outcome: ToolOutcome = serde_json::from_value(raw).unwrap();
+    assert_eq!(outcome.content, "null");
+}
+
+#[tokio::test]
+async fn the_harness_hands_the_tool_its_cancellation() {
+    let wait = autumn_harvest_agent::FnTool::with_context(
+        "wait",
+        "Wait for the cancellation.",
+        json!({"type": "object"}),
+        |_input, ctx| async move {
+            ctx.cancel.cancelled().await;
+            Ok(json!("stopped"))
+        },
+    )
+    .effect(ToolEffect::ReadOnly)
+    .shared();
+    let harness = AgentHarness::new(ScriptedModel::new(Vec::new())).tool(wait);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let call = harness.tool_call_with(tool_request("wait"), cancel.clone(), None);
+    let stop = async {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cancel.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(call, stop)
+    })
+    .await
+    .expect("the token reaches the tool");
+    let outcome = outcome.unwrap();
+    assert!(!outcome.is_error, "{outcome:?}");
+    assert_eq!(outcome.content, json!("stopped").to_string());
+}
+
+/// A mesh spend that a test sets.
+#[derive(Debug, Default)]
+struct SetSpend(std::sync::atomic::AtomicU64);
+
+impl autumn_harvest_agent::MeshSpend for SetSpend {
+    fn spent<'a>(
+        &'a self,
+        _mesh: &'a str,
+        _since: autumn_harvest::time::Timestamp,
+    ) -> autumn_harvest_agent::BoxFuture<'a, Result<autumn_harvest_agent::Spend, AgentError>> {
+        let tokens = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(autumn_harvest_agent::Spend {
+            tokens,
+            cost_usd_micros: 0,
+        })))
+    }
+}
+
+/// A spent mesh cap refuses a live call, and lets a cache hit through
+/// (issue #2913).
+#[tokio::test]
+async fn a_spent_mesh_cap_lets_a_cache_hit_through() {
+    let model = ScriptedModel::named("m-1", vec![answer("one", 3), answer("two", 3)]);
+    let store = Arc::new(MemStore::default());
+    let spend = Arc::new(SetSpend::default());
+    let harness = AgentHarness::new(model.clone())
+        .response_cache(response_cache(&store))
+        .mesh_budget(autumn_harvest_agent::MeshBudget::daily("support").max_tokens(10))
+        .mesh_spend(Arc::clone(&spend) as _);
+    let ctx = with_harness(harness);
+    let info = agent_model_turn_info();
+    let turn = |text: &str| {
+        let request = ModelTurnRequest {
+            mesh: Some("support".to_owned()),
+            messages: vec![ChatMessage::text(ChatRole::User, text)],
+            ..turn_request()
+        };
+        (info.handler)(&ctx, serde_json::to_value(request).unwrap())
+    };
+
+    let first: ModelTurn = serde_json::from_value(turn("go").await.unwrap()).unwrap();
+    assert!(!first.cache_hit);
+    spend.0.store(100, std::sync::atomic::Ordering::SeqCst);
+
+    let repeat: ModelTurn =
+        serde_json::from_value(turn("go").await.expect("a hit passes")).unwrap();
+    assert!(repeat.cache_hit);
+    assert_eq!(repeat.content, first.content);
+
+    let refused = turn("other").await.expect_err("a live call is refused");
+    assert!(
+        refused.contains(autumn_harvest_agent::mesh_control::MESH_BUDGET_EXCEEDED),
+        "{refused}"
+    );
+    assert_eq!(model.calls(), 1);
+}
+
 #[tokio::test]
 async fn a_worker_without_a_harness_fails_the_call_and_names_the_fix() {
     let ctx = ActivityContext::new_test();

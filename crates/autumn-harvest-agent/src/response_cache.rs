@@ -554,7 +554,7 @@ fn shape_error() -> AgentError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -570,7 +570,7 @@ mod tests {
 
     /// A [`PayloadStore`] in memory.
     #[derive(Default)]
-    struct MemStore {
+    pub struct MemStore {
         blobs: Mutex<HashMap<String, Vec<u8>>>,
         next: AtomicUsize,
     }
@@ -631,7 +631,7 @@ mod tests {
         ResponseCache::new(store, index, PayloadCodecs::default())
     }
 
-    fn cache() -> (ResponseCache, Arc<MemStore>) {
+    pub fn cache() -> (ResponseCache, Arc<MemStore>) {
         let store = Arc::new(MemStore::default());
         (
             cache_over(&store, Arc::new(InMemoryCacheIndex::default())),

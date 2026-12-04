@@ -71,11 +71,9 @@ fn tool(tools: &SwarmTools, name: &str) -> Arc<dyn Tool> {
 
 fn ctx(member: Option<&str>, call: &str, workspace: Option<&WorkspaceHandle>) -> ToolContext {
     ToolContext {
-        run_id: RunId::new("run-1"),
-        call_id: call.to_owned(),
         session_id: member.map(SessionId::new),
-        step: 0,
         workspace: workspace.cloned(),
+        ..ToolContext::new(RunId::new("run-1"), call)
     }
 }
 

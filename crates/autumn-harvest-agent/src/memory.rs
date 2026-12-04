@@ -1437,11 +1437,8 @@ mod tests {
     #[test]
     fn the_key_names_the_run_the_step_and_the_call() {
         let ctx = ToolContext {
-            run_id: crate::message::RunId::new("r"),
-            call_id: "c".into(),
-            session_id: None,
             step: 3,
-            workspace: None,
+            ..ToolContext::new(crate::message::RunId::new("r"), "c")
         };
         assert_eq!(EditKey::for_call(&ctx).as_str(), "r:3:c");
     }
