@@ -126,6 +126,22 @@ adds no demand. The two schedules are bounds only. A run with fewer than
 `lower` slots can still meet its makespan when slack levels the load, but
 these two schedules do not prove it.
 
+### Slot-bounded schedule (`dag_slot_schedule`)
+
+`DagSlotScheduler` runs list scheduling on a fixed number of worker slots.
+A free slot takes the ready task with the earliest latest start.
+
+- `schedule(slots)` returns a `SlotSchedule` with the run time, the delay
+  against unlimited slots, and one `SlotPlacement` per task.
+- `min_slots(target)` returns the schedule with the fewest slots that
+  finishes by `target`. It returns `None` when `target` is shorter than the
+  critical path.
+
+List scheduling is not monotone in the slot count, so `min_slots` scans
+slot counts in order. It starts at `ceil(work / target)`, because fewer
+slots cannot hold the total task time in time. See
+[`performance-dag-slot-min-slots.md`](performance-dag-slot-min-slots.md).
+
 ### Retry envelope of a DAG (`dag_retry_envelope`)
 
 The critical path assumes that every task succeeds at its first attempt.
