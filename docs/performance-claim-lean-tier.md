@@ -164,7 +164,7 @@ the model assumes.
 
 ### How the text is built
 
-[`queue::claim_window::lean_claim_sql`](../crates/autumn-harvest/src/queue.rs)
+[`queue::claim_window::lean_claim_sql`](../crates/autumn-harvest/src/queue/claim_window.rs)
 derives the lean form from the final window text of each variant. So the
 DR fence, the kind predicate and the owned gate are already in it. Each
 edit replaces an exact text and asserts its count. A changed gate in the

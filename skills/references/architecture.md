@@ -61,7 +61,7 @@ Walks through recorded `WorkflowEvent`s during replay:
   - `max_concurrent_activities` for activity tasks
 - Separate connection pools with shared ceiling
 
-### 5. Task Queue & Notifications (`queue.rs`, `notify.rs`)
+### 5. Task Queue & Notifications (`queue/`, `notify.rs`)
 
 - Postgres-backed queue with `SKIP LOCKED`
 - `LISTEN/NOTIFY` for low-latency dispatch (no polling backoff needed)
