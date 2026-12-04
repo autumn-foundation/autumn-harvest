@@ -322,7 +322,7 @@ impl HistoryMatcher {
         )
     }
 
-    /// Format the `actual` field for a [`HistoryMatch::Diverged`] result.
+    /// Format the `actual` field for a [`HistoryMatch::Diverged`](super::HistoryMatch::Diverged) result.
     ///
     /// When the unexpected event is a `MarkerRecorded`, its name is included.
     /// Then the replayer's `classify_kind` can recognise

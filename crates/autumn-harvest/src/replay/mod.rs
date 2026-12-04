@@ -171,7 +171,7 @@ pub struct HistoryMatcher {
     /// Whether the MOST RECENT cancellable-timer forward scan
     /// ([`Self::match_timer_cancel`] / [`Self::match_timer_or_cancel`], issue
     /// #768) STOPPED at an unconsumed command-bearing event
-    /// ([`TimerScanStep::Stop`]). The alternatives are claiming its target or
+    /// ([`TimerScanStep::Stop`](matches::TimerScanStep::Stop)). The alternatives are claiming its target or
     /// running off the end of history. Both scans reset this to `false` on
     /// entry (after `prepare_match`) and set it `true` on the `Stop` break.
     ///

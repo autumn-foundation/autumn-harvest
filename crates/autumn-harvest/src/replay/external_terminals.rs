@@ -59,7 +59,7 @@ impl HistoryMatcher {
     /// Without this scan the stashed await stays in progress and parks forever.
     ///
     /// The scan skips a terminal that an earlier scan left unmatched, unless a
-    /// new stash entry has its key (issue #2346). [`ExternalScanMemo`] holds
+    /// new stash entry has its key (issue #2346). [`ExternalScanMemo`](super::external_stash::ExternalScanMemo) holds
     /// that state.
     pub(super) fn scan_ahead_for_external_signal_terminals(&mut self) {
         #[cfg(test)]

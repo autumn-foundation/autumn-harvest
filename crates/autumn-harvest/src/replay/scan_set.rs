@@ -7,7 +7,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 ///
 /// An event index is a position in the recorded history, not attacker-chosen
 /// data, so the default `SipHash` `DoS` resistance buys nothing here. The
-/// activity scan calls [`HistoryMatcher::is_consumed`] once per scanned event,
+/// activity scan calls [`HistoryMatcher::is_consumed`](super::HistoryMatcher::is_consumed) once per scanned event,
 /// so hashing cost multiplies with the width of a fan-out. A multiplicative
 /// hash spreads sequential indices over the table.
 #[derive(Default)]

@@ -25,7 +25,7 @@ pub enum HistoryMatch {
         /// Stable, low-cardinality error-type class recorded with the failure
         /// (issue #227 / #369), e.g. `"CircuitOpen"`. `"Error"` for legacy
         /// `Err(String)` failures. Carried so the consumer can build a typed
-        /// [`HarvestError::ActivityFailed`] without parsing the message.
+        /// [`HarvestError::ActivityFailed`](crate::error::HarvestError::ActivityFailed) without parsing the message.
         error_type: String,
         /// Optional structured details recorded with a typed failure (e.g.
         /// `retry_after_secs` / `forced` for `CircuitOpen`). `None` otherwise.
@@ -315,7 +315,7 @@ pub enum TimerFireMatch {
 /// One step of the shared crossable-set discipline for the cancellable-timer
 /// forward scans (issue #768).
 ///
-/// See [`HistoryMatcher::timer_scan_cross_or_stop`].
+/// See [`HistoryMatcher::timer_scan_cross_or_stop`](super::HistoryMatcher::timer_scan_cross_or_stop).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TimerScanStep {
     /// The event at the scan position is genuinely transparent / interleavable —
@@ -354,10 +354,10 @@ pub enum PatchMarkerMatch {
 /// Result of matching a durable-mutex acquire against recorded history
 /// (issue #691).
 ///
-/// A [`WorkflowEvent::MutexGranted`] is the replay anchor for
+/// A [`WorkflowEvent::MutexGranted`](crate::event::WorkflowEvent::MutexGranted) is the replay anchor for
 /// `ctx.mutex(key).acquire()`. It is appended at a clean resume cursor when the
 /// lock is granted, so the matcher is strictly positional (mirrors
-/// [`HistoryMatcher::match_timer_arm`]). Release is event-less bookkeeping, so
+/// [`HistoryMatcher::match_timer_arm`](super::HistoryMatcher::match_timer_arm)). Release is event-less bookkeeping, so
 /// no forward-scan skip-list needs updating.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MutexGrantMatch {
@@ -390,7 +390,7 @@ pub enum MutexGrantMatch {
 /// public `system_now()`/`time_until_deadline()`, which stay strict.
 ///
 /// The critical difference from
-/// [`match_side_effect_event`](HistoryMatcher::match_side_effect_event): a
+/// [`match_side_effect_event`](super::HistoryMatcher::match_side_effect_event): a
 /// cursor holding a *non-`Now`* recorded event resolves to
 /// [`SideEffectNowMatch::NotRecorded`] (cursor left untouched, no divergence)
 /// rather than [`HistoryMatch::Diverged`].
@@ -433,7 +433,7 @@ pub enum SideEffectNowMatch {
 ///
 /// The `should_continue_as_new()` deadline check records its wall-clock read as
 /// a `SideEffectRecorded { kind: Now, name: Some(this) }`. So
-/// [`match_side_effect_now_tolerant`](HistoryMatcher::match_side_effect_now_tolerant)
+/// [`match_side_effect_now_tolerant`](super::HistoryMatcher::match_side_effect_now_tolerant)
 /// can tell the probe's own `Now` apart from an author-side `ctx.system_now()`
 /// (recorded as `{ kind: Now, name: None }`). It follows the `__harvest_*` /
 /// `__signal_timeout:` reserved-name convention. Author code never records a

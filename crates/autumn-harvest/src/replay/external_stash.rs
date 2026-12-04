@@ -17,8 +17,8 @@ pub(super) enum StashedSignalTerminal {
 }
 
 /// An `ExternalSignalRequested` event that was drained early by
-/// [`HistoryMatcher::drain_early_signals`] before the cursor reached the
-/// normal matching position.  Stored so that [`HistoryMatcher::match_external_signal`]
+/// [`HistoryMatcher::drain_early_signals`](super::HistoryMatcher::drain_early_signals) before the cursor reached the
+/// normal matching position.  Stored so that [`HistoryMatcher::match_external_signal`](super::HistoryMatcher::match_external_signal)
 /// can return the correct result regardless of where in history the signal
 /// pair falls relative to other durable events.
 #[derive(Debug, Clone)]
