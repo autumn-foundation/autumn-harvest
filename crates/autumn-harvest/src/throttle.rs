@@ -60,7 +60,7 @@
 //!
 //! Four call sites invoke `reserve_or_defer` independently, with no central
 //! choke point. Two are in `autumn-harvest-plugin`'s `api/`: the HTTP start
-//! route and the batch-start handler. Two are in `scheduler.rs`: the
+//! route and the batch-start handler. Two are in `scheduler/`: the
 //! scheduler-tick loop and the buffered/backfill-fire loop. The admission-gate
 //! feature (#377) has the same per-producer duplication, and this module does
 //! not fix it. [`crate::admission_gate::producer_contract`] lists the full

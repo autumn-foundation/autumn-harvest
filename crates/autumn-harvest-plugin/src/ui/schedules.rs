@@ -205,7 +205,7 @@ fn scheduler_slot_is_raw(row: &HarvestSchedule) -> bool {
 ///
 /// This check judges the `end_at` bound against the jitter-adjusted pending
 /// fire time, not the raw slot (issue #1293). The scheduler's own secondary
-/// `end_at` guard in `scheduler.rs` rejects a fire whose `effective_fire_time`
+/// `end_at` guard in `scheduler/` rejects a fire whose `effective_fire_time`
 /// is at or past `end_at`. It rejects the fire even when the raw slot is
 /// still before `end_at`. Reading the raw slot here would call such a row
 /// healthy until a tick happens to stamp `exhausted_at`.

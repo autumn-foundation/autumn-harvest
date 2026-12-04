@@ -154,7 +154,7 @@ pub(super) use clear_stale_max_runs_exhaustion_stmt;
 /// above un-exhausts a `max_runs_exhausted` row.
 ///
 /// A scheduler *tick* that exhausts the schedule nulls `next_run_at`
-/// (`tick_one_workflow_schedule` in scheduler.rs). The due-list query requires
+/// (`tick_one_workflow_schedule` in scheduler/). The due-list query requires
 /// `next_run_at IS NOT NULL`. A concurrent tick can exhaust the row during a
 /// backfill, and the backfill then releases below cap. A clear alone then
 /// leaves the schedule un-exhausted yet off the due-list. This restores the
@@ -793,7 +793,7 @@ pub async fn schedule_backfill_inner(
     // executions. It could then dispatch past `max_active_runs`. The throttle scanner later fires
     // those pending rows without the overlap gate, so nothing else catches it. DAG schedules have
     // no throttle field (`DagInfo` carries none). So this applies only to workflow schedules.
-    // Throttle-aware overlap counting in scheduler.rs (`tick_one_workflow_schedule`,
+    // Throttle-aware overlap counting in scheduler/ (`tick_one_workflow_schedule`,
     // `drain_buffered_schedule_runs`) has the same scope.
     let running_at_start = if kind == ScheduleKind::Workflow && !uncapped {
         match query_pending_throttle_count(&pool, &name).await {
@@ -904,7 +904,7 @@ pub async fn schedule_backfill_inner(
                 // `runs_started + dispatched_this_call` check would let two concurrent requests
                 // both pass with one slot left. The UPDATE is NOT race-safe against the scheduler
                 // tick. The tick still gates `max_runs` with an in-memory `live_runs_started`
-                // snapshot (`tick_one_workflow_schedule` in `scheduler.rs`). So a tick that fires a
+                // snapshot (`tick_one_workflow_schedule` in `scheduler/`). So a tick that fires a
                 // due slot on a near-capacity schedule can still jointly over-run the budget. The
                 // same gap exists for `trigger_schedule_now` against the tick. A complete fix
                 // converts the in-loop budget gate of the tick to the same atomic reserve.
@@ -1117,7 +1117,7 @@ pub async fn schedule_backfill_inner(
                 // dispatched, and the throttle scanner admits it later. Its timestamp is consumed.
                 // Its schedule_id/scheduled_for/origin=backfill persist, so carryover and
                 // run-history lineage survive the deferral. Mirrors the throttle block of
-                // `tick_one_workflow_schedule` (scheduler.rs) and its size-check ordering, as at
+                // `tick_one_workflow_schedule` (scheduler/) and its size-check ordering, as at
                 // the other three call sites.
                 let mut backfill_throttle_bucket: Option<String> = None;
                 if let Some((throttle_policy, resolved_throttle_key)) =

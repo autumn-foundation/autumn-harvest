@@ -500,7 +500,7 @@ pub async fn already_started_child_ids(
     // Extract `child_id` in SQL rather than loading whole events: a 10k-child
     // fan-out's history carries 10k `input` payloads this test has no use for.
     // Raw SQL because that is how every other JSONB path in the engine is read
-    // (`execution.rs`, `timeout.rs`, `backup_verify.rs`).
+    // (`execution.rs`, `timeout.rs`, `backup_verify/`).
     let recorded: Vec<StartedChildIdRow> = diesel::sql_query(
         "SELECT e.event_data->'data'->>'child_id' AS child_id \
          FROM harvest_events e \

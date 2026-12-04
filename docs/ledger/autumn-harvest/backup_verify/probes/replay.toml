@@ -1,0 +1,8 @@
+# Ledger profiles for `crates/autumn-harvest/src/backup_verify/probes/replay.rs`. See `docs/ledger/README.md`.
+
+["replay_sample"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
