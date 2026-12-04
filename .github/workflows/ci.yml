@@ -314,7 +314,7 @@ jobs:
         # (crates/autumn-harvest-plugin/src/connector/dead_letter.rs). It never
         # writes harvest_connector_dead_letters -- that is
         # PostgresDeadLetterSink, which is what HarvestPlugin itself
-        # installs as the real default (crates/autumn-harvest-plugin/src/plugin.rs).
+        # installs as the real default (crates/autumn-harvest-plugin/src/plugin/startup.rs).
         # A newcomer who copies the example gets a runtime that compiles,
         # runs, and acknowledges poison messages with no error, but never
         # durably records them: they vanish on restart. See
