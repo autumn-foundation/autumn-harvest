@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/audit_export/redrive.rs`. See `docs/ledger/README.md`.
+
+["count_redrive_recoverable"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"
+
+["redrive_window_truncated"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_audit_purge_watermark"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"
+
+["rewind_cursor_locked"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_audit_export_cursor", "harvest_audit_log"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"

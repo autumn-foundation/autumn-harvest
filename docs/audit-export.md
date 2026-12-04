@@ -596,7 +596,7 @@ authoritative**, retired or not (issue #1273):
   credentials), compared before the DSN is consumed into a pool. The
   canonical form is parsed with `tokio_postgres::Config`, the exact
   parser `diesel_async` hands the DSN to at connect time — the same
-  choice `backup_verify.rs`'s `parse_dsn_identity` makes, since `url::Url`
+  choice `backup_verify/dsn.rs`'s `parse_dsn_identity` makes, since `url::Url`
   disagrees with it on percent-decoding, on `?dbname=`/`?host=`/`?port=`/
   `?hostaddr=` overrides, and on comma-separated multi-host DSNs.
   Only a `search_path` setting is extracted from `options` (`options`
@@ -672,7 +672,7 @@ authoritative**, retired or not (issue #1273):
   carries its real endpoint there rather than in the URI authority
   (`postgresql:///harvest?host=%2Frun%2Fpg`), so the key falls back to
   them when the authority host is empty. `hostaddr` wins over `host`
-  outright whenever it is given at all, matching `backup_verify.rs`'s
+  outright whenever it is given at all, matching `backup_verify/dsn.rs`'s
   `parse_dsn_identity`: it pins the actual TCP destination, so two DSNs
   sharing one stay one pool however differently each spells the
   hostname. This holds even when `host` is itself a numeric address: an

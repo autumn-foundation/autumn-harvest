@@ -197,11 +197,12 @@ Statements: 1. Backend: SQLite. Tables with no usable index: `harvest_tasks`.
 
 ## `reclaim_running_for_execution`
 
-Statements: 1. Backend: SQLite. Tables with no usable index: none.
+Statements: 2. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `UPDATE harvest_tasks SET state = 'PENDING' WHERE state = 'RUNNING' AND exec_id = ?1` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
+| 1 | `SELECT EXISTS (SELECT 1 FROM harvest_tasks WHERE exec_id = ?1 AND state = 'RUNNING')` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
+| 2 | `UPDATE harvest_tasks SET state = 'PENDING' WHERE state = 'RUNNING' AND exec_id = ?1` | `harvest_tasks`: Search on `idx_harvest_tasks_exec_state_seq` |
 
 ## `record_heartbeat`
 

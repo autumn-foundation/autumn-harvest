@@ -3238,7 +3238,7 @@ Check `sink_configured` first.
    its connection across the sink call (`export_once_via_pool`), so a
    `max_size` of `1` neither deadlocks permanently nor blocks the checker
    for the duration of a slow delivery. Either task can still exceed
-   `SHARD_ACQUIRE_BOUND` (in `audit_export.rs`) and skip a tick under
+   `SHARD_ACQUIRE_BOUND` (in `audit_export/runtime_config.rs`) and skip a tick under
    sustained contention.
 
 ### Likely causes
