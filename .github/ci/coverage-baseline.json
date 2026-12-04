@@ -15,7 +15,7 @@
       "branches": 67.71,
       "tolerance": 1.5
     },
-    "crates/autumn-harvest/src/queue.rs": {
+    "crates/autumn-harvest/src/queue/": {
       "lines": 98.11,
       "branches": 77.74
     },

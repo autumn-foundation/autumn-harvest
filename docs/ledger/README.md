@@ -21,7 +21,7 @@ the crate name:
 
 | Source file | Catalog file |
 |---|---|
-| `crates/autumn-harvest/src/queue.rs` | `docs/ledger/autumn-harvest/queue.toml` |
+| `crates/autumn-harvest/src/queue/enqueue.rs` | `docs/ledger/autumn-harvest/queue/enqueue.toml` |
 | `crates/autumn-harvest-plugin/src/durable_route/stream.rs` | `docs/ledger/autumn-harvest-plugin/durable_route/stream.toml` |
 
 A profile is a table keyed by the function's path inside its file. A method

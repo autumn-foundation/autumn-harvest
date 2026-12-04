@@ -116,7 +116,7 @@ const CITED_CODE: &[(&str, &str, &str)] = &[
     ),
     (
         "requeue_claimed_workflow_task_after_fence",
-        "crates/autumn-harvest/src/queue.rs",
+        "crates/autumn-harvest/src/queue/requeue.rs",
         "pub async fn requeue_claimed_workflow_task_after_fence(",
     ),
     (
