@@ -513,7 +513,7 @@ The writer classes, from the inventory of issue #2253:
 | Claim-held workflow re-pend | `queue.rs`: `requeue_claimed_workflow_task_with_backoff` | `notify_owner` when the row is due now (issue #2255) | No |
 | Queue resume | `queue_pause.rs`: `notify_resumed_queue` | None. The queue wake reaches each claim loop. | No |
 | Partition layout | `partition.rs`: `disable_partitioning`, `drain_default_bounded_inner` | None | No. Each row keeps its id and bytes. |
-| Retention | `retention.rs`: `delete_candidate_execution` | None | No. It deletes terminal runs only. |
+| Retention | `retention/candidate.rs`: `delete_candidate_execution` | None | No. It deletes terminal runs only. |
 
 A durable timer is not a foreign write. The decision that starts it also
 schedules its task with `reschedule_task`. The two sanctioned `event_data`
