@@ -54,25 +54,39 @@ counting codec. On a run with 20 completed activities, the start and the
 failure each decoded 42 payloads before the change. They decode none after
 it. The completion is the same.
 
-## What this change does not do
+## The partial index
 
 Without an index, the narrow read still visits each heap page of the run.
 The events of one run sit on separate pages, so its buffers stay linear in
-history length. The change removes the row transfer, the payload decode and
-most of the server time, not the buffer reads.
+history length. The narrow read alone removed the row transfer, the payload
+decode and most of the server time, not the buffer reads.
 
-A partial expression index makes the read flat:
+Migration `20261204145925_harvest_events_activity_pending_index` adds a
+partial expression index that makes the read flat:
 
 ```sql
-CREATE INDEX ... ON harvest_events
+CREATE INDEX idx_harvest_events_activity_pending ON harvest_events
     (workflow_exec_id, (event_data #>> '{data,activity_id}'))
     WHERE event_type IN
         ('ActivityScheduled', 'ActivityCompleted', 'ActivityFailed', 'ActivityTimedOut');
 ```
 
-On the fixture it takes 22 MB. On a bulk insert of 30,000 activity events it
-adds about 9% WAL (45.7 MB and 44.2 MB with it, 42.0 MB and 40.6 MB
-without). It is not part of this change. It needs its own migration, a
-`CONCURRENTLY` build and an entry in the partitioned layout. The type list of
-the narrow read is literal SQL, not a bind, so a generic plan can use such an
-index.
+**Read.** On the fixture, the read of the last activity of a 200-activity run
+seeks the index for 5 buffers, down from 606. The check used a generic plan
+(`plan_cache_mode = force_generic_plan`) of the exact statement text, because
+the worker caches the statement as a prepared statement. The type list of the
+read is literal SQL, not a bind, so the generic plan can prove the predicate.
+`activity_history_read_tests::the_pending_read_seeks_the_activity_pending_index`
+checks the same plan on each layout.
+
+**Write.** The index holds two entries for each activity: its schedule and
+its terminal event. `ActivityStarted` and the other event types write no
+entry. On a bulk insert of 30,000 activity events (10,000 activities), WAL
+grew from 42.0 MB and 40.6 MB to 45.7 MB and 44.2 MB over two runs each.
+That is about 9%, or about 360 bytes for each activity.
+
+**Size.** 22 MB on the 722,740-event fixture, with a 456 MB heap.
+
+**Layouts.** `harvest partition enable` replays each index definition of the
+flat table on the new parent, so the partitioned layout carries the index.
+The migration header gives the out-of-band `CONCURRENTLY` recipe.
