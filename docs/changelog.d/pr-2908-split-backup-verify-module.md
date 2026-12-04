@@ -10,7 +10,7 @@ trigger fire adjudication. The trailing test module moves verbatim to
 `backup_verify/tests.rs`. Each file starts with a one-line `//!` summary.
 
 The split is structural only. Code moves verbatim, and no behavior, name or
-signature changes. Every public path under `autumn_harvest::backup_verify`
+public signature changes. Every public path under `autumn_harvest::backup_verify`
 stays the same. The other edits are visibility, imports, paths and doc links:
 
 - A private item that another file uses is `pub(super)`. So is a private
@@ -19,6 +19,10 @@ stays the same. The other edits are visibility, imports, paths and doc links:
   unit tests read it through `probes`.
 - `options` and `trigger_routing` hold only `db` and `testing` items, so the
   module declaration carries that `cfg` once.
+- `verify_shard` loses its `#[allow(clippy::too_many_lines)]`. Five helpers
+  take its probe list, its layout-dependent probes, its probe loop, its
+  population reads and its fire collection. The query order and the
+  soft-error order stay the same.
 - Each file lists its imports. Doc links that lost their import name their
   target.
 
