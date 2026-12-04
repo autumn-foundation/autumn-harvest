@@ -1,6 +1,6 @@
 //! The per-shard probe pass.
 
-use diesel_async::RunQueryDsl;
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
 use crate::testing::WorkflowReplayer;
 
@@ -12,7 +12,6 @@ use super::{
 
 /// Probe every shard-local condition, sample + replay histories, and collect
 /// the cross-shard references this shard's history asserts.
-#[allow(clippy::too_many_lines)]
 pub(super) async fn verify_shard(
     target: &ShardTarget,
     options: &VerifyOptions,
@@ -61,7 +60,106 @@ pub(super) async fn verify_shard(
     // Each of these reuses the engine's own selection predicate verbatim.
     // So the scanner's definition of "timed out" never drifts from what
     // this drill reports.
-    let reclaimable: Vec<(FindingClass, String, Option<i64>)> = vec![
+    let reclaimable = reclaimable_probes(limit, stale);
+    run_probes(
+        &mut conn,
+        shard_id,
+        reclaimable,
+        &mut findings,
+        &mut soft_errors,
+    )
+    .await;
+
+    // ── Incoherent: shard-local invariant breaks ────────────────────────
+    let dangling = incoherence_probes(&mut conn, limit, &mut soft_errors).await;
+    run_probes(
+        &mut conn,
+        shard_id,
+        dangling,
+        &mut findings,
+        &mut soft_errors,
+    )
+    .await;
+
+    // ── Non-terminal population + newest event timestamp ────────────────
+    //
+    // Both reads feed operator-visible report fields. A swallowed error
+    // here is the worst possible failure mode. A count that reads `0` looks
+    // like a drained fleet. A `None` timestamp silently disables the
+    // cross-shard skew check. So record the error, and the shard is
+    // Undetermined rather than falsely clean.
+    let (non_terminal, latest_event_at) = read_population(&mut conn, &mut soft_errors).await;
+
+    // ── Cross-shard references asserted by this shard's history ─────────
+    let mut refs = Vec::new();
+    match collect_refs(&mut conn, shard_id, options.default_shard, limit).await {
+        Ok(scan) => {
+            refs = scan.refs;
+            // A truncated scan did not adjudicate the remainder, so it is
+            // Undetermined -- never a silent pass.
+            if let Some(note) = scan.truncation {
+                soft_errors.push(note);
+            }
+            if let Some(note) = scan.undecodable {
+                soft_errors.push(note);
+            }
+            if let Some(advisory) = scan.workflow_id_targets {
+                findings.push(advisory);
+            }
+        }
+        Err(e) => soft_errors.push(e),
+    }
+
+    // ── Completion-trigger fires this shard confirms it delivered ───────
+    let trigger_fires = collect_delivered_fires(&mut conn, limit, &mut soft_errors).await;
+
+    // ── Replay a bounded sample of non-terminal histories ───────────────
+    let replay = match replay_sample(&mut conn, options, replayer, shard_id).await {
+        Ok((summary, mut divergences)) => {
+            findings.append(&mut divergences);
+            summary
+        }
+        Err(e) => {
+            soft_errors.push(e);
+            ReplaySummary::default()
+        }
+    };
+
+    if !soft_errors.is_empty() {
+        // Undetermined, NOT advisory: a probe that could not run found
+        // nothing because it did not look. The canonical case is a
+        // "restore" that produced an unmigrated database -- every probe
+        // errors on a missing table, and every condition reads as absent.
+        let n = soft_errors.len() as u64;
+        findings.push(Finding::new(
+            FindingClass::ProbeFailed,
+            Some(shard_id),
+            n,
+            soft_errors,
+        ));
+    }
+
+    (
+        ShardVerifyReport {
+            shard_id,
+            dsn,
+            reachable: true,
+            unreachable_reason: None,
+            latest_event_at,
+            non_terminal_executions: non_terminal.and_then(|n| u64::try_from(n).ok()),
+            replay,
+            findings,
+        },
+        refs,
+        trigger_fires,
+    )
+}
+
+/// The reclaimable probes, each with its SQL and optional stale bind.
+///
+/// Each one reuses the selection predicate of the scanner that heals it.
+fn reclaimable_probes(limit: i64, stale: i64) -> Vec<(FindingClass, String, Option<i64>)> {
+    vec![
         (
             FindingClass::DeadWorkerRunningTask,
             bounded(
@@ -108,7 +206,7 @@ pub(super) async fn verify_shard(
             FindingClass::ExpiredScheduleClaim,
             bounded(
                 "SELECT s.id FROM harvest_schedules s \
-                     WHERE s.fire_claim_token IS NOT NULL AND s.fire_claimed_until < NOW()",
+                 WHERE s.fire_claim_token IS NOT NULL AND s.fire_claimed_until < NOW()",
                 "sub.id::text",
                 limit,
             ),
@@ -118,7 +216,7 @@ pub(super) async fn verify_shard(
             FindingClass::WedgedScheduleClaim,
             bounded(
                 "SELECT s.id FROM harvest_schedules s \
-                     WHERE s.fire_claim_token IS NOT NULL AND s.fire_claimed_until IS NULL",
+                 WHERE s.fire_claim_token IS NOT NULL AND s.fire_claimed_until IS NULL",
                 "sub.id::text",
                 limit,
             ),
@@ -142,30 +240,31 @@ pub(super) async fn verify_shard(
             FindingClass::InflightCompletionDelivery,
             bounded(
                 "SELECT d.id FROM harvest_completion_deliveries d \
-                     WHERE d.state = 'INFLIGHT'",
+                 WHERE d.state = 'INFLIGHT'",
                 "sub.id::text",
                 limit,
             ),
             None,
         ),
-    ];
+    ]
+}
 
-    for (class, sql, bind) in reclaimable {
-        match probe(&mut conn, class, shard_id, sql, bind).await {
-            Ok(Some(f)) => findings.push(f),
-            Ok(None) => {}
-            Err(e) => soft_errors.push(e),
-        }
-    }
-
-    // ── Incoherent: shard-local invariant breaks ────────────────────────
+/// The incoherence probes that apply to the layout of this shard.
+///
+/// A layout that cannot be read adds a soft error and skips the
+/// layout-dependent probes.
+async fn incoherence_probes(
+    conn: &mut AsyncPgConnection,
+    limit: i64,
+    soft_errors: &mut Vec<String>,
+) -> Vec<(FindingClass, String, Option<i64>)> {
     let mut dangling: Vec<(FindingClass, String)> = vec![(
         FindingClass::DanglingTaskExecution,
         bounded(
             "SELECT t.id FROM harvest_task_queue t \
-                     WHERE t.workflow_exec_id IS NOT NULL \
-                       AND NOT EXISTS (SELECT 1 FROM harvest_workflow_executions e \
-                                       WHERE e.id = t.workflow_exec_id)",
+                 WHERE t.workflow_exec_id IS NOT NULL \
+                   AND NOT EXISTS (SELECT 1 FROM harvest_workflow_executions e \
+                                   WHERE e.id = t.workflow_exec_id)",
             "sub.id::text",
             limit,
         ),
@@ -192,15 +291,15 @@ pub(super) async fn verify_shard(
     // exit 1) and blocks the restore. It also discards the real catalog
     // error that explains why. So record a soft error and skip the
     // layout-dependent probe.
-    let layout = match crate::partition::detect_layout(&mut conn).await {
+    let layout = match crate::partition::detect_layout(conn).await {
         Ok(layout) => Some(layout),
         Err(e) => {
             soft_errors.push(format!(
                 "could not determine the harvest_events layout, so the \
-                     dangling-event invariant was skipped (it does not hold on the \
-                     partitioned layout, where orphan event rows are reclaimed by \
-                     the partition sweeper), and so was the duplicate-event-id \
-                     probe (it applies to the partitioned layout only): {e}"
+                 dangling-event invariant was skipped (it does not hold on the \
+                 partitioned layout, where orphan event rows are reclaimed by \
+                 the partition sweeper), and so was the duplicate-event-id \
+                 probe (it applies to the partitioned layout only): {e}"
             ));
             None
         }
@@ -210,8 +309,8 @@ pub(super) async fn verify_shard(
             FindingClass::DanglingEventExecution,
             bounded(
                 "SELECT DISTINCT ev.workflow_exec_id AS id FROM harvest_events ev \
-                     WHERE NOT EXISTS (SELECT 1 FROM harvest_workflow_executions e \
-                                       WHERE e.id = ev.workflow_exec_id)",
+                 WHERE NOT EXISTS (SELECT 1 FROM harvest_workflow_executions e \
+                                   WHERE e.id = ev.workflow_exec_id)",
                 "sub.id::text",
                 limit,
             ),
@@ -229,36 +328,51 @@ pub(super) async fn verify_shard(
             FindingClass::DuplicateEventId,
             bounded(
                 "SELECT DISTINCT dup.workflow_exec_id AS id FROM ( \
-                         SELECT ev.workflow_exec_id FROM harvest_events ev \
-                          GROUP BY ev.workflow_exec_id, ev.event_id \
-                         HAVING COUNT(*) > 1) dup \
-                      WHERE EXISTS (SELECT 1 FROM harvest_workflow_executions e \
-                                     WHERE e.id = dup.workflow_exec_id)",
+                     SELECT ev.workflow_exec_id FROM harvest_events ev \
+                      GROUP BY ev.workflow_exec_id, ev.event_id \
+                     HAVING COUNT(*) > 1) dup \
+                  WHERE EXISTS (SELECT 1 FROM harvest_workflow_executions e \
+                                 WHERE e.id = dup.workflow_exec_id)",
                 "sub.id::text",
                 limit,
             ),
         ));
     }
-    for (class, sql) in dangling {
-        match probe(&mut conn, class, shard_id, sql, None).await {
+    dangling
+        .into_iter()
+        .map(|(class, sql)| (class, sql, None))
+        .collect()
+}
+
+/// Run each probe and record its finding, or its error as a soft error.
+async fn run_probes(
+    conn: &mut AsyncPgConnection,
+    shard_id: i32,
+    probes: Vec<(FindingClass, String, Option<i64>)>,
+    findings: &mut Vec<Finding>,
+    soft_errors: &mut Vec<String>,
+) {
+    for (class, sql, bind) in probes {
+        match probe(conn, class, shard_id, sql, bind).await {
             Ok(Some(f)) => findings.push(f),
             Ok(None) => {}
             Err(e) => soft_errors.push(e),
         }
     }
+}
 
-    // ── Non-terminal population + newest event timestamp ────────────────
-    //
-    // Both reads feed operator-visible report fields. A swallowed error
-    // here is the worst possible failure mode. A count that reads `0` looks
-    // like a drained fleet. A `None` timestamp silently disables the
-    // cross-shard skew check. So record the error, and the shard is
-    // Undetermined rather than falsely clean.
+/// Read the non-terminal execution count and the newest event timestamp.
+///
+/// A failed read adds a soft error and returns `None` for that value.
+async fn read_population(
+    conn: &mut AsyncPgConnection,
+    soft_errors: &mut Vec<String>,
+) -> (Option<i64>, Option<jiff::Timestamp>) {
     let non_terminal: Option<i64> = match diesel::sql_query(
         "SELECT COUNT(*) AS n FROM harvest_workflow_executions \
-             WHERE state IN ('RUNNING', 'PAUSED', 'SUSPENDED')",
+         WHERE state IN ('RUNNING', 'PAUSED', 'SUSPENDED')",
     )
-    .get_result::<CountRow>(&mut conn)
+    .get_result::<CountRow>(conn)
     .await
     {
         Ok(r) => Some(r.n),
@@ -270,7 +384,7 @@ pub(super) async fn verify_shard(
 
     let latest_event_at =
         match diesel::sql_query("SELECT MAX(timestamp) AS latest FROM harvest_events")
-            .get_result::<LatestEventRow>(&mut conn)
+            .get_result::<LatestEventRow>(conn)
             .await
         {
             Ok(r) => r.latest,
@@ -279,30 +393,19 @@ pub(super) async fn verify_shard(
                 None
             }
         };
+    (non_terminal, latest_event_at)
+}
 
-    // ── Cross-shard references asserted by this shard's history ─────────
-    let mut refs = Vec::new();
-    match collect_refs(&mut conn, shard_id, options.default_shard, limit).await {
-        Ok(scan) => {
-            refs = scan.refs;
-            // A truncated scan did not adjudicate the remainder, so it is
-            // Undetermined -- never a silent pass.
-            if let Some(note) = scan.truncation {
-                soft_errors.push(note);
-            }
-            if let Some(note) = scan.undecodable {
-                soft_errors.push(note);
-            }
-            if let Some(advisory) = scan.workflow_id_targets {
-                findings.push(advisory);
-            }
-        }
-        Err(e) => soft_errors.push(e),
-    }
-
-    // ── Completion-trigger fires this shard confirms it delivered ───────
+/// Collect the completion-trigger fires this shard confirms it delivered.
+///
+/// A truncated or undecodable scan, or a failed one, adds a soft error.
+async fn collect_delivered_fires(
+    conn: &mut AsyncPgConnection,
+    limit: i64,
+    soft_errors: &mut Vec<String>,
+) -> Vec<crate::backup_verify::ResolvedFire> {
     let mut trigger_fires = Vec::new();
-    match collect_trigger_fires(&mut conn, limit).await {
+    match collect_trigger_fires(conn, limit).await {
         Ok(collected) => {
             trigger_fires = collected.fires;
             if let Some(note) = collected.truncation {
@@ -314,45 +417,5 @@ pub(super) async fn verify_shard(
         }
         Err(e) => soft_errors.push(e),
     }
-
-    // ── Replay a bounded sample of non-terminal histories ───────────────
-    let replay = match replay_sample(&mut conn, options, replayer, shard_id).await {
-        Ok((summary, mut divergences)) => {
-            findings.append(&mut divergences);
-            summary
-        }
-        Err(e) => {
-            soft_errors.push(e);
-            ReplaySummary::default()
-        }
-    };
-
-    if !soft_errors.is_empty() {
-        // Undetermined, NOT advisory: a probe that could not run found
-        // nothing because it did not look. The canonical case is a
-        // "restore" that produced an unmigrated database -- every probe
-        // errors on a missing table, and every condition reads as absent.
-        let n = soft_errors.len() as u64;
-        findings.push(Finding::new(
-            FindingClass::ProbeFailed,
-            Some(shard_id),
-            n,
-            soft_errors,
-        ));
-    }
-
-    (
-        ShardVerifyReport {
-            shard_id,
-            dsn,
-            reachable: true,
-            unreachable_reason: None,
-            latest_event_at,
-            non_terminal_executions: non_terminal.and_then(|n| u64::try_from(n).ok()),
-            replay,
-            findings,
-        },
-        refs,
-        trigger_fires,
-    )
+    trigger_fires
 }
