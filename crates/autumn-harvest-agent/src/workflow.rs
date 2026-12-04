@@ -3748,6 +3748,9 @@ const TOOL_CANCEL_POLL: Duration = Duration::from_millis(25);
 ///
 /// The run is never dropped. A cancelled tool gets the time to clean up, and
 /// its outcome is still the result of the call.
+///
+/// The check runs next to the run, not between its polls. A slow check, such
+/// as a wait for a pool connection, therefore never stalls the tool.
 async fn forward_cancellation<T, F>(
     run: impl Future<Output = T>,
     cancel: &CancellationToken,
@@ -3756,15 +3759,21 @@ async fn forward_cancellation<T, F>(
 where
     F: Future<Output = bool>,
 {
-    tokio::pin!(run);
+    let monitor = async {
+        loop {
+            tokio::time::sleep(TOOL_CANCEL_POLL).await;
+            if cancelled().await {
+                cancel.cancel();
+                return;
+            }
+        }
+    };
+    tokio::pin!(run, monitor);
+    let mut watching = true;
     loop {
         tokio::select! {
             output = &mut run => return output,
-            () = tokio::time::sleep(TOOL_CANCEL_POLL), if !cancel.is_cancelled() => {
-                if cancelled().await {
-                    cancel.cancel();
-                }
-            }
+            () = &mut monitor, if watching => watching = false,
         }
     }
 }
@@ -3986,6 +3995,22 @@ mod tests {
         let out = forward_cancellation(tool, &cancel, || std::future::ready(false)).await;
         assert_eq!(out, 7);
         assert!(!cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_slow_cancellation_check_never_stalls_the_tool() {
+        let cancel = CancellationToken::new();
+        let tool = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            7
+        };
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            forward_cancellation(tool, &cancel, std::future::pending::<bool>),
+        )
+        .await
+        .expect("the tool ends while the check hangs");
+        assert_eq!(out, 7);
     }
 
     #[tokio::test]
