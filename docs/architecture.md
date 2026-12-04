@@ -356,7 +356,7 @@ and owner terms is in [`sharding.md`](sharding.md#glossary).
 
 ### Sharding
 
-Harvest can spread workflow state across N independent Postgres databases. A single workflow's event log, task queue rows, timers, signals, and DLQ entries all live on the same shard, so per-workflow ACID guarantees are preserved without cross-shard transactions. An operator can move a quiescent workflow to another shard (`shard_rebalance.rs`, issue #964). A running workflow does not move. See [`sharding.md`](sharding.md#shard-rebalancing--migrating-quiescent-workflows-issue-964).
+Harvest can spread workflow state across N independent Postgres databases. A single workflow's event log, task queue rows, timers, signals, and DLQ entries all live on the same shard, so per-workflow ACID guarantees are preserved without cross-shard transactions. An operator can move a quiescent workflow to another shard (`shard_rebalance/`, issue #964). A running workflow does not move. See [`sharding.md`](sharding.md#shard-rebalancing--migrating-quiescent-workflows-issue-964).
 
 Key mechanics:
 
