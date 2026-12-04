@@ -75,12 +75,12 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
     (
         "docs/architecture.md",
         r"Cross-shard\s+rebalancing\s+of\s+existing\s+workflows\s+is\s+out\s+of\s+scope\.",
-        "shard rebalancing shipped (issue #964), see shard_rebalance.rs",
+        "shard rebalancing shipped (issue #964), see shard_rebalance/",
     ),
     (
         "docs/sharding.md",
         r"\(cross-shard\s+rebalancing\s+is\s+not\s+supported\)",
-        "shard rebalancing shipped (issue #964), see shard_rebalance.rs",
+        "shard rebalancing shipped (issue #964), see shard_rebalance/",
     ),
     (
         "docs/architecture.md",
