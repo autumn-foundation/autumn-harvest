@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/replication/db/fenced_conn.rs`. See `docs/ledger/README.md`.
+
+["hold_in_pass"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"
