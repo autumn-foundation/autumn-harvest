@@ -435,7 +435,7 @@ mod tests {
                         pending.push(path);
                     }
                 } else if path.extension().is_some_and(|ext| ext == "rs")
-                    && !path.ends_with("src/pq_tls.rs")
+                    && !path.ends_with("src/pq_tls/mod.rs")
                 {
                     sources.push(path);
                 }
