@@ -46,7 +46,7 @@ fn stale_dag_row_filter<'a>(workflow_name: &'a str, dag_name: &'a str) -> StaleD
 ///
 /// # Errors
 ///
-/// Returns [`HarvestError::Database`] if the probe cannot be executed.
+/// Returns [`HarvestError::Database`](crate::error::HarvestError::Database) if the probe cannot be executed.
 async fn stale_dag_rows_exist(
     conn: &mut AsyncPgConnection,
     ws: &WorkflowSchedule,

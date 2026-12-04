@@ -23,7 +23,7 @@ mod tick;
 mod tick_one;
 mod update;
 
-/// Validate a [`Schedule`] at creation time.
+/// Validate a [`Schedule`](crate::policy::Schedule) at creation time.
 ///
 /// Returns `Err` if the schedule is a `Cron` variant whose expression cannot be
 /// parsed by `croner`. `Interval` and `Manual` schedules are always valid.

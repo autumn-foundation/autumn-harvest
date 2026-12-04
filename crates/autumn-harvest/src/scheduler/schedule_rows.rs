@@ -450,7 +450,7 @@ pub(super) fn exhaustion_reconciliation_is_noop(
 /// Would the classic-DAG registration UPDATE be a no-op against `existing`?
 /// (Issue #1157, defect 3.)
 ///
-/// Mirrors the changeset in [`upsert_schedule`]. With `unified-dag-execution`
+/// Mirrors the changeset in [`upsert_schedule`](super::dag_schedule::upsert_schedule). With `unified-dag-execution`
 /// on, *both* this pass and the workflow-schedule pass reconcile every DAG.
 /// Skipping converged writes here removes half the no-op UPDATE volume.
 pub(super) fn dag_schedule_row_is_converged(

@@ -39,7 +39,7 @@ pub(super) enum AppliedScheduleUpdate {
 /// Shared in-place UPDATE body for an existing `harvest_schedules` row.
 ///
 /// Single source of truth for the update semantics of two callers. They are
-/// the startup/registration upsert ([`upsert_workflow_schedule`]) and the
+/// the startup/registration upsert ([`upsert_workflow_schedule`](super::schedule_rows::upsert_workflow_schedule)) and the
 /// operator PATCH path ([`update_workflow_schedule`], issue #771). The rules:
 ///
 /// - `next_run_at` recompute on cadence change only.
