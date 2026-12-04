@@ -138,10 +138,10 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         None,
         Running,
-        "execution.rs",
+        "execution/start.rs",
         "start_or_load_workflow_execution_collect_with_codecs_and_quota_override",
     ),
-    t(None, Running, "execution.rs", "replace_execution"),
+    t(None, Running, "execution/replace.rs", "replace_execution"),
     t(
         None,
         Running,
@@ -214,39 +214,49 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Running),
         Failed,
-        "execution.rs",
+        "execution/cascade.rs",
         "cascade_terminate_detached_child",
     ),
     t(
         Some(Paused),
         Failed,
-        "execution.rs",
+        "execution/cascade.rs",
         "cascade_terminate_detached_child",
     ),
     t(
         Some(Running),
         Cancelled,
-        "execution.rs",
+        "execution/cancel.rs",
         "cancel_workflow_execution_collect_mode",
     ),
     t(
         Some(Paused),
         Cancelled,
-        "execution.rs",
+        "execution/cancel.rs",
         "cancel_workflow_execution_collect_mode",
     ),
-    t(Some(Running), Cancelled, "execution.rs", "inline_cancel"),
-    t(Some(Paused), Cancelled, "execution.rs", "inline_cancel"),
     t(
         Some(Running),
         Cancelled,
-        "execution.rs",
+        "execution/cancel.rs",
+        "inline_cancel",
+    ),
+    t(
+        Some(Paused),
+        Cancelled,
+        "execution/cancel.rs",
+        "inline_cancel",
+    ),
+    t(
+        Some(Running),
+        Cancelled,
+        "execution/cascade.rs",
         "cascade_cancel_detached_child",
     ),
     t(
         Some(Paused),
         Cancelled,
-        "execution.rs",
+        "execution/cascade.rs",
         "cascade_cancel_detached_child",
     ),
     t(
@@ -270,20 +280,20 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Running),
         Terminated,
-        "execution.rs",
+        "execution/terminate.rs",
         "terminate_workflow_execution_collect",
     ),
     t(
         Some(Paused),
         Terminated,
-        "execution.rs",
+        "execution/terminate.rs",
         "terminate_workflow_execution_collect",
     ),
     // An operator may terminate a staged copy before activation (#1596).
     t(
         Some(Migrating),
         Terminated,
-        "execution.rs",
+        "execution/terminate.rs",
         "terminate_workflow_execution_collect",
     ),
     t(
@@ -308,14 +318,14 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Running),
         Paused,
-        "execution.rs",
+        "execution/pause.rs",
         "pause_workflow_execution",
     ),
     // The auto-resume scanner calls this writer too.
     t(
         Some(Paused),
         Running,
-        "execution.rs",
+        "execution/resume.rs",
         "resume_workflow_execution",
     ),
     // ── Exits from a terminal state ─────────────────────────────────────────
@@ -324,7 +334,7 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Failed),
         Running,
-        "execution.rs",
+        "execution/reactivate.rs",
         "reactivate_failed_execution_at",
     ),
     // DAG retry-from-node seals a closed source before it forks (issue #366).
@@ -350,25 +360,25 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Completed),
         ContinuedAsNew,
-        "execution.rs",
+        "execution/replace.rs",
         "seal_replaced_execution",
     ),
     t(
         Some(Failed),
         ContinuedAsNew,
-        "execution.rs",
+        "execution/replace.rs",
         "seal_replaced_execution",
     ),
     t(
         Some(Cancelled),
         ContinuedAsNew,
-        "execution.rs",
+        "execution/replace.rs",
         "seal_replaced_execution",
     ),
     t(
         Some(TimedOut),
         ContinuedAsNew,
-        "execution.rs",
+        "execution/replace.rs",
         "seal_replaced_execution",
     ),
     // A shard-staging vacate does the same on the target shard.

@@ -3742,10 +3742,11 @@ mod tests {
         let worker = crate::worker_source();
         let context = crate::module_source("context");
         let timeout = crate::module_source("timeout");
+        let execution = crate::module_source("execution");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout/", timeout.as_str()),
-            ("execution.rs", include_str!("execution.rs")),
+            ("execution/", execution.as_str()),
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
             ("context/", context.as_str()),
@@ -3831,15 +3832,16 @@ mod tests {
         // carry a `PAYLOAD_FIELD_KEYS` field, so identity is exact here.
         // `reset.rs` keeps its fork marker and source-execution terminal, also
         // both free of payload fields.
-        const KNOWN_IDENTITY_APPENDS: &[(&str, usize)] = &[("execution.rs", 5), ("reset.rs", 2)];
+        const KNOWN_IDENTITY_APPENDS: &[(&str, usize)] = &[("execution/", 5), ("reset.rs", 2)];
 
         let worker = crate::worker_source();
         let context = crate::module_source("context");
         let timeout = crate::module_source("timeout");
+        let execution = crate::module_source("execution");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout/", timeout.as_str()),
-            ("execution.rs", include_str!("execution.rs")),
+            ("execution/", execution.as_str()),
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
             ("context/", context.as_str()),
@@ -4021,10 +4023,11 @@ mod tests {
         const KNOWN_PLAIN_WRITES: &[(&str, &str, usize)] = &[];
         let worker = crate::worker_source();
         let timeout = crate::module_source("timeout");
+        let execution = crate::module_source("execution");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout/", timeout.as_str()),
-            ("execution.rs", include_str!("execution.rs")),
+            ("execution/", execution.as_str()),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
             ("batch.rs", include_str!("batch.rs")),
             (

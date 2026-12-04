@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/execution/replace.rs`. See `docs/ledger/README.md`.
+
+["replace_execution"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"
+
+["seal_replaced_execution"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"

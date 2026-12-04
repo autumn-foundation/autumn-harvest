@@ -53,7 +53,7 @@ history onto the new key.
 > - `ActivityCompleted.output` committed inline by `ctx.run_transactional`;
 > - `ActivityFailed.details` from a broken session;
 > - `WorkflowFailed.details` from the poison-pill reclaimer;
-> - `execution.rs`'s start paths — `WorkflowStarted.input` and
+> - the start paths in `execution/` — `WorkflowStarted.input` and
 >   `last_completion_result`, the first event of every execution;
 > - every payload-bearing `store::append_single_event` call:
 >   `ChildWorkflowStarted.input`, `ChildWorkflowCompleted.output`, a typed
