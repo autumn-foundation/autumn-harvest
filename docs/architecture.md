@@ -27,7 +27,7 @@ autumn-harvest/                 <- workspace root (each member crate sits under 
       event.rs           <- Phase 1
       context/           <- Phase 1 stubs, Phase 2 full impl (a directory since issue #2850)
       info.rs            <- Phase 1
-      builder.rs         <- Phase 1
+      builder/           <- Phase 1
       prelude.rs         <- Phase 1
       schema.rs          <- Phase 1, db feature only
       models.rs          <- Phase 1, db feature only
@@ -425,7 +425,7 @@ An agent loop can spend without limit. A budget caps the LLM tokens or the cost 
 | `context/` | 1+2 | `WorkflowContext` (replay, suspension, version gate, timers), `ActivityContext` (heartbeat channel, cancellation) |
 | `cancellation_scope.rs` | 3 | `CancellationScope` (group cancel of the activities, timers and children a body starts) and `ctx.non_cancellable` (a block that defers a workflow cancel). Issue #1984; design in `docs/design/DESIGN-1984.md` |
 | `info.rs` | 1 | `WorkflowInfo`, `ActivityInfo`, `WorkflowHandlerFn`, `ActivityHandlerFn` type aliases |
-| `builder.rs` | 1 | `HarvestBuilder` (fluent), `WorkerConfig` (queues, concurrency, timeouts) |
+| `builder/` | 1 | `HarvestBuilder` (fluent), `WorkerConfig` (queues, concurrency, timeouts) |
 | `prelude.rs` | 1 | Core glob re-export surface including macros |
 | `schema.rs` | 1 | Diesel `table!` macros, one for each table (includes `harvest_build_policies`, `harvest_build_compat`) |
 | `cached_stmt.rs` | #2651 | Keeps a constant-text statement prepared. Diesel sends every `sql_query`, every DSL `UPDATE`, every batch insert and every statement with a `sql::<T>()` fragment unnamed, so Postgres parses and plans it on each call. `CachePreparedDsl::cache_prepared` marks one statement as safe to cache, keyed by its text. `ConstSql` and `const_sql!` are a constant fragment that keeps its statement cacheable. A marked statement must come from a small fixed set of texts and must name its result columns |
