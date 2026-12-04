@@ -116,7 +116,7 @@ const CITED_CODE: &[(&str, &str, &str)] = &[
     ),
     (
         "requeue_claimed_workflow_task_after_fence",
-        "crates/autumn-harvest/src/queue.rs",
+        "crates/autumn-harvest/src/queue/requeue.rs",
         "pub async fn requeue_claimed_workflow_task_after_fence(",
     ),
     (
@@ -156,12 +156,12 @@ const CITED_CODE: &[(&str, &str, &str)] = &[
     ),
     (
         "with_shard_assignments",
-        "crates/autumn-harvest/src/builder.rs",
+        "crates/autumn-harvest/src/builder/worker_queues.rs",
         "pub fn with_shard_assignments(",
     ),
     (
         "resolve_shard_assignments",
-        "crates/autumn-harvest/src/builder.rs",
+        "crates/autumn-harvest/src/builder/worker_config.rs",
         "fn resolve_shard_assignments(",
     ),
     (

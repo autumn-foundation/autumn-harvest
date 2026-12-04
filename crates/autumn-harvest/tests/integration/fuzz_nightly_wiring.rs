@@ -378,7 +378,7 @@ fn a_change_to_the_crate_source_runs_the_pr_campaign() {
     assert!(
         files
             .iter()
-            .any(|f| f == "crates/autumn-harvest/src/replay.rs"),
+            .any(|f| f == "crates/autumn-harvest/src/replay/mod.rs"),
         "the walk must find the replayer"
     );
     let missed: Vec<&String> = files.iter().filter(|f| !covers(&paths, f)).collect();

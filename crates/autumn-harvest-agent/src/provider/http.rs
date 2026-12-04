@@ -217,17 +217,18 @@ impl From<ApiError> for AgentError {
 /// the whole prompt to the next host, because a redirect keeps a custom key
 /// header.
 ///
-/// The client uses `rustls` with the `ring` provider. The call installs that
-/// provider as the process default when no provider is installed. An app
-/// that needs another provider installs it first, then calls this, or
-/// passes its own client to the model.
+/// The client uses `rustls` with the `autumn_harvest::pq_tls` provider, which
+/// offers a hybrid post-quantum key exchange first. A model call carries the
+/// prompt and the API key, so a recorded session must stay secret. The call
+/// installs that provider as the process default when no provider is
+/// installed. An app that needs another provider installs it first, then
+/// calls this, or passes its own client to the model.
 ///
 /// # Errors
 ///
 /// A `Config` error when the client cannot be built.
 pub fn http_client(timeout: Duration) -> Result<reqwest::Client, AgentError> {
-    // An `Err` means that a provider is already installed.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    autumn_harvest::pq_tls::install_default();
     reqwest::Client::builder()
         .timeout(timeout)
         .connect_timeout(CONNECT_TIMEOUT)

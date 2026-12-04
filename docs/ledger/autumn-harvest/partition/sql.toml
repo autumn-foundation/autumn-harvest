@@ -1,0 +1,49 @@
+# Ledger profiles for `crates/autumn-harvest/src/partition/sql.rs`. See `docs/ledger/README.md`.
+
+["bounded_rename_name"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["capture_index_defs"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["exec"]
+driver = "setup"
+backend = ["postgres"]
+kind = []
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["restore_session_limits"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["scalar_bool"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["switch_off_session_limits"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"

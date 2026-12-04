@@ -8,12 +8,39 @@
 //!   a reason in [`UNREACHABLE_REJECTIONS`].
 
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::commands::{ALL, CommandKind, REJECTED_IN_LAST_CYCLE, Support, support};
 use crate::scenario::Expect;
 
 /// The `SQLite` runtime source. Its rejection messages name each feature.
-const SQLITE_RUNTIME: &str = include_str!("../../../autumn-harvest-sqlite/src/runtime.rs");
+///
+/// The runtime is a directory of modules (issue #2881). The scan reads every
+/// file in it, so a new module is covered without an edit here.
+fn sqlite_runtime() -> &'static str {
+    static SOURCE: OnceLock<String> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../autumn-harvest-sqlite/src/runtime");
+        let mut paths: Vec<_> = std::fs::read_dir(&dir)
+            .expect("the SQLite runtime directory exists")
+            .map(|entry| entry.expect("a readable directory entry").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+            .collect();
+        paths.sort();
+        assert!(
+            paths.len() > 1,
+            "the scan found no runtime modules in {}",
+            dir.display()
+        );
+        paths
+            .iter()
+            .map(|path| std::fs::read_to_string(path).expect("a readable runtime module"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
 
 /// The named rejections that no `WorkflowContext` call can reach.
 ///
@@ -37,7 +64,7 @@ const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[
 /// optionally with a field.
 fn named_rejections() -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    for line in SQLITE_RUNTIME.lines() {
+    for line in sqlite_runtime().lines() {
         let Some(open) = line.find('"') else { continue };
         let rest = &line[open + 1..];
         let Some(dash) = rest.find(" \u{2014}") else {
@@ -146,10 +173,11 @@ fn every_scenario_name_is_unique() {
 
 /// The body of `persist_terminal_pending_commands` in the `SQLite` runtime.
 fn terminal_drain_source() -> &'static str {
-    let start = SQLITE_RUNTIME
+    let source = sqlite_runtime();
+    let start = source
         .find("fn persist_terminal_pending_commands")
         .expect("the terminal drain exists");
-    let rest = &SQLITE_RUNTIME[start..];
+    let rest = &source[start..];
     let end = rest.find("\n}\n").expect("the terminal drain ends");
     &rest[..end]
 }

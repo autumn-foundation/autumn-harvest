@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/queue/rate_limit_sweep.rs`. See `docs/ledger/README.md`.
+
+["sweep_idle_rate_limit_buckets"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_rate_limit_buckets"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"

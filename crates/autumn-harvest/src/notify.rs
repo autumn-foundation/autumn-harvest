@@ -1771,7 +1771,7 @@ async fn raw_block_aborted(conn: &mut AsyncPgConnection, probe: &diesel::result:
 ///   statement timeout, that failed both statements. That is no block.
 /// - Any other rejection counts as an aborted block.
 ///
-/// The `25P02` match is locale-sensitive, as in `partition.rs`. With another
+/// The `25P02` match is locale-sensitive, as in `partition/create.rs`. With another
 /// `lc_messages`, the last rule still finds an aborted block. Its `25P02`
 /// message differs from the probe error. A wrong `false` would let the
 /// `COMMIT` of the caller roll back silently. Doubt therefore resolves to an
