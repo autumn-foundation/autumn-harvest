@@ -73,7 +73,7 @@ fn metrics_rs_recorder_wires_into_telemetry_config() {
 // ---------------------------------------------------------------------------
 // Bridge-coverage tests (issue #754 adapter bug fix).
 //
-// The adapter's module doc promises "All `METRIC_*` names from `telemetry.rs`
+// The adapter's module doc promises "All `METRIC_*` names from the `telemetry` module
 // are forwarded verbatim". `record_workflow_timeout`,
 // `record_payload_observed`, and `record_payload_rejected` once fell through
 // to the trait's no-op defaults. A Prometheus scrape then never saw

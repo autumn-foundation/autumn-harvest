@@ -898,7 +898,7 @@ fn capability_miss_paging_rule_prose_is_cause_neutral() {
 ///
 /// Sibling of [`capability_miss_paging_rule_prose_is_cause_neutral`], which pins
 /// the alert pack and the runbook. The label constant in
-/// `src/telemetry.rs` is the surface a consumer writing a CUSTOM alert reads,
+/// `src/telemetry/` is the surface a consumer writing a CUSTOM alert reads,
 /// and it carried the same false conclusion. Both must state it, so a future
 /// edit that repairs one and leaves the other still fails.
 ///
@@ -1224,18 +1224,17 @@ fn rustdoc_above_field(source: &str, field: &str) -> String {
 }
 
 /// Reads the contiguous `///` block immediately above a `pub const` in
-/// `src/telemetry.rs`.
+/// `src/telemetry/`.
 ///
 /// Walking BACKWARD from the declaration is what makes this reformat-tolerant:
 /// it needs no fixed line numbers and no assumption about how the doc wraps.
 fn rustdoc_above_const(name: &str) -> String {
-    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/telemetry.rs"))
-        .expect("failed to read src/telemetry.rs");
+    let source = super::docs_guard_support::telemetry_source();
     let lines: Vec<&str> = source.lines().collect();
     let decl = lines
         .iter()
         .position(|line| line.starts_with(&format!("pub const {name}:")))
-        .unwrap_or_else(|| panic!("`pub const {name}` must exist in src/telemetry.rs"));
+        .unwrap_or_else(|| panic!("`pub const {name}` must exist in src/telemetry/"));
 
     let mut doc: Vec<&str> = Vec::new();
     for line in lines[..decl].iter().rev() {
