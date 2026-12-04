@@ -78,7 +78,7 @@
 //! `pool.get().await` is an *unbounded* wait. A sweep that reached back into
 //! its own pool for a second connection parks forever on a one-connection
 //! pool. It then wedges every later resident of that scanner tick. That is the
-//! hazard `codec_rotation.rs` and `audit_export.rs` were both fixed for. Three rules
+//! hazard `codec_rotation.rs` and `audit_export/` were both fixed for. Three rules
 //! keep that from happening here:
 //!
 //! * The caller's own shard is probed on the **connection the caller already
