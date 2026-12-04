@@ -2018,7 +2018,8 @@ With the durable stores of the `stores` module, the erase removes the
 data of the agent from each store:
 
 - Each transcript row of the session of the agent goes.
-- The memory row stays as an empty tombstone, with no entry and no key.
+- The memory row stays as a tombstone, with no entry and no key. It holds
+  only the generation of the scope, which the clear moves on.
 - The episode row stays as a tombstone. It holds the generation, the key
   of the clear and its result: the episode count and the fact hash of
   each derived fact (16 hex digits of SHA-256). It holds no episode text.
@@ -2153,7 +2154,14 @@ fn support(
   subject of its entry, and needs no episode. The write drops a remove of
   an entry with a label that the pass lacks, and an edit whose target is
   gone. A dropped edit consumes its episodes. The report counts it under
-  `edits_dropped`, with a reason in `edit_drops`.
+  `edits_dropped`, with a reason in `edit_drops`. The store runs these
+  checks inside its atomic write, through `MemoryStore::apply_guarded`, on
+  the live entry (issue #2912). So a label that another run adds after the
+  read still stops the remove. The built-in stores close the race. The
+  trait default checks a fresh read before the write, so a custom store
+  keeps working, but it closes the race only when it overrides the method.
+- **Reply.** The pass reads the first JSON object of the reply that holds
+  a `facts` list. Text around it may hold braces (issue #2912).
 - **Dates.** Each episode in the request has a UTC `date`. The pass writes
   a value that can change, such as a setting, as of that date.
 - **Output cap.** The engine sets no cap on the reply of a pass. An app
@@ -2191,7 +2199,10 @@ fn support(
   recorded before these counts replays with no count. `harvest agents
   erase` also erases each pass that a schedule started, by the search
   attribute `agent_consolidation_of`. A pass that runs across
-  the reset writes no fact after it and ends as `reset`. A pass that still
+  the reset writes no fact after it and ends as `reset`. The pass reads
+  the memory generation, and each clear moves it on. The guarded write
+  compares it in the same atomic write, so a reset between the episode
+  check and the write still stops the pass (issue #2912). A pass that still
   runs is a failure in the report, so erase again after it ends.
 
 The crate ships `InMemoryEpisodeStore`, and the durable

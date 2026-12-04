@@ -124,7 +124,9 @@ impl Patterns {
     /// Compiles each pattern.
     pub fn new() -> Result<Self> {
         Ok(Self {
-            field: pycompat::regex(r"^\s*(?:pub\s+)?(\w+)\s*:\s*([\w:<>]+)\s*,?\s*$")?,
+            field: pycompat::regex(
+                r"^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:\s*([\w:<>]+)\s*,?\s*$",
+            )?,
             strukt: pycompat::regex(r"(?s)struct\s+(\w+)\s*\{(.*?)\n\}")?,
             option: pycompat::regex(r"^Option<(.+)>$")?,
             env_var_call: pycompat::regex(r#"env\.var\("([A-Z0-9_]+)"\)"#)?,
@@ -132,7 +134,7 @@ impl Patterns {
             long_name: pycompat::regex(r#"long\s*=\s*"([^"]+)""#)?,
             bare_long: pycompat::regex(r"(?:^|,)\s*long\s*(?:,|$)")?,
             env_name: pycompat::regex(r#"env\s*=\s*"([A-Z0-9_]+)""#)?,
-            next_field: pycompat::regex(r"^\s*(?:pub\s+)?(\w+)\s*:")?,
+            next_field: pycompat::regex(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(\w+)\s*:")?,
             blockquote: pycompat::regex(r"^(>[ \t]*)")?,
             fence_open: pycompat::regex(r"^[ \t]{0,3}(`{3,}|~{3,})\s*([\w+-]*)")?,
             section_header: pycompat::regex(r"^\s*\[([\w.]+)\]\s*$")?,
@@ -693,6 +695,16 @@ mod tests {
             env_tokens(text),
             ["AUTUMN_HARVEST__DB_URL", "AUTUMN_HARVEST_Z"]
         );
+    }
+
+    #[test]
+    fn a_restricted_field_still_gives_its_flag() {
+        let src = "#[arg(long)]\npub(crate) output: Format,\n#[arg(long)]\npub wait: bool,\n#[arg(long)]\ndepth: u8,\n";
+        let (mut flags, mut env) = (HashSet::new(), HashSet::new());
+        scan_cli_file(&pats(), src, &mut flags, &mut env);
+        let mut flags: Vec<String> = flags.into_iter().collect();
+        flags.sort();
+        assert_eq!(flags, ["depth", "output", "wait"]);
     }
 
     #[test]
