@@ -136,7 +136,7 @@ fn record_quota_rejected_metric(
 ///
 /// Described so [`enforce_quota_admission`] can dry-run its own credit, under
 /// its own quota lock. See that function's doc comment (issue #1228).
-pub(super) struct PendingSupersede<'a> {
+pub struct PendingSupersede<'a> {
     pub(crate) concurrency_key: &'a str,
     pub(crate) concurrency_limit: u32,
     pub(crate) self_exec_id: ExecutionId,

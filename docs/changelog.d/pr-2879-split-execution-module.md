@@ -15,8 +15,8 @@ signature changes. The other edits are visibility, imports and paths:
 - A private item that another file uses is `pub(super)`. So is a private
   field or method that another file reads.
 - A `pub(crate)` item is `pub` in its private file, and `mod.rs` re-exports
-  it as `pub(crate)`. Two `pub(crate)` items that no other module used are
-  now `pub(super)` or private.
+  it as `pub(crate)`. `REPLACEABLE_PRIOR_STATES` was `pub(crate)`, and no
+  other module used it, so it is now private.
 - Each file lists its imports. `with_start.rs` re-exports the
   `with_start_params!` macro to the two with-start routes.
 
