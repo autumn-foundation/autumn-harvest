@@ -7542,7 +7542,7 @@ fn preview_page_explains_an_auto_paused_schedule() {
 
 // -- issue #1293 regression --
 
-/// The scheduler's secondary `end_at` guard in `scheduler.rs` rejects a
+/// The scheduler's secondary `end_at` guard in `scheduler/` rejects a
 /// fire when the jitter-adjusted `effective_fire_time` is at or past
 /// `end_at`. It rejects the fire even when the raw slot is still before
 /// `end_at`. This predicate must judge the same pending time. Otherwise

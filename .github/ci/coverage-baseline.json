@@ -19,7 +19,7 @@
       "lines": 98.11,
       "branches": 77.74
     },
-    "crates/autumn-harvest/src/scheduler.rs": {
+    "crates/autumn-harvest/src/scheduler/": {
       "lines": 90.66,
       "branches": 73.25
     },

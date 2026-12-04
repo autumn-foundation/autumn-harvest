@@ -58,7 +58,7 @@ pub fn add_jitter_offset(
 ///
 /// Every `harvest_schedules` read site that surfaces this value uses it. Keep
 /// the scheduler's exhaustion check (`tick_one_workflow_schedule` in
-/// `scheduler.rs`) in sync with this formula. Callers map this over an
+/// `scheduler/`) in sync with this formula. Callers map this over an
 /// `Option<i32> max_runs`, where `None` means unlimited.
 pub fn remaining_runs_budget(max_runs: i32, runs_started: i32) -> i32 {
     (max_runs - runs_started).max(0)
