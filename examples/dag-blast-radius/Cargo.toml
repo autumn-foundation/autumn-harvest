@@ -1,0 +1,22 @@
+[package]
+name = "dag-blast-radius"
+description = "Ranks the activities of a DAG by the tasks that their outage costs a run"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "dag-blast-radius"
+path = "src/main.rs"
+
+[dependencies]
+# The analysis reads only the DAG builder and the trigger rules. It needs no
+# database, so the example turns off every default feature.
+autumn-harvest = { version = "0.11.0", path = "../../autumn-harvest", default-features = false }
+
+[lints]
+workspace = true

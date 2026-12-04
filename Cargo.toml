@@ -22,6 +22,7 @@ members = [
     "examples/autoresearch",
     "examples/billing-autumn-web",
     "examples/claude-agent-daemon",
+    "examples/dag-blast-radius",
     "examples/quickstart",
     "examples/recall-eval",
     "examples/rhai-scripts",

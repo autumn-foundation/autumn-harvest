@@ -2506,6 +2506,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dag-blast-radius"
+version = "0.11.0"
+dependencies = [
+ "autumn-harvest",
+]
+
+[[package]]
 name = "darling"
 version = "0.20.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

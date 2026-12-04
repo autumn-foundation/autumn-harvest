@@ -1459,6 +1459,10 @@ jobs:
       - name: "Run agent-strategies example tests (issue #2450)"
         if: needs.changes.outputs.code == 'true' && matrix.shard == 0
         run: cargo test -p agent-strategies
+      # The DAG blast radius example is pure and needs no service.
+      - name: "Run dag-blast-radius example tests"
+        if: needs.changes.outputs.code == 'true' && matrix.shard == 0
+        run: cargo test -p dag-blast-radius
       - name: "Run the agent-strategies example offline (issue #2450)"
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true' && matrix.shard == 0
         run: |
@@ -2896,6 +2900,10 @@ jobs:
         run: cargo clippy -p agent-mesh --all-targets --no-deps -- -D warnings
       - name: "Clippy agent-strategies example (issue #2450)"
         run: cargo clippy -p agent-strategies --all-targets --no-deps -- -D warnings
+      # The DAG blast radius example. `--no-deps` for the same reason as the
+      # daemon above: it uses `autumn-harvest` with no default features.
+      - name: Clippy dag-blast-radius example
+        run: cargo clippy -p dag-blast-radius --all-targets --no-deps -- -D warnings
       # The durable Rhai script example. `--no-deps` for the same reason as
       # the daemon above: it uses `autumn-harvest` with no default features.
       - name: Clippy rhai-scripts example
