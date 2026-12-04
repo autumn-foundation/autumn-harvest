@@ -469,6 +469,7 @@ linux        autumn-harvest-redis   tls_redis                        -          
 linux        autumn-harvest-redis   worker_dispatch_e2e              -                          -
 linux        history-load-gate      postgres                         -                          -
 linux        standalone-runner      acceptance                       -                          -
+linuxpart    autumn-harvest         integration                      -                          activity_history_read_tests
 linuxpart    autumn-harvest         integration                      -                          append_only_guard_tests
 linuxpart    autumn-harvest         integration                      -                          cache_delta_load_tests
 linuxpart    autumn-harvest         integration                      -                          dst_differential_tests

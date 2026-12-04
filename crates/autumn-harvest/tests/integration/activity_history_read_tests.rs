@@ -22,9 +22,11 @@ use autumn_harvest::queue::{self, EnqueueParams, TaskType};
 use autumn_harvest::store;
 use autumn_harvest::types::{ActivityExecId, ExecutionId};
 use autumn_harvest::worker::{
-    append_activity_started_for_test, finalize_activity_completion, finalize_activity_failure,
+    activity_events_sql_for_test, append_activity_started_for_test, finalize_activity_completion,
+    finalize_activity_failure,
 };
-use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use diesel::QueryableByName;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use jiff::Timestamp;
 use uuid::Uuid;
 
@@ -335,4 +337,97 @@ async fn a_task_without_an_activity_id_matches_by_name() {
     .await
     .expect("start");
     assert_eq!(started, Some(activity_id));
+}
+
+/// One line of an `EXPLAIN` result.
+#[derive(QueryableByName)]
+struct PlanLine {
+    #[diesel(sql_type = diesel::sql_types::Text, column_name = "QUERY PLAN")]
+    line: String,
+}
+
+/// The names of `idx_harvest_events_activity_pending` and of each copy that
+/// the partitioned layout made on a partition.
+async fn pending_index_names(conn: &mut AsyncPgConnection) -> Vec<String> {
+    #[derive(QueryableByName)]
+    struct IndexName {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        relname: String,
+    }
+    diesel::sql_query(
+        "SELECT c.relname::text AS relname FROM pg_index i \
+         JOIN pg_class c ON c.oid = i.indexrelid \
+         WHERE pg_get_indexdef(i.indexrelid) LIKE '%(event_data #>> ''{data,activity_id}''::text[])%' \
+           AND pg_get_indexdef(i.indexrelid) LIKE '%''ActivityCompleted''%'",
+    )
+    .load::<IndexName>(conn)
+    .await
+    .expect("index names")
+    .into_iter()
+    .map(|row| row.relname)
+    .collect()
+}
+
+/// The pending read seeks `idx_harvest_events_activity_pending` (issue
+/// #2784).
+///
+/// Without that index, the read visits every event of the run. The check
+/// plans the exact statement text of the read, as a generic plan, because
+/// the connection caches it as a prepared statement. A sequential scan is
+/// off, as in the Ledger census, so the tiny test table cannot hide the
+/// choice. The partitioned layout copies the index to each partition, so
+/// any copy counts.
+#[tokio::test]
+async fn the_pending_read_seeks_the_activity_pending_index() {
+    let (mut conn, _container) = connect().await;
+    let (codecs, _counter) = counting_codecs();
+    let activity_id = ActivityExecId::new();
+    let exec_id = seed_run(&mut conn, &codecs, &[scheduled(activity_id, ACTIVITY)]).await;
+
+    let names = pending_index_names(&mut conn).await;
+    assert!(
+        names
+            .iter()
+            .any(|name| name == "idx_harvest_events_activity_pending"),
+        "no idx_harvest_events_activity_pending: {names:?}"
+    );
+
+    let sql = activity_events_sql_for_test();
+    conn.batch_execute(&format!(
+        "SET plan_cache_mode = force_generic_plan; \
+         SET enable_seqscan = off; \
+         PREPARE activity_events_plan(uuid, text) AS {sql}"
+    ))
+    .await
+    .expect("prepare the pending read");
+    let plan: Vec<String> = diesel::sql_query(format!(
+        "EXPLAIN EXECUTE activity_events_plan('{}', '{}')",
+        exec_id.as_uuid(),
+        activity_id.as_uuid()
+    ))
+    .load::<PlanLine>(&mut conn)
+    .await
+    .expect("explain the pending read")
+    .into_iter()
+    .map(|row| row.line)
+    .collect();
+    conn.batch_execute("DEALLOCATE activity_events_plan; RESET ALL")
+        .await
+        .expect("reset");
+
+    let plan_text = plan.join("\n");
+    let scans: Vec<&String> = plan
+        .iter()
+        .filter(|line| line.contains(" on harvest_events") || line.contains(" on harvest_events_"))
+        .collect();
+    assert!(!scans.is_empty(), "no scan of harvest_events:\n{plan_text}");
+    for scan in scans {
+        assert!(
+            scan.contains("Index Scan using ")
+                && names
+                    .iter()
+                    .any(|name| scan.contains(&format!("using {name} "))),
+            "the read does not seek the pending index:\n{plan_text}"
+        );
+    }
 }
