@@ -777,6 +777,54 @@ when every client presents a certificate.
 
 ---
 
+## Post-quantum TLS key exchange (issue #2865)
+
+A quantum adversary breaks the classical key exchange of TLS (ECDHE over
+X25519, P-256 or P-384). Traffic recorded today can be decrypted later. The
+NSA advisory of 2 December 2026 asks for an immediate move to post-quantum
+cryptography. Epic #2870 tracks that move.
+
+Every TLS client that Harvest opens offers the hybrid `X25519MLKEM768` group
+first. It combines X25519 with ML-KEM-768 (FIPS 203), so a session stays
+secret while either part holds. The clients are the Postgres connections of
+`pg_tls` and `harvest migrate`, the Redis adapter, the plugin HTTP clients
+(webhooks, completion callbacks, connectors), the agent model providers and
+the CLI. `autumn_harvest::pq_tls` holds the provider.
+
+- The provider is `aws-lc-rs`. The `ring` provider has no post-quantum group.
+  A build therefore needs cmake and a C compiler.
+- A peer without ML-KEM answers with a `HelloRetryRequest`. The connection
+  then uses a classical group, so no existing server breaks. Postgres and
+  Redis servers built on OpenSSL 3.5 or later support `X25519MLKEM768`.
+- `MLKEM1024`, the CNSA 2.0 parameter set, is the second choice.
+- An application that installs its own process provider first keeps it.
+  Harvest logs a warning when that provider does not prefer a post-quantum
+  group.
+
+### Crypto inventory (issue #2869)
+
+This table records each public surface, its algorithm, and its quantum
+status. Update it when a surface or an algorithm changes.
+
+| Surface | Algorithm | Quantum status | Tracking |
+|---|---|---|---|
+| Outbound TLS (Postgres, Redis, HTTP, model providers, CLI) | Hybrid `X25519MLKEM768`, classical fallback | Safe when the peer supports ML-KEM | #2865, policy in #2866 |
+| Inbound TLS (autumn-web `[server.tls]`, mTLS) | ECDHE through `ring` | Broken by a quantum adversary | #2868, needs autumn-web |
+| WASM module publisher signatures | Ed25519 | Broken by a quantum adversary | #2867 |
+| OIDC and JWT verification | RS256, ES256 or EdDSA, as the identity provider chooses | Broken by a quantum adversary | No change until providers ship ML-DSA for JOSE |
+| Release signing (Sigstore keyless, GitHub attestations) | ECDSA P-256 | Broken by a quantum adversary | Owned by Sigstore |
+| Kafka (`rdkafka`, vendored librdkafka) | The groups of the linked OpenSSL | Safe with OpenSSL 3.5 or later | None |
+| Payload codec, owner disk cache | AES-256-GCM | Safe | None |
+| Webhook, completion callback, audit chain and hot swap MACs | HMAC-SHA-256 | Safe | None |
+| API token hashes, content hashes | SHA-256 | Safe | None |
+
+Grover's algorithm halves the effective key length of a symmetric cipher.
+AES-256 and HMAC-SHA-256 therefore keep about 128 bits of security.
+
+Inbound TLS is not covered yet. autumn-web terminates `[server.tls]` with the
+`ring` provider (issue #2868). A deployment that needs a post-quantum
+management API terminates TLS at a proxy that supports `X25519MLKEM768`.
+
 ## API rate limiting
 
 Issue #1827. One client or one leaked token can flood the start, signal and

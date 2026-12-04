@@ -1129,8 +1129,10 @@ The embedded Vantage UI (`harvest_ui_router`, typically mounted at `/api/harvest
   with `--no-default-features` for pure compile-checks on systems without
   libpq.
 - The `tls` feature is enabled by default. It lets LISTEN/NOTIFY connections
-  use `sslmode=require`, and it compiles `ring`. A build with
-  `default-features = false` must list `tls` to keep it.
+  use `sslmode=require`. It compiles `aws-lc-rs` for the post-quantum
+  `X25519MLKEM768` key exchange, so the build needs cmake and a C compiler
+  (issue #2865). A build with `default-features = false` must list `tls` to
+  keep it.
 
 ## Status
 
