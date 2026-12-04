@@ -12,7 +12,10 @@ use jiff::Timestamp;
 /// *separate* impediment, and several can hold at once. A queue can be paused
 /// while a breaker is open and a bucket is empty. The classifier ranks them.
 /// An enum would destroy the information that the precedence ladder consumes.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool names a separate impediment that can co-occur; the precedence ladder ranks them"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingActivityFacts {
     /// The activity's registered name, where the task row carries one.
