@@ -1,0 +1,73 @@
+# Ledger profiles for `crates/autumn-harvest/src/partition/preflight.rs`. See `docs/ledger/README.md`.
+
+["constraint_backed_unique_indexes_on_partitioned_parent"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["ddl", "read"]
+tables = ["entity", "harvest_events", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["dependent_views"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["explicitly_published_by"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["inbound_foreign_keys"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["incompatible_publications"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["operator_triggers"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["row_security_config"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["unique_indexes_missing_cohort"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["unreplayable_constraints"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"

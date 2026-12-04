@@ -11,7 +11,7 @@
 //! It does not shorten rationale. This codebase carries long "why"
 //! comments on purpose, and they are load-bearing. One example is the ABBA
 //! lock-order argument at `materialize_due_child_timeout_deadlines`.
-//! Another is the `cohort` key argument in `partition.rs`. A third is the
+//! Another is the `cohort` key argument in `partition/mod.rs`. A third is the
 //! codec-rotation scope guarantee, which `CLAUDE.md` cites as the proof that
 //! exception #3 is safe.
 //! A reader who deletes those to reach a word budget destroys the only
