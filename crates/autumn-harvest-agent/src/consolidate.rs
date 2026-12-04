@@ -39,6 +39,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use autumn_harvest::failure::{ActivityFailure, IntoActivityErrorString};
@@ -52,9 +53,11 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{AgentId, AgentMemory, AgentProfile};
 use crate::consolidate_all::{CONSOLIDATE_ALL_WORKFLOW_NAME, ConsolidateAll};
 use crate::episode::{Appended, Episode, EpisodeReset, EpisodeSettings, PassMark, fact_hash};
-use crate::error::ErrorKind;
+use crate::error::{AgentError, ErrorKind};
 use crate::harness::{AgentHarness, model_failure};
-use crate::memory::{EditKey, Guarded, MemoryBlock, MemoryOp, MemoryScope, WriteGuard, escape};
+use crate::memory::{
+    EditKey, Guarded, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, WriteGuard, escape,
+};
 use crate::message::{ChatMessage, ChatRole, ContentPart, StopReason, TokenUsage};
 use crate::model::{BoxFuture, ChatRequest};
 use crate::workflow::harness;
@@ -1266,6 +1269,74 @@ fn target_is_held(fact: &PassFact, blocks: &[MemoryBlock], label: &str) -> bool 
     block.entries.iter().any(|entry| entry.contains(target))
 }
 
+/// Apply the fact `fact` of `write` with its guard. Returns the store
+/// answer, and whether the target was gone on the row of the write.
+async fn apply_fact(
+    harness: &AgentHarness,
+    memory: &dyn MemoryStore,
+    write: &FactWrite,
+    fact: &PassFact,
+) -> Result<(Result<Guarded, AgentError>, bool), String> {
+    let key = fact.key(&write.mark.key);
+    // The check records whether the target was held on the row of
+    // the write. A refusal is then judged on that row, not on a
+    // later read that another writer may have changed.
+    let held = AtomicU8::new(TARGET_UNSEEN);
+    let check = |blocks: &[MemoryBlock]| {
+        if fact.verb.is_add() {
+            return None;
+        }
+        let seen = if target_is_held(fact, blocks, &write.block) {
+            TARGET_HELD
+        } else {
+            TARGET_GONE
+        };
+        held.store(seen, Ordering::Relaxed);
+        edit_drop(fact, blocks, write)
+    };
+    let guard = WriteGuard {
+        generation: write.memory_generation,
+        check: &check,
+    };
+    let applied = harness
+        .hooked_agent(
+            "the memory store",
+            memory.apply_guarded(
+                &write.memory_scope,
+                fact.op(&write.block),
+                &key,
+                &write.labels,
+                guard,
+            ),
+        )
+        .await?;
+    let gone = match &applied {
+        Err(err) if err.kind() == ErrorKind::Tool && !fact.verb.is_add() => {
+            match held.load(Ordering::Relaxed) {
+                TARGET_GONE => true,
+                TARGET_HELD => false,
+                // A stored key skips the guard. The stored error is
+                // then judged on a fresh read, as a retry was before.
+                _ => {
+                    let blocks = harness
+                        .hooked("the memory store", memory.load(&write.memory_scope))
+                        .await?;
+                    !target_is_held(fact, &blocks, &write.block)
+                }
+            }
+        }
+        _ => false,
+    };
+    Ok((applied, gone))
+}
+
+/// The guard check of an edit did not run, because the key was stored.
+const TARGET_UNSEEN: u8 = 0;
+/// The row of the write held the target of the edit.
+const TARGET_HELD: u8 = 1;
+/// The row of the write did not hold the target of the edit.
+const TARGET_GONE: u8 = 2;
+
 /// Write the facts of a pass, then mark its episodes.
 ///
 /// A store refusal of one fact, such as a full block or a store that keeps
@@ -1314,41 +1385,7 @@ pub(crate) async fn write_facts(
             if log.generation() != write.mark.generation {
                 return Ok(reset());
             }
-            let key = fact.key(&write.mark.key);
-            let check = |blocks: &[MemoryBlock]| {
-                if fact.verb.is_add() {
-                    None
-                } else {
-                    edit_drop(fact, blocks, &write)
-                }
-            };
-            let guard = WriteGuard {
-                generation: write.memory_generation,
-                check: &check,
-            };
-            let applied = harness
-                .hooked_agent(
-                    "the memory store",
-                    memory.apply_guarded(
-                        &write.memory_scope,
-                        fact.op(&write.block),
-                        &key,
-                        &write.labels,
-                        guard,
-                    ),
-                )
-                .await?;
-            let gone = match &applied {
-                Err(err) if err.kind() == ErrorKind::Tool && !fact.verb.is_add() => {
-                    // The answer only names the drop, so a later read is
-                    // enough here. The guard already judged the live row.
-                    let blocks = harness
-                        .hooked("the memory store", memory.load(&write.memory_scope))
-                        .await?;
-                    !target_is_held(fact, &blocks, &write.block)
-                }
-                _ => false,
-            };
+            let (applied, gone) = apply_fact(harness, memory.as_ref(), &write, fact).await?;
             match applied {
                 Ok(Guarded::Cleared) => return Ok(reset()),
                 Ok(Guarded::Dropped(reason)) => out.edit_drops.push(reason),
@@ -2464,6 +2501,9 @@ mod tests {
         Taint,
         /// `Control::ResetMemory` clears the episodes, then the memory.
         Reset,
+        /// Another run removes the target. This race fires on a read of the
+        /// blocks, so it lands after a write that the store refused.
+        RemoveOnRead,
     }
 
     /// A memory store that lets another writer act once, after the pass
@@ -2481,10 +2521,13 @@ mod tests {
     }
 
     impl Racing {
-        async fn fire(&self, scope: &MemoryScope) {
+        /// Fire the race once. `on_read` is true for a read of the blocks.
+        async fn fire(&self, scope: &MemoryScope, on_read: bool) {
             use crate::episode::EpisodeStore;
             use crate::memory::MemoryStore;
-            if self.fired.swap(true, Ordering::SeqCst) {
+            if on_read != matches!(self.race, Race::RemoveOnRead)
+                || self.fired.swap(true, Ordering::SeqCst)
+            {
                 return;
             }
             match self.race {
@@ -2506,6 +2549,16 @@ mod tests {
                         .unwrap();
                     self.inner.clear(scope).await.unwrap();
                 }
+                Race::RemoveOnRead => {
+                    let remove = MemoryOp::Remove {
+                        block: "memory".to_owned(),
+                        old: self.target.clone(),
+                    };
+                    self.inner
+                        .apply(scope, remove, &EditKey::new("other-run"))
+                        .await
+                        .unwrap();
+                }
             }
         }
     }
@@ -2515,7 +2568,10 @@ mod tests {
             &'a self,
             scope: &'a MemoryScope,
         ) -> crate::model::BoxFuture<'a, Result<Vec<MemoryBlock>, AgentError>> {
-            self.inner.load(scope)
+            Box::pin(async move {
+                self.fire(scope, true).await;
+                self.inner.load(scope).await
+            })
         }
 
         fn apply<'a>(
@@ -2525,7 +2581,7 @@ mod tests {
             key: &'a EditKey,
         ) -> crate::model::BoxFuture<'a, Result<MemoryBlock, AgentError>> {
             Box::pin(async move {
-                self.fire(scope).await;
+                self.fire(scope, false).await;
                 self.inner.apply(scope, op, key).await
             })
         }
@@ -2538,7 +2594,7 @@ mod tests {
             labels: &'a BTreeSet<String>,
         ) -> crate::model::BoxFuture<'a, Result<MemoryBlock, AgentError>> {
             Box::pin(async move {
-                self.fire(scope).await;
+                self.fire(scope, false).await;
                 self.inner.apply_labelled(scope, op, key, labels).await
             })
         }
@@ -2559,7 +2615,7 @@ mod tests {
             guard: crate::memory::WriteGuard<'a>,
         ) -> crate::model::BoxFuture<'a, Result<crate::memory::Guarded, AgentError>> {
             Box::pin(async move {
-                self.fire(scope).await;
+                self.fire(scope, false).await;
                 self.inner
                     .apply_guarded(scope, op, key, labels, guard)
                     .await
@@ -2662,6 +2718,30 @@ mod tests {
         assert!(written.reset, "{written:?}");
         assert_eq!(written.refusals.len(), 0, "{:?}", written.refusals);
         assert_eq!(held(&memory).await.entries.len(), 0);
+    }
+
+    /// A replace that does not fit is a refusal, judged on the row of the
+    /// write. Another run that removes the target after the refusal does not
+    /// turn it into a drop, so the sources stay unconsolidated.
+    #[tokio::test]
+    async fn a_refused_replace_keeps_its_sources_when_the_target_goes_later() {
+        use crate::episode::EpisodeStore;
+        let entry = "ada likes tea [episodes: e0]";
+        let (harness, _, episodes, read) = race_fixture(entry, Race::RemoveOnRead).await;
+        let huge = format!("{} [episodes: e1]", "x".repeat(100_000));
+        let write = edit_write(
+            &read,
+            vec![PassFact::replace(
+                entry.to_owned(),
+                huge,
+                vec!["e1".to_owned()],
+            )],
+        );
+        let written = write_facts(&harness, write).await.unwrap();
+        assert_eq!(written.refusals.len(), 1, "{written:?}");
+        assert_eq!(written.edit_drops.len(), 0, "{written:?}");
+        let log = episodes.load(&read.episode_scope).await.unwrap();
+        assert_eq!(log.pending(10).len(), 1, "the refused replace keeps e1");
     }
 
     fn reply_of(text: &str) -> Option<Vec<ProposedFact>> {
