@@ -104,7 +104,7 @@ fn adr_cites_the_flood_test_that_proves_the_bound() {
 #[test]
 fn adr_amendment_cites_real_apis_and_tests() {
     let adr = read(ADR);
-    let retention = read("crates/autumn-harvest/src/retention.rs");
+    let retention = read("crates/autumn-harvest/src/retention/config.rs");
     let tenant = read("crates/autumn-harvest-plugin/src/tenant.rs");
     for (api, source, sig) in [
         (

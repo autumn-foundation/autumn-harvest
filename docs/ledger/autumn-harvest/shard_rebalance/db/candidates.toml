@@ -1,0 +1,8 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/candidates.rs`. See `docs/ledger/README.md`.
+
+["list_migration_candidates"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_shard_migrations", "harvest_workflow_executions"]
+measured = "unmeasured"
