@@ -37,7 +37,7 @@ it returns or blocks on Harvest futures (issue #1797). Returns one of:
 - `TaskFailed { error }` — handler waited on a foreign future past the deadlock timeout; the task is retried
 - `ContinuedAsNew { input, new_workflow_type }` — handler called `continue_as_new`; the worker starts a fresh execution of the same workflow id with `input`; `new_workflow_type` names the successor type, or `None` keeps it
 
-### 3. HistoryMatcher (`replay.rs`)
+### 3. HistoryMatcher (`replay/`)
 
 Walks through recorded `WorkflowEvent`s during replay:
 
