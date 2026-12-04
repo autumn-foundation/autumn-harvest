@@ -100,7 +100,7 @@ pub use config::{
 };
 #[cfg(feature = "db")]
 use ident::{qualified, quote_ident};
-#[cfg(feature = "db")]
+#[cfg(any(feature = "db", test))]
 use registry::HELD;
 pub use registry::{
     DefaultShardConflict, FenceRegistry, ModeReservation, PinConflict, PublishConflict,
