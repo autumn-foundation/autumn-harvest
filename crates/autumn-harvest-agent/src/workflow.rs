@@ -3585,9 +3585,10 @@ pub(crate) fn harness(ctx: &ActivityContext) -> Result<&AgentHarness, String> {
 /// A rate limit, a transport fault, an outage or a timeout retries with
 /// backoff. Any other failure fails the call at once.
 ///
-/// The turn first runs the LLM budget check of its workflow type (issue
-/// #1997). A spent budget refuses the turn before the model call, and the
-/// loop ends under `budget_exceeded`.
+/// The turn runs the LLM budget check of its workflow type (issue #1997)
+/// before a live model call. A spent budget refuses the turn, and the loop
+/// ends under `budget_exceeded`. A response cache hit calls no model, so a
+/// spent budget still lets it through (issue #2913).
 ///
 /// A turn that calls the model records one call in the agent cost ledger
 /// (issue #1996). `AgentModel::model_id` names the model, and
@@ -3610,7 +3611,6 @@ pub async fn agent_model_turn(
     request: ModelTurnRequest,
 ) -> Result<ModelTurn, String> {
     let harness = harness(ctx)?;
-    harness.check_budget(|| ctx.check_llm_budget()).await?;
     let tenant = cache_tenant(ctx, harness, &request).await;
     let model = request.model.clone();
     // Live text goes to the progress channel of the run. Nothing is stored.
@@ -3626,6 +3626,7 @@ pub async fn agent_model_turn(
             |_content| {},
             Some(&publish),
             autumn_harvest::time::Timestamp::now(),
+            || harness.check_budget(|| ctx.check_llm_budget()),
         )
         .await?;
     if let Some(latency) = latency {

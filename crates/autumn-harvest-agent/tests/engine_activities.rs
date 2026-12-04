@@ -286,6 +286,63 @@ async fn the_harness_hands_the_tool_its_cancellation() {
     assert_eq!(outcome.content, json!("stopped").to_string());
 }
 
+/// A mesh spend that a test sets.
+#[derive(Debug, Default)]
+struct SetSpend(std::sync::atomic::AtomicU64);
+
+impl autumn_harvest_agent::MeshSpend for SetSpend {
+    fn spent<'a>(
+        &'a self,
+        _mesh: &'a str,
+        _since: autumn_harvest::time::Timestamp,
+    ) -> autumn_harvest_agent::BoxFuture<'a, Result<autumn_harvest_agent::Spend, AgentError>> {
+        let tokens = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(autumn_harvest_agent::Spend {
+            tokens,
+            cost_usd_micros: 0,
+        })))
+    }
+}
+
+/// A spent mesh cap refuses a live call, and lets a cache hit through
+/// (issue #2913).
+#[tokio::test]
+async fn a_spent_mesh_cap_lets_a_cache_hit_through() {
+    let model = ScriptedModel::named("m-1", vec![answer("one", 3), answer("two", 3)]);
+    let store = Arc::new(MemStore::default());
+    let spend = Arc::new(SetSpend::default());
+    let harness = AgentHarness::new(model.clone())
+        .response_cache(response_cache(&store))
+        .mesh_budget(autumn_harvest_agent::MeshBudget::daily("support").max_tokens(10))
+        .mesh_spend(Arc::clone(&spend) as _);
+    let ctx = with_harness(harness);
+    let info = agent_model_turn_info();
+    let turn = |text: &str| {
+        let request = ModelTurnRequest {
+            mesh: Some("support".to_owned()),
+            messages: vec![ChatMessage::text(ChatRole::User, text)],
+            ..turn_request()
+        };
+        (info.handler)(&ctx, serde_json::to_value(request).unwrap())
+    };
+
+    let first: ModelTurn = serde_json::from_value(turn("go").await.unwrap()).unwrap();
+    assert!(!first.cache_hit);
+    spend.0.store(100, std::sync::atomic::Ordering::SeqCst);
+
+    let repeat: ModelTurn =
+        serde_json::from_value(turn("go").await.expect("a hit passes")).unwrap();
+    assert!(repeat.cache_hit);
+    assert_eq!(repeat.content, first.content);
+
+    let refused = turn("other").await.expect_err("a live call is refused");
+    assert!(
+        refused.contains(autumn_harvest_agent::mesh_control::MESH_BUDGET_EXCEEDED),
+        "{refused}"
+    );
+    assert_eq!(model.calls(), 1);
+}
+
 #[tokio::test]
 async fn a_worker_without_a_harness_fails_the_call_and_names_the_fix() {
     let ctx = ActivityContext::new_test();

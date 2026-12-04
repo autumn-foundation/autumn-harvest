@@ -1,4 +1,4 @@
-## Agent tool cancellation and the SQLite mesh spend read (issue #2913)
+## Agent tool cancellation, the SQLite mesh spend read and budget caps on cache hits (issue #2913)
 
 Reported by Aria (@sorcerai) in #2801, and fixed fresh on `trunk-dev`.
 
@@ -33,6 +33,11 @@ and joined in 128 bits. The `recorded_at` index drives the join; a test
 reads `EXPLAIN QUERY PLAN` to guard it. A new Ledger profile covers the
 query.
 
-Not in this change: the issue's third item, which lets a free cache hit
-through a spent budget cap. It changes documented behaviour and waits for a
-maintainer decision.
+**A spent budget lets a cache hit through.** The run and tenant LLM budget
+check and the mesh budget check ran before the response cache lookup. So a
+spent cap refused a turn that the cache could answer at no cost. Both checks
+now run only before a live model call, including the fallback call when a
+cached turn exceeds the result cap. A refused turn still calls no model, so
+a retry pays nothing. Mark chose this behaviour for every harness, with no
+setting. `docs/agent-adapter.md` described the old order, and now describes
+the new one.

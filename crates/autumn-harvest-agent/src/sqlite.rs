@@ -115,7 +115,7 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
             let model = request.model.clone();
             // The budget window reads the drive clock, as the ledger rows do.
             let (turn, latency) = h
-                .model_turn_timed_in(request, tenant, |_| {}, None, at)
+                .model_turn_timed_in(request, tenant, |_| {}, None, at, crate::harness::no_gate)
                 .await?;
             // A cache hit calls no model, so it has no latency and no call.
             let calls = latency
