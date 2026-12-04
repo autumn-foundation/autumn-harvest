@@ -64,14 +64,6 @@ tables = ["harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
 
-["find_converged_workflow_schedule"]
-driver = "setup"
-backend = ["postgres"]
-kind = ["read"]
-tables = ["harvest_schedules"]
-measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
-
 ["find_reusable_dag_schedule"]
 driver = "setup"
 backend = ["postgres"]
@@ -111,6 +103,13 @@ kind = ["read"]
 tables = ["harvest_workflow_executions"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
+
+["load_registered_rows"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "docs/performance-scheduler-registration-pass.md"
 
 ["maybe_increment_schedule_failure_counter"]
 driver = "per_tick"

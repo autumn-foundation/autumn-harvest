@@ -880,11 +880,14 @@ async fn register_one_workflow_schedule_locked(
     ws: &WorkflowSchedule,
     codecs: &crate::payload_codec::PayloadCodecs,
     fence: Option<&str>,
+    rows: &mut RegisteredRows<'_>,
 ) -> HarvestResult<RegistrationOutcome> {
     crate::policy::validate_schedule(&ws.schedule).map_err(crate::error::HarvestError::Config)?;
-    if workflow_registration_is_converged(conn, ws, codecs).await? {
+    if workflow_registration_is_converged(conn, ws, codecs, rows).await? {
         return Ok(RegistrationOutcome::Settled);
     }
+    // The write path below can change any row of the pass.
+    rows.invalidate();
     // See `register_one_dag_schedule` for why the isolation level is pinned.
     let mut tx = conn.build_transaction().read_committed();
     Box::pin(tx.run(async |c| {
@@ -949,10 +952,10 @@ async fn workflow_registration_is_converged(
     conn: &mut AsyncPgConnection,
     ws: &WorkflowSchedule,
     codecs: &crate::payload_codec::PayloadCodecs,
+    rows: &mut RegisteredRows<'_>,
 ) -> HarvestResult<bool> {
-    Ok(find_converged_workflow_schedule(conn, ws, codecs)
-        .await?
-        .is_some())
+    let rows = rows.get(conn, ws).await?;
+    Ok(converged_workflow_row(rows, ws, codecs, Timestamp::now()).is_some())
 }
 
 /// The row registration would land on, when it is already converged
@@ -965,46 +968,128 @@ async fn find_converged_workflow_schedule(
     ws: &WorkflowSchedule,
     codecs: &crate::payload_codec::PayloadCodecs,
 ) -> HarvestResult<Option<HarvestSchedule>> {
+    let rows = load_registered_rows(conn, &[ws]).await?;
+    Ok(converged_workflow_row(&rows, ws, codecs, Timestamp::now()).cloned())
+}
+
+/// Read the stored rows that a registration check of `schedules` needs.
+///
+/// The result holds each row whose `workflow_name` or `dag_name` names one of
+/// `schedules`. Each lookup of [`converged_workflow_row`] is keyed by one of
+/// those names, so a row outside the result cannot change its answer. One
+/// statement serves any number of schedules.
+async fn load_registered_rows(
+    conn: &mut AsyncPgConnection,
+    schedules: &[&WorkflowSchedule],
+) -> HarvestResult<Vec<HarvestSchedule>> {
     use crate::schema::harvest_schedules::dsl;
 
-    // The row registration would land on.
-    let existing = match ws.dag_name.as_deref() {
-        Some(dag_name) => dsl::harvest_schedules
-            .filter(dsl::dag_name.eq(dag_name))
-            .select(HarvestSchedule::as_select())
-            .first(conn)
-            .await
-            .optional(),
-        None => dsl::harvest_schedules
-            .filter(dsl::workflow_name.eq(&ws.workflow_name))
-            .select(HarvestSchedule::as_select())
-            .first(conn)
-            .await
-            .optional(),
-    }
-    .map_err(crate::error::database_error)?;
-    let Some(existing) = existing else {
-        return Ok(None);
-    };
-
-    // Any other row holding this `workflow_name` — a legacy workflow-only row
-    // or an issue #1157 squatter — is reconciliation work, not convergence.
-    let holder: Option<uuid::Uuid> = dsl::harvest_schedules
-        .filter(dsl::workflow_name.eq(&ws.workflow_name))
-        .select(dsl::id)
-        .first(conn)
+    let workflow_names: Vec<&str> = schedules
+        .iter()
+        .map(|ws| ws.workflow_name.as_str())
+        .collect();
+    let dag_names: Vec<&str> = schedules
+        .iter()
+        .filter_map(|ws| ws.dag_name.as_deref())
+        .collect();
+    dsl::harvest_schedules
+        .filter(
+            dsl::workflow_name
+                .eq_any(workflow_names)
+                .or(dsl::dag_name.eq_any(dag_names)),
+        )
+        .select(HarvestSchedule::as_select())
+        .load(conn)
         .await
-        .optional()
-        .map_err(crate::error::database_error)?;
-    if holder != Some(existing.id) {
-        return Ok(None);
+        .map_err(crate::error::database_error)
+}
+
+/// The row of `rows` that registration of `ws` would land on, when that row
+/// is already converged (issue #2043).
+///
+/// The target row is the row of the DAG of `ws`, or else the row of its
+/// workflow name. Any other row that holds the workflow name is a legacy
+/// workflow-only row or an issue #1157 squatter. That is reconciliation
+/// work, not convergence. `dag_name` and `workflow_name` are each unique, so
+/// each lookup finds one row at most.
+fn converged_workflow_row<'r>(
+    rows: &'r [HarvestSchedule],
+    ws: &WorkflowSchedule,
+    codecs: &crate::payload_codec::PayloadCodecs,
+    now: Timestamp,
+) -> Option<&'r HarvestSchedule> {
+    let holds_name =
+        |row: &&HarvestSchedule| row.workflow_name.as_deref() == Some(ws.workflow_name.as_str());
+    let existing = ws.dag_name.as_deref().map_or_else(
+        || rows.iter().find(holds_name),
+        |dag_name| {
+            rows.iter()
+                .find(|row| row.dag_name.as_deref() == Some(dag_name))
+        },
+    )?;
+    if rows.iter().find(holds_name).map(|row| row.id) != Some(existing.id) {
+        return None;
+    }
+    workflow_schedule_row_is_converged_with(existing, ws, now, |stored| {
+        stored_schedule_input_matches(stored, existing.id, &ws.input, codecs)
+    })
+    .then_some(existing)
+}
+
+/// The stored rows of the schedules of one registration pass.
+///
+/// A converged pass reads them with one statement, not two for each
+/// schedule. A write in the pass drops the snapshot for the rest of the
+/// pass. Each later check then reads the rows of its own schedule only, so
+/// it sees each earlier write. A pass with many writes thus reads each row a
+/// bounded number of times, not once for each write.
+struct RegisteredRows<'a> {
+    schedules: Vec<&'a WorkflowSchedule>,
+    snapshot: Snapshot,
+}
+
+/// The state of a [`RegisteredRows`].
+enum Snapshot {
+    /// Nothing is read yet.
+    Unread,
+    /// The rows of every schedule of the pass, read with one statement.
+    Batch(Vec<HarvestSchedule>),
+    /// A write happened. Each check reads the rows of its own schedule.
+    PerSchedule(Vec<HarvestSchedule>),
+}
+
+impl<'a> RegisteredRows<'a> {
+    const fn new(schedules: Vec<&'a WorkflowSchedule>) -> Self {
+        Self {
+            schedules,
+            snapshot: Snapshot::Unread,
+        }
     }
 
-    let converged =
-        workflow_schedule_row_is_converged_with(&existing, ws, Timestamp::now(), |stored| {
-            stored_schedule_input_matches(stored, existing.id, &ws.input, codecs)
-        });
-    Ok(converged.then_some(existing))
+    /// The rows that the check of `ws` needs.
+    async fn get(
+        &mut self,
+        conn: &mut AsyncPgConnection,
+        ws: &WorkflowSchedule,
+    ) -> HarvestResult<&[HarvestSchedule]> {
+        match self.snapshot {
+            Snapshot::Unread => {
+                self.snapshot = Snapshot::Batch(load_registered_rows(conn, &self.schedules).await?);
+            }
+            Snapshot::PerSchedule(_) => {
+                self.snapshot = Snapshot::PerSchedule(load_registered_rows(conn, &[ws]).await?);
+            }
+            Snapshot::Batch(_) => {}
+        }
+        match &self.snapshot {
+            Snapshot::Batch(rows) | Snapshot::PerSchedule(rows) => Ok(rows),
+            Snapshot::Unread => Ok(&[]),
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.snapshot = Snapshot::PerSchedule(Vec::new());
+    }
 }
 
 /// Upsert the durable schedule rows for the provided workflow schedules.
@@ -1132,6 +1217,12 @@ async fn register_workflow_schedules_fenced(
 ) -> HarvestResult<ShardFiringDecision> {
     let now = Timestamp::now();
     let mut decision = ShardFiringDecision::Allowed;
+    let mut rows = RegisteredRows::new(
+        schedules
+            .iter()
+            .filter(|ws| schedule_targets_shard(ws, router, shard))
+            .collect(),
+    );
     for ws in schedules {
         if schedule_targets_shard(ws, router, shard) {
             let key = registration_backoff_key("workflow", &ws.workflow_name, shard);
@@ -1145,7 +1236,8 @@ async fn register_workflow_schedules_fenced(
             // on the owning shard, never a duplicate. The row's previous owner
             // still collects its stale copy. So the upsert is backed off and
             // the pass keeps going.
-            let outcome = register_one_workflow_schedule_locked(conn, ws, codecs, fence).await;
+            let outcome =
+                register_one_workflow_schedule_locked(conn, ws, codecs, fence, &mut rows).await;
             record_registration_outcome(
                 backoff,
                 &key,
@@ -1167,6 +1259,8 @@ async fn register_workflow_schedules_fenced(
             // whole backoff window. The probe inside makes the converged case a
             // single cheap indexed read. Re-attempting every tick costs nothing
             // until something is wrong.
+            // The collection can delete a row, so a later check reads again.
+            rows.invalidate();
             if let Err(error) = collect_stale_dag_workflow_schedule(conn, ws).await {
                 warn_registration_failure("workflow-cleanup", &ws.workflow_name, shard, &error);
                 decision = ShardFiringDecision::SuppressedUncollectedStaleRows;
