@@ -127,6 +127,7 @@ pub async fn retention_archive_reads_back_through_api_and_vantage<B: ObjectBacke
                 run_on: autumn_harvest_plugin::RetentionRunOn::All,
             },
             worker: autumn_harvest_plugin::HarvestWorkerConfig::default(),
+            tls: autumn_harvest_plugin::HarvestTlsConfig::default(),
         },
         HarvestRunnerResources::new(pool),
     )
