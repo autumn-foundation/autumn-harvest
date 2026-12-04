@@ -109,7 +109,7 @@ The claim is 59,772 of 74,890 sampled nodes, or 79.8%.
 **The claim holds four candidate scans, and one does the work.** The
 claim text is 26.8 KB. Its candidate scans are `seek_candidate`,
 `seek_held`, `seek_deep_candidate` and `legacy_candidate`
-([`queue::claim_task_query`](../crates/autumn-harvest/src/queue.rs)). Each scan
+([`queue::claim_task_query`](../crates/autumn-harvest/src/queue/claim_sql.rs)). Each scan
 after the first runs only when the scans before it found no row. In 292 of
 293 sampled claims, `seek_candidate` found the row.
 
@@ -175,7 +175,7 @@ pins the gate text that the model assumes.
 
 ### How the text is built
 
-[`queue::claim_window::window_claim_sql`](../crates/autumn-harvest/src/queue.rs)
+[`queue::claim_window::window_claim_sql`](../crates/autumn-harvest/src/queue/claim_window.rs)
 derives the window form from the final text of each full statement, after
 every splice. So the DR fence, the kind predicate and the owned gate are
 already in it. It parses the top-level CTE list, drops nine named CTEs and

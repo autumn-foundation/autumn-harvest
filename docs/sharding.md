@@ -435,7 +435,7 @@ If you need approximate cross-shard fair-share rather than a hard global cap, th
 
 ### Worker crash and slot release
 
-When a worker crashes and its heartbeat times out, the `timeout.rs` scanner transitions the claimed task back to `PENDING` state. The concurrency cap check counts only `RUNNING` rows, so the slot is immediately available for another worker to claim. No operator intervention is required.
+When a worker crashes and its heartbeat times out, the `timeout/` scanner transitions the claimed task back to `PENDING` state. The concurrency cap check counts only `RUNNING` rows, so the slot is immediately available for another worker to claim. No operator intervention is required.
 
 This is handled entirely within the shard where the task lives — no cross-shard coordination is needed for crash recovery.
 

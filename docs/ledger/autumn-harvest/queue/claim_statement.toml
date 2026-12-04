@@ -1,0 +1,16 @@
+# Ledger profiles for `crates/autumn-harvest/src/queue/claim_statement.rs`. See `docs/ledger/README.md`.
+
+["begin_claim_transaction"]
+driver = "per_task"
+backend = ["postgres"]
+kind = []
+tables = []
+measured = "docs/performance-hot-path-statement-cache.md"
+
+["claim_task_one_statement"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_activity_pauses", "harvest_build_compat", "harvest_queue_pauses", "harvest_rate_limit_buckets", "harvest_task_queue", "harvest_workers", "harvest_workflow_executions"]
+measured = "docs/performance-keyed-claim-running-counts.md"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"

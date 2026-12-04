@@ -213,3 +213,34 @@ fn split_sentences(block: &str) -> Vec<String> {
     }
     sentences
 }
+
+/// Every source file of the `telemetry` module except its tests, joined in
+/// path order (issue #2883).
+///
+/// The metric catalogue guards read the telemetry surface as one text. The
+/// split of `telemetry.rs` into a directory must not narrow what they scan.
+/// The text has `\n` line endings, because a Windows checkout can convert the
+/// files to CRLF.
+pub fn telemetry_source() -> String {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/telemetry");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .map(|entry| entry.expect("read a telemetry directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .filter(|path| path.file_name().is_some_and(|name| name != "tests.rs"))
+        .collect();
+    files.sort();
+    assert!(
+        files.len() > 1,
+        "src/telemetry/ must hold the split telemetry module"
+    );
+    files
+        .iter()
+        .map(|path| {
+            std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+                .replace("\r\n", "\n")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

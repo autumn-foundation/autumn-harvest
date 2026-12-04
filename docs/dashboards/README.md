@@ -76,7 +76,7 @@ first view, exactly as with the UI import.
 ## Coverage
 
 The pack covers **100% of the Prometheus-visible Harvest metric catalogue**:
-every `METRIC_*` constant in `crates/autumn-harvest/src/telemetry.rs` plus the two
+every `METRIC_*` constant in `crates/autumn-harvest/src/telemetry/` plus the two
 literal-named concurrency gauges the metrics-rs adapter emits
 (`harvest_concurrency_in_flight`, `harvest_concurrency_deferred`). That
 constant list — not the (snapshot) table in ADR-0001 §7 — is the
@@ -84,7 +84,7 @@ authoritative catalogue definition.
 
 Coverage is machine-enforced: the CI test
 `crates/autumn-harvest/tests/integration/dashboard_pack_docs.rs` extracts the
-catalogue from `telemetry.rs` at test runtime and fails when a metric has no
+catalogue from `telemetry/` at test runtime and fails when a metric has no
 panel, when a query uses a wrong series suffix (counters must be `_total`,
 histograms `_bucket`/`_count`/`_sum`, gauges bare — the normalization table
 in `docs/alerts/README.md`), when a counter is graphed without

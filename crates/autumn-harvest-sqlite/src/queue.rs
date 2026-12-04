@@ -158,17 +158,35 @@ const NEXT_TIMER_ARM_SEQ_SQL: &str = "SELECT MAX(arm_seq) FROM harvest_timers";
 /// are serialised by `&mut SqliteRuntime`, so a `RUNNING` row at the start of a
 /// drive has no live owner. The body re-runs, as after a crash. Returns the
 /// number of rows reclaimed.
+///
+/// A read probe runs first, and the `UPDATE` runs only when the probe finds a
+/// row. Almost every drive finds none. The `UPDATE` changes `state`, a column
+/// of the index that its search uses. So SQLite first copies the matching
+/// row ids into a temporary b-tree, even when no row matches. That b-tree
+/// allocates about 95 KB per call. The probe reads the same index and opens
+/// no temporary b-tree. See `docs/performance-sqlite-reclaim-probe.md`.
 pub fn reclaim_running_for_execution(
     conn: &Connection,
     exec_id: ExecutionId,
 ) -> SqliteResult<usize> {
+    let exec = exec_id.to_string();
+    let running: bool = conn
+        .prepare_cached(HAS_RUNNING_FOR_EXECUTION_SQL)?
+        .query_row(params![exec], |row| row.get(0))?;
+    if !running {
+        return Ok(0);
+    }
     let n = conn
-        .prepare_cached(
-            "UPDATE harvest_tasks SET state = 'PENDING' WHERE state = 'RUNNING' AND exec_id = ?1",
-        )?
-        .execute(params![exec_id.to_string()])?;
+        .prepare_cached(RECLAIM_RUNNING_FOR_EXECUTION_SQL)?
+        .execute(params![exec])?;
     Ok(n)
 }
+
+const HAS_RUNNING_FOR_EXECUTION_SQL: &str =
+    "SELECT EXISTS (SELECT 1 FROM harvest_tasks WHERE exec_id = ?1 AND state = 'RUNNING')";
+
+const RECLAIM_RUNNING_FOR_EXECUTION_SQL: &str =
+    "UPDATE harvest_tasks SET state = 'PENDING' WHERE state = 'RUNNING' AND exec_id = ?1";
 
 /// Reclaim tasks stranded `RUNNING` by a crash, flipping them back to `PENDING`.
 ///
@@ -832,7 +850,7 @@ mod tests {
         CANCEL_ACTIVITY_TASK_SQL, DELETE_UNDELIVERED_SIGNALS_SQL, NEXT_TIMER_ARM_SEQ_SQL,
         cancel_activity_task, claim_next_ready_task_tx, delete_undelivered_signals_for_execution,
         due_timers, due_timers_with_deadlines, enqueue_activity, enqueue_timer,
-        requeue_task_to_back,
+        reclaim_running_for_execution, requeue_task_to_back,
     };
     use crate::schema;
 
@@ -913,6 +931,78 @@ mod tests {
         );
         assert!(!plan.contains("TEMP B-TREE"), "expected no sort: {plan}");
         assert!(!plan.contains("SCAN"), "expected no scan: {plan}");
+    }
+
+    /// The reclaim flips the `RUNNING` rows of its own run back to `PENDING`
+    /// (issue #2024). It leaves a finished row and a row of another run alone.
+    /// A run with no `RUNNING` row reclaims nothing.
+    #[test]
+    fn the_reclaim_flips_only_the_running_rows_of_its_run() {
+        let conn = open();
+        let exec = ExecutionId::new();
+        let other = ExecutionId::new();
+        enqueue(&conn, exec, "stranded", 0);
+        enqueue(&conn, exec, "done", 0);
+        enqueue(&conn, other, "foreign", 0);
+        conn.execute_batch(
+            "UPDATE harvest_tasks SET state = 'RUNNING' WHERE name IN ('stranded', 'foreign'); \
+             UPDATE harvest_tasks SET state = 'DONE' WHERE name = 'done';",
+        )
+        .unwrap();
+
+        assert_eq!(reclaim_running_for_execution(&conn, exec).unwrap(), 1);
+        assert_eq!(reclaim_running_for_execution(&conn, exec).unwrap(), 0);
+        assert_eq!(
+            reclaim_running_for_execution(&conn, ExecutionId::new()).unwrap(),
+            0
+        );
+
+        let state = |name: &str| -> String {
+            conn.query_row(
+                "SELECT state FROM harvest_tasks WHERE name = ?1",
+                params![name],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(state("stranded"), "PENDING");
+        assert_eq!(state("done"), "DONE");
+        assert_eq!(state("foreign"), "RUNNING");
+    }
+
+    // Every drive runs the reclaim, and almost every drive finds no row. The
+    // probe must seek the index and build no temporary b-tree. The `UPDATE`
+    // builds one, because it changes a column of the index that it searches.
+    #[test]
+    fn the_reclaim_probe_seeks_the_index_and_builds_no_temp_b_tree() {
+        let conn = open();
+        let exec = ExecutionId::new().to_string();
+
+        let plan = plan_of(&conn, super::HAS_RUNNING_FOR_EXECUTION_SQL, params![exec]);
+        assert!(
+            plan.contains(
+                "USING COVERING INDEX idx_harvest_tasks_exec_state_seq (exec_id=? AND state=?)"
+            ),
+            "expected a covering seek on the run and the state, got plan: {plan}"
+        );
+        assert!(
+            !plan.contains("SCAN harvest_tasks"),
+            "expected no scan of the table: {plan}"
+        );
+
+        let opcodes = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN {sql}")).unwrap();
+            stmt.query_map(params![exec], |row| row.get(1))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let ephemeral = |ops: &[String]| ops.iter().any(|op| op == "OpenEphemeral");
+        assert!(!ephemeral(&opcodes(super::HAS_RUNNING_FOR_EXECUTION_SQL)));
+        assert!(
+            ephemeral(&opcodes(super::RECLAIM_RUNNING_FOR_EXECUTION_SQL)),
+            "the UPDATE no longer builds a temp b-tree, so the probe may be unneeded"
+        );
     }
 
     fn enqueue(conn: &Connection, exec: ExecutionId, name: &str, run_at: i64) {

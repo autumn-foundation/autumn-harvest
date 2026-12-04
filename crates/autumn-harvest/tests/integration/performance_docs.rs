@@ -91,6 +91,37 @@ fn read_normalized(path: &Path) -> String {
         .replace("\r\n", "\n")
 }
 
+/// Every production file of `src/queue/`, joined in path order (issue #2880).
+///
+/// The queue is a directory of modules. A guard that follows the claim
+/// transaction reads all of them, so a move between files never hides a
+/// statement. Each `tests.rs` is left out.
+fn read_queue_source() -> String {
+    fn collect(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read a queue directory") {
+            let path = entry.expect("read a queue directory entry").path();
+            if path.is_dir() {
+                collect(&path, files);
+            } else if path.extension().is_some_and(|ext| ext == "rs")
+                && path.file_name().is_some_and(|name| name != "tests.rs")
+            {
+                files.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/queue"),
+        &mut files,
+    );
+    files.sort();
+    files
+        .iter()
+        .map(|path| read_normalized(path))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn read_performance_doc() -> String {
     read_normalized(&performance_doc_path())
 }
@@ -339,11 +370,14 @@ fn per_gate_bullets_quote_the_published_gate_table() {
 /// top-level item. Good enough to read one function's call sites out of a file
 /// this test does not otherwise need to understand.
 fn top_level_fn_body<'a>(src: &'a str, name: &str) -> Option<&'a str> {
-    // A private helper has no `pub`, so try both spellings.
+    // A helper can be private or visible to its parent module, so try each
+    // spelling.
     let public = format!("pub async fn {name}(");
+    let parent = format!("pub(super) async fn {name}(");
     let private = format!("\nasync fn {name}(");
     let start = src
         .find(&public)
+        .or_else(|| src.find(&parent))
         .or_else(|| src.find(&private).map(|i| i + 1))?;
     let rest = &src[start..];
     let end = rest.find("\n}\n")?;
@@ -386,17 +420,17 @@ fn doc_section<'a>(doc: &'a str, heading: &str) -> Option<&'a str> {
 /// adding a statement to `claim_task` would otherwise disturb this page.
 #[test]
 fn claim_transaction_statements_are_all_named_in_the_docs() {
-    let queue_src = read_normalized(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/queue.rs"));
+    let queue_src = read_queue_source();
     // `claim_task_on_shard`, not `claim_task`. Issue #954 made `claim_task` a
     // thin wrapper that delegates. So the claim transaction and its statements
     // live in `claim_task_on_shard`, and the guard follows the transaction.
     let body = top_level_fn_body(&queue_src, "claim_task_on_shard")
-        .expect("queue.rs must define `pub async fn claim_task_on_shard(`");
+        .expect("queue/ must define `pub async fn claim_task_on_shard(`");
     // Issue #1312 moved the post-claim re-checks into a helper that the
     // by-id claim shares. The transaction still runs every statement, so the
     // guard follows the call into that helper.
     let rechecks = top_level_fn_body(&queue_src, "apply_post_claim_rechecks")
-        .expect("queue.rs must define `async fn apply_post_claim_rechecks(`");
+        .expect("queue/ must define `async fn apply_post_claim_rechecks(`");
 
     let mut called: Vec<&str> = Vec::new();
     for body in [body, rechecks] {

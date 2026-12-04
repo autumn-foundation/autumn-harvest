@@ -18,7 +18,7 @@ A full scan of a partial index reads only the rows that match its predicate.
 
 The full statement text is in `docs/perf-artifacts/ledger-census/statements.json`.
 
-## `db::advance_sequences_in_transaction`
+## `advance_sequences_in_transaction`
 
 Statements: 11. Tables with no usable index: none.
 
@@ -36,7 +36,7 @@ Statements: 11. Tables with no usable index: none.
 | 10 | `SELECT setval('"public"."user_id_seq"', GREATEST( COALESCE((SELECT MAX("id") FROM "public"."user"...` | not planned: ERROR:  relation "public.user" does not exist |
 | 11 | `SELECT tn.nspname::text AS table_schema, c.relname::text AS table_name, a.attname::text AS column...` | `pg_attribute`: Index Scan on `pg_attribute_relid_attnum_index`<br>`pg_class`: Index Scan on `pg_class_oid_index`<br>`pg_class`: Index Scan on `pg_class_relname_nsp_index`<br>`pg_class`: full scan of index `pg_class_oid_index`<br>`pg_depend`: Index Scan on `pg_depend_depender_index`<br>`pg_namespace`: Index Scan on `pg_namespace_oid_index`<br>`pg_sequence`: Index Scan on `pg_sequence_seqrelid_index` |
 
-## `db::assert_database_fence`
+## `assert_database_fence`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -44,7 +44,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT shard_id, generation FROM harvest_shard_generation ORDER BY shard_id FOR SHARE` | `harvest_shard_generation`: full scan of index `harvest_shard_generation_pkey` |
 
-## `db::assert_generation`
+## `assert_generation`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -52,7 +52,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT generation FROM harvest_shard_generation WHERE shard_id = $1 FOR SHARE` | `harvest_shard_generation`: Index Scan on `harvest_shard_generation_pkey` |
 
-## `db::assert_no_unpinned_rows`
+## `assert_no_unpinned_rows`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -60,7 +60,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT shard_id FROM harvest_shard_generation` | `harvest_shard_generation`: Bitmap Heap Scan on `harvest_shard_generation_pkey` |
 
-## `db::begin_pass_on`
+## `begin_pass_on`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -68,7 +68,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT pg_advisory_xact_lock_shared($1)` | no table |
 
-## `db::bump_generation`
+## `bump_generation`
 
 Statements: 2. Tables with no usable index: none.
 
@@ -77,7 +77,7 @@ Statements: 2. Tables with no usable index: none.
 | 1 | `SELECT pg_advisory_xact_lock($1)` | no table |
 | 2 | `UPDATE harvest_shard_generation SET generation = generation + 1, fenced_at = NOW(), fenced_reason...` | `harvest_shard_generation`: Index Scan on `harvest_shard_generation_pkey`<br>`harvest_shard_generation`: ModifyTable |
 
-## `db::current_generation`
+## `current_generation`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -85,7 +85,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT generation FROM harvest_shard_generation WHERE shard_id = $1` | `harvest_shard_generation`: Index Scan on `harvest_shard_generation_pkey` |
 
-## `db::end_backend`
+## `end_backend`
 
 Statements: 2. Tables with no usable index: none.
 
@@ -94,7 +94,7 @@ Statements: 2. Tables with no usable index: none.
 | 1 | `SELECT count(*) AS alive FROM pg_stat_activity WHERE pid = $1` | no table |
 | 2 | `SELECT pg_terminate_backend($1)` | no table |
 
-## `db::ensure_generation_row`
+## `ensure_generation_row`
 
 Statements: 2. Tables with no usable index: none.
 
@@ -103,7 +103,7 @@ Statements: 2. Tables with no usable index: none.
 | 1 | `INSERT INTO harvest_shard_generation (shard_id, generation, fenced_reason) VALUES ($1, 0, 'provis...` | `harvest_shard_generation`: ModifyTable |
 | 2 | `SELECT pg_advisory_xact_lock($1)` | no table |
 
-## `db::generation_shard_ids`
+## `generation_shard_ids`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -111,7 +111,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT shard_id FROM harvest_shard_generation ORDER BY shard_id` | `harvest_shard_generation`: full scan of index `harvest_shard_generation_pkey` |
 
-## `db::heartbeat_reading`
+## `heartbeat_reading`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -119,7 +119,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `WITH current_gen AS ( SELECT generation FROM harvest_shard_generation WHERE shard_id = $1 ) SELEC...` | `harvest_replication_heartbeat`: Bitmap Heap Scan on `harvest_replication_heartbeat_pkey`<br>`harvest_replication_heartbeat`: Bitmap Heap Scan on `harvest_replication_heartbeat_shard_at_idx`<br>`harvest_shard_generation`: Index Scan on `harvest_shard_generation_pkey` |
 
-## `db::hold_in_pass`
+## `hold_in_pass`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -127,7 +127,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT pg_backend_pid() AS pid` | no table |
 
-## `db::keep_guard_alive`
+## `keep_guard_alive`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -135,7 +135,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT 1` | no table |
 
-## `db::measure_rpo`
+## `measure_rpo`
 
 Statements: 1. Tables with no usable index: none.
 
@@ -143,7 +143,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT (MIN(pos) FILTER (WHERE pos IS NOT NULL))::text AS position, COUNT(*) FILTER (WHERE pos IS...` | `pg_database`: Index Scan on `pg_database_oid_index` |
 
-## `db::probe_dr_markers`
+## `probe_dr_markers`
 
 Statements: 3. Tables with no usable index: none.
 
@@ -153,7 +153,7 @@ Statements: 3. Tables with no usable index: none.
 | 2 | `SELECT ARRAY[]::integer[] AS generation_shards, (SELECT COUNT(*) FROM pg_replication_slots s WHER...` | `pg_database`: Index Scan on `pg_database_datname_index`<br>`pg_database`: Index Scan on `pg_database_oid_index`<br>`pg_subscription`: full scan of index `pg_subscription_subname_index` |
 | 3 | `SELECT to_regclass('harvest_shard_generation') IS NOT NULL AS present` | no table |
 
-## `db::query_replication_status`
+## `query_replication_status`
 
 Statements: 2. Tables with no usable index: none.
 
@@ -162,7 +162,7 @@ Statements: 2. Tables with no usable index: none.
 | 1 | `SELECT r.state::text AS state, EXTRACT(EPOCH FROM r.replay_lag)::double precision AS replay_lag_s...` | `pg_database`: full scan of index `pg_database_oid_index` |
 | 2 | `SELECT s.slot_name::text AS slot_name, s.active, CASE WHEN COALESCE(s.confirmed_flush_lsn, s.rest...` | `pg_database`: Index Scan on `pg_database_oid_index` |
 
-## `db::record_replication_heartbeat`
+## `record_replication_heartbeat`
 
 Statements: 3. Tables with no usable index: none.
 

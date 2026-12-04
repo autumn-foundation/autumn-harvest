@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/audit_export/decommission.rs`. See `docs/ledger/README.md`.
+
+["decommission_cursor_locked"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"
+
+["reactivate_cursor_locked"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"

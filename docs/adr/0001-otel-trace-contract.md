@@ -9,7 +9,7 @@
 ## Context
 
 The telemetry scaffolding (`TraceContextCarrier`, `TraceContextPropagator`,
-`MetricsRecorder`, `TelemetryConfig`) shipped in `telemetry.rs` with no-op
+`MetricsRecorder`, `TelemetryConfig`) shipped in `telemetry/` with no-op
 defaults and no contract defining *which spans* Harvest emits, *which attributes*
 operators can rely on, or *how trace context interacts with replay*. Without this
 contract, downstream apps cannot wire existing OTel pipelines into Harvest with
@@ -31,7 +31,7 @@ This ADR defines the stable, versioned contract for:
 
 ### 1. Span attribute schema
 
-The following constants are defined in `telemetry.rs` and must be used
+The following constants are defined in `telemetry/` and must be used
 verbatim on every span Harvest emits. The concrete Rust constants are the
 source of truth — the strings below repeat them for documentation clarity.
 
@@ -233,12 +233,12 @@ configured):
 ### 7. Metric catalogue
 
 > **Note:** the table below is a historical snapshot. The authoritative
-> catalogue is the set of `METRIC_*` constants in `telemetry.rs`, machine-
+> catalogue is the set of `METRIC_*` constants in `telemetry/`, machine-
 > enforced (100% dashboard coverage) by
 > `crates/autumn-harvest/tests/integration/dashboard_pack_docs.rs` and visualized by
 > `docs/dashboards/starter-pack-v0.1.0.json`.
 
-The following metrics are defined by the constants in `telemetry.rs`. The
+The following metrics are defined by the constants in `telemetry/`. The
 `MetricsRecorder` trait method that drives each metric is listed alongside it.
 
 | Rust constant              | Metric name                   | Instrument   | Labels (cardinality)                          | Forbidden labels      |
@@ -432,5 +432,5 @@ The following are **explicitly not** covered by this ADR:
 - [OTel Rust SDK](https://docs.rs/opentelemetry)
 - [Temporal trace propagation (Headers + interceptors)](https://docs.temporal.io/concepts/what-is-a-workflow#tracing-and-context-propagation)
 - [DBOS OTel-native workflows](https://docs.dbos.dev/concepts/workflows)
-- `crates/autumn-harvest/src/telemetry.rs` — `ATTR_*` and `METRIC_*` constants (the
+- `crates/autumn-harvest/src/telemetry/` — `ATTR_*` and `METRIC_*` constants (the
   code-level source of truth for this ADR)

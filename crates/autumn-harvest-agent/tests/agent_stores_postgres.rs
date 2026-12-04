@@ -379,10 +379,12 @@ async fn an_erase_removes_the_rows_of_the_agent_and_counts_them() {
         "no window of the agent"
     );
     // A clear keeps each document as a tombstone, so its version grows.
+    // The memory tombstone keeps only its generation (issue #2912), so a
+    // pass that read before the erase writes nothing after it.
     assert_eq!(
         tombstone(&url, memory.as_str()).await,
-        b"{}",
-        "the memory tombstone is empty"
+        br#"{"generation":1}"#,
+        "the memory tombstone holds no entry text"
     );
     let body = String::from_utf8(tombstone(&url, episodes.as_str()).await).unwrap();
     for text in ["noted", "thing"] {

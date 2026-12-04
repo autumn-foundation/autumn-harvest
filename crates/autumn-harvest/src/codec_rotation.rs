@@ -3741,14 +3741,16 @@ mod tests {
         // delegation between them is the thing every other file must not do.
         let worker = crate::worker_source();
         let context = crate::module_source("context");
+        let timeout = crate::module_source("timeout");
+        let retention = crate::module_source("retention");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
-            ("timeout.rs", include_str!("timeout.rs")),
+            ("timeout/", timeout.as_str()),
             ("execution.rs", include_str!("execution.rs")),
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
             ("context/", context.as_str()),
-            ("retention.rs", include_str!("retention.rs")),
+            ("retention/", retention.as_str()),
             ("testing.rs", include_str!("testing.rs")),
             ("reset.rs", include_str!("reset.rs")),
             ("handle.rs", include_str!("handle.rs")),
@@ -3834,15 +3836,17 @@ mod tests {
 
         let worker = crate::worker_source();
         let context = crate::module_source("context");
+        let timeout = crate::module_source("timeout");
+        let retention = crate::module_source("retention");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
-            ("timeout.rs", include_str!("timeout.rs")),
+            ("timeout/", timeout.as_str()),
             ("execution.rs", include_str!("execution.rs")),
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
             ("context/", context.as_str()),
             ("reset.rs", include_str!("reset.rs")),
-            ("retention.rs", include_str!("retention.rs")),
+            ("retention/", retention.as_str()),
             ("testing.rs", include_str!("testing.rs")),
             ("external_task.rs", include_str!("external_task.rs")),
             (
@@ -4018,9 +4022,10 @@ mod tests {
         // count here could only go down.
         const KNOWN_PLAIN_WRITES: &[(&str, &str, usize)] = &[];
         let worker = crate::worker_source();
+        let timeout = crate::module_source("timeout");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
-            ("timeout.rs", include_str!("timeout.rs")),
+            ("timeout/", timeout.as_str()),
             ("execution.rs", include_str!("execution.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
             ("batch.rs", include_str!("batch.rs")),

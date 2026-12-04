@@ -1,0 +1,16 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/cutover.rs`. See `docs/ledger/README.md`.
+
+["commit_cutover"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_completion_deliveries", "harvest_cross_shard_children", "harvest_dead_letters", "harvest_entity_state", "harvest_events", "harvest_external_outbox_pending", "harvest_external_tasks", "harvest_mutex_locks", "harvest_mutex_waiters", "harvest_sessions", "harvest_shard_migrations", "harvest_signals", "harvest_task_queue", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/shard_rebalance.md"
+
+["cutover_decline_reason"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_shard_migrations", "harvest_workflow_executions"]
+measured = "unmeasured"

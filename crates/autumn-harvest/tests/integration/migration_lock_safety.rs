@@ -332,7 +332,7 @@ impl History {
     /// Whether `table` is hot: a listed table, or a partition of a hot table.
     ///
     /// The partition manager creates `harvest_events` partitions at run time,
-    /// so no migration names them. Their names come from `partition.rs`.
+    /// so no migration names them. Their names come from `partition/`.
     fn is_hot(&self, table: &str) -> bool {
         self.is_hot_itself(table) || self.hot_parents.contains(base(table))
     }

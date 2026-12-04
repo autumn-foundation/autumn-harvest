@@ -1,0 +1,43 @@
+# Ledger profiles for `crates/autumn-harvest/src/backup_verify/probes/ref_resolve.rs`. See `docs/ledger/README.md`.
+
+["await_verdict"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_workflow_executions"]
+measured = "unmeasured"
+
+["effect_verdict"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_signals", "harvest_workflow_executions"]
+measured = "docs/performance-signals-exec-index.md"
+
+["matching_execution_states"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["matching_retention_summaries"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries"]
+measured = "unmeasured"
+
+["matching_workflow_executions"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["matching_workflow_keys"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"

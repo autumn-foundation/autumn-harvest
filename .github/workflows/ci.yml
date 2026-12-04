@@ -314,7 +314,7 @@ jobs:
         # (crates/autumn-harvest-plugin/src/connector/dead_letter.rs). It never
         # writes harvest_connector_dead_letters -- that is
         # PostgresDeadLetterSink, which is what HarvestPlugin itself
-        # installs as the real default (crates/autumn-harvest-plugin/src/plugin.rs).
+        # installs as the real default (crates/autumn-harvest-plugin/src/plugin/startup.rs).
         # A newcomer who copies the example gets a runtime that compiles,
         # runs, and acknowledges poison messages with no error, but never
         # durably records them: they vanish on restart. See
@@ -585,7 +585,7 @@ jobs:
       # Folio corpus harness: config-key / env-var / CLI-flag drift scan (see
       # xtask/src/audit/config_cli_drift.rs). Ground truth is extracted
       # mechanically from crates/autumn-harvest-plugin/src/config.rs and
-      # crates/autumn-harvest-cli/src/lib.rs, so this stays accurate as the config
+      # crates/autumn-harvest-cli/src/, so this stays accurate as the config
       # schema and CLI evolve without hand-maintaining a list here. No
       # network. Exits 1 only on a drift hit
       # inside the reader corpus; a hit inside docs/plans/,
@@ -630,7 +630,7 @@ jobs:
           cargo xtask audit required-migration-versions-sync --self-test
           cargo xtask audit required-migration-versions-sync
 
-      # Issue #2521: crates/autumn-harvest-cli/src/lib.rs and
+      # Issue #2521: crates/autumn-harvest-cli/src/migrate.rs and
       # crates/autumn-harvest-plugin/src/dev/dsn.rs each define
       # is_connection_keyword with the same libpq KEYWORDS list. Two copies
       # are below the rule-of-three merge bar, and hoisting the list into
@@ -722,7 +722,7 @@ jobs:
       # This deliberately does NOT cap comment length. The long rationale
       # blocks in this tree are load-bearing — the ABBA lock-ordering argument
       # at `materialize_due_child_timeout_deadlines`, the `cohort`-key
-      # argument in `partition.rs`, the codec-rotation scope guarantee
+      # argument in `partition/mod.rs`, the codec-rotation scope guarantee
       # CLAUDE.md cites — and a word budget would reward deleting exactly
       # those. Tier B is per-SENTENCE, so a long block passes once it is
       # written as several sentences.

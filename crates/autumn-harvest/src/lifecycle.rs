@@ -173,7 +173,7 @@ pub const TRANSITIONS: &[Transition] = &[
         "start_child_on_target",
     ),
     t(None, Running, "reset.rs", "insert_fork_execution"),
-    t(None, Migrating, "shard_rebalance.rs", "stage_copy"),
+    t(None, Migrating, "shard_rebalance/db/stage.rs", "stage_copy"),
     // ── Open runs close ─────────────────────────────────────────────────────
     t(
         Some(Running),
@@ -190,7 +190,7 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Running),
         Failed,
-        "timeout.rs",
+        "timeout/history_ceiling.rs",
         "enforce_workflow_history_ceiling_with_codecs",
     ),
     t(
@@ -258,13 +258,13 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Running),
         TimedOut,
-        "timeout.rs",
+        "timeout/execution_timeout.rs",
         "update_workflow_execution_timed_out",
     ),
     t(
         Some(Paused),
         TimedOut,
-        "timeout.rs",
+        "timeout/execution_timeout.rs",
         "update_workflow_execution_timed_out",
     ),
     t(
@@ -375,44 +375,44 @@ pub const TRANSITIONS: &[Transition] = &[
     t(
         Some(Completed),
         ContinuedAsNew,
-        "shard_rebalance.rs",
+        "shard_rebalance/db/stage.rs",
         "stage_copy",
     ),
     t(
         Some(Failed),
         ContinuedAsNew,
-        "shard_rebalance.rs",
+        "shard_rebalance/db/stage.rs",
         "stage_copy",
     ),
     t(
         Some(Cancelled),
         ContinuedAsNew,
-        "shard_rebalance.rs",
+        "shard_rebalance/db/stage.rs",
         "stage_copy",
     ),
     t(
         Some(TimedOut),
         ContinuedAsNew,
-        "shard_rebalance.rs",
+        "shard_rebalance/db/stage.rs",
         "stage_copy",
     ),
     // ── Shard rebalancing (issue #964) ──────────────────────────────────────
     t(
         Some(Running),
         Migrated,
-        "shard_rebalance.rs",
+        "shard_rebalance/db/cutover.rs",
         "commit_cutover",
     ),
     t(
         Some(Migrating),
         Running,
-        "shard_rebalance.rs",
-        "activate_target",
+        "shard_rebalance/db/activate.rs",
+        "activate_target_inner",
     ),
     t(
         Some(Migrating),
         Migrated,
-        "shard_rebalance.rs",
+        "shard_rebalance/db/discard.rs",
         "discard_staged_copy_restoring_seal",
     ),
 ];
@@ -430,7 +430,7 @@ const fn restore(to: WorkflowState) -> Transition {
     Transition {
         from: Some(ContinuedAsNew),
         to,
-        file: "shard_rebalance.rs",
+        file: "shard_rebalance/db/discard.rs",
         writer: "discard_staged_copy_restoring_seal",
         literal: false,
     }

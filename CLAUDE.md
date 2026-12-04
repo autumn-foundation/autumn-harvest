@@ -46,7 +46,7 @@ tense, no contractions, no first person.
 **Never shorten a comment by deleting the reason it exists.** The long
 rationale blocks in this tree are load-bearing — the ABBA lock-ordering
 argument in `docs/architecture.md`, the `cohort`-key argument in
-`partition.rs`, the codec-rotation scope guarantee above. STE asks for
+`partition/mod.rs`, the codec-rotation scope guarantee above. STE asks for
 short *sentences*, not short *explanations*. Split a dense paragraph into
 several sentences; do not delete the argument to hit a word count. The
 harness enforces exactly that distinction: it measures per sentence and
