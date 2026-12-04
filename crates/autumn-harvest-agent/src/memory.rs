@@ -511,6 +511,76 @@ impl EditKey {
     }
 }
 
+/// A check that a guarded write runs on the live blocks of its scope. It
+/// returns why the write must not apply, or `None` when it may.
+pub type BlockCheck<'a> = dyn Fn(&[MemoryBlock]) -> Option<String> + Send + Sync + 'a;
+
+/// The guard of one write (issue #2912).
+///
+/// A writer that decides on a snapshot can lose a race. Another run can
+/// taint the target, or a reset can clear the scope, after the snapshot.
+/// So the store runs the guard inside its atomic write, on the live blocks.
+#[derive(Clone, Copy)]
+pub struct WriteGuard<'a> {
+    /// The generation of the scope that the writer read. A clear moves it
+    /// on, so the write then changes nothing. `None` checks no generation.
+    pub generation: Option<u64>,
+    /// The check on the live blocks.
+    pub check: &'a BlockCheck<'a>,
+}
+
+impl std::fmt::Debug for WriteGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteGuard")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WriteGuard<'_> {
+    /// Why the guard stops a write on `blocks` at the scope generation
+    /// `generation`, or `None` when the write may apply.
+    ///
+    /// A store calls it inside its atomic write, after the key lookup. A
+    /// stored key returns its stored result, as an unguarded write does.
+    #[must_use]
+    pub fn stop(&self, blocks: &[MemoryBlock], generation: u64) -> Option<Guarded> {
+        if self.generation.is_some_and(|read| read != generation) {
+            return Some(Guarded::Cleared);
+        }
+        (self.check)(blocks).map(Guarded::Dropped)
+    }
+}
+
+/// The result of a guarded write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Guarded {
+    /// The edit applied, or its key was stored already. The block after it.
+    Applied(MemoryBlock),
+    /// The check refused the edit, for this reason. Nothing changed.
+    Dropped(String),
+    /// A clear moved the scope generation on after the read. Nothing changed.
+    Cleared,
+}
+
+impl Guarded {
+    /// The block of an applied edit. A stop reads as a `Tool` error.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Tool` error for a dropped or a cleared edit.
+    pub fn into_block(self) -> Result<MemoryBlock, AgentError> {
+        match self {
+            Self::Applied(block) => Ok(block),
+            Self::Dropped(reason) => Err(AgentError::new(ErrorKind::Tool, reason)),
+            Self::Cleared => Err(AgentError::new(
+                ErrorKind::Tool,
+                "the memory scope was cleared after the read",
+            )),
+        }
+    }
+}
+
 /// Storage for memory blocks.
 pub trait MemoryStore: Send + Sync + std::fmt::Debug {
     /// Load every block of a scope. A new scope gets the default blocks.
@@ -612,6 +682,63 @@ pub trait MemoryStore: Send + Sync + std::fmt::Debug {
              labels: implement MemoryStore::apply_labelled",
         ))))
     }
+
+    /// The generation of a scope. Each [`clear`](Self::clear) moves it on.
+    ///
+    /// The default returns `None`: the store keeps no generation. A guarded
+    /// write on such a store then checks no generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    fn generation<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+    ) -> BoxFuture<'a, Result<Option<u64>, AgentError>> {
+        let _ = scope;
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Apply one edit as [`apply_labelled`](Self::apply_labelled) does, when
+    /// `guard` lets it (issue #2912).
+    ///
+    /// A store runs [`WriteGuard::stop`] inside the atomic write. It runs it
+    /// under the lock, or on each compare-and-swap attempt. A check on an
+    /// earlier snapshot loses a race, so it is not enough. A stored key
+    /// returns its stored result and skips the guard.
+    ///
+    /// The default is for a store that has no atomic check. It reads the
+    /// generation and the blocks, runs the guard, then calls
+    /// `apply_labelled`. Another writer can still change the scope between
+    /// the check and the write. The default never fails for a missing
+    /// method, so a custom store keeps working. Override it to close the
+    /// race.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`apply_labelled`](Self::apply_labelled).
+    fn apply_guarded<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+        guard: WriteGuard<'a>,
+    ) -> BoxFuture<'a, Result<Guarded, AgentError>> {
+        Box::pin(async move {
+            let held = self.generation(scope).await?;
+            let blocks = self.load(scope).await?;
+            // A store with no generation passes the read value back, so
+            // only the block check runs.
+            let generation = held.or(guard.generation).unwrap_or_default();
+            if let Some(stop) = guard.stop(&blocks, generation) {
+                return Ok(stop);
+            }
+            self.apply_labelled(scope, op, key, labels)
+                .await
+                .map(Guarded::Applied)
+        })
+    }
 }
 
 /// A [`MemoryStore`] in process memory. Its contents go when the process
@@ -628,6 +755,8 @@ pub struct InMemoryMemoryStore {
 struct State {
     scopes: HashMap<MemoryScope, Vec<MemoryBlock>>,
     applied: HashMap<(MemoryScope, EditKey), Option<AgentError>>,
+    /// The generation of each scope. A clear moves it on.
+    generations: HashMap<MemoryScope, u64>,
 }
 
 impl std::fmt::Debug for InMemoryMemoryStore {
@@ -684,12 +813,10 @@ impl MemoryStore for InMemoryMemoryStore {
         op: MemoryOp,
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(std::future::ready(self.apply_now(
-            scope,
-            &op,
-            key,
-            &BTreeSet::new(),
-        )))
+        Box::pin(std::future::ready(
+            self.apply_now(scope, &op, key, &BTreeSet::new(), None)
+                .and_then(Guarded::into_block),
+        ))
     }
 
     fn apply_labelled<'a>(
@@ -699,7 +826,42 @@ impl MemoryStore for InMemoryMemoryStore {
         key: &'a EditKey,
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(std::future::ready(self.apply_now(scope, &op, key, labels)))
+        Box::pin(std::future::ready(
+            self.apply_now(scope, &op, key, labels, None)
+                .and_then(Guarded::into_block),
+        ))
+    }
+
+    fn generation<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+    ) -> BoxFuture<'a, Result<Option<u64>, AgentError>> {
+        let generation = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generations
+            .get(scope)
+            .copied()
+            .unwrap_or_default();
+        Box::pin(std::future::ready(Ok(Some(generation))))
+    }
+
+    fn apply_guarded<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+        guard: WriteGuard<'a>,
+    ) -> BoxFuture<'a, Result<Guarded, AgentError>> {
+        Box::pin(std::future::ready(self.apply_now(
+            scope,
+            &op,
+            key,
+            labels,
+            Some(&guard),
+        )))
     }
 
     fn ensure_block<'a>(
@@ -720,33 +882,45 @@ impl MemoryStore for InMemoryMemoryStore {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.scopes.remove(scope);
         state.applied.retain(|(applied, _), _| applied != scope);
+        let generation = state.generations.entry(scope.clone()).or_default();
+        *generation = generation.saturating_add(1);
         drop(state);
         Box::pin(std::future::ready(Ok(())))
     }
 }
 
 impl InMemoryMemoryStore {
-    /// Apply one edit with `labels`, once for each key.
+    /// Apply one edit with `labels`, once for each key. The lock holds over
+    /// the key lookup, the guard and the edit, so the guard reads the live
+    /// blocks.
     fn apply_now(
         &self,
         scope: &MemoryScope,
         op: &MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-    ) -> Result<MemoryBlock, AgentError> {
+        guard: Option<&WriteGuard<'_>>,
+    ) -> Result<Guarded, AgentError> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let State { scopes, applied } = &mut *state;
+        let State {
+            scopes,
+            applied,
+            generations,
+        } = &mut *state;
+        let generation = generations.get(scope).copied().unwrap_or_default();
         let blocks = scopes
             .entry(scope.clone())
             .or_insert_with(|| self.template.clone());
         let done = (scope.clone(), key.clone());
+        let stop = || guard.and_then(|guard| guard.stop(blocks, generation));
         let result = match applied.get(&done) {
             Some(Some(error)) => Err(error.clone()),
-            Some(None) => current(blocks, op),
+            Some(None) => current(blocks, op).map(Guarded::Applied),
+            None if let Some(stop) = stop() => Ok(stop),
             None => {
                 let result = apply_to(blocks, op, labels);
                 applied.insert(done, result.as_ref().err().cloned());
-                result
+                result.map(Guarded::Applied)
             }
         };
         drop(state);
@@ -1270,5 +1444,166 @@ mod tests {
             workspace: None,
         };
         assert_eq!(EditKey::for_call(&ctx).as_str(), "r:3:c");
+    }
+
+    fn tainted() -> BTreeSet<String> {
+        BTreeSet::from(["secret".to_owned()])
+    }
+
+    /// A guard check that drops an edit of an entry with a label.
+    fn no_labels(blocks: &[MemoryBlock]) -> Option<String> {
+        blocks
+            .iter()
+            .any(|block| !block.labels.is_empty())
+            .then(|| "the entry has a label".to_owned())
+    }
+
+    fn pass(_: &[MemoryBlock]) -> Option<String> {
+        None
+    }
+
+    #[tokio::test]
+    async fn a_guarded_write_reads_the_live_blocks() {
+        let store = InMemoryMemoryStore::new();
+        let scope = MemoryScope::new("s");
+        let none = BTreeSet::new();
+        store
+            .apply_labelled(&scope, add("tea"), &EditKey::new("k1"), &tainted())
+            .await
+            .unwrap();
+        let guard = WriteGuard {
+            generation: Some(0),
+            check: &no_labels,
+        };
+        let remove = MemoryOp::Remove {
+            block: "memory".into(),
+            old: "tea".into(),
+        };
+        let out = store
+            .apply_guarded(&scope, remove, &EditKey::new("k2"), &none, guard)
+            .await
+            .unwrap();
+        assert_eq!(out, Guarded::Dropped("the entry has a label".to_owned()));
+        let blocks = store.load(&scope).await.unwrap();
+        assert_eq!(blocks[0].entries, ["tea"], "a dropped edit changes nothing");
+    }
+
+    #[tokio::test]
+    async fn a_clear_moves_the_generation_and_stops_an_older_write() {
+        let store = InMemoryMemoryStore::new();
+        let scope = MemoryScope::new("s");
+        assert_eq!(store.generation(&scope).await.unwrap(), Some(0));
+        store.clear(&scope).await.unwrap();
+        assert_eq!(store.generation(&scope).await.unwrap(), Some(1));
+        let none = BTreeSet::new();
+        let stale = WriteGuard {
+            generation: Some(0),
+            check: &pass,
+        };
+        let out = store
+            .apply_guarded(&scope, add("tea"), &EditKey::new("k"), &none, stale)
+            .await
+            .unwrap();
+        assert_eq!(out, Guarded::Cleared);
+        assert_eq!(store.load(&scope).await.unwrap()[0].entries.len(), 0);
+        let fresh = WriteGuard {
+            generation: Some(1),
+            check: &pass,
+        };
+        let out = store
+            .apply_guarded(&scope, add("tea"), &EditKey::new("k"), &none, fresh)
+            .await
+            .unwrap();
+        assert!(matches!(out, Guarded::Applied(_)), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stored_key_skips_the_guard() {
+        let store = InMemoryMemoryStore::new();
+        let scope = MemoryScope::new("s");
+        let key = EditKey::new("k");
+        store
+            .apply_labelled(&scope, add("tea"), &key, &tainted())
+            .await
+            .unwrap();
+        let guard = WriteGuard {
+            generation: Some(0),
+            check: &no_labels,
+        };
+        let out = store
+            .apply_guarded(&scope, add("tea"), &key, &tainted(), guard)
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, Guarded::Applied(_)),
+            "a retry reads its result"
+        );
+    }
+
+    /// A store with only the required methods, as a custom store is.
+    #[derive(Debug, Default)]
+    struct Plain(InMemoryMemoryStore);
+
+    impl MemoryStore for Plain {
+        fn load<'a>(
+            &'a self,
+            scope: &'a MemoryScope,
+        ) -> BoxFuture<'a, Result<Vec<MemoryBlock>, AgentError>> {
+            self.0.load(scope)
+        }
+
+        fn apply<'a>(
+            &'a self,
+            scope: &'a MemoryScope,
+            op: MemoryOp,
+            key: &'a EditKey,
+        ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
+            self.0.apply(scope, op, key)
+        }
+    }
+
+    /// Issue #2912: the default of the new method must not fail a store
+    /// that does not implement it.
+    #[tokio::test]
+    async fn the_default_guarded_write_works_on_a_custom_store() {
+        let store = Plain::default();
+        let scope = MemoryScope::new("s");
+        let none = BTreeSet::new();
+        assert_eq!(store.generation(&scope).await.unwrap(), None);
+        let guard = WriteGuard {
+            generation: Some(7),
+            check: &pass,
+        };
+        let out = store
+            .apply_guarded(&scope, add("tea"), &EditKey::new("k"), &none, guard)
+            .await
+            .unwrap();
+        assert!(matches!(out, Guarded::Applied(_)), "{out:?}");
+        let guard = WriteGuard {
+            generation: None,
+            check: &|_: &[MemoryBlock]| Some("no".to_owned()),
+        };
+        let out = store
+            .apply_guarded(&scope, add("milk"), &EditKey::new("k2"), &none, guard)
+            .await
+            .unwrap();
+        assert_eq!(out, Guarded::Dropped("no".to_owned()));
+        assert_eq!(store.load(&scope).await.unwrap()[0].entries, ["tea"]);
+    }
+
+    #[test]
+    fn a_stop_reads_as_a_tool_error() {
+        let dropped = Guarded::Dropped("why".to_owned()).into_block().unwrap_err();
+        assert_eq!(dropped.kind(), ErrorKind::Tool);
+        assert_eq!(dropped.message(), "why");
+        assert_eq!(
+            Guarded::Cleared.into_block().unwrap_err().kind(),
+            ErrorKind::Tool
+        );
+        let guard = WriteGuard {
+            generation: Some(1),
+            check: &pass,
+        };
+        assert!(format!("{guard:?}").contains("generation: Some(1)"));
     }
 }

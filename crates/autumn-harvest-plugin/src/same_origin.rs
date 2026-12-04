@@ -52,7 +52,7 @@
 //!   rewrite carries its own, stricter same-origin check upstream of this
 //!   layer.
 //! - **The `X-Harvest-Source: cli` header the `harvest` CLI sends on every
-//!   mutation** (`crates/autumn-harvest-cli/src/lib.rs`). A custom header is not
+//!   mutation** (`crates/autumn-harvest-cli/src/http.rs`). A custom header is not
 //!   CORS-safelisted. A bare cross-site `<form>` cannot add it at all, and a
 //!   cross-site `fetch`/XHR that tries needs a preflight this server does
 //!   not answer.
