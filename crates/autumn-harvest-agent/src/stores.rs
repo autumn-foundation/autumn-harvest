@@ -41,7 +41,10 @@ use crate::episode::{
     Appended, Cleared, Episode, EpisodeLog, EpisodeStore, MAX_KEPT_KEYS, PassMark,
 };
 use crate::error::{AgentError, ErrorKind};
-use crate::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, apply_to, current};
+use crate::memory::{
+    EditKey, Guarded, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, WriteGuard, apply_to,
+    current,
+};
 use crate::message::{ChatMessage, SessionId};
 use crate::model::BoxFuture;
 use crate::transcript::{DEFAULT_KEEP_PER_RUN, DEFAULT_MAX_AGE, TranscriptStore, WindowOwner};
@@ -407,6 +410,18 @@ struct MemoryDoc {
     /// The applied keys, oldest first.
     #[serde(skip_serializing_if = "VecDeque::is_empty")]
     applied: VecDeque<Applied>,
+    /// The generation of the scope. A clear moves it on (issue #2912). A
+    /// row from before the field reads as generation 0.
+    #[serde(default, skip_serializing_if = "crate::agent::is_zero")]
+    generation: u64,
+}
+
+/// The generation field of a memory row. A clear reads it from a row that
+/// does not decode as a whole.
+#[derive(Default, Deserialize)]
+struct MemoryGeneration {
+    #[serde(default)]
+    generation: u64,
 }
 
 /// A [`MemoryStore`] on a database. Use [`SqliteMemoryStore`] or
@@ -445,25 +460,39 @@ impl<D: AgentStoreDb> DbMemoryStore<D> {
         self
     }
 
+    /// Apply one edit with `labels`, once for each key.
+    ///
+    /// The guard runs inside the compare-and-swap closure. So each attempt
+    /// checks the row that it swaps against, and a lost race checks again.
     async fn apply_now(
         &self,
         scope: &MemoryScope,
         op: &MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-    ) -> Result<MemoryBlock, AgentError> {
+        guard: Option<&WriteGuard<'_>>,
+    ) -> Result<Guarded, AgentError> {
         update(
             &self.db,
             STORE_MEMORY,
             scope.as_str(),
             MemoryDoc::default,
             |doc: &mut MemoryDoc| {
+                let generation = doc.generation;
+                let fresh = doc.blocks.is_none();
                 let blocks = doc.blocks.get_or_insert_with(|| self.template.clone());
                 if let Some(applied) = doc.applied.iter().find(|held| held.key == key.as_str()) {
-                    return applied
-                        .error
-                        .as_ref()
-                        .map_or_else(|| current(blocks, op), |error| Err(error.to_error()));
+                    return applied.error.as_ref().map_or_else(
+                        || current(blocks, op).map(Guarded::Applied),
+                        |error| Err(error.to_error()),
+                    );
+                }
+                if let Some(stop) = guard.and_then(|guard| guard.stop(blocks, generation)) {
+                    // A stopped edit on a new scope keeps no template copy.
+                    if fresh {
+                        doc.blocks = None;
+                    }
+                    return Ok(stop);
                 }
                 // The first call returns the error that a retry reads back.
                 let result = apply_to(blocks, op, labels).map_err(|err| {
@@ -479,7 +508,7 @@ impl<D: AgentStoreDb> DbMemoryStore<D> {
                 while doc.applied.len() > MAX_KEPT_KEYS {
                     doc.applied.pop_front();
                 }
-                result
+                result.map(Guarded::Applied)
             },
         )
         .await?
@@ -504,7 +533,11 @@ impl<D: AgentStoreDb> MemoryStore for DbMemoryStore<D> {
         op: MemoryOp,
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(async move { self.apply_now(scope, &op, key, &BTreeSet::new()).await })
+        Box::pin(async move {
+            self.apply_now(scope, &op, key, &BTreeSet::new(), None)
+                .await
+                .and_then(Guarded::into_block)
+        })
     }
 
     fn apply_labelled<'a>(
@@ -514,7 +547,33 @@ impl<D: AgentStoreDb> MemoryStore for DbMemoryStore<D> {
         key: &'a EditKey,
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(async move { self.apply_now(scope, &op, key, labels).await })
+        Box::pin(async move {
+            self.apply_now(scope, &op, key, labels, None)
+                .await
+                .and_then(Guarded::into_block)
+        })
+    }
+
+    fn generation<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+    ) -> BoxFuture<'a, Result<Option<u64>, AgentError>> {
+        Box::pin(async move {
+            let doc: MemoryDoc =
+                read(&self.db, STORE_MEMORY, scope.as_str(), MemoryDoc::default).await?;
+            Ok(Some(doc.generation))
+        })
+    }
+
+    fn apply_guarded<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+        guard: WriteGuard<'a>,
+    ) -> BoxFuture<'a, Result<Guarded, AgentError>> {
+        Box::pin(async move { self.apply_now(scope, &op, key, labels, Some(&guard)).await })
     }
 
     fn ensure_block<'a>(
@@ -542,9 +601,17 @@ impl<D: AgentStoreDb> MemoryStore for DbMemoryStore<D> {
 
     fn clear<'a>(&'a self, scope: &'a MemoryScope) -> BoxFuture<'a, Result<(), AgentError>> {
         Box::pin(async move {
-            let empty = encode(&MemoryDoc::default())?;
-            replace(&self.db, STORE_MEMORY, scope.as_str(), |_| {
-                Ok((empty.clone(), ()))
+            replace(&self.db, STORE_MEMORY, scope.as_str(), |row| {
+                // A row that does not decode still clears. Its generation
+                // then starts again from 0, and moves on to 1.
+                let held = row
+                    .and_then(|body| serde_json::from_slice::<MemoryGeneration>(body).ok())
+                    .unwrap_or_default();
+                let empty = MemoryDoc {
+                    generation: held.generation.saturating_add(1),
+                    ..MemoryDoc::default()
+                };
+                Ok((encode(&empty)?, ()))
             })
             .await
         })
@@ -1247,7 +1314,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(row.body, b"{}", "the tombstone holds no text");
+        assert_eq!(
+            row.body, br#"{"generation":1}"#,
+            "the tombstone holds no text, only the moved generation"
+        );
         assert_eq!(store.load(&scope).await.unwrap(), MemoryBlock::defaults());
     }
 
@@ -1373,5 +1443,104 @@ mod tests {
         let store = DbTranscriptStore::on(SqliteAgentDb::open_in_memory().unwrap());
         let err = store.erase(&SessionId::new("")).await.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Config);
+    }
+
+    fn no_drop(_: &[MemoryBlock]) -> Option<String> {
+        None
+    }
+
+    /// Issue #2912: the guard runs on the row that the write swaps against.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_guarded_db_write_judges_the_live_row() {
+        let db = SqliteAgentDb::open_in_memory().unwrap();
+        let store = DbMemoryStore::on(db.clone());
+        let scope = MemoryScope::new("agent:a/g");
+        let none = BTreeSet::new();
+        assert_eq!(store.generation(&scope).await.unwrap(), Some(0));
+        let refuse = |_: &[MemoryBlock]| Some("no".to_owned());
+        let guard = WriteGuard {
+            generation: Some(0),
+            check: &refuse,
+        };
+        let out = store
+            .apply_guarded(&scope, add("tea"), &EditKey::new("k0"), &none, guard)
+            .await
+            .unwrap();
+        assert_eq!(out, Guarded::Dropped("no".to_owned()));
+        assert_eq!(
+            store.load(&scope).await.unwrap(),
+            MemoryBlock::defaults(),
+            "a dropped edit changes no entry"
+        );
+        let secret = BTreeSet::from(["secret".to_owned()]);
+        store
+            .apply_labelled(&scope, add("tea"), &EditKey::new("k1"), &secret)
+            .await
+            .unwrap();
+        let labelled = |blocks: &[MemoryBlock]| {
+            blocks
+                .iter()
+                .any(|block| !block.labels.is_empty())
+                .then(|| "tainted".to_owned())
+        };
+        let remove = MemoryOp::Remove {
+            block: "memory".into(),
+            old: "tea".into(),
+        };
+        let guard = WriteGuard {
+            generation: Some(0),
+            check: &labelled,
+        };
+        let out = store
+            .apply_guarded(&scope, remove, &EditKey::new("k2"), &none, guard)
+            .await
+            .unwrap();
+        assert_eq!(out, Guarded::Dropped("tainted".to_owned()));
+        assert_eq!(entries(&store.load(&scope).await.unwrap()), ["tea"]);
+    }
+
+    /// Issue #2912: a clear moves the generation on, so a write that read
+    /// the scope before the clear changes nothing.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_db_write_from_before_a_clear_is_stopped() {
+        let db = SqliteAgentDb::open_in_memory().unwrap();
+        let store = DbMemoryStore::on(db.clone());
+        let scope = MemoryScope::new("agent:a/h");
+        let none = BTreeSet::new();
+        store
+            .apply(&scope, add("old"), &EditKey::new("k1"))
+            .await
+            .unwrap();
+        let read = store.generation(&scope).await.unwrap();
+        store.clear(&scope).await.unwrap();
+        store.clear(&scope).await.unwrap();
+        assert_eq!(store.generation(&scope).await.unwrap(), Some(2));
+        let stale = WriteGuard {
+            generation: read,
+            check: &no_drop,
+        };
+        let out = store
+            .apply_guarded(&scope, add("new"), &EditKey::new("k2"), &none, stale)
+            .await
+            .unwrap();
+        assert_eq!(out, Guarded::Cleared);
+        assert_eq!(entries(&store.load(&scope).await.unwrap()).len(), 0);
+        let fresh = WriteGuard {
+            generation: Some(2),
+            check: &no_drop,
+        };
+        let out = store
+            .apply_guarded(&scope, add("new"), &EditKey::new("k2"), &none, fresh)
+            .await
+            .unwrap();
+        assert!(matches!(out, Guarded::Applied(_)), "{out:?}");
+        assert_eq!(
+            store.generation(&scope).await.unwrap(),
+            Some(2),
+            "a write keeps the generation"
+        );
+        assert_eq!(entries(&store.load(&scope).await.unwrap()), ["new"]);
     }
 }

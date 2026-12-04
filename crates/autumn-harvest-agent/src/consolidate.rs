@@ -54,7 +54,7 @@ use crate::consolidate_all::{CONSOLIDATE_ALL_WORKFLOW_NAME, ConsolidateAll};
 use crate::episode::{Appended, Episode, EpisodeReset, EpisodeSettings, PassMark, fact_hash};
 use crate::error::ErrorKind;
 use crate::harness::{AgentHarness, model_failure};
-use crate::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, escape};
+use crate::memory::{EditKey, Guarded, MemoryBlock, MemoryOp, MemoryScope, WriteGuard, escape};
 use crate::message::{ChatMessage, ChatRole, ContentPart, StopReason, TokenUsage};
 use crate::model::{BoxFuture, ChatRequest};
 use crate::workflow::harness;
@@ -199,6 +199,11 @@ pub struct ConsolidateRead {
     /// The generation of the log.
     #[serde(default)]
     pub generation: u64,
+    /// The generation of the memory scope (issue #2912). `None` for a store
+    /// that keeps none, for a read with no episodes, and for a read from
+    /// before the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_generation: Option<u64>,
     /// The mesh of the agent, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh: Option<String>,
@@ -228,6 +233,7 @@ impl ConsolidateRead {
             episodes,
             dropped,
             generation: 0,
+            memory_generation: None,
             mesh: None,
             facts: Vec::new(),
         }
@@ -245,6 +251,7 @@ impl ConsolidateRead {
             episodes: Vec::new(),
             dropped: 0,
             generation: 0,
+            memory_generation: None,
             mesh: None,
             facts: Vec::new(),
         }
@@ -495,6 +502,10 @@ pub struct FactWrite {
     pub labels: BTreeSet<String>,
     /// The valid facts.
     pub facts: Vec<PassFact>,
+    /// The generation of the memory scope at the read. A write stops when
+    /// a clear moved it on (issue #2912). `None` checks no generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_generation: Option<u64>,
     /// The mark of the pass. The write fills in its facts, and it keeps the
     /// sources of each refused fact unconsolidated.
     pub mark: PassMark,
@@ -717,6 +728,7 @@ fn pass_write(read: ConsolidateRead, key: EditKey, facts: Vec<PassFact>) -> Fact
     FactWrite {
         labels: pass_labels(&read.episodes),
         facts,
+        memory_generation: read.memory_generation,
         mark: PassMark {
             key,
             generation: read.generation,
@@ -996,8 +1008,11 @@ pub fn pass_request_with_block(
 
 /// The facts of a reply, or `None` when it does not parse.
 ///
-/// The reply may wrap the JSON in a code fence or in text. The parse reads
-/// from the first `{` to the last `}`.
+/// The reply may wrap the JSON in a code fence or in text. The parse tries
+/// each `{` in order. It decodes one JSON value from there and ignores the
+/// text after it. The first value that decodes as a reply wins. So a brace
+/// in the prose before or after the JSON does not stop the parse (issue
+/// #2912).
 #[must_use]
 pub fn parse_reply(content: &[ContentPart]) -> Option<Vec<ProposedFact>> {
     #[derive(Deserialize)]
@@ -1012,12 +1027,14 @@ pub fn parse_reply(content: &[ContentPart]) -> Option<Vec<ProposedFact>> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    let json = text.get(start..=end)?;
-    serde_json::from_str::<Reply>(json)
-        .ok()
-        .map(|reply| reply.facts)
+    text.match_indices('{').find_map(|(start, _)| {
+        let rest = text.get(start..)?;
+        serde_json::Deserializer::from_str(rest)
+            .into_iter::<Reply>()
+            .next()?
+            .ok()
+            .map(|reply| reply.facts)
+    })
 }
 
 /// Run the model turn of one pass.
@@ -1126,17 +1143,24 @@ pub(crate) async fn read_pass(
         .await?;
     let limit = usize::try_from(settings.max_pass_episodes).unwrap_or(usize::MAX);
     let episodes = log.pending(limit);
-    let facts = if episodes.is_empty() {
-        Vec::new()
+    let (facts, memory_generation) = if episodes.is_empty() {
+        (Vec::new(), None)
     } else {
         let memory = harness.memory_store()?;
+        // The generation goes first. A clear between the two reads then
+        // stops the write, and never passes as an older generation.
+        let generation = harness
+            .hooked("the memory store", memory.generation(&memory_scope))
+            .await?;
         let blocks = harness
             .hooked("the memory store", memory.load(&memory_scope))
             .await?;
-        readable_facts(&blocks, &settings.facts_block, &pass_labels(&episodes))
+        let facts = readable_facts(&blocks, &settings.facts_block, &pass_labels(&episodes));
+        (facts, generation)
     };
     let mut read = ConsolidateRead::new(settings, memory_scope, scope, episodes, log.dropped());
     read.facts = facts;
+    read.memory_generation = memory_generation;
     read.generation = log.generation();
     read.model = model;
     read.mesh = profile.mesh;
@@ -1257,8 +1281,18 @@ fn target_is_held(fact: &PassFact, blocks: &[MemoryBlock], label: &str) -> bool 
 /// A replace or a remove is an edit (ADR 0020). The write drops an edit
 /// that it may not apply, and it consumes the sources of a dropped edit.
 /// It drops a remove of an entry with more labels than the pass. It drops
-/// an edit whose target another writer changed, or whose target is gone. A replace that does not fit is a refusal,
-/// as an add is.
+/// an edit whose target another writer changed, or whose target is gone.
+/// A replace that does not fit is a refusal, as an add is.
+///
+/// Both checks run inside the atomic write of the store, through
+/// [`MemoryStore::apply_guarded`] (issue #2912). A check on an earlier
+/// snapshot loses a race. Another run can taint the target after it, and
+/// the remove then launders the taint. A reset can clear the memory after
+/// it, and the write then brings an erased fact back. The memory
+/// generation of the read catches the reset. The episode generation check
+/// stays, for a store that keeps no memory generation.
+///
+/// [`MemoryStore::apply_guarded`]: crate::memory::MemoryStore::apply_guarded
 pub(crate) async fn write_facts(
     harness: &AgentHarness,
     write: FactWrite,
@@ -1281,34 +1315,47 @@ pub(crate) async fn write_facts(
                 return Ok(reset());
             }
             let key = fact.key(&write.mark.key);
-            let gone = if fact.verb.is_add() {
-                false
-            } else {
-                let blocks = harness
-                    .hooked("the memory store", memory.load(&write.memory_scope))
-                    .await?;
-                if let Some(reason) = edit_drop(fact, &blocks, &write) {
-                    out.edit_drops.push(reason);
-                    continue;
+            let check = |blocks: &[MemoryBlock]| {
+                if fact.verb.is_add() {
+                    None
+                } else {
+                    edit_drop(fact, blocks, &write)
                 }
-                !target_is_held(fact, &blocks, &write.block)
+            };
+            let guard = WriteGuard {
+                generation: write.memory_generation,
+                check: &check,
             };
             let applied = harness
                 .hooked_agent(
                     "the memory store",
-                    memory.apply_labelled(
+                    memory.apply_guarded(
                         &write.memory_scope,
                         fact.op(&write.block),
                         &key,
                         &write.labels,
+                        guard,
                     ),
                 )
                 .await?;
+            let gone = match &applied {
+                Err(err) if err.kind() == ErrorKind::Tool && !fact.verb.is_add() => {
+                    // The answer only names the drop, so a later read is
+                    // enough here. The guard already judged the live row.
+                    let blocks = harness
+                        .hooked("the memory store", memory.load(&write.memory_scope))
+                        .await?;
+                    !target_is_held(fact, &blocks, &write.block)
+                }
+                _ => false,
+            };
             match applied {
-                Ok(_) if fact.verb == FactVerb::Remove => {
+                Ok(Guarded::Cleared) => return Ok(reset()),
+                Ok(Guarded::Dropped(reason)) => out.edit_drops.push(reason),
+                Ok(Guarded::Applied(_)) if fact.verb == FactVerb::Remove => {
                     out.removed = out.removed.saturating_add(1);
                 }
-                Ok(_) => {
+                Ok(Guarded::Applied(_)) => {
                     out.written = out.written.saturating_add(1);
                     written.push(fact.entry.clone());
                 }
@@ -1863,6 +1910,7 @@ mod tests {
             block: "memory".to_owned(),
             labels: BTreeSet::new(),
             facts,
+            memory_generation: read.memory_generation,
             mark: PassMark {
                 key: EditKey::new("consolidate:x"),
                 generation: read.generation,
@@ -2407,5 +2455,259 @@ mod tests {
         let (facts, calls) = run_turn(&harness, unknown, never, Timestamp::now()).await;
         assert!(facts.unwrap_err().contains("UnknownModel"));
         assert_eq!(calls.len(), 0);
+    }
+
+    /// What another writer does right before a write of the pass.
+    #[derive(Debug, Clone, Copy)]
+    enum Race {
+        /// Another run writes the target again, with the label `secret`.
+        Taint,
+        /// `Control::ResetMemory` clears the episodes, then the memory.
+        Reset,
+    }
+
+    /// A memory store that lets another writer act once, after the pass
+    /// checked its snapshot and before its write reaches the store. Every
+    /// write path fires the race, so the old check-then-write order and an
+    /// atomic guarded write see the same interleaving.
+    #[derive(Debug)]
+    struct Racing {
+        inner: Arc<crate::memory::InMemoryMemoryStore>,
+        episodes: Arc<crate::episode::InMemoryEpisodeStore>,
+        episode_scope: MemoryScope,
+        target: String,
+        race: Race,
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    impl Racing {
+        async fn fire(&self, scope: &MemoryScope) {
+            use crate::episode::EpisodeStore;
+            use crate::memory::MemoryStore;
+            if self.fired.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            match self.race {
+                Race::Taint => {
+                    let add = MemoryOp::Add {
+                        block: "memory".to_owned(),
+                        text: self.target.clone(),
+                    };
+                    let secret = BTreeSet::from(["secret".to_owned()]);
+                    self.inner
+                        .apply_labelled(scope, add, &EditKey::new("tainted-run"), &secret)
+                        .await
+                        .unwrap();
+                }
+                Race::Reset => {
+                    self.episodes
+                        .clear(&self.episode_scope, &EditKey::new("reset"))
+                        .await
+                        .unwrap();
+                    self.inner.clear(scope).await.unwrap();
+                }
+            }
+        }
+    }
+
+    impl crate::memory::MemoryStore for Racing {
+        fn load<'a>(
+            &'a self,
+            scope: &'a MemoryScope,
+        ) -> crate::model::BoxFuture<'a, Result<Vec<MemoryBlock>, AgentError>> {
+            self.inner.load(scope)
+        }
+
+        fn apply<'a>(
+            &'a self,
+            scope: &'a MemoryScope,
+            op: MemoryOp,
+            key: &'a EditKey,
+        ) -> crate::model::BoxFuture<'a, Result<MemoryBlock, AgentError>> {
+            Box::pin(async move {
+                self.fire(scope).await;
+                self.inner.apply(scope, op, key).await
+            })
+        }
+
+        fn apply_labelled<'a>(
+            &'a self,
+            scope: &'a MemoryScope,
+            op: MemoryOp,
+            key: &'a EditKey,
+            labels: &'a BTreeSet<String>,
+        ) -> crate::model::BoxFuture<'a, Result<MemoryBlock, AgentError>> {
+            Box::pin(async move {
+                self.fire(scope).await;
+                self.inner.apply_labelled(scope, op, key, labels).await
+            })
+        }
+
+        fn generation<'a>(
+            &'a self,
+            scope: &'a MemoryScope,
+        ) -> crate::model::BoxFuture<'a, Result<Option<u64>, AgentError>> {
+            self.inner.generation(scope)
+        }
+
+        fn apply_guarded<'a>(
+            &'a self,
+            scope: &'a MemoryScope,
+            op: MemoryOp,
+            key: &'a EditKey,
+            labels: &'a BTreeSet<String>,
+            guard: crate::memory::WriteGuard<'a>,
+        ) -> crate::model::BoxFuture<'a, Result<crate::memory::Guarded, AgentError>> {
+            Box::pin(async move {
+                self.fire(scope).await;
+                self.inner
+                    .apply_guarded(scope, op, key, labels, guard)
+                    .await
+            })
+        }
+
+        fn clear<'a>(
+            &'a self,
+            scope: &'a MemoryScope,
+        ) -> crate::model::BoxFuture<'a, Result<(), AgentError>> {
+            self.inner.clear(scope)
+        }
+    }
+
+    /// The edit fixture with the entry `held`, behind a store where `race`
+    /// runs before the first write of the pass.
+    async fn race_fixture(
+        held: &str,
+        race: Race,
+    ) -> (
+        AgentHarness,
+        Arc<crate::memory::InMemoryMemoryStore>,
+        Arc<crate::episode::InMemoryEpisodeStore>,
+        ConsolidateRead,
+    ) {
+        use crate::agent::{AgentMemory, AgentProfile};
+        let (_, memory, episodes, read) = edit_fixture(held, &[]).await;
+        let racing = Racing {
+            inner: memory.clone(),
+            episodes: episodes.clone(),
+            episode_scope: read.episode_scope.clone(),
+            target: held.to_owned(),
+            race,
+            fired: std::sync::atomic::AtomicBool::new(false),
+        };
+        let harness = AgentHarness::new(Arc::new(Counting::default()))
+            .memory(Arc::new(racing))
+            .episodes(episodes.clone())
+            .agent(
+                AgentProfile::new("desk")
+                    .memory(AgentMemory::Store)
+                    .episodes(EpisodeSettings::default()),
+            );
+        (harness, memory, episodes, read)
+    }
+
+    /// Regression for issue #2912. Another run taints the target after the
+    /// pass checked it. The remove must judge the live entry, so it drops,
+    /// and the taint stays in the block.
+    #[tokio::test]
+    async fn a_remove_raced_by_a_taint_is_dropped_and_keeps_the_taint() {
+        let entry = "ada likes tea [episodes: e0]";
+        let (harness, memory, _, read) = race_fixture(entry, Race::Taint).await;
+        assert_eq!(read.facts, [entry], "the pass read the entry untainted");
+        let write = edit_write(&read, vec![PassFact::remove(entry.to_owned(), Vec::new())]);
+        let written = write_facts(&harness, write).await.unwrap();
+        assert_eq!(written.removed, 0, "the remove must not launder the taint");
+        assert_eq!(written.edit_drops.len(), 1, "{:?}", written.edit_drops);
+        assert!(
+            written.edit_drops[0].contains("[secret]"),
+            "{:?}",
+            written.edit_drops
+        );
+        let block = held(&memory).await;
+        assert_eq!(block.entries, [entry], "the entry stays");
+        assert_eq!(
+            block.labels.get(entry),
+            Some(&BTreeSet::from(["secret".to_owned()])),
+            "with its taint"
+        );
+    }
+
+    /// Regression for issue #2912. A memory reset lands after the episode
+    /// generation check and before the write. The pass writes nothing into
+    /// the cleared memory.
+    #[tokio::test]
+    async fn a_reset_after_the_generation_check_resurrects_no_fact() {
+        let entry = "ada likes tea [episodes: e0]";
+        let (harness, memory, _, read) = race_fixture(entry, Race::Reset).await;
+        let (facts, _) = fact_entries(&[fact("bob", &["e1"])], &read.episodes);
+        let write = edit_write(&read, facts);
+        let written = write_facts(&harness, write).await.unwrap();
+        assert!(written.reset, "{written:?}");
+        assert_eq!(written.written, 0);
+        assert_eq!(
+            held(&memory).await.entries.len(),
+            0,
+            "no fact comes back after the reset"
+        );
+    }
+
+    /// The same race on a remove. The reset took the entry out. The remove
+    /// reports the reset, not a refusal.
+    #[tokio::test]
+    async fn a_remove_raced_by_a_reset_reports_the_reset() {
+        let entry = "ada likes tea [episodes: e0]";
+        let (harness, memory, _, read) = race_fixture(entry, Race::Reset).await;
+        let write = edit_write(&read, vec![PassFact::remove(entry.to_owned(), Vec::new())]);
+        let written = write_facts(&harness, write).await.unwrap();
+        assert!(written.reset, "{written:?}");
+        assert_eq!(written.refusals.len(), 0, "{:?}", written.refusals);
+        assert_eq!(held(&memory).await.entries.len(), 0);
+    }
+
+    fn reply_of(text: &str) -> Option<Vec<ProposedFact>> {
+        parse_reply(&[ContentPart::Text(text.to_owned())])
+    }
+
+    const ONE_FACT: &str =
+        r#"{"facts":[{"subject":"a","relation":"b","object":"c","episodes":["e1"]}]}"#;
+
+    /// Regression for issue #2912. A brace in the prose around the JSON
+    /// does not stop the parse.
+    #[test]
+    fn a_reply_with_braces_in_its_prose_parses() {
+        for text in [
+            format!("Example: {{x}}\n{ONE_FACT}"),
+            format!("{ONE_FACT}\n{{done}}"),
+            format!("Set {{a, b}}:\n```json\n{ONE_FACT}\n```\nThat is all {{ok}}."),
+            format!("{{\"note\": 1}} then {ONE_FACT}"),
+        ] {
+            let facts = reply_of(&text);
+            assert_eq!(facts.map(|facts| facts.len()), Some(1), "{text}");
+        }
+    }
+
+    /// The first object that decodes as a reply wins, and a brace inside a
+    /// JSON string does not end the object.
+    #[test]
+    fn the_first_reply_object_wins() {
+        let first =
+            r#"{"facts":[{"subject":"x}","relation":"{y","object":"z","episodes":["e1"]}]}"#;
+        let facts = reply_of(&format!("{{ {first} {ONE_FACT}")).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].subject, "x}");
+        assert!(reply_of("{x} {y}").is_none());
+        assert!(reply_of("{\"facts\": 3}").is_none());
+    }
+
+    proptest::proptest! {
+        /// Prose with braces on each side of a reply never hides it.
+        #[test]
+        fn a_reply_parses_inside_any_braced_prose(
+            before in "[a-z {}:\n]{0,40}",
+            after in "[a-z {}:\n]{0,40}",
+        ) {
+            let text = format!("{before}{ONE_FACT}{after}");
+            proptest::prop_assert_eq!(reply_of(&text).map(|facts| facts.len()), Some(1));
+        }
     }
 }
