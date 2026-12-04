@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/retention/tick.rs`. See `docs/ledger/README.md`.
+
+["run_shard_tick"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_completion_deliveries", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/retention.md"
