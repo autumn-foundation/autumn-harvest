@@ -1,8 +1,8 @@
 # Ledger profiles for `crates/autumn-harvest/src/backup_verify/probes/shard.rs`. See `docs/ledger/README.md`.
 
-["verify_shard"]
+["read_population"]
 driver = "setup"
 backend = ["postgres"]
 kind = ["read"]
-tables = ["harvest_completion_deliveries", "harvest_events", "harvest_schedules", "harvest_task_queue", "harvest_workflow_executions"]
+tables = ["harvest_events", "harvest_workflow_executions"]
 measured = "unmeasured"
