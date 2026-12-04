@@ -22,9 +22,8 @@ use crate::telemetry::MetricsRecorder;
 use crate::types::ExecutionId;
 use diesel_async::AsyncPgConnection;
 
-// Issue #1197, item 1: the `pending_cancel_metrics` hand-off to the
-// post-commit emission point pushed this just over the 100-line clippy
-// threshold.
+// The post-commit hand-off of `pending_cancel_metrics` puts this just over the
+// 100-line clippy threshold.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn enforce_workflow_timeout(
     conn: &mut AsyncPgConnection,
@@ -36,19 +35,19 @@ pub(super) async fn enforce_workflow_timeout(
     codecs: &crate::payload_codec::PayloadCodecs,
 ) -> HarvestResult<()> {
     // Pinned `READ COMMITTED` for the same fresh-snapshot reason as
-    // `enforce_activity_timeout` — see the note there (issue #619). Without it,
+    // `enforce_activity_timeout` — see the note there. Without it,
     // a `repeatable read` session default lets this enforcer time out the
     // whole execution after a pause was acknowledged.
     let mut tx = conn.build_transaction().read_committed();
-    // `wake_parent_for_child_timeout` below raises a dispatch hint (issue
-    // #1429). The scope ties its publish to this transaction's commit.
+    // `wake_parent_for_child_timeout` below raises a dispatch hint. The scope
+    // ties its publish to this transaction's commit.
     //
     // `enforce_timeouts_once_on_conn_shard` calls this once per timed-out
-    // workflow task in its own sweep loop, the same reason
-    // `enforce_activity_timeout` above switched (issue #1429).
+    // workflow task in its own sweep loop. So the hint goes to the background
+    // publisher, as in `enforce_activity_timeout`.
     let enforced = crate::dispatch::buffered_settled_in_background(Box::pin(
         tx.run::<_, HarvestError, _>(async |conn| {
-            // Authoritative QUEUE-pause re-check (issue #619), the exact mirror of
+            // Authoritative QUEUE-pause re-check, the exact mirror of
             // the one in `enforce_activity_timeout`. That function explains why an
             // advisory lock, not a bare re-read, is required. It also explains why
             // the lock comes BEFORE any row is touched.
@@ -60,17 +59,17 @@ pub(super) async fn enforce_workflow_timeout(
             // snapshot. A pause that commits after that snapshot would otherwise
             // let this transaction append `WorkflowFailed` and seal the whole
             // execution `TIMED_OUT`. That is worse than the activity case, which
-            // fails one task, and is the outcome AC3/AC4 forbid.
+            // fails one task. A queue hold must never fail the work it holds.
             //
             // Bailing here also skips the execution/history loads below. So the
             // advisory-lock wait cannot widen the window between the read of
-            // `history.next_event_id` and the append at it. Those loads moved
+            // `history.next_event_id` and the append at it. Those loads sit
             // inside this transaction for that reason.
             //
             // A `None` return, not a no-write pass, is load-bearing beyond the
             // appends. It also skips `maybe_increment_schedule_failure_counter`
             // below. So a held task never counts toward the schedule auto-pause
-            // threshold (issue #360). A hold is not a schedule failure.
+            // threshold. A hold is not a schedule failure.
             if matches!(reason, TimeoutReason::ScheduleToStart) {
                 // Shared mode, exactly as in `enforce_activity_timeout`. It matters
                 // more here. This transaction holds the lock across
@@ -90,23 +89,21 @@ pub(super) async fn enforce_workflow_timeout(
                 // Acting on the stale deadline destroys the run the hold protects.
                 //
                 // Unlocked fast path, for the same lock-ordering reason as the
-                // activity path (issue #619). The authoritative locked re-read
+                // activity path. The authoritative locked re-read
                 // runs below, once the execution row is held.
                 if !schedule_to_start_still_expired_unlocked(conn, task.id).await? {
                     return Ok(None);
                 }
             }
 
-            // Lock the execution row BEFORE any task row (issue #619). This
-            // path once read the execution unlocked. It took the row lock only
-            // inside `store::append_events` below. The locked `schedule_to_start`
-            // re-read then came first, against the documented execution-row ->
-            // task-row order. This lock also loads the history in the same
-            // call, in place of a separate `store::load_history`.
+            // Lock the execution row BEFORE any task row, the documented
+            // execution-row -> task-row order. The locked `schedule_to_start`
+            // re-read below must come after it. This lock also loads the
+            // history in the same call.
             let (execution, history) =
                 lock_workflow_execution_row_and_load_history(conn, exec_id, codecs).await?;
-            // Authoritative deadline re-read, now correctly ordered after the
-            // execution lock. See the activity path for why the unlocked check
+            // Authoritative deadline re-read, ordered after the execution
+            // lock. See the activity path for why the unlocked check
             // above cannot be trusted on its own.
             if matches!(reason, TimeoutReason::ScheduleToStart)
                 && !schedule_to_start_still_expired(conn, task.id).await?
@@ -188,8 +185,7 @@ pub(super) async fn enforce_workflow_timeout(
         return Ok(());
     };
 
-    // issue #1197, item 1: emitted only now that this transaction has
-    // actually committed.
+    // Emitted only after the transaction commits.
     crate::execution::emit_start_cancel_metrics(metrics, &pending_cancel_metrics);
 
     for start in deferred_starts {
@@ -217,9 +213,9 @@ pub(super) async fn enforce_workflow_timeout(
         );
     }
 
-    // Best-effort: count task-level timeouts toward the schedule auto-pause threshold.
-    // Called AFTER the transaction commits to avoid aborting the transition on a
-    // counter query failure.
+    // Best-effort: count task-level timeouts toward the schedule auto-pause
+    // threshold. Called AFTER the commit, so a counter query failure cannot
+    // abort the transition.
     crate::scheduler::maybe_increment_schedule_failure_counter(
         conn,
         &execution.workflow_id,

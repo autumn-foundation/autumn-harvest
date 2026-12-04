@@ -1,4 +1,4 @@
-//! Operator force-fail of one hung in-flight activity (issue #765).
+//! Operator force-fail of one hung in-flight activity.
 
 use super::locks::lock_workflow_execution_row_and_load_history;
 use super::locks::named_activity_has_terminal_event;
@@ -18,16 +18,12 @@ use diesel_async::AsyncConnection;
 use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 
-// ---------------------------------------------------------------------------
-// Operator force-fail for a single hung in-flight activity (issue #765)
-// ---------------------------------------------------------------------------
-
-/// Outcome of a [`force_fail_activity`] call (issue #765).
+/// Outcome of a [`force_fail_activity`] call.
 #[derive(Debug, Clone)]
 pub struct ForceFailActivityOutcome {
     /// The task-queue row PK that was (or already had been) force-failed.
     pub task_id: uuid::Uuid,
-    /// The queue this task belongs to.
+    /// The queue of the task.
     pub queue_name: String,
     /// The registered activity handler name.
     pub activity_name: String,
@@ -38,9 +34,8 @@ pub struct ForceFailActivityOutcome {
     pub already_forced: bool,
 }
 
-/// Pure classification of a task row for [`force_fail_activity`] (issue
-/// #765). Decides, from the row's `task_type`, `state`, and stored `error`,
-/// which of the endpoint's outcomes applies:
+/// Pure classification of a task row for [`force_fail_activity`]. Decides, from the row's
+/// `task_type`, `state`, and stored `error`, which of the endpoint's outcomes applies:
 ///
 /// - `NotAnActivityTask` → `409` (only activity tasks are force-failable —
 ///   a workflow task existing at the id is a conflict, not a 404).
@@ -65,7 +60,7 @@ pub(super) enum ForceFailClassification {
 
 /// The `409` returned when a force-fail target's history already carries a
 /// terminal event for the activity. Shared by [`force_fail_activity`]'s
-/// id-resolved (`Ok(None)`) and legacy name-resolved branches so the two
+/// id-resolved (`Ok(None)`) and name-resolved branches so the two
 /// paths cannot drift apart.
 fn terminal_history_conflict(activity_name: &str, task_id: uuid::Uuid) -> HarvestError {
     HarvestError::Config(format!(
@@ -98,7 +93,7 @@ pub(super) fn classify_force_fail_target(
     }
 }
 
-/// Force-fail exactly one in-flight (RUNNING) activity task (issue #765).
+/// Force-fail exactly one in-flight (RUNNING) activity task.
 ///
 /// Appends an `ActivityFailed` event with the distinct
 /// [`crate::failure::ERROR_TYPE_OPERATOR_FORCE_FAILED`] error type. It uses
@@ -118,7 +113,7 @@ pub(super) fn classify_force_fail_target(
 ///   concurrent late worker result serializes with this call.
 /// - **Late results are ignored.** After this commits, the row is `FAILED`
 ///   and the activity is not pending. A late `Ok` writes nothing, because its
-///   claim is lost (issue #1789). A late retryable `Err` cannot requeue the
+///   claim is lost. A late retryable `Err` cannot requeue the
 ///   `FAILED` row. A late non-retryable `Err` no-ops in the terminal-history
 ///   and row-state guards of `finalize_activity_failure`.
 /// - **Idempotent**: a repeat call on an already-forced task returns `Ok`
@@ -155,7 +150,7 @@ pub(super) fn classify_force_fail_target(
 ///   every terminal-event appender flips the row in the same locked
 ///   transaction. So the `409` is a defensive invariant guard. The stuck
 ///   `RUNNING` row reconciles only if the in-flight worker attempt returns.
-/// - **Workflow-level retry (issue #523) interaction**: the owning workflow
+/// - **Workflow-level retry interaction**: the owning workflow
 ///   can have a workflow-level retry policy and propagate this error to
 ///   workflow failure. The run then retries fresh, and the activity is
 ///   dispatched again. Use cancel/terminate to stop the run.
@@ -184,7 +179,7 @@ pub async fn force_fail_activity(
     let exec_id = ExecutionId::from_uuid(workflow_exec_id);
     let reason = reason.map(str::to_owned);
 
-    // `wake_workflow_task` below raises a dispatch hint (issue #1429). The
+    // `wake_workflow_task` below raises a dispatch hint. The
     // scope ties its publish to this transaction's commit.
     crate::dispatch::buffered_settled(Box::pin(
         conn.transaction::<ForceFailActivityOutcome, HarvestError, _>(async |conn| {
@@ -218,8 +213,7 @@ pub async fn force_fail_activity(
             // run (often FAILED) within one poll cycle. An operator or script
             // retry after a lost response would otherwise flip from the
             // documented idempotent no-op to the terminal 409. Both paths
-            // write nothing, so this never grows the history of a sealed run
-            // (PR #974).
+            // write nothing, so this never grows the history of a sealed run.
             if classification == ForceFailClassification::AlreadyForced {
                 return Ok(ForceFailActivityOutcome {
                     task_id,
@@ -291,15 +285,15 @@ pub async fn force_fail_activity(
                     Ok(None) => {
                         return Err(terminal_history_conflict(&activity_name, task_id));
                     }
-                    // Legacy rows (`activity_id = NULL`) resolve through the
+                    // Rows with a NULL `activity_id` resolve through the
                     // name-based fallback, whose `NotFound` cannot distinguish
                     // "never scheduled" from "already terminal". Map the
                     // terminal-in-history case onto the same documented `409` as
                     // the `Ok(None)` branch above instead of letting it
-                    // `?`-propagate as a `404`. `pending_activity_id_for_task`
-                    // itself is deliberately unchanged — its other callers
-                    // (worker finalize, broken-session reclaim) depend on the
-                    // current contract.
+                    // `?`-propagate as a `404`. The mapping stays here, not in
+                    // `pending_activity_id_for_task`. Its other callers (worker
+                    // finalize, broken-session reclaim) depend on its
+                    // `NotFound` contract.
                     Err(HarvestError::NotFound(_))
                         if task.activity_id.is_none()
                             && named_activity_has_terminal_event(

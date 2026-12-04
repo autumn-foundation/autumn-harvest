@@ -10,15 +10,14 @@ use jiff::Timestamp;
 use jiff_diesel::ToDiesel;
 
 /// Detect and mark workflow executions that have exceeded their declared soft
-/// SLA budget (issue #487).
+/// SLA budget.
 ///
 /// The scanner atomically flips `sla_breached = true` and sets
 /// `sla_breached_at` for every unmarked, non-PAUSED execution whose
 /// `sla_deadline_at` has elapsed. It measures against
 /// `COALESCE(completed_at, NOW())`.
 ///
-/// - RUNNING rows (no `completed_at`) are compared against the current time, as
-///   before.
+/// - RUNNING rows (no `completed_at`) are compared against the current time.
 /// - Already-terminal rows (`COMPLETED` / `FAILED` / `CANCELLED` / `TIMED_OUT` /
 ///   `TERMINATED` / `CONTINUED_AS_NEW`) are compared against their **actual
 ///   terminal timestamp** (`completed_at`). A run that finished *before* its
@@ -32,8 +31,8 @@ use jiff_diesel::ToDiesel;
 /// run**.
 ///
 /// **This function never terminates, cancels, fails, or otherwise alters the
-/// lifecycle of the run.**  A breaching run that later completes still reaches
-/// COMPLETED with its normal result.  No `WorkflowEvent` is appended and
+/// lifecycle of the run.** A breaching run that later completes still reaches
+/// COMPLETED with its normal result. No `WorkflowEvent` is appended and
 /// `harvest_events` is left untouched (zero replay footprint, same posture as
 /// query handlers).
 ///
@@ -56,15 +55,9 @@ pub async fn enforce_workflow_sla_breaches(
     let now = Timestamp::now();
     let breached: Vec<(uuid::Uuid, String, String)> =
         diesel::update(harvest_workflow_executions::table)
-            // Exclude only PAUSED (pause suspends the SLA clock); RUNNING and all
-            // terminal states are eligible.
             .filter(harvest_workflow_executions::state.ne("PAUSED"))
             .filter(harvest_workflow_executions_ext::sla_deadline_at.is_not_null())
             .filter(harvest_workflow_executions_ext::sla_breached.eq(false))
-            // RUNNING rows compare against NOW(); terminal rows against their
-            // actual completion instant, so finishing before the deadline never
-            // counts as a breach.
-            //
             // The second clause repeats the tail of the predicate of
             // `idx_harvest_executions_sla_deadline`. The first clause implies
             // it, but Postgres cannot prove that. Without the repeat the

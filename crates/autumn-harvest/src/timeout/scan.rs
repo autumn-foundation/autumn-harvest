@@ -18,7 +18,7 @@ use std::collections::HashSet;
 /// their timeout reason.
 ///
 /// This scan has no bound. The spawned checker uses
-/// [`find_timed_out_tasks_batch`] instead (issue #1795).
+/// [`find_timed_out_tasks_batch`] instead.
 ///
 /// # Errors
 ///
@@ -63,7 +63,7 @@ pub(super) const fn task_timeout_scans() -> [(TimeoutReason, &'static str); 4] {
     ]
 }
 
-/// The sort key of a live row in a timeout sweep (issue #1795).
+/// The sort key of a live row in a timeout sweep.
 ///
 /// It is the row's creation time. Rows enqueued before migration
 /// `20260619000000` have no `created_at`, so they sort first. The partial
@@ -71,7 +71,7 @@ pub(super) const fn task_timeout_scans() -> [(TimeoutReason, &'static str); 4] {
 /// The text must match the index expression, or Postgres cannot use it.
 pub(super) const LIVE_ROW_KEY: &str = "COALESCE(created_at, TIMESTAMPTZ '1970-01-01 00:00:00+00')";
 
-/// One refill of the task-timeout queues of `group` (issues #1795, #2126).
+/// One refill of the task-timeout queues of `group`.
 ///
 /// The refill reads one page of live rows in `(key, id)` order, where the
 /// key is [`LIVE_ROW_KEY`]. A live row is `PENDING` or `RUNNING`. The page
@@ -187,7 +187,7 @@ pub(super) fn timeout_refill_query(group: &[usize], after: bool) -> String {
     )
 }
 
-/// The columns of a refill page (issue #1795).
+/// The columns of a refill page.
 ///
 /// These are the id and the columns that the four predicates read. Payload
 /// columns stay out, so a refill does not copy task inputs. The bounded
@@ -205,13 +205,13 @@ pub(super) fn on_refill_page(predicate: &str) -> String {
     predicate.replacen("FROM harvest_task_queue", "FROM page", 1)
 }
 
-/// The start of a sweep (issue #1795): the database clock.
+/// The start of a sweep: the database clock.
 ///
 /// The sweep reads the rows created at or before this time, and tests
 /// expiry against it. See [`timeout_refill_query`].
 pub(super) const TIMEOUT_SWEEP_START_SQL: &str = "SELECT NOW() AS as_of";
 
-/// The rows of one batch of queued ids (issue #1795).
+/// The rows of one batch of queued ids.
 ///
 /// `$1` is the batch of ids. A primary-key lookup finds them, so the work is
 /// bounded by the batch. The predicate is checked again, because a queued
@@ -232,7 +232,7 @@ pub fn timeout_batch_query(predicate: &str) -> String {
     )
 }
 
-/// The ids among `$1` that match `predicate` now (issue #1795).
+/// The ids among `$1` that match `predicate` now.
 ///
 /// It selects ids only. A probe of a large batch then loads no payloads. It
 /// reads the batch as [`timeout_batch_query`] does, but its CTE holds the
@@ -276,7 +276,7 @@ struct ProbedId {
     id: uuid::Uuid,
 }
 
-/// What an earlier lane can still claim in its current sweep (issue #1795).
+/// What an earlier lane can still claim in its current sweep.
 ///
 /// A later lane leaves a row to this lane only if this lane can still claim
 /// it. The row is then ahead of the cursor of this lane, or held by it.
@@ -305,7 +305,7 @@ impl TimeoutScanLane {
         }
     }
 
-    /// What this lane shows a later lane of its shared refill (issue #2126).
+    /// What this lane shows a later lane of its shared refill.
     ///
     /// The refill leaves to this lane each page row that this lane matches,
     /// through its match CTE. So the refill reads only the held ids of this
@@ -457,7 +457,7 @@ impl TimeoutScanLane {
     }
 }
 
-/// Where the next batched task-timeout scan starts (issue #1795).
+/// Where the next batched task-timeout scan starts.
 ///
 /// One lane per timeout reason. A sweep starts by fixing a clock: the
 /// database time at that moment. When a lane runs empty, one refill reads
@@ -479,11 +479,10 @@ impl TimeoutScanLane {
 /// Each refill reads at most one page of index entries, and each pass loads
 /// at most one batch. So the work of a pass does not grow with the backlog.
 ///
-/// Lanes at one clock and one position read their page in one refill (issue
-/// #2126). Lanes that start a sweep in one pass take one clock. So lanes that
-/// start in step stay in step while no lane has a backlog, and a pass reads
-/// the page once. A lane that falls behind refills on its own. On a sweep of
-/// one page it joins the others again at its next sweep.
+/// Lanes at one clock and one position read their page in one refill. Lanes that start a sweep in
+/// one pass take one clock. So lanes that start in step stay in step while no lane has a backlog,
+/// and a pass reads the page once. A lane that falls behind refills on its own. On a sweep of one
+/// page it joins the others again at its next sweep.
 ///
 /// A row that fails to enforce is tried again first in the next batch, for
 /// at most three passes in a row. So a leader that fails on it keeps failing
@@ -524,7 +523,7 @@ pub(super) const fn timeout_lane(reason: &TimeoutReason) -> usize {
     }
 }
 
-/// The refills of one pass, as groups of lanes in scan order (issue #2126).
+/// The refills of one pass, as groups of lanes in scan order.
 ///
 /// A lane with an empty queue refills. Lanes at one sweep clock and one
 /// cursor read the same page, so one refill serves them. A lane that does
@@ -571,7 +570,7 @@ struct Refill {
 }
 
 /// Reads the next page for the lanes of `group`, and queues their expired
-/// rows (issue #2126).
+/// rows.
 ///
 /// The lanes of `group` share one cursor and one clock. `claims` describes
 /// the lanes before the first of them, in scan order. `limit` is the batch
@@ -707,7 +706,7 @@ async fn lapsed_moves(
     Ok(moves)
 }
 
-/// Bounded form of [`find_timed_out_tasks`] (issue #1795).
+/// Bounded form of [`find_timed_out_tasks`].
 ///
 /// Returns at most `limit` rows per timeout reason, from `cursor` onward, and
 /// moves `cursor`. The `limit` is kept within 1 and 100,000.
@@ -726,7 +725,7 @@ pub async fn find_timed_out_tasks_batch(
 
     let take = usize::try_from(limit).unwrap_or(usize::MAX);
     // A new sweep fixes its clock. Lanes that start a sweep in one pass take
-    // one clock, so they read one page together (issue #2126).
+    // one clock, so they read one page together.
     if cursor.lanes.iter().any(TimeoutScanLane::starts_sweep) {
         let start: Vec<SweepStart> = diesel::sql_query(TIMEOUT_SWEEP_START_SQL)
             .load(conn)

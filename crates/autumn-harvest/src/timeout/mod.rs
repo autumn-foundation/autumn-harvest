@@ -1,14 +1,18 @@
-//! Timeout enforcement for tasks in the work queue.
+//! The timeout scanner: a background pass that enforces every deadline.
 //!
-//! This module provides a background scanner that periodically checks for tasks
-//! that have exceeded their timeout limits:
+//! Each pass checks queued tasks for four timeouts:
 //!
-//! - **Heartbeat timeout**: RUNNING tasks whose `last_heartbeat_at` is older than
-//!   their `heartbeat_timeout` interval.
-//! - **Start-to-close timeout**: RUNNING tasks whose `started_at` plus
-//!   `start_to_close` interval has elapsed.
-//! - **Schedule-to-start timeout**: PENDING tasks whose `scheduled_at` plus
-//!   `schedule_to_start` interval has elapsed.
+//! - **Heartbeat**: a RUNNING task whose `last_heartbeat_at` is older than its
+//!   `heartbeat_timeout`.
+//! - **Start-to-close**: a RUNNING task whose `started_at` plus
+//!   `start_to_close` has elapsed.
+//! - **Schedule-to-start**: a PENDING task whose `scheduled_at` plus
+//!   `schedule_to_start` has elapsed.
+//! - **Schedule-to-close**: a task whose cross-retry deadline has elapsed.
+//!
+//! The same pass enforces the workflow execution and chain deadlines and the
+//! history ceiling. It flags soft SLA breaches, times out external tasks, and
+//! drains the external signal, cancel and await outboxes.
 
 mod activity_timeout;
 mod awaits_outbox;

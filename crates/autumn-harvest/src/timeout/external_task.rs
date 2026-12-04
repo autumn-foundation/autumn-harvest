@@ -27,7 +27,7 @@ use jiff_diesel::ToDiesel;
 /// Enforce schedule-to-close timeouts for pending external activity tasks.
 ///
 /// Scans `harvest_external_tasks` for rows that are still `PENDING` but whose
-/// `schedule_to_close_at` has elapsed.  For each expired row the function:
+/// `schedule_to_close_at` has elapsed. For each expired row the function:
 ///
 /// 1. Marks the row `TIMED_OUT`.
 /// 2. Appends `ActivityTimedOut { timeout_type: ScheduleToClose }` to the
@@ -36,7 +36,7 @@ use jiff_diesel::ToDiesel;
 ///
 /// Returns the number of external tasks that were timed out.
 ///
-/// Pause suspends this deadline clock too (issue #609). External tasks whose
+/// Pause suspends this deadline clock too. External tasks whose
 /// owning execution is `PAUSED` are excluded, like the task-queue
 /// `ScheduleToClose` treatment. This scan enforces *only* the
 /// `schedule_to_close_at` wall-clock deadline. External tasks have no
@@ -47,9 +47,9 @@ use jiff_diesel::ToDiesel;
 /// ([`crate::execution::shift_external_schedule_to_close_on_resume_query`]).
 /// So paused wall-clock is never charged against the external deadline.
 ///
-/// The scan filter above is a non-locking snapshot only. It does not serialize
+/// The scan filter is a non-locking snapshot only. It does not serialize
 /// with `pause_workflow_execution`, which locks only the execution row. A pause
-/// that commits after the scan must still not be enforced (issue #609).
+/// that commits after the scan must still not be enforced.
 ///
 /// The guarantee is the per-task transaction below. It locks the external-task
 /// row, then the execution row `FOR UPDATE`, and re-checks `PAUSED` under that
@@ -57,8 +57,7 @@ use jiff_diesel::ToDiesel;
 /// (left `PENDING`, no event). So the state flip and the event append always
 /// happen under the same lock the pause path holds. The lock *order* is task
 /// row first, execution row second. That matches the external-task completion
-/// paths. See the lock-ordering convention comment inside the transaction
-/// (issue #609).
+/// paths. See the lock-ordering convention comment inside the transaction.
 ///
 /// # Errors
 ///
@@ -92,33 +91,30 @@ pub async fn enforce_external_task_timeouts(conn: &mut AsyncPgConnection) -> Har
             timeout_type: TimeoutType::ScheduleToClose,
         };
 
-        // `wake_workflow_task` below raises a dispatch hint (issue #1429).
-        // This scanner claims one row per loop iteration, the same shape as
-        // the three outbox sweeps `buffered_settled_in_background` already
-        // covers. An inline `buffered_settled` awaits the dispatch
-        // channel's publish call after every commit. That can cost up to
-        // `DISPATCH_CALL_TIMEOUT` per row when the channel is slow (issue
-        // #1429). Postgres already committed by then.
+        // `wake_workflow_task` below raises a dispatch hint. This scanner
+        // claims one row per loop iteration, like the three outbox sweeps. An
+        // inline `buffered_settled` awaits the dispatch channel's publish call
+        // after every commit. That can cost up to `DISPATCH_CALL_TIMEOUT` per
+        // row when the channel is slow, after Postgres has already committed.
         // Reconciliation is the durability fallback regardless, so
-        // `buffered_settled_in_background` hands the hint to the existing
-        // non-blocking background publisher instead of awaiting it inline.
+        // `buffered_settled_in_background` hands the hint to the non-blocking
+        // background publisher instead of awaiting it inline.
         let result = crate::dispatch::buffered_settled_in_background(Box::pin(
             conn.transaction::<bool, HarvestError, _>(async |conn| {
-                // Per-table lock-ordering convention (issue #609):
+                // Per-table lock-ordering convention:
                 //
                 //   harvest_external_tasks: task row → execution row
                 //   harvest_task_queue:     execution row → task row
                 //
-                // The external-task completion paths in `external_task.rs`
+                // The external-task completion paths in `crate::external_task`
                 // (`complete_externally`/`fail_externally`/`extend_deadline`)
                 // lock the task row first via `lock_task`. They then lock the
                 // execution row inside `store::append_single_event`. So this
-                // scanner MUST lock the task row first too. An earlier
-                // revision took the execution row lock first. That was an
-                // ABBA inversion against a concurrent completion. Postgres
-                // detects the deadlock and aborts one of the two
-                // transactions, so valid external-completion callers see
-                // spurious errors.
+                // scanner MUST lock the task row first too. An execution-first
+                // lock here is an ABBA inversion against a concurrent
+                // completion. Postgres detects the deadlock and aborts one of
+                // the two transactions, so valid external-completion callers
+                // see spurious errors.
                 //
                 // The task-queue enforcers (`enforce_activity_timeout`,
                 // `worker::record_schedule_to_close_activity_timeout`) use
@@ -133,9 +129,8 @@ pub async fn enforce_external_task_timeouts(conn: &mut AsyncPgConnection) -> Har
                 // uses `FOR UPDATE SKIP LOCKED`, so it never waits on a task
                 // row and cannot join a lock cycle.
                 //
-                // The locked re-read below replaces trust in the scan
-                // snapshot. Older code re-verified the snapshot with filters
-                // on the claiming UPDATE.
+                // The locked re-read below, not the scan snapshot, decides
+                // whether the task is still due.
                 let locked_row: Option<(String, crate::time::sql::SqlTimestamp)> =
                     harvest_external_tasks::table
                         .find(task_id)
@@ -157,8 +152,8 @@ pub async fn enforce_external_task_timeouts(conn: &mut AsyncPgConnection) -> Har
                 };
                 // Guard against two races the scan snapshot cannot see:
                 // 1. A complete/fail landed after the scan → state != PENDING.
-                // 2. A heartbeat or the pause-span shift of a resume (issue
-                //    #609) extended the deadline after the scan →
+                // 2. A heartbeat or the pause-span shift of a resume
+                //    extended the deadline after the scan →
                 //    schedule_to_close_at is now in the future.
                 // Either way: skip — no flip, no event, not counted.
                 if !external_task_timeout_still_due(&task_state, deadline, Timestamp::now()) {
@@ -169,11 +164,8 @@ pub async fn enforce_external_task_timeouts(conn: &mut AsyncPgConnection) -> Har
                 // `pause_workflow_execution`/`resume_workflow_execution`
                 // hold. So the PAUSED re-check, the external-task state flip,
                 // and the event append below all serialize with the pause
-                // path (issue #609). The task-first
-                // reordering does not change the pause-suppression guarantee. A
-                // vanished execution row (None) proceeds and surfaces as
-                // `append_single_event`'s NotFound, matching the pre-existing
-                // behaviour.
+                // path. A vanished execution row (None) proceeds and surfaces
+                // as the NotFound of `append_single_event`.
                 let execution_state: Option<String> = harvest_workflow_executions::table
                     .find(exec_uuid)
                     .for_update()
@@ -195,8 +187,6 @@ pub async fn enforce_external_task_timeouts(conn: &mut AsyncPgConnection) -> Har
                     return Ok(false);
                 }
 
-                // The task row is locked and verified above, so a plain
-                // flip suffices — no re-filters needed.
                 diesel::update(harvest_external_tasks::table.find(task_id))
                     .set((
                         harvest_external_tasks::state.eq("TIMED_OUT"),

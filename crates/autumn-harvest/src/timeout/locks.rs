@@ -17,7 +17,7 @@ use diesel_async::AsyncPgConnection;
 use diesel_async::RunQueryDsl;
 use std::collections::HashSet;
 
-/// Which task-timeout scan one pass runs (issue #1795).
+/// Which task-timeout scan one pass runs.
 pub enum TaskScan<'a> {
     /// Every expired row. The public [`enforce_timeouts_once`] keeps this.
     All,
@@ -125,8 +125,8 @@ fn find_pending_scheduled_activity_by_id(
 /// has a terminal event (`ActivityCompleted`/`ActivityFailed`/
 /// `ActivityTimedOut`) recorded in `history`.
 ///
-/// Used by the legacy-row branch of [`force_fail_activity`] (`activity_id =
-/// NULL` on the task row). The name-based fallback in
+/// Used by the branch of [`force_fail_activity`] for a task row with a NULL
+/// `activity_id`. The name-based fallback in
 /// [`pending_activity_id_for_task`] reports "no pending activity" as
 /// `NotFound`. It does not tell "never scheduled" from "already terminal",
 /// and only the latter is the documented `409` conflict.
@@ -161,11 +161,8 @@ fn has_activity_terminal_event(
 /// Resolve the pending (non-terminal) `ActivityScheduled` id a task row
 /// corresponds to, if any.
 ///
-/// `pub(crate)` so [`crate::sessions::enforce_broken_sessions`] (issue #606)
-/// reuses the same resolution when it fails a hard-pinned session-member
-/// task. That avoids a fourth hand-rolled copy. This function and the
-/// already-duplicated sibling in `worker.rs` set the precedent for this small
-/// helper trio.
+/// [`crate::sessions::enforce_broken_sessions`] reuses this resolution when it
+/// fails a hard-pinned session-member task. `worker` has a sibling copy.
 pub fn pending_activity_id_for_task(
     history: &[WorkflowEvent],
     task: &TaskQueueItem,
@@ -199,8 +196,8 @@ pub async fn lock_workflow_execution_and_load_history(
 /// locked execution row itself. The `SELECT ... FOR UPDATE` loads the full row
 /// anyway. So a caller that needs row-current execution metadata under the
 /// lock gets it without a second query. An example is
-/// [`enforce_activity_timeout`]'s PAUSED re-check (issue #609 post-review
-/// hardening). Mirrors `worker.rs`'s sibling of the same name.
+/// [`enforce_activity_timeout`]'s PAUSED re-check. Mirrors the sibling of the
+/// same name in `worker`.
 pub(super) async fn lock_workflow_execution_row_and_load_history(
     conn: &mut AsyncPgConnection,
     exec_id: crate::types::ExecutionId,
@@ -220,7 +217,7 @@ pub(super) async fn lock_workflow_execution_row_and_load_history(
         .ok_or_else(|| HarvestError::NotFound(format!("workflow execution {exec_id}")))?;
 
     // Codec-aware, NOT `store::load_history`, for the same reason as the
-    // sibling in `worker.rs`. The engine's writes encode through the configured
+    // sibling in `worker`. The engine's writes encode through the configured
     // registry, so an identity read raises `UnknownCodecKey` on the first keyed
     // envelope.
     let history = store::load_history_with_codecs(conn, exec_id, codecs).await?;
@@ -248,20 +245,20 @@ pub(super) struct LockedTask {
     pub(super) state: String,
     /// The row-current deadline. The frozen-row half of the PAUSED re-check
     /// ([`pause_suppresses_timeout_enforcement`]) and the retry deadline
-    /// check (issue #1809) read it, not the scan-time snapshot.
+    /// check read it, not the scan-time snapshot.
     pub(super) schedule_to_close_at: Option<jiff::Timestamp>,
     /// The row-current poison-pill count. A timeout retry keeps it.
     pub(super) crash_strikes: i32,
-    /// The row is `RUNNING` under the claim that the scan saw (issue #1809).
+    /// The row is `RUNNING` under the claim that the scan saw.
     pub(super) scanned_claim: bool,
-    /// The handler of the scanned claim started (issue #1809).
+    /// The handler of the scanned claim started.
     pub(super) handler_started: bool,
     /// The `started_at` of the `RUNNING` claim that holds the row now, when
-    /// its handler started (issue #1809). A schedule-to-close timeout ends
+    /// its handler started. A schedule-to-close timeout ends
     /// this claim, which can be later than the scanned one.
     pub(super) current_started_claim: Option<jiff::Timestamp>,
     /// How long the handler of the claim that holds the row now has run, when
-    /// it started (issue #1809). The database clock measures it, because that
+    /// it started. The database clock measures it, because that
     /// clock also wrote the start.
     pub(super) current_handler_elapsed_secs: Option<f64>,
     /// The row-current `attempt`. With `current_started_claim`, it names the
@@ -354,11 +351,11 @@ pub(super) type TimeoutEnforcement = Option<ActivityTimeoutOutcome>;
 /// What [`enforce_activity_timeout`] did to a timed-out activity task.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ActivityTimeoutOutcome {
-    /// The task went back to `PENDING` for a retry (issue #1809).
+    /// The task went back to `PENDING` for a retry.
     pub(super) retried: bool,
-    /// The handler of the timed-out attempt started (issue #1809).
+    /// The handler of the timed-out attempt started.
     pub(super) handler_started: bool,
-    /// The timed-out claim is the one the scan saw (issue #1809).
+    /// The timed-out claim is the one the scan saw.
     pub(super) scanned_claim: bool,
     /// The `started_at` of the timed-out claim, when its handler started.
     /// The enforcer then counts that attempt as a failed one.
@@ -375,7 +372,7 @@ pub(super) struct ActivityTimeoutOutcome {
 /// at transaction start, before this transaction waited on the queue advisory
 /// lock, so it would judge the deadline against a stale instant.
 ///
-/// **Lock ordering (issue #619):** this locks a `harvest_task_queue` row. So it
+/// **Lock ordering:** this locks a `harvest_task_queue` row. So it
 /// may only run *after* the execution row is locked. See
 /// [`schedule_to_start_still_expired_unlocked_query`] for the fast path that
 /// runs before it and why the split exists.
@@ -393,20 +390,20 @@ pub(super) const fn schedule_to_start_still_expired_query() -> &'static str {
 /// Byte-identical to [`schedule_to_start_still_expired_query`] minus the
 /// `FOR UPDATE`, so the two can never disagree about the deadline predicate.
 ///
-/// # Why the split exists (issue #619)
+/// # Why the split exists
 ///
 /// The documented `harvest_task_queue` lock order is **execution row → task
 /// row**, and `resume_workflow_execution` follows it. It holds the execution
 /// row `FOR UPDATE`, then shifts the task rows of this execution with a plain,
 /// *waiting* `UPDATE`. Unlike its external-task sibling, that shift has no
-/// `SKIP LOCKED` escape. An earlier version placed the locked re-read *before*
-/// the execution lock. That inverted the order for `ScheduleToStart`.
-/// Enforcement held a task row and waited on the execution row. A resume held
-/// the execution row and waited on that task row. Postgres would abort one of
-/// them, failing either the timeout sweep or the operator's resume.
+/// `SKIP LOCKED` escape. A locked re-read *before* the execution lock inverts
+/// the order for `ScheduleToStart`. Enforcement holds a task row and waits on
+/// the execution row. A resume holds the execution row and waits on that task
+/// row. Postgres aborts one of them, failing either the timeout sweep or the
+/// operator's resume.
 ///
-/// So the authoritative locked re-read moved *after* the execution lock. This
-/// unlocked variant took its place as a **fast path**. It bails out of the
+/// So the authoritative locked re-read runs *after* the execution lock. This
+/// unlocked variant runs before it as a **fast path**. It bails out of the
 /// common held-task case before the execution-row lock and history load, and
 /// it takes no lock of its own. It is advisory only: a concurrent resume can
 /// still commit between it and the authoritative check.
@@ -420,8 +417,7 @@ pub(super) const fn schedule_to_start_still_expired_unlocked_query() -> &'static
      WHERE id = $1 AND schedule_to_start IS NOT NULL"
 }
 
-/// Locked re-read of a task's *row-current* schedule-to-start deadline (issue
-/// #619).
+/// Locked re-read of a task's *row-current* schedule-to-start deadline.
 ///
 /// [`find_timed_out_tasks`] produces a snapshot. A whole pause/resume cycle can
 /// complete before enforcement reaches a given row in a large batch. Resume
@@ -429,7 +425,8 @@ pub(super) const fn schedule_to_start_still_expired_unlocked_query() -> &'static
 /// **deletes** the pause row. The pause re-check then finds nothing to
 /// suppress on. Without this re-read, enforcement uses the scan-time deadline.
 /// It times the task out just after its deadline was credited. On the workflow
-/// path that seals the entire execution `TIMED_OUT`, which AC3/AC4 forbid.
+/// path that seals the entire execution `TIMED_OUT`, and a hold must never
+/// fail the work it holds.
 ///
 /// Returns `false` (*do not enforce*) when the row is gone, when it carries no
 /// `schedule_to_start`, or when the row-current deadline is not in the past.
@@ -508,14 +505,12 @@ pub(super) const fn expected_task_states_for_timeout(
     match reason {
         TimeoutReason::Heartbeat | TimeoutReason::StartToClose => &["RUNNING"],
         TimeoutReason::ScheduleToStart => &["PENDING"],
-        // ScheduleToClose fires for both: mid-execution (RUNNING) and queued
-        // past the deadline before any worker claimed it (PENDING).
         TimeoutReason::ScheduleToClose => &["RUNNING", "PENDING"],
     }
 }
 
 /// Pure decision rule for the PAUSED re-check that the timeout enforcers run
-/// under the execution row lock (issue #609). `true` means "skip enforcement
+/// under the execution row lock. `true` means "skip enforcement
 /// for this task without mutating anything". The row stays
 /// `PENDING`/`RUNNING`, and no `ActivityTimedOut` is appended. The pause
 /// machinery (claim-gate freeze + resume-time deadline shift) covers it.
@@ -523,15 +518,15 @@ pub(super) const fn expected_task_states_for_timeout(
 /// The scan-time PAUSED exclusions protect only a non-locking snapshot. They
 /// are the blanket `NOT EXISTS` of [`schedule_to_close_timeout_query`], the
 /// frozen-row carve-out of [`schedule_to_start_timeout_query`], and the Diesel
-/// filter of [`enforce_external_task_timeouts`]. A pause that committed after
-/// the scan, or while enforcement waited on the execution row lock, was once
-/// enforced anyway. That appended a timeout event mid-pause. This re-check is
-/// the guarantee. It reads the state *under* the execution row lock, which
+/// filter of [`enforce_external_task_timeouts`]. A pause can commit after the
+/// scan, or while enforcement waits on the execution row lock. Without this
+/// re-check, enforcement then appends a timeout event mid-pause. This re-check
+/// is the guarantee. It reads the state *under* the execution row lock, which
 /// `pause_workflow_execution` also holds, so the two serialize.
 ///
 /// Per-reason scoping mirrors the scan queries exactly:
 /// - `ScheduleToClose`: pause suspends the cross-retry deadline clock
-///   outright (issue #609, AC5) — always skip while paused.
+///   outright — always skip while paused.
 /// - `ScheduleToStart`: stays pause-blind **except** for a row that is now
 ///   frozen (`schedule_to_close_at` set and elapsed). A row unfrozen at scan
 ///   time can become frozen before enforcement locks it: the pause commits
@@ -541,7 +536,7 @@ pub(super) const fn expected_task_states_for_timeout(
 ///   claimable, because activities are not pause-gated. Its schedule-to-start
 ///   signal (worker capacity) stays genuine and stays enforced.
 /// - `Heartbeat`/`StartToClose`: pause-blind on purpose. Dispatched work runs
-///   to completion under pause (issue #383), so a hung in-flight activity of a
+///   to completion under pause, so a hung in-flight activity of a
 ///   paused execution still times out on its own merits.
 pub(super) fn pause_suppresses_timeout_enforcement(
     reason: &TimeoutReason,
@@ -562,7 +557,7 @@ pub(super) fn pause_suppresses_timeout_enforcement(
 }
 
 /// Pure verdict for the locked re-read of an external-task row inside the
-/// per-task transaction of [`enforce_external_task_timeouts`] (issue #609).
+/// per-task transaction of [`enforce_external_task_timeouts`].
 /// `true` means "the row is still an enforceable schedule-to-close timeout":
 /// it is still open (`PENDING`) and its deadline is still elapsed. `false`
 /// means a concurrent writer won the race after the scan snapshot. A
@@ -571,9 +566,8 @@ pub(super) fn pause_suppresses_timeout_enforcement(
 /// future. The scanner then skips the row entirely: no state flip, no
 /// `ActivityTimedOut` event, not counted.
 ///
-/// The locked re-read that this feeds replaces trust in the scan snapshot.
-/// Older code re-verified the snapshot with filters on the claiming `UPDATE`.
-/// The re-read lets the row lock come *before* the execution row lock. See
+/// The locked re-read that this feeds, not the scan snapshot, decides. The
+/// re-read lets the row lock come *before* the execution row lock. See
 /// the lock-ordering convention comment inside
 /// [`enforce_external_task_timeouts`].
 pub(super) fn external_task_timeout_still_due(
@@ -598,11 +592,9 @@ pub(super) enum TaskTimeoutDisposition {
 
 /// Classify the locked execution state for a task timeout.
 ///
-/// `PAUSED` is open, as on the quarantine and poison-pill paths (issue
-/// #383). A terminal state never changes, so a late timeout cannot rewrite
-/// the recorded outcome of a run. That holds for an activity task too: its
-/// timeout appends no event to a sealed history and starts no new attempt
-/// (issue #1870).
+/// `PAUSED` is open, as on the quarantine and poison-pill paths. A terminal state never changes, so
+/// a late timeout cannot rewrite the recorded outcome of a run. That holds for an activity task
+/// too: its timeout appends no event to a sealed history and starts no new attempt.
 pub(super) fn task_timeout_disposition(state: &str) -> TaskTimeoutDisposition {
     match state {
         "RUNNING" | "PAUSED" => TaskTimeoutDisposition::Enforce,

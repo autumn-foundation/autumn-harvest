@@ -1,15 +1,8 @@
 //! SQL builders that find expired tasks, executions and outbox rows.
 
-// ---------------------------------------------------------------------------
-// SQL query builders
-// ---------------------------------------------------------------------------
-
-/// SQL query to find RUNNING tasks with expired heartbeat timeout.
+/// SQL query to find RUNNING tasks with an expired heartbeat timeout.
 ///
-/// A task is considered heartbeat-timed-out when:
-/// - `state = 'RUNNING'`
-/// - `heartbeat_timeout IS NOT NULL`
-/// - `last_heartbeat_at + heartbeat_timeout < NOW()` (or `started_at` if no heartbeat yet)
+/// A task that has not heartbeated yet counts from `started_at`.
 #[must_use]
 pub const fn heartbeat_timeout_query() -> &'static str {
     "SELECT * FROM harvest_task_queue \
@@ -19,11 +12,6 @@ pub const fn heartbeat_timeout_query() -> &'static str {
 }
 
 /// SQL query to find RUNNING tasks that exceeded their start-to-close timeout.
-///
-/// A task is considered start-to-close-timed-out when:
-/// - `state = 'RUNNING'`
-/// - `start_to_close IS NOT NULL`
-/// - `started_at + start_to_close < NOW()`
 #[must_use]
 pub const fn start_to_close_timeout_query() -> &'static str {
     "SELECT * FROM harvest_task_queue \
@@ -34,13 +22,10 @@ pub const fn start_to_close_timeout_query() -> &'static str {
 
 /// SQL query to find PENDING tasks that exceeded their schedule-to-start timeout.
 ///
-/// A task is considered schedule-to-start-timed-out when:
-/// - `state = 'PENDING'`
-/// - `schedule_to_start IS NOT NULL`
-/// - `scheduled_at + schedule_to_start < NOW()`
-/// - the task is not **frozen** by a pause (see below)
+/// Three carve-outs exclude a task whose schedule-to-start clock is not a
+/// genuine worker-capacity signal.
 ///
-/// Frozen-row carve-out (issue #609): a pause can leave a PENDING row of a
+/// Frozen-row carve-out: a pause can leave a PENDING row of a
 /// `PAUSED` execution whose unshifted `schedule_to_close_at` has elapsed. The
 /// claim query requires `schedule_to_close_at > NOW()`, so such a row is
 /// unclaimable. The pause-aware `ScheduleToClose` scanner spares it, so it
@@ -56,21 +41,21 @@ pub const fn start_to_close_timeout_query() -> &'static str {
 /// `scheduled_at` forward by the pause span for exactly the frozen rows. A
 /// resumed row then does not die at once on a budget that the pause consumed.
 ///
-/// Queue-pause carve-out (issue #619): a task held by a **queue** pause is not
+/// Queue-pause carve-out: a task held by a **queue** pause is not
 /// a genuine worker-capacity signal either. An operator froze its queue on
-/// purpose; the fleet is not short of capacity. Enforcing schedule-to-start
-/// would fail exactly the work the hold protects (AC3/AC4). Unlike the
+/// purpose. The fleet is not short of capacity. Enforcing schedule-to-start
+/// would fail exactly the work the hold protects. Unlike the
 /// frozen-row carve-out, this exclusion is unconditional for the queue. Every
 /// PENDING row on a paused queue is unclaimable, whatever its
 /// `schedule_to_close_at`. The absolute `schedule_to_close` deadline keeps
-/// ticking during a queue pause, an explicit out-of-scope decision in #619. So
-/// that scanner has no matching carve-out.
+/// ticking during a queue pause by design. So that scanner has no matching
+/// carve-out.
 ///
-/// Activity-pause carve-out (issue #807): the same reasoning one level down. A
-/// task held because an operator paused its *activity type* is unclaimable.
-/// Its schedule-to-start clock is not a genuine worker-capacity signal.
-/// Enforcing it would fail the work the hold preserves, against AC3 ("remain
-/// `PENDING` (not failed, not DLQ'd)"). On resume,
+/// Activity-pause carve-out: the same reasoning one level down. A task held
+/// because an operator paused its *activity type* is unclaimable. Its
+/// schedule-to-start clock is not a genuine worker-capacity signal. A held
+/// task must stay `PENDING`, not fail and not go to the dead-letter queue. On
+/// resume,
 /// [`crate::activity_pause::resume_shift_scheduled_at_query`] credits the held
 /// time back, so the thaw does not kill the released backlog at once.
 ///
@@ -100,24 +85,18 @@ pub const fn schedule_to_start_timeout_query() -> &'static str {
 }
 
 /// SQL query to find RUNNING or PENDING tasks that exceeded their total
-/// schedule-to-close wall-clock deadline (issue #378).
-///
-/// A task is considered schedule-to-close-timed-out when:
-/// - `state IN ('RUNNING', 'PENDING')`
-/// - `schedule_to_close_at IS NOT NULL`
-/// - `schedule_to_close_at < NOW()`
-/// - the owning execution is not `PAUSED`
+/// schedule-to-close wall-clock deadline.
 ///
 /// Fires for in-flight executions (RUNNING) and tasks queued past their
 /// deadline (PENDING). The partial index on `schedule_to_close_at` makes
 /// this scan cheap.
 ///
-/// Pause suspends the cross-retry deadline clock (issue #609, AC5). This scan
+/// Pause suspends the cross-retry deadline clock. This scan
 /// excludes a task whose owning execution is `PAUSED`. Resume shifts its
 /// `schedule_to_close_at` forward by the pause span
 /// ([`crate::execution::shift_schedule_to_close_on_resume_query`]).
 /// Heartbeat and start-to-close enforcement stay pause-blind. Dispatched work
-/// runs to completion under pause (issue #383), so a hung in-flight activity
+/// runs to completion under pause, so a hung in-flight activity
 /// of a paused execution must still time out. Schedule-to-start enforcement
 /// stays pause-blind, except for the narrow frozen-row carve-out on
 /// [`schedule_to_start_timeout_query`].
@@ -133,7 +112,7 @@ pub const fn schedule_to_close_timeout_query() -> &'static str {
          AND e.state = 'PAUSED')"
 }
 
-/// SQL query behind [`enforce_workflow_history_ceiling`] (issue #493):
+/// SQL query behind [`enforce_workflow_history_ceiling`]:
 /// RUNNING workflow executions whose durable event count has reached the
 /// operator-configured ceiling.
 ///
@@ -166,8 +145,8 @@ pub const fn workflow_history_ceiling_query() -> &'static str {
      WHERE event_count >= $1"
 }
 
-/// The one query shape behind all three external-outbox scanners (issue
-/// #1486). `docs/performance-external-outbox-scan.md` measures its pins.
+/// The one query shape behind all three external-outbox scanners.
+/// `docs/performance-external-outbox-scan.md` measures its pins.
 ///
 /// The three scanners differ only in the request type they claim, the two
 /// events that resolve it, and the payload key that correlates them. The
@@ -189,9 +168,9 @@ pub const fn workflow_history_ceiling_query() -> &'static str {
 /// table, so its cost follows the backlog and not the history. After a
 /// vacuum, an idle claim reads no buffer.
 ///
-/// The claim keeps each predicate of the legacy query on the event row. So
-/// it selects a subset of the legacy rows. The table holds each unresolved
-/// request, so the subset is the whole set. The resolution check also guards
+/// The claim keeps each predicate of a direct request-row scan on the event
+/// row. So it selects a subset of the rows that scan would select. The table
+/// holds each unresolved request, so the subset is the whole set. The resolution check also guards
 /// against a stale row: such a row cannot cause a second delivery.
 ///
 /// # Why both joins are a `LATERAL`, and the resolution check is not
@@ -205,14 +184,14 @@ pub const fn workflow_history_ceiling_query() -> &'static str {
 /// `INNER JOIN` against 6,358. It buys a plan that cannot change shape with
 /// the statistics.
 ///
-/// The event pin is load-bearing. A plain join that carries the legacy
+/// The event pin is load-bearing. A plain join that carries the request-row
 /// predicates lets the planner read the request rows through
 /// `idx_harvest_events_external_outbox_pending`. The literal `event_type`
 /// makes that index usable. An equivalence class carries the literal over a
-/// join qual of a plain join too. On a small fixture the planner chose that walk under a
-/// `Materialize`. The walk reads the whole history again.
+/// join qual of a plain join too. On a small fixture the planner chose that
+/// walk under a `Materialize`. The walk reads the whole history again.
 ///
-/// So the `unresolved` probe holds every legacy predicate, and returns only
+/// So the `unresolved` probe holds every request-row predicate, and returns only
 /// the id. It names `running`, so it runs after the executions probe. It
 /// compares the type with `p.request_type`, which is a parameter inside the
 /// probe, not a literal. The planner then cannot prove the predicate of the
@@ -221,7 +200,7 @@ pub const fn workflow_history_ceiling_query() -> &'static str {
 /// `e` joins by the id alone, so the history index cannot serve it either.
 ///
 /// `FOR UPDATE OF e` stays at the top. The lock falls only on the row that
-/// the `LIMIT` returns, after each check, as in the legacy query. A lock
+/// the `LIMIT` returns, after each check. A lock
 /// inside a subquery runs for each candidate. Under a scan and a sort, it
 /// locks each pending request of the shard for the whole step.
 ///
@@ -236,7 +215,7 @@ pub const fn workflow_history_ceiling_query() -> &'static str {
 ///
 /// `ORDER BY p.requested_at, p.event_row_id` is the drain order. The trigger
 /// copies the request `timestamp` into `requested_at`, and `event_row_id` is
-/// `e.id`. So the order is the legacy `ORDER BY e.timestamp, e.id`. The
+/// `e.id`. So the order is `ORDER BY e.timestamp, e.id` on the request rows. The
 /// oldest pending request goes first, so newer arrivals cannot starve a
 /// backlog. `timestamp` is caller-settable, so this is request order and not
 /// append order. `id` is append order and decides every tie.
@@ -301,7 +280,7 @@ macro_rules! external_outbox_claim_query {
 }
 
 /// SQL behind the external-signal outbox scanner
-/// ([`enforce_external_signals_outbox`], issue #1146). Shape and plan
+/// ([`enforce_external_signals_outbox`]). Shape and plan
 /// rationale: [`external_outbox_claim_query`].
 #[must_use]
 pub const fn external_signal_outbox_claim_query() -> &'static str {
@@ -313,7 +292,7 @@ pub const fn external_signal_outbox_claim_query() -> &'static str {
 }
 
 /// SQL behind the external-cancel outbox scanner
-/// ([`enforce_external_cancels_outbox`], issue #1146). Shape and plan
+/// ([`enforce_external_cancels_outbox`]). Shape and plan
 /// rationale: [`external_outbox_claim_query`].
 #[must_use]
 pub const fn external_cancel_outbox_claim_query() -> &'static str {
@@ -325,7 +304,7 @@ pub const fn external_cancel_outbox_claim_query() -> &'static str {
 }
 
 /// SQL behind the external-await outbox scanner
-/// ([`enforce_external_awaits_outbox`], issue #1146). Shape and plan
+/// ([`enforce_external_awaits_outbox`]). Shape and plan
 /// rationale: [`external_outbox_claim_query`].
 #[must_use]
 pub const fn external_await_outbox_claim_query() -> &'static str {
@@ -337,13 +316,8 @@ pub const fn external_await_outbox_claim_query() -> &'static str {
 }
 
 /// SQL query to find RUNNING workflow executions that have exceeded either their
-/// per-run `execution_timeout` deadline (issue #243) OR their chain-scoped
-/// lifetime cap deadline (issue #617).
-///
-/// A workflow execution is considered timed out when `state = 'RUNNING'` and
-/// EITHER deadline has fired:
-/// - `deadline_at IS NOT NULL AND deadline_at < NOW()` (per-run), OR
-/// - `chain_deadline_at IS NOT NULL AND chain_deadline_at < NOW()` (chain).
+/// per-run `execution_timeout` deadline (`deadline_at`) OR their chain-scoped
+/// lifetime cap deadline (`chain_deadline_at`).
 ///
 /// Both deadlines are computed at start time (`started_at + timeout`), so this is
 /// an indexed range scan served by `idx_harvest_executions_deadline` and

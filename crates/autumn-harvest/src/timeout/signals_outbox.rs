@@ -25,7 +25,7 @@ use std::time::Duration;
 ///
 /// It attempts same-shard and cross-shard delivery via `GLOBAL_SHARDED_POOL`.
 /// It fails with `"target_unknown"` after `unknown_target_grace_window` has
-/// elapsed, and wakes up the caller workflow.
+/// elapsed. Each terminal outcome wakes the caller workflow.
 ///
 /// # Errors
 ///
@@ -54,16 +54,16 @@ pub async fn enforce_external_signals_outbox(
         shard_assignments.iter().map(|s| s.as_i32()).collect()
     };
 
-    // Per-sweep memo of shards that could not be inspected (issue #1146). A
+    // Per-sweep memo of shards that could not be inspected. A
     // backlog can hold hundreds of pending by-id rows. A shard that failed to
     // hand over a connection on the first row has not recovered by the last.
     // Each re-probe costs the full acquisition bound. Shared across every step
     // of this sweep, discarded when it returns.
     let uninspectable = crate::external_target_location::UninspectableShards::new();
 
-    // Age of the oldest pending by-id row this sweep left retrying (issue
-    // #1307). See `OldestPendingIndeterminateAge` for why the maximum
-    // observed age at sweep end is the right answer.
+    // Age of the oldest pending by-id row this sweep left retrying. See
+    // `OldestPendingIndeterminateAge` for why the maximum observed age at
+    // sweep end is the right answer.
     let oldest_indeterminate = OldestPendingIndeterminateAge::new();
 
     let mut excluded_event_ids: Vec<i64> = Vec::new();
@@ -74,12 +74,11 @@ pub async fn enforce_external_signals_outbox(
         let excluded_clone = excluded_event_ids.clone();
 
         // The terminal-event append below can raise a dispatch hint through
-        // `wake_workflow_task` (issue #1429). The scope ties its publish to
-        // this step transaction's commit. This loop claims one outbox row
-        // per iteration. A synchronous per-row publish (`buffered_settled`)
-        // would pay a Redis round trip once per row. It would stall the
-        // sweep when the channel is slow (issue #1429). Hand
-        // hints to the background publisher instead.
+        // `wake_workflow_task`. The scope ties its publish to this step
+        // transaction's commit. This loop claims one outbox row per
+        // iteration. A synchronous per-row publish (`buffered_settled`) would
+        // pay a Redis round trip once per row, and would stall the sweep when
+        // the channel is slow. So hints go to the background publisher.
         let step_res: Result<Option<(bool, Option<i64>)>, HarvestError> = crate::dispatch::buffered_settled_in_background(Box::pin(conn
             .transaction::<Option<(bool, Option<i64>)>, HarvestError, _>(async |conn| {
                 let shards = shards_clone;
@@ -141,7 +140,7 @@ pub async fn enforce_external_signals_outbox(
                 };
 
                 // Route the delivery to the database that actually owns the
-                // target (issue #1146). For a `WorkflowId` target this is an
+                // target. For a `WorkflowId` target this is an
                 // observation across every expected shard, not a re-derivation
                 // of the placement hash — see `resolve_delivery_route`.
                 let active_sharded_pool = sharded_pool
@@ -167,10 +166,9 @@ pub async fn enforce_external_signals_outbox(
                     // path. A live run found over a partial view is still real
                     // delivery. Re-delivery is not idempotent without an
                     // idempotency key, so staying pending would duplicate the
-                    // signal (issue #1146).
-                    // `reverify_after_cancel` is likewise unused (issue
-                    // #1313). A signal reports a delivery to one run, never a
-                    // claim about the whole key. A run that starts during the
+                    // signal.
+                    // `reverify_after_cancel` is likewise unused. A signal reports a delivery to
+                    // one run, never a claim about the whole key. A run that starts during the
                     // fan-out does not falsify that.
                     DeliveryRoute::Caller {
                         expected_live,
@@ -209,14 +207,11 @@ pub async fn enforce_external_signals_outbox(
                             return Ok(Some((false, Some(row.id))));
                         };
 
-                        // Bounded for the same reason the fan-out is (issue
-                        // #1146). This is a peer pool, reached while holding a
-                        // connection from another pool in the same process. One
-                        // timeout checker runs per assigned shard. An unbounded
-                        // wait here lets two checkers hold each other's only
-                        // connection. This acquisition predates #1146 — it has
-                        // always served cross-shard `ExecutionId` delivery —
-                        // and was unbounded until now.
+                        // Bounded for the same reason the fan-out is. This is a
+                        // peer pool, reached while holding a connection from
+                        // another pool in the same process. One timeout checker
+                        // runs per assigned shard. An unbounded wait here lets
+                        // two checkers hold each other's only connection.
                         //
                         // The state of the pool chooses the bound; it is not
                         // fixed. The tight bound applies only when the pool is
@@ -264,8 +259,8 @@ pub async fn enforce_external_signals_outbox(
                     // business key: the same not-found policy a per-shard
                     // delivery attempt would have applied.
                     DeliveryRoute::NoRunAnywhere => not_found_terminal(),
-                    // The keyed request was already fulfilled elsewhere
-                    // (issue #1318): report delivered, attempt nothing.
+                    // The keyed request was already fulfilled elsewhere:
+                    // report delivered, attempt nothing.
                     DeliveryRoute::AlreadyDelivered => {
                         Some(WorkflowEvent::ExternalSignalDelivered { signal_id })
                     }

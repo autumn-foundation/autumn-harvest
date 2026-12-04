@@ -22,7 +22,7 @@ use jiff::Timestamp;
 use jiff_diesel::ToDiesel;
 
 /// Terminate RUNNING workflow executions whose durable event count has reached
-/// or exceeded the operator-configured hard ceiling (issue #493).
+/// or exceeded the operator-configured hard ceiling.
 ///
 /// The ceiling is set via `HarvestBuilder::max_workflow_history_events`. No
 /// new `WorkflowEvent` variant is introduced. Each affected execution receives
@@ -42,9 +42,9 @@ use jiff_diesel::ToDiesel;
 /// Returns the first database or persistence error encountered.
 ///
 /// Delegates to [`enforce_workflow_history_ceiling_with_codecs`] under the
-/// identity registry (issue #1243). A payload-bearing call site
-/// should use the `_with_codecs` sibling instead. This wrapper keeps the
-/// pre-#1243 public signature for an out-of-tree caller.
+/// identity registry. A payload-bearing call site should use the
+/// `_with_codecs` sibling instead. This wrapper keeps the codec-free public
+/// signature for an out-of-tree caller.
 #[cfg(feature = "db")]
 pub async fn enforce_workflow_history_ceiling(
     conn: &mut AsyncPgConnection,
@@ -60,7 +60,7 @@ pub async fn enforce_workflow_history_ceiling(
     .await
 }
 
-/// [`enforce_workflow_history_ceiling`], encoding through `codecs` (issue #1243).
+/// [`enforce_workflow_history_ceiling`], encoding through `codecs`.
 ///
 /// # Errors
 ///
@@ -71,13 +71,11 @@ pub async fn enforce_workflow_history_ceiling_with_codecs(
     conn: &mut AsyncPgConnection,
     ceiling: u64,
     metrics: &(dyn MetricsRecorder + Send + Sync),
-    // Issue #1243: threaded to `apply_parent_close_cascade` below.
     codecs: &crate::payload_codec::PayloadCodecs,
 ) -> HarvestResult<usize> {
     use diesel::sql_types::{BigInt, Nullable, Text, Uuid as SqlUuid};
 
-    // Find RUNNING executions whose recorded event count >= ceiling.
-    // The event_count is selected inline to avoid an N+1 query pattern.
+    // The event count is selected inline to avoid an N+1 query pattern.
     #[derive(diesel::QueryableByName)]
     struct OversizedRow {
         #[diesel(sql_type = SqlUuid)]
@@ -121,14 +119,12 @@ pub async fn enforce_workflow_history_ceiling_with_codecs(
         let workflow_name = row.workflow_name.clone();
         let queue_name = row.queue_name.clone();
 
-        // `wake_parent_for_child_timeout` below raises a dispatch hint
-        // (issue #1429). This scanner claims one row per loop iteration,
-        // the same shape as the outbox sweeps and the external-task
-        // timeout scanner. Those already use `buffered_settled_in_background`
-        // (issue #1429). That function hands the hint to the
-        // existing non-blocking background publisher instead of awaiting
-        // it inline. Reconciliation is the durability fallback regardless
-        // of when the hint reaches the channel.
+        // `wake_parent_for_child_timeout` below raises a dispatch hint. This
+        // scanner claims one row per loop iteration, like the outbox sweeps
+        // and the external-task timeout scanner. So
+        // `buffered_settled_in_background` hands the hint to the non-blocking
+        // background publisher instead of awaiting it inline. Reconciliation is the durability
+        // fallback regardless of when the hint reaches the channel.
         let (applied, deferred_starts, closed_children, pending_cancel_metrics) =
             crate::dispatch::buffered_settled_in_background(Box::pin(conn.transaction::<(
                 bool,
@@ -155,7 +151,6 @@ pub async fn enforce_workflow_history_ceiling_with_codecs(
 
                 store::append_single_event(conn, exec_id, fail_event).await?;
 
-                // Transition to FAILED state.
                 diesel::update(harvest_workflow_executions::table.find(row.id))
                     .set((
                         harvest_workflow_executions::state.eq("FAILED"),
@@ -167,7 +162,6 @@ pub async fn enforce_workflow_history_ceiling_with_codecs(
                     .await
                     .map_err(crate::error::database_error)?;
 
-                // Cancel outstanding task queue rows.
                 diesel::update(
                     harvest_task_queue::table
                         .filter(harvest_task_queue::workflow_exec_id.eq(row.id))
@@ -218,8 +212,7 @@ pub async fn enforce_workflow_history_ceiling_with_codecs(
             continue;
         }
 
-        // issue #1197, item 1: emitted only now that this transaction has
-        // actually committed (`applied` is true).
+        // Emitted only after the transaction commits (`applied` is true).
         crate::execution::emit_start_cancel_metrics(metrics, &pending_cancel_metrics);
 
         for start in deferred_starts {
@@ -277,7 +270,7 @@ pub async fn enforce_workflow_history_ceiling_with_codecs(
             &row.workflow_id,
             &workflow_name,
             None, // schedule_id not available in OversizedRow
-            None, // origin not available in OversizedRow; NULL treated as 'scheduled' (backward-compat)
+            None, // origin not available in OversizedRow; NULL is treated as 'scheduled'
             metrics,
         )
         .await;

@@ -54,7 +54,7 @@ use jiff::Timestamp;
 use std::collections::HashSet;
 use std::time::Duration;
 
-/// Issue #1815: a single-pool checker labels its pool waits and scans
+/// A single-pool checker labels its pool waits and scans
 /// with each assigned shard, as the claim path and the pool gauges do. It
 /// never reports under a shard the worker does not serve.
 #[test]
@@ -73,10 +73,8 @@ fn a_single_pool_checker_labels_its_assigned_shards() {
         vec![5]
     );
 }
-// ── Timeout retry rule (issue #1809, ADR 0005) ───────────────────────
-
 /// A confirmed timeout releases a probe slot either way. Only a probe whose
-/// handler started records the trip (issue #1809). An unstarted probe
+/// handler started records the trip. An unstarted probe
 /// made no downstream call.
 #[test]
 fn only_a_started_probe_timeout_records_a_trip() {
@@ -131,7 +129,7 @@ fn only_a_started_probe_timeout_records_a_trip() {
     }
 }
 
-/// A dropped enforcement rolls its provisional mark back (issue #1809). A
+/// A dropped enforcement rolls its provisional mark back. A
 /// result held meanwhile then counts, so a successful probe closes the
 /// breaker instead of holding its slot for good.
 #[test]
@@ -185,8 +183,6 @@ fn only_start_to_close_and_heartbeat_timeouts_retry() {
     assert!(!TimeoutReason::ScheduleToClose.retries_per_policy());
 }
 
-// ── task timeout against the locked execution state ─────────────────
-
 #[test]
 fn a_task_timeout_is_enforced_only_in_an_open_run() {
     for state in ["RUNNING", "PAUSED"] {
@@ -217,13 +213,10 @@ fn a_task_timeout_leaves_a_staged_copy_alone() {
     );
 }
 
-// ── by-id shard-local vs. cross-shard disagreement (issue #1146) ──────
-
 #[test]
 fn an_agreeing_shard_local_read_is_recorded() {
     // Resolution saw a terminal winner; the shard-local read agrees. This
-    // is issue #751's ordinary `not_running` / no-op-success case and must
-    // stay exactly as it was.
+    // is the ordinary `not_running` / no-op-success case.
     assert_eq!(
         classify_by_id_outcome(false, true, false),
         ByIdVerdict::Record
@@ -308,8 +301,6 @@ fn the_disagreement_rule_terminates() {
     );
 }
 
-// ── by-id other-live-observed metric gate (issue #1313) ────────────────
-
 #[test]
 fn a_complete_fanout_with_other_live_is_counted() {
     assert!(should_record_other_live_observed(false, true));
@@ -322,7 +313,7 @@ fn a_complete_fanout_with_no_other_live_is_not_counted() {
 
 #[test]
 fn a_partial_fanout_with_other_live_is_not_counted() {
-    // Review finding (PR #1645). A fan-out that missed a shard AND saw
+    // A fan-out that missed a shard AND saw
     // `other_live` is not topology-drift evidence -- it is the
     // ordinary partial-view case `by_id_found_over_incomplete_fanout`
     // already counts. Counting it here too would blur the two.
@@ -333,8 +324,6 @@ fn a_partial_fanout_with_other_live_is_not_counted() {
 fn a_partial_fanout_with_no_other_live_is_not_counted() {
     assert!(!should_record_other_live_observed(true, false));
 }
-
-// ── force_fail_activity classification truth table (issue #765) ────────
 
 fn forced_envelope() -> String {
     use crate::failure::IntoActivityErrorString;
@@ -419,8 +408,6 @@ fn classify_force_fail_other_states_are_not_running() {
     }
 }
 
-// ── named_activity_has_terminal_event (issue #765, legacy-row 409) ─────
-
 fn scheduled(name: &str, activity_id: crate::types::ActivityExecId) -> WorkflowEvent {
     WorkflowEvent::ActivityScheduled {
         activity_id,
@@ -476,8 +463,8 @@ fn named_terminal_false_when_never_scheduled() {
 #[test]
 fn named_terminal_true_when_any_same_named_schedule_is_terminal() {
     // Two scheduled activities share a name, and one terminal is enough.
-    // The name-based fallback cannot tell which one a legacy
-    // (activity_id = NULL) task row corresponds to.
+    // The name-based fallback cannot tell which one a task row with a NULL
+    // `activity_id` corresponds to.
     let a = crate::types::ActivityExecId::new();
     let b = crate::types::ActivityExecId::new();
     let history = vec![
@@ -525,8 +512,8 @@ fn refill_query_reads_one_bounded_page_of_live_rows() {
 
 /// The column names of `harvest_task_queue`, read from the schema.
 ///
-/// The table splits over a core and an extension declaration (issue
-/// #2492). This reads both, so a moved column stays in the check.
+/// The table splits over a core and an extension declaration. This reads both, so a moved column
+/// stays in the check.
 fn task_queue_columns() -> Vec<String> {
     let schema = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/schema.rs"))
         .expect("read the schema");
@@ -1096,7 +1083,7 @@ fn start_to_close_timeout_query_references_correct_columns() {
     );
 }
 
-/// Issue #619: the stale-scan guard must re-read the row under a lock and
+/// The stale-scan guard must re-read the row under a lock and
 /// judge it against *real* current time.
 ///
 /// `FOR UPDATE` serializes this read against the `scheduled_at` shift of
@@ -1134,17 +1121,15 @@ fn stale_scan_guard_relocks_the_row_and_uses_real_time() {
     );
 }
 
-/// Issue #619: the locked deadline re-read must never precede the
-/// execution-row lock.
+/// The locked deadline re-read must never precede the execution-row lock.
 ///
 /// The documented `harvest_task_queue` order is execution row -> task row,
 /// and `resume_workflow_execution` follows it. It takes the execution
 /// `FOR UPDATE`, then runs a plain *waiting* `UPDATE` of the task rows of
 /// this execution. Unlike its external-task sibling, that shift has no
-/// `SKIP LOCKED` escape. An earlier version put the locked re-read before
-/// the execution lock and inverted it.
-/// A resume racing a `schedule_to_start` sweep could then deadlock, and
-/// Postgres would abort one of them.
+/// `SKIP LOCKED` escape. A locked re-read before the execution lock inverts
+/// that order. A resume racing a `schedule_to_start` sweep then deadlocks, and
+/// Postgres aborts one of them.
 ///
 /// Source-level because the hazard is *statement order*, which no SQL-shape
 /// assertion can see. Checked per enforcement function so a later edit that
@@ -1214,8 +1199,8 @@ fn the_two_deadline_queries_differ_only_by_for_update() {
 /// This query is a `const fn`, so it must hardcode its anti-join and not
 /// call the renderer. Pin the two together. Otherwise a fix to
 /// [`crate::activity_pause::activity_pause_anti_join`] silently misses
-/// this scan. It decides whether a held task is terminally failed (issue
-/// #807 AC3), so it is the highest-consequence of the three copies.
+/// this scan. It decides whether a held task is terminally failed, so it is the highest-consequence
+/// of the three copies.
 #[test]
 fn schedule_to_start_scan_matches_the_shared_activity_pause_renderer() {
     let rendered = crate::activity_pause::activity_pause_anti_join("t");
@@ -1265,7 +1250,7 @@ fn schedule_to_close_timeout_query_references_correct_columns() {
 
 #[test]
 fn schedule_to_close_timeout_query_excludes_paused_executions() {
-    // AC5 (issue #609): the cross-retry wall-clock deadline is suspended
+    // The cross-retry wall-clock deadline is suspended
     // while the owning execution is PAUSED. The scanner must skip those
     // tasks. Resume shifts `schedule_to_close_at` forward by the pause
     // span instead.
@@ -1283,7 +1268,7 @@ fn schedule_to_close_timeout_query_excludes_paused_executions() {
         "an orphan task (NULL workflow_exec_id) must remain enforceable"
     );
     // The in-flight enforcement reasons stay pause-blind on purpose.
-    // Dispatched work runs to completion (issue #383), so a hung in-flight
+    // Dispatched work runs to completion, so a hung in-flight
     // activity of a paused execution must still time out.
     // schedule_to_start has its own narrow frozen-row carve-out; the
     // dedicated test below covers it.
@@ -1419,9 +1404,8 @@ fn workflow_history_ceiling_query_references_correct_columns() {
 /// exactly once in `workflow_history_ceiling_query()`. That is one
 /// `MATERIALIZED` CTE definition. The reported `event_count` column and
 /// the `WHERE event_count >= $1` filter both reference it, with no second
-/// evaluation. Two occurrences would mean a regression. The query would
-/// evaluate the correlated `COUNT(*)` once per RUNNING row for the filter,
-/// and again for the projection. `docs/performance-history-ceiling.md`
+/// evaluation. With two occurrences the query would evaluate the correlated `COUNT(*)` once per
+/// RUNNING row for the filter, and again for the projection. `docs/performance-history-ceiling.md`
 /// measures and fixes exactly that shape.
 #[test]
 fn workflow_history_ceiling_query_counts_events_exactly_once_per_row() {
@@ -1442,14 +1426,12 @@ fn workflow_history_ceiling_query_counts_events_exactly_once_per_row() {
 
 #[test]
 fn schedule_to_start_timeout_query_excludes_only_frozen_paused_rows() {
-    // Issue #609: the pause-aware ScheduleToClose treatment created a
-    // frozen state. A PENDING row of a PAUSED execution is past its
-    // unshifted schedule_to_close deadline, and unclaimable until resume
-    // shifts it. The ScheduleToStart scanner must spare exactly those
-    // frozen rows, and ONLY those. Activities are not pause-gated. So an
-    // unfrozen pending activity of a paused execution is still claimable.
-    // Its schedule_to_start signal (worker capacity) stays genuine and
-    // stays enforced.
+    // The pause-aware ScheduleToClose treatment creates a frozen state. A PENDING row of a PAUSED
+    // execution is past its unshifted schedule_to_close deadline, and unclaimable until resume
+    // shifts it. The ScheduleToStart scanner must spare exactly those frozen rows, and ONLY those.
+    // Activities are not pause-gated. So an unfrozen pending activity of a paused execution is
+    // still claimable. Its schedule_to_start signal (worker capacity) stays genuine and stays
+    // enforced.
     let sql = schedule_to_start_timeout_query();
     assert!(
         sql.contains("PAUSED"),
@@ -1471,8 +1453,6 @@ fn schedule_to_start_timeout_query_excludes_only_frozen_paused_rows() {
         "the freeze requires the owning execution to actually be PAUSED"
     );
 }
-
-// ── locked PAUSED re-check (issue #609) ─────────────────────────────────
 
 #[test]
 fn pause_recheck_never_suppresses_a_running_execution() {
@@ -1548,9 +1528,8 @@ fn pause_recheck_suppresses_schedule_to_start_only_for_frozen_rows() {
 
 #[test]
 fn pause_recheck_keeps_in_flight_reasons_pause_blind() {
-    // Already-dispatched work runs to completion under pause (issue
-    // #383): a hung in-flight activity of a paused execution still times
-    // out on its own merits.
+    // Already-dispatched work runs to completion under pause: a hung in-flight activity of a paused
+    // execution still times out on its own merits.
     let now = Timestamp::now();
     let elapsed = Some(now - jiff::SignedDuration::from_mins(1));
     assert!(!pause_suppresses_timeout_enforcement(
@@ -1566,9 +1545,6 @@ fn pause_recheck_keeps_in_flight_reasons_pause_blind() {
         now
     ));
 }
-
-// ── external-task locked re-read verdict (issue #609, third bot-review
-//    round: task-row-first lock ordering) ─────────────────────────────
 
 #[test]
 fn external_task_recheck_enforces_a_still_open_expired_row() {
@@ -1595,7 +1571,7 @@ fn external_task_recheck_skips_a_concurrently_resolved_row() {
 
 #[test]
 fn external_task_recheck_skips_a_deadline_shifted_into_the_future() {
-    // extend_deadline — or a resume's pause-span shift (issue #609) —
+    // extend_deadline — or a resume's pause-span shift —
     // pushing schedule_to_close_at past NOW() after the scan snapshot
     // must make the scanner skip the row.
     let now = Timestamp::now();
@@ -1619,11 +1595,9 @@ fn timeout_reason_schedule_to_close_maps_correctly() {
         TimeoutReason::ScheduleToClose.timeout_type(),
         TimeoutType::ScheduleToClose
     );
-    // Both RUNNING and PENDING are valid states for ScheduleToClose
     let states = expected_task_states_for_timeout(&TimeoutReason::ScheduleToClose);
     assert!(states.contains(&"RUNNING"), "RUNNING must be a valid state");
     assert!(states.contains(&"PENDING"), "PENDING must be a valid state");
-    // Other reasons must NOT include both states
     let heartbeat_states = expected_task_states_for_timeout(&TimeoutReason::Heartbeat);
     assert_eq!(heartbeat_states, &["RUNNING"]);
     let sched_start_states = expected_task_states_for_timeout(&TimeoutReason::ScheduleToStart);
@@ -1646,8 +1620,6 @@ fn timeout_reason_equality() {
     assert_ne!(TimeoutReason::Heartbeat, TimeoutReason::StartToClose);
 }
 
-// ── Workflow execution timeout query tests (issue #243) ──────────────────
-
 #[test]
 fn workflow_execution_timeout_query_references_correct_table_and_columns() {
     let sql = workflow_execution_timeout_query();
@@ -1663,17 +1635,15 @@ fn workflow_execution_timeout_query_references_correct_table_and_columns() {
     assert!(sql.contains("NOW()"), "must compare against NOW()");
 }
 
-// ── Chain-scoped lifetime cap tests (issue #617) ─────────────────────────
-
 #[test]
 fn chain_timeout_query_includes_the_chain_deadline_disjunct() {
     let sql = workflow_execution_timeout_query();
-    // Must still enforce the per-run deadline (issue #243)…
+    // Must still enforce the per-run deadline…
     assert!(
         sql.contains("deadline_at IS NOT NULL"),
         "must still reference the per-run deadline_at"
     );
-    // …AND the chain deadline disjunct (issue #617).
+    // …AND the chain deadline disjunct.
     assert!(
         sql.contains("chain_deadline_at IS NOT NULL"),
         "must reference chain_deadline_at IS NOT NULL"
@@ -1702,7 +1672,7 @@ fn effective_chain_timeout_truth_table() {
     );
     // only workflow → workflow
     assert_eq!(effective_chain_timeout(Some(w), None), Some(w));
-    // only ceiling → ceiling (the #243 divergence: ceiling doubles as a default)
+    // only ceiling → ceiling (unlike the per-run ceiling, it doubles as a default)
     assert_eq!(effective_chain_timeout(None, Some(c)), Some(c));
     // neither → None
     assert_eq!(effective_chain_timeout(None, None), None);
@@ -1747,7 +1717,7 @@ fn classify_workflow_timeout_chain_only_does_not_panic() {
     assert_eq!(fired, chain);
 }
 
-// Issue #1821: a scanned row with no fired deadline must not panic the scanner.
+// A scanned row with no fired deadline must not panic the scanner.
 #[test]
 fn classify_workflow_timeout_without_a_fired_deadline_does_not_panic_1821() {
     let now = Timestamp::now();
@@ -1770,7 +1740,7 @@ fn classify_workflow_timeout_without_a_fired_deadline_does_not_panic_1821() {
 #[test]
 fn chain_deadline_checked_add_overflow_yields_none_not_panic() {
     use jiff::{SignedDuration, Timestamp};
-    // Because the chain ceiling doubles as the effective value (AC4), an
+    // Because the chain ceiling doubles as the effective value, an
     // absurd operator ceiling can reach `SignedDuration::MAX`, and
     // `effective_chain_timeout(None, ceiling)` returns it verbatim.
     let effective = effective_chain_timeout(None, Some(SignedDuration::MAX));
@@ -1819,8 +1789,6 @@ fn timeout_type_workflow_chain_has_distinct_display() {
         TimeoutType::WorkflowExecution.to_string()
     );
 }
-
-// ── Soft SLA breach scanner tests (issue #487) ────────────────────────────
 
 #[test]
 fn sla_breached_metric_has_correct_name() {

@@ -28,14 +28,13 @@ use std::time::Duration;
 
 /// Deferred trigger starts, unfinished-handler checks and terminal metrics from
 /// one cancel delivery attempt. One out-param keeps
-/// [`attempt_cancel_delivery`] under the clippy argument-count ceiling (issue
-/// #751).
+/// [`attempt_cancel_delivery`] under the clippy argument-count ceiling.
 struct CancelDeliveryAccumulators {
     deferred_starts: Vec<crate::completion_trigger::DeferredTriggerStart>,
     deferred_checks: Vec<(ExecutionId, String)>,
     cancel_metrics: Vec<(String, String)>,
     /// This delivery ended a run that was **live** when it read it, rather
-    /// than finding the goal already met (issue #1313).
+    /// than finding the goal already met.
     ///
     /// A cancel that changes the key's state invalidates the fan-out that
     /// chose its target. The reads are sequential, on separate databases. A
@@ -44,7 +43,7 @@ struct CancelDeliveryAccumulators {
     cancelled_live_run: bool,
 }
 
-/// Attempt one cancel delivery to `target` on `conn` (issue #751).
+/// Attempt one cancel delivery to `target` on `conn`.
 ///
 /// Shared by the same-pool and cross-pool branches of
 /// `enforce_external_cancels_outbox`, so the `ExecutionId`-vs-`WorkflowId`
@@ -60,12 +59,11 @@ struct CancelDeliveryAccumulators {
 /// A database error is logged and reported as `None` ("leave pending, retry
 /// on the next sweep"). It is not propagated. `attempt_signal_delivery` has
 /// the same contract: a transient failure of one row must not abort the scan.
-// Issue #1197, item 2: `metrics` is threaded through to
-// `cancel_workflow_execution_collect`. The trigger evaluation of this delivery
-// can recurse into a nested self-referential admission. That admission then
-// sees the real recorder. That puts the argument count one over the clippy
-// default ceiling. `CancelDeliveryAccumulators` is the wrong home for it:
-// that struct is a per-call OUTPUT accumulator, not shared input.
+// `metrics` is threaded through to `cancel_workflow_execution_collect`. The trigger evaluation of
+// this delivery can recurse into a nested self-referential admission. That admission then sees the
+// real recorder. That puts the argument count one over the clippy default ceiling.
+// `CancelDeliveryAccumulators` is the wrong home for it: that struct is a per-call OUTPUT
+// accumulator, not shared input.
 #[allow(clippy::too_many_arguments)]
 async fn attempt_cancel_delivery(
     conn: &mut AsyncPgConnection,
@@ -94,8 +92,8 @@ async fn attempt_cancel_delivery(
                     tracing::error!(error = %e, "cancel outbox sweep: db error");
                     None
                 }
-                // The cancel landed on a shard that is not where the run lives
-                // (issue #964): a forwarding seal, or a residence this node
+                // The cancel landed on a shard that is not where the run lives:
+                // a forwarding seal, or a residence this node
                 // cannot reach. `None` leaves the row pending for a later
                 // sweep. Anything else would record `ExternalCancelDelivered`
                 // in the history of the sender for a workflow that still runs.
@@ -141,7 +139,7 @@ async fn attempt_cancel_delivery(
                 }
                 // Already terminal = no-op success (goal already met) —
                 // UNLESS the cross-shard resolution just saw a LIVE run on this
-                // shard (issue #1146). The two views disagree,
+                // shard. The two views disagree,
                 // so the key moved shards between the reads and this
                 // shard-local read cannot see where. Reporting success here
                 // would durably record a cancellation that never reached the
@@ -186,7 +184,7 @@ async fn attempt_cancel_delivery(
 }
 
 /// Scan for `ExternalCancelRequested` events without a matching terminal event
-/// and attempt cancel delivery (issue #492).
+/// and attempt cancel delivery.
 ///
 /// Mirrors `enforce_external_signals_outbox` but calls `cancel_workflow_execution`
 /// instead of `signal::send_signal`. Already-terminal targets resolve as
@@ -198,13 +196,12 @@ async fn attempt_cancel_delivery(
 /// unfinished-update-handler checks, the shard `conn` (the caller-shard
 /// connection) is bound to). The deferred starts and terminal metrics are
 /// spawned or recorded only after the step transaction commits. So trigger
-/// workflows never start for a cancellation that later rolls back (issue
-/// #492). The trailing shard lets the post-commit loop route each deferred
-/// handler check to the connection that actually owns its execution id
-/// (issue #751). For a cross-shard cancellation, the target and any
-/// cascade-closed children live on the TARGET shard, never on `conn`. A check
-/// routed through `conn` unconditionally would silently see zero events. It
-/// would never report a genuinely unfinished update handler.
+/// workflows never start for a cancellation that later rolls back. The
+/// trailing shard lets the post-commit loop route each deferred
+/// handler check to the connection that actually owns its execution id. For a cross-shard
+/// cancellation, the target and any cascade-closed children live on the TARGET shard, never on
+/// `conn`. A check routed through `conn` unconditionally would silently see zero events. It would
+/// never report a genuinely unfinished update handler.
 type CancelStepOutcome = (
     bool,
     Option<i64>,
@@ -239,8 +236,8 @@ pub async fn enforce_external_cancels_outbox(
     };
 
     // Resolved once, up front, for routing deferred unfinished-handler
-    // checks to the correct shard's connection after each step commits
-    // (issue #751 review). Mirrors the identical resolution
+    // checks to the correct shard's connection after each step commits.
+    // Mirrors the identical resolution
     // performed per-attempt inside the step transaction below.
     let outer_sharded_pool = sharded_pool.clone().or_else(|| {
         crate::shard::GLOBAL_SHARDED_POOL
@@ -249,16 +246,16 @@ pub async fn enforce_external_cancels_outbox(
             .and_then(|lock| lock.clone())
     });
 
-    // Per-sweep memo of shards that could not be inspected (issue #1146). A
+    // Per-sweep memo of shards that could not be inspected. A
     // backlog can hold hundreds of pending by-id rows. A shard that failed to
     // hand over a connection on the first row has not recovered by the last.
     // Each re-probe costs the full acquisition bound. Shared across every step
     // of this sweep, discarded when it returns.
     let uninspectable = crate::external_target_location::UninspectableShards::new();
 
-    // Age of the oldest pending by-id row this sweep left retrying (issue
-    // #1307). See `OldestPendingIndeterminateAge` for why the maximum
-    // observed age at sweep end is the right answer.
+    // Age of the oldest pending by-id row this sweep left retrying. See
+    // `OldestPendingIndeterminateAge` for why the maximum observed age at
+    // sweep end is the right answer.
     let oldest_indeterminate = OldestPendingIndeterminateAge::new();
 
     let mut excluded_event_ids: Vec<i64> = Vec::new();
@@ -269,12 +266,11 @@ pub async fn enforce_external_cancels_outbox(
         let excluded_clone = excluded_event_ids.clone();
 
         // The terminal-event append below can raise a dispatch hint through
-        // `wake_workflow_task` (issue #1429). The scope ties its publish to
-        // this step transaction's commit. This loop claims one outbox row
-        // per iteration. A synchronous per-row publish (`buffered_settled`)
-        // would pay a Redis round trip once per row. It would stall the
-        // sweep when the channel is slow (issue #1429). Hand
-        // hints to the background publisher instead.
+        // `wake_workflow_task`. The scope ties its publish to this step
+        // transaction's commit. This loop claims one outbox row per
+        // iteration. A synchronous per-row publish (`buffered_settled`) would
+        // pay a Redis round trip once per row, and would stall the sweep when
+        // the channel is slow. So hints go to the background publisher.
         let step_res: Result<Option<CancelStepOutcome>, HarvestError> = crate::dispatch::buffered_settled_in_background(Box::pin(conn
             .transaction::<Option<CancelStepOutcome>, HarvestError, _>(async |conn| {
                 let shards = shards_clone;
@@ -298,11 +294,11 @@ pub async fn enforce_external_cancels_outbox(
                 let caller_exec_id = crate::types::ExecutionId::from_uuid(row.workflow_exec_id);
                 // Computed once, up front. Every early return below can then
                 // tell a same-shard check from a cross-shard one without a
-                // second derivation (issue #751). So can the deferred
+                // second derivation. So can the deferred
                 // unfinished-handler-check routing after this step commits.
                 //
                 // The CURRENT residence of the caller, not the origin encoded
-                // in its id (issue #964). A rebalanced caller would otherwise
+                // in its id. A rebalanced caller would otherwise
                 // be compared against the residence of the target. It would be
                 // judged cross-pool against its own database. The delivery
                 // would then take the branch that checks out a second
@@ -336,8 +332,7 @@ pub async fn enforce_external_cancels_outbox(
                 // Within the window the row stays pending for the next sweep.
                 // A target can start slightly after the request, or the outbox
                 // can first see it after worker downtime or a backlog. That
-                // target is still cancelled, not wrongly reported unknown
-                // (issue #492).
+                // target is still cancelled, not wrongly reported unknown.
                 let not_found_terminal = || {
                     grace_expired.then(|| WorkflowEvent::ExternalCancelFailed {
                         cancel_id,
@@ -352,10 +347,10 @@ pub async fn enforce_external_cancels_outbox(
                             .and_then(|lock| lock.clone())
                     });
 
-                // Route to the database that actually owns the target
-                // (issue #1146) — an observation for a `WorkflowId` target,
-                // the encoded shard for an `ExecutionId` one. Cancel has no
-                // idempotency-key concept, so `None` here (issue #1318).
+                // Route to the database that actually owns the target: an
+                // observation for a `WorkflowId` target, the encoded shard for
+                // an `ExecutionId` one. Cancel has no idempotency key, so the
+                // key is `None`.
                 let route = resolve_delivery_route(
                     conn,
                     active_sharded_pool.as_ref(),
@@ -369,13 +364,11 @@ pub async fn enforce_external_cancels_outbox(
 
                 // Completion-trigger / cascade follow-up starts + terminal
                 // metrics. For SAME-POOL delivery, they are spawned or
-                // recorded only after this step transaction commits (issue
-                // #492). That work runs as a nested savepoint on `conn`, so it
-                // rolls back with the outer transaction. Nothing may act on it
-                // before that transaction commits. `attempt_cancel_delivery`
-                // uses the `_collect`-style deferred path (issue #751) for
-                // both branches. CROSS-POOL delivery is handled differently
-                // below; see the comment there.
+                // recorded only after this step transaction commits. That work runs as a nested
+                // savepoint on `conn`, so it rolls back with the outer transaction. Nothing may act
+                // on it before that transaction commits. `attempt_cancel_delivery` uses the
+                // `_collect`-style deferred path for both branches. CROSS-POOL delivery is handled
+                // differently below; see the comment there.
                 let mut acc = CancelDeliveryAccumulators {
                     deferred_starts: Vec::new(),
                     deferred_checks: Vec::new(),
@@ -411,9 +404,9 @@ pub async fn enforce_external_cancels_outbox(
                     DeliveryRoute::NoRunAnywhere => not_found_terminal(),
                     // Unreachable in practice: `resolve_delivery_route` is
                     // called above with `idempotency_key: None`, and this
-                    // route only arises when a key is given (issue #1318).
-                    // Handled defensively rather than with `unreachable!()`
-                    // so a future wiring mistake degrades to a retried row,
+                    // route only arises when a key is given. Handled
+                    // defensively rather than with `unreachable!()`, so a
+                    // wiring mistake degrades to a retried row,
                     // not a panicked scanner.
                     DeliveryRoute::AlreadyDelivered => {
                         tracing::error!(
@@ -457,8 +450,10 @@ pub async fn enforce_external_cancels_outbox(
                         return Ok(Some((false, Some(row.id), Vec::new(), Vec::new(), Vec::new(), caller_shard)));
                     };
 
-                    // Bounded for the same reason as the signal outbox above
-                    // (issue #1146).
+                    // Bounded for the same reason as in the signal outbox: a
+                    // peer pool, reached while this sweep holds a connection
+                    // from another pool. See
+                    // `external_target_location::peer_acquire_bound`.
                     let mut target_conn = match crate::replication::fenced_get_within(
                         pool,
                         crate::external_target_location::peer_acquire_bound(pool),
@@ -497,7 +492,7 @@ pub async fn enforce_external_cancels_outbox(
                     // the same-pool savepoint. Nothing on the unrelated `conn`
                     // transaction can roll it back. So its follow-ups run
                     // immediately below on this same connection. They are not
-                    // deferred past the commit of `conn` (issue #751).
+                    // deferred past the commit of `conn`.
                     target_conn_opt = Some(target_conn);
                     terminal
                     }
@@ -505,7 +500,7 @@ pub async fn enforce_external_cancels_outbox(
 
                 // A cancellation may act on what it found. It may only *report*
                 // from an answer that is authoritative about the whole business
-                // key (issue #1146). `ExternalCancelDelivered` asserts "nothing
+                // key. `ExternalCancelDelivered` asserts "nothing
                 // is running under this key". `(workflow_name, workflow_id)`
                 // uniqueness is shard-local, so two things can falsify that
                 // claim. One is a shard that could not be read, which MAY hold
@@ -526,8 +521,8 @@ pub async fn enforce_external_cancels_outbox(
                 // not idempotent without an idempotency key, so staying pending
                 // would deliver the signal twice.
                 //
-                // A third case withholds for the same reason, one step removed
-                // (issue #1313). The fan-out that chose this target read each
+                // A third case withholds for the same reason, one step removed.
+                // The fan-out that chose this target read each
                 // shard on its own connection, and the reads share no snapshot.
                 // A run of the key can start on a shard after that shard
                 // answered. The two checks above cannot see such a run: every
@@ -565,7 +560,7 @@ pub async fn enforce_external_cancels_outbox(
                             "by-id cancel: acted on the run found, but the resolution cannot \
                              assert the state of the key; withholding the terminal and retrying"
                         );
-                        // This row is also left pending (issue #1307), so the
+                        // This row is also left pending, so the
                         // "oldest stuck row" gauge must see its age too. It is
                         // NOT counted in `by_id_indeterminate_shard`: that
                         // counter is specifically about a `Retry` from an
@@ -591,8 +586,7 @@ pub async fn enforce_external_cancels_outbox(
                 // good. A retry then delivers again to an already-terminal
                 // target. Its `AlreadyTerminal` outcome adds no checks or
                 // metrics of its own. Acting on them here, while `target_conn`
-                // is still open, means they can never be dropped this way
-                // (issue #751).
+                // is still open, means they can never be dropped this way.
                 let (deferred_starts, deferred_checks, cancel_metrics) =
                     if let Some(mut target_conn) = target_conn_opt {
                         for start in deferred_starts {
@@ -665,23 +659,23 @@ pub async fn enforce_external_cancels_outbox(
             ))) => {
                 // The step transaction has committed: now spawn trigger/cascade
                 // follow-up starts and record terminal metrics for same-pool
-                // cancellations (issue #492).
+                // cancellations.
                 for start in deferred_starts {
                     start.spawn();
                 }
                 // Route each deferred unfinished-handler check to the
-                // connection that owns its execution id (issue #751). A
+                // connection that owns its execution id. A
                 // same-shard check reuses the already-committed `conn`
                 // directly, and it must. A second connection from that same
                 // pool while `conn` is still held would self-deadlock a pool
-                // of size 1, as in issue #688. A cross-shard check gets a fresh
+                // of size 1. A cross-shard check gets a fresh
                 // connection to that shard's own pool. Such checks cover
                 // the target and any cascade-closed children of a cross-shard
                 // cancellation, which live only on the target shard.
                 //
                 // "Same shard" here means "resolves to the same *physical
-                // pool*", not a raw `ShardId` equality check (issue #751).
-                // A legacy/pre-sharding caller execution carries
+                // pool*", not a raw `ShardId` equality check.
+                // A pre-sharding caller execution carries
                 // `ShardId::UNENCODED`. `exact_pool_for_execution` correctly
                 // resolves that to the default shard's pool via its own
                 // fallback. But a raw `exec_id.shard() == caller_shard`
@@ -697,22 +691,19 @@ pub async fn enforce_external_cancels_outbox(
                 // without `caller_exec_id` itself here.
                 //
                 // The identity test must be `same_underlying_pool`, NOT
-                // `std::ptr::eq` on the two `&DbPool`s (issue #1146). The pool
-                // of each shard lives in its own `ShardedDbPool` map slot. So
-                // pointer equality of the slots is *shard-id* equality. It
-                // reports two logical shards backed by one cloned `DbPool` as
-                // different pools. That is not hypothetical.
-                // `ShardedDbPool::from_map` produces that colocated topology
-                // for a pre-split deployment. It took exactly the branch that
-                // this comment exists to avoid. Put a caller on shard 1 and a
-                // target on shard 0, aliased onto one `max_size(1)` pool. The
-                // `else` branch below then called an UNBOUNDED `pool.get()` on
-                // the very pool whose only connection this sweep still holds.
-                // It parked forever. Earlier fixes closed this trap in the
-                // *resolution* path only. It was still live here, on the
-                // delivery side.
+                // `std::ptr::eq` on the two `&DbPool`s. The pool of each shard
+                // lives in its own `ShardedDbPool` map slot. So pointer
+                // equality of the slots is *shard-id* equality. It reports two
+                // logical shards backed by one cloned `DbPool` as different
+                // pools. That is not hypothetical: `ShardedDbPool::from_map`
+                // produces that colocated topology for a pre-split deployment.
+                // Put a caller on shard 1 and a target on shard 0, aliased onto
+                // one `max_size(1)` pool. Pointer equality sends them to the
+                // `else` branch below. Its pool acquisition then waits on the
+                // very pool whose only connection this sweep still holds. The
+                // resolution path has the same guard.
                 for (exec_id, workflow_name) in deferred_checks {
-                    // Forwarding-aware (issue #964). These ids come back from a
+                    // Forwarding-aware. These ids come back from a
                     // cancel that already ran on the CURRENT residence of the
                     // target. But an id still encodes the shard it originated
                     // on. For a rebalanced target, `exact_pool_for_execution`
@@ -720,7 +711,7 @@ pub async fn enforce_external_cancels_outbox(
                     // report on the frozen history of the sealed source. It
                     // would append its findings to a row that nothing reads.
                     // Resolve the residence first. A failure degrades to the
-                    // un-forwarded shard, the pre-#964 behaviour.
+                    // un-forwarded shard.
                     let residence = match outer_sharded_pool.as_ref() {
                         Some(pool) => {
                             let entry = pool.routed_shard_for_execution(exec_id);
@@ -728,11 +719,10 @@ pub async fn enforce_external_cancels_outbox(
                             // So the residence lookup must not take a second
                             // connection from the pool that lent it. That is
                             // the size-1 self-deadlock that this deferred path
-                            // was restructured to avoid (issue #751). A lookup
-                            // through `pool` brought it back by the back door.
-                            // When the id enters on the held database, read
-                            // the pointer on `conn`. Only a genuinely
-                            // different database resolves through the pool.
+                            // exists to avoid. A lookup through `pool` would
+                            // bring it back by the back door. When the id enters on the held
+                            // database, read the pointer on `conn`. Only a genuinely different
+                            // database resolves through the pool.
                             let resolved: crate::types::ShardId =
                                 if crate::external_target_location::same_underlying_pool(
                                     pool.pool_for(entry),
@@ -742,8 +732,7 @@ pub async fn enforce_external_cancels_outbox(
                                         .await
                                         .unwrap_or(entry)
                                 } else {
-                                    // `_holding` (issue #1324).
-                                    // The bare hop-walk's own confirmation
+                                    // `_holding`: the bare hop-walk's own confirmation
                                     // checkout can land on `caller_shard`'s
                                     // pool. That is `conn`'s own pool here,
                                     // and reaching for it fresh self-deadlocks.
@@ -760,8 +749,8 @@ pub async fn enforce_external_cancels_outbox(
                         }
                         None => None,
                     };
-                    // `residence`, not `exact_pool_for_execution(exec_id)`
-                    // (issue #1324). The bits-based lookup ignores the
+                    // `residence`, not `exact_pool_for_execution(exec_id)`.
+                    // The bits-based lookup ignores the
                     // forwarding-aware resolution just above. It can report
                     // the target's stale origin pool instead. A rebalanced
                     // target then reads as cross-pool from a caller it is
@@ -769,15 +758,14 @@ pub async fn enforce_external_cancels_outbox(
                     // acquires a second connection from the pool `conn`
                     // already holds one from.
                     //
-                    // No isolated DB test reproduces this one directly. Any
+                    // No isolated DB test reproduces this case directly. Any
                     // real migration that makes `residence` differ from
                     // `entry` above needs `resolve_execution_shard`'s own
                     // hop-walk. That walk checks out a connection on the
-                    // destination shard regardless of this bug. Under the
-                    // pool-size-1 setup that would expose this defect, the
-                    // walk hits its own, pre-existing hazard first. Covered
-                    // by inspection, and by the sibling fix above in
-                    // `resolve_delivery_route`, which this mirrors.
+                    // destination shard anyway. Under the pool-size-1 setup
+                    // that would expose a wrong choice here, the walk hits its
+                    // own hazard first. This mirrors the same choice in
+                    // `resolve_delivery_route`.
                     let same_pool_as_caller = outer_sharded_pool.as_ref().is_none_or(|pool| {
                         residence
                             .and_then(|shard| pool.exact_pool_for(shard))
@@ -809,7 +797,7 @@ pub async fn enforce_external_cancels_outbox(
                         .and_then(|(p, shard)| p.exact_pool_for(shard))
                     {
                         // Bounded like the cross-shard delivery acquisitions
-                        // above (issue #1323, issue #1146). This check
+                        // above. This check
                         // reaches a peer pool while still holding a
                         // connection from another pool in the same process.
                         // This check is best-effort already: it logs its own

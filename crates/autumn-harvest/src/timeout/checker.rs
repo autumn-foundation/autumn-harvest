@@ -12,14 +12,11 @@ use tokio_util::sync::CancellationToken;
 
 /// Spawn a background task that periodically checks for timed-out tasks.
 ///
-/// The checker runs every `interval` duration and enforces any timed-out tasks
-/// it finds by mutating queue state and workflow history.
-///
-/// Stops when the cancellation token is triggered.
+/// The checker runs one pass every `interval` and stops when `cancel` fires.
 ///
 /// Equivalent to [`spawn_timeout_checker_for_shard`] with no shard attributed.
-/// The shard only labels this loop in the `scanner_liveness` health check
-/// (issue #797). It never affects which shards the loop enforces against;
+/// The shard only labels this loop in the `scanner_liveness` health check.
+/// It never affects which shards the loop enforces against;
 /// `shard_assignments` decides that.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
@@ -47,18 +44,17 @@ pub fn spawn_timeout_checker(
         max_workflow_history_events,
         session_worker_stale_secs,
         None,
-        // Issue #948: this legacy single-shard entry point carries no codec
-        // registry. It drives the sweep with an empty one, which is an
-        // unconditional no-op. A deployment with key rotation reaches the
-        // sweep through `spawn_timeout_checker_for_shard`. `HarvestBuilder::build`
-        // wires it from `WorkerConfig::payload_codecs`.
+        // This single-shard entry point carries no codec registry. It drives the sweep with an
+        // empty one, which is an unconditional no-op. A deployment with key rotation reaches the
+        // sweep through `spawn_timeout_checker_for_shard`. `HarvestBuilder::build` wires it from
+        // `WorkerConfig::payload_codecs`.
         crate::payload_codec::PayloadCodecs::default(),
         0,
     )
 }
 
 /// [`spawn_timeout_checker`], attributing this loop instance to `shard` in the
-/// `scanner_liveness` health check (issue #797).
+/// `scanner_liveness` health check.
 ///
 /// A multi-shard worker spawns one checker per assigned shard, all registered
 /// under the same `timeout` scanner label. The shard passed here lets the
@@ -69,7 +65,7 @@ pub fn spawn_timeout_checker(
 ///
 /// This loop does not take part in election and does not jitter. Every
 /// caller runs every pass on a fixed cadence. For election, use
-/// [`spawn_coordinated_timeout_checker_for_shard`] (issue #1795).
+/// [`spawn_coordinated_timeout_checker_for_shard`].
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_timeout_checker_for_shard(
@@ -107,7 +103,7 @@ pub fn spawn_timeout_checker_for_shard(
     )
 }
 
-/// [`spawn_timeout_checker_for_shard`] with scanner election (issue #1795).
+/// [`spawn_timeout_checker_for_shard`] with scanner election.
 ///
 /// With a holder in `coordination`, replicas that share a database elect
 /// one checker for `shard`. Only that checker runs the pass. The others
@@ -161,7 +157,7 @@ pub fn spawn_coordinated_timeout_checker_for_shard(
     )
 }
 
-/// Records a checker tick that got no connection (issue #1795).
+/// Records a checker tick that got no connection.
 ///
 /// The tick ran no pass, so the next pass starts a new sweep. The lease can
 /// move during the gap, so the run of failed leader passes ends too.
@@ -192,7 +188,7 @@ pub(super) fn checker_interval(interval: Duration, leased: bool) -> Duration {
 /// a health-check label only. The worker passes both, because it builds
 /// `pool` from `sharded_pool.pool_for(shard)` itself.
 ///
-/// `coordination` decides which replica runs the pass (issue #1795). With a
+/// `coordination` decides which replica runs the pass. With a
 /// holder, each tick takes or renews the `timeout` lease for this shard. Only
 /// the holder runs the pass. A standby still refreshes the active codec key,
 /// because `codec_rotation::FleetWriteFence` counts on every live process
@@ -253,7 +249,7 @@ pub fn spawn_timeout_checker_on_shard_pool(
         .map(|holder| ScannerLease::new(lease_shard, lease_key, holder, lease_ttl));
     let task_batch_size = i64::from(task_batch_size.max(1));
 
-    // Issue #797: declare this loop and its sub-passes before the first
+    // Declare this loop and its sub-passes before the first
     // iteration. The `scanner_liveness` health check then expects them in this
     // process and grants them their boot grace window.
     //
@@ -281,11 +277,10 @@ pub fn spawn_timeout_checker_on_shard_pool(
         )
     })
     .collect();
-    // Issue #1815: the `shard` labels of this loop's pool waits and scans.
     let metric_shards = scan_metric_shards(pool_shard, shard, &shard_assignments);
     // The tick series and the pass series carry the same shard label.
     let shard_label = owners[0].shard_label();
-    // Keep the worker dispatch binding for hints (issue #1431).
+    // Keep the worker dispatch binding for hints.
     crate::dispatch::spawn_bound(async move {
         let mut cursor = TimeoutScanCursor::default();
         let mut last_role: Option<ScannerRole> = None;
@@ -293,9 +288,9 @@ pub fn spawn_timeout_checker_on_shard_pool(
         let mut ran_last_tick = true;
         let mut abdicated_until: Option<tokio::time::Instant> = None;
         loop {
-            // Issue #1795: a random sleep in `[1 - jitter, 1 + jitter]` of
-            // the interval. The mean is the interval, so enforcement latency
-            // does not change. Replica ticks stop lining up.
+            // A random sleep in `[1 - jitter, 1 + jitter]` of the interval. The
+            // mean is the interval, so enforcement latency is unchanged, and
+            // replica ticks do not line up.
             let sleep = crate::scanner_lease::jittered_interval(interval, jitter, rand::random());
             tokio::select! {
                 () = cancel.cancelled() => {
@@ -304,7 +299,7 @@ pub fn spawn_timeout_checker_on_shard_pool(
                 }
                 () = tokio::time::sleep(sleep) => {}
             }
-            // Issue #1823: a held shard skips the tick before it takes a connection.
+            // A held shard skips the tick before it takes a connection.
             // It can be an unreachable standby, so a checkout could wait on it.
             if crate::replication::shard_writes_held(pool_shard) {
                 skip_tick(&mut ran_last_tick, &mut leader_failures);
@@ -326,7 +321,7 @@ pub fn spawn_timeout_checker_on_shard_pool(
             // heartbeats. It is better than blocking the whole scanner on
             // one contested pool.
             //
-            // Also selected against `cancel` (issue #1426): the `interval`
+            // Also selected against `cancel`: the `interval`
             // bound above only limits a merely-slow acquisition. Without this
             // select, a shutdown request during that wait would still queue
             // behind the full `interval` before this loop noticed it.
@@ -338,7 +333,7 @@ pub fn spawn_timeout_checker_on_shard_pool(
                 }
                 result = tokio::time::timeout(interval, pool.get()) => result,
             };
-            // Issue #1815: a wait that ends in an error or a timeout counts too.
+            // A wait that ends in an error or a timeout counts too.
             // A single-pool checker has no `pool_shard`, so it records under each
             // assigned shard. That matches the claim path and the pool gauges.
             // The scan sample of the pass uses the same labels.
@@ -397,13 +392,13 @@ pub fn spawn_timeout_checker_on_shard_pool(
                     }
                     ran_last_tick = role.runs_pass();
                     if role.runs_pass() {
-                        // Issue #1823: the pass runs under the tick's fence
+                        // The pass runs under the tick's fence
                         // barrier. A lost barrier stops it before its next
                         // write.
                         let failed = match crate::replication::run_fenced_pass(
                             &fence,
                             Box::pin(async {
-                                // Issue #1823: the older connection joins the pass.
+                                // The older connection joins the pass.
                                 // A lost guard then ends its backend.
                                 let _member =
                                     crate::replication::join_fenced_pass(&pool, &mut conn).await;
@@ -443,9 +438,9 @@ pub fn spawn_timeout_checker_on_shard_pool(
                             }
                         };
                         // A pass can fail on one replica alone, for example on
-                        // a codec only that replica lacks. Before #1795,
-                        // another replica's pass did the work. So a leader
-                        // that keeps failing gives up the lease.
+                        // a codec only that replica lacks. Another replica can
+                        // then do the work. So a leader that keeps failing
+                        // gives up the lease.
                         if leader_failures.record(role, failed)
                             && let Some(lease) = &lease
                         {
@@ -506,7 +501,7 @@ pub fn spawn_timeout_checker_on_shard_pool(
                 }
             }
 
-            // Issue #797: unconditional end-of-iteration liveness tick. A
+            // Unconditional end-of-iteration liveness tick. A
             // no-work pass, an enforcement error, and a failed connection
             // checkout all prove that the loop is alive. Only a
             // panicked, deadlocked, or permanently hung loop stops ticking.
@@ -520,14 +515,14 @@ pub fn spawn_timeout_checker_on_shard_pool(
             }
         }
 
-        // Issue #1795: a graceful stop expires the lease at once, so a
+        // A graceful stop expires the lease at once, so a
         // standby leads on its next tick instead of after the TTL. Best
         // effort: a failure here only delays the handover to the TTL.
         //
         // The bound is fixed, not the scan interval. Worker shutdown awaits
         // each checker in turn, so a long interval would add up per shard.
         //
-        // Issue #1823: the tick's fence is gone by now, so the release takes a
+        // The tick's fence is gone by now, so the release takes a
         // fresh one. A held or fenced shard skips it, and the lease expires
         // after its TTL. A stale release could expire a lease that the
         // promoted region holds under the same worker id.
@@ -556,7 +551,7 @@ pub fn spawn_timeout_checker_on_shard_pool(
             }
         }
 
-        // Issue #797: a *graceful* stop retires this loop from the expected
+        // A *graceful* stop retires this loop from the expected
         // scanner set. A worker drained while the API stays up then leaves no
         // phantom scanners that age into `Wedged`. This sits after the loop,
         // not in a guard, on purpose. A panic unwinds past this point, so a
