@@ -110,7 +110,10 @@ fn read_queue_source() -> String {
         }
     }
     let mut files = Vec::new();
-    collect(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/queue"), &mut files);
+    collect(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/queue"),
+        &mut files,
+    );
     files.sort();
     files
         .iter()
