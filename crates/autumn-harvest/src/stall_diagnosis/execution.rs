@@ -4,9 +4,9 @@ use super::activity::{activity_precedence_for_facts, classify_pending_activity};
 use super::blocked_on::BlockedOn;
 use super::facts::DiagnosisInputs;
 use super::health::ExecutionHealth;
-use super::is_the_missed_timer_wake;
 use super::workflow_task::{
-    classify_workflow_task, workflow_task_hard_impediment, workflow_wake_was_missed,
+    classify_workflow_task, is_the_missed_timer_wake, workflow_task_hard_impediment,
+    workflow_wake_was_missed,
 };
 use jiff::Timestamp;
 

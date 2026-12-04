@@ -125,7 +125,6 @@ pub use facts::{
 };
 pub use health::ExecutionHealth;
 pub use summary::summarize;
-use workflow_task::is_the_missed_timer_wake;
 pub use workflow_task::{
     classify_workflow_task, workflow_task_hard_impediment, workflow_wake_was_missed,
 };

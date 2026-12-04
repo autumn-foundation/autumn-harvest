@@ -193,7 +193,7 @@ pub struct WorkflowTaskFacts {
     /// (`queue::release_task_for_capability_miss_query`). Each can move
     /// `scheduled_at` an unbounded distance from `fires_at` without
     /// changing WHY the row is due. This field is how
-    /// [`is_the_missed_timer_wake`](super::is_the_missed_timer_wake) tells that drift apart from a
+    /// [`is_the_missed_timer_wake`](super::workflow_task::is_the_missed_timer_wake) tells that drift apart from a
     /// coincidence.
     ///
     /// Cleared to `None` by every path that hands the row to a genuinely
