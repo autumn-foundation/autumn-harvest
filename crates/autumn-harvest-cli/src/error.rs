@@ -5,6 +5,10 @@ use thiserror::Error;
 /// CLI failure modes.
 #[derive(Debug, Error)]
 pub enum CliError {
+    /// The TLS key exchange policy variable holds an unknown value (issue #2866).
+    #[error("invalid {env}: {0}", env = autumn_harvest::pq_tls::POLICY_ENV)]
+    TlsPolicy(#[from] autumn_harvest::pq_tls::UnknownKxPolicy),
+
     /// A supplied JSON string could not be parsed.
     #[error("invalid JSON for {label}: {source}")]
     InvalidJson {

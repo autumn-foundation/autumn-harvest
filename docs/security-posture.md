@@ -816,12 +816,20 @@ value or key stops the boot.
 
 - `prefer-hybrid` offers `X25519MLKEM768` first and accepts a classical
   group. No existing server breaks.
-- `require-pq` refuses each classical group. A handshake with a server
-  without ML-KEM fails with an error that names `require-pq`. TLS 1.2 has no
-  post-quantum group, so `require-pq` also refuses a TLS 1.2-only server.
+- `require-pq` offers only post-quantum groups. A handshake with a server
+  without ML-KEM fails. The server usually ends it, so the error can come
+  from the server and not name `require-pq`. The client also refuses a
+  classical group that a server picks.
+- TLS 1.2 has no post-quantum group, so `require-pq` refuses a TLS 1.2-only
+  server. It also refuses a resumed TLS 1.2 session, whose keys come from an
+  earlier classical exchange. A group that the client cached from a
+  classical server does not block the hybrid group later.
 
-The policy covers every client in the list above. An embedder that runs no
-`HarvestPlugin` calls `autumn_harvest::pq_tls::set_policy`. The call changes
+The policy covers every client in the list above. The `harvest` CLI reads
+`AUTUMN_HARVEST_TLS__KEY_EXCHANGE` itself, and an unknown value stops it.
+An embedder that runs no `HarvestPlugin` calls
+`autumn_harvest::pq_tls::set_policy`, or reads the same variable with
+`autumn_harvest::pq_tls::policy_from_env`. The call changes
 each later handshake of the process with no restart. A connection that is
 already open keeps its keys.
 

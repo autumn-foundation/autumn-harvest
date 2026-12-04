@@ -25,18 +25,17 @@ pub mod policy;
 
 use std::sync::{Arc, LazyLock};
 
-use rustls::NamedGroup;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
+use rustls::{CipherSuiteCommon, NamedGroup, SupportedCipherSuite, Tls12CipherSuite};
 
-use policy::{Gated, PolicyCell};
+use policy::{Gated, GatedTls12Aead, PolicyCell};
 pub use policy::{KxPolicy, KxStats, UnknownKxPolicy};
 
 /// The policy and the counters of the process.
 static PROCESS_POLICY: PolicyCell = PolicyCell::new();
 
-/// [`KX_GROUPS`] behind the gate of [`PROCESS_POLICY`].
-static PROCESS_GROUPS: LazyLock<Vec<&'static dyn SupportedKxGroup>> =
-    LazyLock::new(|| gated_groups(&PROCESS_POLICY));
+/// The provider parts behind the gate of [`PROCESS_POLICY`].
+static PROCESS_PARTS: LazyLock<GatedParts> = LazyLock::new(|| GatedParts::new(&PROCESS_POLICY));
 
 /// Set the key exchange policy of the process.
 ///
@@ -51,6 +50,26 @@ pub fn set_policy(policy: KxPolicy) {
     }
 }
 
+/// The environment variable that sets the key exchange policy.
+///
+/// The plugin config reads it as `[harvest.tls] key_exchange`. A binary
+/// without that config reads it through [`policy_from_env`].
+pub const POLICY_ENV: &str = "AUTUMN_HARVEST_TLS__KEY_EXCHANGE";
+
+/// The key exchange policy that [`POLICY_ENV`] sets, if it is set.
+///
+/// # Errors
+///
+/// Returns [`UnknownKxPolicy`] when the variable holds an unknown value.
+/// A caller must fail at start then, and never fall back to the default.
+pub fn policy_from_env() -> Result<Option<KxPolicy>, UnknownKxPolicy> {
+    parse_policy_env(std::env::var(POLICY_ENV).ok().as_deref())
+}
+
+fn parse_policy_env(value: Option<&str>) -> Result<Option<KxPolicy>, UnknownKxPolicy> {
+    value.map(str::parse).transpose()
+}
+
 /// The key exchange policy of the process.
 #[must_use]
 pub fn policy() -> KxPolicy {
@@ -63,22 +82,66 @@ pub fn kx_stats() -> KxStats {
     PROCESS_POLICY.stats()
 }
 
-/// [`KX_GROUPS`], each behind a gate that reads `cell`.
-fn gated_groups(cell: &'static PolicyCell) -> Vec<&'static dyn SupportedKxGroup> {
-    KX_GROUPS
-        .iter()
-        .map(|&inner| -> &'static dyn SupportedKxGroup {
-            Box::leak(Box::new(Gated { inner, cell }))
-        })
-        .collect()
+/// The key exchange groups and the cipher suites behind the gate of one cell.
+struct GatedParts {
+    kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    cipher_suites: Vec<SupportedCipherSuite>,
 }
 
-/// The provider for `groups`.
-fn provider_with(groups: &[&'static dyn SupportedKxGroup]) -> CryptoProvider {
-    CryptoProvider {
-        kx_groups: groups.to_vec(),
-        ..aws_lc_rs::default_provider()
+impl GatedParts {
+    /// [`KX_GROUPS`] and the `aws-lc-rs` cipher suites, each gated by `cell`.
+    ///
+    /// Each gate lives for the whole process. The process builds one set,
+    /// and each test builds one.
+    fn new(cell: &'static PolicyCell) -> Self {
+        let kx_groups = KX_GROUPS
+            .iter()
+            .map(|&inner| -> &'static dyn SupportedKxGroup {
+                Box::leak(Box::new(Gated { inner, cell }))
+            })
+            .collect();
+        let cipher_suites = aws_lc_rs::default_provider()
+            .cipher_suites
+            .into_iter()
+            .map(|suite| match suite {
+                SupportedCipherSuite::Tls12(inner) => {
+                    let aead_alg = Box::leak(Box::new(GatedTls12Aead {
+                        inner: inner.aead_alg,
+                        cell,
+                    }));
+                    let gated: &'static Tls12CipherSuite = Box::leak(Box::new(Tls12CipherSuite {
+                        common: CipherSuiteCommon {
+                            suite: inner.common.suite,
+                            hash_provider: inner.common.hash_provider,
+                            confidentiality_limit: inner.common.confidentiality_limit,
+                        },
+                        aead_alg,
+                        ..*inner
+                    }));
+                    SupportedCipherSuite::Tls12(gated)
+                }
+                tls13 @ SupportedCipherSuite::Tls13(_) => tls13,
+            })
+            .collect();
+        Self {
+            kx_groups,
+            cipher_suites,
+        }
     }
+
+    fn provider(&self) -> CryptoProvider {
+        CryptoProvider {
+            kx_groups: self.kx_groups.clone(),
+            cipher_suites: self.cipher_suites.clone(),
+            ..aws_lc_rs::default_provider()
+        }
+    }
+}
+
+/// The Harvest provider behind the gates of `cell`.
+#[cfg(test)]
+fn gated_provider(cell: &'static PolicyCell) -> CryptoProvider {
+    GatedParts::new(cell).provider()
 }
 
 /// The key exchange groups, most preferred first.
@@ -114,7 +177,7 @@ pub const POST_QUANTUM_GROUPS: &[NamedGroup] = &[
 /// exchange groups. Each group reads the process policy of [`set_policy`].
 #[must_use]
 pub fn crypto_provider() -> CryptoProvider {
-    provider_with(&PROCESS_GROUPS)
+    PROCESS_PARTS.provider()
 }
 
 /// [`crypto_provider`] in an `Arc`, for `ClientConfig::builder_with_provider`.
@@ -167,45 +230,136 @@ pub fn install_default() -> bool {
 mod tests {
     use std::sync::Arc;
 
+    use rustls::crypto::cipher::{AeadKey, InboundOpaqueMessage};
     use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
-    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-    use rustls::{ClientConnection, NamedGroup, RootCertStore, ServerConnection};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use rustls::{
+        ClientConnection, ContentType, NamedGroup, ProtocolVersion, RootCertStore,
+        ServerConnection, SupportedCipherSuite,
+    };
 
     use super::policy::PolicyCell;
-    use super::{KX_GROUPS, KxPolicy, KxStats, crypto_provider, prefers_post_quantum};
+    use super::{
+        GatedParts, KX_GROUPS, KxPolicy, KxStats, crypto_provider, parse_policy_env,
+        prefers_post_quantum,
+    };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// A server that offers only `groups`, and a client config that trusts it.
-    fn server_and_client(
-        client_provider: Arc<CryptoProvider>,
+    type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
+
+    /// A server config that offers only `groups` and `versions`, and a client
+    /// config on `client_provider` that trusts it.
+    struct Pair {
+        server: Arc<rustls::ServerConfig>,
+        client: Arc<rustls::ClientConfig>,
+        cert: CertificateDer<'static>,
+        key: Vec<u8>,
+    }
+
+    /// A server config on `cert` and `key` that offers only `groups` and
+    /// `versions`.
+    fn server_config(
+        cert: &CertificateDer<'static>,
+        key: &[u8],
         groups: &[&'static dyn SupportedKxGroup],
         versions: &[&'static rustls::SupportedProtocolVersion],
-    ) -> Result<(ServerConnection, rustls::ClientConfig), Box<dyn std::error::Error>> {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
-        let der = cert.cert.der().clone();
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-        let server_provider = CryptoProvider {
+    ) -> Fallible<Arc<rustls::ServerConfig>> {
+        let provider = CryptoProvider {
             kx_groups: groups.to_vec(),
             ..aws_lc_rs::default_provider()
         };
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(server_provider))
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.to_vec()));
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(versions)?
             .with_no_client_auth()
-            .with_single_cert(vec![der.clone()], key)?;
-        let mut roots = RootCertStore::empty();
-        roots.add(der)?;
-        let client = rustls::ClientConfig::builder_with_provider(client_provider)
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        Ok((ServerConnection::new(Arc::new(server))?, client))
+            .with_single_cert(vec![cert.clone()], key)?;
+        Ok(Arc::new(config))
+    }
+
+    impl Pair {
+        fn new(
+            client_provider: Arc<CryptoProvider>,
+            groups: &[&'static dyn SupportedKxGroup],
+            versions: &[&'static rustls::SupportedProtocolVersion],
+        ) -> Fallible<Self> {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+            let der = cert.cert.der().clone();
+            let key = cert.signing_key.serialize_der();
+            let server = server_config(&der, &key, groups, versions)?;
+            let mut roots = RootCertStore::empty();
+            roots.add(der.clone())?;
+            let client = rustls::ClientConfig::builder_with_provider(client_provider)
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Ok(Self {
+                server,
+                client: Arc::new(client),
+                cert: der,
+                key,
+            })
+        }
+
+        /// The same client config and certificate against a server that
+        /// offers only `groups` and `versions`.
+        fn with_server(
+            &self,
+            groups: &[&'static dyn SupportedKxGroup],
+            versions: &[&'static rustls::SupportedProtocolVersion],
+        ) -> Fallible<Self> {
+            Ok(Self {
+                server: server_config(&self.cert, &self.key, groups, versions)?,
+                client: Arc::clone(&self.client),
+                cert: self.cert.clone(),
+                key: self.key.clone(),
+            })
+        }
+
+        /// Run one handshake in memory and return the negotiated group.
+        ///
+        /// A resumed TLS 1.2 session negotiates no group, so it gives `None`.
+        fn handshake(&self) -> Fallible<Option<NamedGroup>> {
+            let mut server = ServerConnection::new(Arc::clone(&self.server))?;
+            let mut client = ClientConnection::new(
+                Arc::clone(&self.client),
+                ServerName::try_from("localhost")?,
+            )?;
+            let mut buf = Vec::new();
+            for _ in 0..16 {
+                if !client.is_handshaking() && !server.is_handshaking() && !client.wants_write() {
+                    break;
+                }
+                buf.clear();
+                while client.wants_write() {
+                    client.write_tls(&mut buf)?;
+                }
+                let mut read = buf.as_slice();
+                while !read.is_empty() {
+                    server.read_tls(&mut read)?;
+                }
+                server.process_new_packets()?;
+                buf.clear();
+                while server.wants_write() {
+                    server.write_tls(&mut buf)?;
+                }
+                let mut read = buf.as_slice();
+                while !read.is_empty() {
+                    client.read_tls(&mut read)?;
+                }
+                client.process_new_packets()?;
+            }
+            if client.is_handshaking() {
+                return Err("the handshake did not finish".into());
+            }
+            Ok(client
+                .negotiated_key_exchange_group()
+                .map(rustls::crypto::SupportedKxGroup::name))
+        }
     }
 
     /// Run a handshake with the process provider.
-    fn negotiate(
-        groups: &[&'static dyn SupportedKxGroup],
-    ) -> Result<NamedGroup, Box<dyn std::error::Error>> {
+    fn negotiate(groups: &[&'static dyn SupportedKxGroup]) -> Fallible<NamedGroup> {
         negotiate_with(
             super::shared_crypto_provider(),
             groups,
@@ -213,43 +367,15 @@ mod tests {
         )
     }
 
-    /// Run a handshake in memory and return the group the client negotiated.
+    /// Run a fresh handshake and return the group the client negotiated.
     fn negotiate_with(
         client_provider: Arc<CryptoProvider>,
         groups: &[&'static dyn SupportedKxGroup],
         versions: &[&'static rustls::SupportedProtocolVersion],
-    ) -> Result<NamedGroup, Box<dyn std::error::Error>> {
-        let (mut server, client_config) = server_and_client(client_provider, groups, versions)?;
-        let mut client =
-            ClientConnection::new(Arc::new(client_config), ServerName::try_from("localhost")?)?;
-        let mut buf = Vec::new();
-        for _ in 0..16 {
-            if !client.is_handshaking() && !server.is_handshaking() {
-                break;
-            }
-            buf.clear();
-            while client.wants_write() {
-                client.write_tls(&mut buf)?;
-            }
-            let mut read = buf.as_slice();
-            while !read.is_empty() {
-                server.read_tls(&mut read)?;
-            }
-            server.process_new_packets()?;
-            buf.clear();
-            while server.wants_write() {
-                server.write_tls(&mut buf)?;
-            }
-            let mut read = buf.as_slice();
-            while !read.is_empty() {
-                client.read_tls(&mut read)?;
-            }
-            client.process_new_packets()?;
-        }
-        let group = client
-            .negotiated_key_exchange_group()
-            .ok_or("the handshake did not finish")?;
-        Ok(group.name())
+    ) -> Fallible<NamedGroup> {
+        Pair::new(client_provider, groups, versions)?
+            .handshake()?
+            .ok_or_else(|| "the handshake negotiated no group".into())
     }
 
     #[test]
@@ -343,26 +469,26 @@ mod tests {
 
     /// The Harvest client provider behind the gate of `cell`.
     fn provider_for(cell: &'static PolicyCell) -> Arc<CryptoProvider> {
-        Arc::new(super::provider_with(&super::gated_groups(cell)))
+        Arc::new(super::gated_provider(cell))
     }
 
-    fn refusal(result: Result<NamedGroup, Box<dyn std::error::Error>>) -> String {
-        match result {
-            Ok(group) => format!("negotiated {group:?}"),
-            Err(error) => error.to_string(),
-        }
+    /// Assert that `result` is a failed handshake.
+    ///
+    /// Under `RequirePq` the client offers no classical group. So a
+    /// classical-only server ends the handshake itself, and the error text
+    /// comes from that server.
+    fn assert_refused<T: std::fmt::Debug>(result: &Fallible<T>) {
+        assert!(result.is_err(), "the handshake must fail, got {result:?}");
     }
 
     #[test]
     fn require_pq_refuses_a_classical_only_server() {
         let cell = cell(KxPolicy::RequirePq);
-        let outcome = refusal(negotiate_with(
+        assert_refused(&negotiate_with(
             provider_for(cell),
             &[aws_lc_rs::kx_group::SECP384R1],
             rustls::ALL_VERSIONS,
         ));
-        assert!(outcome.contains("require-pq"), "{outcome}");
-        assert_eq!(cell.stats().refused, 1);
         assert_eq!(cell.stats().classical, 0);
     }
 
@@ -371,24 +497,99 @@ mod tests {
     #[test]
     fn require_pq_refuses_an_x25519_only_server() {
         let cell = cell(KxPolicy::RequirePq);
-        let outcome = refusal(negotiate_with(
+        assert_refused(&negotiate_with(
             provider_for(cell),
             &[aws_lc_rs::kx_group::X25519],
             rustls::ALL_VERSIONS,
         ));
-        assert!(outcome.contains("require-pq"), "{outcome}");
         assert_eq!(cell.stats().classical, 0);
     }
 
     #[test]
     fn require_pq_refuses_a_tls12_only_server() {
         let cell = cell(KxPolicy::RequirePq);
-        let outcome = refusal(negotiate_with(
+        assert_refused(&negotiate_with(
             provider_for(cell),
             KX_GROUPS,
             &[&rustls::version::TLS12],
         ));
-        assert!(outcome.contains("require-pq"), "{outcome}");
+        assert_eq!(cell.stats().classical, 0);
+    }
+
+    /// A rustls client starts with the group of its last handshake to a
+    /// server. After a move to `RequirePq`, a cached classical group must not
+    /// fail the handshake with a server that now offers the hybrid group.
+    #[test]
+    fn a_cached_classical_group_does_not_block_the_hybrid_group() -> TestResult {
+        let cell = cell(KxPolicy::PreferHybrid);
+        let classical = Pair::new(
+            provider_for(cell),
+            &[aws_lc_rs::kx_group::SECP256R1],
+            rustls::ALL_VERSIONS,
+        )?;
+        assert_eq!(classical.handshake()?, Some(NamedGroup::secp256r1));
+        cell.set_policy(KxPolicy::RequirePq);
+        let hybrid = classical.with_server(KX_GROUPS, rustls::ALL_VERSIONS)?;
+        let group = hybrid.handshake()?;
+        assert_eq!(group, Some(NamedGroup::X25519MLKEM768));
+        Ok(())
+    }
+
+    /// A TLS 1.2 session resumes from its cached master secret, which came
+    /// from a classical exchange. `RequirePq` must refuse that resumption.
+    ///
+    /// The client offers no TLS 1.2 group under `RequirePq`. So a rustls
+    /// server ends the handshake before it resumes. The record gate below
+    /// covers a server that resumes all the same.
+    #[test]
+    fn require_pq_refuses_a_resumed_tls12_session() -> TestResult {
+        let cell = cell(KxPolicy::PreferHybrid);
+        let pair = Pair::new(provider_for(cell), KX_GROUPS, &[&rustls::version::TLS12])?;
+        assert_eq!(pair.handshake()?, Some(NamedGroup::X25519));
+        // The second handshake resumes, so it negotiates no new group.
+        assert_eq!(pair.handshake()?, None);
+        cell.set_policy(KxPolicy::RequirePq);
+        assert!(
+            pair.handshake().is_err(),
+            "a resumed TLS 1.2 session must fail"
+        );
+        assert_eq!(cell.stats().classical, 1);
+        Ok(())
+    }
+
+    /// A TLS 1.2 record layer refuses each record under `RequirePq`.
+    ///
+    /// A resumed TLS 1.2 session runs no key exchange. This gate is the
+    /// last one that sees it.
+    #[test]
+    fn require_pq_refuses_tls12_records() -> TestResult {
+        let cell = cell(KxPolicy::RequirePq);
+        let parts = GatedParts::new(cell);
+        let suite = parts
+            .cipher_suites
+            .iter()
+            .find_map(|suite| match suite {
+                SupportedCipherSuite::Tls12(suite) => Some(*suite),
+                SupportedCipherSuite::Tls13(_) => None,
+            })
+            .ok_or("the provider has no TLS 1.2 suite")?;
+        let mut decrypter = suite.aead_alg.decrypter(AeadKey::from([0; 32]), &[0; 4]);
+        let mut payload = vec![0; 64];
+        let record = InboundOpaqueMessage::new(
+            ContentType::ApplicationData,
+            ProtocolVersion::TLSv1_2,
+            &mut payload,
+        );
+        let Err(error) = decrypter.decrypt(record, 0) else {
+            return Err("a TLS 1.2 record must fail under require-pq".into());
+        };
+        assert!(error.to_string().contains("require-pq"), "{error}");
+        let keys = suite
+            .aead_alg
+            .extract_keys(AeadKey::from([0; 32]), &[0; 4], &[0; 8]);
+        assert!(keys.is_err());
+        assert_eq!(cell.stats().refused, 1);
+        Ok(())
     }
 
     #[test]
@@ -436,12 +637,11 @@ mod tests {
         let classical = [aws_lc_rs::kx_group::SECP256R1];
         negotiate_with(Arc::clone(&provider), &classical, rustls::ALL_VERSIONS)?;
         cell.set_policy(KxPolicy::RequirePq);
-        let outcome = refusal(negotiate_with(
+        assert_refused(&negotiate_with(
             Arc::clone(&provider),
             &classical,
             rustls::ALL_VERSIONS,
         ));
-        assert!(outcome.contains("require-pq"), "{outcome}");
         cell.set_policy(KxPolicy::PreferHybrid);
         negotiate_with(provider, &classical, rustls::ALL_VERSIONS)?;
         Ok(())
@@ -455,5 +655,15 @@ mod tests {
         assert_eq!("Require-PQ".parse::<KxPolicy>(), Ok(KxPolicy::RequirePq));
         assert!("require_pq".parse::<KxPolicy>().is_err());
         assert_eq!(KxPolicy::default(), KxPolicy::PreferHybrid);
+    }
+
+    #[test]
+    fn the_policy_env_value_is_optional_but_never_ignored() {
+        assert_eq!(parse_policy_env(None), Ok(None));
+        assert_eq!(
+            parse_policy_env(Some("require-pq")),
+            Ok(Some(KxPolicy::RequirePq))
+        );
+        assert!(parse_policy_env(Some("required")).is_err());
     }
 }

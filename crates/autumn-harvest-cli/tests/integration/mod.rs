@@ -14,3 +14,4 @@ mod new_cli;
 mod partition_cli;
 mod request_mapping;
 mod schema_check_cli;
+mod tls_policy_cli;

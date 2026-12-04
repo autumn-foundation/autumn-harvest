@@ -14,10 +14,21 @@
 //! policy at the start of each key exchange. [`super::set_policy`] then
 //! changes every later handshake of the process, with no restart.
 //!
-//! The gate also closes a shortcut. A rustls client sends the X25519 part of
-//! its hybrid share as a second share. A classical-only server can accept
-//! that share with no `HelloRetryRequest`. Under `RequirePq`, the gate
-//! withdraws that second share and refuses to complete it.
+//! The gate also closes three shortcuts under `RequirePq`:
+//!
+//! - A rustls client sends the X25519 part of its hybrid share as a second
+//!   share. A classical-only server can accept that share with no
+//!   `HelloRetryRequest`. The gate withdraws that second share and refuses
+//!   to complete it.
+//! - A rustls client keeps the group that a server chose last time, and
+//!   starts with that group next time. A classical group is not usable under
+//!   `RequirePq`, so the client starts with the hybrid group instead. A
+//!   classical-only server then finds no common group and ends the handshake.
+//! - A TLS 1.2 session resumes from its cached master secret, with no new key
+//!   exchange. TLS 1.2 has no post-quantum group, so each cached TLS 1.2
+//!   session came from a classical exchange. The TLS 1.2 cipher suites are
+//!   gated too. Under `RequirePq` they refuse to protect a record. So a
+//!   resumed TLS 1.2 session fails before it carries data.
 //!
 //! # Counters
 //!
@@ -29,9 +40,14 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
+use rustls::crypto::cipher::{
+    AeadKey, InboundOpaqueMessage, InboundPlainMessage, KeyBlockShape, MessageDecrypter,
+    MessageEncrypter, OutboundOpaqueMessage, OutboundPlainMessage, Tls12AeadAlgorithm,
+    UnsupportedOperationError,
+};
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SharedSecret, SupportedKxGroup};
 use rustls::ffdhe_groups::FfdheGroup;
-use rustls::{Error, NamedGroup, ProtocolVersion};
+use rustls::{ConnectionTrafficSecrets, Error, NamedGroup, ProtocolVersion};
 
 use super::POST_QUANTUM_GROUPS;
 
@@ -157,6 +173,25 @@ impl PolicyCell {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Whether `RequirePq` refuses `group`.
+    fn refuses(&self, group: NamedGroup) -> bool {
+        self.policy() == KxPolicy::RequirePq && !is_post_quantum(group)
+    }
+
+    /// Refuse a TLS 1.2 record under `RequirePq`.
+    fn refuse_tls12(&self) -> Error {
+        self.refused.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            "TLS key exchange policy require-pq refused a TLS 1.2 session, which has no \
+             post-quantum key exchange (issue #2866)"
+        );
+        Error::General(
+            "TLS key exchange policy require-pq refuses TLS 1.2, which has no post-quantum \
+             key exchange (issue #2866)"
+                .to_owned(),
+        )
+    }
+
     /// Refuse a classical `group` under `RequirePq`.
     fn refuse(&self, group: NamedGroup) -> Error {
         self.refused.fetch_add(1, Ordering::Relaxed);
@@ -185,7 +220,7 @@ impl SupportedKxGroup for Gated {
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         let name = self.inner.name();
         let policy = self.cell.policy();
-        if policy == KxPolicy::RequirePq && !is_post_quantum(name) {
+        if self.cell.refuses(name) {
             return Err(self.cell.refuse(name));
         }
         Ok(Box::new(ActiveGated {
@@ -197,7 +232,7 @@ impl SupportedKxGroup for Gated {
 
     fn start_and_complete(&self, peer_share: &[u8]) -> Result<CompletedKeyExchange, Error> {
         let name = self.inner.name();
-        if self.cell.policy() == KxPolicy::RequirePq && !is_post_quantum(name) {
+        if self.cell.refuses(name) {
             return Err(self.cell.refuse(name));
         }
         let completed = self.inner.start_and_complete(peer_share)?;
@@ -217,8 +252,92 @@ impl SupportedKxGroup for Gated {
         self.inner.fips()
     }
 
+    /// A refused group is not usable. So a client does not offer it, and does
+    /// not start with it when a cached hint names it.
     fn usable_for_version(&self, version: ProtocolVersion) -> bool {
-        self.inner.usable_for_version(version)
+        !self.cell.refuses(self.inner.name()) && self.inner.usable_for_version(version)
+    }
+}
+
+/// A TLS 1.2 AEAD behind the policy gate.
+///
+/// TLS 1.2 has no post-quantum key exchange. Under `RequirePq`, each
+/// encrypter and decrypter that this builds refuses every record. A full
+/// TLS 1.2 handshake already fails at its key exchange. This also stops a
+/// resumed session, which makes no key exchange.
+pub(crate) struct GatedTls12Aead {
+    pub(crate) inner: &'static dyn Tls12AeadAlgorithm,
+    pub(crate) cell: &'static PolicyCell,
+}
+
+impl GatedTls12Aead {
+    fn refuses(&self) -> bool {
+        self.cell.policy() == KxPolicy::RequirePq
+    }
+}
+
+impl Tls12AeadAlgorithm for GatedTls12Aead {
+    fn encrypter(&self, key: AeadKey, iv: &[u8], extra: &[u8]) -> Box<dyn MessageEncrypter> {
+        if self.refuses() {
+            return Box::new(Refusing { cell: self.cell });
+        }
+        self.inner.encrypter(key, iv, extra)
+    }
+
+    fn decrypter(&self, key: AeadKey, iv: &[u8]) -> Box<dyn MessageDecrypter> {
+        if self.refuses() {
+            return Box::new(Refusing { cell: self.cell });
+        }
+        self.inner.decrypter(key, iv)
+    }
+
+    fn key_block_shape(&self) -> KeyBlockShape {
+        self.inner.key_block_shape()
+    }
+
+    fn extract_keys(
+        &self,
+        key: AeadKey,
+        iv: &[u8],
+        explicit: &[u8],
+    ) -> Result<ConnectionTrafficSecrets, UnsupportedOperationError> {
+        if self.refuses() {
+            return Err(UnsupportedOperationError);
+        }
+        self.inner.extract_keys(key, iv, explicit)
+    }
+
+    fn fips(&self) -> bool {
+        self.inner.fips()
+    }
+}
+
+/// A TLS 1.2 record layer that refuses every record.
+struct Refusing {
+    cell: &'static PolicyCell,
+}
+
+impl MessageEncrypter for Refusing {
+    fn encrypt(
+        &mut self,
+        _msg: OutboundPlainMessage<'_>,
+        _seq: u64,
+    ) -> Result<OutboundOpaqueMessage, Error> {
+        Err(self.cell.refuse_tls12())
+    }
+
+    fn encrypted_payload_len(&self, payload_len: usize) -> usize {
+        payload_len
+    }
+}
+
+impl MessageDecrypter for Refusing {
+    fn decrypt<'a>(
+        &mut self,
+        _msg: InboundOpaqueMessage<'a>,
+        _seq: u64,
+    ) -> Result<InboundPlainMessage<'a>, Error> {
+        Err(self.cell.refuse_tls12())
     }
 }
 
