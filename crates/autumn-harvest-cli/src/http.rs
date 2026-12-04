@@ -324,9 +324,8 @@ pub async fn run_worker_drain_wait(
 /// Return a client builder with a process crypto provider in place.
 ///
 /// Reqwest 0.13 builds with `rustls-no-provider` and panics when no provider is
-/// installed. This keeps `aws-lc-rs` out of the CLI build.
+/// installed. This installs the post-quantum provider (issue #2865).
 fn http_client_builder() -> reqwest::ClientBuilder {
-    // An `Err` means that a provider is already installed, which is sufficient.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    autumn_harvest::pq_tls::install_default();
     reqwest::Client::builder()
 }

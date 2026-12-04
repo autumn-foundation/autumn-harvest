@@ -1,0 +1,264 @@
+//! The start transaction and the start matrix.
+
+use autumn_harvest::{
+    ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowIdReusePolicy, WorkflowInfo,
+};
+use jiff::Timestamp;
+use rusqlite::Connection;
+use serde_json::Value;
+
+use crate::error::{SqliteError, SqliteResult};
+use crate::{composition, queue, schedule, store};
+
+use super::cancel_seal::CANCELLED_STATE;
+use super::checks::check_input_cap;
+use super::outcome::StartOutcome;
+use super::run_rows::{RunFields, insert_fresh_execution};
+
+/// The sealed terminal state a reuse-policy "replace" moves a superseded prior to
+/// (issue #1068), mirroring the Postgres core's `replace_execution`. The
+/// active-run reuse lookup ([`store::find_active_execution_by_key`]) excludes
+/// sealed rows, so the fresh run takes the key.
+pub(super) const SEALED_STATE: &str = "CONTINUED_AS_NEW";
+
+/// Cancel-and-seal ONE active prior for a `TerminateIfRunning` replace (issue
+/// #1068, PR #1080), inside the caller's start transaction.
+///
+/// If the prior is still `RUNNING`, append a `WorkflowCancelled` event recording
+/// the forced cancellation. Clean up its PENDING task rows and unfired timers, so
+/// no orphan can be claimed or fire against a run that is never driven again.
+/// An already-terminal prior (`COMPLETED`, `FAILED` or `CANCELLED`) is sealed
+/// WITHOUT a cancellation event. It has no PENDING tasks or unfired timers left
+/// to clean up.
+///
+/// Every prior being sealed, RUNNING or already-terminal, also has its unkeyed
+/// undelivered staged signals deleted. A keyed row stays (issue #2028). A signal
+/// can be staged while the prior is RUNNING. It can then outlive the prior even
+/// if the prior reaches COMPLETED/FAILED on its own (the workflow never awaited
+/// that signal name). The row is then just as unreachable, regardless of which
+/// state sealed it. Retention removes it only with the whole run, once the run
+/// ages out (issue #2031). So the row would otherwise survive. Then seal to
+/// [`SEALED_STATE`] so the prior leaves the active set.
+///
+/// Byte-identical to the pre-#1080 single-prior inline path. It is extracted so
+/// the `TerminateIfRunning` arm can loop it over EVERY active row for the key
+/// ([`store::find_active_executions_by_key`]). That reconciles a pre-#1068
+/// database that already holds multiple RUNNING duplicates.
+fn cancel_and_seal_prior(
+    conn: &Connection,
+    prior_exec: ExecutionId,
+    prior_state: &str,
+    reason: &str,
+) -> SqliteResult<()> {
+    let cancelled = (prior_state == "RUNNING").then(|| WorkflowEvent::WorkflowCancelled {
+        reason: reason.to_string(),
+    });
+    if let Some(event) = &cancelled {
+        store::append_event(conn, prior_exec, event)?;
+        queue::delete_pending_tasks_for_execution(conn, prior_exec)?;
+        queue::delete_unfired_timers_for_execution(conn, prior_exec)?;
+    }
+    // Unconditional (not inside the `if` above): an undelivered signal can outlive
+    // a prior that reached COMPLETED/FAILED on its own, not only a cancelled one.
+    queue::delete_undelivered_signals_for_execution(conn, prior_exec)?;
+    store::seal_execution(conn, prior_exec, SEALED_STATE)?;
+    // A RUNNING prior closes here, so settle its parent and its detached
+    // children (issue #2026). A terminal prior settled them when it ended.
+    if let Some(event) = &cancelled {
+        composition::close_execution(conn, prior_exec, event, Timestamp::now().as_millisecond())?;
+    }
+    Ok(())
+}
+
+/// Which start matrix applies (issue #2028).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StartMatrix {
+    /// A plain start returns a terminal prior under `AllowDuplicate` and
+    /// `AllowDuplicateFailedOnly`.
+    Plain,
+    /// Signal-with-start replaces a terminal prior instead, so the signal can
+    /// land.
+    SignalWithStart,
+}
+
+impl StartMatrix {
+    /// The `WorkflowCancelled` reason of a `RUNNING` prior that a replace
+    /// cancels. Signal-with-start uses the Postgres text.
+    const fn cancel_reason(self) -> &'static str {
+        match self {
+            Self::Plain => "superseded by a TerminateIfRunning start (#1068)",
+            Self::SignalWithStart => "terminated by signal-with-start",
+        }
+    }
+
+    /// Insert a fresh run of the key. Signal-with-start checks the input cap
+    /// here, because an attach ignores the input. A plain start checks it
+    /// before its transaction.
+    fn insert_fresh(
+        self,
+        conn: &Connection,
+        workflow_name: &str,
+        workflow_id: Option<&str>,
+        input: Value,
+        fresh: FreshRun<'_>,
+    ) -> SqliteResult<StartOutcome> {
+        if self == Self::SignalWithStart {
+            check_input_cap(&input)?;
+        }
+        if let Some(info) = fresh.input_check
+            && let Err(violations) = info.validate_input(&input)
+        {
+            return Err(SqliteError::WorkflowInputInvalid {
+                workflow: workflow_name.to_string(),
+                violations,
+            });
+        }
+        insert_fresh_execution(conn, workflow_name, workflow_id, input, fresh)
+    }
+}
+
+/// The mutex keys that `commands` acquire (issue #2029).
+pub(super) fn acquired_keys(commands: &[WorkflowCommand]) -> Vec<&str> {
+    commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            WorkflowCommand::AcquireMutex { key, .. } => Some(key.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The settings of a run that a start creates (issue #2029).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FreshRun<'a> {
+    /// The timeout and retry policy, frozen at start.
+    pub(super) config: &'a store::RunConfig,
+    /// The epoch-millisecond start that `WorkflowStarted` carries.
+    pub(super) started_at: i64,
+    /// The memo and the search attributes (issue #2027).
+    pub(super) fields: RunFields<'a>,
+    /// The definition whose `input_schema` the input of a created run must
+    /// meet (issue #2467). Only a signal-with-start sets it: the start route
+    /// checks before its own attach decision, as on Postgres.
+    pub(super) input_check: Option<&'a WorkflowInfo>,
+}
+
+/// Start the run of the slot of `due` inside the caller's fire transaction
+/// (issue #2031). Returns `true` when it creates the run, and `false` when
+/// the slot already has its run.
+pub(super) fn start_slot(
+    conn: &Connection,
+    due: &schedule::Due,
+    config: &store::RunConfig,
+    now: i64,
+) -> SqliteResult<bool> {
+    let workflow_id = schedule::slot_workflow_id(&due.workflow_name, due.slot);
+    let fresh = FreshRun {
+        config,
+        started_at: now,
+        fields: RunFields::default(),
+        input_check: None,
+    };
+    match start_in_tx(
+        conn,
+        &due.workflow_name,
+        Some(&workflow_id),
+        due.input.clone(),
+        WorkflowIdReusePolicy::RejectDuplicate,
+        StartMatrix::Plain,
+        fresh,
+    ) {
+        Ok(outcome) => {
+            store::set_schedule_name(conn, outcome.exec_id, &due.workflow_name)?;
+            Ok(true)
+        }
+        Err(SqliteError::AlreadyExists { .. }) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Apply the `(workflow_name, workflow_id)` reuse matrix inside the caller's
+/// transaction (issues #1068 and #2028). The callers document the two
+/// matrices.
+pub(super) fn start_in_tx(
+    conn: &Connection,
+    workflow_name: &str,
+    workflow_id: Option<&str>,
+    input: Value,
+    policy: WorkflowIdReusePolicy,
+    matrix: StartMatrix,
+    fresh: FreshRun<'_>,
+) -> SqliteResult<StartOutcome> {
+    // A non-blank id is the reuse key. A blank or `None` id has no reuse key.
+    // It defaults to the fresh exec-id string, so each call creates a new run.
+    let Some(id) = workflow_id.filter(|id| !id.trim().is_empty()) else {
+        // `ctx.info().workflow_id` is then never empty and is distinct per run
+        // (issue #698).
+        return matrix.insert_fresh(conn, workflow_name, None, input, fresh);
+    };
+    let Some((prior_exec, prior_state)) =
+        store::find_active_execution_by_key(conn, workflow_name, id)?
+    else {
+        // No active prior → create fresh under every policy.
+        return matrix.insert_fresh(conn, workflow_name, Some(id), input, fresh);
+    };
+    let existing = StartOutcome {
+        exec_id: prior_exec,
+        created: false,
+    };
+    // Signal-with-start cannot usefully signal a terminal prior, so it
+    // replaces it. A RUNNING prior with a pending cooperative cancel counts as
+    // terminal too (issue #2021). The next drive ends it CANCELLED, so the
+    // signal would never act. Postgres sets CANCELLED at once, so its matrix
+    // replaces such a run.
+    let replace_terminal = matrix == StartMatrix::SignalWithStart
+        && (autumn_harvest::erase::is_terminal_state(&prior_state)
+            || store::cancel_request(conn, prior_exec)?.is_some());
+    match policy {
+        WorkflowIdReusePolicy::AllowDuplicate if !replace_terminal => Ok(existing),
+        // Refuse the duplicate — drop the (uncommitted) transaction so no
+        // fresh row is written, and surface the collision.
+        WorkflowIdReusePolicy::RejectDuplicate => Err(SqliteError::AlreadyExists {
+            existing_exec_id: prior_exec,
+            existing_state: prior_state,
+        }),
+        // Replace a FAILED or CANCELLED prior, as on Postgres. Otherwise return
+        // the existing run.
+        WorkflowIdReusePolicy::AllowDuplicateFailedOnly
+            if !replace_terminal && prior_state != "FAILED" && prior_state != CANCELLED_STATE =>
+        {
+            Ok(existing)
+        }
+        // A plain start replaces only the newest prior. It never cancels an
+        // older RUNNING duplicate that a FAILED-only replace leaves alone.
+        WorkflowIdReusePolicy::AllowDuplicate | WorkflowIdReusePolicy::AllowDuplicateFailedOnly
+            if !replace_terminal =>
+        {
+            cancel_and_seal_prior(conn, prior_exec, &prior_state, matrix.cancel_reason())?;
+            matrix.insert_fresh(conn, workflow_name, Some(id), input, fresh)
+        }
+        // Cancel and seal EVERY active prior for the key, then start fresh.
+        // A pre-#1068 database can hold MULTIPLE RUNNING rows for one key,
+        // from the old always-fresh start. A seal of only the newest row
+        // leaves the older rows active. `run_until_idle` then still drives
+        // them, which breaks the terminate-and-restart guarantee (issue
+        // #1080). So read the FULL active set and reconcile every row. A
+        // RUNNING prior records `WorkflowCancelled` and loses its PENDING tasks
+        // and unfired timers. The call seals a terminal prior with no cancel
+        // event. One start transaction does all of it. The result is exactly
+        // one active row, the fresh run.
+        //
+        // A signal-with-start replace does the same, as Postgres upgrades it
+        // to `TerminateIfRunning`.
+        WorkflowIdReusePolicy::AllowDuplicate
+        | WorkflowIdReusePolicy::AllowDuplicateFailedOnly
+        | WorkflowIdReusePolicy::TerminateIfRunning => {
+            for (prior_exec, prior_state) in
+                store::find_active_executions_by_key(conn, workflow_name, id)?
+            {
+                cancel_and_seal_prior(conn, prior_exec, &prior_state, matrix.cancel_reason())?;
+            }
+            matrix.insert_fresh(conn, workflow_name, Some(id), input, fresh)
+        }
+    }
+}

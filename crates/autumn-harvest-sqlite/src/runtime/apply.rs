@@ -1,0 +1,287 @@
+//! Applying the commands of one cycle.
+
+use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
+
+use crate::error::{SqliteError, SqliteResult};
+use crate::history_cap::CapCheck;
+use crate::{composition, external_task, mutex, store, update, worker, workflow_log};
+
+use super::SqliteRuntime;
+use super::commands::{
+    Applied, apply_mutex_command, apply_timer_command, check_batch_shape, check_external_order,
+    fire_at, persist_started_timer, schedule_local_activity,
+};
+use super::features::command_name;
+use super::schedule_activity::apply_schedule_activity;
+use super::start_tx::acquired_keys;
+use super::terminal::{CycleClock, apply_cancel_race_losers};
+
+impl SqliteRuntime {
+    /// Persist newly-requested side effects for one decision cycle.
+    ///
+    /// **Atomic per-decision-cycle persistence (AC6).** Every derived event append
+    /// AND its paired task-queue / durable-timer row insert commit in **one**
+    /// `SQLite` `BEGIN…COMMIT` transaction. The Postgres engine also persists an
+    /// event and its task-queue row in a single transaction. Without it, a crash
+    /// *between* the event append and the row insert would leave history saying
+    /// an activity/timer is scheduled while no queue/timer row exists. On
+    /// reload, replay re-derives a wait whose branch enqueues nothing, and the
+    /// run wedges at [`SqliteError::Stuck`]. The single writer holds `SQLite`'s
+    /// database write lock for the whole transaction. So the batch is both
+    /// **serialized** (the `SKIP LOCKED` substitute) and **atomic**. The event
+    /// and row commit together, or neither does: an unsupported command returns
+    /// `Err` and drops the uncommitted transaction.
+    ///
+    /// The cap check (issue #2023) runs after the appends and before the
+    /// commit. A breach drops the transaction, so the decision rolls back.
+    #[allow(clippy::too_many_lines)] // one arm per `WorkflowCommand` variant
+    pub(super) fn apply_commands(
+        &mut self,
+        exec: ExecutionId,
+        ingest: &worker::SignalIngest,
+        history: &[WorkflowEvent],
+        commands: &[WorkflowCommand],
+        caps: &CapCheck<'_>,
+        clock: CycleClock,
+    ) -> SqliteResult<Applied> {
+        let now = clock.now;
+        check_batch_shape(commands)?;
+        check_external_order(commands, history)?;
+        let log_policy = self.log_policy;
+        let tx = self.conn.transaction()?;
+        // A body that no longer awaits a key gives up its queue place.
+        mutex::drop_stale_waits(&tx, exec, &acquired_keys(commands))?;
+        // The planned signals come first. Replay read them ahead of this
+        // cycle's commands (issue #2020).
+        let mut produced = ingest.apply(&tx, exec)?;
+        let mut local = None;
+        // Timer ids armed within THIS batch, so a (pathological) duplicate
+        // `StartTimer` for the same id in one cycle cannot double-append.
+        let mut armed_this_batch: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for cmd in commands {
+            match cmd {
+                cmd @ WorkflowCommand::ScheduleActivity { .. } => {
+                    // Freeze the resolved defaults onto the task row when the activity
+                    // is already registered at schedule time (issue #1068). The four
+                    // scalars (retry policy, max_attempts, start_to_close,
+                    // schedule_to_close deadline) resolve ONCE from the command
+                    // override or registered spec. They stay immutable for the run's
+                    // life. A late registration (`self.activities.get(name)` is
+                    // `None`) enqueues the row UNFROZEN. Then [`worker::drain_ready`]
+                    // resolves and freezes the defaults from the spec at first CLAIM.
+                    // `self.conn` and `self.activities` are disjoint fields, so
+                    // borrowing the registry while the cycle transaction holds
+                    // `self.conn` is sound.
+                    if apply_schedule_activity(&tx, &self.activities, exec, history, cmd, now)? {
+                        produced = true;
+                    }
+                }
+                WorkflowCommand::StartTimer {
+                    timer_id,
+                    duration_secs,
+                    ..
+                } => {
+                    // Occurrence-keyed arm idempotency (issue #1068). A timer id may
+                    // be RE-ARMED under the same name (the poll-loop idiom
+                    // `loop { ctx.timer("tick", 1).await?; … }`). The core supports
+                    // it through cursor-based per-id FIFO pairing. A bare-id
+                    // "already has a TimerStarted?" guard would wrongly match the
+                    // PRIOR fired arm and skip the re-arm, wedging the run at
+                    // `Stuck`. Persist a NEW arm only when no prior arm of this id
+                    // is pending. A still-pending arm re-emits its `StartTimer` on
+                    // each replay cycle until it fires. Skip those; they are already
+                    // in history. A genuine re-arm after a fire has zero pending
+                    // arms and MUST persist a fresh `TimerStarted` + timer row.
+                    let tid = timer_id.to_string();
+                    if store::pending_timer_arms(history, &tid) == 0 && armed_this_batch.insert(tid)
+                    {
+                        // Absolute deadline computed from `now` (real wall clock in
+                        // the public API), so it stays valid across a restart.
+                        // There is no virtual clock to reset. `now` is an
+                        // epoch-MILLISECOND (issue #1069). So the whole-second
+                        // `duration_secs` is scaled by 1000 and ADDED, to keep the
+                        // sub-second arm instant. A timer armed at `10.900` with
+                        // duration `1` fires at `11.900`, never `11.001`. Every
+                        // step is checked (mul then add). A pathological duration
+                        // saturates to an effectively-infinite deadline instead of
+                        // panicking or overflowing.
+                        let fire_at = fire_at(now, *duration_secs);
+                        persist_started_timer(&tx, exec, timer_id, *duration_secs, fire_at)?;
+                        produced = true;
+                    }
+                }
+                // An external activity records its handoff once. A re-park
+                // emits the same token and writes nothing.
+                WorkflowCommand::ScheduleExternalActivity {
+                    activity_id,
+                    token,
+                    name,
+                    input,
+                    queue,
+                    schedule_to_close_secs,
+                    ..
+                } => {
+                    let handoff = external_task::Handoff {
+                        activity_id: *activity_id,
+                        token: *token,
+                        name,
+                        input,
+                        queue,
+                        schedule_to_close_secs: *schedule_to_close_secs,
+                    };
+                    let deadline_at = fire_at(now, *schedule_to_close_secs);
+                    if external_task::record(&tx, exec, history, &handoff, now, deadline_at)? {
+                        produced = true;
+                    }
+                }
+                // Benign bookkeeping the single-writer backend has no surface for
+                // yet, but which is safe to DROP (never an error). Each is
+                // replay-suppressed in the core, appends no `WorkflowEvent`, and
+                // gates no control flow. `WaitForActivity` is a re-park of an
+                // already-scheduled activity the worker pass completes.
+                // `SetCurrentDetails` is an operator status breadcrumb (issue #593)
+                // the core actively encourages. Hard-erroring it would wedge an
+                // otherwise fully in-subset workflow. `PublishProgress` (issue #791)
+                // is an ephemeral live-output side channel over Postgres
+                // LISTEN/NOTIFY. This backend has no equivalent, so it is a benign
+                // NO-OP here (streaming is Postgres-only).
+                // `WaitForSignal` writes nothing here. The cycle-start ingest
+                // already consumed every staged signal (issue #2020).
+                // `classify_block` still reads it to name the wait.
+                WorkflowCommand::WaitForActivity { .. }
+                | WorkflowCommand::WaitForSignal { .. }
+                | WorkflowCommand::SetCurrentDetails { .. }
+                | WorkflowCommand::PublishProgress { .. }
+                // Durable streams (issue #1974) need the Postgres-only
+                // `harvest_stream_chunks` table. A benign NO-OP here, as for
+                // `PublishProgress`.
+                | WorkflowCommand::PublishDurableProgress { .. }
+                // `RecordLog` (issue #790) goes to `harvest_workflow_logs`
+                // after this loop, in the same transaction (issue #2468). It
+                // appends no event, so it cannot affect replay.
+                | WorkflowCommand::RecordLog { .. } => {}
+                // Bookkeeping commands that carry an event MUST be persisted, even
+                // in the same batch as a suspending command. A dropped
+                // `SideEffectRecorded`/`MarkerRecorded` would make the next replay
+                // re-mint a different value (e.g. `ctx.new_uuid()`) or diverge.
+                // They join the SAME atomic cycle transaction. The core only emits
+                // these at the live frontier (a replayed side effect is matched,
+                // not re-emitted), so each is appended exactly once.
+                WorkflowCommand::RecordMarker { name, details } => {
+                    store::append_event(
+                        &tx,
+                        exec,
+                        &WorkflowEvent::MarkerRecorded {
+                            name: name.clone(),
+                            details: details.clone(),
+                        },
+                    )?;
+                    produced = true;
+                }
+                WorkflowCommand::RecordSideEffect { kind, name, value } => {
+                    store::append_event(
+                        &tx,
+                        exec,
+                        &WorkflowEvent::SideEffectRecorded {
+                            kind: *kind,
+                            name: name.clone(),
+                            value: value.clone(),
+                        },
+                    )?;
+                    produced = true;
+                }
+                // A body-driven update result (issue #2025). The Postgres worker
+                // appends the same event in command order. It is not progress:
+                // replay skips update events, so the result cannot unblock the
+                // body. A body that mints a new update id on each cycle then
+                // appends one event per drive, as on Postgres, and does not spin.
+                WorkflowCommand::RecordUpdateResult { update_id, result } => {
+                    store::append_event(&tx, exec, &update::result_event(*update_id, result))?;
+                }
+                // A search-attribute patch (issue #2027). It writes the row in
+                // this cycle's transaction, as the Postgres worker does. It is
+                // not progress: the core drops it on replay, so a body that
+                // upserts and then waits sends it again on each drive.
+                WorkflowCommand::UpsertSearchAttributes { patch } => {
+                    store::upsert_search_attrs(&tx, exec, patch)?;
+                }
+                // Race-loser teardown (issue #476/#600). A resolved `ctx.race()` /
+                // `wait_for_signal_timeout` emits it when it picks a winner. It
+                // rides in the SAME suspending batch when the workflow blocks again
+                // (e.g. `wait_for_signal_timeout(...)` then another
+                // `execute_activity`). Delete each losing timer / cancel each losing
+                // activity in this cycle's transaction. `produced` is set only when a
+                // durable row actually changed. So the idempotent re-push on each
+                // later replay cycle reports no progress once torn down, and the
+                // loop converges instead of spinning.
+                WorkflowCommand::CancelRaceLosers {
+                    reason,
+                    activities,
+                    children,
+                    timers,
+                } => {
+                    let at = clock.decided_at;
+                    if apply_cancel_race_losers(&tx, exec, *reason, activities, children, timers, at)? {
+                        produced = true;
+                    }
+                }
+                // Composition (issue #2026). The `composition` module resolves
+                // each of these in this cycle transaction.
+                cmd @ (WorkflowCommand::StartChildWorkflow { .. }
+                | WorkflowCommand::SpawnDetachedChildWorkflow { .. }
+                | WorkflowCommand::SignalExternalWorkflow { .. }
+                | WorkflowCommand::RequestCancelExternalWorkflow { .. }
+                | WorkflowCommand::AwaitExternalWorkflow { .. }) => {
+                    let at = clock.decided_at;
+                    let registry = composition::Registry {
+                        workflows: &self.workflows,
+                        policies: &self.workflow_policies,
+                    };
+                    if composition::apply_command(&tx, &registry, exec, history, cmd, at)? {
+                        produced = true;
+                    }
+                    // A cancel can reach this run through a parent-close cascade.
+                    // A sealed run applies no more of its batch.
+                    if store::execution_state(&tx, exec)? != "RUNNING" {
+                        break;
+                    }
+                }
+                // Cancellable timers (issue #2029, #768), in command order.
+                cmd @ (WorkflowCommand::ArmTimer { .. } | WorkflowCommand::CancelTimer { .. }) => {
+                    if apply_timer_command(&tx, exec, cmd, Some(now))? {
+                        produced = true;
+                    }
+                }
+                // The workflow mutex (issue #2029, #691).
+                cmd @ (WorkflowCommand::AcquireMutex { .. }
+                | WorkflowCommand::ReleaseMutex { .. }) => {
+                    if apply_mutex_command(&tx, exec, cmd, now)? {
+                        produced = true;
+                    }
+                }
+                // A local activity (issue #2029). Its body runs after the commit.
+                cmd @ WorkflowCommand::RunLocalActivity { .. } => {
+                    local = schedule_local_activity(&tx, &self.activities, exec, cmd)?;
+                    produced = true;
+                }
+                // Reject every OTHER unsupported command BY NAME via
+                // `command_name`. Examples are external activities and worker
+                // sessions. No current variant is an
+                // opaque `"Unknown"` (issue #1069). Dropping
+                // the uncommitted `tx` rolls back the whole batch. So an
+                // unsupported command after a supported one persists NEITHER the
+                // event NOR the queue or timer row of the supported command.
+                other => return Err(SqliteError::Unsupported(command_name(other).to_string())),
+            }
+        }
+        // The lines of this cycle share its transaction. A rolled-back cycle
+        // stores none, and its re-drive offers the same seqs again.
+        workflow_log::append_commands(&tx, exec, commands, log_policy);
+        if let Some(reason) = caps.reached(&tx, exec)? {
+            return Ok(Applied::CapReached(reason));
+        }
+        tx.commit()?;
+        Ok(Applied::Committed { produced, local })
+    }
+}

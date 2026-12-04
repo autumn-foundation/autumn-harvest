@@ -1,6 +1,6 @@
 //! Decision-cycle persistence atomicity at the integration level (AC6).
 //!
-//! The inline unit tests in `src/runtime.rs` and `src/worker.rs` prove the
+//! The unit tests in `src/runtime/tests.rs` and `src/worker.rs` prove the
 //! transactional guarantee: the event append and the queue/timer row insert commit
 //! or roll back together. The reopen-consistency sweep in
 //! `tests/reopen_consistency.rs` pins the whole *class* of persist sites. This test

@@ -25,10 +25,10 @@ eval = ["autumn-harvest/testing"]
 sandbox = ["autumn-harvest/sandbox-activities", "dep:tokio-util"]
 # A Claude model over the Anthropic Messages API. It adds an HTTP client, so
 # it is off by default. See `docs/agent-adapter.md`.
-anthropic = ["dep:reqwest", "dep:rustls"]
+anthropic = ["dep:reqwest", "autumn-harvest/pq-tls"]
 # A model over any OpenAI-compatible Chat Completions API: OpenAI,
 # OpenRouter, Ollama, vLLM, a LiteLLM proxy. The same HTTP client.
-openai = ["dep:reqwest", "dep:rustls"]
+openai = ["dep:reqwest", "autumn-harvest/pq-tls"]
 
 [dependencies]
 # The backend-neutral core only: no Diesel, no Postgres, no autumn-web.
@@ -49,9 +49,8 @@ tracing = { workspace = true }
 # this version.
 tokio-util = { version = "0.7", optional = true }
 # The HTTP client of the `anthropic` and `openai` features. The examples already lock
-# these versions. The TLS provider is `ring`.
+# these versions. The TLS provider is `autumn_harvest::pq_tls` (issue #2865).
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 
 [dev-dependencies]
 # `testing` adds `ActivityContext::new_test_with_state` for the engine path.

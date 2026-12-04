@@ -722,7 +722,7 @@ jobs:
       # This deliberately does NOT cap comment length. The long rationale
       # blocks in this tree are load-bearing — the ABBA lock-ordering argument
       # at `materialize_due_child_timeout_deadlines`, the `cohort`-key
-      # argument in `partition.rs`, the codec-rotation scope guarantee
+      # argument in `partition/mod.rs`, the codec-rotation scope guarantee
       # CLAUDE.md cites — and a word budget would reward deleting exactly
       # those. Tier B is per-SENTENCE, so a long block passes once it is
       # written as several sentences.

@@ -127,10 +127,10 @@ async fn connect_for_migration(
         });
     }
 
-    // An explicit provider rather than the process-wide default: nothing else
-    // in this binary installs one, and `ClientConfig::builder()` panics when
-    // there is none.
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    // An explicit provider rather than the process-wide default:
+    // `ClientConfig::builder()` panics when there is none. It offers a hybrid
+    // post-quantum key exchange first (issue #2865).
+    let provider = autumn_harvest::pq_tls::shared_crypto_provider();
     let tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| migrate_error(database_url, redacted, &error))?
