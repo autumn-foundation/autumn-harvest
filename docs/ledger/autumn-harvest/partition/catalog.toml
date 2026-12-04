@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/partition/catalog.rs`. See `docs/ledger/README.md`.
+
+["deployed_cohort_width"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["detect_layout"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
+
+["list_partitions"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/partition.md"
