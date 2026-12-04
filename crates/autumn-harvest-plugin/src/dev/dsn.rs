@@ -56,7 +56,7 @@ pub(super) fn is_uri_dsn(dsn: &str) -> bool {
 /// to blank out (issue #1322).
 ///
 /// `autumn-harvest-cli` solves the same problem for migration-target labels.
-/// See `is_connection_keyword` in `crates/autumn-harvest-cli/src/lib.rs` (issue
+/// See `is_connection_keyword` in `crates/autumn-harvest-cli/src/migrate.rs` (issue
 /// #2521). Keep this list in step with that one.
 pub(super) fn is_connection_keyword(key: &str) -> bool {
     const KEYWORDS: &[&str] = &[
@@ -720,7 +720,7 @@ mod tests {
     #[test]
     fn every_libpq_keyword_is_recognized() {
         // Kept in step with `is_connection_keyword` in
-        // `crates/autumn-harvest-cli/src/lib.rs` (issue #1322).
+        // `crates/autumn-harvest-cli/src/migrate.rs` (issue #1322).
         for keyword in [
             "application_name",
             "channel_binding",
