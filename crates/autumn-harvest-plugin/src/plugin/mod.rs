@@ -1,5 +1,5 @@
-//! `HarvestPlugin` — the [`Plugin`] implementation that wires
-//! the Harvest workflow engine into an Autumn [`AppBuilder`].
+//! `HarvestPlugin` — the [`Plugin`](autumn_web::plugin::Plugin) implementation that wires
+//! the Harvest workflow engine into an Autumn [`AppBuilder`](autumn_web::app::AppBuilder).
 
 use std::sync::Arc;
 
