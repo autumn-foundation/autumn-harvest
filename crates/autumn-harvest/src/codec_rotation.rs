@@ -4023,6 +4023,7 @@ mod tests {
         const KNOWN_PLAIN_WRITES: &[(&str, &str, usize)] = &[];
         let worker = crate::worker_source();
         let timeout = crate::module_source("timeout");
+        let scheduler = crate::module_source("scheduler");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout/", timeout.as_str()),
@@ -4039,7 +4040,7 @@ mod tests {
             ),
             ("reset.rs", include_str!("reset.rs")),
             ("cross_shard_child.rs", include_str!("cross_shard_child.rs")),
-            ("scheduler.rs", include_str!("scheduler.rs")),
+            ("scheduler/", scheduler.as_str()),
         ];
         for (name, src) in engine_sources {
             for call in PLAIN_WRITES {

@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/scheduler/tick_one.rs`. See `docs/ledger/README.md`.
+
+["tick_one_workflow_schedule"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
