@@ -56,8 +56,8 @@ const AUDIT_EXPORT_DIR: &str = "crates/autumn-harvest/src/audit_export";
 /// Read a file, or every `*.rs` file of a module directory.
 ///
 /// A directory reads `mod.rs` first, then the other files in name order.
-/// So a guard over the module scans the same code as it did before the split
-/// (issue #2900), and the module doc still leads the text.
+/// So a guard over the module scans the same code as before the split (issue
+/// #2900). The module doc still leads the text.
 fn read_source(path: &Path) -> String {
     if !path.is_dir() {
         return read_normalized(path);
