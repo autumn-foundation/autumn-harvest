@@ -401,7 +401,7 @@
 //!   name (`ScheduleActivity`, `StartTimer`, `WaitForSignal`). This backend
 //!   accepts an unawaited `ctx.start_timer`, which records `TimerStarted`.
 //!
-//! The command-name table (`runtime.rs`) is EXHAUSTIVE. A future core
+//! The command-name table (`runtime/features.rs`) is EXHAUSTIVE. A future core
 //! `WorkflowCommand` variant is a compile error in this backend. That forces an
 //! explicit supported / unsupported decision, not a silent `"Unknown"`.
 //!

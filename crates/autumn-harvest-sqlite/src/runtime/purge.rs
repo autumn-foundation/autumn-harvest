@@ -1,0 +1,89 @@
+//! Retention purges.
+
+use jiff::Timestamp;
+
+use crate::error::SqliteResult;
+use crate::retention;
+use crate::retention::{PurgePolicy, PurgeReport};
+
+use super::SqliteRuntime;
+
+impl SqliteRuntime {
+    /// Remove each terminal run past the age that `policy` gives its type
+    /// (issue #2471).
+    ///
+    /// The rule is the Postgres one. A type override wins over the global
+    /// age. A type with neither stays. A dry run counts the runs and removes
+    /// none. The window counts on the real clock, as
+    /// [`purge_terminal`](Self::purge_terminal) does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a read or a delete fails.
+    pub fn purge_with(&mut self, policy: &PurgePolicy) -> SqliteResult<PurgeReport> {
+        self.purge_with_as_of(Timestamp::now(), policy)
+    }
+
+    /// Like [`purge_with`](Self::purge_with), with each window counted back
+    /// from `now`. A test seam that ages runs without a sleep.
+    ///
+    /// # Errors
+    ///
+    /// See [`purge_with`](Self::purge_with).
+    #[doc(hidden)]
+    pub fn purge_with_as_of(
+        &mut self,
+        now: Timestamp,
+        policy: &PurgePolicy,
+    ) -> SqliteResult<PurgeReport> {
+        // A purge removes stored events. The tail check of the cache sees
+        // that too. This keeps the cache right with no such check.
+        self.history_cache.clear();
+        retention::purge_with(&mut self.conn, now.as_microsecond(), policy)
+    }
+
+    /// Remove each terminal run closed more than `older_than` ago (issue
+    /// #2031). Returns the number of runs removed.
+    ///
+    /// The purge removes the run's events, tasks, timers, signals, activity
+    /// attempts and row. It works in batches of 256 runs, one short
+    /// transaction each. A `RUNNING` run is never removed. A run closed
+    /// before issue #2027 has no close time, so it stays.
+    ///
+    /// The rule is the Postgres one: only the close time counts. So the
+    /// purge also removes an old run of a chain whose newest run still runs.
+    /// Then `successor` of that old run is `ExecutionNotFound`. A keyed
+    /// signal that it received no longer dedupes a retry.
+    ///
+    /// A purged id is gone. A later start with its `workflow_id` creates a
+    /// fresh run, as after a Postgres retention sweep. The purge frees pages
+    /// for reuse, so the file stops growing. Run `VACUUM` to shrink it.
+    ///
+    /// The window counts on the real clock, because a terminal write stamps
+    /// `closed_at` from the real clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) if a delete fails.
+    pub fn purge_terminal(&mut self, older_than: std::time::Duration) -> SqliteResult<u64> {
+        self.purge_terminal_as_of(Timestamp::now(), older_than)
+    }
+
+    /// Like [`purge_terminal`](Self::purge_terminal), with the window counted
+    /// back from `now`. A test seam that ages runs without a sleep.
+    ///
+    /// # Errors
+    ///
+    /// See [`purge_terminal`](Self::purge_terminal).
+    #[doc(hidden)]
+    pub fn purge_terminal_as_of(
+        &mut self,
+        now: Timestamp,
+        older_than: std::time::Duration,
+    ) -> SqliteResult<u64> {
+        let window = i64::try_from(older_than.as_micros()).unwrap_or(i64::MAX);
+        let cutoff = now.as_microsecond().saturating_sub(window);
+        self.history_cache.clear();
+        retention::purge_terminal(&mut self.conn, cutoff)
+    }
+}

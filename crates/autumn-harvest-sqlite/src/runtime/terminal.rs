@@ -1,0 +1,345 @@
+//! The terminal drain of a cycle.
+
+use autumn_harvest::context::WorkflowContext;
+use autumn_harvest::context::{LoserCancelReason, WorkflowLogPolicy};
+use autumn_harvest::executor::{QueryReplayOutcome, drive_query_replay_async};
+use autumn_harvest::{
+    ActivityExecId, ExecutionId, TimerId, WorkflowCommand, WorkflowEvent, WorkflowHandlerFn,
+};
+use rusqlite::Connection;
+use serde_json::Value;
+
+use crate::error::{SqliteError, SqliteResult};
+use crate::history_cap::CapCheck;
+use crate::{composition, queue, store, update, worker, workflow_log};
+
+use super::commands::apply_timer_command;
+use super::features::command_name;
+use super::outcome::UPDATE_TIMEOUT;
+use super::run_rows::RetryPlan;
+
+/// Replay the body into `ctx`, so it registers its update handlers
+/// (issue #2025).
+///
+/// The core query driver runs the replay. It writes nothing and contains a
+/// workflow panic.
+pub(super) async fn settle_update_context(
+    exec: ExecutionId,
+    ctx: &WorkflowContext,
+    handler: WorkflowHandlerFn,
+    input: Value,
+) -> SqliteResult<()> {
+    match drive_query_replay_async(ctx, handler, input, UPDATE_TIMEOUT).await {
+        // A replay that diverged rebuilds the wrong state. A drive would fail
+        // the same history as non-deterministic, so the update must not run.
+        QueryReplayOutcome::ReachedTerminal | QueryReplayOutcome::Suspended => {
+            let drift = ctx
+                .take_deferred_nd_error()
+                .or_else(|| ctx.take_nd_details().map(|d| format!("{d:?}")));
+            drift.map_or(Ok(()), |details| {
+                Err(SqliteError::NonDeterministic {
+                    execution_id: exec,
+                    details,
+                })
+            })
+        }
+        QueryReplayOutcome::Panicked => Err(SqliteError::WorkflowPanicked {
+            execution_id: exec,
+            details: "the workflow panicked while its update handlers were rebuilt".to_string(),
+        }),
+        QueryReplayOutcome::TimedOut => Err(SqliteError::TaskFailed {
+            execution_id: exec,
+            details: "the replay that rebuilds the update handlers did not settle".to_string(),
+        }),
+    }
+}
+
+/// A failing terminal cycle (issue #2026).
+pub(super) struct CycleFailure<'a> {
+    /// The signals that the cycle replayed.
+    pub(super) ingest: &'a worker::SignalIngest,
+    /// The history that the cycle replayed.
+    pub(super) history: &'a [WorkflowEvent],
+    /// The history caps of the cycle.
+    pub(super) caps: &'a CapCheck<'a>,
+    /// The `WorkflowFailed` event that ends the run.
+    pub(super) terminal: WorkflowEvent,
+    /// The error text that the run row stores.
+    pub(super) message: String,
+    /// The workflow retry that replaces the run, if its policy allows one.
+    pub(super) retry: Option<RetryStart<'a>>,
+}
+
+/// A workflow retry that starts in the failure transaction (issue #2029).
+pub(super) struct RetryStart<'a> {
+    /// The workflow type of the failed run.
+    pub(super) workflow_name: &'a str,
+    /// The stored settings of the failed run.
+    pub(super) config: store::RunConfig,
+    /// The attempt and the backoff of the successor.
+    pub(super) plan: RetryPlan,
+}
+
+/// The two clock readings of one decision cycle (issue #2026).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CycleClock {
+    /// The start of the cycle. Timers and activity tasks use it.
+    pub(super) now: i64,
+    /// The instant the body returned. A write that another run reads by time
+    /// uses it, such as a signal to another run or a close.
+    pub(super) decided_at: i64,
+}
+
+/// How a terminal cycle ends. Only a failing cycle records an abandoned child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TerminalCycle {
+    /// The workflow returned `Ok`.
+    Completing,
+    /// The workflow returned `Err`.
+    Failing,
+}
+
+/// The context that a terminal drain needs to start or record a child (issue
+/// #2026).
+pub(super) struct TerminalDrain<'a> {
+    /// The registered workflows. A detached spawn reads its type here.
+    pub(super) registry: composition::Registry<'a>,
+    /// The history that the cycle replayed.
+    pub(super) history: &'a [WorkflowEvent],
+    pub(super) cycle: TerminalCycle,
+    /// The clock of the cycle, in epoch milliseconds.
+    pub(super) now: i64,
+    /// The durable log sink policy (issue #2468).
+    pub(super) log_policy: Option<WorkflowLogPolicy>,
+}
+
+/// Persist a terminal cycle's drained bookkeeping commands (issue #1068).
+///
+/// A workflow can emit a `RecordSideEffect`/`RecordMarker` in the SAME decision
+/// cycle it completes or fails. Examples are `ctx.new_uuid()` /
+/// `ctx.system_now()` / `ctx.random_*()` / `ctx.side_effect()` right before
+/// `Ok(..)`/`Err(..)`, with no further suspension. It MUST be appended to
+/// history in command order. It goes BEFORE the terminal
+/// `WorkflowCompleted`/`WorkflowFailed` event, inside the SAME terminal
+/// transaction. This mirrors the Postgres worker's
+/// `persist_terminal_outcome_commands`. Dropping it would let the core
+/// `WorkflowReplayer` re-mint a different value on replay (`SideEffectDrift`),
+/// violating the crate's cross-backend guarantee.
+///
+/// `SetCurrentDetails` is a benign no-op here (as in [`apply_commands`]). Any
+/// OTHER command in a terminal drain is out of the supported subset. It is
+/// rejected LOUDLY with [`SqliteError::Unsupported`], never silently dropped.
+/// The `?` drops the caller's uncommitted terminal transaction, rolling back
+/// every side effect persisted so far this cycle.
+pub(super) fn persist_terminal_pending_commands<'c>(
+    conn: &Connection,
+    drain: &TerminalDrain<'_>,
+    exec: ExecutionId,
+    pending: impl IntoIterator<Item = &'c WorkflowCommand>,
+) -> SqliteResult<()> {
+    let pending: Vec<&WorkflowCommand> = pending.into_iter().collect();
+    for cmd in pending.iter().copied() {
+        match cmd {
+            // A detached spawn in the terminal cycle starts its child before the
+            // parent's terminal event, as on Postgres (issue #2026). The close
+            // then applies the child's parent-close policy.
+            WorkflowCommand::SpawnDetachedChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+                parent_close_policy,
+            } => {
+                composition::start_child(
+                    conn,
+                    &drain.registry,
+                    exec,
+                    drain.history,
+                    *child_id,
+                    workflow_name,
+                    input,
+                    Some(*parent_close_policy),
+                    drain.now,
+                )?;
+            }
+            // A failing cycle that dropped a fresh child dispatch records it as
+            // abandoned (issue #952). A completing cycle, or a re-park of a
+            // started child, records nothing.
+            WorkflowCommand::StartChildWorkflow {
+                child_id,
+                workflow_name,
+                input,
+                ..
+            } => {
+                if drain.cycle == TerminalCycle::Failing {
+                    composition::record_abandoned_child(
+                        conn,
+                        exec,
+                        drain.history,
+                        *child_id,
+                        workflow_name,
+                        input,
+                    )?;
+                }
+            }
+            WorkflowCommand::RecordMarker { name, details } => {
+                store::append_event(
+                    conn,
+                    exec,
+                    &WorkflowEvent::MarkerRecorded {
+                        name: name.clone(),
+                        details: details.clone(),
+                    },
+                )?;
+            }
+            WorkflowCommand::RecordSideEffect { kind, name, value } => {
+                store::append_event(
+                    conn,
+                    exec,
+                    &WorkflowEvent::SideEffectRecorded {
+                        kind: *kind,
+                        name: name.clone(),
+                        value: value.clone(),
+                    },
+                )?;
+            }
+            // A body-driven update result (issue #2025). It precedes the
+            // terminal event, as on Postgres.
+            WorkflowCommand::RecordUpdateResult { update_id, result } => {
+                store::append_event(conn, exec, &update::result_event(*update_id, result))?;
+            }
+            // A search-attribute patch in the terminal cycle (issue #2027).
+            // It lands before the terminal write, as on Postgres.
+            WorkflowCommand::UpsertSearchAttributes { patch } => {
+                store::upsert_search_attrs(conn, exec, patch)?;
+            }
+            // Race-loser teardown (issue #476/#600) drained in the SAME cycle the
+            // workflow completes/fails. This is the canonical
+            // `wait_for_signal_timeout(...)` signal-win shape:
+            // `let s = ctx.wait_for_signal_timeout(..).await?; Ok(s)`. Delete the
+            // losing deadline timer here, or its unfired `harvest_timers` row
+            // outlives the terminal run. Do it in the SAME terminal transaction,
+            // BEFORE the terminal event. Without this arm the drain rejected it as
+            // `Unsupported`, wedging every pull-signal-plus-timeout workflow
+            // (issue #1069).
+            WorkflowCommand::CancelRaceLosers {
+                reason,
+                activities,
+                children,
+                timers,
+            } => {
+                apply_cancel_race_losers(conn, exec, *reason, activities, children, timers, drain.now)?;
+            }
+            // Benign bookkeeping: appends no event, gates no control flow.
+            // `PublishProgress` (issue #791) is an ephemeral Postgres-only
+            // LISTEN/NOTIFY side channel — a benign NO-OP on this backend.
+            // The cycle never ran an outbound signal, cancel or await, so it
+            // records none of them (issue #2026). Postgres does the same.
+            WorkflowCommand::SignalExternalWorkflow { .. }
+            | WorkflowCommand::RequestCancelExternalWorkflow { .. }
+            | WorkflowCommand::AwaitExternalWorkflow { .. }
+            | WorkflowCommand::WaitForActivity { .. }
+            | WorkflowCommand::SetCurrentDetails { .. }
+            | WorkflowCommand::PublishProgress { .. }
+            // Durable streams (issue #1974): Postgres-only, a NO-OP here.
+            | WorkflowCommand::PublishDurableProgress { .. }
+            // Durable workflow logs (issue #790). The lines go in after this
+            // loop (issue #2468).
+            | WorkflowCommand::RecordLog { .. }
+            // Issue #2029: the terminal state setter releases every lock and
+            // queue place of the run, which covers each release. An acquire
+            // that the body did not await granted nothing. A local activity
+            // that the body did not await records nothing, as on Postgres.
+            | WorkflowCommand::ReleaseMutex { .. }
+            | WorkflowCommand::AcquireMutex { .. }
+            | WorkflowCommand::RunLocalActivity { .. }
+            // An external activity that the last cycle does not await records
+            // nothing, as Postgres. A recorded handoff of the run becomes
+            // `CANCELLED` when the terminal setter runs.
+            | WorkflowCommand::ScheduleExternalActivity { .. } => {}
+            // Issue #2029: a fresh arm records `TimerStarted`, and a cancel
+            // records `TimerCancelled`. An await arm needs no row, because the
+            // run ends. This is the Postgres terminal policy.
+            cmd @ (WorkflowCommand::ArmTimer { .. } | WorkflowCommand::CancelTimer { .. }) => {
+                apply_timer_command(conn, exec, cmd, None)?;
+            }
+            // Any OTHER out-of-subset command in a terminal drain is rejected BY
+            // NAME via `command_name`. No current variant is an opaque `"Unknown"`
+            // (issue #1069).
+            other => return Err(SqliteError::Unsupported(command_name(other).to_string())),
+        }
+    }
+    // The terminal cycle's lines share the terminal transaction (issue #2468).
+    workflow_log::append_commands(conn, exec, pending, drain.log_policy);
+    Ok(())
+}
+
+/// Resolve a [`WorkflowCommand::CancelRaceLosers`] bookkeeping command (issue
+/// #476/#600): durably tear down the losing branches of a resolved `ctx.race()` /
+/// `wait_for_signal_timeout` race. The caller runs this inside its own
+/// transaction, the one that persists the race's winner marker or the terminal
+/// event. So a crash between the two can never leak a row. Mirrors the
+/// Postgres `worker::apply_race_loser_cancellations`.
+///
+/// Returns `true` iff a durable row actually changed (a timer was deleted or an
+/// activity was cancelled). So [`apply_commands`](crate::SqliteRuntime::apply_commands)
+/// treats the idempotent re-push on later replay cycles as no progress, and the
+/// decision loop converges.
+///
+/// - `timers`: delete each still-pending `harvest_timers` row (the common
+///   `wait_for_signal_timeout` signal-win case). Removing the unfired row keeps
+///   the completed run from being pinned by a stray armed timer and from
+///   surfacing a stray later `TimerFired`.
+/// - `activities`: cancel each still-open (`PENDING`/`RUNNING`) task row. Only
+///   for a row actually cancelled, append the synthetic
+///   `ActivityFailed { error: "lost race to a sibling branch", .. }` the core
+///   records. It reuses the existing event variant, with no new `WorkflowEvent`.
+///   So a future replay resolves that branch to a terminal instead of looping on
+///   `ActivityInProgress`. An activity that genuinely completed first is `DONE`,
+///   is left untouched, and keeps its real `ActivityCompleted`.
+/// - `children`: cancel each still-`RUNNING` losing child (issue #2026). The
+///   child ends `CANCELLED`, and this parent records `ChildWorkflowFailed` with
+///   the text `child workflow cancelled: lost race to a sibling branch`.
+pub(super) fn apply_cancel_race_losers(
+    conn: &Connection,
+    exec: ExecutionId,
+    reason: LoserCancelReason,
+    activities: &[ActivityExecId],
+    children: &[ExecutionId],
+    timers: &[TimerId],
+    now: i64,
+) -> SqliteResult<bool> {
+    let mut changed = false;
+    // Cancel a losing child, as Postgres does (issue #2026). Its close then
+    // writes the untyped `ChildWorkflowFailed` to this parent. A loser that
+    // never started has no row, and Postgres skips it too. A scope cancel
+    // gives its own reason (issue #1984).
+    for child in children {
+        if composition::state_of(conn, *child)?.as_deref() == Some("RUNNING") {
+            composition::cancel_execution(conn, *child, reason.message(), now)?;
+            changed = true;
+        }
+    }
+    for timer_id in timers {
+        if queue::delete_pending_timer(conn, exec, &timer_id.to_string())? {
+            changed = true;
+        }
+    }
+    for activity_id in activities {
+        if queue::cancel_activity_task(conn, exec, *activity_id)? {
+            store::append_event(
+                conn,
+                exec,
+                &WorkflowEvent::ActivityFailed {
+                    activity_id: *activity_id,
+                    error: reason.message().to_string(),
+                    attempt: 1,
+                    error_type: "Error".to_string(),
+                    non_retryable: true,
+                    details: None,
+                },
+            )?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}

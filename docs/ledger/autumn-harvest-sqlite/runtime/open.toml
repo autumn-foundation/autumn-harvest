@@ -1,4 +1,4 @@
-# Ledger profiles for `crates/autumn-harvest-sqlite/src/runtime.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/runtime/open.rs`. See `docs/ledger/README.md`.
 
 ["SqliteRuntime::prepare"]
 driver = "setup"
