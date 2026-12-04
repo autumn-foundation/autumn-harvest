@@ -801,6 +801,40 @@ the CLI. `autumn_harvest::pq_tls` holds the provider.
   Harvest logs a warning when that provider does not prefer a post-quantum
   group.
 
+### Requiring post-quantum key exchange (issue #2866)
+
+The `[harvest.tls] key_exchange` setting chooses what a client does when a
+server offers no post-quantum group:
+
+```toml
+[harvest.tls]
+key_exchange = "require-pq"   # or "prefer-hybrid", the default
+```
+
+The environment variable is `AUTUMN_HARVEST_TLS__KEY_EXCHANGE`. An unknown
+value or key stops the boot.
+
+- `prefer-hybrid` offers `X25519MLKEM768` first and accepts a classical
+  group. No existing server breaks.
+- `require-pq` refuses each classical group. A handshake with a server
+  without ML-KEM fails with an error that names `require-pq`. TLS 1.2 has no
+  post-quantum group, so `require-pq` also refuses a TLS 1.2-only server.
+
+The policy covers every client in the list above. An embedder that runs no
+`HarvestPlugin` calls `autumn_harvest::pq_tls::set_policy`. The call changes
+each later handshake of the process with no restart. A connection that is
+already open keeps its keys.
+
+Before you turn on `require-pq`, find the servers that still fall back.
+`autumn_harvest::pq_tls::kx_stats` counts the completed post-quantum
+exchanges, the completed classical exchanges and the refusals of the
+process. Each refusal also logs a warning with the group name. Postgres and
+Redis built on OpenSSL 3.5 or later accept `X25519MLKEM768`.
+
+An application that installs its own process provider before Harvest is not
+covered. Harvest logs an error when the policy is `require-pq` and the
+process provider is not the Harvest one.
+
 ### Crypto inventory (issue #2869)
 
 This table records each public surface, its algorithm, and its quantum

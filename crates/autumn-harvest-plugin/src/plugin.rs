@@ -2497,6 +2497,9 @@ async fn start_harvest_runtime(
     let app_config = resolve_app_config(state);
     let harvest_config = HarvestRuntimeConfig::load()
         .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
+    // Set the TLS key exchange policy before the first TLS connection of
+    // the boot (issue #2866).
+    autumn_harvest::pq_tls::set_policy(harvest_config.tls.key_exchange);
     // Issue #1291 backstop: the dev runtime already refused a non-embedded
     // ambient mode before this plugin was even built. This only fires if
     // ambient configuration changed in the narrow window since that check.
@@ -4466,6 +4469,7 @@ mod tests {
                 redis: crate::config::HarvestRedisConfig::default(),
                 retention: crate::config::HarvestRetentionConfig::default(),
                 worker: crate::config::HarvestWorkerConfig::default(),
+                tls: crate::config::HarvestTlsConfig::default(),
             },
             HarvestRunnerResources::new(pool),
         )
@@ -4589,6 +4593,7 @@ mod tests {
             redis: crate::config::HarvestRedisConfig::default(),
             retention: crate::config::HarvestRetentionConfig::default(),
             worker: crate::config::HarvestWorkerConfig::default(),
+            tls: crate::config::HarvestTlsConfig::default(),
         };
 
         let harvest_pool = resolve_harvest_pool(&state, &config)

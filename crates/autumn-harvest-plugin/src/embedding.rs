@@ -37,7 +37,8 @@ use autumn_web::reexports::axum::Router;
 use crate::api::{HarvestApiState, StandaloneAdminAuth, harvest_api_router};
 use crate::boot::{self, AdmissionGlobalsGuard, GateRefreshRuntime};
 use crate::config::{
-    HarvestRuntimeConfig, HarvestStartupConfig, HarvestWorkerConfig, OrphanStartupAction,
+    HarvestRuntimeConfig, HarvestStartupConfig, HarvestTlsConfig, HarvestWorkerConfig,
+    OrphanStartupAction,
 };
 use crate::runner::{HarvestRunner, HarvestRunnerResources, run_startup_orphan_gate};
 use crate::ui::harvest_ui_router;
@@ -195,8 +196,12 @@ impl HarvestEmbedding {
         Box::pin(async move {
             // Read the environment before the first await. `&dyn Env` is not
             // `Sync`, so holding it would make this future not `Send`.
-            let operator =
-                OperatorInputs::read(self.config.startup, self.config.worker.clone(), &OsEnv)?;
+            let operator = OperatorInputs::read(
+                self.config.startup,
+                self.config.worker.clone(),
+                self.config.tls,
+                &OsEnv,
+            )?;
             Box::pin(self.start_with(operator)).await
         })
     }
@@ -219,6 +224,10 @@ impl HarvestEmbedding {
         warn_if_operator_weakens_the_orphan_gate(config.startup, operator.startup);
         config.startup = operator.startup;
         config.worker = operator.worker;
+        config.tls = operator.tls;
+        // Set the TLS key exchange policy before the first TLS connection
+        // of the start (issue #2866).
+        autumn_harvest::pq_tls::set_policy(config.tls.key_exchange);
         if config.outbox.enabled {
             tracing::warn!(
                 "HarvestEmbedding does not run the workflow-start outbox relay. The relay needs \
@@ -387,6 +396,8 @@ struct OperatorInputs {
     startup: HarvestStartupConfig,
     /// The code worker config with the operator overrides applied.
     worker: HarvestWorkerConfig,
+    /// The code TLS config with the operator overrides applied.
+    tls: HarvestTlsConfig,
     /// The profile from the environment, if any.
     profile: Option<String>,
 }
@@ -395,6 +406,7 @@ impl OperatorInputs {
     fn read(
         code_startup: HarvestStartupConfig,
         code_worker: HarvestWorkerConfig,
+        code_tls: HarvestTlsConfig,
         env: &dyn Env,
     ) -> autumn_web::AutumnResult<Self> {
         let startup = code_startup
@@ -403,9 +415,13 @@ impl OperatorInputs {
         let worker = code_worker
             .with_operator_overrides(env)
             .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
+        let tls = code_tls
+            .with_operator_overrides(env)
+            .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
         Ok(Self {
             startup,
             worker,
+            tls,
             profile: ambient_profile(env),
         })
     }

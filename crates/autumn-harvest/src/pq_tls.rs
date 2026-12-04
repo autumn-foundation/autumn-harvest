@@ -7,8 +7,9 @@
 //! (FIPS 203). A recorded session stays secret while either part holds.
 //!
 //! A peer without ML-KEM answers with a `HelloRetryRequest` and picks a
-//! classical group. So no existing server breaks. Issue #2866 adds an operator
-//! policy that refuses that fallback.
+//! classical group. So no existing server breaks. The operator policy in
+//! [`policy`] can refuse that fallback (issue #2866). [`set_policy`] changes it
+//! for every later handshake of the process.
 //!
 //! The provider is `aws-lc-rs`, the backend that rustls ships its post-quantum
 //! groups on. The `ring` provider offers no post-quantum group.
@@ -20,10 +21,65 @@
 //! - A library that reads only the process default, such as `reqwest` and
 //!   `redis`, gets [`install_default`] before its first client.
 
-use std::sync::Arc;
+pub mod policy;
+
+use std::sync::{Arc, LazyLock};
 
 use rustls::NamedGroup;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
+
+use policy::{Gated, PolicyCell};
+pub use policy::{KxPolicy, KxStats, UnknownKxPolicy};
+
+/// The policy and the counters of the process.
+static PROCESS_POLICY: PolicyCell = PolicyCell::new();
+
+/// [`KX_GROUPS`] behind the gate of [`PROCESS_POLICY`].
+static PROCESS_GROUPS: LazyLock<Vec<&'static dyn SupportedKxGroup>> =
+    LazyLock::new(|| gated_groups(&PROCESS_POLICY));
+
+/// Set the key exchange policy of the process.
+///
+/// The policy applies to each handshake that starts after the call, on every
+/// client that uses [`crypto_provider`] or the default from
+/// [`install_default`]. A connection that is already open keeps its keys.
+pub fn set_policy(policy: KxPolicy) {
+    let previous = PROCESS_POLICY.policy();
+    PROCESS_POLICY.set_policy(policy);
+    if previous != policy {
+        tracing::info!(%previous, %policy, "TLS key exchange policy changed (issue #2866)");
+    }
+}
+
+/// The key exchange policy of the process.
+#[must_use]
+pub fn policy() -> KxPolicy {
+    PROCESS_POLICY.policy()
+}
+
+/// The key exchange counters of the process.
+#[must_use]
+pub fn kx_stats() -> KxStats {
+    PROCESS_POLICY.stats()
+}
+
+/// [`KX_GROUPS`], each behind a gate that reads `cell`.
+fn gated_groups(cell: &'static PolicyCell) -> Vec<&'static dyn SupportedKxGroup> {
+    KX_GROUPS
+        .iter()
+        .map(|&inner| -> &'static dyn SupportedKxGroup {
+            Box::leak(Box::new(Gated { inner, cell }))
+        })
+        .collect()
+}
+
+/// The provider for `groups`.
+fn provider_with(groups: &[&'static dyn SupportedKxGroup]) -> CryptoProvider {
+    CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..aws_lc_rs::default_provider()
+    }
+}
 
 /// The key exchange groups, most preferred first.
 ///
@@ -55,13 +111,10 @@ pub const POST_QUANTUM_GROUPS: &[NamedGroup] = &[
 /// The crypto provider for a TLS client that Harvest opens.
 ///
 /// It is the `aws-lc-rs` default provider with [`KX_GROUPS`] as its key
-/// exchange groups.
+/// exchange groups. Each group reads the process policy of [`set_policy`].
 #[must_use]
 pub fn crypto_provider() -> CryptoProvider {
-    CryptoProvider {
-        kx_groups: KX_GROUPS.to_vec(),
-        ..aws_lc_rs::default_provider()
-    }
+    provider_with(&PROCESS_GROUPS)
 }
 
 /// [`crypto_provider`] in an `Arc`, for `ClientConfig::builder_with_provider`.
@@ -95,7 +148,12 @@ pub fn install_default() -> bool {
     // An `Err` means that a provider is already installed.
     let _ = crypto_provider().install_default();
     let prefers = CryptoProvider::get_default().is_some_and(|p| prefers_post_quantum(p));
-    if !prefers {
+    if !prefers && policy() == KxPolicy::RequirePq {
+        tracing::error!(
+            "the TLS key exchange policy is require-pq, but the process TLS crypto \
+             provider is not the Harvest one, so the policy does not reach it (issue #2866)"
+        );
+    } else if !prefers {
         tracing::warn!(
             "the process TLS crypto provider does not prefer a post-quantum key \
              exchange group, so recorded TLS traffic is open to later decryption \
@@ -113,13 +171,16 @@ mod tests {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use rustls::{ClientConnection, NamedGroup, RootCertStore, ServerConnection};
 
-    use super::{KX_GROUPS, crypto_provider, prefers_post_quantum};
+    use super::policy::PolicyCell;
+    use super::{KX_GROUPS, KxPolicy, KxStats, crypto_provider, prefers_post_quantum};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     /// A server that offers only `groups`, and a client config that trusts it.
     fn server_and_client(
+        client_provider: Arc<CryptoProvider>,
         groups: &[&'static dyn SupportedKxGroup],
+        versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> Result<(ServerConnection, rustls::ClientConfig), Box<dyn std::error::Error>> {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
         let der = cert.cert.der().clone();
@@ -129,23 +190,36 @@ mod tests {
             ..aws_lc_rs::default_provider()
         };
         let server = rustls::ServerConfig::builder_with_provider(Arc::new(server_provider))
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(versions)?
             .with_no_client_auth()
             .with_single_cert(vec![der.clone()], key)?;
         let mut roots = RootCertStore::empty();
         roots.add(der)?;
-        let client = rustls::ClientConfig::builder_with_provider(super::shared_crypto_provider())
+        let client = rustls::ClientConfig::builder_with_provider(client_provider)
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth();
         Ok((ServerConnection::new(Arc::new(server))?, client))
     }
 
-    /// Run a handshake in memory and return the group the client negotiated.
+    /// Run a handshake with the process provider.
     fn negotiate(
         groups: &[&'static dyn SupportedKxGroup],
     ) -> Result<NamedGroup, Box<dyn std::error::Error>> {
-        let (mut server, client_config) = server_and_client(groups)?;
+        negotiate_with(
+            super::shared_crypto_provider(),
+            groups,
+            rustls::ALL_VERSIONS,
+        )
+    }
+
+    /// Run a handshake in memory and return the group the client negotiated.
+    fn negotiate_with(
+        client_provider: Arc<CryptoProvider>,
+        groups: &[&'static dyn SupportedKxGroup],
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Result<NamedGroup, Box<dyn std::error::Error>> {
+        let (mut server, client_config) = server_and_client(client_provider, groups, versions)?;
         let mut client =
             ClientConnection::new(Arc::new(client_config), ServerName::try_from("localhost")?)?;
         let mut buf = Vec::new();
@@ -258,5 +332,128 @@ mod tests {
             offenders.is_empty(),
             "use autumn_harvest::pq_tls instead of the ring provider in {offenders:?}"
         );
+    }
+
+    /// A cell of its own, so tests do not share the process policy.
+    fn cell(policy: KxPolicy) -> &'static PolicyCell {
+        let cell: &'static PolicyCell = Box::leak(Box::new(PolicyCell::new()));
+        cell.set_policy(policy);
+        cell
+    }
+
+    /// The Harvest client provider behind the gate of `cell`.
+    fn provider_for(cell: &'static PolicyCell) -> Arc<CryptoProvider> {
+        Arc::new(super::provider_with(&super::gated_groups(cell)))
+    }
+
+    fn refusal(result: Result<NamedGroup, Box<dyn std::error::Error>>) -> String {
+        match result {
+            Ok(group) => format!("negotiated {group:?}"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn require_pq_refuses_a_classical_only_server() {
+        let cell = cell(KxPolicy::RequirePq);
+        let outcome = refusal(negotiate_with(
+            provider_for(cell),
+            &[aws_lc_rs::kx_group::SECP384R1],
+            rustls::ALL_VERSIONS,
+        ));
+        assert!(outcome.contains("require-pq"), "{outcome}");
+        assert_eq!(cell.stats().refused, 1);
+        assert_eq!(cell.stats().classical, 0);
+    }
+
+    /// An X25519-only server accepts the X25519 part of the hybrid share
+    /// with no retry. The policy must refuse that path too.
+    #[test]
+    fn require_pq_refuses_an_x25519_only_server() {
+        let cell = cell(KxPolicy::RequirePq);
+        let outcome = refusal(negotiate_with(
+            provider_for(cell),
+            &[aws_lc_rs::kx_group::X25519],
+            rustls::ALL_VERSIONS,
+        ));
+        assert!(outcome.contains("require-pq"), "{outcome}");
+        assert_eq!(cell.stats().classical, 0);
+    }
+
+    #[test]
+    fn require_pq_refuses_a_tls12_only_server() {
+        let cell = cell(KxPolicy::RequirePq);
+        let outcome = refusal(negotiate_with(
+            provider_for(cell),
+            KX_GROUPS,
+            &[&rustls::version::TLS12],
+        ));
+        assert!(outcome.contains("require-pq"), "{outcome}");
+    }
+
+    #[test]
+    fn require_pq_connects_to_a_hybrid_server() -> TestResult {
+        let cell = cell(KxPolicy::RequirePq);
+        let group = negotiate_with(provider_for(cell), KX_GROUPS, rustls::ALL_VERSIONS)?;
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert_eq!(
+            cell.stats(),
+            KxStats {
+                post_quantum: 1,
+                classical: 0,
+                refused: 0
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prefer_hybrid_connects_to_a_classical_server_and_counts_it() -> TestResult {
+        let cell = cell(KxPolicy::PreferHybrid);
+        let provider = provider_for(cell);
+        let group = negotiate_with(
+            Arc::clone(&provider),
+            &[aws_lc_rs::kx_group::X25519],
+            rustls::ALL_VERSIONS,
+        )?;
+        assert_eq!(group, NamedGroup::X25519);
+        let group = negotiate_with(
+            provider,
+            &[aws_lc_rs::kx_group::SECP384R1],
+            rustls::ALL_VERSIONS,
+        )?;
+        assert_eq!(group, NamedGroup::secp384r1);
+        assert_eq!(cell.stats().classical, 2);
+        assert_eq!(cell.stats().refused, 0);
+        Ok(())
+    }
+
+    /// A policy change reaches the next handshake of a provider that exists.
+    #[test]
+    fn a_policy_change_needs_no_new_provider() -> TestResult {
+        let cell = cell(KxPolicy::PreferHybrid);
+        let provider = provider_for(cell);
+        let classical = [aws_lc_rs::kx_group::SECP256R1];
+        negotiate_with(Arc::clone(&provider), &classical, rustls::ALL_VERSIONS)?;
+        cell.set_policy(KxPolicy::RequirePq);
+        let outcome = refusal(negotiate_with(
+            Arc::clone(&provider),
+            &classical,
+            rustls::ALL_VERSIONS,
+        ));
+        assert!(outcome.contains("require-pq"), "{outcome}");
+        cell.set_policy(KxPolicy::PreferHybrid);
+        negotiate_with(provider, &classical, rustls::ALL_VERSIONS)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_policy_parses_its_config_values() {
+        for policy in [KxPolicy::PreferHybrid, KxPolicy::RequirePq] {
+            assert_eq!(policy.as_str().parse::<KxPolicy>(), Ok(policy));
+        }
+        assert_eq!("Require-PQ".parse::<KxPolicy>(), Ok(KxPolicy::RequirePq));
+        assert!("require_pq".parse::<KxPolicy>().is_err());
+        assert_eq!(KxPolicy::default(), KxPolicy::PreferHybrid);
     }
 }

@@ -168,7 +168,8 @@ pub use api::{
 pub use config::{
     HarvestBatchConfig, HarvestDatabaseConfig, HarvestMode, HarvestOutboxConfig,
     HarvestReadinessConfig, HarvestRedisConfig, HarvestRetentionConfig, HarvestRuntimeConfig,
-    HarvestStartupConfig, HarvestWorkerConfig, OrphanStartupAction, RetentionRunOn,
+    HarvestStartupConfig, HarvestTlsConfig, HarvestWorkerConfig, OrphanStartupAction,
+    RetentionRunOn,
 };
 pub use embedding::{HarvestEmbedding, HarvestEmbeddingRuntime};
 pub use outbox::{
