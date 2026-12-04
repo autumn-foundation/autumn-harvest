@@ -1,0 +1,40 @@
+# Ledger profiles for `crates/autumn-harvest/src/workers/drain.rs`. See `docs/ledger/README.md`.
+
+["list_pinned_executions"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_task_queue", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"
+
+["read_draining_worker_deadline"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+
+["read_worker_drain_deadline"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"
+
+["read_worker_status"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"
+
+["request_drain"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"
