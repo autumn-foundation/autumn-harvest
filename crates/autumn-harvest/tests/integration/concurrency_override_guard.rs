@@ -27,7 +27,7 @@ const ALLOWED_FILES: [&str; 3] = [
     // The declaration, its builder method, its `Debug` output and its tests.
     "crates/autumn-harvest/src/info.rs",
     // The startup check of the declared limit.
-    "crates/autumn-harvest/src/builder.rs",
+    "crates/autumn-harvest/src/builder/validate_workflows.rs",
     // The `code` view and the checks of the run-defaults route.
     "crates/autumn-harvest-plugin/src/run_defaults_api.rs",
 ];

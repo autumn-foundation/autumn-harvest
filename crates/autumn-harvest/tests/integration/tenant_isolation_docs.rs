@@ -65,12 +65,16 @@ fn adr_records_an_accepted_decision() {
 fn adr_cites_only_real_apis() {
     let adr = read(ADR);
     let shard = read("crates/autumn-harvest/src/shard.rs");
-    let builder = read("crates/autumn-harvest/src/builder.rs");
+    let builder = read("crates/autumn-harvest/src/builder/worker_queues.rs");
     for (api, source, file) in [
         ("with_reserved_shards", &shard, "shard.rs"),
         ("with_residency_map", &shard, "shard.rs"),
-        ("with_shard_assignments", &builder, "builder.rs"),
-        ("with_queues", &builder, "builder.rs"),
+        (
+            "with_shard_assignments",
+            &builder,
+            "builder/worker_queues.rs",
+        ),
+        ("with_queues", &builder, "builder/worker_queues.rs"),
     ] {
         assert!(adr.contains(api), "{ADR} must cite `{api}`");
         let declared = [format!("pub fn {api}("), format!("pub fn {api}<")]

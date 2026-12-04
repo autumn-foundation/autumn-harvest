@@ -295,7 +295,7 @@ pub const fn window_to_secs_f64(window: Duration) -> f64 {
 /// [`PURGE_WINDOW_SECS_BITS`] static. They then do not race each other in the
 /// shared lib-test binary (issue #808). Any test that calls
 /// `set_purge_window_secs` and then asserts on `purge_window_secs()` — here or in
-/// `builder.rs` — must hold this lock for the set→read span.
+/// `builder/tests.rs` — must hold this lock for the set→read span.
 #[cfg(test)]
 pub(crate) static PURGE_WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

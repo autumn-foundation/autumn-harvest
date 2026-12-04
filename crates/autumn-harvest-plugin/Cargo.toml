@@ -100,7 +100,7 @@ sqlite = ["autumn-web/sqlite", "dep:autumn-harvest-sqlite"]
 
 
 [dependencies]
-autumn-harvest = { version = "0.11.0", path = "../autumn-harvest", features = ["db", "testing"] }
+autumn-harvest = { version = "0.11.0", path = "../autumn-harvest", features = ["db", "testing", "pq-tls"] }
 # The agent profile overlay routes (issue #2374) use the store trait and the
 # overlay diff. The sampling policy routes (issue #2439) call the Postgres
 # policy store. The agent crate never depends on this crate.
@@ -157,9 +157,6 @@ tokio-postgres = { version = "0.7.18", optional = true }
 # crate's pure-Rust TLS story (no OpenSSL on Windows).
 postgresql_archive = { version = "0.22", default-features = false, features = ["theseus", "tls-rustls-ring"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
-# Reqwest gets its crypto provider from here, so `aws-lc-rs` stays out of the
-# default build. See `src/http.rs`.
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 thiserror = { workspace = true }
 # Redis Streams dispatch channel (issue #1312), behind the `redis` feature.
 # Optional so the default build keeps a Postgres-only dependency graph.

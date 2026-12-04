@@ -898,7 +898,7 @@ fn capability_miss_paging_rule_prose_is_cause_neutral() {
 ///
 /// Sibling of [`capability_miss_paging_rule_prose_is_cause_neutral`], which pins
 /// the alert pack and the runbook. The label constant in
-/// `src/telemetry.rs` is the surface a consumer writing a CUSTOM alert reads,
+/// `src/telemetry/` is the surface a consumer writing a CUSTOM alert reads,
 /// and it carried the same false conclusion. Both must state it, so a future
 /// edit that repairs one and leaves the other still fails.
 ///
@@ -1011,7 +1011,7 @@ fn capability_miss_escalation_is_never_documented_as_dead_lettering() {
         // The operator-facing effective-config projection (`GET /admin/config`).
         ("src/effective_config.rs", true),
         // The public builder knob an embedder sets.
-        ("src/builder.rs", true),
+        ("src/builder/worker_config.rs", true),
         // The internal runtime mirror. Terse by convention — it carries no
         // positive rule-out, so only the destination constructions are banned.
         ("src/worker/config.rs", false),
@@ -1066,11 +1066,13 @@ fn capability_miss_escalation_is_never_documented_as_dead_lettering() {
 /// capability evidence at `CapablePeerMayExist`.
 #[test]
 fn capability_miss_fleet_window_is_never_documented_as_the_poison_pill_window() {
-    let builder = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/builder.rs"))
-        .expect("failed to read src/builder.rs");
+    let builder = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/builder/worker_config.rs"),
+    )
+    .expect("failed to read src/builder/worker_config.rs");
     let surfaces = [
         (
-            "builder.rs",
+            "builder/worker_config.rs",
             rustdoc_above_field(&builder, "capability_miss_max_redeliveries"),
         ),
         (
@@ -1147,22 +1149,11 @@ fn capability_miss_fleet_window_is_never_documented_as_the_poison_pill_window() 
 /// ceiling, roughly an order of magnitude more redeliveries.
 #[test]
 fn capable_peer_may_exist_is_never_documented_as_withholding_only_one_bound() {
-    let worker_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/worker");
-    let mut worker_files: Vec<_> = fs::read_dir(&worker_dir)
-        .expect("failed to read src/worker")
-        .map(|entry| entry.expect("failed to read a src/worker entry").path())
-        .collect();
-    worker_files.sort();
-    let worker = worker_files
-        .iter()
-        .map(|path| fs::read_to_string(path).expect("failed to read a src/worker file"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let builder = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/builder.rs"))
-        .expect("failed to read src/builder.rs");
+    let worker = module_dir_source("worker");
+    let builder = module_dir_source("builder");
     let surfaces = [
         ("worker/", worker),
-        ("builder.rs", builder),
+        ("builder/", builder),
         (
             "safe-deploy runbook",
             fs::read_to_string(workspace_path("docs/runbooks/safe-deploy.md"))
@@ -1223,19 +1214,38 @@ fn rustdoc_above_field(source: &str, field: &str) -> String {
     doc.join(" ")
 }
 
+/// Every `*.rs` file directly under `src/<module>`, joined in file-name order.
+///
+/// A module that splits into a directory keeps its whole text in the scan
+/// (issue #2833).
+fn module_dir_source(module: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join(module);
+    let mut files: Vec<_> = fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("failed to read src/{module}: {e}"))
+        .map(|entry| entry.expect("failed to read a module entry").path())
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .map(|path| fs::read_to_string(path).expect("failed to read a module file"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Reads the contiguous `///` block immediately above a `pub const` in
-/// `src/telemetry.rs`.
+/// `src/telemetry/`.
 ///
 /// Walking BACKWARD from the declaration is what makes this reformat-tolerant:
 /// it needs no fixed line numbers and no assumption about how the doc wraps.
 fn rustdoc_above_const(name: &str) -> String {
-    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/telemetry.rs"))
-        .expect("failed to read src/telemetry.rs");
+    let source = super::docs_guard_support::telemetry_source();
     let lines: Vec<&str> = source.lines().collect();
     let decl = lines
         .iter()
         .position(|line| line.starts_with(&format!("pub const {name}:")))
-        .unwrap_or_else(|| panic!("`pub const {name}` must exist in src/telemetry.rs"));
+        .unwrap_or_else(|| panic!("`pub const {name}` must exist in src/telemetry/"));
 
     let mut doc: Vec<&str> = Vec::new();
     for line in lines[..decl].iter().rev() {

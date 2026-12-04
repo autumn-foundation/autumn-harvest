@@ -459,7 +459,23 @@ pub fn run_capture(ctx: &Ctx, capture: &Capture) -> Result<ExitCode> {
 }
 
 /// The production file that a toggled capture reverts for its "before" half.
+///
+/// Issue #2880 split this file into [`QUEUE_DIR`]. Its history ends at that
+/// split, and each pre-fix revision of a toggled capture is in it.
 pub const QUEUE_RS: &str = "crates/autumn-harvest/src/queue.rs";
+
+/// The directory that holds the queue since issue #2880.
+pub const QUEUE_DIR: &str = "crates/autumn-harvest/src/queue";
+
+/// Returns the queue source of the tree: [`QUEUE_DIR`] when it exists, else
+/// [`QUEUE_RS`].
+pub fn live_queue(ctx: &Ctx) -> &'static str {
+    if ctx.path(QUEUE_DIR).is_dir() {
+        QUEUE_DIR
+    } else {
+        QUEUE_RS
+    }
+}
 
 /// One evidence-capture test that runs twice: on the tree as checked out, then
 /// on `queue.rs` without the fix.
@@ -492,7 +508,9 @@ pub enum RestoreMode {
     None,
     /// The dev-loop half. `git stash pop --index` restores it.
     Stash,
-    /// The clean-checkout half. `git checkout -- queue.rs` restores it.
+    /// The clean-checkout half. `git checkout` of the live queue source
+    /// restores it. When that source is [`QUEUE_DIR`], the restore also
+    /// deletes the materialized [`QUEUE_RS`].
     Checkout,
 }
 
@@ -502,15 +520,18 @@ pub enum RestoreMode {
 /// what to undo, whichever exit path runs.
 pub struct Restore<'a> {
     ctx: &'a Ctx,
+    /// The queue source of the tree, as [`live_queue`] found it.
+    live: &'static str,
     /// What the guard undoes when it runs.
     pub mode: RestoreMode,
 }
 
 impl<'a> Restore<'a> {
     /// Returns a guard with nothing to restore yet.
-    pub const fn new(ctx: &'a Ctx) -> Self {
+    pub const fn new(ctx: &'a Ctx, live: &'static str) -> Self {
         Self {
             ctx,
+            live,
             mode: RestoreMode::None,
         }
     }
@@ -522,7 +543,7 @@ impl<'a> Restore<'a> {
     pub fn restore(&mut self) -> Result<ExitCode> {
         let status = match self.mode {
             RestoreMode::Stash => {
-                println!("== restoring {QUEUE_RS} (git stash pop --index) ==");
+                println!("== restoring {} (git stash pop --index) ==", self.live);
                 // `--index` is required, not cosmetic. Without it,
                 // `git stash pop` reapplies the stashed content as a plain
                 // unstaged change. It does so whether the content was
@@ -537,10 +558,18 @@ impl<'a> Restore<'a> {
                 )
             }
             RestoreMode::Checkout => {
-                println!("== restoring {QUEUE_RS} (git checkout) ==");
+                println!("== restoring {} (git checkout) ==", self.live);
+                if self.live == QUEUE_DIR {
+                    // The directory and the file cannot build together. So
+                    // the restore deletes the file before the checkout.
+                    let file = self.ctx.path(QUEUE_RS);
+                    if file.exists() {
+                        std::fs::remove_file(&file)?;
+                    }
+                }
                 Some(
                     sh::cmd("git")
-                        .args(["checkout", "--", QUEUE_RS])
+                        .args(["checkout", "--", self.live])
                         .dir(&self.ctx.root)
                         .status()?,
                 )
@@ -645,11 +674,14 @@ pub fn find_pre_fix_commit(
 ) -> Result<std::result::Result<PreFix, String>> {
     // The shell read this list from a process substitution, which ignores
     // the exit status of `git log`. A failed walk finds no commit instead.
+    // `--diff-filter=d` drops the commit that deleted the file (issue #2880).
+    // That commit holds no object for the path, so `git show` would fail.
     let (_, log) = capture(
         Command::new("git")
             .args([
                 "log",
                 "--follow",
+                "--diff-filter=d",
                 "--name-only",
                 "--format=%H",
                 "--",
@@ -686,7 +718,8 @@ pub fn find_pre_fix_commit(
 /// Runs a toggled capture: "after" on the tree as checked out, then "before".
 pub fn run_toggle(ctx: &Ctx, toggle: &Toggle) -> Result<ExitCode> {
     print_unset_notice();
-    let mut restore = Restore::new(ctx);
+    let live = live_queue(ctx);
+    let mut restore = Restore::new(ctx, live);
 
     println!("== half one: 'after' -- the tree as checked out ==");
     let code = toggle_half(ctx, toggle, "after")?;
@@ -694,15 +727,15 @@ pub fn run_toggle(ctx: &Ctx, toggle: &Toggle) -> Result<ExitCode> {
         return Ok(code);
     }
 
-    println!("== half two: 'before' -- {QUEUE_RS} with the fix temporarily removed ==");
+    println!("== half two: 'before' -- {live} with the fix temporarily removed ==");
     let unchanged = sh::cmd("git")
-        .args(["diff", "--quiet", "--", QUEUE_RS])
+        .args(["diff", "--quiet", "--", live])
         .dir(&ctx.root)
         .status()?
         .success();
     if unchanged {
         println!(
-            "== clean checkout: {QUEUE_RS} has no uncommitted diff -- looking up the last \
+            "== clean checkout: {live} has no uncommitted diff -- looking up the last \
              commit predating the fix marker '{}' ==",
             toggle.fix_marker
         );
@@ -723,11 +756,33 @@ pub fn run_toggle(ctx: &Ctx, toggle: &Toggle) -> Result<ExitCode> {
             }
         };
         println!("== using {QUEUE_RS} from {pre_fix} (pre-fix) ==");
+        if live == QUEUE_DIR {
+            // The checkout restores only tracked files. So an untracked file
+            // in the directory stops the run before the directory is deleted.
+            // The list has no exclusions, so an ignored file stops it too.
+            let (_, untracked) = capture(
+                Command::new("git")
+                    .args(["ls-files", "--others", "--", QUEUE_DIR])
+                    .current_dir(&ctx.root),
+            )?;
+            if !untracked.is_empty() {
+                eprintln!(
+                    "FATAL: {QUEUE_DIR} holds untracked or ignored files, which the restore cannot \
+                     bring back:\n{untracked}"
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+        }
         // The mode is set BEFORE the mutation below. A failure in the
         // redirect itself then still leaves the guard knowing to check the
         // file out again. The redirect can create or truncate the file
         // before it fails part way through.
         restore.mode = RestoreMode::Checkout;
+        if live == QUEUE_DIR {
+            // The pre-fix file replaces the directory, as the module did
+            // before the split.
+            std::fs::remove_dir_all(ctx.path(QUEUE_DIR))?;
+        }
         // `git show` writes the raw bytes straight to the file. No string
         // round trip can alter them, trailing newlines included.
         let file = open_out(&ctx.path(QUEUE_RS), false)?;
@@ -742,14 +797,14 @@ pub fn run_toggle(ctx: &Ctx, toggle: &Toggle) -> Result<ExitCode> {
             eprintln!(
                 "FATAL: 'git show {pre_fix}' failed on the materializing redirect, \
                  despite succeeding moments earlier during the search above -- transient \
-                 error; restoring {QUEUE_RS} and aborting."
+                 error; restoring {live} and aborting."
             );
             return Ok(ExitCode::FAILURE);
         }
     } else {
-        println!("== dev-loop checkout: stashing the uncommitted {QUEUE_RS} diff ==");
+        println!("== dev-loop checkout: stashing the uncommitted {live} diff ==");
         let stashed = sh::cmd("git")
-            .args(["stash", "push", "--quiet", "--", QUEUE_RS])
+            .args(["stash", "push", "--quiet", "--", live])
             .dir(&ctx.root)
             .status()?;
         if !stashed.success() {
@@ -923,9 +978,11 @@ mod tests {
 
     /// A scratch repository with one commit per `queue.rs` content, and a stub `cargo`.
     ///
-    /// The stub reports the label that matches the `queue.rs` it sees, and it
-    /// keeps a copy of that file. Its "before" half fails with 7 when the
-    /// file `fail-before` exists.
+    /// The stub reports the label that matches the queue source it sees:
+    /// `queue/mod.rs` when the directory exists, else `queue.rs`. It keeps a
+    /// copy of that file. It fails with 9 when the file and the directory
+    /// both exist, because that tree cannot build. Its "before" half fails
+    /// with 7 when the file `fail-before` exists.
     #[cfg(unix)]
     fn scratch_repo(commits: &[&str]) -> (fs::TempDir, Ctx, Toggle) {
         use std::os::unix::fs::PermissionsExt;
@@ -945,8 +1002,11 @@ mod tests {
         fs::write_string(
             &stub,
             "#!/bin/sh\n\
-             if grep -q MARKER crates/autumn-harvest/src/queue.rs; then label=after; else label=before; fi\n\
-             cp crates/autumn-harvest/src/queue.rs \"../seen-$label\"\n\
+             q=crates/autumn-harvest/src/queue\n\
+             if [ -d $q ] && [ -e $q.rs ]; then exit 9; fi\n\
+             if [ -d $q ]; then f=$q/mod.rs; else f=$q.rs; fi\n\
+             if grep -q MARKER $f; then label=after; else label=before; fi\n\
+             cp $f \"../seen-$label\"\n\
              if [ $label = before ] && [ -e ../fail-before ]; then exit 7; fi\n\
              echo \"== capture complete: label=$label, ok\"\n",
         )
@@ -1094,6 +1154,104 @@ mod tests {
             fs::read_string(ctx.path(QUEUE_RS)).unwrap(),
             "MARKER pre-fix query\n"
         );
+    }
+
+    /// Commits the split of issue #2880: `queue.rs` becomes `queue/`.
+    #[cfg(unix)]
+    fn split_queue(ctx: &Ctx, module: &str) {
+        git(&ctx.root, &["rm", "-q", QUEUE_RS]);
+        fs::create_dir_all(ctx.path(QUEUE_DIR)).unwrap();
+        fs::write_string(ctx.path(format!("{QUEUE_DIR}/mod.rs")), module).unwrap();
+        fs::write_string(ctx.path(format!("{QUEUE_DIR}/claim.rs")), "claim\n").unwrap();
+        git(&ctx.root, &["add", "-A"]);
+        git(&ctx.root, &["commit", "-q", "-m", "split"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_pre_fix_search_skips_the_commit_that_split_the_file() {
+        let (dir, ctx, toggle) = scratch_repo(&["pre-fix query\n", "MARKER v1\n"]);
+        let pre_fix = git(&ctx.root, &["rev-parse", "HEAD~1"]).trim().to_owned();
+        split_queue(&ctx, "MARKER split\n");
+        assert_eq!(
+            find_pre_fix_commit(&ctx, toggle.fix_marker).unwrap(),
+            Ok(PreFix::Found(Revision {
+                sha: pre_fix,
+                path: QUEUE_RS.to_owned(),
+            }))
+        );
+        assert_eq!(run_toggle(&ctx, &toggle).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(
+            fs::read_string(dir.path().join("seen-before")).unwrap(),
+            "pre-fix query\n"
+        );
+        assert_eq!(
+            fs::read_string(dir.path().join("seen-after")).unwrap(),
+            "MARKER split\n"
+        );
+        assert!(!ctx.path(QUEUE_RS).exists());
+        assert_eq!(
+            fs::read_string(ctx.path(format!("{QUEUE_DIR}/claim.rs"))).unwrap(),
+            "claim\n"
+        );
+        assert_eq!(git(&ctx.root, &["status", "--porcelain"]), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_before_half_restores_the_split_directory() {
+        let (dir, ctx, toggle) = scratch_repo(&["pre-fix query\n", "MARKER v1\n"]);
+        split_queue(&ctx, "MARKER split\n");
+        fs::write_string(dir.path().join("fail-before"), "").unwrap();
+        assert_eq!(run_toggle(&ctx, &toggle).unwrap(), ExitCode::from(7));
+        assert!(!ctx.path(QUEUE_RS).exists());
+        assert_eq!(
+            fs::read_string(ctx.path(format!("{QUEUE_DIR}/mod.rs"))).unwrap(),
+            "MARKER split\n"
+        );
+        assert_eq!(git(&ctx.root, &["status", "--porcelain"]), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_file_in_the_split_directory_stops_the_toggle() {
+        let (_dir, ctx, toggle) = scratch_repo(&["pre-fix query\n", "MARKER v1\n"]);
+        split_queue(&ctx, "MARKER split\n");
+        let scratch = format!("{QUEUE_DIR}/scratch.rs");
+        fs::write_string(ctx.path(&scratch), "keep me\n").unwrap();
+        assert_eq!(run_toggle(&ctx, &toggle).unwrap(), ExitCode::FAILURE);
+        assert_eq!(fs::read_string(ctx.path(&scratch)).unwrap(), "keep me\n");
+        assert!(!ctx.path(QUEUE_RS).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ignored_file_in_the_split_directory_stops_the_toggle() {
+        let (_dir, ctx, toggle) = scratch_repo(&["pre-fix query\n", "MARKER v1\n"]);
+        fs::write_string(ctx.path(".gitignore"), "*.orig\n").unwrap();
+        split_queue(&ctx, "MARKER split\n");
+        let backup = format!("{QUEUE_DIR}/mod.rs.orig");
+        fs::write_string(ctx.path(&backup), "keep me\n").unwrap();
+        assert_eq!(git(&ctx.root, &["status", "--porcelain"]), "");
+        assert_eq!(run_toggle(&ctx, &toggle).unwrap(), ExitCode::FAILURE);
+        assert_eq!(fs::read_string(ctx.path(&backup)).unwrap(), "keep me\n");
+        assert!(!ctx.path(QUEUE_RS).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn toggle_stashes_an_uncommitted_fix_in_the_split_directory() {
+        let (dir, ctx, toggle) = scratch_repo(&["pre-fix query\n"]);
+        split_queue(&ctx, "pre-split query\n");
+        let module = format!("{QUEUE_DIR}/mod.rs");
+        fs::write_string(ctx.path(&module), "MARKER fix\n").unwrap();
+        assert_eq!(run_toggle(&ctx, &toggle).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(
+            fs::read_string(dir.path().join("seen-before")).unwrap(),
+            "pre-split query\n"
+        );
+        assert_eq!(fs::read_string(ctx.path(&module)).unwrap(), "MARKER fix\n");
+        assert_eq!(git(&ctx.root, &["stash", "list"]), "");
     }
 
     #[cfg(unix)]
