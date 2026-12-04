@@ -4,7 +4,7 @@
 //! It keeps the libpq-keyword-list clone class in step (issue #2521).
 //!
 //! Two files each define `is_connection_keyword(key: &str) -> bool`:
-//! `crates/autumn-harvest-cli/src/lib.rs` and `crates/autumn-harvest-plugin/src/dev/dsn.rs`.
+//! `crates/autumn-harvest-cli/src/migrate.rs` and `crates/autumn-harvest-plugin/src/dev/dsn.rs`.
 //! Each has a `const KEYWORDS: &[&str]` that lists the 46 libpq
 //! connection-string parameter names, with the same case-insensitive lookup.
 //! Issue #1322 found that the `dev::dsn` copy lacked the existing guard of
@@ -68,7 +68,7 @@ pub(super) static UNSUPPORTED: LazyLock<Regex> = LazyLock::new(|| compile(r#"/\*
 static LINE_COMMENT: LazyLock<Regex> = LazyLock::new(|| compile(r"//[^\n]*"));
 
 const TARGETS: [&str; 2] = [
-    "crates/autumn-harvest-cli/src/lib.rs",
+    "crates/autumn-harvest-cli/src/migrate.rs",
     "crates/autumn-harvest-plugin/src/dev/dsn.rs",
 ];
 
@@ -252,7 +252,7 @@ fn self_test() -> Result<()> {
         "    KEYWORDS.iter().any(|k| key.eq_ignore_ascii_case(k))\n",
         "}\n",
     );
-    let doc_b = "/// Sibling of `lib.rs` (#2521).\n";
+    let doc_b = "/// Sibling of `migrate.rs` (#2521).\n";
     let body_b = concat!(
         "pub(super) fn is_connection_keyword(key: &str) -> bool {\n",
         "    const KEYWORDS: &[&str] = &[\"host\", \"port\"];\n",
@@ -268,7 +268,7 @@ fn self_test() -> Result<()> {
     ensure!(found_a == body_a.trim_end_matches('\n'), "{found_a:?}");
     ensure!(found_b == body_b.trim_end_matches('\n'), "{found_b:?}");
     ensure!(has_sibling_comment(&good_a, start_a, "dsn.rs"));
-    ensure!(has_sibling_comment(&good_b, start_b, "lib.rs"));
+    ensure!(has_sibling_comment(&good_b, start_b, "migrate.rs"));
     ensure!(!has_sibling_comment(&good_a, start_a, "third.rs"));
     ensure!(
         normalize(found_a) == normalize(found_b),
