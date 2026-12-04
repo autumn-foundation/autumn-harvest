@@ -3214,6 +3214,12 @@ standalone note rather than part of the claim-path attribution table above:
   live-row partial index instead of a full index (issue #2751). A `CASE`
   guard on their state test fixes the plan. On a 1M-row fixture, the by-id
   claim reads 622 → 26 buffers, and the owner take 3,610 → 33.
+* [`docs/performance-consolidation-last-pass.md`](performance-consolidation-last-pass.md)
+  — each firing of the consolidation dispatcher read the last pass of each
+  due agent through the GIN index on `search_attrs`, so it fetched every pass
+  the agent ever had (issue #2540). An index on the agent, a running pass and
+  the start lets the read stop at the first row. Firing buffers fall 45.7%,
+  73.2% and 89.7% at 7, 30 and 90 days of history.
 * [`docs/performance-mesh-spend-window.md`](performance-mesh-spend-window.md)
   — the mesh budget read fetched every run the mesh ever had through the GIN
   index on `search_attrs` (issue #2841). A partial index on the mesh and the

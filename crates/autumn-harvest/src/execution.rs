@@ -7309,6 +7309,76 @@ pub async fn latest_with_search_attrs(
         .map_err(database_error)
 }
 
+/// The search attribute that names the agent of a consolidation pass.
+///
+/// The agent crate publishes it on each pass that no agent run started
+/// (issue #2540). `idx_harvest_we_consolidation_pass` keys on it.
+pub const CONSOLIDATION_PASS_ATTR: &str = "agent_consolidation_of";
+
+/// SQL for [`latest_consolidation_pass`].
+///
+/// `$1` is the workflow name. `$2` is the agent id as a JSON string. The
+/// read returns what [`latest_with_search_attrs`] returns for
+/// `{"agent_consolidation_of": agent}`, with the same order.
+///
+/// The containment read found the passes through the GIN index on
+/// `search_attrs`. That index names every pass of the agent that retention
+/// keeps. So the read fetched each of them from the heap, then sorted them to
+/// return one row.
+///
+/// `idx_harvest_we_consolidation_pass` holds the same sort key in its order.
+/// A backward scan of it returns the first row and stops. The `ORDER BY`
+/// writes `state = 'RUNNING'` as a literal on purpose. A bound state value
+/// does not match the index expression, so the plan would sort again.
+///
+/// For a scalar value, `@>` and the equality of `->` match the same runs.
+/// An array or an object under the key matches neither.
+pub const LATEST_CONSOLIDATION_PASS_SQL: &str = "SELECT state, started_at \
+     FROM harvest_workflow_executions \
+     WHERE workflow_name = $1 \
+       AND (search_attrs -> 'agent_consolidation_of') = $2 \
+     ORDER BY (state = 'RUNNING') DESC, started_at DESC \
+     LIMIT 1";
+
+/// The state and start time of the newest consolidation pass of `agent`, on
+/// ONE shard (issue #2540).
+///
+/// It equals [`latest_with_search_attrs`] with
+/// `{"agent_consolidation_of": agent}`. A running pass comes first, so the
+/// state reads `RUNNING` when any pass of the agent still runs. Else the
+/// newest start wins. Its cost does not grow with the passes that
+/// retention keeps. See [`LATEST_CONSOLIDATION_PASS_SQL`].
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Database`] when the query fails.
+pub async fn latest_consolidation_pass(
+    conn: &mut AsyncPgConnection,
+    workflow_name: &str,
+    agent: &str,
+) -> HarvestResult<Option<(String, jiff::Timestamp)>> {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        state: String,
+        #[diesel(sql_type = diesel::sql_types::Timestamptz)]
+        #[diesel(deserialize_as = crate::time::sql::SqlTimestamp)]
+        started_at: jiff::Timestamp,
+    }
+
+    let rows: Vec<Row> = diesel::sql_query(LATEST_CONSOLIDATION_PASS_SQL)
+        .bind::<diesel::sql_types::Text, _>(workflow_name)
+        .bind::<diesel::sql_types::Jsonb, _>(serde_json::Value::String(agent.to_owned()))
+        .cache_prepared()
+        .load(conn)
+        .await
+        .map_err(database_error)?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .map(|row| (row.state, row.started_at)))
+}
+
 /// Returns `true` when `err` reports that a target resolved by
 /// [`resolve_execution_id_by_workflow_id`] raced to `CONTINUED_AS_NEW`
 /// between resolution and a delivery/cancel attempt on it (issue #751).

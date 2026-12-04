@@ -13,9 +13,22 @@
 //! harness. The capture writes its artifacts to
 //! `docs/perf-artifacts/consolidation-last-pass/`.
 //!
+//! The read used the GIN index on `search_attrs`, which names every pass of
+//! the agent that retention keeps. `execution::latest_consolidation_pass`
+//! walks `idx_harvest_we_consolidation_pass` and stops at the first row.
+//! Three checks always run:
+//!
+//! - [`the_pass_attribute_is_the_indexed_key`] ties the agent constant to
+//!   the key of the index.
+//! - [`the_consolidation_read_matches_the_search_attrs_read`] compares the
+//!   two reads on an edge fixture and a production fixture.
+//! - [`the_consolidation_read_stays_flat_as_history_grows`] checks the plan
+//!   and the buffers of the read at three history lengths.
+//!
 //! `HARVEST_TEST_DATABASE_URL` is an admin URL of a server that preloads
-//! `pg_stat_statements`. Without it the capture starts a Postgres container.
+//! `pg_stat_statements`. Without it the tests start a Postgres container.
 //! `LEDGER_ARM` names the artifact files, `before` or `after`.
+//! `docs/performance-consolidation-last-pass.md` records the result.
 
 #![allow(
     clippy::unwrap_used,
@@ -33,9 +46,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use autumn_harvest::execution::{
+    CONSOLIDATION_PASS_ATTR, LATEST_CONSOLIDATION_PASS_SQL, latest_consolidation_pass,
+    latest_with_search_attrs,
+};
 use autumn_harvest::worker::{DbPool, Worker, WorkerRuntimeConfig};
 use autumn_harvest::{HarvestBuilder, ShardId, WorkerConfig, migrate};
-use autumn_harvest_agent::consolidate::episode_scope;
+use autumn_harvest_agent::consolidate::{CONSOLIDATION_ATTR, episode_scope};
 use autumn_harvest_agent::consolidate_all::{ConsolidateAll, DispatchReport};
 use autumn_harvest_agent::episode::{Episode, EpisodeSettings, EpisodeStore};
 use autumn_harvest_agent::postgres::{self, PostgresAgents, RunState};
@@ -74,6 +91,32 @@ const PASSES_PER_FIRE: u32 = 4;
 /// Background runs per day of history. They carry other attributes.
 const BACKGROUND_PER_DAY: u32 = 20_000;
 
+/// The shape of a seeded history.
+#[derive(Clone, Copy)]
+struct Fixture {
+    /// Running agents, spread over [`KINDS`].
+    agents: u32,
+    /// Background runs per day.
+    background_per_day: u32,
+    /// Dispatcher firings per day. Each one started [`PASSES_PER_FIRE`] passes.
+    fires_per_day: u32,
+}
+
+/// The fixture of the capture.
+const CAPTURE_FIXTURE: Fixture = Fixture {
+    agents: AGENTS,
+    background_per_day: BACKGROUND_PER_DAY,
+    fires_per_day: FIRES_PER_DAY,
+};
+
+/// A smaller fixture for the checks that always run. It keeps each seed to
+/// a few seconds, and still gives each agent tens of passes at 90 days.
+const GUARD_FIXTURE: Fixture = Fixture {
+    agents: 200,
+    background_per_day: 2_000,
+    fires_per_day: 24,
+};
+
 /// The history lengths of the capture, in days.
 const DAYS: [u32; 3] = [7, 30, 90];
 
@@ -101,6 +144,13 @@ fn search_attrs_read_sql(agent: &str) -> String {
                   \"harvest_workflow_executions\".\"started_at\" DESC \
          LIMIT 1"
     )
+}
+
+/// [`LATEST_CONSOLIDATION_PASS_SQL`] with literal values, for `EXPLAIN`.
+fn consolidation_read_sql(agent: &str) -> String {
+    LATEST_CONSOLIDATION_PASS_SQL
+        .replace("$1", "'agent_consolidate'")
+        .replace("$2", &format!("'\"{agent}\"'::jsonb"))
 }
 
 /// The history of one length. Every timestamp derives from `$NOW`, so two
@@ -155,12 +205,13 @@ FROM (SELECT DISTINCT ON (search_attrs -> 'agent_consolidation_of') id
        WHERE workflow_name = 'agent_consolidate'
        ORDER BY search_attrs -> 'agent_consolidation_of', started_at DESC) newest
 WHERE e.id = newest.id
-  AND split_part(e.search_attrs ->> 'agent_consolidation_of', '-', 2)::int % $RUNNING_EVERY = 7;
+  AND substring(e.search_attrs ->> 'agent_consolidation_of' FROM '/a-([0-9]+)$')::int
+      % $RUNNING_EVERY = 7;
 ";
 
-/// The agent ids of the fixture.
-fn agent_ids() -> Vec<AgentId> {
-    (0..AGENTS)
+/// The agent ids of a fixture with `agents` agents.
+fn agent_ids(agents: u32) -> Vec<AgentId> {
+    (0..agents)
         .map(|n| AgentId::new(KINDS[(n % 4) as usize], &format!("a-{n}")).unwrap())
         .collect()
 }
@@ -239,30 +290,30 @@ async fn fresh_database(admin: &str, name: &str) -> String {
     url
 }
 
-/// Seed the history of `days` days at the fixed time `now`.
-async fn seed(conn: &mut AsyncPgConnection, days: u32, now: &str) {
+/// Seed `fixture` with a history of `days` days at the fixed time `now`.
+async fn seed(conn: &mut AsyncPgConnection, fixture: Fixture, days: u32, now: &str) {
     let sql = SEED_SQL
         .replace("$NOW", &format!("timestamptz '{now}'"))
         .replace("$DAYS", &days.to_string())
-        .replace("$BACKGROUND", &BACKGROUND_PER_DAY.to_string())
-        .replace("$FIRES", &FIRES_PER_DAY.to_string())
+        .replace("$BACKGROUND", &fixture.background_per_day.to_string())
+        .replace("$FIRES", &fixture.fires_per_day.to_string())
         .replace("$PASSES", &PASSES_PER_FIRE.to_string())
-        .replace("$AGENTS", &AGENTS.to_string())
+        .replace("$AGENTS", &fixture.agents.to_string())
         .replace("$RUNNING_EVERY", &RUNNING_PASS_EVERY.to_string());
     conn.batch_execute(&sql).await.expect("seed the history");
 }
 
 /// Give each agent that is not idle one pending episode.
 async fn seed_episodes(store: &PostgresEpisodeStore) {
-    for (n, id) in agent_ids().into_iter().enumerate() {
-        if n as u32 % IDLE_EVERY == 0 {
+    for (n, id) in (0..AGENTS).zip(agent_ids(AGENTS)) {
+        if n.is_multiple_of(IDLE_EVERY) {
             continue;
         }
         let episode = Episode {
             id: format!("seed:{id}:s1"),
             text: format!("the last op of {id}"),
             stop: AgentStop::Completed,
-            at_ms: 1_000 + n as i64,
+            at_ms: 1_000 + i64::from(n),
             labels: std::collections::BTreeSet::new(),
         };
         store
@@ -388,7 +439,11 @@ impl StatRow {
         let generic = "SELECT \"harvest_workflow_executions\".\"state\", \
                        \"harvest_workflow_executions\".\"started_at\" \
                        FROM \"harvest_workflow_executions\"";
-        self.query.starts_with(generic) || self.query.contains("'agent_consolidation_of'")
+        // `pg_stat_statements` stores each literal as a parameter, so the
+        // key of the new read shows as `$3`.
+        let keyed = "SELECT state, started_at FROM harvest_workflow_executions \
+                     WHERE workflow_name = $1 AND (search_attrs ->";
+        self.query.starts_with(generic) || self.query.starts_with(keyed)
     }
 
     /// The first 130 characters of the statement, on one line.
@@ -511,7 +566,7 @@ async fn capture(admin: &str, days: u32, out: &mut String, plans: &mut String) {
     let url = fresh_database(admin, &name).await;
     let worker_url = with_user_and_db(&url, WORKER_ROLE, WORKER_ROLE, &name);
     let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-    seed(&mut conn, days, NOW).await;
+    seed(&mut conn, CAPTURE_FIXTURE, days, NOW).await;
     seed_episodes(&PostgresEpisodeStore::new(pool(&url))).await;
     conn.batch_execute("VACUUM ANALYZE")
         .await
@@ -547,6 +602,9 @@ async fn capture(admin: &str, days: u32, out: &mut String, plans: &mut String) {
     stop.store(true, Ordering::SeqCst);
     let waits = sampler.await.expect("the sampler");
     drop(worker);
+    // A backend flushes its statistics about once a second.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let index_scans = index_scans_of(&mut conn).await;
     let RunState::Completed(value) = state else {
         panic!("the firing did not complete: {state:?}");
     };
@@ -565,12 +623,12 @@ async fn capture(admin: &str, days: u32, out: &mut String, plans: &mut String) {
     assert_eq!(report.unreadable, 0, "every agent must be readable");
     assert_eq!(report.failed, 0, "no pass may fail");
 
-    let mut stats = worker_statements(&mut conn).await;
-    let total_buffers: i64 = stats.iter().map(StatRow::buffers).sum();
-    let total_calls: i64 = stats.iter().map(|s| s.calls).sum();
-    let total_wal: i64 = stats.iter().map(|s| s.wal_bytes).sum();
-    let total_temp: i64 = stats.iter().map(|s| s.temp_written).sum();
-    let target: Vec<&StatRow> = stats.iter().filter(|s| s.is_last_pass()).collect();
+    let mut statements = worker_statements(&mut conn).await;
+    let total_buffers: i64 = statements.iter().map(StatRow::buffers).sum();
+    let total_calls: i64 = statements.iter().map(|s| s.calls).sum();
+    let total_wal: i64 = statements.iter().map(|s| s.wal_bytes).sum();
+    let total_temp: i64 = statements.iter().map(|s| s.temp_written).sum();
+    let target: Vec<&StatRow> = statements.iter().filter(|s| s.is_last_pass()).collect();
     let target_buffers: i64 = target.iter().map(|s| s.buffers()).sum();
     let target_calls: i64 = target.iter().map(|s| s.calls).sum();
     let target_rows: i64 = target.iter().map(|s| s.rows).sum();
@@ -589,12 +647,12 @@ async fn capture(admin: &str, days: u32, out: &mut String, plans: &mut String) {
         target_buffers as f64 / target_calls.max(1) as f64,
     );
 
-    stats.sort_by_key(|s| std::cmp::Reverse(s.buffers()));
+    statements.sort_by_key(|s| std::cmp::Reverse(s.buffers()));
     out.push_str(
         "### Top 10 by buffers\n\n| buffers | % | hit | read | calls | rows | statement |\n",
     );
     out.push_str("|--:|--:|--:|--:|--:|--:|---|\n");
-    for s in stats.iter().take(10) {
+    for s in statements.iter().take(10) {
         let _ = writeln!(
             out,
             "| {} | {:.1} | {} | {} | {} | {} | `{}` |",
@@ -607,11 +665,11 @@ async fn capture(admin: &str, days: u32, out: &mut String, plans: &mut String) {
             s.short()
         );
     }
-    stats.sort_by_key(|s| std::cmp::Reverse(s.calls));
+    statements.sort_by_key(|s| std::cmp::Reverse(s.calls));
     out.push_str(
         "\n### Top 10 by calls\n\n| calls | % | buffers | statement |\n|--:|--:|--:|---|\n",
     );
-    for s in stats.iter().take(10) {
+    for s in statements.iter().take(10) {
         let _ = writeln!(
             out,
             "| {} | {:.1} | {} | `{}` |",
@@ -621,12 +679,12 @@ async fn capture(admin: &str, days: u32, out: &mut String, plans: &mut String) {
             s.short()
         );
     }
-    stats.sort_by_key(|s| std::cmp::Reverse(s.wal_bytes));
+    statements.sort_by_key(|s| std::cmp::Reverse(s.wal_bytes));
     out.push_str("\n### Top 10 by WAL bytes\n\n| WAL bytes | calls | statement |\n|--:|--:|---|\n");
-    for s in stats.iter().take(10) {
+    for s in statements.iter().take(10) {
         let _ = writeln!(out, "| {} | {} | `{}` |", s.wal_bytes, s.calls, s.short());
     }
-    let spills: Vec<&StatRow> = stats.iter().filter(|s| s.temp_written > 0).collect();
+    let spills: Vec<&StatRow> = statements.iter().filter(|s| s.temp_written > 0).collect();
     let _ = writeln!(
         out,
         "\nStatements with temp blocks written: {}.",
@@ -672,7 +730,159 @@ async fn capture(admin: &str, days: u32, out: &mut String, plans: &mut String) {
             "-- {days} days: the search-attribute read of {agent} --\n{}\n",
             explain(&mut conn, &search_attrs_read_sql(agent)).await
         );
+        if index_present(&mut conn).await {
+            let _ = write!(
+                plans,
+                "-- {days} days: the consolidation read of {agent} --\n{}\n",
+                explain(&mut conn, &consolidation_read_sql(agent)).await
+            );
+        }
     }
+
+    if index_present(&mut conn).await {
+        let mut agreed = 0;
+        for id in agent_ids(AGENTS) {
+            both_reads(&mut conn, id.as_str()).await;
+            agreed += 1;
+        }
+        let _ = writeln!(
+            out,
+            "Equivalence: the two reads agree for all {agreed} agents of the fixture.\n"
+        );
+        let _ = writeln!(
+            out,
+            "`{PASS_INDEX}`: idx_scan {} in the window, {} bytes.\n",
+            index_scans,
+            index_bytes(&mut conn).await
+        );
+        out.push_str(&write_cost(&mut conn).await);
+    }
+}
+
+/// The index that the migration builds.
+const PASS_INDEX: &str = "idx_harvest_we_consolidation_pass";
+
+/// The plain form of the index of the migration.
+const PASS_INDEX_SQL: &str = "CREATE INDEX idx_harvest_we_consolidation_pass \
+     ON harvest_workflow_executions \
+        (workflow_name, (search_attrs -> 'agent_consolidation_of'), \
+         (state = 'RUNNING'), started_at) \
+     WHERE (search_attrs -> 'agent_consolidation_of') IS NOT NULL";
+
+/// Runs of each kind that the write-cost probe starts and completes.
+const PROBE_RUNS: u32 = 2_000;
+
+#[derive(QueryableByName)]
+struct Count {
+    #[diesel(sql_type = BigInt)]
+    n: i64,
+}
+
+/// True when the migration index exists.
+async fn index_present(conn: &mut AsyncPgConnection) -> bool {
+    let row: Count = diesel::sql_query(format!(
+        "SELECT COUNT(*) AS n FROM pg_class WHERE relname = '{PASS_INDEX}'"
+    ))
+    .get_result(conn)
+    .await
+    .expect("look up the index");
+    row.n > 0
+}
+
+/// The `idx_scan` count of the migration index.
+async fn index_scans_of(conn: &mut AsyncPgConnection) -> i64 {
+    let row: Count = diesel::sql_query(format!(
+        "SELECT COALESCE(SUM(idx_scan), 0)::BIGINT AS n FROM pg_stat_user_indexes \
+         WHERE indexrelname = '{PASS_INDEX}'"
+    ))
+    .get_result(conn)
+    .await
+    .expect("read pg_stat_user_indexes");
+    row.n
+}
+
+/// The size of the migration index.
+async fn index_bytes(conn: &mut AsyncPgConnection) -> i64 {
+    let row: Count = diesel::sql_query(format!(
+        "SELECT pg_relation_size('{PASS_INDEX}')::BIGINT AS n"
+    ))
+    .get_result(conn)
+    .await
+    .expect("read the index size");
+    row.n
+}
+
+/// Start and complete [`PROBE_RUNS`] runs of `workflow_name` with `attrs`.
+/// Return the WAL bytes of the insert and of the update.
+async fn write_probe(
+    conn: &mut AsyncPgConnection,
+    tag: &str,
+    workflow_name: &str,
+    attrs: &str,
+) -> i64 {
+    conn.batch_execute(
+        "SELECT pg_stat_statements_reset(0, \
+           (SELECT oid FROM pg_database WHERE datname = current_database()), 0)",
+    )
+    .await
+    .expect("reset pg_stat_statements");
+    conn.batch_execute(&format!(
+        "INSERT INTO harvest_workflow_executions
+             (id, workflow_name, workflow_id, shard_id, state, input, started_at, created_at,
+              search_attrs)
+         SELECT gen_random_uuid(), '{workflow_name}', 'probe-{tag}-' || g, 0, 'RUNNING', '{{}}',
+                now(), now(), {attrs}
+         FROM generate_series(1, {PROBE_RUNS}) g;
+         UPDATE harvest_workflow_executions SET state = 'COMPLETED', completed_at = now()
+         WHERE workflow_id LIKE 'probe-{tag}-%';"
+    ))
+    .await
+    .expect("run the write probe");
+    let row: Count = diesel::sql_query(
+        "SELECT COALESCE(SUM(wal_bytes), 0)::BIGINT AS n FROM pg_stat_statements \
+         WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+           AND (query LIKE 'INSERT INTO harvest_workflow_executions%' \
+                OR query LIKE '%UPDATE harvest_workflow_executions SET state%')",
+    )
+    .get_result(conn)
+    .await
+    .expect("read the probe WAL");
+    row.n
+}
+
+/// The WAL of pass runs and of other runs, with and without the index.
+async fn write_cost(conn: &mut AsyncPgConnection) -> String {
+    let pass = "jsonb_build_object('agent_consolidation_of', 'support/probe-' || g)";
+    let other = "jsonb_build_object('customer', 'c' || g)";
+    let mut rows = Vec::new();
+    for (arm, drop_first) in [("with index", false), ("without index", true)] {
+        if drop_first {
+            conn.batch_execute(&format!("DROP INDEX {PASS_INDEX}"))
+                .await
+                .expect("drop the index");
+        }
+        let tag = arm.replace(' ', "-");
+        let pass_wal = write_probe(conn, &format!("pass-{tag}"), "agent_consolidate", pass).await;
+        let other_wal = write_probe(conn, &format!("other-{tag}"), "order_flow", other).await;
+        rows.push((arm, pass_wal, other_wal));
+    }
+    conn.batch_execute(PASS_INDEX_SQL)
+        .await
+        .expect("restore the index");
+    let mut out = format!(
+        "### Write cost: {PROBE_RUNS} runs started and completed (pg_stat_statements wal_bytes)\n\n\
+         | arm | pass runs WAL | per pass run | other runs WAL | per other run |\n|---|--:|--:|--:|--:|\n"
+    );
+    for (arm, pass_wal, other_wal) in rows {
+        let _ = writeln!(
+            out,
+            "| {arm} | {pass_wal} | {:.0} | {other_wal} | {:.0} |",
+            pass_wal as f64 / f64::from(PROBE_RUNS),
+            other_wal as f64 / f64::from(PROBE_RUNS)
+        );
+    }
+    out.push('\n');
+    out
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -699,4 +909,235 @@ async fn zz_capture_consolidation_last_pass_evidence() {
     }
     std::fs::write(out_dir.join(format!("{arm}-capture.md")), out).expect("write the capture");
     std::fs::write(out_dir.join(format!("{arm}-plans.txt")), plans).expect("write the plans");
+}
+
+// ---------------------------------------------------------------------------
+// Checks that always run
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_pass_attribute_is_the_indexed_key() {
+    assert_eq!(CONSOLIDATION_ATTR, CONSOLIDATION_PASS_ATTR);
+    assert!(LATEST_CONSOLIDATION_PASS_SQL.contains(&format!("'{CONSOLIDATION_PASS_ATTR}'")));
+}
+
+/// The edge cases of the read. Each row is a pass of `agent_consolidate`
+/// unless it says otherwise. The timestamps are fixed.
+const EDGE_FIXTURE_SQL: &str = r#"
+INSERT INTO harvest_workflow_executions
+    (id, workflow_name, workflow_id, shard_id, state, input, started_at, created_at,
+     completed_at, search_attrs)
+VALUES
+    -- Three ended passes: the newest start wins.
+    (gen_random_uuid(), 'agent_consolidate', 'e1', 0, 'COMPLETED', '{}',
+     '2026-05-01 00:00+00', '2026-05-01 00:00+00', '2026-05-01 00:01+00',
+     '{"agent_consolidation_of": "desk/ended"}'),
+    (gen_random_uuid(), 'agent_consolidate', 'e2', 0, 'FAILED', '{}',
+     '2026-05-03 00:00+00', '2026-05-03 00:00+00', '2026-05-03 00:01+00',
+     '{"agent_consolidation_of": "desk/ended"}'),
+    (gen_random_uuid(), 'agent_consolidate', 'e3', 0, 'CANCELLED', '{}',
+     '2026-05-02 00:00+00', '2026-05-02 00:00+00', '2026-05-02 00:01+00',
+     '{"agent_consolidation_of": "desk/ended"}'),
+    -- An older pass still runs: it comes before a newer ended pass.
+    (gen_random_uuid(), 'agent_consolidate', 'r1', 0, 'RUNNING', '{}',
+     '2026-05-01 00:00+00', '2026-05-01 00:00+00', NULL,
+     '{"agent_consolidation_of": "desk/running"}'),
+    (gen_random_uuid(), 'agent_consolidate', 'r2', 0, 'COMPLETED', '{}',
+     '2026-05-05 00:00+00', '2026-05-05 00:00+00', '2026-05-05 00:01+00',
+     '{"agent_consolidation_of": "desk/running"}'),
+    -- Two passes run: the newer one wins.
+    (gen_random_uuid(), 'agent_consolidate', 't1', 0, 'RUNNING', '{}',
+     '2026-05-01 00:00+00', '2026-05-01 00:00+00', NULL,
+     '{"agent_consolidation_of": "desk/two"}'),
+    (gen_random_uuid(), 'agent_consolidate', 't2', 0, 'RUNNING', '{}',
+     '2026-05-04 00:00+00', '2026-05-04 00:00+00', NULL,
+     '{"agent_consolidation_of": "desk/two"}'),
+    -- Two ended passes with the same start: the result is the same pair.
+    (gen_random_uuid(), 'agent_consolidate', 'd1', 0, 'COMPLETED', '{}',
+     '2026-05-06 00:00+00', '2026-05-06 00:00+00', '2026-05-06 00:01+00',
+     '{"agent_consolidation_of": "desk/tie"}'),
+    (gen_random_uuid(), 'agent_consolidate', 'd2', 0, 'COMPLETED', '{}',
+     '2026-05-06 00:00+00', '2026-05-06 00:00+00', '2026-05-06 00:02+00',
+     '{"agent_consolidation_of": "desk/tie"}'),
+    -- More attributes than the key: it counts.
+    (gen_random_uuid(), 'agent_consolidate', 'm1', 0, 'COMPLETED', '{}',
+     '2026-05-07 00:00+00', '2026-05-07 00:00+00', '2026-05-07 00:01+00',
+     '{"agent_consolidation_of": "desk/mesh", "agent_mesh": "m"}'),
+    -- Another workflow with the key: neither read counts it.
+    (gen_random_uuid(), 'agent', 'desk/mesh', 0, 'RUNNING', '{}',
+     '2026-05-08 00:00+00', '2026-05-08 00:00+00', NULL,
+     '{"agent_consolidation_of": "desk/mesh"}'),
+    -- An array and an object under the key: `@>` matches neither.
+    (gen_random_uuid(), 'agent_consolidate', 'a1', 0, 'RUNNING', '{}',
+     '2026-05-09 00:00+00', '2026-05-09 00:00+00', NULL,
+     '{"agent_consolidation_of": ["desk/shape"]}'),
+    (gen_random_uuid(), 'agent_consolidate', 'o1', 0, 'RUNNING', '{}',
+     '2026-05-09 00:00+00', '2026-05-09 00:00+00', NULL,
+     '{"agent_consolidation_of": {"desk/shape": 1}}'),
+    -- A JSON null under the key, no attributes, and no attribute column.
+    (gen_random_uuid(), 'agent_consolidate', 'n1', 0, 'RUNNING', '{}',
+     '2026-05-09 00:00+00', '2026-05-09 00:00+00', NULL,
+     '{"agent_consolidation_of": null}'),
+    (gen_random_uuid(), 'agent_consolidate', 'n2', 0, 'RUNNING', '{}',
+     '2026-05-09 00:00+00', '2026-05-09 00:00+00', NULL, '{}'),
+    (gen_random_uuid(), 'agent_consolidate', 'n3', 0, 'RUNNING', '{}',
+     '2026-05-09 00:00+00', '2026-05-09 00:00+00', NULL, NULL),
+    -- A name with a quote and a backslash, as `AgentId` allows.
+    (gen_random_uuid(), 'agent_consolidate', 'q1', 0, 'COMPLETED', '{}',
+     '2026-05-10 00:00+00', '2026-05-10 00:00+00', '2026-05-10 00:01+00',
+     '{"agent_consolidation_of": "desk/q\"\\x"}');
+
+-- A pass that a shard move sealed: neither read filters it.
+INSERT INTO harvest_workflow_executions
+    (id, workflow_name, workflow_id, shard_id, state, input, started_at, created_at,
+     search_attrs, migrated_to_shard, migrated_at)
+VALUES
+    (gen_random_uuid(), 'agent_consolidate', 's1', 0, 'MIGRATED', '{}',
+     '2026-05-11 00:00+00', '2026-05-11 00:00+00',
+     '{"agent_consolidation_of": "desk/moved"}', 1, '2026-05-11 00:01+00');
+"#;
+
+/// Read the last pass of `agent` both ways. Panic when the reads differ.
+///
+/// On a tie of two ended passes with the same start, each read may return
+/// either state. The caller reads only whether the pass runs and when it
+/// started, so the check compares that pair. Every other case compares the
+/// state too.
+async fn both_reads(
+    conn: &mut AsyncPgConnection,
+    agent: &str,
+) -> Option<(String, jiff::Timestamp)> {
+    let new = latest_consolidation_pass(conn, "agent_consolidate", agent)
+        .await
+        .expect("latest_consolidation_pass");
+    let attrs = serde_json::json!({ CONSOLIDATION_PASS_ATTR: agent });
+    let old = latest_with_search_attrs(conn, "agent_consolidate", &attrs)
+        .await
+        .expect("latest_with_search_attrs");
+    let key = |row: &Option<(String, jiff::Timestamp)>| {
+        row.as_ref().map(|(state, at)| (state == "RUNNING", *at))
+    };
+    assert_eq!(key(&new), key(&old), "the reads of {agent} differ");
+    new
+}
+
+/// A fresh migrated database for a check.
+async fn check_database(name: &str) -> (String, Option<ContainerAsync<Postgres>>) {
+    let (admin, container) = server().await;
+    let url = fresh_database(&admin, name).await;
+    (url, container)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_consolidation_read_matches_the_search_attrs_read() {
+    let (url, _container) = check_database("ledger_consolidation_eq").await;
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    conn.batch_execute(EDGE_FIXTURE_SQL)
+        .await
+        .expect("seed the edge fixture");
+    let at = |text: &str| text.parse::<jiff::Timestamp>().unwrap();
+    let cases = [
+        ("desk/ended", Some(("FAILED", "2026-05-03T00:00:00Z"))),
+        ("desk/running", Some(("RUNNING", "2026-05-01T00:00:00Z"))),
+        ("desk/two", Some(("RUNNING", "2026-05-04T00:00:00Z"))),
+        ("desk/tie", Some(("COMPLETED", "2026-05-06T00:00:00Z"))),
+        ("desk/mesh", Some(("COMPLETED", "2026-05-07T00:00:00Z"))),
+        ("desk/shape", None),
+        ("desk/q\"\\x", Some(("COMPLETED", "2026-05-10T00:00:00Z"))),
+        ("desk/moved", Some(("MIGRATED", "2026-05-11T00:00:00Z"))),
+        ("desk/unknown", None),
+    ];
+    for (agent, expected) in cases {
+        let got = both_reads(&mut conn, agent).await;
+        let expected = expected.map(|(state, started)| (state.to_owned(), at(started)));
+        assert_eq!(got, expected, "the last pass of {agent}");
+    }
+
+    // The production shape, with the index: every agent, both ways. More
+    // than five calls of the prepared read reach its generic plan.
+    let fixture = Fixture {
+        agents: 200,
+        background_per_day: 2_000,
+        fires_per_day: 24,
+    };
+    seed(&mut conn, fixture, 30, "2026-06-01 18:00:00+00").await;
+    conn.batch_execute("ANALYZE harvest_workflow_executions")
+        .await
+        .expect("analyze");
+    let mut found = 0;
+    for id in agent_ids(fixture.agents) {
+        if both_reads(&mut conn, id.as_str()).await.is_some() {
+            found += 1;
+        }
+    }
+    assert_eq!(
+        found, fixture.agents,
+        "each agent of the fixture has passes"
+    );
+    eprintln!(
+        "equivalence confirmed: {} edge reads and {found} fixture reads agree",
+        cases.len()
+    );
+}
+
+/// The shared buffers of the top node of a plan: hits plus reads.
+fn top_buffers(plan: &str) -> u64 {
+    let field = |line: &str, key: &str| -> u64 {
+        line.find(key).map_or(0, |start| {
+            line[start + key.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0)
+        })
+    };
+    let line = plan
+        .lines()
+        .find(|l| l.trim_start().starts_with("Buffers: shared"))
+        .unwrap_or_else(|| panic!("the plan has no buffer line:\n{plan}"));
+    field(line, "hit=") + field(line, "read=")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_consolidation_read_stays_flat_as_history_grows() {
+    let mut report = String::new();
+    let mut sizes = Vec::new();
+    for days in DAYS {
+        let (url, _container) = check_database(&format!("ledger_consolidation_flat_{days}d")).await;
+        let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+        seed(&mut conn, GUARD_FIXTURE, days, "2026-06-01 18:00:00+00").await;
+        // The vacuum empties the pending list of the GIN index. A pending
+        // list makes the older read cost vary with the last flush.
+        conn.batch_execute("VACUUM ANALYZE harvest_workflow_executions")
+            .await
+            .expect("analyze");
+        // A due agent, and an agent whose newest pass still runs.
+        for agent in ["support/a-4", "research/a-57"] {
+            let new = explain(&mut conn, &consolidation_read_sql(agent)).await;
+            assert!(
+                new.contains(PASS_INDEX) && !new.contains("Sort"),
+                "{days} days: the read of {agent} must walk {PASS_INDEX} with no sort:\n{new}"
+            );
+            let old = explain(&mut conn, &search_attrs_read_sql(agent)).await;
+            sizes.push((days, agent, top_buffers(&new), top_buffers(&old)));
+            let _ = writeln!(
+                report,
+                "{days} days, {agent}: consolidation read {} buffers, search-attribute read {} buffers",
+                top_buffers(&new),
+                top_buffers(&old)
+            );
+        }
+    }
+    eprint!("{report}");
+    let first = sizes.iter().find(|s| s.0 == DAYS[0]).unwrap();
+    let last = sizes.iter().rev().find(|s| s.0 == DAYS[2]).unwrap();
+    assert!(
+        sizes.iter().all(|s| s.2 <= 8),
+        "the consolidation read must stay at a few buffers:\n{report}"
+    );
+    assert!(
+        last.3 >= first.3 * 3,
+        "the fixture must make the older read grow, or this check proves nothing:\n{report}"
+    );
 }
