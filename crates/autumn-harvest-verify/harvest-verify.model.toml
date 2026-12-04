@@ -1639,7 +1639,7 @@ reason = "context/workflow/logging.rs. `WorkflowLogger::emit` (context/workflow/
 [[non_sink]]
 path = "metrics"
 receiver = "WorkflowContext"
-reason = "context/workflow/info.rs returns a `UserMetrics` handle. `UserMetrics::{counter,gauge,histogram}` (telemetry.rs:3496/3512/3528) are \"Suppressed during workflow replay and when telemetry is disabled\" and push no command. AC4 (#532) names this surface explicitly."
+reason = "context/workflow/info.rs returns a `UserMetrics` handle. `UserMetrics::{counter,gauge,histogram}` (telemetry/user_metrics.rs) are \"Suppressed during workflow replay and when telemetry is disabled\" and push no command. AC4 (#532) names this surface explicitly."
 [[non_sink]]
 path = "new_for_handler"
 receiver = "WorkflowContext"
@@ -1954,15 +1954,15 @@ reason = "Activity-side: the queue this activity was claimed from (context/activ
 [[non_sink]]
 path = "counter"
 receiver = "UserMetrics"
-reason = "telemetry.rs:3496; \"Suppressed during workflow replay and when telemetry is disabled.\" Pushes no command (AC4 / issue #532)."
+reason = "telemetry/user_metrics.rs; \"Suppressed during workflow replay and when telemetry is disabled.\" Pushes no command (AC4 / issue #532)."
 [[non_sink]]
 path = "gauge"
 receiver = "UserMetrics"
-reason = "telemetry.rs:3512; \"Suppressed during workflow replay and when telemetry is disabled.\" Pushes no command (AC4 / issue #532)."
+reason = "telemetry/user_metrics.rs; \"Suppressed during workflow replay and when telemetry is disabled.\" Pushes no command (AC4 / issue #532)."
 [[non_sink]]
 path = "histogram"
 receiver = "UserMetrics"
-reason = "telemetry.rs:3528; \"Suppressed during workflow replay and when telemetry is disabled.\" Pushes no command (AC4 / issue #532)."
+reason = "telemetry/user_metrics.rs; \"Suppressed during workflow replay and when telemetry is disabled.\" Pushes no command (AC4 / issue #532)."
 [[non_sink]]
 path = "info"
 receiver = "WorkflowLogger"

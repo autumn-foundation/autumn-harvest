@@ -1,0 +1,32 @@
+# Ledger profiles for `crates/autumn-harvest/src/workers/fleet.rs`. See `docs/ledger/README.md`.
+
+["fleet_health"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+
+["get_worker"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_task_queue", "harvest_workers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"
+
+["list_workers"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"
+
+["live_workers_on_queue"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"

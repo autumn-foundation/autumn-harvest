@@ -1,0 +1,233 @@
+//! The public result and option types of the runtime.
+
+use autumn_harvest::{ExecutionId, ExternalActivityToken, UpdateId, WorkflowIdReusePolicy};
+use serde_json::Value;
+
+use crate::error::SqliteError;
+
+/// The status of an execution after a driver step.
+#[derive(Debug)]
+pub enum RunState {
+    /// The workflow reached a terminal success with this output.
+    Completed(Value),
+    /// The workflow returned an error.
+    Failed(String),
+    /// Made durable progress this cycle; not yet terminal or blocked.
+    InProgress,
+    /// Blocked awaiting a named signal that has not been delivered.
+    WaitingSignal(String),
+    /// Blocked awaiting a durable timer that has not yet fired.
+    WaitingTimer,
+    /// Blocked awaiting the result of an external activity. The token names
+    /// one that the body awaits. Settle it with
+    /// [`SqliteRuntime::complete_external`](crate::SqliteRuntime::complete_external) or [`SqliteRuntime::fail_external`](crate::SqliteRuntime::fail_external),
+    /// then drive the run again. Its deadline can also end the wait, so a
+    /// later drive can time it out.
+    WaitingExternal(ExternalActivityToken),
+    /// Blocked awaiting the named workflow mutex (issue #2029). Another run
+    /// holds the key, or is ahead in its queue. A drive after the release
+    /// grants it.
+    WaitingMutex(String),
+    /// The run passed its `execution_timeout` and ended `TIMED_OUT` (issue
+    /// #2029). The payload is the stored error.
+    TimedOut(String),
+    /// The run ended `CANCELLED` (issue #2021). The payload is the reason.
+    Cancelled(String),
+    /// The run ended `TERMINATED` (issue #2021). The payload is the reason, not
+    /// the state name that [`ExecutionOutcome::Terminated`] carries.
+    Terminated(String),
+    /// The run continued as new (issue #2023). It is sealed
+    /// `CONTINUED_AS_NEW`. Drive the successor with this id.
+    ContinuedAsNew(ExecutionId),
+    /// Blocked awaiting another run that is not terminal (issue #2026).
+    ///
+    /// The id names the run this run waits on directly: an awaited child or an
+    /// `await_external_workflow` target. That run can wait on another run in
+    /// turn. Call `run_until_blocked` on it to find the run that needs input.
+    ///
+    /// This state wins over the other waits, because the runtime can drive
+    /// that run itself. The run can also wait on a timer, such as a child
+    /// deadline. Drive it again after the deadline.
+    WaitingWorkflow(ExecutionId),
+}
+
+/// The stored, non-driving outcome of an execution — a pure read accessor.
+#[derive(Debug, Clone)]
+pub enum ExecutionOutcome {
+    /// Still non-terminal.
+    Running,
+    /// Completed with this output.
+    Completed(Value),
+    /// Failed with this error.
+    Failed(String),
+    /// A terminal state OTHER than a clean success/failure — inert and never
+    /// resumable, but carrying no output (unlike [`Self::Completed`]) and no
+    /// failure error (unlike [`Self::Failed`]). [`SqliteRuntime::cancel`](crate::SqliteRuntime::cancel) and
+    /// [`SqliteRuntime::terminate`](crate::SqliteRuntime::terminate) write `CANCELLED` and `TERMINATED` (issue
+    /// #2021). A `continue_as_new` (issue #2023) or a reuse-policy replace
+    /// (issue #1068) writes `CONTINUED_AS_NEW`. [`SqliteRuntime::successor`](crate::SqliteRuntime::successor)
+    /// tells those two apart. A drive returns the cancel or terminate reason in
+    /// [`RunState`]. Another run can also cancel a run (issue #2026).
+    /// The payload is the RAW stored state name (e.g. `"CONTINUED_AS_NEW"`) so a
+    /// caller can distinguish which terminal it is. These report as terminal, not
+    /// as [`Self::Running`], to match the driver's `erase::is_terminal_state`
+    /// short-circuit (PR #1080). A client polling a superseded prior must see
+    /// it end, not spin forever.
+    Terminated(String),
+}
+
+/// What one drive pass did. See [`SqliteRuntime::poll_once_reporting`](crate::SqliteRuntime::poll_once_reporting).
+#[derive(Debug)]
+pub struct PassReport {
+    /// A run moved in this pass.
+    pub progressed: bool,
+    /// The first error of one run in this pass. The other runs still moved.
+    pub error: Option<SqliteError>,
+}
+
+/// The result of a start-boundary reuse-policy decision (issue #1068) — returned by
+/// [`SqliteRuntime::start_workflow_with_reuse_policy`](crate::SqliteRuntime::start_workflow_with_reuse_policy).
+///
+/// Mirrors the Postgres core start path's `started_fresh` reporting. `created`
+/// tells a freshly inserted run from an attach or a return of an existing run.
+/// So the caller learns whether its call started the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartOutcome {
+    /// The execution the start resolved to. It is a new id when `created`, or
+    /// the existing run's id when the policy attached to or returned it.
+    pub exec_id: ExecutionId,
+    /// `true` for a fresh insert (a new `WorkflowStarted` was appended); `false`
+    /// when the policy returned an existing execution without starting a new run.
+    pub created: bool,
+}
+
+/// Options for [`SqliteRuntime::start_workflow_with_options`](crate::SqliteRuntime::start_workflow_with_options) (issue #2027).
+#[derive(Debug, Clone, Default)]
+pub struct StartOptions {
+    /// The business workflow id. `None` or a blank id gives a fresh run.
+    pub workflow_id: Option<String>,
+    /// What to do when a run with this workflow id exists.
+    pub reuse_policy: WorkflowIdReusePolicy,
+    /// A JSON value stored with the run. No command changes it later.
+    pub memo: Option<Value>,
+    /// The search attributes at start. Each value is a JSON primitive.
+    pub search_attributes: serde_json::Map<String, Value>,
+}
+
+impl StartOptions {
+    /// Options with no workflow id, the default reuse policy, no memo and no
+    /// search attributes.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the business workflow id.
+    #[must_use]
+    pub fn workflow_id(mut self, id: impl Into<String>) -> Self {
+        self.workflow_id = Some(id.into());
+        self
+    }
+
+    /// Set the reuse policy.
+    #[must_use]
+    pub const fn reuse_policy(mut self, policy: WorkflowIdReusePolicy) -> Self {
+        self.reuse_policy = policy;
+        self
+    }
+
+    /// Set the memo.
+    #[must_use]
+    pub fn memo(mut self, memo: Value) -> Self {
+        self.memo = Some(memo);
+        self
+    }
+
+    /// Set the search attribute `key` to `value`.
+    #[must_use]
+    pub fn search_attribute(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.search_attributes.insert(key.into(), value);
+        self
+    }
+}
+
+/// An update that the runtime admitted (issue #2489). See
+/// [`SqliteRuntime::update_admitted`](crate::SqliteRuntime::update_admitted).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct AdmittedUpdate {
+    /// The id that `UpdateAdmitted` records.
+    pub update_id: UpdateId,
+    /// The handler output, or its error.
+    pub result: Result<Value, String>,
+}
+
+/// The result of [`SqliteRuntime::send_signal_by_workflow_id`](crate::SqliteRuntime::send_signal_by_workflow_id) (issue #2028).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignalDelivery {
+    /// The run that holds the signal.
+    pub exec_id: ExecutionId,
+    /// `true` when this call staged the signal. `false` when the idempotency
+    /// key was already staged in the `(workflow_name, workflow_id)` chain.
+    pub delivered: bool,
+}
+
+/// The request of [`SqliteRuntime::signal_with_start`](crate::SqliteRuntime::signal_with_start) (issue #2028).
+#[derive(Debug, Clone)]
+pub struct SignalWithStart<'a> {
+    /// The registered workflow type.
+    pub workflow_name: &'a str,
+    /// The business id. It must not be blank.
+    pub workflow_id: &'a str,
+    /// The input of a fresh run. An attach ignores it.
+    pub input: Value,
+    /// The reuse policy for a prior run of the key.
+    pub reuse_policy: WorkflowIdReusePolicy,
+    /// The signal name.
+    pub signal_name: &'a str,
+    /// The signal payload.
+    pub signal_payload: Value,
+    /// An optional idempotency key. An empty key is no key.
+    pub idempotency_key: Option<&'a str>,
+}
+
+/// The result of [`SqliteRuntime::signal_with_start`](crate::SqliteRuntime::signal_with_start) (issue #2028).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignalWithStartOutcome {
+    /// The run that holds the signal.
+    pub exec_id: ExecutionId,
+    /// `true` when this call started the run.
+    pub started_fresh: bool,
+    /// `true` when this call staged the signal. `false` when the idempotency
+    /// key was already staged.
+    pub signal_delivered: bool,
+}
+
+/// The `error_type` of the `WorkflowFailed` event that seals an execution
+/// which reached an unsupported feature (issue #1834).
+pub const UNSUPPORTED_FEATURE_ERROR_TYPE: &str = "UnsupportedFeature";
+
+/// The time limit for the replay that rebuilds update handlers, and the
+/// default limit for an update handler (issue #2025). It matches the
+/// `WorkflowTestEnv` mid-run limit.
+pub(super) const UPDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The size of the prepared-statement cache of the runtime connection.
+///
+/// It must exceed the distinct statements of the drive path, or the cache
+/// evicts a statement that the next cycle needs. The path has under 100. A
+/// cached statement holds a few kilobytes.
+pub(super) const STATEMENT_CACHE_CAPACITY: usize = 128;
+
+/// Maximum driver iterations before declaring a runaway. This is a safety bound
+/// only; the supported scenarios converge in a handful of cycles.
+pub(super) const MAX_ITERATIONS: usize = 10_000;
+
+/// Bounded consecutive-panic budget for a `#[workflow]` handler that panics
+/// (issue #782 analog). A contained panic re-drives the UNCHANGED history up
+/// to this many times. Then the run is sealed terminally `FAILED`. This buys
+/// time for a hotfix or rollback, instead of closing a transiently-panicking
+/// or fixable run on the first strike. With `3`, strikes 1 and 2 are non-terminal (surfaced as
+/// [`SqliteError::WorkflowPanicked`]) and strike 3 seals the run. Mirrors the
+/// Postgres worker's default `workflow_panic_max_attempts`.
+pub(super) const WORKFLOW_PANIC_MAX_ATTEMPTS: u32 = 3;

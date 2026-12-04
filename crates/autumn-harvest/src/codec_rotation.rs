@@ -3743,6 +3743,7 @@ mod tests {
         let context = crate::module_source("context");
         let timeout = crate::module_source("timeout");
         let execution = crate::module_source("execution");
+        let retention = crate::module_source("retention");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout/", timeout.as_str()),
@@ -3750,7 +3751,7 @@ mod tests {
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
             ("context/", context.as_str()),
-            ("retention.rs", include_str!("retention.rs")),
+            ("retention/", retention.as_str()),
             ("testing.rs", include_str!("testing.rs")),
             ("reset.rs", include_str!("reset.rs")),
             ("handle.rs", include_str!("handle.rs")),
@@ -3838,6 +3839,7 @@ mod tests {
         let context = crate::module_source("context");
         let timeout = crate::module_source("timeout");
         let execution = crate::module_source("execution");
+        let retention = crate::module_source("retention");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
             ("timeout/", timeout.as_str()),
@@ -3846,7 +3848,7 @@ mod tests {
             ("poison_pill.rs", include_str!("poison_pill.rs")),
             ("context/", context.as_str()),
             ("reset.rs", include_str!("reset.rs")),
-            ("retention.rs", include_str!("retention.rs")),
+            ("retention/", retention.as_str()),
             ("testing.rs", include_str!("testing.rs")),
             ("external_task.rs", include_str!("external_task.rs")),
             (

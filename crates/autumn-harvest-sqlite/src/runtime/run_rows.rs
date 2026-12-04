@@ -1,0 +1,225 @@
+//! Execution rows, successors and workflow retries.
+
+use autumn_harvest::payload_depth::PAYLOAD_TOO_DEEP_ERROR_TYPE;
+use autumn_harvest::{ExecutionId, WorkflowEvent};
+use rusqlite::Connection;
+use serde_json::Value;
+
+use crate::error::SqliteResult;
+use crate::{queue, store};
+
+use super::outcome::StartOutcome;
+use super::start_tx::FreshRun;
+use super::support::duration_to_millis_ceil;
+
+/// Delete the pending tasks, unfired timers and staged signals of a sealed
+/// `exec`, inside the caller's transaction. No drive uses them again, and
+/// retention removes them only with the whole run (issue #2031). A keyed
+/// signal stays, so a retry of its key still dedupes (issue #2028).
+pub(super) fn delete_open_rows(conn: &Connection, exec: ExecutionId) -> SqliteResult<()> {
+    queue::delete_pending_tasks_for_execution(conn, exec)?;
+    queue::delete_unfired_timers_for_execution(conn, exec)?;
+    queue::delete_undelivered_signals_for_execution(conn, exec)?;
+    Ok(())
+}
+
+/// Insert a fresh execution row + its `WorkflowStarted` event inside the caller's
+/// start transaction (issue #1068), returning a `created == true`
+/// [`StartOutcome`]. `Some(id)` in `business_id` records the caller's verbatim
+/// business `workflow_id`. `None` defaults it to the new exec-id string form, so
+/// `ctx.info().workflow_id` is never empty and is distinct per run (issue #698).
+/// The `input` is moved into the `WorkflowStarted` event (borrowed once for the
+/// row insert first), so it is serialized exactly once.
+pub(super) fn insert_fresh_execution(
+    conn: &Connection,
+    workflow_name: &str,
+    business_id: Option<&str>,
+    input: Value,
+    fresh: FreshRun<'_>,
+) -> SqliteResult<StartOutcome> {
+    let exec = ExecutionId::new();
+    let workflow_id = business_id.map_or_else(|| exec.to_string(), str::to_string);
+    insert_run(conn, exec, workflow_name, &workflow_id, input, fresh)?;
+    Ok(StartOutcome {
+        exec_id: exec,
+        created: true,
+    })
+}
+
+/// The memo and the search attributes that a new run starts with (issue
+/// #2027).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct RunFields<'a> {
+    pub(super) memo: Option<&'a Value>,
+    pub(super) search_attrs: Option<&'a serde_json::Map<String, Value>>,
+}
+
+/// Insert a `RUNNING` row for `exec` and its `WorkflowStarted` event. A
+/// start, a continue-as-new successor and a retry successor share it.
+///
+/// `started_at` is the epoch-millisecond start of the run. `WorkflowStarted`
+/// carries it, as Postgres stamps its target start time. `ctx.deadline()`
+/// counts from it, so it matches the stored deadline (issue #2029).
+///
+/// The row stores the event time as `started_at` in microseconds (issue
+/// #2027), so a time filter and the history agree.
+pub(super) fn insert_run(
+    conn: &Connection,
+    exec: ExecutionId,
+    workflow_name: &str,
+    workflow_id: &str,
+    input: Value,
+    fresh: FreshRun<'_>,
+) -> SqliteResult<()> {
+    store::insert_execution_with_config(
+        conn,
+        exec,
+        workflow_name,
+        workflow_id,
+        &input,
+        fresh.config,
+    )?;
+    let started_at = autumn_harvest::time::from_millisecond_clamped(fresh.started_at);
+    store::set_start_fields(
+        conn,
+        exec,
+        started_at.as_microsecond(),
+        fresh.fields.memo,
+        fresh.fields.search_attrs,
+    )?;
+    store::append_event(
+        conn,
+        exec,
+        &WorkflowEvent::workflow_started(input, started_at),
+    )
+}
+
+/// The [`store::RunConfig`] of a successor of a run with `config` (issue
+/// #2029).
+///
+/// The successor keeps the timeout and the retry policy. Its deadline counts
+/// from `anchor`, its own start. A continue-as-new starts at attempt 1. A
+/// retry passes the next attempt and the failed run.
+pub(super) fn successor_config(
+    config: store::RunConfig,
+    anchor: i64,
+    start_at: Option<i64>,
+    attempt: u32,
+    retry_of: Option<ExecutionId>,
+) -> store::RunConfig {
+    let deadline_at = config
+        .execution_timeout_ms
+        .map(|ms| anchor.saturating_add(ms));
+    store::RunConfig {
+        execution_timeout_ms: config.execution_timeout_ms,
+        deadline_at,
+        start_at,
+        attempt,
+        retry_policy_json: config.retry_policy_json,
+        retry_of,
+        local_retry_at: None,
+    }
+}
+
+/// A workflow retry that a failed run starts (issue #2029).
+pub(super) struct RetryPlan {
+    /// The attempt number of the successor.
+    attempt: u32,
+    /// The epoch-millisecond start of the successor, after its backoff.
+    start_at: i64,
+}
+
+/// The retry of a run that failed with `failure`, if its frozen policy allows
+/// one (issue #2029).
+///
+/// The rules are the Postgres ones. A run retries while its attempt is below
+/// `max_attempts`. A `HandlerPanic` never retries. A typed failure retries
+/// unless the policy lists its type. A legacy failure retries unless the
+/// policy lists its message. The backoff uses the policy and a seed from the
+/// failed exec id. This arm sees only an author failure, so non-determinism,
+/// a cap, an unsupported feature and a timeout never retry.
+pub(super) fn retry_plan(
+    config: &store::RunConfig,
+    failure: &autumn_harvest::failure::DecodedWorkflowFailure,
+    exec: ExecutionId,
+    now: i64,
+) -> SqliteResult<Option<RetryPlan>> {
+    let Some(json) = &config.retry_policy_json else {
+        return Ok(None);
+    };
+    let policy: autumn_harvest::policy::RetryPolicy = serde_json::from_str(json)?;
+    let error_type = failure.error_type.as_deref();
+    if config.attempt >= policy.max_attempts
+        || error_type == Some(autumn_harvest::failure::ERROR_TYPE_HANDLER_PANIC)
+        // A deep result is the same on every attempt (issue #2224).
+        || error_type == Some(PAYLOAD_TOO_DEEP_ERROR_TYPE)
+    {
+        return Ok(None);
+    }
+    let non_retryable = error_type.map_or_else(
+        || policy.is_non_retryable(None, &failure.message),
+        |kind| policy.is_non_retryable(Some(kind), ""),
+    );
+    if non_retryable {
+        return Ok(None);
+    }
+    // The seed is the one the Postgres worker uses, so the jitter matches.
+    let seed = u64::from_le_bytes(exec.as_uuid().as_bytes()[..8].try_into().unwrap_or([0; 8]));
+    let delay =
+        autumn_harvest::policy::compute_retry_delay_with_seed(&policy, config.attempt, seed);
+    Ok(Some(RetryPlan {
+        attempt: config.attempt.saturating_add(1),
+        start_at: now.saturating_add(duration_to_millis_ceil(delay)),
+    }))
+}
+
+/// Start the retry of the failed `exec`, inside its failure transaction
+/// (issue #2029).
+///
+/// The successor gets the same input, timeout and policy, and the next
+/// attempt. Its `workflow_id` is its own exec id, as on Postgres. Every signal
+/// row of `exec` moves to it, undelivered. The failed run then gets
+/// `WorkflowRetryScheduled` after its `WorkflowFailed`.
+pub(super) fn start_retry(
+    conn: &Connection,
+    exec: ExecutionId,
+    workflow_name: &str,
+    config: store::RunConfig,
+    plan: &RetryPlan,
+) -> SqliteResult<()> {
+    let successor = ExecutionId::new();
+    let input = store::execution_input(conn, exec)?;
+    let config = successor_config(
+        config,
+        plan.start_at,
+        Some(plan.start_at),
+        plan.attempt,
+        Some(exec),
+    );
+    insert_run(
+        conn,
+        successor,
+        workflow_name,
+        &successor.to_string(),
+        input,
+        FreshRun {
+            config: &config,
+            started_at: plan.start_at,
+            fields: RunFields::default(),
+            input_check: None,
+        },
+    )?;
+    // A retry is the same logical run. It keeps the memo, the search
+    // attributes (issue #2027) and the schedule (issue #2031), as on Postgres.
+    store::copy_inherited_fields(conn, exec, successor)?;
+    queue::move_all_signals_to_retry(conn, exec, successor)?;
+    store::append_event(
+        conn,
+        exec,
+        &WorkflowEvent::WorkflowRetryScheduled {
+            retry_exec_id: successor,
+            attempt: plan.attempt,
+            fire_at: autumn_harvest::time::from_millisecond_clamped(plan.start_at),
+        },
+    )
+}

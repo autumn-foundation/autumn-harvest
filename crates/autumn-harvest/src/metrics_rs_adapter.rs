@@ -34,7 +34,7 @@
 //!     .build();
 //! ```
 //!
-//! All `METRIC_*` names from `telemetry.rs` are forwarded verbatim so
+//! All `METRIC_*` names from the `telemetry` module are forwarded verbatim so
 //! Prometheus metric names follow the standard dot-to-underscore conversion
 //! applied by `metrics-exporter-prometheus` (e.g.
 //! `harvest_workflow_started_total`).
