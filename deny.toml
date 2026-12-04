@@ -498,7 +498,7 @@ ignore = true
 # proven by a rehearsal, not by inertia.
 #
 # Ballast rehearsed croner 2.2 -> 3.0.1 (PR #2142, 2026-10-12): migrated all
-# 4 call sites (`policy.rs` x2, `scheduler.rs` x2) to the 3.x `CronParser`
+# 4 call sites (`policy.rs` x2, `scheduler/` x2) to the 3.x `CronParser`
 # builder API and ran the full `scheduler::tests` suite. It found a real
 # correctness regression, not just an API rename — 3 of 98 tests failed
 # (`plan_backfill_timestamps_hourly_cron_inclusive_bounds`,

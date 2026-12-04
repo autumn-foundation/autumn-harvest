@@ -9,7 +9,7 @@
 //! (`scheduler::sample_overdue_schedules`) against a real Postgres container.
 //! They assert that it emits the `harvest.schedule.overdue` gauge correctly.
 //! The DB path here covers AC3 (intentionally-not-firing states) and the
-//! at-capacity false-positive guard. `scheduler.rs` unit-tests the pure
+//! at-capacity false-positive guard. `scheduler/` unit-tests the pure
 //! predicate (`schedule_overdue`) without a database.
 
 use std::sync::Mutex;

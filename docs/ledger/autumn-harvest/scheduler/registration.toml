@@ -1,0 +1,32 @@
+# Ledger profiles for `crates/autumn-harvest/src/scheduler/registration.rs`. See `docs/ledger/README.md`.
+
+["dag_registration_is_converged"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
+
+["find_converged_workflow_schedule"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
+
+["try_take_registration_lock"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
+
+["wait_for_registration_lock"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"

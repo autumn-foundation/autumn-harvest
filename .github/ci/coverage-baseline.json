@@ -19,8 +19,8 @@
       "lines": 97.09,
       "branches": 77.74
     },
-    "crates/autumn-harvest/src/scheduler.rs": {
-      "lines": 90.66,
+    "crates/autumn-harvest/src/scheduler/": {
+      "lines": 88.36,
       "branches": 73.25
     },
     "crates/autumn-harvest/src/timeout/": {

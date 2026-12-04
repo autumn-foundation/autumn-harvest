@@ -67,7 +67,7 @@ Walks through recorded `WorkflowEvent`s during replay:
 - `LISTEN/NOTIFY` for low-latency dispatch (no polling backoff needed)
 - Dead letter queue for exhausted retries
 
-### 6. DAG Scheduler (`scheduler.rs`)
+### 6. DAG Scheduler (`scheduler/`)
 
 - Declare DAGs of activities with trigger rules
 - Cron/interval scheduling via `croner` crate
