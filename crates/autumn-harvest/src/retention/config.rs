@@ -429,7 +429,7 @@ impl RetentionConfig {
     /// ([`with_max_age`](Self::with_max_age)). A summary is created only when
     /// the history is deleted. With a summary window at or below the history
     /// window, the GC takes the summary almost immediately. A mismatch logs a
-    /// one-time warning at [`RetentionRuntime::spawn`].
+    /// one-time warning at [`RetentionRuntime::spawn`](crate::retention::RetentionRuntime::spawn).
     #[must_use]
     pub const fn with_summary_retention_days(mut self, days: u64) -> Self {
         self.summary = Some(SummaryPolicy::for_days(days));
@@ -445,7 +445,7 @@ impl RetentionConfig {
     }
 
     /// The summary GC horizon as a [`Duration`], or `None` when summaries are
-    /// disabled OR configured [`SummaryRetention::Unbounded`] (issue #752).
+    /// disabled OR configured [`SummaryRetention::Unbounded`](crate::retention::SummaryRetention::Unbounded) (issue #752).
     #[must_use]
     pub fn summary_age(&self) -> Option<Duration> {
         self.summary.and_then(|p| p.retention_age())

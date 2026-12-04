@@ -296,7 +296,7 @@ async fn partition_pass_fence(
 /// history retention and reclamation are independent.
 ///
 /// Called from two places. One call happens directly, the moment
-/// [`RetentionRuntime::spawn`]'s background task starts — see the review
+/// [`RetentionRuntime::spawn`](crate::retention::RetentionRuntime::spawn)'s background task starts — see the review
 /// finding at that call site for why. The other runs unconditionally on
 /// every iteration of that task's own tick loop, deliberately after the
 /// candidate loop there. A cohort only becomes droppable once that loop

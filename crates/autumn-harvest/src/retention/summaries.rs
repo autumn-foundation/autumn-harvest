@@ -266,7 +266,7 @@ pub struct SummaryQuery {
 ///
 /// # Errors
 ///
-/// [`HarvestError::Database`] on any persistence failure.
+/// [`HarvestError::Database`](crate::error::HarvestError::Database) on any persistence failure.
 #[cfg(feature = "db")]
 pub async fn list_execution_summaries(
     conn: &mut diesel_async::AsyncPgConnection,

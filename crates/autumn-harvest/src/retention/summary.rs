@@ -35,7 +35,7 @@ pub enum SummaryRetention {
 
 /// Tiered/summary retention policy (issue #752).
 ///
-/// When set on [`RetentionConfig`], the history-retention janitor demotes each
+/// When set on [`RetentionConfig`](crate::retention::RetentionConfig), the history-retention janitor demotes each
 /// hard-deleted terminal execution into a compact `harvest_execution_summaries`
 /// row. The same transaction as the delete writes it. Captured
 /// `result`/`error` payloads are opt-in and byte-bounded.
