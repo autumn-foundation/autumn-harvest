@@ -759,20 +759,15 @@ pub fn run_toggle(ctx: &Ctx, toggle: &Toggle) -> Result<ExitCode> {
         if live == QUEUE_DIR {
             // The checkout restores only tracked files. So an untracked file
             // in the directory stops the run before the directory is deleted.
+            // The list has no exclusions, so an ignored file stops it too.
             let (_, untracked) = capture(
                 Command::new("git")
-                    .args([
-                        "ls-files",
-                        "--others",
-                        "--exclude-standard",
-                        "--",
-                        QUEUE_DIR,
-                    ])
+                    .args(["ls-files", "--others", "--", QUEUE_DIR])
                     .current_dir(&ctx.root),
             )?;
             if !untracked.is_empty() {
                 eprintln!(
-                    "FATAL: {QUEUE_DIR} holds untracked files, which the restore cannot \
+                    "FATAL: {QUEUE_DIR} holds untracked or ignored files, which the restore cannot \
                      bring back:\n{untracked}"
                 );
                 return Ok(ExitCode::FAILURE);
@@ -1226,6 +1221,20 @@ mod tests {
         fs::write_string(ctx.path(&scratch), "keep me\n").unwrap();
         assert_eq!(run_toggle(&ctx, &toggle).unwrap(), ExitCode::FAILURE);
         assert_eq!(fs::read_string(ctx.path(&scratch)).unwrap(), "keep me\n");
+        assert!(!ctx.path(QUEUE_RS).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ignored_file_in_the_split_directory_stops_the_toggle() {
+        let (_dir, ctx, toggle) = scratch_repo(&["pre-fix query\n", "MARKER v1\n"]);
+        fs::write_string(ctx.path(".gitignore"), "*.orig\n").unwrap();
+        split_queue(&ctx, "MARKER split\n");
+        let backup = format!("{QUEUE_DIR}/mod.rs.orig");
+        fs::write_string(ctx.path(&backup), "keep me\n").unwrap();
+        assert_eq!(git(&ctx.root, &["status", "--porcelain"]), "");
+        assert_eq!(run_toggle(&ctx, &toggle).unwrap(), ExitCode::FAILURE);
+        assert_eq!(fs::read_string(ctx.path(&backup)).unwrap(), "keep me\n");
         assert!(!ctx.path(QUEUE_RS).exists());
     }
 
