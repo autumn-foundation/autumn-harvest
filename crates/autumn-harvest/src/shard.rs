@@ -1097,7 +1097,7 @@ fn group_by_pool_identity(pools: &BTreeMap<ShardId, DbPool>) -> BTreeMap<ShardId
 ///
 /// Parsed with **`tokio_postgres::Config`**, the exact parser
 /// `diesel_async` hands the DSN to at connect time. This is the same
-/// choice `backup_verify.rs`'s `parse_dsn_identity` makes, for the same
+/// choice `backup_verify/dsn.rs`'s `parse_dsn_identity` makes, for the same
 /// reason. `url::Url` disagrees with it on percent-decoding
 /// (`/%68arvest` is database `harvest`). It also disagrees on
 /// `?dbname=`/`?host=`/`?port=`/`?hostaddr=` overrides, and on
@@ -1226,7 +1226,7 @@ fn canonical_dsn_key(dsn: &str) -> String {
     hostaddrs.sort_unstable();
     hostaddrs.dedup();
     // `hostaddr` pins the actual TCP destination, so it wins over `host`
-    // text. `backup_verify.rs`'s `parse_dsn_identity` treats it the same
+    // text. `backup_verify/dsn.rs`'s `parse_dsn_identity` treats it the same
     // way. Two DSNs sharing an address are one pool however differently
     // each spells the hostname. `host` matters only when neither side
     // pins an address.
