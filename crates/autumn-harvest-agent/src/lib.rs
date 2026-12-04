@@ -199,7 +199,10 @@ pub use heartbeat::{
 };
 pub use live::{LiveEvent, LiveSink, TurnText};
 pub use loop_guard::LoopGuard;
-pub use memory::{EditKey, InMemoryMemoryStore, MemoryBlock, MemoryScope, MemoryStore};
+pub use memory::{
+    BlockCheck, EditKey, Guarded, InMemoryMemoryStore, MemoryBlock, MemoryScope, MemoryStore,
+    WriteGuard,
+};
 pub use mesh::{DelegationRecord, MANDATE_META_KEY, Mandate, Peer, Refusal, SerialReason};
 pub use mesh_control::{BudgetPeriod, MeshBudget, MeshPause, MeshSpend, Spend};
 pub use message::{

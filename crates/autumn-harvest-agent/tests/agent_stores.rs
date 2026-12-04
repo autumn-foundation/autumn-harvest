@@ -238,7 +238,13 @@ async fn an_erase_removes_the_rows_of_the_agent_and_counts_them() {
             .unwrap();
         String::from_utf8(body).unwrap()
     };
-    assert_eq!(body("agent:desk/d1"), "{}", "the memory tombstone is empty");
+    // The memory tombstone keeps only its generation (issue #2912), so a
+    // pass that read before the erase writes nothing after it.
+    assert_eq!(
+        body("agent:desk/d1"),
+        r#"{"generation":1}"#,
+        "the memory tombstone holds no entry text"
+    );
     let episodes_body = body("agent:desk/d1:episodes");
     for text in ["noted", "thing"] {
         assert!(
