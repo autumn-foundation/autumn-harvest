@@ -121,7 +121,12 @@ pub struct KxStats {
     pub post_quantum: u64,
     /// Completed exchanges over a classical group.
     pub classical: u64,
-    /// Classical exchanges that `RequirePq` refused.
+    /// Refusals by the client gates under `RequirePq`.
+    ///
+    /// A classical-only server usually ends the handshake itself, because
+    /// the client offers it no common group. No client gate runs then, so
+    /// this counter does not count it. That failure is a handshake error
+    /// of the client that opened the connection.
     pub refused: u64,
 }
 

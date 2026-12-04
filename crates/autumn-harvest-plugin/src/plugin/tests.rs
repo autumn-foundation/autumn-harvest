@@ -905,6 +905,7 @@ async fn harvest_runner_rejects_classic_dags_without_unified_handler() {
             redis: crate::config::HarvestRedisConfig::default(),
             retention: crate::config::HarvestRetentionConfig::default(),
             worker: crate::config::HarvestWorkerConfig::default(),
+            tls: crate::config::HarvestTlsConfig::default(),
         },
         HarvestRunnerResources::new(pool),
     )
@@ -1028,6 +1029,7 @@ fn harvest_plugin_external_mode_builds_dedicated_harvest_pool() {
         redis: crate::config::HarvestRedisConfig::default(),
         retention: crate::config::HarvestRetentionConfig::default(),
         worker: crate::config::HarvestWorkerConfig::default(),
+        tls: crate::config::HarvestTlsConfig::default(),
     };
 
     let harvest_pool = resolve_harvest_pool(&state, &config)

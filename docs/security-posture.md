@@ -836,7 +836,12 @@ already open keeps its keys.
 Before you turn on `require-pq`, find the servers that still fall back.
 `autumn_harvest::pq_tls::kx_stats` counts the completed post-quantum
 exchanges, the completed classical exchanges and the refusals of the
-process. Each refusal also logs a warning with the group name. Postgres and
+process. Each refusal also logs a warning with the group name. Read the
+counters under `prefer-hybrid`: a nonzero classical count names a server
+that `require-pq` breaks. Under `require-pq`, the refused counter counts
+only the refusals of the client gates. A classical-only server usually
+ends the handshake itself, so its failure shows as a connection error of
+the client that opened it, and not in the refused counter. Postgres and
 Redis built on OpenSSL 3.5 or later accept `X25519MLKEM768`.
 
 An application that installs its own process provider before Harvest is not

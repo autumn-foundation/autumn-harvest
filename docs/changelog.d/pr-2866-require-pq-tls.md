@@ -26,6 +26,8 @@ Part of epic #2870. It builds on the hybrid key exchange of #2865.
 - `autumn_harvest::pq_tls::kx_stats` counts the completed post-quantum and
   classical exchanges and the refusals, so an operator finds the servers that
   still fall back before turning on `require-pq`.
+  The refused count covers the client gates only. A classical-only server
+  usually ends the handshake itself, which shows as a connection error.
 
 Tests: in-memory handshakes prove that `require-pq` refuses a `secp384r1`-only
 server, an X25519-only server and a TLS 1.2-only server, and still connects
