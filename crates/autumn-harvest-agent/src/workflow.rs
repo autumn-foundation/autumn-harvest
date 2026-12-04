@@ -22,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
+
 use autumn_harvest::llm_budget::LlmBudgetExceeded;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
@@ -3717,6 +3719,10 @@ fn resolve_tenant(read: Result<Option<String>, String>, task: Option<&str>) -> C
 /// It runs once. A tool failure is a result the model reads, not an activity
 /// error. A retry would run a side effect twice for no gain.
 ///
+/// The tool gets the cancellation and the deadline of the attempt (issue
+/// #2913). The sandbox tool then stops when the run is cancelled, and refuses
+/// a run that cannot finish in time.
+///
 /// # Errors
 ///
 /// Returns an error only when no harness is installed.
@@ -3725,7 +3731,54 @@ pub async fn agent_tool_call(
     ctx: &ActivityContext,
     request: ToolCallRequest,
 ) -> Result<ToolOutcome, String> {
-    harness(ctx)?.tool_call(request).await
+    let harness = harness(ctx)?;
+    let cancel = CancellationToken::new();
+    let deadline = ctx
+        .time_remaining()
+        .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let call = harness.tool_call_with(request, cancel.clone(), deadline);
+    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+}
+
+/// How often a tool call asks whether its activity is cancelled (issue
+/// #2913). The engine sandbox activity asks at the same rate.
+const TOOL_CANCEL_POLL: Duration = Duration::from_millis(25);
+
+/// Run `run` to its end, and fire `cancel` once `cancelled` says yes.
+///
+/// The run is never dropped. A cancelled tool gets the time to clean up, and
+/// its outcome is still the result of the call.
+async fn forward_cancellation<T, F>(
+    run: impl Future<Output = T>,
+    cancel: &CancellationToken,
+    mut cancelled: impl FnMut() -> F,
+) -> T
+where
+    F: Future<Output = bool>,
+{
+    tokio::pin!(run);
+    loop {
+        tokio::select! {
+            output = &mut run => return output,
+            () = tokio::time::sleep(TOOL_CANCEL_POLL), if !cancel.is_cancelled() => {
+                if cancelled().await {
+                    cancel.cancel();
+                }
+            }
+        }
+    }
+}
+
+/// Whether the activity of `ctx` is cancelled, or its run has ended.
+///
+/// The check reads the worker token, then the task row at most once a
+/// second. A failed read of the row is not a cancellation, so a database
+/// fault never stops a tool.
+async fn activity_cancelled(ctx: &ActivityContext) -> bool {
+    matches!(
+        ctx.check_cancellation().await,
+        Err(HarvestError::ActivityCancelled(_) | HarvestError::Cancelled(_))
+    )
 }
 
 /// The memory snapshot of one segment, as an activity.
@@ -3898,6 +3951,47 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_cancelled_activity_fires_the_token_of_its_tool() {
+        let cancel = CancellationToken::new();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let tool = {
+            let cancel = cancel.clone();
+            async move {
+                cancel.cancelled().await;
+                "stopped"
+            }
+        };
+        let out = forward_cancellation(tool, &cancel, || {
+            let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(n >= 2)
+        })
+        .await;
+        assert_eq!(out, "stopped", "the tool ends on its own after the token");
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "no question after the token fired"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_activity_leaves_its_tool_alone() {
+        let cancel = CancellationToken::new();
+        let tool = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            7
+        };
+        let out = forward_cancellation(tool, &cancel, || std::future::ready(false)).await;
+        assert_eq!(out, 7);
+        assert!(!cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_test_context_is_not_cancelled() {
+        assert!(!activity_cancelled(&ActivityContext::new_test()).await);
+    }
 
     /// The batching of one round before issue #2483, at the `ToolCall`
     /// level. Returns `(start, len)` pairs.

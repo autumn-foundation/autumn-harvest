@@ -422,6 +422,27 @@ impl SqliteReader {
         crate::llm_ledger::rows_between(&self.conn, from, until)
     }
 
+    /// The summed ledger spend of the runs whose search attribute `key`
+    /// equals `value`, from `since` on (issue #2913).
+    ///
+    /// A row at or after `since` counts, with no upper bound. A child run
+    /// counts when its own search attributes match. A total saturates at
+    /// `i64::MAX`, as on Postgres. One statement reads the sum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::InvalidSearchAttribute`] for a `value` that is
+    /// not a JSON primitive. Returns [`SqliteError::Sqlite`] if the query
+    /// fails.
+    pub fn llm_spend_for_search_attribute(
+        &self,
+        key: &str,
+        value: &Value,
+        since: Timestamp,
+    ) -> SqliteResult<autumn_harvest::llm_ledger::LedgerTotal> {
+        crate::llm_ledger::spend_for_search_attribute(&self.conn, key, value, since)
+    }
+
     /// Every stored schedule, by workflow name (issue #2471). See
     /// [`SqliteRuntime::list_schedules`](crate::SqliteRuntime::list_schedules).
     ///
@@ -644,7 +665,7 @@ fn query(
 /// A reader cannot migrate a file. It therefore asks the file which columns
 /// exist, and selects NULL for the rest. The question is asked on each call,
 /// because a runtime can migrate the file while a reader is open.
-fn present_columns(conn: &Connection) -> SqliteResult<Vec<&'static str>> {
+pub fn present_columns(conn: &Connection) -> SqliteResult<Vec<&'static str>> {
     let mut statement = conn.prepare("SELECT name FROM pragma_table_info('harvest_executions')")?;
     let names = statement
         .query_map([], |row| row.get::<_, String>(0))?
@@ -656,7 +677,7 @@ fn present_columns(conn: &Connection) -> SqliteResult<Vec<&'static str>> {
 }
 
 /// One bound parameter of the listing query.
-type Param = rusqlite::types::Value;
+pub type Param = rusqlite::types::Value;
 
 /// The SQL and the parameters of one page.
 ///
@@ -794,7 +815,7 @@ fn build_query(
 ///
 /// `json_each` raises on text that is not JSON, and that would fail the whole
 /// page. The guard gives such a row no attributes.
-fn search_attr_term(
+pub fn search_attr_term(
     params: &mut Vec<Param>,
     attrs: &str,
     key: &str,

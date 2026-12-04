@@ -557,6 +557,26 @@ size. The policy does not check edited arguments again. Whoever can send a
 signal to the run can therefore run a gated tool with any arguments. Guard
 the signal endpoint as you guard the tool.
 
+### Cancellation and deadline of a tool call (issue #2913)
+
+On the engine path, the tool-call activity hands its tool the cancellation
+and the deadline of its attempt:
+
+- `ToolContext::cancel` fires when the activity is cancelled or its run is
+  terminated. A tool that runs for long stops on it.
+- `ToolContext::deadline` is the end of the attempt, and
+  `ToolContext::time_left` reads the time left.
+
+`SandboxTool` passes both to the sandbox runtime, as the engine sandbox
+activity does. A cancelled run stops with its cleanup grace. A run that
+cannot finish before the deadline is refused before it starts.
+
+The SQLite backend runs the tool call in a closure with no activity context.
+There the token never fires, and the call has no deadline.
+
+Build a context with `ToolContext::new`, and set the other fields after it.
+A struct literal breaks each time a field is added.
+
 ## 6. What a crash costs
 
 | In flight at the crash | On resume |

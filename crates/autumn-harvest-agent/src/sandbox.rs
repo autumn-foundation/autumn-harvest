@@ -20,17 +20,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::error::{AgentError, ErrorKind};
+use crate::model::BoxFuture;
+use crate::tool::{Tool, ToolContext, ToolEffect};
+use crate::workspace::{WorkspaceFile, WorkspaceHandle};
 use autumn_harvest::sandbox::{
     IDEMPOTENCY_KEY_ENV, IsolationLevel, NetworkPolicy, RunOptions, SandboxError, SandboxFile,
     SandboxOutcome, SandboxRequest, SandboxRuntime,
 };
 use base64::Engine as _;
-use tokio_util::sync::CancellationToken;
-
-use crate::error::{AgentError, ErrorKind};
-use crate::model::BoxFuture;
-use crate::tool::{Tool, ToolContext, ToolEffect};
-use crate::workspace::{WorkspaceFile, WorkspaceHandle};
 
 /// The default tool name.
 pub const DEFAULT_TOOL_NAME: &str = "run_code";
@@ -191,13 +189,16 @@ impl Tool for SandboxTool {
                 IDEMPOTENCY_KEY_ENV.to_owned(),
                 format!("{}:{}:{}", ctx.run_id.as_str(), ctx.step, ctx.call_id),
             );
+            // The activity's deadline and cancellation reach the run, as in
+            // the engine's sandbox activity (issue #2913). The runtime then
+            // refuses a run that cannot finish, and keeps its cleanup grace.
             let options = RunOptions {
                 engine_env,
-                time_left: None,
+                time_left: ctx.time_left(),
             };
             let outcome = self
                 .runtime
-                .run_with(&request, options, &CancellationToken::new())
+                .run_with(&request, options, &ctx.cancel)
                 .await
                 .map_err(|e| tool_error(&e))?;
             if let Some(workspace) = &ctx.workspace {
@@ -423,6 +424,7 @@ const fn json_char_len(c: char) -> usize {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use autumn_harvest::sandbox::runtime::BoxFuture as SandboxFuture;
     use autumn_harvest::sandbox::{
@@ -488,13 +490,7 @@ mod tests {
     }
 
     fn ctx() -> ToolContext {
-        ToolContext {
-            run_id: RunId::new("run-1"),
-            call_id: "call-1".into(),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        }
+        ToolContext::new(RunId::new("run-1"), "call-1")
     }
 
     #[test]
@@ -978,6 +974,73 @@ mod tests {
             "a size skip keeps the old content"
         );
         assert!(after.is_dirty());
+    }
+
+    /// A backend that runs until its token fires.
+    struct WaitBackend;
+
+    impl SandboxBackend for WaitBackend {
+        fn isolation(&self) -> IsolationLevel {
+            IsolationLevel::MicroVm
+        }
+
+        fn supports_network(&self) -> bool {
+            false
+        }
+
+        fn execute(
+            &self,
+            _job: SandboxJob,
+            cancel: CancellationToken,
+        ) -> SandboxFuture<'_, Result<SandboxOutcome, SandboxError>> {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(SandboxError::Cancelled)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_stops_the_sandbox_run() {
+        let runtime = SandboxRuntime::new(Arc::new(WaitBackend), SandboxPolicy::default()).unwrap();
+        let tool = SandboxTool::new(Arc::new(runtime));
+        let ctx = ctx();
+        let run = tool.execute(json!({"runtime": "sh", "code": "sleep 600"}), &ctx);
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ctx.cancel.cancel();
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(run, cancel) })
+                .await
+                .expect("the cancellation of the call stops the run");
+        let err = result.expect_err("a cancelled run is an error");
+        assert!(err.kind().is_retryable(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_cannot_finish_before_the_deadline_is_refused() {
+        let backend = Arc::new(EchoBackend::default());
+        let runtime =
+            SandboxRuntime::new(Arc::clone(&backend) as _, SandboxPolicy::default()).unwrap();
+        let tool = SandboxTool::new(Arc::new(runtime));
+        let ctx = ToolContext {
+            deadline: Some(
+                tokio::time::Instant::now()
+                    + autumn_harvest::sandbox::runtime::CLEANUP_GRACE
+                    + Duration::from_secs(5),
+            ),
+            ..ctx()
+        };
+        let err = tool
+            .execute(
+                json!({"runtime": "sh", "code": "true", "limits": {"timeout_ms": 60_000}}),
+                &ctx,
+            )
+            .await
+            .expect_err("the run cannot finish before the deadline");
+        assert!(err.message().contains("left"), "{err:?}");
+        assert!(backend.seen.lock().unwrap().is_empty(), "no run started");
     }
 
     #[test]

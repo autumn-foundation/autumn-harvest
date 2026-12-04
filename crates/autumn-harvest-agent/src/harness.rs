@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::agent::AgentProfile;
@@ -1543,6 +1544,26 @@ impl AgentHarness {
     /// This method returns `Ok` for every tool outcome. The `Result` matches
     /// the activity signature.
     pub async fn tool_call(&self, request: ToolCallRequest) -> Result<ToolOutcome, String> {
+        self.tool_call_with(request, CancellationToken::new(), None)
+            .await
+    }
+
+    /// Run one tool call with the cancellation and the deadline of its
+    /// activity attempt (issue #2913).
+    ///
+    /// The tool reads both in [`ToolContext::cancel`] and
+    /// [`ToolContext::deadline`]. A tool that ignores them runs as under
+    /// [`tool_call`](Self::tool_call).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`tool_call`](Self::tool_call).
+    pub async fn tool_call_with(
+        &self,
+        request: ToolCallRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ToolOutcome, String> {
         let call = request.call;
         let mut builtins = self.builtins_labelled(
             request.memory_scope.as_ref(),
@@ -1610,11 +1631,12 @@ impl AgentHarness {
             None => None,
         };
         let ctx = ToolContext {
-            run_id: RunId::new(request.run_id),
-            call_id: call.id,
             session_id: request.session_id,
             step: request.step,
             workspace: handle.clone(),
+            cancel,
+            deadline,
+            ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let execution = tool.execute(call.arguments, &ctx);
         Ok(

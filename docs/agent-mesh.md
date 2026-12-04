@@ -792,7 +792,9 @@ database of `pg`.
 | Labelled memory | A memory entry keeps the flow labels of the run that wrote it. A run that reads the entry takes the labels. |
 
 - `sqlite::LedgerSpend` sums the cost ledger of every run with the mesh
-  attribute, child runs included. `postgres::LedgerSpend` sums
+  attribute, child runs included. One statement joins the ledger to its
+  runs and sums the rows, so the read follows the rows in the window
+  (issue #2913). `postgres::LedgerSpend` sums
   `harvest_llm_ledger` the same way, with one read for each database. The
   GIN index on `search_attrs` and the `recorded_at` index serve the read.
 - The budget is a soft cap, as the run budgets are. Turns that start before

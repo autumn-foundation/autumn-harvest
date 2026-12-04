@@ -713,42 +713,20 @@ impl LedgerSpend {
         }
     }
 
+    /// One `JOIN` and `SUM` over the ledger rows of the mesh (issue #2913).
+    ///
+    /// A row of a simulated drive can be later than the wall clock, so the
+    /// read has no upper bound (issue #2272).
     fn read(&self, mesh: &str, since: Timestamp) -> SqliteResult<Spend> {
-        let reader = SqliteReader::open(&self.path)?;
-        let filter = ExecutionFilter::new().search_attribute(MESH_ATTR, serde_json::json!(mesh));
-        let mut runs = std::collections::HashSet::new();
-        let mut cursor = None;
-        loop {
-            let page =
-                cursor.map_or_else(|| filter.clone(), |cursor| filter.clone().before(cursor));
-            let found = reader.list_executions(&page)?;
-            runs.extend(
-                found
-                    .executions
-                    .iter()
-                    .filter_map(autumn_harvest_sqlite::ExecutionSummary::execution_id),
-            );
-            match found.next {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        // A row of a simulated drive can be later than the wall clock, so the
-        // read has no upper bound (issue #2272).
-        let rows = reader.llm_ledger_between(since, Timestamp::MAX)?;
-        let spend = rows.iter().filter(|row| runs.contains(&row.exec_id)).fold(
-            Spend::default(),
-            |spend, row| Spend {
-                tokens: spend
-                    .tokens
-                    .saturating_add(row.input_tokens)
-                    .saturating_add(row.output_tokens),
-                cost_usd_micros: spend
-                    .cost_usd_micros
-                    .saturating_add(row.cost_usd_micros.unwrap_or(0)),
-            },
-        );
-        Ok(spend)
+        let total = SqliteReader::open(&self.path)?.llm_spend_for_search_attribute(
+            MESH_ATTR,
+            &serde_json::json!(mesh),
+            since,
+        )?;
+        Ok(Spend {
+            tokens: total.tokens,
+            cost_usd_micros: total.cost_usd_micros,
+        })
     }
 }
 
