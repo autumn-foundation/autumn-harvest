@@ -120,6 +120,8 @@ The `worker.rs` split (#2836) moved 10,348 test lines out of the report.
 Its floor went from 92.02 to 90.07 (#2846).
 The `timeout.rs` split (#2860) moved 1,868 test lines out. Its line floor
 went from 93.15 to 91.79. Its branch floor passed and stays.
+The `scheduler.rs` split (#2892) moved 3,330 test lines out. Its line
+floor went from 90.66 to 88.36. Its branch floor passed and stays.
 
 ### Add or remove a critical module
 
