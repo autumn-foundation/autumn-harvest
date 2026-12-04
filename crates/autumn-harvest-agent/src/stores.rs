@@ -1445,6 +1445,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Config);
     }
 
+    #[cfg(feature = "sqlite")]
     fn no_drop(_: &[MemoryBlock]) -> Option<String> {
         None
     }
