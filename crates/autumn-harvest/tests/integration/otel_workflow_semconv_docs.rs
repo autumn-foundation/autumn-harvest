@@ -29,7 +29,6 @@ const PAGE: &str = "docs/otel-workflow-semconv/README.md";
 const REGISTRY: &str = "docs/otel-workflow-semconv/model/workflow/registry.yaml";
 const SPANS: &str = "docs/otel-workflow-semconv/model/workflow/spans.yaml";
 const ADR: &str = "docs/adr/0001-otel-trace-contract.md";
-const TELEMETRY_RS: &str = "crates/autumn-harvest/src/telemetry.rs";
 const TELEMETRY_PAGE: &str = "docs/telemetry.md";
 const FILTER: &str = "--test integration otel_workflow_semconv_docs::";
 /// The source of the Weaver check.
@@ -758,7 +757,7 @@ fn every_adr_span_maps_to_its_own_proposed_span() {
 
 #[test]
 fn every_attr_constant_is_mapped_or_excluded_with_a_reason() {
-    let constants = attr_constants(&read(TELEMETRY_RS));
+    let constants = attr_constants(&super::docs_guard_support::telemetry_source());
     assert!(
         constants.len() >= 10,
         "ATTR_* extraction rotted: {constants:?}"

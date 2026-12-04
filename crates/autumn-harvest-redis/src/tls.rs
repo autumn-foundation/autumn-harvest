@@ -18,8 +18,9 @@ use crate::error::{RedisAdapterError, RedisAdapterResult};
 /// [`ca_cert_pem`](Self::ca_cert_pem) is set. An unreadable `SSL_CERT_FILE`
 /// therefore fails every TLS connect. That failure is closed, not open.
 ///
-/// The first TLS connect installs `ring` as the process `rustls` provider, if
-/// no provider is set. Install another provider before that connect to use it.
+/// The first TLS connect installs `autumn_harvest::pq_tls` as the process
+/// `rustls` provider, if no provider is set. It offers a hybrid post-quantum
+/// key exchange first. Install another provider before that connect to use it.
 // No `PartialEq`: equality on key bytes is not constant-time, and no caller
 // needs it.
 #[derive(Clone, Default)]
@@ -150,21 +151,20 @@ fn check_certificates(pem: &[u8], field: &str) -> RedisAdapterResult<()> {
     Ok(())
 }
 
-/// Install `ring` as the process crypto provider when none is set.
+/// Install the post-quantum process crypto provider when none is set.
 ///
 /// The `redis` client calls `rustls::ClientConfig::builder()`. That call
 /// panics when no process provider is set and the build enables two
-/// providers. This crate enables `ring`, so `ring` is always available. A
-/// provider that the application installed first is kept.
+/// providers. `autumn_harvest::pq_tls` offers a hybrid post-quantum key
+/// exchange first (issue #2865). A provider that the application installed
+/// first is kept.
 ///
 /// The install is process-wide, and `redis` takes no custom `ClientConfig`.
 /// An application that needs another provider, such as a FIPS one, installs
 /// it before the first TLS connect.
 fn ensure_crypto_provider() {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        // A concurrent install may win the race. Either provider is valid.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
+    // A concurrent install may win the race. The call keeps the winner.
+    autumn_harvest::pq_tls::install_default();
 }
 
 /// Open and drop one connection, to surface a handshake error by name.

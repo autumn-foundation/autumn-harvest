@@ -320,7 +320,7 @@ async fn cursor_acked(conn: &mut diesel_async::AsyncPgConnection, shard: i32) ->
 }
 
 // ── AC8: opt-in, query behavior unchanged when unconfigured (issue #1272: ───
-// the partial index is not free — see audit_export.rs's module doc) ────────
+// the partial index is not free — see the module doc in audit_export/mod.rs) ─
 
 #[tokio::test]
 async fn unconfigured_export_never_touches_anything() {

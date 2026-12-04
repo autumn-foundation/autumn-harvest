@@ -1,0 +1,414 @@
+//! One decision cycle and its failure seals.
+
+use autumn_harvest::frame::boxed;
+use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent, WorkflowHistoryPolicy};
+use serde_json::Value;
+
+use crate::error::{SqliteError, SqliteResult};
+use crate::history_cap::HistoryCapReason;
+use crate::{composition, queue, store, worker};
+
+use super::SqliteRuntime;
+use super::cancel_seal::TIMED_OUT_STATE;
+use super::commands::is_dispatch;
+use super::outcome::{RunState, UNSUPPORTED_FEATURE_ERROR_TYPE};
+use super::run_rows::{RunFields, delete_open_rows, insert_run, start_retry, successor_config};
+use super::start_tx::{FreshRun, SEALED_STATE};
+use super::terminal::{
+    CycleClock, CycleFailure, TerminalCycle, TerminalDrain, persist_terminal_pending_commands,
+};
+
+impl SqliteRuntime {
+    /// Run one decision cycle, and seal the run `FAILED` when the cycle meets an
+    /// unsupported feature (issue #1834).
+    ///
+    /// The cycle's own transaction has already rolled back at that point. The
+    /// seal is a new transaction, so no half-written cycle survives. The error
+    /// still returns to the caller, so the drive that seals the run reports why.
+    /// Every other error leaves the run `RUNNING`, because a fix in the same
+    /// runtime can still resume it.
+    pub(super) async fn drive_one_cycle(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+    ) -> SqliteResult<RunState> {
+        // The cycle future holds the workflow drive. On the heap, it adds only
+        // a pointer to each caller frame in a debug build (issue #2752).
+        let result = boxed(|| self.drive_one_cycle_inner(exec, now, failure_now)).await;
+        let result = self.seal_after_error(exec, result, now, failure_now);
+        // The cycle, or a seal after it, can seal other runs too, such as a
+        // cancel target or a detached child (issue #2026). No drive reaches a
+        // sealed run again, so forget their strikes after the last seal.
+        self.forget_sealed_strikes()?;
+        result
+    }
+
+    /// Seal a run whose cycle ended in an error that every drive would repeat.
+    ///
+    /// The drive's error still returns to the caller, so the drive that seals
+    /// the run reports why.
+    fn seal_after_error(
+        &mut self,
+        exec: ExecutionId,
+        result: SqliteResult<RunState>,
+        now: i64,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+    ) -> SqliteResult<RunState> {
+        if let Err(SqliteError::Unsupported(message)) = &result
+            && let Err(seal_error) = self.seal_unsupported(exec, message, now, failure_now())
+        {
+            // Keep the reason the caller needs. The run stays `RUNNING`, so
+            // the next drive meets the feature again and retries the seal.
+            tracing::warn!(%exec, error = %seal_error, "could not seal an unsupported run FAILED");
+        }
+        // Issue #2021: these errors repeat on every drive until an operator
+        // changes the runtime. A pending cancel must still end the run, so it
+        // ends here. A panic keeps its strike budget. A persistence error
+        // propagates.
+        if let Err(
+            error @ (SqliteError::UnregisteredActivity(_)
+            | SqliteError::UnknownWorkflow(_)
+            | SqliteError::Stuck(_)),
+        ) = &result
+            && let Some((reason, _)) = store::cancel_request(&self.conn, exec)?
+        {
+            tracing::warn!(%exec, ?error, "a pending cancel ends a run the drive cannot advance");
+            return self.seal_cancelled(exec, &reason, None, failure_now());
+        }
+        result
+    }
+
+    /// End a failing terminal cycle in one transaction.
+    ///
+    /// The planned signals and the cycle's bookkeeping come first, then
+    /// `failure.terminal`. The run closes at `clock.decided_at` (issue #2026).
+    /// A cycle that reaches a history cap rolls back and fails for the cap.
+    ///
+    /// A run with a retry does not close (issue #2029). Its successor starts in
+    /// the same transaction. Its detached children keep running, as on
+    /// Postgres, so the cap check counts no cascade events.
+    pub(super) fn fail_cycle(
+        &mut self,
+        exec: ExecutionId,
+        failure: &CycleFailure<'_>,
+        pending: &[&WorkflowCommand],
+        clock: CycleClock,
+    ) -> SqliteResult<RunState> {
+        let tx = self.conn.transaction()?;
+        failure.ingest.apply(&tx, exec)?;
+        let drain = TerminalDrain {
+            registry: composition::Registry {
+                workflows: &self.workflows,
+                policies: &self.workflow_policies,
+            },
+            history: failure.history,
+            cycle: TerminalCycle::Failing,
+            now: clock.decided_at,
+            log_policy: self.log_policy,
+        };
+        persist_terminal_pending_commands(&tx, &drain, exec, pending.iter().copied())?;
+        let cascade = if failure.retry.is_some() {
+            0
+        } else {
+            composition::cascade_event_count(&tx, exec)?
+        };
+        if let Some(reason) = failure.caps.reached_with(&tx, exec, cascade)? {
+            drop(tx);
+            return self.fail_for_history_cap(exec, &reason, clock.now, clock.decided_at);
+        }
+        store::append_event(&tx, exec, &failure.terminal)?;
+        store::set_failed(&tx, exec, &failure.message)?;
+        if let Some(retry) = &failure.retry {
+            start_retry(
+                &tx,
+                exec,
+                retry.workflow_name,
+                retry.config.clone(),
+                &retry.plan,
+            )?;
+        } else {
+            composition::close_execution(&tx, exec, &failure.terminal, clock.decided_at)?;
+        }
+        tx.commit()?;
+        Ok(RunState::Failed(failure.message.clone()))
+    }
+
+    /// End `exec` at a history cap outside a drive cycle.
+    ///
+    /// A pending cancel wins over the cap (issue #2021). The close can cascade,
+    /// so the strikes of every sealed run go too (issue #2026).
+    pub(super) fn end_run_at_cap(
+        &mut self,
+        exec: ExecutionId,
+        reason: &HistoryCapReason,
+        now: i64,
+    ) -> SqliteResult<()> {
+        if let Some((cancel, _)) = store::cancel_request(&self.conn, exec)? {
+            self.seal_cancelled(exec, &cancel, None, now)?;
+        } else {
+            self.fail_for_history_cap(exec, reason, now, now)?;
+        }
+        self.forget_sealed_strikes()
+    }
+
+    /// Drop the panic strikes of each run that is no longer `RUNNING` (issue
+    /// #2026). The map holds only runs with a recent panic, so it stays small.
+    pub(super) fn forget_sealed_strikes(&mut self) -> SqliteResult<()> {
+        if self.workflow_panic_strikes.is_empty() {
+            return Ok(());
+        }
+        let mut sealed = Vec::new();
+        for exec in self.workflow_panic_strikes.keys() {
+            if composition::state_of(&self.conn, *exec)?.as_deref() != Some("RUNNING") {
+                sealed.push(*exec);
+            }
+        }
+        for exec in sealed {
+            self.workflow_panic_strikes.remove(&exec);
+        }
+        Ok(())
+    }
+
+    /// The history policy of a cycle (issue #2021). Under a pending cancel,
+    /// `budget_end` is one more event cap.
+    pub(super) fn cancel_policy(&self, budget_end: Option<usize>) -> WorkflowHistoryPolicy {
+        budget_end.map_or(self.history_policy, |end| {
+            let end = u64::try_from(end).unwrap_or(u64::MAX);
+            let cap = self
+                .history_policy
+                .event_hard_cap()
+                .map_or(end, |cap| cap.min(end));
+            self.history_policy.with_event_hard_cap(cap)
+        })
+    }
+
+    /// Seal `exec` `FAILED` with the typed unsupported-feature reason, and
+    /// remove its pending tasks, unfired timers and unkeyed staged signals.
+    ///
+    /// The `WorkflowFailed` event carries [`UNSUPPORTED_FEATURE_ERROR_TYPE`]
+    /// and `non_retryable = true`. A retry would meet the same feature again.
+    /// `details.feature` is a stable token, such as `RunLocalActivity` or
+    /// `ScheduleActivity.session_id`. `details.message` holds the full text.
+    fn seal_unsupported(
+        &mut self,
+        exec: ExecutionId,
+        unsupported: &str,
+        now: i64,
+        closed_at: i64,
+    ) -> SqliteResult<()> {
+        let feature = unsupported
+            .split(" — ")
+            .next()
+            .unwrap_or(unsupported)
+            .trim();
+        let message = SqliteError::Unsupported(unsupported.to_string()).to_string();
+        let event = WorkflowEvent::WorkflowFailed {
+            error: message.clone(),
+            error_type: Some(UNSUPPORTED_FEATURE_ERROR_TYPE.to_string()),
+            details: Some(serde_json::json!({ "feature": feature, "message": unsupported })),
+            non_retryable: Some(true),
+        };
+        self.seal_failed(exec, &event, &message, now, closed_at)
+    }
+
+    /// End `exec` `TIMED_OUT` at its `deadline` (issue #2029).
+    ///
+    /// One transaction appends `WorkflowExecutionTimedOut`, sets the state and
+    /// the Postgres error text, and deletes the open rows. A `RUNNING` task
+    /// is one of them. The terminal setter
+    /// also releases the run's mutex locks. The event is the Postgres one, so
+    /// the history replays on any backend.
+    pub(super) fn seal_timed_out(
+        &mut self,
+        exec: ExecutionId,
+        deadline: i64,
+        now: i64,
+    ) -> SqliteResult<RunState> {
+        let workflow_name = store::workflow_name_of(&self.conn, exec)?;
+        let error = autumn_harvest::HarvestError::Timeout {
+            timeout_type: autumn_harvest::TimeoutType::WorkflowExecution,
+            task_name: workflow_name,
+        }
+        .to_string();
+        let at = autumn_harvest::time::from_millisecond_clamped;
+        let tx = self.conn.transaction()?;
+        let event = WorkflowEvent::WorkflowExecutionTimedOut {
+            deadline: at(deadline),
+            timed_out_at: at(now),
+        };
+        store::append_event(&tx, exec, &event)?;
+        store::set_terminal_with_reason(&tx, exec, TIMED_OUT_STATE, &error)?;
+        // A late signal or update seals without a drive, so no reclaim ran.
+        // A drive dropped mid-body can leave a `RUNNING` row with no owner.
+        queue::reclaim_running_for_execution(&tx, exec)?;
+        delete_open_rows(&tx, exec)?;
+        // The run closes like any terminal run (issue #2026). A parent sees the
+        // timeout, and the detached children get their policy, as on Postgres.
+        composition::close_execution(&tx, exec, &event, now)?;
+        tx.commit()?;
+        self.forget_sealed_strikes()?;
+        tracing::warn!(%exec, %error, "workflow passed its execution_timeout");
+        Ok(RunState::TimedOut(error))
+    }
+
+    /// Fail `exec` at a history cap (issue #2023).
+    ///
+    /// The breaching decision has already rolled back. The `WorkflowFailed`
+    /// event holds the reason JSON as `error` and nothing else. The Postgres
+    /// worker writes the same event, so the stored bytes match.
+    pub(super) fn fail_for_history_cap(
+        &mut self,
+        exec: ExecutionId,
+        reason: &HistoryCapReason,
+        now: i64,
+        closed_at: i64,
+    ) -> SqliteResult<RunState> {
+        let error = reason.to_string();
+        tracing::warn!(%exec, %error, "workflow history reached a hard cap; failing the run");
+        let event = WorkflowEvent::workflow_failed(error.clone());
+        self.seal_failed(exec, &event, &error, now, closed_at)?;
+        Ok(RunState::Failed(error))
+    }
+
+    /// Plan the staged signals of `exec` within the room the history caps
+    /// leave after `count` events and `bytes` stored bytes (issue #2020).
+    pub(super) fn plan_ingest(
+        &self,
+        exec: ExecutionId,
+        now: i64,
+        count: usize,
+        bytes: u64,
+    ) -> SqliteResult<worker::SignalIngest> {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        let budget = worker::IngestBudget::remaining(self.history_policy, count, bytes);
+        worker::SignalIngest::plan(&self.conn, exec, now, budget)
+    }
+
+    /// Append `event`, set `exec` `FAILED` with `error`, and remove its pending
+    /// tasks, unfired timers and unkeyed staged signals, in one transaction.
+    ///
+    /// `now` is the cycle clock, which the signal plan uses. `closed_at` is
+    /// the instant of the close (issue #2026).
+    pub(super) fn seal_failed(
+        &mut self,
+        exec: ExecutionId,
+        event: &WorkflowEvent,
+        error: &str,
+        now: i64,
+        closed_at: i64,
+    ) -> SqliteResult<()> {
+        let tx = self.conn.transaction()?;
+        // The failed cycle replayed the staged signals, and its transaction
+        // rolled back. A new plan at the same `now` gives the same events, so
+        // the terminal history holds the input that the cycle saw (#2020).
+        let (history, history_bytes) = store::load_history_sized(&tx, exec)?;
+        let budget = worker::IngestBudget::remaining(
+            self.history_policy,
+            u64::try_from(history.len()).unwrap_or(u64::MAX),
+            history_bytes,
+        );
+        worker::SignalIngest::plan(&tx, exec, now, budget)?.apply(&tx, exec)?;
+        store::append_event(&tx, exec, event)?;
+        store::set_failed(&tx, exec, error)?;
+        // The cycle's own cleanup, such as a race's loser cancellation, rolled
+        // back with the cycle. Retention removes only whole runs, once they
+        // age out (issue #2031). So remove the work no one can use any more
+        // now, as the `TerminateIfRunning` seal does.
+        delete_open_rows(&tx, exec)?;
+        composition::close_execution(&tx, exec, event, closed_at)?;
+        tx.commit()?;
+        self.workflow_panic_strikes.remove(&exec);
+        Ok(())
+    }
+
+    /// Seal `exec` `CONTINUED_AS_NEW` and start its successor, in one
+    /// transaction (issue #2023).
+    ///
+    /// The successor has the same `workflow_name` and `workflow_id`. Its
+    /// `WorkflowStarted` carries `input`. The signals that this cycle replayed
+    /// are delivered to `exec` first (issue #2020), as on Postgres. The run
+    /// could have read them, so a move would deliver them twice. A row past
+    /// the room the caps leave was not replayed, so it moves to the successor.
+    /// Each signal thus arrives exactly once.
+    ///
+    /// The drain keeps its bookkeeping events, such as a side effect. It drops
+    /// a dispatch, as the Postgres worker does: the old run never resumes, so
+    /// no one can await the result. Pending tasks and unfired timers of `exec`
+    /// are deleted for the same reason.
+    ///
+    /// The successor keeps the timeout and the retry policy (issue #2029). Its
+    /// deadline counts from `now`, and its retry attempt is 1, as on Postgres.
+    // The inputs of one hand-off. A struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn continue_as_new(
+        &mut self,
+        exec: ExecutionId,
+        workflow_name: &str,
+        workflow_id: &str,
+        ingest: &worker::SignalIngest,
+        pending: &[WorkflowCommand],
+        input: Value,
+        now: i64,
+    ) -> SqliteResult<RunState> {
+        let dropped = pending.iter().filter(|cmd| is_dispatch(cmd)).count();
+        if dropped > 0 {
+            // Postgres logs the same drop (issue #952). A drop is never silent.
+            tracing::warn!(
+                %exec,
+                dropped_dispatches = dropped,
+                "continue-as-new dropped dispatched work; the old run never resumes"
+            );
+        }
+        let successor = ExecutionId::new();
+        let tx = self.conn.transaction()?;
+        ingest.apply(&tx, exec)?;
+        let history = store::load_history(&tx, exec)?;
+        let drain = TerminalDrain {
+            registry: composition::Registry {
+                workflows: &self.workflows,
+                policies: &self.workflow_policies,
+            },
+            history: &history,
+            cycle: TerminalCycle::Completing,
+            now,
+            log_policy: self.log_policy,
+        };
+        persist_terminal_pending_commands(
+            &tx,
+            &drain,
+            exec,
+            pending.iter().filter(|cmd| !is_dispatch(cmd)),
+        )?;
+        store::append_event(
+            &tx,
+            exec,
+            &WorkflowEvent::WorkflowContinuedAsNew {
+                new_exec_id: successor,
+                input: input.clone(),
+                new_workflow_type: None,
+            },
+        )?;
+        queue::delete_pending_tasks_for_execution(&tx, exec)?;
+        queue::delete_unfired_timers_for_execution(&tx, exec)?;
+        let config = successor_config(store::run_config(&tx, exec)?, now, None, 1, None);
+        store::seal_execution(&tx, exec, SEALED_STATE)?;
+        insert_run(
+            &tx,
+            successor,
+            workflow_name,
+            workflow_id,
+            input,
+            FreshRun {
+                config: &config,
+                started_at: now,
+                fields: RunFields::default(),
+                input_check: None,
+            },
+        )?;
+        store::copy_inherited_fields(&tx, exec, successor)?;
+        queue::move_undelivered_signals(&tx, exec, successor)?;
+        tx.commit()?;
+        Ok(RunState::ContinuedAsNew(successor))
+    }
+}

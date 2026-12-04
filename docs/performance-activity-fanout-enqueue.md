@@ -74,7 +74,7 @@ for params in &enqueued {
 let activity_task_ids = queue::enqueue_batch(conn, &enqueued).await?;
 ```
 
-`queue::enqueue_batch` (`crates/autumn-harvest/src/queue.rs`): generates one
+`queue::enqueue_batch` (`crates/autumn-harvest/src/queue/enqueue_batch.rs`): generates one
 `Uuid` per row up front (so the returned id list needs no `RETURNING`
 order assumption), builds the identical `NewTaskQueueItem` rows
 `enqueue()` built, and inserts them with one
@@ -242,7 +242,7 @@ step is needed to reproduce either side.
 
 ## See also
 
-* `crates/autumn-harvest/src/queue.rs` -- `enqueue()`, `enqueue_batch()`.
+* `crates/autumn-harvest/src/queue/enqueue.rs` and `queue/enqueue_batch.rs` -- `enqueue()`, `enqueue_batch()`.
 * `crates/autumn-harvest/src/worker.rs` -- both call sites
   (`persist_scheduled_activities`, `persist_mixed_suspension_batch`).
 * `crates/autumn-harvest/tests/integration/activity_enqueue_batch_perf.rs` -- the

@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/replication/db/heartbeat.rs`. See `docs/ledger/README.md`.
+
+["heartbeat_reading"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_replication_heartbeat", "harvest_shard_generation"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"
+
+["measure_rpo"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"
+
+["record_replication_heartbeat"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_replication_heartbeat", "harvest_shard_generation"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"

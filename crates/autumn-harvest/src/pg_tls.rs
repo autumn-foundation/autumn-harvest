@@ -278,8 +278,9 @@ mod tls {
 
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
         // An explicit provider: `ClientConfig::builder()` panics when no
-        // process-wide provider is installed.
-        Arc::new(rustls::crypto::ring::default_provider())
+        // process-wide provider is installed. It offers the hybrid
+        // post-quantum group first (issue #2865).
+        crate::pq_tls::shared_crypto_provider()
     }
 
     /// The `prefer` and `allow` config: encryption without a certificate
@@ -287,7 +288,7 @@ mod tls {
     /// still encrypt.
     #[expect(
         clippy::expect_used,
-        reason = "the ring provider supports the defaults"
+        reason = "the pq_tls provider supports the defaults"
     )]
     pub(super) fn encrypt_only() -> rustls::ClientConfig {
         static CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
@@ -296,7 +297,7 @@ mod tls {
                 let provider = provider();
                 rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
                     .with_safe_default_protocol_versions()
-                    .expect("the ring provider supports the default protocol versions")
+                    .expect("the pq_tls provider supports the default protocol versions")
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(Relaxed {
                         roots: None,

@@ -8,7 +8,7 @@ owner writes the cache after each committed suspension. `store_cache_entry`
 `DiskTier::write` (`worker.rs:22881`) for a held tenure (`worker.rs:22876`).
 `DiskTier::write` (`owner_disk_cache.rs:1784`) returns at once for a history
 under `owner_disk_cache_min_events` (`owner_disk_cache.rs:1795`). The default
-is 100 events (`builder.rs:3898`). Otherwise it calls `store_marked`
+is 100 events (`DEFAULT_OWNER_DISK_CACHE_MIN_EVENTS` in `builder/worker_config.rs`). Otherwise it calls `store_marked`
 (`owner_disk_cache.rs:1801`). The first store of a run after a takeover writes
 every event. Each later store appends the new events only. On a memory miss,
 a decision calls `read_disk_entry` (`worker.rs:23105`). That calls

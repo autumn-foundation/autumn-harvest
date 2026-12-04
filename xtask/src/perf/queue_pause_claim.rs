@@ -16,14 +16,17 @@
 //! 2. "before" runs against `queue.rs` with the fix temporarily removed. The
 //!    command detects one of two ways to get there.
 //!    - Dev loop: an uncommitted diff is present, and the fix is not yet
-//!      committed. The command runs `git stash` on the file.
+//!      committed. The command runs `git stash` on the queue source.
 //!    - Clean checkout: there is no uncommitted diff, which is the normal
 //!      state once the branch has merged. The command walks `git log` for
 //!      `queue.rs` to the newest commit whose content does NOT contain the
 //!      fix marker (`paused_queues AS MATERIALIZED`). It writes the content
 //!      of that commit into the working file for the "before" capture.
+//!      Since issue #2880 the file is the directory `queue/`. The command
+//!      then deletes the directory, writes the pre-fix `queue.rs`, and
+//!      restores the directory after the capture.
 //!
-//!    Either way, the original working-tree file comes back on exit. That
+//!    Either way, the original working tree comes back on exit. That
 //!    holds on success, on failure and on interrupt.
 //!
 //! The capture test detects which shape it measured. It inspects the text of
@@ -62,7 +65,8 @@
 //! - `{before,after}-fixture-summary.txt`: the seeded and claimable row counts
 //!   and the paused queue name, per depth.
 //!
-//! Only `queue.rs` is toggled. The test files that carry the assertions of
+//! Only the queue source is toggled: `queue/` since issue #2880, and
+//! `queue.rs` before it. The test files that carry the assertions of
 //! this command stay exactly as checked out on both runs. The "before"
 //! capture needs only the production query text to revert, not the tests
 //! that assert its shape.

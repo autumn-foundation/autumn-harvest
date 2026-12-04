@@ -50,6 +50,31 @@ fn read_normalized(path: &Path) -> String {
         .replace("\r\n", "\n")
 }
 
+/// The `audit_export` module directory (issue #2900).
+const AUDIT_EXPORT_DIR: &str = "crates/autumn-harvest/src/audit_export";
+
+/// Read a file, or every `*.rs` file of a module directory.
+///
+/// A directory reads `mod.rs` first, then the other files in name order.
+/// So a guard over the module scans the same code as before the split (issue
+/// #2900). The module doc still leads the text.
+fn read_source(path: &Path) -> String {
+    if !path.is_dir() {
+        return read_normalized(path);
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+        .map(|entry| entry.expect("read a module directory entry").path())
+        .filter(|file| file.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort_by_key(|file| (!file.ends_with("mod.rs"), file.clone()));
+    files
+        .iter()
+        .map(|file| read_normalized(file))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Collapse whitespace runs to one space, so a needle survives Markdown or
 /// a doc comment being re-wrapped at a different column.
 fn collapse_ws(s: &str) -> String {
@@ -95,8 +120,8 @@ fn names_index_cost_near(text: &str, marker: &str) -> bool {
 
 #[test]
 fn module_doc_names_the_index_cost() {
-    let path = repo_root().join("crates/autumn-harvest/src/audit_export.rs");
-    let text = read_normalized(&path);
+    let path = repo_root().join(AUDIT_EXPORT_DIR);
+    let text = read_source(&path);
     assert!(
         !contains_collapsed(&text, FALSE_CLAIM),
         "{}: the unqualified byte-identical claim must not return; \
@@ -122,8 +147,8 @@ fn module_doc_names_the_index_cost() {
 /// same overclaim, in a fourth place, that this issue retracts.
 #[test]
 fn builder_config_doc_scopes_inert_to_the_scanner() {
-    let path = repo_root().join("crates/autumn-harvest/src/audit_export.rs");
-    let text = read_normalized(&path);
+    let path = repo_root().join(AUDIT_EXPORT_DIR);
+    let text = read_source(&path);
     for banned in [
         "the feature is entirely inert",
         "the feature is fully inert",
@@ -289,12 +314,12 @@ fn upgrade_guide_does_not_restate_the_false_claim() {
 #[test]
 fn boundedness_claim_points_at_retention_interaction() {
     for rel in [
-        "crates/autumn-harvest/src/audit_export.rs",
+        AUDIT_EXPORT_DIR,
         "docs/audit-export.md",
         "crates/autumn-harvest/migrations/20260728000000_harvest_audit_export/up.sql",
     ] {
         let path = repo_root().join(rel);
-        let text = read_normalized(&path);
+        let text = read_source(&path);
         assert!(
             markers_near(&text, "bounded", "Retention interaction"),
             "{}: a boundedness claim must point at \"Retention interaction\" \
@@ -460,11 +485,8 @@ fn guards_run_on_docs_only_changes() {
 /// unconfigured deployment still pays for it.
 #[test]
 fn prose_says_the_index_is_built_lazily() {
-    for rel in [
-        "crates/autumn-harvest/src/audit_export.rs",
-        "docs/audit-export.md",
-    ] {
-        let text = read_normalized(&repo_root().join(rel));
+    for rel in [AUDIT_EXPORT_DIR, "docs/audit-export.md"] {
+        let text = read_source(&repo_root().join(rel));
         assert!(
             markers_near(&text, "harvest_audit_log_unexported_idx", "1667"),
             "{rel}: the index description must cite issue #1667"

@@ -2,7 +2,7 @@
 //!
 //! Each scan of the full statement is an input: the row it would take if it
 //! ran, and the tests of its gate. The copy below proves the kernel in
-//! `crates/autumn-harvest/src/queue.rs`.
+//! `crates/autumn-harvest/src/queue/claim_window.rs`.
 //!
 //! The lean form is a smaller statement in front of the window form. It
 //! holds no gate of a concurrency key, a rate limit, a build pin or a
@@ -36,7 +36,7 @@ pub open spec fn spec_window_step(claimed: bool, fallback: bool) -> WindowStep {
     }
 }
 
-// mirror: crates/autumn-harvest/src/queue.rs window_step
+// mirror: crates/autumn-harvest/src/queue/claim_window.rs window_step
 pub fn window_step(claimed: bool, fallback: bool) -> (r: WindowStep)
     ensures
         r == spec_window_step(claimed, fallback),
@@ -477,7 +477,7 @@ pub open spec fn spec_lean_skip_after(skip: LeanSkip, lean: Option<WindowStep>) 
     }
 }
 
-// mirror: crates/autumn-harvest/src/queue.rs lean_first
+// mirror: crates/autumn-harvest/src/queue/claim_window.rs lean_first
 pub fn lean_first(skip: LeanSkip) -> (r: bool)
     ensures
         r == (skip.left == 0),
@@ -485,7 +485,7 @@ pub fn lean_first(skip: LeanSkip) -> (r: bool)
     skip.left == 0
 }
 
-// mirror: crates/autumn-harvest/src/queue.rs lean_skip_span
+// mirror: crates/autumn-harvest/src/queue/claim_window.rs lean_skip_span
 pub fn lean_skip_span(span: u32) -> (r: u32)
     ensures
         r == spec_lean_skip_span(span as int),
@@ -499,7 +499,7 @@ pub fn lean_skip_span(span: u32) -> (r: u32)
     }
 }
 
-// mirror: crates/autumn-harvest/src/queue.rs lean_skip_after
+// mirror: crates/autumn-harvest/src/queue/claim_window.rs lean_skip_after
 pub fn lean_skip_after(skip: LeanSkip, lean: Option<WindowStep>) -> (r: LeanSkip)
     ensures
         r == spec_lean_skip_after(skip, lean),

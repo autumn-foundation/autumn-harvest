@@ -35,9 +35,9 @@ fn read(relative: &str) -> String {
         .replace("\r\n", "\n")
 }
 
-/// Every `harvest.*` value of a `pub const METRIC_*` in telemetry.rs.
+/// Every `harvest.*` value of a `pub const METRIC_*` in `src/telemetry/`.
 fn catalogue() -> BTreeSet<String> {
-    let telemetry = read("crates/autumn-harvest/src/telemetry.rs");
+    let telemetry = super::docs_guard_support::telemetry_source();
     telemetry
         .split("pub const METRIC_")
         .skip(1)
@@ -233,7 +233,7 @@ fn the_adr_records_a_decision_for_each_sub_item() {
 
 /// `(const name, value)` for each single-line `pub const METRIC_*`.
 fn metric_consts() -> Vec<(String, String)> {
-    read("crates/autumn-harvest/src/telemetry.rs")
+    super::docs_guard_support::telemetry_source()
         .lines()
         .filter_map(|line| {
             let rest = line.strip_prefix("pub const ")?;

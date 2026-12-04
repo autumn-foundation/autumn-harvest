@@ -477,6 +477,9 @@ pub mod pg_tls;
 pub mod poison_pill;
 pub mod policy;
 pub mod pool;
+/// The post-quantum TLS crypto provider for every connection Harvest opens.
+#[cfg(feature = "pq-tls")]
+pub mod pq_tls;
 pub mod prelude;
 /// Types and definitions for querying workflow state and metadata.
 pub mod query;

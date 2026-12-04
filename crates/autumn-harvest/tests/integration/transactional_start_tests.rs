@@ -973,7 +973,7 @@ async fn plain_workflow_with_no_declared_policies_gets_no_defaults() {
 /// queue name that belongs to nobody (`stale-global-queue`), as an unrelated
 /// earlier runtime would. It then builds a client with its OWN queue list via
 /// `.with_queues(...)`. The production wiring in
-/// `crates/autumn-harvest-plugin/src/plugin.rs` threads
+/// `crates/autumn-harvest-plugin/src/plugin/startup.rs` threads
 /// `runtime.api_runtime().queues()` the same way. A start with no per-call
 /// override must land on the CLIENT's queue. It must never land on the stale
 /// global or on the literal `"default"`.
