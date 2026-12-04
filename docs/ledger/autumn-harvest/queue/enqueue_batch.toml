@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/queue/enqueue_batch.rs`. See `docs/ledger/README.md`.
+
+["enqueue_batch"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_task_queue"]
+measured = "docs/performance-activity-fanout-enqueue.md"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"

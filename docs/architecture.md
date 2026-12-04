@@ -32,10 +32,10 @@ autumn-harvest/                 <- workspace root (each member crate sits under 
       schema.rs          <- Phase 1, db feature only
       models.rs          <- Phase 1, db feature only
       store.rs           <- Phase 2: event store (append/load history)
-      replay.rs          <- Phase 2: deterministic replay engine
+      replay/            <- Phase 2: deterministic replay engine (a directory since issue #2875)
       activity_scan_index.rs  <- issues #2330, #2338: terminal scan index
       executor.rs        <- Phase 2: workflow executor (replay + suspension)
-      queue.rs           <- Phase 2: Postgres task queue (SKIP LOCKED)
+      queue/             <- Phase 2: Postgres task queue (SKIP LOCKED)
       notify.rs          <- Phase 2: LISTEN/NOTIFY wrapper
       worker/            <- Phase 2: worker runtime (poll loop, semaphore dispatch)
       heartbeat.rs       <- Phase 2: batched heartbeat flusher
@@ -206,7 +206,7 @@ An activity attempt owns its task row only through its claim. The claim is the p
 
 The capability-miss release keys on `(worker_id, crash_strikes, attempt)` (issue #1917). On an activity row it runs only on a worker without the handler, before the activity starts.
 
-*Enforcement.* `claim_held` in `queue.rs` is the one predicate: `state = 'RUNNING' AND worker_id = $w AND attempt = $a`. Every owner write and claim check uses it, in its own statement:
+*Enforcement.* `claim_held` in `queue/claim_lock.rs` is the one predicate: `state = 'RUNNING' AND worker_id = $w AND attempt = $a`. Every owner write and claim check uses it, in its own statement:
 
 - Writes: `complete_claimed_task`, `fail_claimed_task`, `requeue_claimed_task_for_retry`, `defer_claimed_rate_limited_task`, `defer_claimed_retry_for_budget`, `defer_claimed_task_for_open_circuit`, `mark_claim_handler_started`, `release_unstarted_claim`, `release_abandoned_claim` and `record_heartbeat`.
 - Drain release of a joined activity (issue #1813): `requeue_claimed_task_for_retry`. It keeps `attempt`, because the handler ran.
@@ -438,10 +438,10 @@ An agent loop can spend without limit. A budget caps the LLM tokens or the cost 
 | `store.rs` | 2 | Event store and read helpers: `append_events`, `load_history`, `load_history_since` (delta load for cache-hit path, issue #235), `load_timestamped_history` (read-only, undecoded, `(timestamp, WorkflowEvent)` rows ordered by id — issue #739), `events_to_rows` with sequential event IDs, `load_workflow_children` for parent -> child operator queries |
 | `timeline.rs` | 3.50 | Per-execution timeline read model (issue #739): pure `db`-free `derive_timeline(...) -> Timeline`; `Timeline`/`TimelineStep`/`TimelineRollup`/`SlowestStep`/`StepKind`/`StepOutcome`/`TimelineEventRow` (re-exported from `lib.rs`). Reconstructs a run's wall-clock breakdown (per-step wait/exec split where derivable, busy/wait totals, slowest step) purely from recorded `harvest_events` timestamps. No new event variant, no migration, no write path. Route `GET /workflows/{id}/timeline`. |
 | `stall_diagnosis.rs` | 3.51 | Per-execution stall diagnosis — the pure root-cause classifier (issue #809): `ExecutionHealth`, the discriminated `BlockedOn` enum, `PendingActivityFacts`/`ExternalHandoffFacts`/`PendingChildFacts`/`AwaitedSignalFacts`/`PendingTimerFacts`/`WorkflowTaskFacts`/`ReplayWaitFacts`/`NdBlockFacts`/`DiagnosisInputs`, `classify_pending_activity`, `classify_execution`, `classify_workflow_task`, `workflow_task_hard_impediment`, `workflow_wake_was_missed`, `activity_precedence`, `summarize`, `TIMER_OVERDUE_GRACE_SECONDS` (all re-exported from `lib.rs`). No `db` feature, no DB access, no event variant, no migration. Route `GET /workflows/{id}/diagnose`. |
-| `replay.rs` | 2 | Deterministic replay engine: `HistoryMatcher` walks event history, detects non-determinism |
-| `activity_scan_index.rs` | 2 | The position index of the terminal scans in `replay.rs`. The activity scan uses it (issue #2330). The timer fire, child terminal and external stash scans use it too (issue #2338). A scan reads only the positions that can change its result, so a fan-out replay is not quadratic |
+| `replay/` | 2 | Deterministic replay engine: `HistoryMatcher` walks event history, detects non-determinism. One file for each concern (issue #2875) |
+| `activity_scan_index.rs` | 2 | The position index of the terminal scans in `replay/`. The activity scan uses it (issue #2330). The timer fire, child terminal and external stash scans use it too (issue #2338). A scan reads only the positions that can change its result, so a fan-out replay is not quadratic |
 | `executor.rs` | 2 | Workflow executor: `run_workflow` drives replay + live execution, detects suspension by readiness (issue #1797) |
-| `queue.rs` | 2 | Postgres task queue: `enqueue`, `claim` (FOR UPDATE SKIP LOCKED), `complete`, `fail` |
+| `queue/` | 2 | Postgres task queue, one file for each concern (issue #2880): `enqueue`, `claim` (FOR UPDATE SKIP LOCKED), `complete`, `fail` |
 | `notify.rs` | 2 | LISTEN/NOTIFY wrapper: `QueueListener` and the other `*Listener` types (async LISTEN), the `notify_*` functions and the per-pool `NotifySink` (pg_notify), channel naming. `sslmode=require` selects verified TLS (issue #1717). Wakes for appends and enqueues go after commit, from a per-pool sender on its own connection (issue #1796). |
 | `dispatch.rs` | 3.x | Task dispatch channel seam (issue #1312): `TaskDispatch` trait (`publish`/`next`/`ack`/`release`/`maintain`), `DispatchHint` (task id, queue, `scheduled_at`, priority, shard), `DispatchLease`, `DispatchMaintenance`, `DispatchSettings` (`poll_interval`, `reconcile_interval`, `reconcile_batch`, `release_backoff_cap`) and the process-global `install`/`installed`/`uninstall`. The channel carries references to claimable `harvest_task_queue` rows; Postgres stays the source of truth, and a worker still claims the named row with the full claim predicate. It is a latency and throughput optimization, never a durability store: the worker's reconcile sweep republishes every due `PENDING` row the channel does not hold. No new event variant, no migration. The Redis Streams implementation lives in `autumn-harvest-redis`; see [`docs/operations/redis-dispatch.md`](operations/redis-dispatch.md). |
 | `worker/` | 2 | Worker runtime, one file for each concern (issue #2833). The first line of each file says what it holds. leader poll loop plus `max_concurrent_claims - 1` follower claim loops, semaphore-bounded concurrent dispatch, graceful shutdown. In owner mode, one owner decider per database takes the workflow tasks of its partitions, in claim order (issues #2255, #2308). Where a decider runs, the claim loops claim activities only. A decider runs only where an owner wake task runs. A worker with queue weights, fairness keys or priority ageing runs no decider. |
@@ -1994,9 +1994,9 @@ Every replica runs the same scanners and serves the same requests. One bad row c
 | Module | Purpose |
 |--------|---------|
 | `store.rs` | Event store (append/load history) |
-| `replay.rs` | Deterministic replay engine (`HistoryMatcher`) |
+| `replay/` | Deterministic replay engine (`HistoryMatcher`) |
 | `executor.rs` | Workflow executor (`run_workflow` with replay + suspension) |
-| `queue.rs` | Postgres task queue (SKIP LOCKED) |
+| `queue/` | Postgres task queue (SKIP LOCKED) |
 | `notify.rs` | LISTEN/NOTIFY wrapper |
 | `worker/` | Worker runtime (leader poll loop and follower claim loops, semaphore-bounded dispatch) |
 | `heartbeat.rs` | Batched heartbeat flusher |
