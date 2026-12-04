@@ -1070,7 +1070,7 @@ fn every_spawned_loop_registers_ticks_and_deregisters() {
             &["Timeout", "Sla", "ExternalOutbox"][..],
         ),
         ("poison_pill.rs", &["PoisonPill"][..]),
-        ("retention.rs", &["Retention"][..]),
+        ("retention/runtime.rs", &["Retention"][..]),
         ("scheduler/runtime.rs", &["Schedule"][..]),
         ("worker/samplers.rs", &["PauseAutoResume"][..]),
         ("audit_export.rs", &["AuditExport"][..]),
