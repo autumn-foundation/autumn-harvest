@@ -62,3 +62,59 @@ lookup in a 16-byte digit table writes the same two characters with two
 `String::push` calls. The output string is the same, so stored digests and
 recorded `PrefixRef` values still match. The allocation count stays the same,
 because `hex` still makes one 64-byte `String` for each digest.
+
+## Change
+
+`hex` now looks up each half byte in a 16-byte table and pushes two `char`
+values. It reserves `bytes.len() * 2`, which is 64 for a digest, as before.
+No `unsafe`, no new crate, no API change.
+
+Two tests guard the output. `hex_writes_two_lowercase_digits_for_each_byte`
+compares all 256 byte values with `{byte:02x}`.
+`a_recorded_digest_stays_the_same` pins two `chain` digests. Both tests pass
+on the old and on the new `hex`.
+
+## Measurement
+
+Same host, same session, same harness, callgrind `Ir`, program totals:
+
+| Shape | T | Before | After | Delta |
+|---|---:|---:|---:|---:|
+| `delta` | 25 | 45,646,423 | 40,157,903 | -12.02% |
+| `delta` | 50 | 166,694,593 | 146,277,065 | -12.25% |
+| `delta` | 100 | 635,619,256 | 556,995,149 | -12.37% |
+| `delta` | 200 | 2,494,090,602 | 2,185,590,277 | -12.37% |
+| `cache` | 200 | 4,005,810,787 | 3,697,309,730 | -7.70% |
+| `full` | 200 | 179,080,425 | 179,078,168 | -0.00% |
+
+A second `delta` run at T=200 gave 2,185,590,453 `Ir`, 176 more than the
+first. A second baseline build gave 2,494,089,515.
+
+`delta`, T=200: `transcript::hex` falls from 338,424,729 to 29,926,982 `Ir`
+inclusive (-91.2%), or from about 8,294 to 733 `Ir` per digest. The
+`core::fmt` rows leave the profile. SHA-256 compression is now 68.89% of the
+program, and `format_escaped_str` is 16.98%.
+
+`dhat`, `delta`, T=200: 226,702,479 bytes in 457,861 blocks before and after.
+The allocations do not change.
+
+The `full` shape hashes nothing in `window`, so it does not move. The
+prefix check of the `delta` form is still O(T²). The larger ideas of
+[performance-agent-model-turn.md](performance-agent-model-turn.md#ideas-not-implemented)
+still apply.
+
+## Reproduce
+
+```bash
+BIN=$(cargo bench -p autumn-harvest-agent --bench agent_model_turn_profile --no-run --message-format=json 2>/dev/null \
+  | jq -r 'select(.reason=="compiler-artifact" and .target.name=="agent_model_turn_profile") | .executable')
+for shape in delta cache full; do
+  AGENT_MODEL_TURN_PROFILE_SHAPE=$shape AGENT_MODEL_TURN_PROFILE_N=200 valgrind --tool=callgrind \
+    --branch-sim=no --cache-sim=no --callgrind-out-file=cg.$shape.out "$BIN"
+done
+callgrind_annotate --inclusive=yes cg.delta.out | grep transcript::hex
+AGENT_MODEL_TURN_PROFILE_N=200 valgrind --tool=dhat --dhat-out-file=dhat.json "$BIN"
+```
+
+Check out the baseline commit for the before numbers, and the change commit
+for the after numbers.

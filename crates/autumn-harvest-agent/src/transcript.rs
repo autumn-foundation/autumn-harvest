@@ -66,14 +66,19 @@ pub fn chain(prev: Option<&str>, added: &[ChatMessage]) -> String {
     digest
 }
 
+/// The lowercase hex of `bytes`, two digits for each byte.
+///
+/// The prefix check of each turn calls this once for each message of the
+/// window. A digit table costs much less than `write!` per byte. See
+/// `docs/performance-transcript-hex.md`.
 pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes
-        .iter()
-        .fold(String::with_capacity(64), |mut out, byte| {
-            let _ = write!(out, "{byte:02x}");
-            out
-        })
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
 }
 
 /// The default number of windows that a durable store keeps for one run.
@@ -369,6 +374,31 @@ mod tests {
         let head = chain(None, &all[..2]);
         assert_eq!(chain(Some(&head), &all[2..]), chain(None, &all));
         assert_ne!(chain(None, &all[..4]), chain(None, &all));
+    }
+
+    #[test]
+    fn hex_writes_two_lowercase_digits_for_each_byte() {
+        let all: Vec<u8> = (0..=u8::MAX).collect();
+        let mut expected = String::new();
+        for byte in &all {
+            use std::fmt::Write as _;
+            write!(expected, "{byte:02x}").unwrap();
+        }
+        assert_eq!(hex(&all), expected);
+        assert_eq!(hex(&[]), "");
+    }
+
+    #[test]
+    fn a_recorded_digest_stays_the_same() {
+        // A recorded `PrefixRef` names a window by this digest.
+        assert_eq!(
+            chain(None, &[]),
+            "7cb32c0eb1ac47fc650509d735305abf309539bf9289b3479810091bfda1f21c"
+        );
+        assert_eq!(
+            chain(None, &messages(2)),
+            "7c5369088d2ed8ebdec0c12b3512f86cb89a097d27e56483d71e415fdec20fdd"
+        );
     }
 
     #[test]

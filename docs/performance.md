@@ -3127,7 +3127,8 @@ standalone note rather than part of the claim-path attribution table above:
 * [`docs/performance-transcript-hex.md`](performance-transcript-hex.md)
   — `transcript::hex`, the digest hex of each message in an agent model turn.
   It formatted each byte with `write!`: 13.57% of all `Ir` in the `delta`
-  shape at T=200.
+  shape at T=200. A digit table cuts the `delta` total by 12.37% and the
+  `cache` total by 7.70%, with the same allocations.
 * [`docs/performance-agent-loop-replay.md`](performance-agent-loop-replay.md)
   — the replay of a recorded `agent_loop` run, the workflow side of the
   agent loop (issue #1973). The replay is quadratic in the tool rounds. Each
