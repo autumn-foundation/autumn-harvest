@@ -3124,6 +3124,10 @@ standalone note rather than part of the claim-path attribution table above:
   prefix on every turn (`harness.rs:433`), so a run of T turns costs O(T²):
   82.9% of all `Ir` at T=200, and 21x the full-form body. Ideas with upper
   bounds, none implemented.
+* [`docs/performance-transcript-hex.md`](performance-transcript-hex.md)
+  — `transcript::hex`, the digest hex of each message in an agent model turn.
+  It formatted each byte with `write!`: 13.57% of all `Ir` in the `delta`
+  shape at T=200.
 * [`docs/performance-agent-loop-replay.md`](performance-agent-loop-replay.md)
   — the replay of a recorded `agent_loop` run, the workflow side of the
   agent loop (issue #1973). The replay is quadratic in the tool rounds. Each
