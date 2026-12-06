@@ -1157,3 +1157,80 @@ async fn a_policy_reads_that_a_followup_segment_is_unattended() {
     // The person booked the follow-up. The woken segment has no person.
     assert_eq!(*seen.0.lock().unwrap(), vec![false, true]);
 }
+
+/// The `unattended` field of each model turn in the history of `exec`.
+fn turn_flags(events: &[autumn_harvest::event::WorkflowEvent]) -> Vec<Option<serde_json::Value>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            autumn_harvest::event::WorkflowEvent::ActivityScheduled { name, input, .. }
+                if name == "agent_model_turn" =>
+            {
+                Some(input.get("unattended").cloned())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+async fn replays(
+    exec: autumn_harvest_sqlite::ExecutionId,
+    events: Vec<autumn_harvest::event::WorkflowEvent>,
+) -> bool {
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    let replay = WorkflowReplayer::new()
+        .register(vec![autumn_harvest_agent::workflow::agent_loop_info()])
+        .with_execution_id(exec)
+        .replay_from_events(events)
+        .await;
+    matches!(replay.status, ReplayStatus::ReplaySucceeded)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unattended_history_from_before_the_field_still_replays() {
+    use autumn_harvest::event::WorkflowEvent;
+    let (_dir, db) = fresh_db();
+    let model = ScriptedModel::new(vec![answer("Done.", 1)]);
+    let mut rt = runtime(&db, AgentHarness::new(model));
+    let exec = sqlite::start(&mut rt, &AgentTask::new("go").unattended()).unwrap();
+    let _ = report(rt.run_until_blocked(exec).await.unwrap());
+    let events = rt.load_history(exec).unwrap();
+    assert_eq!(turn_flags(&events), vec![Some(json!(true))]);
+    assert!(replays(exec, events.clone()).await, "a new history replays");
+
+    // A history from before the field has no marker and no field.
+    let old: Vec<WorkflowEvent> = events
+        .into_iter()
+        .filter(|event| {
+            !matches!(event, WorkflowEvent::MarkerRecorded { name, details }
+                if name.contains("agent_unattended_turn")
+                    || details.to_string().contains("agent_unattended_turn"))
+        })
+        .map(|mut event| {
+            if let WorkflowEvent::ActivityScheduled { name, input, .. } = &mut event
+                && name == "agent_model_turn"
+            {
+                input.as_object_mut().unwrap().remove("unattended");
+            }
+            event
+        })
+        .collect();
+    assert_eq!(turn_flags(&old), vec![None]);
+    assert!(replays(exec, old).await, "an old history replays");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attended_run_records_no_unattended_marker() {
+    use autumn_harvest::event::WorkflowEvent;
+    let (_dir, db) = fresh_db();
+    let model = ScriptedModel::new(vec![answer("Done.", 1)]);
+    let mut rt = runtime(&db, AgentHarness::new(model));
+    let exec = sqlite::start(&mut rt, &AgentTask::new("go")).unwrap();
+    let _ = report(rt.run_until_blocked(exec).await.unwrap());
+    let events = rt.load_history(exec).unwrap();
+    assert_eq!(turn_flags(&events), vec![None]);
+    assert!(!events.iter().any(|event| matches!(event,
+        WorkflowEvent::MarkerRecorded { name, details }
+            if name.contains("agent_unattended_turn")
+                || details.to_string().contains("agent_unattended_turn"))));
+}
