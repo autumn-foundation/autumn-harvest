@@ -425,15 +425,26 @@ pub(super) fn validate_wasm_activity_name_collisions(
 /// and install it on the shared store (issue #1838).
 #[cfg(feature = "wasm-activities")]
 pub(super) fn install_wasm_trust_policy(
-    keys: &[[u8; 32]],
+    config: &crate::wasm_signing::WasmTrustConfig,
     registrations: &[(String, Vec<u8>, Option<String>)],
     store: Option<&crate::wasm_activities::WasmModuleStore>,
 ) -> Result<(), HarvestBuilderError> {
-    if keys.is_empty() {
+    use crate::wasm_signing::{WasmTrustPolicy, WasmTrustPolicyError};
+
+    if config.is_unset() {
         return Ok(());
     }
-    let policy = crate::wasm_signing::WasmTrustPolicy::from_public_keys(keys)
-        .map_err(|e| HarvestBuilderError::WasmTrustedKeyInvalid { index: e.index })?;
+    let policy = WasmTrustPolicy::from_config(config).map_err(|e| match e {
+        WasmTrustPolicyError::InvalidEd25519Key(e) => {
+            HarvestBuilderError::WasmTrustedKeyInvalid { index: e.index }
+        }
+        WasmTrustPolicyError::InvalidMlDsaKey { index } => {
+            HarvestBuilderError::WasmTrustedMlDsaKeyInvalid { index }
+        }
+        WasmTrustPolicyError::RequirementUnmet { requirement } => {
+            HarvestBuilderError::WasmSignatureRequirementUnmet { requirement }
+        }
+    })?;
     for (name, bytes, signature) in registrations {
         let hash = crate::wasm_activities::WasmModuleStore::compute_hash(bytes);
         policy

@@ -37,7 +37,10 @@ use autumn_harvest::types::{ExecutionId, ShardId};
 use autumn_harvest::wasm_activities::{
     WasmCapabilities, WasmLimits, WasmModuleStore, invoke_wasm_activity,
 };
-use autumn_harvest::wasm_signing::{WasmTrustPolicy, sign_wasm_module};
+use autumn_harvest::wasm_signing::{
+    SignatureRequirement, WasmTrustConfig, WasmTrustPolicy, sign_wasm_module,
+    sign_wasm_module_composite, sign_wasm_module_ml_dsa,
+};
 use autumn_harvest::wasm_store::{
     MAX_WASM_MODULE_BYTES, WasmActivityRegistration, WasmBinding, WasmDispatch,
     fetch_wasm_module_bytes, list_wasm_modules, publish_signed_wasm_module, publish_wasm_module,
@@ -2680,6 +2683,131 @@ async fn a_seed_after_a_key_rotation_stores_the_new_signature() {
 
     let store = Arc::new(WasmModuleStore::new());
     store.set_trust_policy(Some(new_policy));
+    assert!(matches!(
+        dispatch_echo(&mut conn, &store).await,
+        WasmDispatch::Invoke(_)
+    ));
+}
+
+// ── ML-DSA-87 publisher signatures (issue #2867) ────────────────────────────
+
+fn ml_publisher() -> autumn_harvest::wasm_signing::MlDsaSigningKey {
+    autumn_harvest::wasm_signing::MlDsaSigningKey::from_seed(&[5; 32]).expect("valid seed")
+}
+
+fn pq_policy(requirement: SignatureRequirement) -> WasmTrustPolicy {
+    WasmTrustPolicy::from_config(&WasmTrustConfig {
+        ed25519_keys: vec![publisher().verifying_key().to_bytes()],
+        ml_dsa_keys: vec![ml_publisher().public_key_bytes()],
+        requirement,
+    })
+    .expect("valid config")
+}
+
+#[tokio::test]
+async fn an_ml_dsa_signed_module_publishes_and_runs_under_an_ml_dsa_policy() {
+    let (pool, _c) = conn_and_pool().await;
+    let mut conn = pool.get().await.expect("conn");
+    scrub(&mut conn).await;
+
+    let signature = sign_wasm_module_ml_dsa(&ml_publisher(), "echo", &echo_bytes()).expect("sign");
+    let policy = pq_policy(SignatureRequirement::MlDsa);
+    publish_signed_wasm_module(
+        &mut conn,
+        "echo",
+        &echo_bytes(),
+        Some(&signature),
+        Some(&policy),
+    )
+    .await
+    .expect("an ML-DSA signed publish");
+    assert_eq!(stored_signature(&mut conn, "echo").await, Some(signature));
+
+    let store = Arc::new(WasmModuleStore::new());
+    store.set_trust_policy(Some(policy));
+    match dispatch_echo(&mut conn, &store).await {
+        WasmDispatch::Invoke(prepared) => {
+            let input = serde_json::json!({"ml_dsa": true});
+            assert_eq!(prepared.invoke(&input).expect("runs"), input);
+        }
+        WasmDispatch::Fail(payload) => panic!("an ML-DSA signed module must run, got: {payload}"),
+    }
+}
+
+#[tokio::test]
+async fn an_ml_dsa_policy_refuses_an_ed25519_only_module() {
+    let (pool, _c) = conn_and_pool().await;
+    let mut conn = pool.get().await.expect("conn");
+    scrub(&mut conn).await;
+
+    let signature = sign_wasm_module(&publisher(), "echo", &echo_bytes());
+    let strict = pq_policy(SignatureRequirement::MlDsa);
+    let refused = publish_signed_wasm_module(
+        &mut conn,
+        "echo",
+        &echo_bytes(),
+        Some(&signature),
+        Some(&strict),
+    )
+    .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(autumn_harvest::HarvestError::Config(message)) if message.contains("requires ml-dsa")
+        ),
+        "got {refused:?}"
+    );
+    assert_eq!(list_wasm_modules(&mut conn).await.expect("list").len(), 0);
+
+    // A module stored under the default policy stops running once the
+    // worker requires ML-DSA.
+    publish_signed_wasm_module(
+        &mut conn,
+        "echo",
+        &echo_bytes(),
+        Some(&signature),
+        Some(&pq_policy(SignatureRequirement::Any)),
+    )
+    .await
+    .expect("the default policy accepts Ed25519");
+    let store = Arc::new(WasmModuleStore::new());
+    store.set_trust_policy(Some(strict));
+    assert_refused(dispatch_echo(&mut conn, &store).await);
+}
+
+#[tokio::test]
+async fn a_seed_rotates_an_ed25519_module_to_a_composite_signature() {
+    let (pool, _c) = conn_and_pool().await;
+    let mut conn = pool.get().await.expect("conn");
+    scrub(&mut conn).await;
+
+    let old_signature = sign_wasm_module(&publisher(), "echo", &echo_bytes());
+    let old_regs = vec![("echo".to_string(), echo_bytes(), Some(old_signature))];
+    seed_registered_wasm_modules(&mut conn, &old_regs, Some(&trust_policy()))
+        .await
+        .expect("seed under Ed25519");
+
+    // The operator adds an ML-DSA key, re-signs with both keys, then
+    // requires the composite scheme.
+    let composite = pq_policy(SignatureRequirement::Composite);
+    let new_signature =
+        sign_wasm_module_composite(&publisher(), &ml_publisher(), "echo", &echo_bytes())
+            .expect("sign");
+    let new_regs = vec![(
+        "echo".to_string(),
+        echo_bytes(),
+        Some(new_signature.clone()),
+    )];
+    seed_registered_wasm_modules(&mut conn, &new_regs, Some(&composite))
+        .await
+        .expect("seed under the composite requirement");
+    assert_eq!(
+        stored_signature(&mut conn, "echo").await,
+        Some(new_signature)
+    );
+
+    let store = Arc::new(WasmModuleStore::new());
+    store.set_trust_policy(Some(composite));
     assert!(matches!(
         dispatch_echo(&mut conn, &store).await,
         WasmDispatch::Invoke(_)

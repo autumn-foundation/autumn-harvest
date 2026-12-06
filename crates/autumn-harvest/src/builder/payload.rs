@@ -294,7 +294,41 @@ impl HarvestBuilder {
     #[cfg(feature = "wasm-activities")]
     #[must_use]
     pub fn wasm_trusted_publisher_key(mut self, public_key: [u8; 32]) -> Self {
-        self.wasm_trusted_keys.push(public_key);
+        self.wasm_trust.ed25519_keys.push(public_key);
+        self
+    }
+
+    /// Trust WASM modules signed by this raw 2592-byte ML-DSA-87 public key
+    /// (issue #2867).
+    ///
+    /// Call it once per key. It works like
+    /// [`wasm_trusted_publisher_key`](Self::wasm_trusted_publisher_key). A
+    /// key of the wrong length, or one the backend refuses, fails
+    /// [`try_build`](Self::try_build).
+    #[cfg(feature = "wasm-activities")]
+    #[must_use]
+    pub fn wasm_trusted_ml_dsa_publisher_key(mut self, public_key: impl Into<Vec<u8>>) -> Self {
+        self.wasm_trust.ml_dsa_keys.push(public_key.into());
+        self
+    }
+
+    /// Set the WASM signature schemes that the worker accepts (issue
+    /// #2867).
+    ///
+    /// The default accepts every scheme, Ed25519 included.
+    /// [`SignatureRequirement::MlDsa`](crate::wasm_signing::SignatureRequirement::MlDsa)
+    /// refuses an Ed25519-only module.
+    /// [`SignatureRequirement::Composite`](crate::wasm_signing::SignatureRequirement::Composite)
+    /// accepts only a module that both algorithms signed. A requirement
+    /// without a trusted key of each of its algorithms fails
+    /// [`try_build`](Self::try_build).
+    #[cfg(feature = "wasm-activities")]
+    #[must_use]
+    pub const fn wasm_signature_requirement(
+        mut self,
+        requirement: crate::wasm_signing::SignatureRequirement,
+    ) -> Self {
+        self.wasm_trust.requirement = requirement;
         self
     }
 }

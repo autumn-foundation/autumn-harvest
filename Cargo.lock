@@ -444,6 +444,7 @@ dependencies = [
  "async-trait",
  "autumn-harvest-agent",
  "autumn-harvest-macros",
+ "aws-lc-rs",
  "base64 0.23.1",
  "criterion",
  "croner",

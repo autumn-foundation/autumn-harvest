@@ -169,7 +169,7 @@ impl HarvestBuilder {
         validate_wasm_activity_name_collisions(&self.wasm_bindings, &self.activities)?;
         #[cfg(feature = "wasm-activities")]
         install_wasm_trust_policy(
-            &self.wasm_trusted_keys,
+            &self.wasm_trust,
             &self.wasm_module_registrations,
             self.wasm_store.as_deref(),
         )?;
