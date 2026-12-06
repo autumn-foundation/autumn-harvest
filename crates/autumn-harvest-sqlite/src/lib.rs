@@ -854,6 +854,7 @@ mod retention;
 mod runtime;
 mod schedule;
 mod schema;
+pub mod statement_trace;
 mod store;
 mod swarm_board;
 mod update;
@@ -900,6 +901,7 @@ pub use crate::runtime::{
     StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
+pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
 #[doc(hidden)]
 pub use crate::swarm_board::SqliteSwarmBoard;
