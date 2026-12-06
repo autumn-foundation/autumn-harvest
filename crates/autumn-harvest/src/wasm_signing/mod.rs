@@ -29,8 +29,8 @@
 //! The name is in the message, so a signed module cannot move to another
 //! activity. The two domains differ, so a v1 signature cannot pass as a v2
 //! signature. The v2 message holds the scheme tag. So the Ed25519 part of a
-//! composite signature does not verify as a v1 signature, and its ML-DSA
-//! part does not verify as a plain `mldsa87` signature. Nobody can strip a
+//! composite signature does not verify as a v1 signature. Its ML-DSA part
+//! does not verify as a plain `mldsa87` signature. Nobody can strip a
 //! composite signature down to one of its parts.
 //!
 //! # Requirements
