@@ -143,6 +143,11 @@ pub const METRIC_LABEL_ROLE: &str = "role";
 /// Bounded: `claim` or `heartbeat_flush`.
 pub const METRIC_LABEL_SITE: &str = "site";
 
+/// Metric label: the class of a TLS key exchange (issue #2920).
+///
+/// Bounded: `post_quantum`, `classical` or `refused`.
+pub const METRIC_LABEL_CLASS: &str = "class";
+
 /// `shard` label value for a control loop that is **not** per-shard (issue #797).
 ///
 /// The `retention` and `schedule` loops run once per process, not once per

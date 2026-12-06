@@ -187,9 +187,10 @@ pub struct HarvestBuilder {
     /// worker's shard DB at startup (issue #965, issue #1838).
     #[cfg(feature = "wasm-activities")]
     wasm_module_registrations: Vec<(String, Vec<u8>, Option<String>)>,
-    /// Raw Ed25519 public keys of trusted WASM publishers (issue #1838).
+    /// Trusted WASM publisher keys and the accepted signature schemes
+    /// (issues #1838 and #2867).
     #[cfg(feature = "wasm-activities")]
-    wasm_trusted_keys: Vec<[u8; 32]>,
+    wasm_trust: crate::wasm_signing::WasmTrustConfig,
 }
 
 /// Built harvest registration set produced by [`HarvestBuilder::build`].

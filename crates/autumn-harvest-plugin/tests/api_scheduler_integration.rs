@@ -3059,6 +3059,7 @@ async fn external_runner_processes_workflows_started_via_management_api() {
             redis: autumn_harvest_plugin::HarvestRedisConfig::default(),
             retention: autumn_harvest_plugin::HarvestRetentionConfig::default(),
             worker: autumn_harvest_plugin::HarvestWorkerConfig::default(),
+            tls: autumn_harvest_plugin::HarvestTlsConfig::default(),
         },
         HarvestRunnerResources::new(pool.clone()),
     )
@@ -3109,6 +3110,7 @@ async fn external_runner_processes_workflows_started_via_management_api() {
             redis: autumn_harvest_plugin::HarvestRedisConfig::default(),
             retention: autumn_harvest_plugin::HarvestRetentionConfig::default(),
             worker: autumn_harvest_plugin::HarvestWorkerConfig::default(),
+            tls: autumn_harvest_plugin::HarvestTlsConfig::default(),
         },
         HarvestRunnerResources::new(pool.clone()),
     )
@@ -3777,6 +3779,7 @@ async fn retention_janitor_deletes_only_rows_older_than_max_age_and_cascades_chi
                 run_on: autumn_harvest_plugin::RetentionRunOn::All,
             },
             worker: autumn_harvest_plugin::HarvestWorkerConfig::default(),
+            tls: autumn_harvest_plugin::HarvestTlsConfig::default(),
         },
         HarvestRunnerResources::new(pool.clone()),
     )

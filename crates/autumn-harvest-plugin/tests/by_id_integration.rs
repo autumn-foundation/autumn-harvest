@@ -9,7 +9,8 @@
 //! continue-as-new chain resolves to the live successor, not the sealed
 //! predecessor.
 //!
-//! The pure ranking math is unit-tested in `crates/autumn-harvest/src/execution.rs`
+//! The pure ranking math is unit-tested in
+//! `crates/autumn-harvest/src/execution/by_workflow_id.rs`
 //! (`select_resolved_run`); these tests verify the HTTP wiring + the DB
 //! resolution + the delegation.
 //!

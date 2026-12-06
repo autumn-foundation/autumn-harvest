@@ -297,23 +297,50 @@ async fn load_activity_events(
     exec_id: ExecutionId,
     activity_id: ActivityExecId,
 ) -> HarvestResult<Vec<ActivityEventRow>> {
-    use crate::cached_stmt::ConstSql;
-    use crate::schema::harvest_events;
-    use diesel::{ExpressionMethods as _, QueryDsl as _};
-
-    harvest_events::table
-        .filter(harvest_events::workflow_exec_id.eq(exec_id.as_uuid()))
-        .filter(ConstSql::<EventIsActivityPendingType>::new())
-        .filter(ConstSql::<EventActivityId>::new().eq(activity_id.as_uuid().to_string()))
-        .order(harvest_events::event_id.asc())
-        .select((
-            harvest_events::event_type,
-            ConstSql::<EventActivityName>::new(),
-        ))
+    activity_events_query(exec_id.as_uuid(), activity_id.as_uuid().to_string())
         .cache_prepared()
         .load(conn)
         .await
         .map_err(crate::error::database_error)
+}
+
+/// The statement of [`load_activity_events`].
+///
+/// `idx_harvest_events_activity_pending` keys on its first two filters. Its
+/// predicate is the type filter, so the type list must stay literal SQL.
+#[diesel::dsl::auto_type(no_type_alias)]
+fn activity_events_query(exec_id: uuid::Uuid, activity_id: String) -> _ {
+    use diesel::{ExpressionMethods as _, QueryDsl as _};
+
+    let pending_type: crate::cached_stmt::ConstSql<EventIsActivityPendingType> =
+        crate::cached_stmt::ConstSql::new();
+    let event_activity_id: crate::cached_stmt::ConstSql<EventActivityId> =
+        crate::cached_stmt::ConstSql::new();
+    let event_name: crate::cached_stmt::ConstSql<EventActivityName> =
+        crate::cached_stmt::ConstSql::new();
+    crate::schema::harvest_events::table
+        .filter(crate::schema::harvest_events::workflow_exec_id.eq(exec_id))
+        .filter(pending_type)
+        .filter(event_activity_id.eq(activity_id))
+        .order(crate::schema::harvest_events::event_id.asc())
+        .select((crate::schema::harvest_events::event_type, event_name))
+}
+
+/// The SQL text of [`load_activity_events`], with `$1` for the run id and
+/// `$2` for the activity id (issue #2784).
+///
+/// `#[doc(hidden)]`: a test seam for the plan check of
+/// `idx_harvest_events_activity_pending`. Not a stable API.
+#[doc(hidden)]
+#[must_use]
+pub fn activity_events_sql_for_test() -> String {
+    let query = activity_events_query(uuid::Uuid::nil(), String::new());
+    let rendered = diesel::debug_query::<diesel::pg::Pg, _>(&query).to_string();
+    rendered
+        .split(" -- binds:")
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// Returns the next event id of the run: one past its largest event id.

@@ -189,7 +189,7 @@ pub(super) async fn trigger_schedule_now(
     );
     let trigger_exec_shard = if schedule.dag_name.is_some() {
         // DAG runs are pinned to a shard by dag_name (stable rendezvous hash on
-        // the name alone), mirroring `scheduler.rs` and `GET /dags/{name}/runs`.
+        // the name alone), mirroring `scheduler/` and `GET /dags/{name}/runs`.
         // Using pick_for_new_workflow with a random workflow_id would produce a
         // different shard and make the manual run invisible to the DAG runs list.
         runtime.router.pick_for_dag(&workflow_name)
@@ -405,7 +405,7 @@ pub(super) async fn trigger_schedule_now(
             },
         );
     // Schedule-level retry_policy takes precedence over the workflow-type default, mirroring the
-    // automated tick and backfill paths (scheduler.rs). A schedule policy carries its source.
+    // automated tick and backfill paths (scheduler/). A schedule policy carries its source.
     let (manual_trigger_retry_policy, manual_trigger_retry_source) =
         autumn_harvest::workflow_retry::schedule_retry_policy(
             schedule.retry_policy.as_ref(),

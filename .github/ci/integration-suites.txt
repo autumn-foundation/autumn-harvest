@@ -306,6 +306,7 @@ linux        autumn-harvest         integration                      atomicity-s
 linux        autumn-harvest         integration                      hot-code-swap,testing      hot_code_swap_tests
 linux        autumn-harvest         integration                      owner-disk-cache           owner_disk_cache_db_tests
 linux        autumn-harvest         integration                      owner-disk-cache           owner_entity_sql_db_tests
+linux        autumn-harvest         integration                      pq-tls,testing             tls_policy_db_tests
 linux        autumn-harvest         integration                      testing                    activity_default_override_db_tests
 linux        autumn-harvest         integration                      testing                    activity_progress_db_tests
 linux        autumn-harvest         integration                      testing                    backup_verify_refs_batch_perf
@@ -445,6 +446,7 @@ linux        autumn-harvest-plugin  telemetry_propagation_tests      -          
 linux        autumn-harvest-plugin  tenant_binding_integration       -                          -
 linux        autumn-harvest-plugin  terminate_integration            -                          -
 linux        autumn-harvest-plugin  timeline_integration             -                          -
+linux        autumn-harvest-plugin  tls_policy_integration           -                          -
 linux        autumn-harvest-plugin  token_auth_integration           -                          -
 linux        autumn-harvest-plugin  triage_integration               -                          -
 linux        autumn-harvest-plugin  ui_integration                   -                          -
@@ -470,6 +472,7 @@ linux        autumn-harvest-redis   tls_redis                        -          
 linux        autumn-harvest-redis   worker_dispatch_e2e              -                          -
 linux        history-load-gate      postgres                         -                          -
 linux        standalone-runner      acceptance                       -                          -
+linuxpart    autumn-harvest         integration                      -                          activity_history_read_tests
 linuxpart    autumn-harvest         integration                      -                          append_only_guard_tests
 linuxpart    autumn-harvest         integration                      -                          cache_delta_load_tests
 linuxpart    autumn-harvest         integration                      -                          dst_differential_tests

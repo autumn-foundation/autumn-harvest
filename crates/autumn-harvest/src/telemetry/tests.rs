@@ -1772,3 +1772,11 @@ fn metric_build_ramp_aborted_name_is_stable() {
     assert_eq!(BUILD_ID_LABEL_NONE, "none");
     assert_eq!(BUILD_ID_LABEL_OTHER, "__other__");
 }
+
+#[test]
+fn the_tls_key_exchange_counter_has_a_stable_name_and_a_noop_default() {
+    // Issue #2920: dashboards and alerts read these names.
+    assert_eq!(METRIC_TLS_KEY_EXCHANGE, "harvest.tls.key_exchange");
+    assert_eq!(METRIC_LABEL_CLASS, "class");
+    NoOpMetrics.record_tls_key_exchanges(1, 2, 3);
+}

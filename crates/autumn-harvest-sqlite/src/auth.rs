@@ -445,7 +445,7 @@ impl SqliteAuthStore {
     /// [`SqliteError::Corrupt`] for a row that does not decode.
     pub fn list_tokens(&self) -> SqliteResult<Vec<StoredToken>> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {TOKEN_COLUMNS} FROM harvest_api_tokens
                  ORDER BY created_at_us DESC, id DESC"
             ))?;
@@ -576,7 +576,7 @@ impl SqliteAuthStore {
     /// Returns [`SqliteError::Sqlite`] when the query fails.
     pub fn dead_letter_keys(&self) -> SqliteResult<Vec<String>> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT idempotency_key FROM harvest_connector_dead_letters \
                  ORDER BY failed_at_us, id",
             )?;
@@ -635,7 +635,7 @@ impl SqliteAuthStore {
         };
         values.push(SqlValue::Integer(filter.limit.clamp(1, MAX_AUDIT_PAGE)));
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {AUDIT_COLUMNS} FROM harvest_audit_log {filter_sql}
                  ORDER BY occurred_at_us DESC, id DESC LIMIT ?"
             ))?;

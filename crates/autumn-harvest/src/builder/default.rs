@@ -61,7 +61,7 @@ impl Default for HarvestBuilder {
             #[cfg(feature = "wasm-activities")]
             wasm_module_registrations: Vec::new(),
             #[cfg(feature = "wasm-activities")]
-            wasm_trusted_keys: Vec::new(),
+            wasm_trust: crate::wasm_signing::WasmTrustConfig::default(),
         }
     }
 }

@@ -353,7 +353,7 @@ impl SqliteOverlayLog {
     /// Returns [`SqliteError::Sqlite`] when the query fails.
     pub fn policy_log(&self, kind: &str) -> SqliteResult<Vec<PolicyRow>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {POLICY_COLUMNS} FROM harvest_agent_refine_policies
                  WHERE kind = ?1 ORDER BY seq"
             ))?;
@@ -403,7 +403,7 @@ impl SqliteOverlayLog {
     /// Returns [`SqliteError::Sqlite`] when the query fails.
     pub fn list(&self, kind: &str) -> SqliteResult<Vec<OverlayRow>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {ROW_COLUMNS} FROM harvest_agent_overlays
                  WHERE kind = ?1 ORDER BY version"
             ))?;

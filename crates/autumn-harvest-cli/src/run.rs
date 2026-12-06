@@ -67,6 +67,11 @@ use std::fs;
 // bootstrap. Splitting it would only scatter the guards.
 #[allow(clippy::too_many_lines)]
 pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
+    // Each command may open a TLS connection. Apply the operator policy
+    // before the first one, and fail on an unknown value (issue #2866).
+    if let Some(policy) = autumn_harvest::pq_tls::policy_from_env()? {
+        autumn_harvest::pq_tls::set_config_policy(policy);
+    }
     // `backup verify` talks to scratch databases directly (read-only), not to
     // the management API: no HTTP, handled in-process (mirrors DetCheck).
     if let Commands::Backup {

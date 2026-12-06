@@ -104,6 +104,45 @@ pub struct HarvestRetentionConfig {
     pub run_on: RetentionRunOn,
 }
 
+/// The `[harvest.tls]` section (issue #2866).
+///
+/// `key_exchange` sets the TLS key exchange policy of every client that
+/// Harvest opens: Postgres, Redis and HTTP. The environment variable is
+/// `AUTUMN_HARVEST_TLS__KEY_EXCHANGE`. See [`autumn_harvest::pq_tls::KxPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HarvestTlsConfig {
+    /// `prefer-hybrid` (the default) or `require-pq`.
+    pub key_exchange: autumn_harvest::pq_tls::KxPolicy,
+}
+
+impl HarvestTlsConfig {
+    /// Apply the operator config files and the environment over this code
+    /// config. `HarvestEmbedding::start` calls it, as `HarvestPlugin` reads
+    /// the whole runtime config.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when a file cannot be read or parsed, or a
+    /// value or key is unknown.
+    pub fn with_operator_overrides(mut self, env: &dyn Env) -> Result<Self, ConfigError> {
+        for path in operator_config_paths(env) {
+            if let Some(key_exchange) = load_tls_section(&path)?.and_then(|tls| tls.key_exchange) {
+                self.key_exchange = key_exchange;
+            }
+        }
+        self.apply_env_overrides(env)?;
+        Ok(self)
+    }
+
+    fn apply_env_overrides(&mut self, env: &dyn Env) -> Result<(), ConfigError> {
+        if let Ok(key_exchange) = env.var("AUTUMN_HARVEST_TLS__KEY_EXCHANGE") {
+            self.key_exchange =
+                parse_key_exchange("AUTUMN_HARVEST_TLS__KEY_EXCHANGE", &key_exchange)?;
+        }
+        Ok(())
+    }
+}
+
 /// The `[harvest.worker]` section (issue #2479).
 ///
 /// It narrows the queues that the worker of this process polls. Code
@@ -305,6 +344,8 @@ pub struct HarvestRuntimeConfig {
     pub retention: HarvestRetentionConfig,
     /// The queues that the worker polls (issue #2479).
     pub worker: HarvestWorkerConfig,
+    /// The TLS key exchange policy (issue #2866).
+    pub tls: HarvestTlsConfig,
 }
 
 impl HarvestRuntimeConfig {
@@ -435,6 +476,9 @@ impl HarvestRuntimeConfig {
         if let Some(run_on) = partial.retention.run_on {
             self.retention.run_on = run_on;
         }
+        if let Some(key_exchange) = partial.tls.key_exchange {
+            self.tls.key_exchange = key_exchange;
+        }
         self.worker.apply_partial(partial.worker);
     }
 
@@ -547,6 +591,7 @@ impl HarvestRuntimeConfig {
             self.retention.run_on =
                 parse_retention_run_on("AUTUMN_HARVEST_RETENTION__RUN_ON", &run_on)?;
         }
+        self.tls.apply_env_overrides(env)?;
         self.worker.apply_env_overrides(env)?;
 
         Ok(())
@@ -761,6 +806,7 @@ impl Default for HarvestRuntimeConfig {
             redis: HarvestRedisConfig::default(),
             retention: HarvestRetentionConfig::default(),
             worker: HarvestWorkerConfig::default(),
+            tls: HarvestTlsConfig::default(),
         }
     }
 }
@@ -843,6 +889,29 @@ struct PartialHarvestRuntimeConfig {
     retention: PartialHarvestRetentionConfig,
     #[serde(default)]
     worker: PartialHarvestWorkerConfig,
+    #[serde(default)]
+    tls: PartialHarvestTlsConfig,
+}
+
+/// `[harvest.tls]` is a new section, so it refuses an unknown key. A typo
+/// must stop the boot. It must not leave the policy at its default in
+/// silence.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartialHarvestTlsConfig {
+    #[serde(default, deserialize_with = "deserialize_key_exchange")]
+    key_exchange: Option<autumn_harvest::pq_tls::KxPolicy>,
+}
+
+/// Read `key_exchange` from TOML. An unknown value is an error.
+fn deserialize_key_exchange<'de, D>(
+    deserializer: D,
+) -> Result<Option<autumn_harvest::pq_tls::KxPolicy>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    value.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
 /// `[harvest.worker]` is a new section, so it refuses an unknown key. A typo
@@ -1119,6 +1188,24 @@ struct WorkerOnlyHarvest {
     worker: PartialHarvestWorkerConfig,
 }
 
+/// Only the `[harvest.tls]` table of a config file.
+#[derive(Debug, Default, Deserialize)]
+struct TlsOnlyRoot {
+    #[serde(default)]
+    harvest: TlsOnlyHarvest,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TlsOnlyHarvest {
+    #[serde(default)]
+    tls: PartialHarvestTlsConfig,
+}
+
+/// Read `[harvest.tls]` from `path`. A missing file gives `None`.
+fn load_tls_section(path: &Path) -> Result<Option<PartialHarvestTlsConfig>, ConfigError> {
+    Ok(load_section::<TlsOnlyRoot>(path, "tls")?.map(|root| root.harvest.tls))
+}
+
 /// Read `[harvest.startup]` from `path`. A missing file gives `None`.
 fn load_startup_section(path: &Path) -> Result<Option<PartialHarvestStartupConfig>, ConfigError> {
     Ok(load_section::<StartupOnlyRoot>(path, "startup")?.map(|root| root.harvest.startup))
@@ -1233,6 +1320,17 @@ fn parse_retention_run_on(key: &str, value: &str) -> Result<RetentionRunOn, Conf
             "invalid retention run_on value for {key}: {value:?}; expected one of: scheduler, all"
         ))),
     }
+}
+
+/// Parse a TLS key exchange policy from an environment override (issue
+/// #2866). An unknown value is an error, so a typo cannot weaken the policy.
+fn parse_key_exchange(
+    key: &str,
+    value: &str,
+) -> Result<autumn_harvest::pq_tls::KxPolicy, ConfigError> {
+    value
+        .parse()
+        .map_err(|error| ConfigError::Validation(format!("invalid value for {key}: {error}")))
 }
 
 /// What redaction returns when the authority cannot be isolated.
@@ -2330,6 +2428,58 @@ orphaned_workflows = "fail"
             let config = HarvestRuntimeConfig::load_with_env(&env).expect("loads");
             assert_eq!(config.retention.run_on, RetentionRunOn::All, "{value}");
         }
+    }
+
+    /// Issue #2866: `[harvest.tls] key_exchange` sets the policy. The env
+    /// beats the file. The default is `prefer-hybrid`.
+    #[test]
+    fn tls_key_exchange_from_toml_and_env() {
+        use autumn_harvest::pq_tls::KxPolicy;
+
+        let config = HarvestRuntimeConfig::load_with_env(&MockEnv::new()).expect("loads");
+        assert_eq!(config.tls.key_exchange, KxPolicy::PreferHybrid);
+
+        let dir = unique_temp_dir("harvest-config-tls-key-exchange");
+        write_file(
+            &dir.join("autumn.toml"),
+            "[harvest.tls]\nkey_exchange = \"require-pq\"\n",
+        );
+        let env = MockEnv::new().with("AUTUMN_MANIFEST_DIR", dir.to_string_lossy().as_ref());
+        let config = HarvestRuntimeConfig::load_with_env(&env).expect("loads");
+        assert_eq!(config.tls.key_exchange, KxPolicy::RequirePq);
+
+        let env = MockEnv::new()
+            .with("AUTUMN_MANIFEST_DIR", dir.to_string_lossy().as_ref())
+            .with("AUTUMN_HARVEST_TLS__KEY_EXCHANGE", "prefer-hybrid");
+        let config = HarvestRuntimeConfig::load_with_env(&env).expect("loads");
+        assert_eq!(config.tls.key_exchange, KxPolicy::PreferHybrid);
+    }
+
+    /// A typo must stop the boot. It must not leave the policy weaker than
+    /// the operator meant.
+    #[test]
+    fn tls_key_exchange_rejects_an_unknown_value_and_key() {
+        let env = MockEnv::new().with("AUTUMN_HARVEST_TLS__KEY_EXCHANGE", "require_pq");
+        let error = HarvestRuntimeConfig::load_with_env(&env).expect_err("must refuse");
+        let message = error.to_string();
+        assert!(message.contains("require_pq"), "{message}");
+        assert!(message.contains("prefer-hybrid, require-pq"), "{message}");
+
+        let dir = unique_temp_dir("harvest-config-tls-key-exchange-reject");
+        write_file(
+            &dir.join("autumn.toml"),
+            "[harvest.tls]\nkey_exchange = \"pq-only\"\n",
+        );
+        let env = MockEnv::new().with("AUTUMN_MANIFEST_DIR", dir.to_string_lossy().as_ref());
+        let error = HarvestRuntimeConfig::load_with_env(&env).expect_err("must refuse");
+        assert!(error.to_string().contains("pq-only"), "{error}");
+
+        write_file(
+            &dir.join("autumn.toml"),
+            "[harvest.tls]\nkey_exchnge = \"require-pq\"\n",
+        );
+        let error = HarvestRuntimeConfig::load_with_env(&env).expect_err("must refuse");
+        assert!(error.to_string().contains("key_exchnge"), "{error}");
     }
 
     /// A typo must stop the boot. It must not turn retention off.

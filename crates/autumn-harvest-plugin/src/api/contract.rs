@@ -181,6 +181,10 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("GET", "/admin/agents/{kind}/sampling-policy"),
         ("PUT", "/admin/agents/{kind}/sampling-policy"),
         ("DELETE", "/admin/agents/{kind}/sampling-policy"),
+        // The TLS key exchange policy of the fleet.
+        ("GET", "/admin/tls/key-exchange-policy"),
+        ("PUT", "/admin/tls/key-exchange-policy"),
+        ("DELETE", "/admin/tls/key-exchange-policy"),
         // Agent profile overlays.
         ("GET", "/agents/{kind}/profile"),
         ("GET", "/agents/{kind}/profile/versions"),
@@ -555,6 +559,13 @@ pub const fn management_api_request_fields()
             Some(&["policy"]),
         ),
         ("DELETE", "/admin/agents/{kind}/sampling-policy", Some(&[])),
+        // The TLS key exchange policy of the fleet.
+        (
+            "PUT",
+            "/admin/tls/key-exchange-policy",
+            Some(&["key_exchange"]),
+        ),
+        ("DELETE", "/admin/tls/key-exchange-policy", Some(&[])),
         // Agent profile overlays. A rollback takes no field.
         (
             "POST",
@@ -1699,6 +1710,7 @@ pub const fn management_api_response_fields()
                 "features",
                 "pool",
                 "overrides",
+                "tls",
             ]),
         ),
         (
@@ -1794,6 +1806,22 @@ pub const fn management_api_response_fields()
             "DELETE",
             "/admin/agents/{kind}/sampling-policy",
             Some(&["kind", "revision", "old", "new"]),
+        ),
+        // The TLS key exchange policy of the fleet.
+        (
+            "GET",
+            "/admin/tls/key-exchange-policy",
+            Some(&["key_exchange", "config", "stored", "stats"]),
+        ),
+        (
+            "PUT",
+            "/admin/tls/key-exchange-policy",
+            Some(&["old", "new", "revision", "key_exchange"]),
+        ),
+        (
+            "DELETE",
+            "/admin/tls/key-exchange-policy",
+            Some(&["old", "new", "revision", "key_exchange"]),
         ),
         // Agent profile overlays.
         (

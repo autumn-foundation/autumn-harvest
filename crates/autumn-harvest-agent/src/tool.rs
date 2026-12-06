@@ -2,8 +2,11 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::AgentError;
 use crate::message::{RunId, SessionId, ToolDefinition};
@@ -55,7 +58,10 @@ impl std::fmt::Display for ToolEffect {
 /// that was in flight at a crash runs again, and the key lets the tool see
 /// that. The step is in the key because a provider can reuse a call id in a
 /// later step.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Build one with [`ToolContext::new`] and set the other fields after. A
+/// struct literal breaks each time a field is added.
+#[derive(Debug, Clone)]
 pub struct ToolContext {
     /// The run that made the call.
     pub run_id: RunId,
@@ -71,6 +77,43 @@ pub struct ToolContext {
     /// call, when the call succeeds. A read-only run saves nothing, so a call
     /// that changes the workspace there returns an error (issue #2692).
     pub workspace: Option<WorkspaceHandle>,
+    /// The cancellation of the tool-call activity (issue #2913).
+    ///
+    /// It fires when the activity is cancelled or its run is terminated. A
+    /// tool that runs for long stops on it, as the sandbox tool does.
+    pub cancel: CancellationToken,
+    /// The deadline of the tool-call attempt, if it has one (issue #2913).
+    ///
+    /// A tool can refuse work that cannot finish before it. Read it with
+    /// [`ToolContext::time_left`].
+    pub deadline: Option<Instant>,
+}
+
+impl ToolContext {
+    /// A context for `call_id` of `run_id` at step 0.
+    ///
+    /// It has no session, no workspace and no deadline. Its token never fires
+    /// unless the caller cancels it.
+    #[must_use]
+    pub fn new(run_id: RunId, call_id: impl Into<String>) -> Self {
+        Self {
+            run_id,
+            call_id: call_id.into(),
+            session_id: None,
+            step: 0,
+            workspace: None,
+            cancel: CancellationToken::new(),
+            deadline: None,
+        }
+    }
+
+    /// The time left before [`deadline`](Self::deadline), or `None` when the
+    /// call has no deadline. A past deadline leaves zero.
+    #[must_use]
+    pub fn time_left(&self) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
 }
 
 /// A function the agent may call.
@@ -299,13 +342,7 @@ mod tests {
                 },
             )
             .effect(ToolEffect::ReadOnly);
-        let ctx = ToolContext {
-            run_id: RunId::new("r"),
-            call_id: "c".into(),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        };
+        let ctx = ToolContext::new(RunId::new("r"), "c");
         assert_eq!(tool.execute(json!({}), &ctx).await.unwrap(), json!("r/c"));
         assert_eq!(Tool::effect(&tool), ToolEffect::ReadOnly);
         assert_eq!(tool.definition().name, "key");
@@ -321,5 +358,33 @@ mod tests {
             let wire = serde_json::to_value(effect).unwrap();
             assert_eq!(wire, serde_json::json!(effect.as_str()));
         }
+    }
+
+    #[test]
+    fn a_new_context_has_no_deadline_and_a_live_token() {
+        let ctx = ToolContext::new(RunId::new("r"), "c");
+        assert_eq!((ctx.run_id.as_str(), ctx.call_id.as_str()), ("r", "c"));
+        assert_eq!((ctx.session_id.clone(), ctx.step), (None, 0));
+        assert!(ctx.workspace.is_none());
+        assert!(!ctx.cancel.is_cancelled());
+        assert_eq!(ctx.time_left(), None);
+    }
+
+    #[test]
+    fn the_time_left_counts_down_to_zero() {
+        let ahead = ToolContext {
+            deadline: Some(Instant::now() + Duration::from_secs(30)),
+            ..ToolContext::new(RunId::new("r"), "c")
+        };
+        let left = ahead.time_left().expect("a deadline");
+        assert!(
+            left <= Duration::from_secs(30) && left > Duration::from_secs(20),
+            "{left:?}"
+        );
+        let past = ToolContext {
+            deadline: Instant::now().checked_sub(Duration::from_secs(1)),
+            ..ToolContext::new(RunId::new("r"), "c")
+        };
+        assert_eq!(past.time_left(), Some(Duration::ZERO));
     }
 }

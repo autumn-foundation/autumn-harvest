@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
 use crate::agent::AgentProfile;
@@ -95,6 +96,11 @@ pub const DEFAULT_POLICY_TIMEOUT: Duration = Duration::from_secs(60);
 /// It is below the one-minute `start_to_close` of the shortest of those
 /// activities. SQLite cannot end a stalled call from outside.
 pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The LLM budget gate of a turn that has no run budget to check.
+pub(crate) fn no_gate() -> std::future::Ready<Result<(), String>> {
+    std::future::ready(Ok(()))
+}
 
 /// The default time budget of one response-cache call: 5 seconds.
 ///
@@ -1055,7 +1061,7 @@ impl AgentHarness {
         tenant: CacheTenant,
         prepare: impl FnMut(&mut Vec<ContentPart>),
     ) -> Result<ModelTurn, String> {
-        self.model_turn_timed_in(request, tenant, prepare, None, Timestamp::now())
+        self.model_turn_timed_in(request, tenant, prepare, None, Timestamp::now(), no_gate)
             .await
             .map(|(turn, _latency)| turn)
     }
@@ -1072,14 +1078,23 @@ impl AgentHarness {
     ///
     /// `now` is the clock of the runtime. The mesh budget window uses it, so
     /// it agrees with the clock of the ledger rows (issue #2272).
-    pub(crate) async fn model_turn_timed_in(
+    ///
+    /// `gate` is the LLM budget check of the caller (issue #1997). It runs
+    /// with the mesh budget check, only before a live model call (issue
+    /// #2913). A cache hit calls no model and costs nothing, so a spent cap
+    /// still lets it through.
+    pub(crate) async fn model_turn_timed_in<G>(
         &self,
         request: ModelTurnRequest,
         tenant: CacheTenant,
         prepare: impl FnMut(&mut Vec<ContentPart>),
         publish: Option<&(dyn Fn(&LiveEvent) + Send + Sync)>,
         now: Timestamp,
-    ) -> Result<(ModelTurn, Option<Duration>), String> {
+        gate: impl FnOnce() -> G,
+    ) -> Result<(ModelTurn, Option<Duration>), String>
+    where
+        G: std::future::Future<Output = Result<(), String>>,
+    {
         let span = tracing::info_span!(
             "agent_model_turn",
             gen_ai.agent.name = tracing::field::Empty
@@ -1087,7 +1102,7 @@ impl AgentHarness {
         if let Some(agent) = &request.agent {
             span.record("gen_ai.agent.name", agent.as_str());
         }
-        self.model_turn_spanned(request, tenant, prepare, publish, now)
+        self.model_turn_spanned(request, tenant, prepare, publish, now, gate)
             .instrument(span)
             .await
     }
@@ -1120,14 +1135,18 @@ impl AgentHarness {
     }
 
     /// The body of [`model_turn_timed_in`](Self::model_turn_timed_in).
-    async fn model_turn_spanned(
+    async fn model_turn_spanned<G>(
         &self,
         request: ModelTurnRequest,
         tenant: CacheTenant,
         mut prepare: impl FnMut(&mut Vec<ContentPart>),
         publish: Option<&(dyn Fn(&LiveEvent) + Send + Sync)>,
         now: Timestamp,
-    ) -> Result<(ModelTurn, Option<Duration>), String> {
+        gate: impl FnOnce() -> G,
+    ) -> Result<(ModelTurn, Option<Duration>), String>
+    where
+        G: std::future::Future<Output = Result<(), String>>,
+    {
         let live = Live {
             run_id: request.run_id.clone(),
             step: request.steps_used,
@@ -1135,7 +1154,8 @@ impl AgentHarness {
             sink: self.live.as_deref(),
         };
         let client = self.model(request.model.as_deref())?;
-        self.check_mesh_budget(request.mesh.as_deref(), now).await?;
+        // The budget checks run before the first live model call only.
+        let mut gate = Some(gate);
         let mut request = request;
         let messages = self.window(&mut request).await?;
         let (builtins, tools) = self.turn_tools(&request);
@@ -1170,13 +1190,14 @@ impl AgentHarness {
                     ..response
                 }
             } else {
-                let started = std::time::Instant::now();
-                let response = if live.is_on() {
-                    self.stream_model(client.as_ref(), &chat, &live).await?
-                } else {
-                    self.call_model(client.as_ref(), &chat).await?
-                };
-                latency = Some(started.elapsed());
+                // A spent cap refuses the turn here, before any model call.
+                // The cache answered nothing, so a retry pays nothing.
+                if let Some(gate) = gate.take() {
+                    gate().await?;
+                    self.check_mesh_budget(request.mesh.as_deref(), now).await?;
+                }
+                let (response, elapsed) = self.live_call(client.as_ref(), &chat, &live).await?;
+                latency = Some(elapsed);
                 fresh = key.as_ref().map(|key| (key, response.clone()));
                 response
             };
@@ -1204,6 +1225,7 @@ impl AgentHarness {
                 steps_used: request.steps_used,
                 max_steps: request.max_steps,
                 usage: request.usage.saturating_add(response.usage),
+                unattended: request.unattended,
             };
             self.decide_calls(
                 &mut turn,
@@ -1407,6 +1429,22 @@ impl AgentHarness {
 
     /// Send `chat` to `client` within the model time budget, and send each
     /// piece of answer text to `live` while the model writes (issue #2268).
+    /// One live model call, streamed when the turn streams, with its latency.
+    async fn live_call(
+        &self,
+        client: &dyn AgentModel,
+        chat: &ChatRequest,
+        live: &Live<'_>,
+    ) -> Result<(ChatResponse, Duration), String> {
+        let started = std::time::Instant::now();
+        let response = if live.is_on() {
+            self.stream_model(client, chat, live).await?
+        } else {
+            self.call_model(client, chat).await?
+        };
+        Ok((response, started.elapsed()))
+    }
+
     async fn stream_model(
         &self,
         client: &dyn AgentModel,
@@ -1543,6 +1581,26 @@ impl AgentHarness {
     /// This method returns `Ok` for every tool outcome. The `Result` matches
     /// the activity signature.
     pub async fn tool_call(&self, request: ToolCallRequest) -> Result<ToolOutcome, String> {
+        self.tool_call_with(request, CancellationToken::new(), None)
+            .await
+    }
+
+    /// Run one tool call with the cancellation and the deadline of its
+    /// activity attempt (issue #2913).
+    ///
+    /// The tool reads both in [`ToolContext::cancel`] and
+    /// [`ToolContext::deadline`]. A tool that ignores them runs as under
+    /// [`tool_call`](Self::tool_call).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`tool_call`](Self::tool_call).
+    pub async fn tool_call_with(
+        &self,
+        request: ToolCallRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ToolOutcome, String> {
         let call = request.call;
         let mut builtins = self.builtins_labelled(
             request.memory_scope.as_ref(),
@@ -1610,11 +1668,12 @@ impl AgentHarness {
             None => None,
         };
         let ctx = ToolContext {
-            run_id: RunId::new(request.run_id),
-            call_id: call.id,
             session_id: request.session_id,
             step: request.step,
             workspace: handle.clone(),
+            cancel,
+            deadline,
+            ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let execution = tool.execute(call.arguments, &ctx);
         Ok(
@@ -2587,6 +2646,80 @@ mod tests {
             .await;
         assert_eq!(outcome, Err("refused".to_owned()));
         assert_eq!(harness.check_budget(|| async { Ok(()) }).await, Ok(()));
+    }
+
+    /// A named model that answers each call with a new text.
+    #[derive(Debug, Default)]
+    struct CountingModel(std::sync::atomic::AtomicUsize);
+
+    impl AgentModel for CountingModel {
+        fn chat<'a>(
+            &'a self,
+            _request: &'a ChatRequest,
+        ) -> crate::model::BoxFuture<'a, Result<crate::model::ChatResponse, AgentError>> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(ChatResponse {
+                    content: vec![ContentPart::Text(format!("answer {n}"))],
+                    stop_reason: crate::message::StopReason::EndTurn,
+                    usage: TokenUsage::new(3, 2),
+                })
+            })
+        }
+
+        fn model_id(&self) -> Option<&str> {
+            Some("m-1")
+        }
+    }
+
+    fn gated_turn(text: &str) -> ModelTurnRequest {
+        serde_json::from_value(serde_json::json!({
+            "run_id": "run-1",
+            "steps_used": 0,
+            "max_steps": 4,
+            "usage": TokenUsage::default(),
+            "messages": [ChatMessage::text(crate::message::ChatRole::User, text)],
+            "read_only": false,
+        }))
+        .unwrap()
+    }
+
+    /// A spent budget refuses only a turn that calls the model (issue #2913).
+    #[tokio::test]
+    async fn a_spent_budget_lets_a_cache_hit_through() {
+        let model = Arc::new(CountingModel::default());
+        let (cache, _store) = crate::response_cache::tests::cache();
+        let harness =
+            AgentHarness::new(Arc::clone(&model) as Arc<dyn AgentModel>).response_cache(cache);
+        let turn = |text: &str, spent: bool| {
+            let gate = move || {
+                std::future::ready(if spent {
+                    Err("spent".to_owned())
+                } else {
+                    Ok(())
+                })
+            };
+            harness.model_turn_timed_in(
+                gated_turn(text),
+                CacheTenant::declared(None),
+                |_| {},
+                None,
+                Timestamp::now(),
+                gate,
+            )
+        };
+
+        let (first, latency) = turn("hello", false).await.unwrap();
+        assert!(!first.cache_hit && latency.is_some());
+        let (repeat, latency) = turn("hello", true).await.expect("a hit passes a spent cap");
+        assert!(repeat.cache_hit && latency.is_none());
+        assert_eq!(repeat.content, first.content);
+        assert_eq!(
+            turn("other", true).await.unwrap_err(),
+            "spent",
+            "a live call is refused"
+        );
+        assert_eq!(model.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// A model that the budget tests never call.

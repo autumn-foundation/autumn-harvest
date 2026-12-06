@@ -107,7 +107,7 @@ impl CleanContinuationChangeset {
 /// always with the exact value just written to `harvest_timers.fires_at`.
 /// This is the ONE path that stamps `timer_fires_at` from `scheduled_at`.
 /// That is what lets
-/// [`crate::stall_diagnosis::is_the_missed_timer_wake`] trust the column
+/// [`crate::stall_diagnosis::workflow_task::is_the_missed_timer_wake`] trust the column
 /// later, even after some other path drifts `scheduled_at` again without
 /// changing the wake reason. See `timer_fires_at`'s column comment in the
 /// schema for the full argument.

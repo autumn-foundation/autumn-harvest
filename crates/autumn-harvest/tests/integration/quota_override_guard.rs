@@ -169,11 +169,11 @@ fn only_enforce_quota_admission_calls_check_quota() {
         1,
         "exactly one call of check_quota outside quota.rs: {callers:?}"
     );
-    assert!(callers[0].starts_with("crates/autumn-harvest/src/execution.rs:"));
+    assert!(callers[0].starts_with("crates/autumn-harvest/src/execution/admission.rs:"));
 
-    let source = read("crates/autumn-harvest/src/execution.rs");
+    let source = read("crates/autumn-harvest/src/execution/admission.rs");
     let body = source
-        .split("pub(crate) async fn enforce_quota_admission(")
+        .split("async fn enforce_quota_admission(")
         .nth(1)
         .expect("enforce_quota_admission exists");
     let check = body.find("check_quota(").expect("it calls check_quota");

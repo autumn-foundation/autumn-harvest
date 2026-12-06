@@ -351,7 +351,7 @@ organized cheapest-and-most-decisive first:
      the row's `state`/`completed_at` afterward, in the same branch, for
      *every* Terminate-resolving collision (both the native `TerminateIfRunning`
      reuse policy and `conflict_policy = TerminateExisting`) — pre-existing,
-     shared `execution.rs` behavior from issue #685, unrelated to
+     shared `execution/` behavior from issue #685, unrelated to
      `start_workflow_transactional` and out of this issue's scope to change.
 2. **Start-semantics parity** — `WorkflowInfo` defaults (execution timeout,
    SLA, concurrency key — the issue text names all three explicitly), id-reuse

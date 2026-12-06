@@ -116,6 +116,28 @@ incident.
 
 ---
 
+## Pick a threshold from a real trace
+
+`autumn_harvest_cli::cost_tape` replays a trace of signal values and task
+arrivals through a real `CostHold`. It reports the cost that each threshold
+avoids, and each held task that `schedule_to_start` fails or that never runs.
+`sweep` tries a list of thresholds, and `best` picks the one that saves the
+most and loses no task.
+
+```rust,ignore
+use std::time::Duration;
+use autumn_harvest_cli::cost_tape::{CostTape, Task, best, periodic_samples, sweep};
+
+let hour = Duration::from_secs(3600);
+let samples = periodic_samples(hour, &yesterday_g_per_kwh);
+let tasks: Vec<Task> = arrivals.iter().map(|&at| Task::new(at, "train_model")).collect();
+let tape = CostTape::new(0.0, ["train_model"]).with_schedule_to_start(4 * hour);
+let reports = sweep(&tape, &[300.0, 350.0, 400.0, 450.0], &samples, &tasks)?;
+let pick = best(&reports);
+```
+
+---
+
 ## Limits
 
 - **`schedule_to_start` keeps running.** That timer is a start deadline. A

@@ -24,6 +24,13 @@ tables = ["harvest_llm_ledger"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/llm_ledger.md"
 
+["spend_for_search_attribute"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions", "harvest_llm_ledger"]
+measured = "unmeasured"
+
 ["table_exists"]
 driver = "setup"
 backend = ["sqlite"]

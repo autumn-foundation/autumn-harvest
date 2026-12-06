@@ -288,6 +288,21 @@ impl SqliteReader {
         Ok(Self { conn })
     }
 
+    /// Calls `observe` after each statement that this reader finishes, as
+    /// [`SqliteRuntime::observe_statements`](crate::SqliteRuntime::observe_statements)
+    /// does for a runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] when `SQLite` refuses the trace
+    /// callback.
+    pub fn observe_statements<F>(&mut self, observe: F) -> SqliteResult<()>
+    where
+        F: FnMut(&crate::StatementTrace<'_>) + Send + 'static,
+    {
+        crate::statement_trace::observe(&mut self.conn, observe)
+    }
+
     /// One page of executions, newest first, with no payloads.
     ///
     /// # Errors
@@ -420,6 +435,27 @@ impl SqliteReader {
         until: Timestamp,
     ) -> SqliteResult<Vec<LlmLedgerRow>> {
         crate::llm_ledger::rows_between(&self.conn, from, until)
+    }
+
+    /// The summed ledger spend of the runs whose search attribute `key`
+    /// equals `value`, from `since` on (issue #2913).
+    ///
+    /// A row at or after `since` counts, with no upper bound. A child run
+    /// counts when its own search attributes match. A total saturates at
+    /// `i64::MAX`, as on Postgres. One statement reads the sum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::InvalidSearchAttribute`] for a `value` that is
+    /// not a JSON primitive. Returns [`SqliteError::Sqlite`] if the query
+    /// fails.
+    pub fn llm_spend_for_search_attribute(
+        &self,
+        key: &str,
+        value: &Value,
+        since: Timestamp,
+    ) -> SqliteResult<autumn_harvest::llm_ledger::LedgerTotal> {
+        crate::llm_ledger::spend_for_search_attribute(&self.conn, key, value, since)
     }
 
     /// Every stored schedule, by workflow name (issue #2471). See
@@ -622,7 +658,10 @@ fn query(
     mut each: impl FnMut(&Row<'_>) -> SqliteResult<()>,
 ) -> SqliteResult<Option<ListCursor>> {
     let (sql, params) = build_query(&present_columns(conn)?, filter, payloads)?;
-    let mut statement = conn.prepare(&sql)?;
+    // The text varies with the filter, but a caller repeats its filter. An
+    // agent asks for its current run on each drive, for one. The cache keeps
+    // the most recent texts, so a repeated filter compiles once.
+    let mut statement = conn.prepare_cached(&sql)?;
     let bound: Vec<&dyn ToSql> = params.iter().map(|p| p as &dyn ToSql).collect();
     let mut rows = statement.query(bound.as_slice())?;
     let size = page_size(filter);
@@ -644,19 +683,24 @@ fn query(
 /// A reader cannot migrate a file. It therefore asks the file which columns
 /// exist, and selects NULL for the rest. The question is asked on each call,
 /// because a runtime can migrate the file while a reader is open.
-fn present_columns(conn: &Connection) -> SqliteResult<Vec<&'static str>> {
-    let mut statement = conn.prepare("SELECT name FROM pragma_table_info('harvest_executions')")?;
-    let names = statement
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+///
+/// The question reads the column names of a cached statement. The table
+/// function `pragma_table_info` prepares an inner `PRAGMA` on each call, so
+/// it costs a compile each time. A cached statement compiles again only
+/// after a schema change, and only when it steps. So the statement steps
+/// once before its names are read.
+pub fn present_columns(conn: &Connection) -> SqliteResult<Vec<&'static str>> {
+    let mut statement = conn.prepare_cached("SELECT * FROM harvest_executions LIMIT 0")?;
+    statement.query([])?.next()?;
+    let names: Vec<&str> = statement.column_names().collect();
     Ok(OPTIONAL_COLUMNS
         .into_iter()
-        .filter(|column| names.iter().any(|name| name == column))
+        .filter(|column| names.contains(column))
         .collect())
 }
 
 /// One bound parameter of the listing query.
-type Param = rusqlite::types::Value;
+pub type Param = rusqlite::types::Value;
 
 /// The SQL and the parameters of one page.
 ///
@@ -794,7 +838,7 @@ fn build_query(
 ///
 /// `json_each` raises on text that is not JSON, and that would fail the whole
 /// page. The guard gives such a row no attributes.
-fn search_attr_term(
+pub fn search_attr_term(
     params: &mut Vec<Param>,
     attrs: &str,
     key: &str,

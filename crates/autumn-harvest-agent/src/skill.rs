@@ -307,13 +307,7 @@ mod tests {
         assert_eq!(SkillTool.effect(), ToolEffect::ReadOnly);
         assert_eq!(SkillTool.definition(), definition());
         assert!(!SkillTool.interruptible() && !SkillTool.uses_workspace());
-        let ctx = ToolContext {
-            run_id: crate::message::RunId::new("r"),
-            call_id: "c".into(),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        };
+        let ctx = ToolContext::new(crate::message::RunId::new("r"), "c");
         let ran = futures::executor::block_on(SkillTool.execute(json!({}), &ctx));
         assert!(ran.is_err());
     }

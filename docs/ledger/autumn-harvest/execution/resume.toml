@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/execution/resume.rs`. See `docs/ledger/README.md`.
+
+["auto_resume_expired_pauses"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"
+
+["resume_workflow_execution"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"
+
+["shift_schedule_to_close_for_resume"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_external_tasks", "harvest_task_queue"]
+measured = "docs/performance-claim-release-guard.md"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"

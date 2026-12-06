@@ -651,6 +651,8 @@ async fn start(
 
     let runtime_config = HarvestRuntimeConfig::load()
         .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
+    // The outbound HTTP clients read the TLS policy (issue #2866).
+    autumn_harvest::pq_tls::set_config_policy(runtime_config.tls.key_exchange);
     if backend_for(runtime_config.mode) != Backend::Sqlite {
         // The build read `embedded`. A mode that changed since then would
         // need the Postgres path, which this build did not mount.
