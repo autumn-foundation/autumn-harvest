@@ -200,6 +200,27 @@ async fn the_unported_dag_routes_answer_501_and_name_their_issues() {
     retry.assert_body_contains("issues/2939");
 }
 
+/// The run graph is an admin read on Postgres, so an anonymous read outside
+/// `dev` is refused here too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_anonymous_run_graph_read_outside_dev_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = TestApp::new()
+        .config(super::config(dir.path()))
+        .profile("test")
+        .plugin(plugin())
+        .build();
+
+    client
+        .get(&format!(
+            "/harvest/dags/plugin_etl/runs/{}",
+            autumn_harvest::ExecutionId::new()
+        ))
+        .send()
+        .await
+        .assert_status(401);
+}
+
 #[cfg(feature = "mcp")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_mcp_start_tool_triggers_the_dag() {

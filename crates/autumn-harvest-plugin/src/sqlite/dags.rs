@@ -25,6 +25,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use jiff::Timestamp;
@@ -42,7 +43,11 @@ const OVERRIDE_ISSUE: u32 = 2940;
 const RESET_ISSUE: u32 = 2939;
 
 /// The DAG routes. The #1802 gate of the caller covers the trigger.
-pub fn routes() -> Router<ApiState> {
+///
+/// The run graph is an admin read, as on Postgres (`api/router.rs`). The
+/// list and the run list carry no admin layer there, so none here either.
+pub fn routes(flags: &crate::api::HarvestApiState) -> Router<ApiState> {
+    let admin = middleware::from_fn_with_state(flags.clone(), crate::api::require_harvest_admin);
     Router::new()
         .route("/dags", get(list))
         .route(
@@ -50,7 +55,10 @@ pub fn routes() -> Router<ApiState> {
             any(|| async { not_ported_issue(OVERRIDE_ISSUE) }),
         )
         .route("/dags/{dag_name}/runs", get(runs))
-        .route("/dags/{dag_name}/runs/{run_exec_id}", get(run_graph))
+        .route(
+            "/dags/{dag_name}/runs/{run_exec_id}",
+            get(run_graph).route_layer(admin),
+        )
         .route(
             "/dags/{dag_name}/runs/{run_exec_id}/retry",
             any(|| async { not_ported_issue(RESET_ISSUE) }),
@@ -69,6 +77,19 @@ fn not_ported_issue(issue: u32) -> Response {
         })),
     )
         .into_response()
+}
+
+/// `{dag_name}`. A named field lets a tenant route add `{tenant}`.
+#[derive(Deserialize)]
+struct DagParams {
+    dag_name: String,
+}
+
+/// `{dag_name}` and `{run_exec_id}`, by name, for the same reason.
+#[derive(Deserialize)]
+struct RunParams {
+    dag_name: String,
+    run_exec_id: String,
 }
 
 /// One DAG in the Postgres `DagSummary` shape.
@@ -145,7 +166,7 @@ async fn list(State(state): State<ApiState>) -> Result<Json<Value>, AutumnError>
 /// `GET /dags/{dag_name}/runs`: every run of the DAG, newest first.
 async fn runs(
     State(state): State<ApiState>,
-    Path(dag_name): Path<String>,
+    Path(DagParams { dag_name }): Path<DagParams>,
 ) -> Result<Json<Value>, AutumnError> {
     let handle = state.handle()?;
     registered(&handle, &dag_name)?;
@@ -168,7 +189,10 @@ async fn runs(
 /// Postgres. A run of another workflow is a `404`.
 async fn run_graph(
     State(state): State<ApiState>,
-    Path((dag_name, run_exec_id)): Path<(String, String)>,
+    Path(RunParams {
+        dag_name,
+        run_exec_id,
+    }): Path<RunParams>,
 ) -> Result<Response, AutumnError> {
     let handle = state.handle()?;
     let dag = registered(&handle, &dag_name)?;
@@ -244,7 +268,7 @@ struct TriggerBody {
 #[allow(clippy::literal_string_with_formatting_args)]
 async fn trigger(
     State(state): State<ApiState>,
-    Path(dag_name): Path<String>,
+    Path(DagParams { dag_name }): Path<DagParams>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AutumnError> {

@@ -97,9 +97,12 @@ impl SqliteRuntime {
     ///
     /// - The run's `workflow_id` is `<dag_name>-<uuid>`, so each trigger
     ///   starts a distinct run.
-    /// - When the DAG has a schedule, a paused schedule refuses the trigger.
-    ///   So does a schedule at its `max_active_runs`, unless its overlap
-    ///   policy is `AllowAll`. The run counts against the schedule.
+    /// - A paused DAG schedule refuses the trigger. So does a schedule at its
+    ///   `max_active_runs`, unless its overlap policy is `AllowAll`. The run
+    ///   counts against the schedule.
+    /// - A DAG with no schedule row gets one at its first trigger, as
+    ///   `ensure_dag_schedule` does on Postgres. The row is `Manual`, so it
+    ///   never fires, but it holds the `max_active_runs` of the DAG.
     /// - The DAG's `execution_timeout` applies, from its shadow workflow.
     ///
     /// # Errors
@@ -120,6 +123,7 @@ impl SqliteRuntime {
         let input = conf.unwrap_or(Value::Null);
         check_input_cap(&input)?;
         let now = (self.now_fn)().as_millisecond();
+        self.ensure_dag_schedule(dag_name, now)?;
         let config = self.start_config(dag_name, now)?;
         let tx = self.conn.transaction()?;
         let scheduled = schedule::load_manual(&tx, dag_name)?;
@@ -164,6 +168,27 @@ impl SqliteRuntime {
         }
         tx.commit()?;
         Ok(outcome.exec_id)
+    }
+
+    /// Write a `Manual` schedule row for a DAG that has none.
+    ///
+    /// An on-demand `#[dag]` declares `max_active_runs` but no schedule. The
+    /// trigger reads the limit from the row, so the row must exist. One
+    /// writer runs this and the trigger in turn, so no race can add a second
+    /// row.
+    fn ensure_dag_schedule(&self, dag_name: &str, now: i64) -> SqliteResult<()> {
+        if schedule::load_manual(&self.conn, dag_name)?.is_some() {
+            return Ok(());
+        }
+        let Some(dag) = self.dags.get(dag_name) else {
+            return Err(SqliteError::UnknownDag(dag_name.to_string()));
+        };
+        let mut row = dag.as_workflow_schedule().unwrap_or_else(|| {
+            WorkflowSchedule::new(dag_name, autumn_harvest::policy::Schedule::Manual)
+        });
+        row.dag_name = Some(dag_name.to_string());
+        row.max_active_runs = dag.max_active_runs;
+        schedule::upsert(&self.conn, &row, now)
     }
 
     /// Refuse a DAG schedule whose DAG is not registered.

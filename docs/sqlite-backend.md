@@ -1270,7 +1270,9 @@ rt.run_until_blocked(exec).await?;
 - `trigger_dag` is the Postgres trigger contract. The run's `workflow_id` is
   `<dag>-<uuid>`. A paused DAG schedule refuses the trigger, and so does a
   schedule at its `max_active_runs` under `skip`. Both are
-  `SqliteError::DagTriggerRejected`. An unknown DAG is
+  `SqliteError::DagTriggerRejected`. A DAG with no schedule row gets a
+  `Manual` row at its first trigger, as on Postgres. That row holds the
+  `max_active_runs` of an on-demand DAG and never fires. An unknown DAG is
   `SqliteError::UnknownDag`.
 - A `WorkflowSchedule` with a `dag_name` fires the DAG. Its `workflow_name`
   must be the DAG name, and the DAG must be registered.

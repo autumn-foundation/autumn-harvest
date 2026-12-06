@@ -488,6 +488,30 @@ async fn a_trigger_respects_max_active_runs() {
     );
 }
 
+/// An on-demand DAG has no schedule attribute, but its `max_active_runs`
+/// still binds a trigger. Postgres writes a schedule row for it at the first
+/// trigger (`ensure_dag_schedule`), and so does this backend.
+#[tokio::test]
+async fn an_unscheduled_dag_still_enforces_max_active_runs() {
+    let mut rt = runtime();
+    let dag = __autumn_dag_info_sqlite_gate();
+    assert!(dag.as_workflow_schedule().is_none());
+    assert_eq!(dag.max_active_runs, 1);
+    rt.register_dag(&dag);
+
+    let first = rt.trigger_dag("sqlite_gate", None).unwrap();
+    rt.run_until_blocked(first).await.unwrap();
+    let error = rt.trigger_dag("sqlite_gate", None).unwrap_err();
+
+    assert!(
+        matches!(&error, SqliteError::DagTriggerRejected { reason, .. } if reason.contains("max_active_runs")),
+        "{error:?}"
+    );
+    let rows = rt.list_schedules().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].next_run_at, None, "the row never fires on its own");
+}
+
 #[tokio::test]
 async fn a_trigger_passes_its_conf_to_the_nodes() {
     let mut rt = runtime();

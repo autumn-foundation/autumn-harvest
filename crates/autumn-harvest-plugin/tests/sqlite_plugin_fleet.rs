@@ -837,3 +837,60 @@ async fn the_outbox_runs_on_the_control_harvest_and_refuses_a_tenant_database() 
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+#[activity]
+async fn tenant_step(_ctx: &ActivityContext) -> Result<Value, String> {
+    Ok(json!("step"))
+}
+
+#[dag]
+fn tenant_dag(dag: &mut DagBuilder) {
+    let _step = dag.activity(tenant_step);
+}
+
+/// The DAG routes serve on a tenant, under `/tenants/{key}` (issue #2934).
+/// The extra `{tenant}` path parameter must not break their extractors.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_dag_triggers_lists_and_shows_its_graph() {
+    let plugin = HarvestPlugin::new()
+        .dags(dags![tenant_dag])
+        .activities(activities![tenant_step])
+        .sqlite_per_tenant()
+        .api("/harvest");
+    let fx = boot_plugin("dev", "tenant", &["acme"], plugin);
+
+    let response = fx
+        .client
+        .post("/harvest/tenants/acme/dags/tenant_dag/trigger")
+        .json(&json!({}))
+        .send()
+        .await;
+    response.assert_status(201);
+    let exec = response.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    wait_for(
+        &fx.client,
+        &format!("/harvest/tenants/acme/workflows/{exec}"),
+        |body| body["execution"]["state"] == "COMPLETED",
+    )
+    .await;
+    let runs: Value = fx
+        .client
+        .get("/harvest/tenants/acme/dags/tenant_dag/runs")
+        .send()
+        .await
+        .json();
+    assert_eq!(runs[0]["id"], exec.as_str(), "{runs}");
+    let graph = fx
+        .client
+        .get(&format!(
+            "/harvest/tenants/acme/dags/tenant_dag/runs/{exec}"
+        ))
+        .send()
+        .await;
+    graph.assert_ok();
+    assert_eq!(graph.json::<Value>()["state"], "COMPLETED");
+}
