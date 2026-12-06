@@ -649,7 +649,15 @@ fn check_supported(schedule: &WorkflowSchedule) -> SqliteResult<()> {
         CatchupPolicy::SkipAll
     });
     let refused = [
-        ("dag_name", schedule.dag_name.is_some()),
+        // A DAG schedule fires the shadow workflow of its DAG (issue #2934).
+        // So its `workflow_name` is the DAG name, as on Postgres.
+        (
+            "dag_name",
+            schedule
+                .dag_name
+                .as_ref()
+                .is_some_and(|dag| *dag != schedule.workflow_name),
+        ),
         (
             "catchup_policy",
             schedule.catchup_policy.is_some() && catchup != CatchupPolicy::SkipAll,

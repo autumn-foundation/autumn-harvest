@@ -55,6 +55,9 @@ mod trigger_parity;
 #[path = "sqlite_plugin/outbox.rs"]
 mod outbox;
 
+#[path = "sqlite_plugin/dag_parity.rs"]
+mod dag_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);

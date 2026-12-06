@@ -33,8 +33,11 @@ you need:
 - **Distributed / multi-worker** execution or **multi-server** crash recovery.
 - **High throughput** — a single writer with `BEGIN IMMEDIATE` is not built for
   a fleet claiming thousands of tasks per second.
-- **`LISTEN`/`NOTIFY` push wake-ups**, DAGs, the full management API, worker
-  sessions, or sharding — all v0.1 non-goals here (see below).
+- **`LISTEN`/`NOTIFY` push wake-ups**, the full management API, worker
+  sessions, or sharding. These are gaps, not non-goals: each has an issue
+  under epic #2019 (see below).
+
+A `#[dag]` runs here too: `register_dag` and `trigger_dag` (issue #2934).
 
 To run this backend inside an Autumn app, use `HarvestPlugin` with its
 `sqlite` feature. It drives this runtime and serves the core management
@@ -156,14 +159,16 @@ A complete, runnable version is in
   #1817. This backend has no sanctioned rewriter, so they refuse every
   `UPDATE` and an `INSERT OR REPLACE`.
 
-## v0.1 non-goals
+## Gaps
 
-Out of scope for this backend (tracked as issue #1068 follow-ups):
+Every feature is meant to run on both backends. Each gap has an issue under
+epic #2019, and `docs/sqlite-backend.md` §12 lists them. Until its issue
+ships, a gap is rejected by name:
 
-- Distributed / multi-writer workers; multi-server crash recovery.
-- `LISTEN`/`NOTIFY` push wake-ups.
+- Distributed / multi-writer workers; multi-server crash recovery (#2948).
+- `LISTEN`/`NOTIFY` push wake-ups (#2948).
 - The full management API (`HarvestPlugin` serves the core routes, issue
-  #2467), DAGs, worker sessions, sharding.
+  #2467; the rest is #2941), worker sessions (#2935), sharding (#2949).
 - A continue-as-new to a different workflow type
   (`continue_as_new_as_type`) — a workflow reaching it is rejected
   **loudly, by name**, never silently dropped. The run then ends

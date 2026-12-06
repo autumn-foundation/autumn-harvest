@@ -1,0 +1,221 @@
+//! `#[dag]` registration and triggers (issue #2934).
+//!
+//! A unified DAG runs as a workflow execution on both backends. The `#[dag]`
+//! macro lowers the graph onto a shadow [`WorkflowInfo`], whose handler is
+//! `autumn_harvest::dag::run_unified_dag`. So the drive and the replay use
+//! the same code as on Postgres. That holds for every DAG feature: bindings,
+//! mapped fan-out, trigger rules, conditions, compensation and gates. This
+//! module adds the parts around the walker: the catalog, the registration
+//! checks of the Postgres builder, and the trigger contract of
+//! `autumn_harvest::scheduler::trigger_unified_dag`.
+
+use autumn_harvest::policy::{OverlapPolicy, WorkflowSchedule};
+use autumn_harvest::{DagInfo, WorkflowIdReusePolicy};
+use serde_json::Value;
+
+use crate::error::{SqliteError, SqliteResult};
+use crate::{ExecutionId, schedule, store};
+
+use super::SqliteRuntime;
+use super::checks::check_input_cap;
+use super::run_rows::RunFields;
+use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
+
+impl SqliteRuntime {
+    /// Register a `#[dag]`, as `HarvestBuilder::dags` does on Postgres.
+    ///
+    /// The call registers the shadow workflow of the DAG under the DAG name.
+    /// It does not write the schedule of a scheduled DAG. Upsert
+    /// `info.as_workflow_schedule()` with
+    /// [`upsert_schedule`](Self::upsert_schedule), as for any workflow.
+    /// Start a run with [`trigger_dag`](Self::trigger_dag), or with any
+    /// start call under the DAG name.
+    ///
+    /// # Panics
+    ///
+    /// Panics at setup, as the Postgres builder fails its build, when:
+    ///
+    /// - the graph does not build (a cycle, or an unknown upstream);
+    /// - the `#[dag]` was compiled without `unified-dag-execution`;
+    /// - a node or a compensator names a registered local activity.
+    ///
+    /// Each panic names the DAG. A `#[dag(mcp)]` logs the `WARN` of
+    /// [`register_workflow`](Self::register_workflow).
+    pub fn register_dag(&mut self, info: &DagInfo) {
+        self.register_dag_inner(info, true);
+    }
+
+    /// Register a DAG for a caller that serves its `mcp` tools.
+    ///
+    /// This is [`register_dag`](Self::register_dag) without the `mcp`
+    /// warning. The `autumn-harvest-plugin` SQLite driver uses it.
+    ///
+    /// # Panics
+    ///
+    /// Panics on the same definitions as `register_dag`.
+    pub fn register_dag_mcp_served(&mut self, info: &DagInfo) {
+        self.register_dag_inner(info, false);
+    }
+
+    fn register_dag_inner(&mut self, info: &DagInfo, warn_mcp: bool) {
+        if let Err(error) = info.build_definition() {
+            panic!("DAG `{}` has an invalid definition: {error}", info.name);
+        }
+        let Some(workflow) = info.as_workflow_info() else {
+            panic!(
+                "DAG `{}` has no workflow handler. Build its crate with the \
+                 `unified-dag-execution` feature of autumn-harvest.",
+                info.name
+            );
+        };
+        if let Some(activity) = local_node(info, |name| self.local_activities.contains(name)) {
+            panic!(
+                "DAG `{}` dispatches the local activity `{activity}`. A DAG node \
+                 runs as a durable activity, as on Postgres. Register a durable \
+                 activity for it.",
+                info.name
+            );
+        }
+        self.register_workflow_inner(&workflow, warn_mcp);
+        self.dags.insert(info.name.to_string(), info.clone());
+    }
+
+    /// The registered DAGs, in name order.
+    pub fn dags(&self) -> impl Iterator<Item = &DagInfo> {
+        self.dags.values()
+    }
+
+    /// The registered DAG named `name`, or `None`.
+    #[must_use]
+    pub fn dag(&self, name: &str) -> Option<&DagInfo> {
+        self.dags.get(name)
+    }
+
+    /// Start one run of the DAG `dag_name` now, with `conf` as its input.
+    ///
+    /// This is the Postgres `trigger_unified_dag` contract:
+    ///
+    /// - The run's `workflow_id` is `<dag_name>-<uuid>`, so each trigger
+    ///   starts a distinct run.
+    /// - When the DAG has a schedule, a paused schedule refuses the trigger.
+    ///   So does a schedule at its `max_active_runs`, unless its overlap
+    ///   policy is `AllowAll`. The run counts against the schedule.
+    /// - The DAG's `execution_timeout` applies, from its shadow workflow.
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteError::UnknownDag`]: no DAG of that name is registered.
+    /// - [`SqliteError::DagTriggerRejected`]: the schedule is paused, or at
+    ///   its run limit.
+    /// - [`SqliteError::PayloadTooLarge`]: `conf` is over the input cap.
+    /// - [`SqliteError::Sqlite`]: the write fails.
+    pub fn trigger_dag(
+        &mut self,
+        dag_name: &str,
+        conf: Option<Value>,
+    ) -> SqliteResult<ExecutionId> {
+        if !self.dags.contains_key(dag_name) {
+            return Err(SqliteError::UnknownDag(dag_name.to_string()));
+        }
+        let input = conf.unwrap_or(Value::Null);
+        check_input_cap(&input)?;
+        let now = (self.now_fn)().as_millisecond();
+        let config = self.start_config(dag_name, now)?;
+        let tx = self.conn.transaction()?;
+        let scheduled = schedule::load_manual(&tx, dag_name)?;
+        if let Some(manual) = &scheduled {
+            if manual.paused {
+                return Err(SqliteError::DagTriggerRejected {
+                    dag: dag_name.to_string(),
+                    reason: "the DAG schedule is paused; a trigger waits for a resume".to_string(),
+                });
+            }
+            if manual.overlap_policy != OverlapPolicy::AllowAll {
+                let running = schedule::active_runs(&tx, dag_name, now)?;
+                if running >= manual.max_active_runs {
+                    return Err(SqliteError::DagTriggerRejected {
+                        dag: dag_name.to_string(),
+                        reason: format!(
+                            "max_active_runs reached ({running}/{})",
+                            manual.max_active_runs
+                        ),
+                    });
+                }
+            }
+        }
+        let workflow_id = format!("{dag_name}-{}", uuid::Uuid::new_v4());
+        let fresh = FreshRun {
+            config: &config,
+            started_at: now,
+            fields: RunFields::default(),
+            input_check: None,
+        };
+        let outcome = start_in_tx(
+            &tx,
+            dag_name,
+            Some(&workflow_id),
+            input,
+            WorkflowIdReusePolicy::RejectDuplicate,
+            StartMatrix::Plain,
+            fresh,
+        )?;
+        if scheduled.is_some() {
+            store::set_schedule_name(&tx, outcome.exec_id, dag_name)?;
+        }
+        tx.commit()?;
+        Ok(outcome.exec_id)
+    }
+
+    /// Refuse a DAG schedule whose DAG is not registered.
+    ///
+    /// A `WorkflowSchedule` with a `dag_name` fires the shadow workflow of
+    /// that DAG, so its `workflow_name` is the DAG name. A schedule whose two
+    /// names differ passes here. `schedule::check_supported` then refuses it
+    /// by its field name.
+    pub(super) fn check_dag_schedule(&self, schedule: &WorkflowSchedule) -> SqliteResult<()> {
+        match schedule.dag_name.as_deref() {
+            Some(name) if name == schedule.workflow_name && !self.dags.contains_key(name) => {
+                Err(SqliteError::UnknownDag(name.to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuse a local activity that a registered DAG dispatches.
+    ///
+    /// # Panics
+    ///
+    /// Panics at setup when a registered DAG names `activity`.
+    pub(super) fn check_local_activity_in_dags(&self, activity: &str) {
+        for dag in self.dags.values() {
+            assert!(
+                local_node(dag, |name| name == activity).is_none(),
+                "DAG `{}` dispatches the local activity `{activity}`. A DAG node \
+                 runs as a durable activity, as on Postgres. Register a durable \
+                 activity for it.",
+                dag.name
+            );
+        }
+    }
+}
+
+/// The first node or compensator of `dag` that names a local activity.
+///
+/// It mirrors `validate_dags_do_not_use_local_activities` of the Postgres
+/// builder. A signal gate stores its signal name in `activity_name`, so a
+/// gate is never a local activity.
+fn local_node(dag: &DagInfo, is_local: impl Fn(&str) -> bool) -> Option<String> {
+    let definition = dag.build_definition().ok()?;
+    definition.tasks().iter().find_map(|task| {
+        if task.signal.is_some() {
+            return None;
+        }
+        if is_local(&task.activity_name) {
+            return Some(task.activity_name.clone());
+        }
+        task.compensate
+            .as_ref()
+            .filter(|name| is_local(name))
+            .cloned()
+    })
+}

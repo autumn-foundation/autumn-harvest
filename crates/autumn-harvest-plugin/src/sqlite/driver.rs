@@ -165,6 +165,9 @@ pub struct Registry {
     pub state: SharedState,
     /// The code schedules (issue #2471). Only the control Harvest gets them.
     pub schedules: Vec<WorkflowSchedule>,
+    /// The `#[dag]` definitions (issue #2934). `workflows` holds the shadow
+    /// workflow of each one, as `HarvestBuilder::dags` adds it.
+    pub dags: Vec<autumn_harvest::DagInfo>,
     /// `harvest.scheduler_enabled`. `false` fires no schedule.
     pub scheduler_enabled: bool,
     /// `HarvestPlugin::retention`. Each driver runs it on its own file.
@@ -184,6 +187,7 @@ impl Registry {
             log_policy: None,
             state: autumn_harvest::context::empty_shared_state(),
             schedules: Vec::new(),
+            dags: Vec::new(),
             scheduler_enabled: true,
             retention: RetentionConfig::default(),
         }
@@ -668,13 +672,19 @@ impl Drop for OnExit {
 }
 
 fn register(runtime: &mut SqliteRuntime, registry: &Registry) {
-    for workflow in &registry.workflows {
+    let is_dag = |name: &str| registry.dags.iter().any(|dag| dag.name == name);
+    // `register_dag` registers the shadow workflow of each DAG, with the
+    // DAG checks of the Postgres builder (issue #2934).
+    for workflow in registry.workflows.iter().filter(|info| !is_dag(info.name)) {
         // The build warns once about an unserved `mcp` flag (issue #2609).
         // A per-registration warning would repeat for each tenant reopen.
         runtime.register_workflow_mcp_served(workflow);
     }
     for activity in &registry.activities {
         runtime.register_activity(activity);
+    }
+    for dag in &registry.dags {
+        runtime.register_dag_mcp_served(dag);
     }
     for update in &registry.updates {
         runtime.register_update(update);

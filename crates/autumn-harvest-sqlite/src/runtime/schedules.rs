@@ -32,6 +32,8 @@ impl SqliteRuntime {
     /// # Errors
     ///
     /// - [`SqliteError::UnknownWorkflow`]: the workflow is not registered.
+    /// - [`SqliteError::UnknownDag`]: `dag_name` names a DAG that is not
+    ///   registered (issue #2934).
     /// - [`SqliteError::PayloadTooLarge`]: the input is over the workflow-input
     ///   cap.
     /// - [`SqliteError::InvalidSchedule`]: the spec does not validate.
@@ -41,6 +43,7 @@ impl SqliteRuntime {
     /// - [`SqliteError::Sqlite`]: the write fails.
     pub fn upsert_schedule(&mut self, schedule: &WorkflowSchedule) -> SqliteResult<()> {
         self.check_start(&schedule.workflow_name, &schedule.input)?;
+        self.check_dag_schedule(schedule)?;
         let now = (self.now_fn)().as_millisecond();
         schedule::upsert(&self.conn, schedule, now)
     }

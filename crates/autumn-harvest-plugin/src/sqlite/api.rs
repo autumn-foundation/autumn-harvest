@@ -264,6 +264,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         )
         .merge(read_routes(flags))
         .merge(super::ops::routes(flags))
+        .merge(super::dags::routes())
         .merge(super::ui::routes())
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
         // stands in for it. A static or a parameter route still wins.
@@ -398,10 +399,12 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::UnknownWorkflow(_)
         | SqliteError::QueryNotFound { .. }
         | SqliteError::UpdateHandlerNotFound { .. }
-        | SqliteError::ScheduleNotFound(_) => AutumnError::not_found_msg(message),
-        SqliteError::AlreadyExists { .. } | SqliteError::WorkflowNotRunning { .. } => {
-            AutumnError::conflict_msg(message)
-        }
+        | SqliteError::ScheduleNotFound(_)
+        | SqliteError::UnknownDag(_) => AutumnError::not_found_msg(message),
+        // A paused DAG schedule or a full run limit is a `409` on Postgres.
+        SqliteError::AlreadyExists { .. }
+        | SqliteError::WorkflowNotRunning { .. }
+        | SqliteError::DagTriggerRejected { .. } => AutumnError::conflict_msg(message),
         // A handler error and a replay that diverges are `400` on Postgres.
         SqliteError::BlankWorkflowId
         | SqliteError::InvalidSignal(_)
@@ -572,7 +575,7 @@ fn stored_json<T: serde::Serialize>(value: &Stored<T>) -> Value {
 }
 
 /// One run as a listing shows it. The names follow the Postgres row.
-fn summary_json(summary: &ExecutionSummary) -> Value {
+pub(super) fn summary_json(summary: &ExecutionSummary) -> Value {
     json!({
         "id": stored_json(&summary.exec_id),
         "workflow_name": stored_json(&summary.workflow_name),
