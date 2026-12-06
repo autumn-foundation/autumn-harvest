@@ -399,6 +399,11 @@ required-features = ["sqlite"]
 name = "agent_stores_postgres"
 required-features = ["postgres"]
 
+# Ledger evidence for the consolidation dispatcher (`#[ignore]`d capture).
+[[test]]
+name = "consolidation_last_pass_perf"
+required-features = ["postgres"]
+
 # A live check against a real OpenAI-compatible server. Its tests are
 # ignored by default.
 [[test]]

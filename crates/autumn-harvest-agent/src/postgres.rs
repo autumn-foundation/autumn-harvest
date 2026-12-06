@@ -26,7 +26,7 @@ use autumn_harvest::entity_state::ProjectedSnapshot;
 use autumn_harvest::error::{HarvestError, HarvestResult};
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::execution::{
-    SignalWithStartOutcome, SignalWithStartParams, StartWorkflowParams, latest_with_search_attrs,
+    SignalWithStartOutcome, SignalWithStartParams, StartWorkflowParams, latest_consolidation_pass,
     list_running_with_search_attrs, load_execution, resolve_execution_id_by_workflow_id,
     signal_with_start_workflow_execution_with_metrics_and_codecs,
     start_or_load_workflow_execution_with_codecs,
@@ -47,7 +47,7 @@ use serde_json::Value;
 use crate::agent::{AGENT_WORKFLOW_NAME, Agent, AgentId, AgentOp, AgentState, Control, agent_info};
 use crate::agent::{INTERRUPT_SIGNAL, Interrupt};
 use crate::approval::{Approval, approval_call_id};
-use crate::consolidate::{CONSOLIDATE_WORKFLOW_NAME, CONSOLIDATION_ATTR, ConsolidateTask};
+use crate::consolidate::{CONSOLIDATE_WORKFLOW_NAME, ConsolidateTask};
 use crate::consolidate_all::{
     AgentDirectory, CONSOLIDATE_ALL_WORKFLOW_NAME, ConsolidateAll, LastPass,
 };
@@ -850,18 +850,19 @@ impl Directory {
         Ok(ids)
     }
 
-    /// The last run of `workflow_name` that carries `attrs`, over each
-    /// database. A running run comes first. Each database returns one row.
-    async fn last_run(
-        &self,
-        workflow_name: &str,
-        attrs: &Value,
-    ) -> HarvestResult<Option<LastPass>> {
+    /// The last consolidation pass of `agent`, over each database. A running
+    /// pass comes first. Each database returns one row.
+    ///
+    /// Each read walks `idx_harvest_we_consolidation_pass` and stops at the
+    /// first row. A firing sends one read for each due agent, so a read that
+    /// fetched every retained pass made the firing grow with the history.
+    async fn last_run(&self, agent: &AgentId) -> HarvestResult<Option<LastPass>> {
         let mut last: Option<LastPass> = None;
         for shard in self.pg.group_shards() {
             let mut conn = self.pg.conn(shard).await?;
             let Some((state, started_at)) =
-                latest_with_search_attrs(&mut conn, workflow_name, attrs).await?
+                latest_consolidation_pass(&mut conn, CONSOLIDATE_WORKFLOW_NAME, agent.as_str())
+                    .await?
             else {
                 continue;
             };
@@ -905,8 +906,7 @@ impl AgentDirectory for Directory {
         agent: &'a AgentId,
     ) -> BoxFuture<'a, Result<Option<LastPass>, AgentError>> {
         Box::pin(async move {
-            let attrs = serde_json::json!({ CONSOLIDATION_ATTR: agent.as_str() });
-            self.last_run(CONSOLIDATE_WORKFLOW_NAME, &attrs)
+            self.last_run(agent)
                 .await
                 .map_err(|err| AgentError::new(ErrorKind::Transport, err.to_string()))
         })
