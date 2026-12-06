@@ -1967,7 +1967,7 @@ fn source_race_winner(
     else {
         return None;
     };
-    let cancelled = terminals.first(*loser)?;
+    let cancelled = terminals.first_terminal(*loser)?;
     let resolved_before = |sibling: usize| {
         match &source_events[sibling] {
         WorkflowEvent::ActivityScheduled { activity_id, .. } => terminals
@@ -2013,7 +2013,7 @@ impl SourceTerminals {
     }
 
     /// The index of the first terminal of `id`, of any kind.
-    fn first(&self, id: ActivityExecId) -> Option<usize> {
+    fn first_terminal(&self, id: ActivityExecId) -> Option<usize> {
         self.by_activity.get(&id).map(|(first, _)| *first)
     }
 
