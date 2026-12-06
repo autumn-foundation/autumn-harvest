@@ -21,10 +21,12 @@ pub const MAX_MODEL_ID_BYTES: usize = 200;
 
 /// The characters a model id can hold, besides ASCII letters and digits.
 ///
-/// A model id is a token, such as `claude-sonnet-5-5` or
-/// `models/gemini-2.0:latest`. No space or control character can appear, so
-/// a prompt or a sentence does not fit.
-pub const MODEL_ID_PUNCTUATION: &str = "._:/@+-";
+/// A model id is a token, such as `claude-sonnet-5-5`,
+/// `models/gemini-2.0:latest` or the `OpenRouter` alias
+/// `~google/gemini-neon-latest`. No space or control character can appear,
+/// so a prompt or a sentence does not fit. The `-` stays last, so the set
+/// reads as a literal bracket expression in SQL.
+pub const MODEL_ID_PUNCTUATION: &str = "._:/@+~-";
 
 /// The most calls one activity attempt can record.
 pub const MAX_LLM_CALLS_PER_ATTEMPT: usize = 256;
@@ -607,6 +609,7 @@ mod tests {
             "models/gemini-2.0:latest",
             "anthropic.claude-v2:1",
             "org/llama+lora@v3",
+            "~google/gemini-neon-latest",
         ] {
             assert_eq!(LlmCall::new(model, 1, 1).validate(), Ok(()), "{model}");
         }
@@ -623,6 +626,9 @@ mod tests {
     #[test]
     fn the_rust_limits_match_the_table_checks() {
         let up = include_str!("../migrations/20261009050156_harvest_llm_ledger/up.sql");
+        // The OpenRouter alias migration replaces the model check of the table.
+        let model =
+            include_str!("../migrations/20261206190355_harvest_llm_ledger_model_tilde/up.sql");
         for check in [
             format!("octet_length(model) BETWEEN 1 AND {MAX_MODEL_ID_BYTES}"),
             format!("input_tokens BETWEEN 0 AND {MAX_TOKENS_PER_CALL}"),
@@ -630,11 +636,19 @@ mod tests {
             format!("cost_usd_micros BETWEEN 0 AND {MAX_COST_USD_MICROS}"),
             format!("latency_ms BETWEEN 0 AND {MAX_LATENCY_MS}"),
             format!("call_index BETWEEN 0 AND {}", MAX_LLM_CALLS_PER_ATTEMPT - 1),
+        ] {
+            assert!(up.contains(&check), "up.sql must hold `{check}`");
+        }
+        for check in [
+            format!("octet_length(model) BETWEEN 1 AND {MAX_MODEL_ID_BYTES}"),
             // The pattern only: the `~` operator would read as raw SQL to the
             // SQLite feasibility audit.
             format!("'^[A-Za-z0-9{MODEL_ID_PUNCTUATION}]+$'"),
         ] {
-            assert!(up.contains(&check), "up.sql must hold `{check}`");
+            assert!(
+                model.contains(&check),
+                "the model migration must hold `{check}`"
+            );
         }
     }
 

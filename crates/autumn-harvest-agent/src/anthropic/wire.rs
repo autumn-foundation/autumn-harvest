@@ -74,7 +74,7 @@ pub fn apply_fallbacks(body: &mut Value, model: &str) {
 /// The id of `model` with its settings, for a cache key and the cost ledger.
 ///
 /// The id changes with each setting that changes an answer. It uses only the
-/// characters that the ledger accepts: ASCII letters, digits and `._:/@+-`.
+/// characters that the ledger accepts: ASCII letters, digits and `._:/@+~-`.
 #[must_use]
 pub fn model_id(model: &str, fallbacks: bool) -> String {
     if model != DEFAULT_MODEL {

@@ -60,9 +60,60 @@
 //! every `UPDATE`, and an `INSERT` over a stored `(exec_id, seq)`. See
 //! [`APPEND_ONLY_GUARD`].
 
+/// The DDL of the agent cost ledger (issue #2275).
+///
+/// [`SCHEMA`] holds it, and [`migrate`] runs it again to rebuild an older
+/// table. A macro keeps one copy, because `concat!` takes only literals.
+macro_rules! llm_ledger_ddl {
+    () => {
+        r"
+-- The agent cost ledger (issue #2275), as on Postgres (issue #1996). One row
+-- per LLM call of a completed activity attempt. The runtime writes the rows in
+-- the transaction that appends the completion event. `event_seq` is the
+-- `seq` of that event, as `event_id` is on Postgres. A crash before the
+-- commit writes no row, so a re-run counts each call once. The table is new,
+-- so `CREATE TABLE IF NOT EXISTS` adds it to an older file. An older file
+-- with a narrower model check gets a rebuild in `migrate`.
+CREATE TABLE IF NOT EXISTS harvest_llm_ledger (
+    exec_id         TEXT    NOT NULL,
+    event_seq       INTEGER NOT NULL,
+    call_index      INTEGER NOT NULL,
+    activity_name   TEXT    NOT NULL,
+    model           TEXT    NOT NULL,
+    input_tokens    INTEGER NOT NULL,
+    output_tokens   INTEGER NOT NULL,
+    cost_usd_micros INTEGER,               -- millionths of a US dollar. NULL =
+                                           -- unpriced.
+    latency_ms      INTEGER NOT NULL,
+    recorded_at     INTEGER NOT NULL,      -- the epoch millisecond of the
+                                           -- completion
+    PRIMARY KEY (exec_id, event_seq, call_index),
+    -- The bounds match the Postgres table and `llm_ledger.rs` in the core.
+    CHECK (
+        call_index BETWEEN 0 AND 255
+        AND input_tokens BETWEEN 0 AND 1000000000000
+        AND output_tokens BETWEEN 0 AND 1000000000000
+        AND (cost_usd_micros IS NULL OR cost_usd_micros BETWEEN 0 AND 1000000000000000)
+        AND latency_ms BETWEEN 0 AND 10000000000
+    ),
+    -- A model id is a token: no space, no control character, no NUL.
+    CHECK (
+        length(CAST(model AS BLOB)) BETWEEN 1 AND 200
+        AND model NOT GLOB '*[^A-Za-z0-9._:/@+~-]*'
+    )
+);
+
+-- A usage report reads the ledger in a window of `recorded_at`.
+CREATE INDEX IF NOT EXISTS idx_harvest_llm_ledger_recorded_at
+    ON harvest_llm_ledger (recorded_at);
+"
+    };
+}
+
 /// The full schema, applied idempotently on
 /// [`SqliteRuntime::open`](crate::SqliteRuntime::open).
-pub const SCHEMA: &str = r"
+pub const SCHEMA: &str = concat!(
+    r"
 CREATE TABLE IF NOT EXISTS harvest_executions (
     exec_id       TEXT PRIMARY KEY,
     workflow_name TEXT NOT NULL,
@@ -410,45 +461,9 @@ CREATE TABLE IF NOT EXISTS harvest_activity_attempts (
 CREATE INDEX IF NOT EXISTS idx_harvest_activity_attempts_exec
     ON harvest_activity_attempts (exec_id);
 
--- The agent cost ledger (issue #2275), as on Postgres (issue #1996). One row
--- per LLM call of a completed activity attempt. The runtime writes the rows in
--- the transaction that appends the completion event. `event_seq` is the
--- `seq` of that event, as `event_id` is on Postgres. A crash before the
--- commit writes no row, so a re-run counts each call once. The table is new,
--- so `CREATE TABLE IF NOT EXISTS` adds it to an older file.
-CREATE TABLE IF NOT EXISTS harvest_llm_ledger (
-    exec_id         TEXT    NOT NULL,
-    event_seq       INTEGER NOT NULL,
-    call_index      INTEGER NOT NULL,
-    activity_name   TEXT    NOT NULL,
-    model           TEXT    NOT NULL,
-    input_tokens    INTEGER NOT NULL,
-    output_tokens   INTEGER NOT NULL,
-    cost_usd_micros INTEGER,               -- millionths of a US dollar. NULL =
-                                           -- unpriced.
-    latency_ms      INTEGER NOT NULL,
-    recorded_at     INTEGER NOT NULL,      -- the epoch millisecond of the
-                                           -- completion
-    PRIMARY KEY (exec_id, event_seq, call_index),
-    -- The bounds match the Postgres table and `llm_ledger.rs` in the core.
-    CHECK (
-        call_index BETWEEN 0 AND 255
-        AND input_tokens BETWEEN 0 AND 1000000000000
-        AND output_tokens BETWEEN 0 AND 1000000000000
-        AND (cost_usd_micros IS NULL OR cost_usd_micros BETWEEN 0 AND 1000000000000000)
-        AND latency_ms BETWEEN 0 AND 10000000000
-    ),
-    -- A model id is a token: no space, no control character, no NUL.
-    CHECK (
-        length(CAST(model AS BLOB)) BETWEEN 1 AND 200
-        AND model NOT GLOB '*[^A-Za-z0-9._:/@+-]*'
-    )
-);
-
--- A usage report reads the ledger in a window of `recorded_at`.
-CREATE INDEX IF NOT EXISTS idx_harvest_llm_ledger_recorded_at
-    ON harvest_llm_ledger (recorded_at);
-
+",
+    llm_ledger_ddl!(),
+    r"
 -- The durable workflow log lines (issue #2468), as on Postgres (issue #790).
 -- `seq` is the call ordinal of a line, so a re-driven cycle stores it once.
 -- `seq = i64::MAX` is the truncation marker. The table is new, so
@@ -461,7 +476,8 @@ CREATE TABLE IF NOT EXISTS harvest_workflow_logs (
     occurred_at INTEGER NOT NULL,          -- epoch microseconds
     PRIMARY KEY (exec_id, seq)
 );
-";
+"
+);
 
 /// The append-only guard on `harvest_events` (issue #2031), the analog of
 /// the Postgres trigger of issue #1817.
@@ -495,7 +511,7 @@ pub const DROP_APPEND_ONLY_GUARD: &str = "\
     DROP TRIGGER IF EXISTS harvest_events_append_only_upd; \
     DROP TRIGGER IF EXISTS harvest_events_append_only_ins;";
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use crate::error::SqliteResult;
 
@@ -553,8 +569,11 @@ use crate::error::SqliteResult;
 ///   override of a row without it is refused. The override table is new, so
 ///   the base [`SCHEMA`] adds it.
 /// - **issue #2275** — the `harvest_llm_ledger` table and its index. Both are
-///   new, so the base [`SCHEMA`] adds them to an older file. This step does
-///   nothing for them.
+///   new, so the base [`SCHEMA`] adds them to an older file.
+/// - **the `OpenRouter` alias** — the model check of `harvest_llm_ledger` now
+///   accepts `~`. `CREATE TABLE IF NOT EXISTS` keeps the old check of an
+///   older file, so this step rebuilds that table. The rows and the index
+///   come over unchanged.
 ///
 /// # Errors
 ///
@@ -658,7 +677,50 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     conn.execute_batch(SCHEDULE_AND_RETENTION_INDEXES)?;
     add_recorded_at(conn)?;
     add_schedule_code(conn)?;
-    add_signal_key(conn)
+    add_signal_key(conn)?;
+    widen_ledger_model_check(conn)
+}
+
+/// The model check that [`SCHEMA`] holds today. A ledger table without it
+/// predates the `~` of an `OpenRouter` alias.
+const LEDGER_MODEL_CHECK: &str = "'*[^A-Za-z0-9._:/@+~-]*'";
+
+/// Rebuild an older `harvest_llm_ledger` whose model check refuses `~`.
+///
+/// SQLite cannot change a `CHECK` in place. So the step renames the old
+/// table, creates the new one from the same DDL as [`SCHEMA`], copies each
+/// row and drops the old table. One transaction holds all of it, so a crash
+/// leaves the old table as it was. The new check accepts every id that the
+/// old check accepted, so the copy cannot fail on a check.
+fn widen_ledger_model_check(conn: &Connection) -> SqliteResult<()> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'harvest_llm_ledger'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if sql.is_none_or(|sql| sql.contains(LEDGER_MODEL_CHECK)) {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    // The index moves with a renamed table and keeps its name. Drop it, so
+    // the DDL can build it on the new table.
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_harvest_llm_ledger_recorded_at; \
+         ALTER TABLE harvest_llm_ledger RENAME TO harvest_llm_ledger_narrow;",
+    )?;
+    tx.execute_batch(llm_ledger_ddl!())?;
+    tx.execute_batch(
+        "INSERT INTO harvest_llm_ledger (exec_id, event_seq, call_index, activity_name, model, \
+           input_tokens, output_tokens, cost_usd_micros, latency_ms, recorded_at) \
+         SELECT exec_id, event_seq, call_index, activity_name, model, input_tokens, \
+           output_tokens, cost_usd_micros, latency_ms, recorded_at \
+         FROM harvest_llm_ledger_narrow; \
+         DROP TABLE harvest_llm_ledger_narrow;",
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Issue #2489: the append time that the history page reports.
@@ -841,6 +903,123 @@ mod tests {
             signal_seq INTEGER PRIMARY KEY AUTOINCREMENT, exec_id TEXT NOT NULL, \
             name TEXT NOT NULL, payload_json TEXT NOT NULL, \
             delivered INTEGER NOT NULL DEFAULT 0, received_at INTEGER NOT NULL DEFAULT 0)";
+
+    /// The ledger table as `SCHEMA` created it before the `~` of an
+    /// `OpenRouter` alias.
+    const NARROW_LEDGER_DDL: &str = "\
+        CREATE TABLE harvest_llm_ledger (
+            exec_id TEXT NOT NULL, event_seq INTEGER NOT NULL,
+            call_index INTEGER NOT NULL, activity_name TEXT NOT NULL,
+            model TEXT NOT NULL, input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL, cost_usd_micros INTEGER,
+            latency_ms INTEGER NOT NULL, recorded_at INTEGER NOT NULL,
+            PRIMARY KEY (exec_id, event_seq, call_index),
+            CHECK (
+                length(CAST(model AS BLOB)) BETWEEN 1 AND 200
+                AND model NOT GLOB '*[^A-Za-z0-9._:/@+-]*'
+            )
+        );
+        CREATE INDEX idx_harvest_llm_ledger_recorded_at
+            ON harvest_llm_ledger (recorded_at);";
+
+    /// A ledger row: seq, model, tokens in and out, cost, latency, time.
+    type LedgerRow = (i64, String, i64, i64, Option<i64>, i64, i64);
+
+    fn insert_ledger_row(conn: &Connection, seq: i64, model: &str) -> rusqlite::Result<usize> {
+        conn.execute(
+            "INSERT INTO harvest_llm_ledger (exec_id, event_seq, call_index, activity_name, \
+             model, input_tokens, output_tokens, cost_usd_micros, latency_ms, recorded_at) \
+             VALUES ('e', ?1, 0, 'think', ?2, 3, 4, 5, 6, 7)",
+            rusqlite::params![seq, model],
+        )
+    }
+
+    // An older file keeps its narrow check under `CREATE TABLE IF NOT
+    // EXISTS`. The migration rebuilds the table, keeps each row and the
+    // index, and then accepts an OpenRouter alias.
+    #[test]
+    fn migrate_widens_an_old_ledger_to_accept_an_openrouter_alias() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(NARROW_LEDGER_DDL).unwrap();
+        insert_ledger_row(&conn, 1, "claude-sonnet-5-5").unwrap();
+        assert!(
+            insert_ledger_row(&conn, 2, "~google/gemini-neon-latest").is_err(),
+            "the old check refuses the alias"
+        );
+
+        conn.execute_batch(SCHEMA).unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        insert_ledger_row(&conn, 2, "~google/gemini-neon-latest").unwrap();
+        assert!(
+            insert_ledger_row(&conn, 3, "a b").is_err(),
+            "a space stays out"
+        );
+        let rows: Vec<LedgerRow> = conn
+            .prepare(
+                "SELECT event_seq, model, input_tokens, output_tokens, cost_usd_micros, \
+                 latency_ms, recorded_at FROM harvest_llm_ledger ORDER BY event_seq",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (1, "claude-sonnet-5-5".to_string(), 3, 4, Some(5), 6, 7),
+                (
+                    2,
+                    "~google/gemini-neon-latest".to_string(),
+                    3,
+                    4,
+                    Some(5),
+                    6,
+                    7
+                ),
+            ]
+        );
+        let names: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE tbl_name LIKE 'harvest_llm_ledger%' \
+                 AND type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            names,
+            ["harvest_llm_ledger", "idx_harvest_llm_ledger_recorded_at"],
+            "the index is back and the old table is gone"
+        );
+    }
+
+    // A fresh file has the wide check, so the step changes nothing.
+    #[test]
+    fn a_fresh_ledger_accepts_an_openrouter_alias_with_no_rebuild() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        insert_ledger_row(&conn, 1, "~google/gemini-neon-latest").unwrap();
+        migrate(&conn).unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM harvest_llm_ledger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
 
     fn old_database() -> Connection {
         let conn = Connection::open_in_memory().unwrap();

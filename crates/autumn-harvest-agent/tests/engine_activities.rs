@@ -765,11 +765,11 @@ async fn a_failed_model_turn_records_no_ledger_call() {
     assert_eq!(ctx.llm_calls(), Vec::new());
 }
 
-/// A model whose id the ledger refuses.
+/// A scripted model with a fixed id.
 #[derive(Debug)]
-struct BadIdModel(Arc<ScriptedModel>);
+struct IdModel(Arc<ScriptedModel>, &'static str);
 
-impl AgentModel for BadIdModel {
+impl AgentModel for IdModel {
     fn chat<'a>(
         &'a self,
         request: &'a ChatRequest,
@@ -778,14 +778,37 @@ impl AgentModel for BadIdModel {
     }
 
     fn model_id(&self) -> Option<&str> {
-        Some("a model id with spaces")
+        Some(self.1)
     }
+}
+
+// OpenRouter names a moving alias with a leading `~`. The ledger records it
+// as it is, not as "unknown".
+#[tokio::test]
+async fn an_openrouter_alias_records_the_turn_under_its_own_id() {
+    let model = ScriptedModel::new(vec![calls(&[], 7)]);
+    let ctx = with_harness(AgentHarness::new(Arc::new(IdModel(
+        model,
+        "~google/gemini-neon-latest",
+    ))));
+
+    let info = agent_model_turn_info();
+    (info.handler)(&ctx, serde_json::to_value(turn_request()).unwrap())
+        .await
+        .unwrap();
+
+    let ledger = ctx.llm_calls();
+    assert_eq!(ledger.len(), 1, "{ledger:?}");
+    assert_eq!(ledger[0].model(), "~google/gemini-neon-latest");
 }
 
 #[tokio::test]
 async fn a_refused_model_id_still_records_the_turn_as_unknown() {
     let model = ScriptedModel::new(vec![calls(&[], 7)]);
-    let ctx = with_harness(AgentHarness::new(Arc::new(BadIdModel(model))));
+    let ctx = with_harness(AgentHarness::new(Arc::new(IdModel(
+        model,
+        "a model id with spaces",
+    ))));
 
     let info = agent_model_turn_info();
     let result = (info.handler)(&ctx, serde_json::to_value(turn_request()).unwrap()).await;
