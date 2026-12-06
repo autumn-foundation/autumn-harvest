@@ -82,6 +82,11 @@ use autumn_harvest::entity::{ENTITY_OP_SIGNAL, EntityMessage};
 /// The replay gate of the final-turn delivery and the raw follow-up length.
 const FINAL_TURN_PATCH: &str = "agent_final_turn_rules";
 
+/// The gate of the `unattended` field of a model-turn request (issue
+/// #2929). Strict replay compares the raw input of each activity. A history
+/// from before the gate recorded no field, so it replays without one.
+const UNATTENDED_TURN_PATCH: &str = "agent_unattended_turn";
+
 /// The gate for `report_failure` on fan-out children (issue #2328). The flag is
 /// part of the recorded child input. A history from before the gate replays
 /// with the old input.
@@ -148,6 +153,10 @@ pub const WORKFLOW_NAME: &str = "agent_loop";
 
 /// The state of one agent run, carried across its segments. Every field is
 /// rebuilt from history on replay.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is a replay gate or a flag of the run, and each is read on its own"
+)]
 pub(crate) struct Progress {
     pub(crate) run_id: String,
     pub(crate) messages: Vec<ChatMessage>,
@@ -180,6 +189,9 @@ pub(crate) struct Progress {
     /// The run records the final-turn marker. An older history does not, and
     /// replays under the rules it ran with.
     pub(crate) final_turn_rules: bool,
+    /// The run records the unattended marker, so its model-turn requests
+    /// carry `unattended` (issue #2929). An older history does not.
+    pub(crate) unattended_turns: bool,
     /// The steer book of a durable agent segment. `None` takes no steer.
     pub(crate) steer: Option<SteerBook>,
     /// An interrupt ended the work of this segment (issue #2265).
@@ -285,6 +297,7 @@ impl Progress {
             followup: None,
             chain: 0,
             final_turn_rules: false,
+            unattended_turns: false,
             steer: None,
             interrupted: false,
             delta: false,
@@ -505,6 +518,16 @@ impl Run<'_> {
     }
 }
 
+/// Lets the model turns of `progress` carry `unattended` when the segment
+/// is unattended and its history has the gate (issue #2929). Only an
+/// unattended segment asks the gate, so an attended run records no marker.
+/// An open gate stays open for the rest of the run.
+fn gate_unattended(ctx: &WorkflowContext, progress: &mut Progress, unattended: bool) {
+    if unattended && !progress.unattended_turns {
+        progress.unattended_turns = ctx.patched(UNATTENDED_TURN_PATCH);
+    }
+}
+
 /// The request for the next model turn over `messages`.
 ///
 /// The loop sends it, and a tool round measures it before it runs a call.
@@ -526,6 +549,7 @@ fn next_request(
         messages,
         max_output_tokens: task.max_output_tokens,
         read_only: task.read_only,
+        unattended: task.unattended && progress.unattended_turns,
         memory_scope: task.memory_tool_scope(),
         extra_tools: extra_tools.to_vec(),
         tenant: task.tenant.clone(),
@@ -801,6 +825,7 @@ async fn open_segment(
     progress: &mut Progress,
     input: &str,
 ) -> Result<BTreeSet<String>, String> {
+    gate_unattended(ctx, progress, task.unattended);
     let (system, labels) = system_prompt(ctx, task).await?;
     let mut messages = Vec::with_capacity(progress.messages.len() + 2);
     if let Some(system) = system {

@@ -1225,6 +1225,7 @@ impl AgentHarness {
                 steps_used: request.steps_used,
                 max_steps: request.max_steps,
                 usage: request.usage.saturating_add(response.usage),
+                unattended: request.unattended,
             };
             self.decide_calls(
                 &mut turn,

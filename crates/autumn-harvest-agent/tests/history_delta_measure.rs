@@ -91,6 +91,7 @@ fn agent_loop_history(filler: Filler) -> Vec<WorkflowEvent> {
             messages: messages.clone(),
             max_output_tokens: Some(4096),
             read_only: false,
+            unattended: false,
             memory_scope: None,
             extra_tools: Vec::new(),
             tenant: None,
