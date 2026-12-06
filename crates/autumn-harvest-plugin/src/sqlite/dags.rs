@@ -17,7 +17,9 @@
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest::audit::{OP_DAG_TRIGGER, TARGET_DAG};
-use autumn_harvest_sqlite::{ExecutionFilter, HistoryFilter, SqliteError, Stored};
+use autumn_harvest_sqlite::{
+    ExecutionFilter, HistoryFilter, PagedEvent, SqliteError, SqliteReader, Stored,
+};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::Json;
@@ -235,22 +237,30 @@ async fn timestamped_history(
     exec: ExecutionId,
     fallback: Timestamp,
 ) -> Result<Vec<(Timestamp, autumn_harvest::WorkflowEvent)>, AutumnError> {
+    let events = handle
+        .read(move |reader| all_history(reader, exec))
+        .await
+        .map_err(map_error)?;
+    Ok(events
+        .into_iter()
+        .map(|paged| (paged.recorded_at.unwrap_or(fallback), paged.event))
+        .collect())
+}
+
+/// Every event of `exec`, page by page.
+///
+/// The next page starts at `page.next`. That cursor is the `id` of an
+/// event, which is one more than its `event_id`. A cursor from `event_id`
+/// reads the last event of each page twice.
+fn all_history(reader: &SqliteReader, exec: ExecutionId) -> Result<Vec<PagedEvent>, SqliteError> {
     let mut events = Vec::new();
     let mut after = None;
     loop {
-        let page = handle
-            .history_page(exec, HistoryFilter::new().after(after).limit(u32::MAX))
-            .await
-            .map_err(map_error)?;
-        after = page.events.last().map(|paged| paged.event_id);
-        let more = page.next.is_some();
-        events.extend(
-            page.events
-                .into_iter()
-                .map(|paged| (paged.recorded_at.unwrap_or(fallback), paged.event)),
-        );
-        if !more || after.is_none() {
-            return Ok(events);
+        let page = reader.history_page(exec, &HistoryFilter::new().after(after).limit(u32::MAX))?;
+        events.extend(page.events);
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return Ok(events),
         }
     }
 }
@@ -367,4 +377,55 @@ pub async fn start_tool(
     )
     .await
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    // The `#[workflow]` and `#[activity]` macros need an `async fn`.
+    #![allow(clippy::unused_async)]
+
+    use super::*;
+    use autumn_harvest::prelude::*;
+    use autumn_harvest_sqlite::{MAX_HISTORY_PAGE, RunState, SqliteRuntime};
+
+    #[activity]
+    async fn hist_step(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+        Ok(n)
+    }
+
+    /// Runs `n` activities in turn, so its history spans many pages.
+    #[workflow]
+    async fn long_history(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+        let mut total = 0;
+        for _ in 0..n {
+            let step: i64 = ctx
+                .execute_activity(&hist_step_info(), 1)
+                .await
+                .map_err(|error| error.to_string())?;
+            total += step;
+        }
+        Ok(total)
+    }
+
+    #[tokio::test]
+    async fn a_history_over_one_page_reads_each_event_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        let mut runtime = SqliteRuntime::open(&path).unwrap();
+        runtime.register_activity(&hist_step_info());
+        runtime.register_workflow(&long_history_info());
+        let exec = runtime
+            .start_workflow("long_history", serde_json::json!(600))
+            .unwrap();
+        let state = runtime.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let reader = SqliteReader::open(&path).unwrap();
+
+        let events = all_history(&reader, exec).unwrap();
+
+        assert!(events.len() > MAX_HISTORY_PAGE as usize, "{}", events.len());
+        let ids: Vec<i64> = events.iter().map(|paged| paged.event_id).collect();
+        let expected: Vec<i64> = (0..).take(ids.len()).collect();
+        assert_eq!(ids, expected, "each event once, in order");
+    }
 }
