@@ -9,11 +9,12 @@
 //! checks of the Postgres builder, and the trigger contract of
 //! `autumn_harvest::scheduler::trigger_unified_dag`.
 
-use autumn_harvest::policy::{OverlapPolicy, WorkflowSchedule};
+use autumn_harvest::policy::{OverlapPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::{DagInfo, WorkflowIdReusePolicy};
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::schedule::StoredCode;
 use crate::{ExecutionId, schedule, store};
 
 use super::SqliteRuntime;
@@ -102,7 +103,8 @@ impl SqliteRuntime {
     ///   counts against the schedule.
     /// - A DAG with no schedule row gets one at its first trigger, as
     ///   `ensure_dag_schedule` does on Postgres. The row is `Manual`, so it
-    ///   never fires, but it holds the `max_active_runs` of the DAG.
+    ///   never fires, but it holds the `max_active_runs` of the DAG. A
+    ///   trigger never installs the cadence of a scheduled DAG.
     /// - The DAG's `execution_timeout` applies, from its shadow workflow.
     ///
     /// # Errors
@@ -170,25 +172,34 @@ impl SqliteRuntime {
         Ok(outcome.exec_id)
     }
 
-    /// Write a `Manual` schedule row for a DAG that has none.
+    /// Keep the `Manual` schedule row of an on-demand DAG in step with the code.
     ///
     /// An on-demand `#[dag]` declares `max_active_runs` but no schedule. The
-    /// trigger reads the limit from the row, so the row must exist. One
-    /// writer runs this and the trigger in turn, so no race can add a second
-    /// row.
+    /// trigger reads the limit and the overlap policy from the row, so the
+    /// row must exist. The row is `Manual`, so it never fires.
+    ///
+    /// A trigger never installs the cadence of a scheduled DAG. Only an
+    /// explicit upsert does. A tenant file then gets no recurring runs from a
+    /// trigger. A row whose code value has a cadence is left as it is.
+    ///
+    /// A `Manual` row is written again when its code value differs, so a new
+    /// limit binds after a restart. The upsert keeps the pause state and the
+    /// operator override of the row. One writer runs this and the trigger in
+    /// turn, so no race can add a second row.
     fn ensure_dag_schedule(&self, dag_name: &str, now: i64) -> SqliteResult<()> {
-        if schedule::load_manual(&self.conn, dag_name)?.is_some() {
-            return Ok(());
-        }
         let Some(dag) = self.dags.get(dag_name) else {
             return Err(SqliteError::UnknownDag(dag_name.to_string()));
         };
-        let mut row = dag.as_workflow_schedule().unwrap_or_else(|| {
-            WorkflowSchedule::new(dag_name, autumn_harvest::policy::Schedule::Manual)
-        });
-        row.dag_name = Some(dag_name.to_string());
-        row.max_active_runs = dag.max_active_runs;
-        schedule::upsert(&self.conn, &row, now)
+        let row = manual_row(dag);
+        match schedule::stored_code(&self.conn, dag_name)? {
+            StoredCode::Missing => schedule::upsert(&self.conn, &row, now),
+            StoredCode::Code(code)
+                if matches!(code.schedule, Schedule::Manual) && !same_code(&code, &row)? =>
+            {
+                schedule::upsert(&self.conn, &row, now)
+            }
+            StoredCode::Code(_) | StoredCode::Legacy => Ok(()),
+        }
     }
 
     /// Refuse a DAG schedule whose DAG is not registered.
@@ -243,4 +254,25 @@ fn local_node(dag: &DagInfo, is_local: impl Fn(&str) -> bool) -> Option<String> 
             .filter(|name| is_local(name))
             .cloned()
     })
+}
+
+/// The `Manual` schedule row of `dag`.
+///
+/// A trigger honors only two overlap policies. `AllowAll` skips the run
+/// limit, and each other policy applies it, as on Postgres. So the row
+/// stores `Skip` for each policy except `AllowAll`.
+fn manual_row(dag: &DagInfo) -> WorkflowSchedule {
+    let mut row = WorkflowSchedule::new(dag.name, Schedule::Manual);
+    row.dag_name = Some(dag.name.to_string());
+    row.max_active_runs = dag.max_active_runs;
+    row.overlap_policy = match dag.overlap_policy {
+        OverlapPolicy::AllowAll => OverlapPolicy::AllowAll,
+        _ => OverlapPolicy::Skip,
+    };
+    row
+}
+
+/// Whether two code values store the same JSON.
+fn same_code(left: &WorkflowSchedule, right: &WorkflowSchedule) -> SqliteResult<bool> {
+    Ok(serde_json::to_value(left)? == serde_json::to_value(right)?)
 }

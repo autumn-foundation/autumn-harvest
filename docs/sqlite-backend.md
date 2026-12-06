@@ -1272,7 +1272,10 @@ rt.run_until_blocked(exec).await?;
   schedule at its `max_active_runs` under `skip`. Both are
   `SqliteError::DagTriggerRejected`. A DAG with no schedule row gets a
   `Manual` row at its first trigger, as on Postgres. That row holds the
-  `max_active_runs` of an on-demand DAG and never fires. An unknown DAG is
+  `max_active_runs` and the `AllowAll` choice of the DAG, and never fires.
+  Each trigger refreshes it from the code and keeps its pause and override.
+  A trigger never installs the cadence of a scheduled DAG, so a tenant file
+  gets no recurring runs from it. An unknown DAG is
   `SqliteError::UnknownDag`.
 - A `WorkflowSchedule` with a `dag_name` fires the DAG. Its `workflow_name`
   must be the DAG name, and the DAG must be registered.

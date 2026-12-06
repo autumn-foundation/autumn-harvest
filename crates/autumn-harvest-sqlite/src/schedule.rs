@@ -296,6 +296,33 @@ pub fn clear_override(conn: &Connection, workflow_name: &str, now: i64) -> Sqlit
     Ok(removed > 0)
 }
 
+/// The stored code value of a schedule, as [`stored_code`] reads it.
+#[derive(Debug)]
+pub enum StoredCode {
+    /// No row has the workflow name.
+    Missing,
+    /// A row from before issue #2390. It has no code value until its next
+    /// upsert.
+    Legacy,
+    /// The code value of the row.
+    Code(Box<WorkflowSchedule>),
+}
+
+/// The stored code value of a schedule.
+pub fn stored_code(conn: &Connection, workflow_name: &str) -> SqliteResult<StoredCode> {
+    let code: Option<Option<String>> = conn
+        .prepare_cached("SELECT code_json FROM harvest_schedules WHERE workflow_name = ?1")?
+        .query_row([workflow_name], |row| row.get(0))
+        .optional()?;
+    match code {
+        None => Ok(StoredCode::Missing),
+        Some(None) => Ok(StoredCode::Legacy),
+        Some(Some(json)) => serde_json::from_str(&json)
+            .map(|code| StoredCode::Code(Box::new(code)))
+            .map_err(|_| SqliteError::corrupt("harvest_schedules.code_json")),
+    }
+}
+
 /// The code value of a stored schedule.
 fn load_code(conn: &Connection, workflow_name: &str) -> SqliteResult<WorkflowSchedule> {
     let code: Option<Option<String>> = conn

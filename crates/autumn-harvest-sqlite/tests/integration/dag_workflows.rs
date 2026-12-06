@@ -190,7 +190,11 @@ fn sqlite_local_node(dag: &mut DagBuilder) {
 
 /// A runtime with every test activity registered.
 fn runtime() -> SqliteRuntime {
-    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    with_activities(SqliteRuntime::open_in_memory().unwrap())
+}
+
+/// `rt` with every test activity registered.
+fn with_activities(mut rt: SqliteRuntime) -> SqliteRuntime {
     for info in [
         dag_extract_info(),
         dag_sum_info(),
@@ -507,6 +511,72 @@ async fn an_unscheduled_dag_still_enforces_max_active_runs() {
         matches!(&error, SqliteError::DagTriggerRejected { reason, .. } if reason.contains("max_active_runs")),
         "{error:?}"
     );
+    let rows = rt.list_schedules().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].next_run_at, None, "the row never fires on its own");
+}
+
+/// `AllowAll` skips the run limit of a trigger, as on Postgres (issue
+/// #1985). An on-demand DAG keeps that policy in its manual row.
+#[tokio::test]
+async fn an_unscheduled_allow_all_dag_ignores_its_run_limit() {
+    let mut rt = runtime();
+    let mut dag = __autumn_dag_info_sqlite_gate();
+    dag.overlap_policy = OverlapPolicy::AllowAll;
+    rt.register_dag(&dag);
+
+    let first = rt.trigger_dag("sqlite_gate", None).unwrap();
+    rt.run_until_blocked(first).await.unwrap();
+    let second = rt.trigger_dag("sqlite_gate", None).unwrap();
+
+    assert_ne!(first, second);
+}
+
+/// The manual row of an on-demand DAG follows the code. A new limit binds
+/// the next trigger after a restart, and a pause survives the refresh.
+#[tokio::test]
+async fn an_unscheduled_dag_row_follows_a_new_run_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dag.db");
+    let dag = __autumn_dag_info_sqlite_gate();
+    {
+        let mut rt = with_activities(SqliteRuntime::open(&path).unwrap());
+        rt.register_dag(&dag);
+        let first = rt.trigger_dag("sqlite_gate", None).unwrap();
+        rt.run_until_blocked(first).await.unwrap();
+    }
+    let mut wider = dag.clone();
+    wider.max_active_runs = 2;
+    let mut rt = with_activities(SqliteRuntime::open(&path).unwrap());
+    rt.register_dag(&wider);
+
+    let second = rt.trigger_dag("sqlite_gate", None).unwrap();
+    rt.run_until_blocked(second).await.unwrap();
+    let error = rt.trigger_dag("sqlite_gate", None).unwrap_err();
+
+    assert!(
+        matches!(&error, SqliteError::DagTriggerRejected { reason, .. } if reason.contains("(2/2)")),
+        "{error:?}"
+    );
+    rt.pause_schedule("sqlite_gate").unwrap();
+    let error = rt.trigger_dag("sqlite_gate", None).unwrap_err();
+    assert!(
+        matches!(&error, SqliteError::DagTriggerRejected { reason, .. } if reason.contains("paused")),
+        "{error:?}"
+    );
+}
+
+/// A trigger never installs the cadence of a scheduled DAG. Only an
+/// explicit upsert does, so a tenant file gets no recurring runs.
+#[tokio::test]
+async fn a_trigger_does_not_install_a_dag_cadence() {
+    let mut rt = runtime();
+    let dag = __autumn_dag_info_sqlite_scheduled();
+    rt.register_dag(&dag);
+
+    let exec = rt.trigger_dag("sqlite_scheduled", None).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+
     let rows = rt.list_schedules().unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].next_run_at, None, "the row never fires on its own");
