@@ -784,6 +784,15 @@ pub trait MetricsRecorder: Send + Sync {
         let _ = total;
     }
 
+    /// The TLS key exchanges of this process, per class (issue #2920).
+    ///
+    /// Emitted by a periodic in-process sampler. Maps to the counter
+    /// `harvest_tls_key_exchange_total{class}`. Not incremental: each call
+    /// carries the running totals of `pq_tls::kx_stats`.
+    fn record_tls_key_exchanges(&self, post_quantum: u64, classical: u64, refused: u64) {
+        let _ = (post_quantum, classical, refused);
+    }
+
     /// Cumulative notifications this process has lost to an error
     /// (issue #1796).
     ///

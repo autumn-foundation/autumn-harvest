@@ -129,7 +129,7 @@ pub(super) async fn start_harvest_runtime(
         .map_err(|error| AutumnError::service_unavailable_msg(error.to_string()))?;
     // Set the TLS key exchange policy before the first TLS connection of
     // the boot (issue #2866).
-    autumn_harvest::pq_tls::set_policy(harvest_config.tls.key_exchange);
+    autumn_harvest::pq_tls::set_config_policy(harvest_config.tls.key_exchange);
     // Issue #1291 backstop: the dev runtime already refused a non-embedded
     // ambient mode before this plugin was even built. This only fires if
     // ambient configuration changed in the narrow window since that check.

@@ -105,7 +105,9 @@ triggers; DLQ & quarantine; cache, retention & shards; concurrency & rate
 limits; payloads & offload; webhooks, sessions & queries; and a final
 readiness-checks row of text panels. Later rows cover newer subsystems. The
 **Database pool, queries & pollers** row (issue #1815) shows pool saturation,
-DB op latency, pollers per queue and the per-worker gray-failure signal.
+DB op latency, pollers per queue and the per-worker gray-failure signal. The
+**TLS key exchange** row (issue #2920) shows the outbound key exchanges of
+each class. A classical rate shows a process that still falls back.
 
 ## Alert ↔ Panel Mapping
 

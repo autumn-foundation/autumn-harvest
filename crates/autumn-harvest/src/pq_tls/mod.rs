@@ -22,6 +22,8 @@
 //!   `redis`, gets [`install_default`] before its first client.
 
 pub mod policy;
+#[cfg(feature = "db")]
+pub mod store;
 
 use std::sync::{Arc, LazyLock};
 
@@ -33,6 +35,9 @@ pub use policy::{KxPolicy, KxStats, UnknownKxPolicy};
 
 /// The policy and the counters of the process.
 static PROCESS_POLICY: PolicyCell = PolicyCell::new();
+
+/// The policy from the config of the process, under any stored policy.
+static CONFIG_POLICY: PolicyCell = PolicyCell::new();
 
 /// The provider parts behind the gate of [`PROCESS_POLICY`].
 static PROCESS_PARTS: LazyLock<GatedParts> = LazyLock::new(|| GatedParts::new(&PROCESS_POLICY));
@@ -48,6 +53,22 @@ pub fn set_policy(policy: KxPolicy) {
     if previous != policy {
         tracing::info!(%previous, %policy, "TLS key exchange policy changed (issue #2866)");
     }
+}
+
+/// Set the key exchange policy that the config of the process names.
+///
+/// It applies at once, as [`set_policy`] does. A policy that an operator
+/// stored beats it at the next refresh (issue #2920). A reset of the stored
+/// policy brings it back.
+pub fn set_config_policy(policy: KxPolicy) {
+    CONFIG_POLICY.set_policy(policy);
+    set_policy(policy);
+}
+
+/// The key exchange policy that the config of the process names.
+#[must_use]
+pub fn config_policy() -> KxPolicy {
+    CONFIG_POLICY.policy()
 }
 
 /// The environment variable that sets the key exchange policy.
@@ -224,6 +245,73 @@ pub fn install_default() -> bool {
         );
     }
     prefers
+}
+
+/// A policy apart from the process, as a second process would hold it.
+///
+/// A test runs two processes in one: the admin API writes the stored row,
+/// and an [`IsolatedPolicy`] refreshes from it as a peer would. Its handshakes
+/// leave the policy of the process alone.
+#[cfg(all(feature = "testing", feature = "db"))]
+pub mod testing {
+    use std::sync::Arc;
+
+    use diesel_async::AsyncPgConnection;
+    use rustls::crypto::CryptoProvider;
+
+    use super::policy::PolicyCell;
+    use super::{GatedParts, KxPolicy, KxStats};
+    use crate::error::HarvestResult;
+
+    /// The policy, the counters and the provider of one simulated process.
+    pub struct IsolatedPolicy {
+        cell: &'static PolicyCell,
+        parts: GatedParts,
+        config: KxPolicy,
+    }
+
+    impl IsolatedPolicy {
+        /// A process whose config names `config`.
+        ///
+        /// Each one leaks a few small allocations, as the process does once.
+        #[must_use]
+        pub fn new(config: KxPolicy) -> Self {
+            let cell: &'static PolicyCell = Box::leak(Box::new(PolicyCell::new()));
+            cell.set_policy(config);
+            Self {
+                cell,
+                parts: GatedParts::new(cell),
+                config,
+            }
+        }
+
+        /// Read the stored row and apply it, as the refresh loop does.
+        ///
+        /// # Errors
+        ///
+        /// As [`super::store::read`]. The policy then stays as it was.
+        pub async fn refresh(&self, conn: &mut AsyncPgConnection) -> HarvestResult<KxPolicy> {
+            super::store::refresh_cell(conn, self.cell, self.config).await
+        }
+
+        /// The policy that this process applies now.
+        #[must_use]
+        pub fn policy(&self) -> KxPolicy {
+            self.cell.policy()
+        }
+
+        /// The counters of this process.
+        #[must_use]
+        pub fn stats(&self) -> KxStats {
+            self.cell.stats()
+        }
+
+        /// The provider of this process, behind its own gate.
+        #[must_use]
+        pub fn provider(&self) -> Arc<CryptoProvider> {
+            Arc::new(self.parts.provider())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -655,6 +743,17 @@ mod tests {
         assert_eq!("Require-PQ".parse::<KxPolicy>(), Ok(KxPolicy::RequirePq));
         assert!("require_pq".parse::<KxPolicy>().is_err());
         assert_eq!(KxPolicy::default(), KxPolicy::PreferHybrid);
+    }
+
+    #[test]
+    fn the_policy_serializes_as_its_config_value() -> TestResult {
+        for policy in [KxPolicy::PreferHybrid, KxPolicy::RequirePq] {
+            let json = serde_json::to_string(&policy)?;
+            assert_eq!(json, format!("\"{}\"", policy.as_str()));
+            assert_eq!(serde_json::from_str::<KxPolicy>(&json)?, policy);
+        }
+        assert!(serde_json::from_str::<KxPolicy>("\"required\"").is_err());
+        Ok(())
     }
 
     #[test]

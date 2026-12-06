@@ -571,6 +571,14 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
                 .route_layer(require_admin.clone()),
         )
         .route(
+            // The TLS key exchange policy of the fleet (issue #2920).
+            "/admin/tls/key-exchange-policy",
+            get(crate::tls_policy_api::get_tls_policy)
+                .put(crate::tls_policy_api::put_tls_policy)
+                .delete(crate::tls_policy_api::delete_tls_policy)
+                .route_layer(require_admin.clone()),
+        )
+        .route(
             "/admin/retention",
             get(retention_status).route_layer(require_admin.clone()),
         )

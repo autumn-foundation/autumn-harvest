@@ -331,6 +331,7 @@ linux        autumn-harvest         integration                      testing    
 linux        autumn-harvest         integration                      testing                    scheduler_carryover_tests
 linux        autumn-harvest         integration                      testing                    shard_rebalance_db_tests
 linux        autumn-harvest         integration                      testing                    small_primitives_db_tests
+linux        autumn-harvest         integration                      testing                    tls_policy_db_tests
 linux        autumn-harvest         integration                      testing                    transactional_activity_tests
 linux        autumn-harvest         integration                      testing                    upgrade_check_db_tests
 linux        autumn-harvest         integration                      testing                    worker_session_tests
@@ -444,6 +445,7 @@ linux        autumn-harvest-plugin  telemetry_propagation_tests      -          
 linux        autumn-harvest-plugin  tenant_binding_integration       -                          -
 linux        autumn-harvest-plugin  terminate_integration            -                          -
 linux        autumn-harvest-plugin  timeline_integration             -                          -
+linux        autumn-harvest-plugin  tls_policy_integration           -                          -
 linux        autumn-harvest-plugin  token_auth_integration           -                          -
 linux        autumn-harvest-plugin  triage_integration               -                          -
 linux        autumn-harvest-plugin  ui_integration                   -                          -

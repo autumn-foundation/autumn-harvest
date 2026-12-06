@@ -848,6 +848,40 @@ An application that installs its own process provider before Harvest is not
 covered. Harvest logs an error when the policy is `require-pq` and the
 process provider is not the Harvest one.
 
+### Changing the policy of a running fleet (issue #2920)
+
+An operator can store a policy for the whole fleet, with no restart:
+
+```sh
+curl -X PUT /admin/tls/key-exchange-policy -d '{"key_exchange": "require-pq"}'
+curl -X DELETE /admin/tls/key-exchange-policy   # the config decides again
+```
+
+- The row lives in `harvest_tls_policy` on the default shard. A stored
+  policy beats `[harvest.tls] key_exchange`. A reset stores no policy, so
+  the config of each process decides again.
+- The serving process applies a change at once. Each other `HarvestPlugin`
+  process reads the row every 5 seconds.
+- A process that cannot read the row keeps the policy that it has. A
+  database outage so never turns `require-pq` off.
+- A new process starts under its config policy. Its first read of the row
+  comes about one second after start, over a connection that the config
+  policy opened. To cover that window, set `require-pq` in the config too.
+- `PUT` and `DELETE` are `Mutating` admin routes. A read-only principal gets
+  403. Each request writes a `harvest_audit_log` row with the operation
+  `tls.key_exchange_policy.set` or `tls.key_exchange_policy.reset`.
+- `GET /admin/tls/key-exchange-policy` and the `tls` key of
+  `GET /admin/config` show the policy of the process, its config, the stored
+  row and the counters of `kx_stats`.
+- The metrics export carries the counters as
+  `harvest_tls_key_exchange_total{class="post_quantum|classical|refused"}`.
+  The starter dashboard has a **TLS key exchange** row. A classical rate
+  above zero under `prefer-hybrid` names a process that `require-pq` breaks.
+
+An embedder that runs no `HarvestPlugin` reads the row with
+`autumn_harvest::pq_tls::store::refresh`. Call it every
+`store::REFRESH_TTL`.
+
 ### Crypto inventory (issue #2869)
 
 This table records each public surface, its algorithm, and its quantum
@@ -855,7 +889,7 @@ status. Update it when a surface or an algorithm changes.
 
 | Surface | Algorithm | Quantum status | Tracking |
 |---|---|---|---|
-| Outbound TLS (Postgres, Redis, HTTP, model providers, CLI) | Hybrid `X25519MLKEM768`, classical fallback | Safe when the peer supports ML-KEM | #2865, policy in #2866 |
+| Outbound TLS (Postgres, Redis, HTTP, model providers, CLI) | Hybrid `X25519MLKEM768`, classical fallback | Safe when the peer supports ML-KEM | #2865, policy in #2866 and #2920 |
 | Inbound TLS (autumn-web `[server.tls]`, mTLS) | ECDHE through `ring` | Broken by a quantum adversary | #2868, needs autumn-web |
 | WASM module publisher signatures | Ed25519 | Broken by a quantum adversary | #2867 |
 | OIDC and JWT verification | RS256, ES256 or EdDSA, as the identity provider chooses | Broken by a quantum adversary | No change until providers ship ML-DSA for JOSE |
