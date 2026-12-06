@@ -51,3 +51,10 @@ backend = ["sqlite"]
 kind = ["ddl"]
 tables = ["harvest_executions", "harvest_schedules", "harvest_tasks"]
 measured = "unmeasured"
+
+["widen_ledger_model_check"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "read", "write"]
+tables = ["harvest_llm_ledger"]
+measured = "unmeasured"

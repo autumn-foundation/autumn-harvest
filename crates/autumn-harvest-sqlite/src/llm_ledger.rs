@@ -489,6 +489,7 @@ mod tests {
             "claude-sonnet-5-5",
             "models/gemini-2.0:latest",
             "org/llama+lora@v3",
+            "~google/gemini-neon-latest",
         ] {
             insert(model).unwrap_or_else(|err| panic!("{model}: {err}"));
         }

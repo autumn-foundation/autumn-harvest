@@ -1765,7 +1765,7 @@ costs. Accept that before your activities record calls.
 The ledger holds no prompt and no answer. Those stay in the encrypted
 `input` and `output` fields. The model id is the only free-form text. The
 engine accepts only a token of 1 to 200 bytes: ASCII letters, digits and
-`._:/@+-`. A prompt or a sentence does not fit, but the engine cannot detect
+`._:/@+~-`. A prompt or a sentence does not fit, but the engine cannot detect
 PII. Keep PII out of the model id.
 
 Erasure (issue #495) deletes the rows of the run and reports

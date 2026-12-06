@@ -436,7 +436,7 @@ encrypted turn output, so the usage report can sum it per tenant. Two
 
 - `model_id()` — the model id, which the response cache also keys on. The
   default is `None`. The ledger stores the id in clear, so do not put PII
-  in it. It takes a token of ASCII letters, digits and `._:/@+-`, and
+  in it. It takes a token of ASCII letters, digits and `._:/@+~-`, and
   records `None` or any other id as `"unknown"`.
 - `cost_usd_micros(usage)` — the cost of one call, in millionths of a US
   dollar. The default is `None`, which counts the call as unpriced.
