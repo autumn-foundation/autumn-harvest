@@ -4,10 +4,12 @@
 -- `~google/gemini-neon-latest`. The old check refused it. So an agent that
 -- used an alias recorded each turn under the model `unknown`.
 --
--- The new set holds every id that the old set held. So the validation of
--- the existing rows cannot fail. `NOT VALID` keeps the swap of the check to
--- a short lock. `VALIDATE CONSTRAINT` then scans the rows under a weaker
--- lock, so writes go on during the scan.
+-- The new set holds every id that the old set held. So each existing row
+-- already meets the new check, and the migration does not scan the table.
+-- `NOT VALID` keeps the swap of the check to a short lock. It still checks
+-- every new row. The migration runs in one transaction. So a `VALIDATE
+-- CONSTRAINT` here would scan the table under the `ACCESS EXCLUSIVE` lock of
+-- the drop, and ledger writes would wait for the scan.
 SET LOCAL lock_timeout = '5s';
 
 ALTER TABLE harvest_llm_ledger
@@ -19,6 +21,3 @@ ALTER TABLE harvest_llm_ledger
         octet_length(model) BETWEEN 1 AND 200
         AND model ~ '^[A-Za-z0-9._:/@+~-]+$'
     ) NOT VALID;
-
-ALTER TABLE harvest_llm_ledger
-    VALIDATE CONSTRAINT harvest_llm_ledger_model_check;
