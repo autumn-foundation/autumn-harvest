@@ -674,6 +674,11 @@ pub struct ModelTurnRequest {
     /// Apply read-only rules on top of the harness policy.
     #[serde(default, skip_serializing_if = "is_false")]
     pub read_only: bool,
+    /// No person watches the run. The policy reads it in
+    /// [`RunInfo::unattended`](crate::RunInfo::unattended). A recorded turn
+    /// with no field decodes as attended, as it ran.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unattended: bool,
     /// The memory scope whose `memory` tool this turn offers, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_scope: Option<MemoryScope>,

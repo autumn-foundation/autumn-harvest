@@ -228,6 +228,7 @@ fn request(stream: bool) -> ModelTurnRequest {
         messages: vec![ChatMessage::text(ChatRole::User, "go")],
         max_output_tokens: None,
         read_only: false,
+        unattended: false,
         memory_scope: None,
         extra_tools: Vec::new(),
         tenant: None,

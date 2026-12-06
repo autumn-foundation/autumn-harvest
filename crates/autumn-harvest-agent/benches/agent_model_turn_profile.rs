@@ -294,6 +294,7 @@ impl Conversation {
             messages,
             max_output_tokens: Some(4_096),
             read_only: false,
+            unattended: false,
             memory_scope: None,
             extra_tools: Vec::new(),
             tenant: None,

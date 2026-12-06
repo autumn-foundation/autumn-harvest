@@ -1081,3 +1081,79 @@ async fn an_empty_capped_final_turn_sends_the_notice_only() {
         reports[0]
     );
 }
+
+/// A policy that allows each call and keeps what each one saw of its run.
+#[derive(Debug, Default)]
+struct SeesRun(Mutex<Vec<bool>>);
+
+impl autumn_harvest_agent::ToolPolicy for SeesRun {
+    fn decide<'a>(
+        &'a self,
+        _call: &'a autumn_harvest_agent::ToolCall,
+        _tool: Option<&'a dyn autumn_harvest_agent::Tool>,
+        info: &'a autumn_harvest_agent::RunInfo,
+    ) -> BoxFuture<'a, autumn_harvest_agent::ToolDecision> {
+        self.0.lock().unwrap().push(info.unattended);
+        Box::pin(async { autumn_harvest_agent::ToolDecision::Allow })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_reads_that_a_tick_is_unattended() {
+    let (_dir, db) = fresh_db();
+    let writes = Arc::new(Recorder::default());
+    let seen = Arc::new(SeesRun::default());
+    let model = ScriptedModel::new(vec![
+        calls(&[("w", "write", json!({"n": 1}))], 1),
+        answer("Done.", 1),
+        calls(&[("w", "write", json!({"n": 2}))], 1),
+        answer(HEARTBEAT_OK, 1),
+    ]);
+    let harness = AgentHarness::new(model)
+        .tool(recorded_tool("write", ToolEffect::Write, &writes))
+        .policy(seen.clone());
+    let mut rt = runtime(&db, harness);
+
+    // A person starts this run.
+    let exec = sqlite::start(&mut rt, &AgentTask::new("go")).unwrap();
+    let _ = report(rt.run_until_blocked(exec).await.unwrap());
+    // No person starts a tick, also one that may act.
+    let task = HeartbeatTask::new().allow_actions();
+    let exec = sqlite::start_heartbeat(&mut rt, &task).unwrap();
+    let _ = heartbeat_report(rt.run_until_blocked(exec).await.unwrap());
+
+    assert_eq!(*seen.0.lock().unwrap(), vec![false, true]);
+    assert_eq!(writes.runs().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_reads_that_a_followup_segment_is_unattended() {
+    let (_dir, db) = fresh_db();
+    let writes = Arc::new(Recorder::default());
+    let seen = Arc::new(SeesRun::default());
+    let model = ScriptedModel::new(vec![
+        calls(
+            &[(
+                "f",
+                FOLLOWUP_TOOL,
+                json!({"prompt": "write it", "delay_minutes": 1}),
+            )],
+            1,
+        ),
+        answer("Later.", 1),
+        calls(&[("w", "write", json!({"n": 2}))], 1),
+        answer("Done.", 1),
+    ]);
+    let harness = AgentHarness::new(model)
+        .tool(recorded_tool("write", ToolEffect::Write, &writes))
+        .policy(seen.clone());
+    let mut rt = runtime(&db, harness);
+
+    let settings = Followups::new(Duration::from_secs(600)).allow_actions();
+    let exec = sqlite::start(&mut rt, &AgentTask::new("go").followups(settings)).unwrap();
+    let _ = rt.run_until_blocked(exec).await.unwrap();
+    let _ = report(rt.run_until_blocked_as_of(exec, later(120)).await.unwrap());
+
+    // The person booked the follow-up. The woken segment has no person.
+    assert_eq!(*seen.0.lock().unwrap(), vec![false, true]);
+}

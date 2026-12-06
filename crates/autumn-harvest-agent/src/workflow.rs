@@ -526,6 +526,7 @@ fn next_request(
         messages,
         max_output_tokens: task.max_output_tokens,
         read_only: task.read_only,
+        unattended: task.unattended,
         memory_scope: task.memory_tool_scope(),
         extra_tools: extra_tools.to_vec(),
         tenant: task.tenant.clone(),
