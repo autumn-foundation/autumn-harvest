@@ -3092,8 +3092,8 @@ standalone note rather than part of the claim-path attribution table above:
   Serve, override and miss stay quadratic. Baseline only, no code change.
 * [`docs/performance-fork-race-winner-index.md`](performance-fork-race-winner-index.md)
   — `fork::settle_holds` indexes the source terminals once per batch. The
-  race-loser hold and scope-cancel paths are cubic in K. The sibling scan is
-  84.77% of a hold decision at K=400.
+  race-loser hold and scope-cancel paths go from cubic to quadratic in K.
+  Hold at K=400: -82.3% instructions. At K=800: -90.6%.
 * [`docs/performance-fork-validate.md`](performance-fork-validate.md)
   — the pure checks of one fork request, `reset::resolve_reset_point` then
   `fork::validate_fork` (issue #2000). The cost is linear in the history:

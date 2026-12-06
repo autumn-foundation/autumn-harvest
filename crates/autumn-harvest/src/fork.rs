@@ -1800,12 +1800,16 @@ pub fn settle_holds(
         .filter(|(_, resolution)| matches!(resolution, ForkResolution::Serve(_)))
         .map(|(id, _)| *id)
         .collect::<HashSet<_>>();
+    // Only a held loser reads the index, so a batch with no hold never builds it.
+    let mut terminals = None;
     batch
         .into_iter()
         .map(|(id, resolution)| {
-            if !matches!(resolution, ForkResolution::Hold)
-                || held_for_its_winner(fork_events, source_events, id, &served)
-            {
+            if !matches!(resolution, ForkResolution::Hold) {
+                return (id, resolution);
+            }
+            let terminals = terminals.get_or_insert_with(|| SourceTerminals::of(source_events));
+            if held_for_its_winner(fork_events, source_events, terminals, id, &served) {
                 return (id, resolution);
             }
             let settled = scheduled_occurrence(fork_events, |own| own == id)
@@ -1829,6 +1833,7 @@ pub fn settle_holds(
 fn held_for_its_winner(
     fork_events: &[WorkflowEvent],
     source_events: &[WorkflowEvent],
+    terminals: &SourceTerminals,
     id: ActivityExecId,
     served: &HashSet<ActivityExecId>,
 ) -> bool {
@@ -1853,7 +1858,7 @@ fn held_for_its_winner(
     if !same_decision {
         return false;
     }
-    let Some(winner) = source_race_winner(source_events, source_index) else {
+    let Some(winner) = source_race_winner(source_events, terminals, source_index) else {
         return false;
     };
     let fork_winner = fork_batch.start + (winner - source_batch.start);
@@ -1951,21 +1956,23 @@ fn decision_siblings(events: &[WorkflowEvent], index: usize) -> std::ops::Range<
 /// comes before the loser terminal. A sibling of an enclosing join can also
 /// resolve in that window. With more than one such sibling, the winner is not
 /// provable, and the result is `None`.
-fn source_race_winner(source_events: &[WorkflowEvent], index: usize) -> Option<usize> {
+fn source_race_winner(
+    source_events: &[WorkflowEvent],
+    terminals: &SourceTerminals,
+    index: usize,
+) -> Option<usize> {
     let WorkflowEvent::ActivityScheduled {
         activity_id: loser, ..
     } = source_events.get(index)?
     else {
         return None;
     };
-    let cancelled = source_events
-        .iter()
-        .position(|event| terminal_activity_id(event) == Some(*loser))?;
+    let cancelled = terminals.first(*loser)?;
     let resolved_before = |sibling: usize| {
         match &source_events[sibling] {
-        WorkflowEvent::ActivityScheduled { activity_id, .. } => source_events[..cancelled]
-            .iter()
-            .any(|event| terminal_activity_id(event) == Some(*activity_id) && !is_race_loser(event)),
+        WorkflowEvent::ActivityScheduled { activity_id, .. } => terminals
+            .first_outcome(*activity_id)
+            .is_some_and(|outcome| outcome < cancelled),
         // A cancelled timer lost, so only a fired timer can win.
         WorkflowEvent::TimerStarted { timer_id, .. } => source_events[sibling + 1..cancelled]
             .iter()
@@ -1977,6 +1984,43 @@ fn source_race_winner(source_events: &[WorkflowEvent], index: usize) -> Option<u
         .filter(|sibling| *sibling != index && resolved_before(*sibling));
     let winner = winners.next()?;
     winners.next().is_none().then_some(winner)
+}
+
+/// The terminal positions of each source activity, found in one pass.
+///
+/// [`source_race_winner`] asks two questions per sibling of each held loser.
+/// A scan of the source per question makes a batch of K losers cost O(K³).
+/// This index answers each question with one lookup, so the batch is O(K²).
+struct SourceTerminals {
+    /// The index of the first terminal of each activity, and the index of its
+    /// first terminal that is not a race loser.
+    by_activity: HashMap<ActivityExecId, (usize, Option<usize>)>,
+}
+
+impl SourceTerminals {
+    fn of(source_events: &[WorkflowEvent]) -> Self {
+        let mut by_activity = HashMap::<ActivityExecId, (usize, Option<usize>)>::new();
+        for (index, event) in source_events.iter().enumerate() {
+            let Some(id) = terminal_activity_id(event) else {
+                continue;
+            };
+            let (_, outcome) = by_activity.entry(id).or_insert((index, None));
+            if outcome.is_none() && !is_race_loser(event) {
+                *outcome = Some(index);
+            }
+        }
+        Self { by_activity }
+    }
+
+    /// The index of the first terminal of `id`, of any kind.
+    fn first(&self, id: ActivityExecId) -> Option<usize> {
+        self.by_activity.get(&id).map(|(first, _)| *first)
+    }
+
+    /// The index of the first terminal of `id` that is not a race loser.
+    fn first_outcome(&self, id: ActivityExecId) -> Option<usize> {
+        self.by_activity.get(&id).and_then(|(_, outcome)| *outcome)
+    }
 }
 
 /// The task error of a race loser that a recorded fork holds.
@@ -2909,6 +2953,139 @@ mod tests {
         ];
         let settled = settle(&[z], &fork);
         assert!(is_unavailable(&settled[0].1), "{:?}", settled[0].1);
+    }
+
+    /// The scan that [`SourceTerminals`] replaced. It reads the source once per
+    /// sibling question, and it is the reference for the index.
+    fn race_winner_by_scan(source_events: &[WorkflowEvent], index: usize) -> Option<usize> {
+        let WorkflowEvent::ActivityScheduled {
+            activity_id: loser, ..
+        } = source_events.get(index)?
+        else {
+            return None;
+        };
+        let cancelled = source_events
+            .iter()
+            .position(|event| terminal_activity_id(event) == Some(*loser))?;
+        let resolved_before = |sibling: usize| {
+            match &source_events[sibling] {
+            WorkflowEvent::ActivityScheduled { activity_id, .. } => {
+                source_events[..cancelled].iter().any(|event| {
+                    terminal_activity_id(event) == Some(*activity_id) && !is_race_loser(event)
+                })
+            }
+            WorkflowEvent::TimerStarted { timer_id, .. } => source_events[sibling + 1..cancelled]
+                .iter()
+                .any(|event| matches!(event, WorkflowEvent::TimerFired { timer_id: fired } if fired == timer_id)),
+            _ => false,
+        }
+        };
+        let mut winners = decision_siblings(source_events, index)
+            .filter(|sibling| *sibling != index && resolved_before(*sibling));
+        let winner = winners.next()?;
+        winners.next().is_none().then_some(winner)
+    }
+
+    /// Every order of every terminal mix of a three-branch race and a timer.
+    fn race_histories() -> Vec<Vec<WorkflowEvent>> {
+        let ids = [
+            ActivityExecId::new(),
+            ActivityExecId::new(),
+            ActivityExecId::new(),
+        ];
+        let timer = crate::types::TimerId::new("t-race");
+        let lost = |id| WorkflowEvent::ActivityFailed {
+            activity_id: id,
+            error: RACE_LOSER_ERROR.to_string(),
+            attempt: 1,
+            error_type: "Error".to_string(),
+            non_retryable: true,
+            details: None,
+        };
+        let won = |id| WorkflowEvent::ActivityCompleted {
+            activity_id: id,
+            output: json!("won"),
+        };
+        // Each activity has no terminal, a completion, a loser terminal, or a
+        // loser terminal and then a completion.
+        let activity_terminals = |id, kind: usize| match kind {
+            0 => vec![],
+            1 => vec![won(id)],
+            2 => vec![lost(id)],
+            _ => vec![lost(id), won(id)],
+        };
+        let timer_terminals = [
+            vec![],
+            vec![WorkflowEvent::TimerFired {
+                timer_id: timer.clone(),
+            }],
+            vec![WorkflowEvent::TimerCancelled {
+                timer_id: timer.clone(),
+            }],
+        ];
+        let mut histories = Vec::new();
+        for kinds in 0..64_usize {
+            for timer_kind in &timer_terminals {
+                let mut tail = timer_kind.clone();
+                for (slot, id) in ids.iter().enumerate() {
+                    tail.extend(activity_terminals(*id, (kinds >> (slot * 2)) & 3));
+                }
+                for order in permutations(tail.len()) {
+                    let mut events = vec![
+                        started(json!({})),
+                        scheduled(ids[0], "a", json!({})),
+                        scheduled(ids[1], "b", json!({})),
+                        scheduled(ids[2], "c", json!({})),
+                        WorkflowEvent::TimerStarted {
+                            timer_id: timer.clone(),
+                            duration_secs: 5,
+                        },
+                    ];
+                    events.extend(order.iter().map(|at| tail[*at].clone()));
+                    histories.push(events);
+                }
+            }
+        }
+        histories
+    }
+
+    /// Every order of `0..n`, by Heap's algorithm.
+    fn permutations(n: usize) -> Vec<Vec<usize>> {
+        fn heap(k: usize, items: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+            if k <= 1 {
+                out.push(items.clone());
+                return;
+            }
+            for i in 0..k {
+                heap(k - 1, items, out);
+                let swap = if k.is_multiple_of(2) { i } else { 0 };
+                items.swap(swap, k - 1);
+            }
+        }
+        let mut out = Vec::new();
+        heap(n, &mut (0..n).collect(), &mut out);
+        out
+    }
+
+    #[test]
+    fn the_terminal_index_finds_the_winner_that_the_scan_finds() {
+        let histories = race_histories();
+        let mut provable = 0_usize;
+        for source in &histories {
+            let terminals = SourceTerminals::of(source);
+            for index in 0..source.len() {
+                let expected = race_winner_by_scan(source, index);
+                assert_eq!(
+                    source_race_winner(source, &terminals, index),
+                    expected,
+                    "loser at {index} of {source:#?}"
+                );
+                provable += usize::from(expected.is_some());
+            }
+        }
+        // The histories reach both answers, so the check is not vacuous.
+        assert!(provable > 0, "no history has a provable winner");
+        assert_eq!(histories.len(), 25_443);
     }
 
     #[test]

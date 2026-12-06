@@ -74,3 +74,66 @@ The `serve` shape at K=1000 is the control. Its total is 119,640,107. Its
 
 dhat: 1,919,766 bytes in 15,228 blocks. Peak 1,604,919 bytes in 12,812
 blocks.
+
+## The change
+
+`settle_holds` now builds a `SourceTerminals` index on its first held loser.
+One pass over the source records, for each activity, the index of its first
+terminal and of its first terminal that is not a race loser.
+`source_race_winner` reads both from the index. The old scan asked "does a
+non-loser terminal of this sibling come before the cancel?" The index answers
+the same question with one comparison. A batch with no held loser never
+builds the index, so `serve`, `override` and `miss` pay nothing.
+
+The timer branch keeps its scan. A race has one timer at most in the
+measured shapes, so it is not a cubic term there.
+
+`the_terminal_index_finds_the_winner_that_the_scan_finds` keeps the old scan
+as a reference. It checks every loser index of every terminal order of a
+three-branch race with a timer, 25,443 histories. Each activity has no
+terminal, a completion, a loser terminal, or a loser terminal and then a
+completion.
+
+## After
+
+Same harness, same host, same session.
+
+| Shape | K | Total Ir before | Total Ir after | Delta | `settle_holds` before | `settle_holds` after | Delta |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `hold` | 100 | 32,825,088 | 16,890,999 | -48.5% | 29,279,614 | 13,345,962 | -54.4% |
+| `hold` | 200 | 195,616,859 | 61,713,749 | -68.5% | 187,292,974 | 53,390,289 | -71.5% |
+| `hold` | 400 | 1,331,229,569 | 235,400,337 | -82.3% | 1,309,079,942 | 213,251,100 | -83.7% |
+| `hold` | 800 | 9,779,136,088 | 915,729,320 | -90.6% | 9,708,323,534 | 844,916,708 | -91.3% |
+| `scope` | 100 | 33,356,592 | 17,355,998 | -48.0% | 29,781,248 | 13,780,951 | -53.7% |
+| `scope` | 200 | 197,114,638 | 63,002,068 | -68.0% | 188,732,550 | 54,620,424 | -71.1% |
+| `scope` | 400 | 1,337,120,891 | 240,371,889 | -82.0% | 1,314,483,091 | 217,734,584 | -83.4% |
+| `scope` | 800 | 9,805,389,172 | 937,989,981 | -90.4% | 9,734,299,231 | 866,899,765 | -91.1% |
+| `serve` | 1000 | 119,640,107 | 119,642,628 | +0.002% | 767,763 | 770,240 | +0.3% |
+
+After the change, each doubling of K multiplies `settle_holds` by 4.0, 3.99
+and 3.96. The path is quadratic. The `serve` control moves within the
+`RandomState` noise of its `HashSet`, which the earlier page puts at about
+1,000 instructions. The index is also a `HashMap` with `RandomState`. A second
+`hold` run at K=400 gave 235,465,285, 0.03% from the first.
+
+dhat, `hold` at K=400:
+
+| | Before | After |
+|---|---:|---:|
+| Total bytes | 1,919,766 | 1,961,714 |
+| Total blocks | 15,228 | 15,236 |
+| Peak bytes | 1,604,919 | 1,636,439 |
+
+The index costs 41,948 bytes in 8 blocks for 400 activities. It lives for
+one `settle_holds` call.
+
+## What remains
+
+At K=400 after the change, `held_for_its_winner` is 90.47% of the run.
+`Value::eq` from `same_command` is 156,761,727 `Ir`, 66.59%. For each loser,
+`held_for_its_winner` compares every command of the decision again. That is
+the second idea of the
+[resolve-shapes table](performance-fork-resolve-shapes.md#ideas-not-implemented):
+compare the source and fork decisions once per decision. It is now the
+largest term, and it is quadratic. `source_race_winner` is 15.78%, mostly
+the sibling walk, which is O(K) per loser.
