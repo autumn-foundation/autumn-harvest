@@ -30,7 +30,8 @@
 //! no-op default, a dropped metric would look like an idle consumer. It also
 //! aggregates `harvest.api.rate_limited` from the plugin's API rate limiter
 //! (issue #1827). It also aggregates `harvest.build.ramp_aborted` from the
-//! build ramp guard (issue #1814).
+//! build ramp guard (issue #1814), and `harvest.tls.key_exchange` from the
+//! dispatch sampler (issue #2920).
 //!
 //! Every other `MetricsRecorder` method keeps the trait's no-op default. This
 //! endpoint does **not** back the full starter alert pack in `docs/alerts/`.
@@ -47,11 +48,12 @@ use std::sync::{Arc, RwLock};
 
 use autumn_harvest::telemetry::{
     ActivityStatus, BUILD_ID_LABEL_NONE, ClaimKind, ConnectorOutcome, DB_OP_TAKE, DbOp,
-    METRIC_LABEL_ACTIVITY, METRIC_LABEL_BUILD_ID, METRIC_LABEL_CLIENT_KIND, METRIC_LABEL_DIMENSION,
-    METRIC_LABEL_KIND, METRIC_LABEL_NAME, METRIC_LABEL_OP, METRIC_LABEL_OUTCOME,
-    METRIC_LABEL_PHASE, METRIC_LABEL_QUEUE, METRIC_LABEL_REASON, METRIC_LABEL_ROUTE_CLASS,
-    METRIC_LABEL_SHARD, METRIC_LABEL_SLOT_TYPE, METRIC_LABEL_SOURCE, METRIC_LABEL_STATUS,
-    METRIC_LABEL_WORKFLOW, MetricsRecorder, PersistPhase, PoisonReason, SlotType, WorkflowStatus,
+    METRIC_LABEL_ACTIVITY, METRIC_LABEL_BUILD_ID, METRIC_LABEL_CLASS, METRIC_LABEL_CLIENT_KIND,
+    METRIC_LABEL_DIMENSION, METRIC_LABEL_KIND, METRIC_LABEL_NAME, METRIC_LABEL_OP,
+    METRIC_LABEL_OUTCOME, METRIC_LABEL_PHASE, METRIC_LABEL_QUEUE, METRIC_LABEL_REASON,
+    METRIC_LABEL_ROUTE_CLASS, METRIC_LABEL_SHARD, METRIC_LABEL_SLOT_TYPE, METRIC_LABEL_SOURCE,
+    METRIC_LABEL_STATUS, METRIC_LABEL_WORKFLOW, MetricsRecorder, PersistPhase, PoisonReason,
+    SlotType, WorkflowStatus,
 };
 use autumn_harvest::worker_outlier::OutlierDimension;
 use autumn_web::actuator::{MetricFamily, MetricKind, MetricSample, MetricsSource};
@@ -73,6 +75,16 @@ impl Counter {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *map.entry(labels).or_insert(0) += delta;
+    }
+
+    /// Store a running total that the caller keeps, such as a
+    /// `pq_tls::kx_stats` reading.
+    fn set_total(&self, labels: LabelValues, total: u64) {
+        let mut map = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.insert(labels, total);
     }
 
     fn snapshot(&self) -> Vec<(LabelValues, u64)> {
@@ -193,6 +205,8 @@ struct Inner {
     // discards both of them.
     notify_send_failures: Gauge,
     notify_queue_usage: Gauge,
+    // Issue #2920: the sampler sets the TLS key exchange totals here.
+    tls_key_exchange: Counter,
     // Issue #1815: the DB-pool sampler runs under the same is_enabled() gate,
     // so its gauges render here too. The poller, outlier and duration
     // readings back the shipped saturation panels.
@@ -450,6 +464,18 @@ impl MetricsRecorder for HarvestMetricsRecorder {
     #[allow(clippy::cast_precision_loss)]
     fn record_notify_send_failures(&self, total: u64) {
         self.0.notify_send_failures.set(Vec::new(), total as f64);
+    }
+
+    fn record_tls_key_exchanges(&self, post_quantum: u64, classical: u64, refused: u64) {
+        for (class, total) in [
+            ("post_quantum", post_quantum),
+            ("classical", classical),
+            ("refused", refused),
+        ] {
+            self.0
+                .tls_key_exchange
+                .set_total(vec![class.to_owned()], total);
+        }
     }
 
     fn record_notify_queue_usage(&self, ratio: f64) {
@@ -1042,6 +1068,17 @@ fn push_api_rate_limit_metrics(families: &mut Vec<MetricFamily>, inner: &Inner) 
     );
 }
 
+/// The TLS key exchange family (issue #2920).
+fn push_tls_metrics(families: &mut Vec<MetricFamily>, inner: &Inner) {
+    push_counter(
+        families,
+        "harvest_tls_key_exchange_total",
+        "Total number of TLS key exchanges of this process, per class",
+        &[METRIC_LABEL_CLASS],
+        inner.tls_key_exchange.snapshot(),
+    );
+}
+
 /// The ramp guard abort family (issue #1814).
 fn push_build_ramp_metrics(families: &mut Vec<MetricFamily>, inner: &Inner) {
     push_counter(
@@ -1062,6 +1099,7 @@ impl MetricsSource for HarvestMetricsRecorder {
         push_connector_metrics(&mut families, &self.0);
         push_api_rate_limit_metrics(&mut families, &self.0);
         push_build_ramp_metrics(&mut families, &self.0);
+        push_tls_metrics(&mut families, &self.0);
         families
     }
 }
@@ -1441,6 +1479,22 @@ mod tests {
             sample_value(f, &[("kind", "workflow"), ("name", "foo")]),
             0.0
         );
+    }
+
+    #[test]
+    fn tls_key_exchanges_render_as_one_counter_per_class() {
+        // Issue #2920: each sample carries the running totals, so a later
+        // sample replaces the earlier one.
+        let recorder = HarvestMetricsRecorder::new();
+        recorder.record_tls_key_exchanges(1, 1, 0);
+        recorder.record_tls_key_exchanges(4, 2, 1);
+
+        let families = recorder.collect();
+        let f = family(&families, "harvest_tls_key_exchange_total");
+        assert_eq!(f.kind, MetricKind::Counter);
+        assert_eq!(sample_value(f, &[("class", "post_quantum")]), 4.0);
+        assert_eq!(sample_value(f, &[("class", "classical")]), 2.0);
+        assert_eq!(sample_value(f, &[("class", "refused")]), 1.0);
     }
 
     #[test]

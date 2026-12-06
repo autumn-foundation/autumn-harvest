@@ -173,6 +173,35 @@ async fn refresh_run_defaults(
     }
 }
 
+/// Read the stored TLS key exchange policy once per
+/// [`REFRESH_TTL`](autumn_harvest::pq_tls::store::REFRESH_TTL) (issue #2920).
+///
+/// A stored policy beats the config. A failed read keeps the policy that the
+/// process has, so a database outage never turns `require-pq` off.
+#[derive(Default)]
+struct TlsPolicyRefresh {
+    last: Option<std::time::Instant>,
+}
+
+impl TlsPolicyRefresh {
+    async fn tick(&mut self, conn: &mut diesel_async::AsyncPgConnection) {
+        use autumn_harvest::pq_tls::store;
+        if self
+            .last
+            .is_some_and(|last| last.elapsed() < store::REFRESH_TTL)
+        {
+            return;
+        }
+        self.last = Some(std::time::Instant::now());
+        if let Err(error) = store::refresh(conn).await {
+            tracing::warn!(
+                error = %error,
+                "TLS key exchange policy refresh failed; keeping the last policy"
+            );
+        }
+    }
+}
+
 /// The background loops that keep the gate cache current (issue #377).
 ///
 /// The load-shed sampler (issue #1794) shares the shutdown token.
@@ -220,6 +249,7 @@ pub fn spawn_gate_refresh(
     let cache = api_state.gate_cache();
     let api_state = api_state.clone();
     let handle = tokio::spawn(async move {
+        let mut tls_policy = TlsPolicyRefresh::default();
         loop {
             tokio::select! {
                 () = cancel.cancelled() => return,
@@ -228,6 +258,7 @@ pub fn spawn_gate_refresh(
             match acquire_conn(&pool).await {
                 Ok(mut conn) => {
                     refresh_run_defaults(&api_state, &mut conn).await;
+                    tls_policy.tick(&mut conn).await;
                     match autumn_harvest::admission_gate::db::load_active_gates(&mut conn).await {
                         Ok(gates) => {
                             let count = i64::try_from(gates.len()).unwrap_or(0);

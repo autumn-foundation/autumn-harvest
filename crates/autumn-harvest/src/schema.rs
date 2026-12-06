@@ -1540,6 +1540,16 @@ diesel::joinable!(harvest_stream_chunks -> harvest_workflow_executions (workflow
 diesel::joinable!(harvest_workflow_logs -> harvest_workflow_executions (workflow_exec_id));
 diesel::joinable!(harvest_llm_ledger -> harvest_workflow_executions (workflow_exec_id));
 
+diesel::table! {
+    harvest_tls_policy (singleton) {
+        singleton -> Bool,
+        key_exchange -> Nullable<Text>,
+        revision -> Int8,
+        updated_by -> Text,
+        updated_at -> Timestamptz,
+    }
+}
+
 diesel::allow_tables_to_appear_in_same_query!(
     harvest_workflow_executions,
     harvest_events,
@@ -1554,6 +1564,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     harvest_audit_log,
     harvest_audit_export_cursor,
     harvest_audit_purge_watermark,
+    harvest_tls_policy,
     harvest_api_tokens,
     harvest_build_policies,
     harvest_build_compat,

@@ -227,7 +227,7 @@ impl HarvestEmbedding {
         config.tls = operator.tls;
         // Set the TLS key exchange policy before the first TLS connection
         // of the start (issue #2866).
-        autumn_harvest::pq_tls::set_policy(config.tls.key_exchange);
+        autumn_harvest::pq_tls::set_config_policy(config.tls.key_exchange);
         if config.outbox.enabled {
             tracing::warn!(
                 "HarvestEmbedding does not run the workflow-start outbox relay. The relay needs \

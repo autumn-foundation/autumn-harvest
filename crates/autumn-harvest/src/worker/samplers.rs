@@ -645,6 +645,9 @@ pub(super) fn spawn_queue_pause_sampler(
 /// emits `harvest.notify.queue_usage` once a notify sender has read the queue
 /// usage. Both readings are in-process and query no database.
 ///
+/// Under the `pq-tls` feature, it also samples the TLS key exchange totals
+/// of the process (issue #2920).
+///
 /// `pub`, not worker-private: the dispatch background publisher installs
 /// unconditionally at startup (issue #1312), including in an API-only
 /// process with `worker_enabled = false`. Such a process still needs this
@@ -672,6 +675,15 @@ pub fn spawn_dispatch_metrics_sampler(
             telemetry
                 .metrics
                 .record_dispatch_dropped_hints(crate::dispatch::dropped_hints());
+            #[cfg(feature = "pq-tls")]
+            {
+                let kx = crate::pq_tls::kx_stats();
+                telemetry.metrics.record_tls_key_exchanges(
+                    kx.post_quantum,
+                    kx.classical,
+                    kx.refused,
+                );
+            }
             #[cfg(feature = "db")]
             {
                 telemetry
@@ -1524,4 +1536,59 @@ pub(super) fn spawn_pause_auto_resumer(
         // registered and correctly ages into `Wedged`.
         crate::scanner_health::deregister_scanner(owner);
     })
+}
+
+#[cfg(all(test, feature = "pq-tls"))]
+mod tls_sampler_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+
+    use crate::telemetry::{MetricsRecorder, TelemetryConfig};
+
+    /// Keeps each TLS sample of the sampler.
+    #[derive(Default)]
+    struct TlsSamples(Mutex<Vec<(u64, u64, u64)>>);
+
+    impl MetricsRecorder for TlsSamples {
+        fn record_tls_key_exchanges(&self, post_quantum: u64, classical: u64, refused: u64) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((post_quantum, classical, refused));
+        }
+    }
+
+    /// Issue #2920: the dispatch sampler exports the `kx_stats` totals.
+    #[tokio::test]
+    async fn the_dispatch_sampler_exports_the_tls_key_exchange_totals() {
+        let samples = Arc::new(TlsSamples::default());
+        let telemetry = Arc::new(
+            TelemetryConfig::builder()
+                .metrics(Arc::clone(&samples) as Arc<dyn MetricsRecorder>)
+                .build(),
+        );
+        let cancel = CancellationToken::new();
+        let handle = super::spawn_dispatch_metrics_sampler(
+            cancel.clone(),
+            telemetry,
+            Duration::from_millis(5),
+        );
+        for _ in 0..200 {
+            if !samples.0.lock().expect("samples").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cancel.cancel();
+        handle.await.expect("the sampler ends");
+        let stats = crate::pq_tls::kx_stats();
+        let first = samples.0.lock().expect("samples").first().copied();
+        let (post_quantum, classical, refused) = first.expect("one TLS sample");
+        // Another test of this binary may add an exchange between the two reads.
+        assert!(post_quantum <= stats.post_quantum);
+        assert!(classical <= stats.classical);
+        assert!(refused <= stats.refused);
+    }
 }

@@ -151,6 +151,8 @@ const DASHBOARD_PROMETHEUS_SERIES: &[&str] = &[
     "harvest_build_ramp_aborted_total",
     // API rate limiting (issue #1827).
     "harvest_api_rate_limited_total",
+    // TLS key exchange classes (issue #2920).
+    "harvest_tls_key_exchange_total",
     "harvest_codec_reencrypted_total",
     "harvest_rate_limit_throttled_total",
     "harvest_webhook_received_total",
@@ -488,6 +490,7 @@ const SERIES_LABELS: &[(&str, &[&str])] = &[
     ("harvest_load_shed_rejected", &["queue"]),
     ("harvest_build_ramp_aborted", &["queue", "reason"]),
     ("harvest_api_rate_limited", &["route_class", "client_kind"]),
+    ("harvest_tls_key_exchange", &["class"]),
     ("harvest_codec_reencrypted", &["shard"]),
     (
         "harvest_payload_bytes",

@@ -52,7 +52,10 @@ use rustls::{ConnectionTrafficSecrets, Error, NamedGroup, ProtocolVersion};
 use super::POST_QUANTUM_GROUPS;
 
 /// What a TLS client does when a server offers no post-quantum group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+///
+/// It serializes as its config value, such as `"require-pq"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum KxPolicy {
     /// Offer the hybrid group first, and accept a classical group. The
@@ -115,7 +118,7 @@ impl FromStr for KxPolicy {
 }
 
 /// The key exchange counters of a process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
 pub struct KxStats {
     /// Completed exchanges over a post-quantum or hybrid group.
     pub post_quantum: u64,

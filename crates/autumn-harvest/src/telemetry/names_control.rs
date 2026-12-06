@@ -163,6 +163,17 @@ pub const METRIC_CODEC_REENCRYPTED: &str = "harvest.codec.reencrypted";
 /// `execution.id` is never a metric label.
 pub const METRIC_ADMISSION_BYPASSED: &str = "harvest.admission.bypassed";
 
+/// Counter: the TLS key exchanges of this process, per class (issue #2920).
+///
+/// Label:
+///   - `"class"` (= [`METRIC_LABEL_CLASS`](super::METRIC_LABEL_CLASS)) — `post_quantum`,
+///     `classical` or `refused`.
+///
+/// A periodic sampler sets the running totals of `pq_tls::kx_stats`.
+/// A `classical` rate above zero shows a process that still falls back to a
+/// classical key exchange. A `refused` rate shows the `require-pq` policy at work.
+pub const METRIC_TLS_KEY_EXCHANGE: &str = "harvest.tls.key_exchange";
+
 /// Gauge: 1 while a queue sheds new starts, 0 otherwise (issue #1794).
 ///
 /// Label:
