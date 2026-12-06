@@ -22,7 +22,7 @@ pub const MAX_MODEL_ID_BYTES: usize = 200;
 /// The characters a model id can hold, besides ASCII letters and digits.
 ///
 /// A model id is a token, such as `claude-sonnet-5-5`,
-/// `models/gemini-2.0:latest` or the OpenRouter alias
+/// `models/gemini-2.0:latest` or the `OpenRouter` alias
 /// `~google/gemini-neon-latest`. No space or control character can appear,
 /// so a prompt or a sentence does not fit. The `-` stays last, so the set
 /// reads as a literal bracket expression in SQL.

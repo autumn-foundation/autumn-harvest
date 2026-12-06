@@ -570,7 +570,7 @@ use crate::error::SqliteResult;
 ///   the base [`SCHEMA`] adds it.
 /// - **issue #2275** — the `harvest_llm_ledger` table and its index. Both are
 ///   new, so the base [`SCHEMA`] adds them to an older file.
-/// - **the OpenRouter alias** — the model check of `harvest_llm_ledger` now
+/// - **the `OpenRouter` alias** — the model check of `harvest_llm_ledger` now
 ///   accepts `~`. `CREATE TABLE IF NOT EXISTS` keeps the old check of an
 ///   older file, so this step rebuilds that table. The rows and the index
 ///   come over unchanged.
@@ -682,7 +682,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
 }
 
 /// The model check that [`SCHEMA`] holds today. A ledger table without it
-/// predates the `~` of an OpenRouter alias.
+/// predates the `~` of an `OpenRouter` alias.
 const LEDGER_MODEL_CHECK: &str = "'*[^A-Za-z0-9._:/@+~-]*'";
 
 /// Rebuild an older `harvest_llm_ledger` whose model check refuses `~`.
@@ -905,7 +905,7 @@ mod tests {
             delivered INTEGER NOT NULL DEFAULT 0, received_at INTEGER NOT NULL DEFAULT 0)";
 
     /// The ledger table as `SCHEMA` created it before the `~` of an
-    /// OpenRouter alias.
+    /// `OpenRouter` alias.
     const NARROW_LEDGER_DDL: &str = "\
         CREATE TABLE harvest_llm_ledger (
             exec_id TEXT NOT NULL, event_seq INTEGER NOT NULL,
@@ -921,6 +921,9 @@ mod tests {
         );
         CREATE INDEX idx_harvest_llm_ledger_recorded_at
             ON harvest_llm_ledger (recorded_at);";
+
+    /// A ledger row: seq, model, tokens in and out, cost, latency, time.
+    type LedgerRow = (i64, String, i64, i64, Option<i64>, i64, i64);
 
     fn insert_ledger_row(conn: &Connection, seq: i64, model: &str) -> rusqlite::Result<usize> {
         conn.execute(
@@ -953,7 +956,7 @@ mod tests {
             insert_ledger_row(&conn, 3, "a b").is_err(),
             "a space stays out"
         );
-        let rows: Vec<(i64, String, i64, i64, Option<i64>, i64, i64)> = conn
+        let rows: Vec<LedgerRow> = conn
             .prepare(
                 "SELECT event_seq, model, input_tokens, output_tokens, cost_usd_micros, \
                  latency_ms, recorded_at FROM harvest_llm_ledger ORDER BY event_seq",
