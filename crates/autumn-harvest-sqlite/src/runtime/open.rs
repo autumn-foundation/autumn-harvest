@@ -60,6 +60,33 @@ impl SqliteRuntime {
         Self::from_connection(conn, writer_lock, Checkpointer::External)
     }
 
+    /// Calls `observe` after each statement that the connection of this
+    /// runtime finishes, so an embedder can profile the engine's SQL. A
+    /// second call replaces the observer. See
+    /// [`statement_trace`](crate::statement_trace).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when
+    /// `SQLite` refuses the trace callback.
+    pub fn observe_statements<F>(&mut self, observe: F) -> SqliteResult<()>
+    where
+        F: FnMut(&crate::StatementTrace<'_>) + Send + 'static,
+    {
+        crate::statement_trace::observe(&mut self.conn, observe)
+    }
+
+    /// Removes the observer of
+    /// [`observe_statements`](Self::observe_statements).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when
+    /// `SQLite` refuses the change.
+    pub fn stop_observing_statements(&mut self) -> SqliteResult<()> {
+        crate::statement_trace::stop(&mut self.conn)
+    }
+
     /// Record that a fleet host opens this file under `epoch`. It never
     /// lowers the recorded epoch. See [`fleet_epoch`](crate::fleet_epoch).
     ///

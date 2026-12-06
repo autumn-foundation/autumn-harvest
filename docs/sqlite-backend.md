@@ -1292,6 +1292,25 @@ file costs speed, not correctness.
 [`performance-sqlite-hot-path.md`](performance-sqlite-hot-path.md) has the
 measured costs.
 
+### Profile the SQL of the runtime
+
+The connection of a runtime is private. An embedder that profiles its own SQL
+reads the engine's statements through an observer:
+
+```rust,ignore
+rt.observe_statements(|trace| {
+    // trace.sql has placeholders and never a bound value.
+    record(trace.sql, trace.took, trace.runs, trace.fullscan_steps);
+})?;
+```
+
+`SqliteReader::observe_statements` does the same for a reader. The observer
+runs inside the statement's call into `SQLite`, so it must not block.
+`runs` counts the runs of the prepared statement. A cached statement counts
+up, and a statement that compiles again on each call always reports 1. The
+test `the_drive_prepares_each_statement_once` uses that count to keep each
+query of a drive, a timer, a signal and a listing in the statement cache.
+
 ### The contract is enforced (issue #1834)
 
 `SqliteRuntime::open` takes an exclusive OS lock on a sidecar file,

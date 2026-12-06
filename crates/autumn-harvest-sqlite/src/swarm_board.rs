@@ -407,7 +407,7 @@ impl SqliteSwarmBoard {
     /// Returns [`SqliteError::Sqlite`] when the statement fails.
     pub fn items(&self, swarm: &str, query: &ItemQuery<'_>) -> SqliteResult<Vec<ItemRow>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {ITEM_COLUMNS} FROM harvest_swarm_items
                  WHERE swarm = ?1
                    AND (?2 IS NULL OR lane = ?2)
@@ -514,7 +514,7 @@ impl SqliteSwarmBoard {
             return Ok(Vec::new());
         };
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {POST_COLUMNS} FROM harvest_swarm_posts
                  WHERE swarm = ?1 AND (?2 IS NULL OR channel = ?2) AND seq > ?3
                  ORDER BY seq
@@ -544,7 +544,7 @@ impl SqliteSwarmBoard {
             return Ok(Vec::new());
         };
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
+            let mut stmt = conn.prepare_cached(&format!(
                 "SELECT {MERGE_COLUMNS} FROM harvest_swarm_merges
                  WHERE swarm = ?1 AND seq > ?2
                  ORDER BY seq

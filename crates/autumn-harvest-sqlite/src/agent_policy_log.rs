@@ -218,7 +218,7 @@ fn audit_in(
     policy: &str,
     limit: u32,
 ) -> SqliteResult<Vec<PolicyAuditRow>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT revision, action, actor, old_body, new_body, at_ms
          FROM harvest_agent_policy_audit
          WHERE kind = ?1 AND policy = ?2
