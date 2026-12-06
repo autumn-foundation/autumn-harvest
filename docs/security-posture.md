@@ -891,7 +891,7 @@ status. Update it when a surface or an algorithm changes.
 |---|---|---|---|
 | Outbound TLS (Postgres, Redis, HTTP, model providers, CLI) | Hybrid `X25519MLKEM768`, classical fallback | Safe when the peer supports ML-KEM | #2865, policy in #2866 and #2920 |
 | Inbound TLS (autumn-web `[server.tls]`, mTLS) | ECDHE through `ring` | Broken by a quantum adversary | #2868, needs autumn-web |
-| WASM module publisher signatures | Ed25519 | Broken by a quantum adversary | #2867 |
+| WASM module publisher signatures | Ed25519, ML-DSA-87 (FIPS 204), or both | Safe under a `ml-dsa` or `composite` requirement | #2867 |
 | OIDC and JWT verification | RS256, ES256 or EdDSA, as the identity provider chooses | Broken by a quantum adversary | No change until providers ship ML-DSA for JOSE |
 | Release signing (Sigstore keyless, GitHub attestations) | ECDSA P-256 | Broken by a quantum adversary | Owned by Sigstore |
 | Kafka (`rdkafka`, vendored librdkafka) | The groups of the linked OpenSSL | Safe with OpenSSL 3.5 or later | None |
@@ -1435,6 +1435,84 @@ and no expiry. So anyone who can write the module table can reactivate any
 version a trusted key ever signed, including an old, vulnerable one. To
 revoke a version, remove its key from the trusted set and re-sign the
 versions you keep with a new key. See [ADR 0004](adr/0004-security-extras.md).
+
+### Post-quantum publisher signatures (issue #2867)
+
+An Ed25519 signature falls to a quantum adversary. A worker can therefore
+trust ML-DSA-87 (FIPS 204) keys beside its Ed25519 keys, and require a
+post-quantum scheme. The ML-DSA code comes from `aws-lc-rs`, the audited
+backend that the post-quantum TLS also uses.
+
+| Scheme | Stored signature | Sign with |
+|---|---|---|
+| Ed25519 | 128 hex characters | `sign_wasm_module` |
+| ML-DSA-87 | `mldsa87:` then 9254 hex characters | `sign_wasm_module_ml_dsa` |
+| Composite | `ed25519+mldsa87:`, Ed25519 hex, `.`, ML-DSA hex | `sign_wasm_module_composite` |
+
+A composite signature is valid only when a trusted Ed25519 key and a trusted
+ML-DSA key both verify it. It stays safe if either algorithm breaks.
+
+`HarvestBuilder::wasm_signature_requirement` sets the schemes a worker
+accepts:
+
+| Requirement | Accepts |
+|---|---|
+| `SignatureRequirement::Any` (default) | Every scheme. Existing Ed25519 signatures keep verifying. |
+| `SignatureRequirement::MlDsa` | ML-DSA-87 and composite. An Ed25519-only module is refused. |
+| `SignatureRequirement::Composite` | Composite only. |
+
+`try_build` fails when a requirement has no trusted key of each of its
+algorithms.
+
+ML-DSA signatures sign a v2 message: the domain `harvest-wasm-module-v2`,
+then the scheme tag, the activity name and the module hash. An Ed25519
+signature signs the v1 message. So no signature can be replayed as another
+scheme, and nobody can strip one part from a composite signature.
+
+**Generate a key.** Run this offline, on the publisher host:
+
+```rust
+use autumn_harvest::wasm_signing::MlDsaSigningKey;
+
+let seed = MlDsaSigningKey::generate_seed()?; // 32 bytes. Keep it secret.
+let key = MlDsaSigningKey::from_seed(&seed)?;
+let public_key = key.public_key_bytes(); // 2592 bytes. Give it to workers.
+```
+
+The seed derives the whole key pair. Store the seed as you store the Ed25519
+signing key. Workers get only the public key, through
+`HarvestBuilder::wasm_trusted_ml_dsa_publisher_key`.
+
+**Sign a module.**
+
+```rust
+use autumn_harvest::wasm_signing::{sign_wasm_module_composite, sign_wasm_module_ml_dsa};
+
+let ml_dsa_only = sign_wasm_module_ml_dsa(&key, "checksum", &module_bytes)?;
+let composite = sign_wasm_module_composite(&ed25519_key, &key, "checksum", &module_bytes)?;
+```
+
+Attach the result with `WasmActivityRegistration::with_signature`, or pass it
+to `wasm_store::publish_signed_wasm_module`. The `signature` column is
+`TEXT`, so no migration is needed.
+
+**Rotate from Ed25519.** Change one thing at a time, so that every module
+keeps running:
+
+1. Generate an ML-DSA key. Add its public key to every worker with
+   `wasm_trusted_ml_dsa_publisher_key`. Keep the Ed25519 key and the default
+   `Any` requirement.
+2. Re-sign every module you keep, with `sign_wasm_module_composite` (or
+   `sign_wasm_module_ml_dsa`). Seed or publish each new signature under the
+   new policy. A verified signature replaces the stored one.
+3. Set `wasm_signature_requirement(SignatureRequirement::Composite)` (or
+   `MlDsa`) on every worker. From then on, a module that has only an Ed25519
+   signature does not run.
+4. Under `MlDsa`, you can then remove the Ed25519 key.
+
+A module that still has only its Ed25519 signature after step 3 fails each run
+with the non-retryable `WasmModuleInvalid` error. Its message names the
+requirement and the scheme.
 
 ---
 

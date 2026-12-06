@@ -566,6 +566,27 @@ pub enum HarvestBuilderError {
         index: usize,
     },
 
+    /// A trusted WASM publisher key is not a raw 2592-byte ML-DSA-87 public
+    /// key (issue #2867).
+    #[cfg(feature = "wasm-activities")]
+    #[error("trusted wasm publisher key {index} is not a valid ml-dsa-87 public key")]
+    WasmTrustedMlDsaKeyInvalid {
+        /// Position of the key, in the order the builder received the
+        /// ML-DSA keys.
+        index: usize,
+    },
+
+    /// The WASM signature requirement needs a trusted key of an algorithm
+    /// that has none (issue #2867).
+    #[cfg(feature = "wasm-activities")]
+    #[error(
+        "the wasm signature requirement {requirement} needs a trusted key of each of its algorithms"
+    )]
+    WasmSignatureRequirementUnmet {
+        /// The requirement set on the builder.
+        requirement: crate::wasm_signing::SignatureRequirement,
+    },
+
     /// A trusted publisher key is set, and a registered WASM module has no
     /// valid signature from it (issue #1838).
     #[cfg(feature = "wasm-activities")]

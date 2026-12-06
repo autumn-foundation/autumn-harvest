@@ -4004,6 +4004,89 @@ fn a_signed_wasm_registration_builds_and_installs_the_policy() {
 }
 
 #[cfg(feature = "wasm-activities")]
+fn wasm_ml_publisher() -> crate::wasm_signing::MlDsaSigningKey {
+    crate::wasm_signing::MlDsaSigningKey::from_seed(&[9; 32]).expect("a valid seed")
+}
+
+#[cfg(feature = "wasm-activities")]
+#[test]
+fn an_ml_dsa_signed_wasm_registration_builds_under_an_ml_dsa_requirement() {
+    use crate::wasm_signing::{SignatureRequirement, sign_wasm_module_ml_dsa};
+    use crate::wasm_store::WasmActivityRegistration;
+
+    let bytes = vec![1, 2, 3];
+    let signature =
+        sign_wasm_module_ml_dsa(&wasm_ml_publisher(), "checksum", &bytes).expect("signs");
+    let built = HarvestBuilder::new()
+        .wasm_trusted_ml_dsa_publisher_key(wasm_ml_publisher().public_key_bytes())
+        .wasm_signature_requirement(SignatureRequirement::MlDsa)
+        .wasm_activity(WasmActivityRegistration::new("checksum", bytes).with_signature(signature))
+        .try_build()
+        .expect("an ML-DSA signed module builds");
+    let policy = built
+        .wasm_store()
+        .and_then(|store| store.trust_policy())
+        .expect("the store carries the trust policy");
+    assert_eq!(policy.requirement(), SignatureRequirement::MlDsa);
+}
+
+#[cfg(feature = "wasm-activities")]
+#[test]
+fn an_ml_dsa_requirement_rejects_an_ed25519_only_registration() {
+    use crate::wasm_signing::SignatureRequirement;
+    use crate::wasm_store::WasmActivityRegistration;
+
+    let bytes = vec![1, 2, 3];
+    let signature = crate::wasm_signing::sign_wasm_module(&wasm_publisher(), "checksum", &bytes);
+    let result = HarvestBuilder::new()
+        .wasm_trusted_publisher_key(wasm_publisher().verifying_key().to_bytes())
+        .wasm_trusted_ml_dsa_publisher_key(wasm_ml_publisher().public_key_bytes())
+        .wasm_signature_requirement(SignatureRequirement::MlDsa)
+        .wasm_activity(WasmActivityRegistration::new("checksum", bytes).with_signature(signature))
+        .try_build();
+    assert!(
+        matches!(
+            result,
+            Err(HarvestBuilderError::WasmModuleSignatureRejected { ref reason, .. })
+                if reason.contains("requires ml-dsa")
+        ),
+        "got {result:?}"
+    );
+}
+
+#[cfg(feature = "wasm-activities")]
+#[test]
+fn an_invalid_ml_dsa_key_or_an_unmet_requirement_fails_the_build() {
+    use crate::wasm_signing::SignatureRequirement;
+
+    let short = wasm_ml_publisher().public_key_bytes()[1..].to_vec();
+    let result = HarvestBuilder::new()
+        .wasm_trusted_ml_dsa_publisher_key(wasm_ml_publisher().public_key_bytes())
+        .wasm_trusted_ml_dsa_publisher_key(short)
+        .try_build();
+    assert!(
+        matches!(
+            result,
+            Err(HarvestBuilderError::WasmTrustedMlDsaKeyInvalid { index: 1 })
+        ),
+        "got {result:?}"
+    );
+    let result = HarvestBuilder::new()
+        .wasm_trusted_publisher_key(wasm_publisher().verifying_key().to_bytes())
+        .wasm_signature_requirement(SignatureRequirement::Composite)
+        .try_build();
+    assert!(
+        matches!(
+            result,
+            Err(HarvestBuilderError::WasmSignatureRequirementUnmet {
+                requirement: SignatureRequirement::Composite
+            })
+        ),
+        "got {result:?}"
+    );
+}
+
+#[cfg(feature = "wasm-activities")]
 #[test]
 fn a_trusted_key_set_after_the_registration_still_applies() {
     use crate::wasm_store::WasmActivityRegistration;
