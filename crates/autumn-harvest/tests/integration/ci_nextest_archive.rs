@@ -466,3 +466,91 @@ fn pull_every_suite_image_pulls_each_emulator_on_any_shard() {
         );
     }
 }
+
+// ── A stalled archive download ──────────────────────────────────────────────
+
+/// The longest a shard may wait for one archive download, in minutes.
+///
+/// A healthy download takes one to five minutes.
+const DOWNLOAD_BUDGET: u64 = 10;
+
+/// The longest a shard job may run, in minutes.
+///
+/// The slowest shard of 60 sampled runs took 49 minutes.
+const SHARD_BUDGET: u64 = 75;
+
+/// The integer at `key` of `node`, or `None` when it is missing.
+fn minutes(node: &serde_yaml::Value, key: &str) -> Option<u64> {
+    node.get(key).and_then(serde_yaml::Value::as_u64)
+}
+
+/// On PR #2950, one shard waited 2h56m in its archive download. The other
+/// shards took one to five minutes. GitHub then applies its six-hour default.
+/// So each download attempt needs its own budget, and a second attempt must
+/// follow a stalled first one.
+#[test]
+fn a_stalled_archive_download_times_out_and_retries_once() {
+    let ci = parse_workflow(".github/workflows/ci.yml");
+    let shard = &ci["jobs"]["test-db-linux"];
+    let downloads: Vec<_> = steps(shard)
+        .into_iter()
+        .filter(|s| {
+            str_at(s, &["uses"]).starts_with("actions/download-artifact@")
+                && str_at(s, &["with", "name"]) == ARTIFACT
+        })
+        .collect();
+    assert_eq!(
+        downloads.len(),
+        2,
+        "`test-db-linux` must download the archive with one attempt and one retry"
+    );
+    for step in &downloads {
+        let budget = minutes(step, "timeout-minutes");
+        assert!(
+            budget.is_some_and(|m| m <= DOWNLOAD_BUDGET),
+            "each archive download must set `timeout-minutes` of {DOWNLOAD_BUDGET} or less"
+        );
+        assert_eq!(
+            str_at(step, &["with", "path"]),
+            "${{ runner.temp }}",
+            "both attempts must write where the extract step reads"
+        );
+    }
+    let (first, retry) = (downloads[0], downloads[1]);
+    let id = str_at(first, &["id"]);
+    assert!(
+        !id.is_empty(),
+        "the first attempt needs an `id` for the retry"
+    );
+    assert_eq!(
+        first
+            .get("continue-on-error")
+            .and_then(serde_yaml::Value::as_bool),
+        Some(true),
+        "a stalled first attempt must not fail the job"
+    );
+    assert_eq!(
+        str_at(first, &["if"]),
+        CODE_GATE,
+        "the first attempt must run on every shard of a code change"
+    );
+    assert_eq!(
+        str_at(retry, &["if"]),
+        format!("{CODE_GATE} && steps.{id}.outcome == 'failure'"),
+        "the retry must run only after the first attempt fails"
+    );
+    assert!(
+        retry.get("continue-on-error").is_none(),
+        "a failed retry must fail the job"
+    );
+}
+
+#[test]
+fn a_shard_job_has_a_timeout_below_the_github_default() {
+    let ci = parse_workflow(".github/workflows/ci.yml");
+    let budget = minutes(&ci["jobs"]["test-db-linux"], "timeout-minutes");
+    assert!(
+        budget.is_some_and(|m| m <= SHARD_BUDGET),
+        "`test-db-linux` must set `timeout-minutes` of {SHARD_BUDGET} or less"
+    );
+}

@@ -1680,6 +1680,9 @@ jobs:
   test-db-linux:
     name: Test DB (linux, shard ${{ matrix.shard }})
     needs: [lint, changes, test-db-archive]
+    # The slowest shard of 60 sampled runs took 49 minutes. Without a limit,
+    # GitHub waits six hours for a stalled step.
+    timeout-minutes: 75
     # Same draft-skip pattern as `test` (see its comment above): job-level
     # `if:` only gates draft-PR pushes, so every shard leg still spins up and
     # reports a conclusion; the step-level `needs.changes.outputs.code` guard
@@ -1875,8 +1878,20 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         with:
           tool: cargo-nextest@0.9.111
+      # A healthy download takes one to five minutes. On PR #2950, one shard
+      # waited 2h56m here and ran no test. So each attempt has its own limit,
+      # and a stalled first attempt gets one retry on the same runner.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: archive-download
         if: needs.changes.outputs.code == 'true'
+        timeout-minutes: 10
+        continue-on-error: true
+        with:
+          name: nextest-db-archive
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.changes.outputs.code == 'true' && steps.archive-download.outcome == 'failure'
+        timeout-minutes: 10
         with:
           name: nextest-db-archive
           path: ${{ runner.temp }}
