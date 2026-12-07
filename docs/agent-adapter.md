@@ -563,7 +563,9 @@ the signal endpoint as you guard the tool.
 A run can act for one end user. Set `AgentTask::principal`, or
 `AgentOp::acting_for` on the message of a durable agent. Each call sees it
 in `ToolContext::principal`. A delegated child keeps it. A heartbeat, a
-follow-up and a peer message act for nobody.
+follow-up and a peer message act for nobody. A steer joins a running op
+only when both act for the same end user. Any other steer runs as its own
+op.
 
 A tool that needs a connected account of the user returns
 `AgentError::authorization_required`. The call then waits for the user, as

@@ -924,7 +924,7 @@ pub(crate) async fn run_segment(
                 return Ok(AgentStop::Interrupted);
             }
             if let Some(book) = progress.steer.as_mut() {
-                let steers = take_steers(ctx, book)?;
+                let steers = take_steers(ctx, book, task.principal.as_ref())?;
                 progress.messages.extend(steers.iter().cloned());
                 progress.steers.extend(steers);
             }
@@ -1574,7 +1574,14 @@ fn take_interrupt(ctx: &WorkflowContext) -> Result<bool, String> {
 ///
 /// A steer whose op already ran is a no-op. A payload that does not decode
 /// is dropped: it carries no message id to keep.
-fn take_steers(ctx: &WorkflowContext, book: &mut SteerBook) -> Result<Vec<ChatMessage>, String> {
+///
+/// A steer of another end user than `principal` stays out of the segment
+/// (issue #2954). Its op then runs on its own, under its own principal.
+fn take_steers(
+    ctx: &WorkflowContext,
+    book: &mut SteerBook,
+    principal: Option<&crate::Principal>,
+) -> Result<Vec<ChatMessage>, String> {
     let mut messages = Vec::new();
     for raw in ctx
         .drain_signals_raw(STEER_SIGNAL)
@@ -1584,6 +1591,9 @@ fn take_steers(ctx: &WorkflowContext, book: &mut SteerBook) -> Result<Vec<ChatMe
             continue;
         };
         if SteerBook::take(&mut book.ran, &steer.message_id) {
+            continue;
+        }
+        if steer.principal.as_ref() != principal {
             continue;
         }
         messages.push(ChatMessage::text(ChatRole::User, steer.text));
@@ -4253,6 +4263,18 @@ mod tests {
         );
         let wire = serde_json::to_value(AgentTask::new("go")).unwrap();
         assert!(wire.get("principal").is_none(), "{wire}");
+        // A child of a history from before the field keeps its recorded
+        // input, so the default timeout is not serialized.
+        assert!(wire.get("authorization_timeout_secs").is_none(), "{wire}");
+        let peer = Peer::new("researcher", "Finds facts.");
+        let mandate = Mandate::new("planner").peers(["researcher"]);
+        let child = child_task(&task, &peer, "find it".into(), mandate, None);
+        let child = serde_json::to_value(child).unwrap();
+        assert!(child.get("authorization_timeout_secs").is_none(), "{child}");
+        assert!(child.get("principal").is_none(), "{child}");
+        let set = AgentTask::new("go").authorization_timeout(Duration::from_secs(5));
+        let set = serde_json::to_value(set).unwrap();
+        assert_eq!(set["authorization_timeout_secs"], 5);
     }
 
     #[tokio::test]

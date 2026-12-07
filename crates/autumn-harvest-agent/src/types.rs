@@ -322,8 +322,21 @@ pub struct AgentTask {
     /// How long a call that asks for an authorization waits for the user
     /// to connect the account (issue #2954). A recorded task with no field
     /// decodes with the default of one hour.
-    #[serde(default = "default_authorization_timeout_secs")]
+    ///
+    /// The default is not serialized. A child run of a history from before
+    /// the field then starts with the input that the history recorded.
+    #[serde(
+        default = "default_authorization_timeout_secs",
+        skip_serializing_if = "is_default_authorization_timeout"
+    )]
     pub authorization_timeout_secs: u64,
+}
+
+/// Whether `secs` is the default of
+/// [`AgentTask::authorization_timeout_secs`].
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) const fn is_default_authorization_timeout(secs: &u64) -> bool {
+    *secs == DEFAULT_AUTHORIZATION_TIMEOUT_SECS
 }
 
 /// The default of [`AgentTask::authorization_timeout_secs`].

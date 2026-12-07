@@ -27,7 +27,9 @@ Accepted.
    to each call. A delegated child keeps the principal of its parent. A
    durable agent takes it from `UserMessage::principal` of the op. A
    heartbeat, a follow-up and a peer message act for nobody. The model
-   never sets it.
+   never sets it. A steer joins a running op only when both act for the
+   same end user. Any other steer runs as its own op, so the text of one
+   user never runs under the credentials of another.
 2. **A tool asks with an error.** A tool returns
    `AgentError::authorization_required(AuthorizationRequest)`. The request
    names the integration, the connect page of the app and a reason. The
@@ -50,7 +52,10 @@ Accepted.
 6. **A run that nobody watches never parks.** A probe and an unattended run
    refuse the call at once. The model reads the link, so the report of the
    run can name it.
-7. **A patch gates the wait.** A history from before the gate read a call
+7. **The new fields keep old inputs.** A default timeout and a missing
+   principal are not serialized. A child run of a history from before this
+   change starts with the input that the history recorded.
+8. **A patch gates the wait.** A history from before the gate read a call
    that asks as a plain error. The patch `agent_tool_authorization` keeps
    that branch on replay.
 

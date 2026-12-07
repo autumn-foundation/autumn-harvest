@@ -267,6 +267,11 @@ pub struct Steer {
     pub text: String,
     /// The id of the message. The op with this id is then a no-op.
     pub message_id: String,
+    /// The end user of the message (issue #2954). A segment takes the steer
+    /// only when it acts for the same end user. Any other steer runs as its
+    /// own op, so its text never runs under the credentials of another user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
 }
 
 /// The payload of [`INTERRUPT_SIGNAL`].
@@ -734,7 +739,10 @@ pub struct AgentProfile {
     pub approval_timeout_secs: u64,
     /// How long a call waits for the end user to connect an account (issue
     /// #2954).
-    #[serde(default = "default_authorization_timeout")]
+    #[serde(
+        default = "default_authorization_timeout",
+        skip_serializing_if = "crate::types::is_default_authorization_timeout"
+    )]
     pub authorization_timeout_secs: u64,
     /// The activity-input cap of the workers. See
     /// [`AgentTask::max_request_bytes`].
@@ -1413,6 +1421,7 @@ impl Agent {
                 serde_json::json!(Steer {
                     text: message.text.clone(),
                     message_id: id.clone(),
+                    principal: message.principal.clone(),
                 }),
             )),
             (Urgency::Interrupt, id) => Some((
