@@ -147,9 +147,10 @@ impl AuthorizationRequest {
     ///
     /// # Errors
     ///
-    /// Returns the reason when the integration is empty or too long, or when
-    /// the connect URL is too long or is not an `http` or `https` URL. A link
-    /// of another scheme, such as `javascript:`, is never shown to a user.
+    /// Returns the reason when the integration is empty or too long. It also
+    /// fails when the connect URL is too long or is not an `http` or `https`
+    /// URL. A link of another scheme, such as `javascript:`, is never shown
+    /// to a user.
     pub fn checked(mut self) -> Result<Self, String> {
         if self.integration.is_empty() || self.integration.len() > MAX_INTEGRATION_BYTES {
             return Err(format!(
