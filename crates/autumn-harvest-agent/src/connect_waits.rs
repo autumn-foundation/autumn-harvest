@@ -1,9 +1,10 @@
 //! The open connect waits of a run, read from its history (issue #2965).
 //!
 //! The app gets one [`AuthorizationNotice`](crate::AuthorizationNotice) for
-//! each connect wait. The app can lose that notice, or it can learn from
-//! another source that an end user connected an account, such as a San Mateo
-//! connection webhook. It then reads the open waits and answers each one:
+//! each connect wait. The app can lose that notice. It can also learn from
+//! another source that an end user connected an account, such as a San
+//! Mateo connection webhook. It then reads the open waits and answers each
+//! one:
 //!
 //! - `postgres::pending_authorizations` and `sqlite::pending_authorizations`
 //!   read the open waits of one run.
