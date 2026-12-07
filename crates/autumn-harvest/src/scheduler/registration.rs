@@ -1,5 +1,6 @@
 //! Schedule registration: the reconcile pass that upserts the code-declared schedule rows.
 
+use diesel::BoolExpressionMethods;
 use diesel::ExpressionMethods;
 use diesel::OptionalExtension;
 use diesel::QueryDsl;
