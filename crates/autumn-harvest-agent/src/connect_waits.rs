@@ -105,8 +105,8 @@ impl Open {
 /// interrupt also closes a wait with no timer yet. `answered` names a signal
 /// that is queued but not read yet, which also closes its wait.
 ///
-/// A live wait whose notice was over the activity input cap has no record
-/// of its signal in the history, so this read does not show it. The search
+/// The notice of a live wait can be over the activity input cap. The
+/// history then has no record of its signal, so this read does not show it. The search
 /// attribute `agent_status` of the agent reads `waiting_authorization`
 /// during it.
 pub fn open_authorization_waits(
