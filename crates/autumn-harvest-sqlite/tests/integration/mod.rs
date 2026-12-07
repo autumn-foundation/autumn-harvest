@@ -15,6 +15,7 @@ mod cancellable_timers;
 mod composition;
 mod continue_as_new;
 mod cross_backend;
+mod dag_workflows;
 mod docs_start_contract;
 mod drive_clock_refresh;
 mod durability;

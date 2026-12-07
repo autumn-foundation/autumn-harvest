@@ -8,6 +8,7 @@ mod cancel_seal;
 mod checks;
 mod commands;
 mod cycle;
+mod dags;
 mod drive;
 mod external;
 mod features;
@@ -43,12 +44,12 @@ pub use spec::{
 };
 pub use support::duration_to_millis_saturating;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use autumn_harvest::context::{SharedState, WorkflowLogPolicy};
 use autumn_harvest::{
-    ExecutionId, QueryHandlerInfo, SignalHandlerInfo, UpdateHandlerInfo, WorkflowHandlerFn,
-    WorkflowHistoryPolicy, WorkflowInfo,
+    DagInfo, ExecutionId, QueryHandlerInfo, SignalHandlerInfo, UpdateHandlerInfo,
+    WorkflowHandlerFn, WorkflowHistoryPolicy, WorkflowInfo,
 };
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -128,6 +129,11 @@ pub struct SqliteRuntime {
     /// `false` fires no schedule (issue #2471). The plugin sets it from
     /// `harvest.scheduler_enabled`.
     schedules_enabled: bool,
+    /// The registered `#[dag]` definitions, by name (issue #2934).
+    dags: BTreeMap<String, DagInfo>,
+    /// The names of the registered local activities. A DAG node must not
+    /// name one (issue #2934).
+    local_activities: HashSet<String>,
     /// Whether a claim commit is synced. The open sets it from the journal
     /// mode. See [`ClaimSync`].
     claim_sync: ClaimSync,

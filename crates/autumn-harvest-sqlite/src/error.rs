@@ -357,6 +357,20 @@ pub enum SqliteError {
     #[error("invalid schedule: {0}")]
     InvalidSchedule(String),
 
+    /// No `#[dag]` of this name is registered (issue #2934).
+    #[error("unknown DAG: {0}")]
+    UnknownDag(String),
+
+    /// A DAG trigger was refused, as on Postgres (issue #2934). The DAG
+    /// schedule is paused, or at its `max_active_runs`.
+    #[error("DAG '{dag}' trigger rejected: {reason}")]
+    DagTriggerRejected {
+        /// The DAG name.
+        dag: String,
+        /// Why the trigger was refused.
+        reason: String,
+    },
+
     /// No schedule exists for this workflow name (issue #2031).
     #[error("schedule not found: {0}")]
     ScheduleNotFound(String),

@@ -27,9 +27,10 @@ R&D decision record [`docs/rnd/sqlite-feasibility.md`](rnd/sqlite-feasibility.md
 8. [Signals, queries and updates](#8-signals-queries-and-updates)
 9. [Child workflows and commands between runs](#9-child-workflows-and-commands-between-runs)
    - [9a. External activities](#9a-external-activities)
+   - [9b. DAGs](#9b-dags)
 10. [Durability and crash recovery](#10-durability-and-crash-recovery)
 11. [The single-writer / single-server contract](#11-the-single-writer--single-server-contract)
-12. [v0.1 non-goals and follow-ups](#12-v01-non-goals-and-follow-ups)
+12. [Gaps and follow-ups](#12-gaps-and-follow-ups)
 13. [Runnable examples](#13-runnable-examples)
 
 ---
@@ -54,12 +55,16 @@ would write, so it replays unchanged on the core `WorkflowReplayer`.
 - You run a **single server** (one writer process, one database file).
 - You want a full runtime in **tests and demos** with zero setup (in-memory).
 
-**Reach for the Postgres core ([`autumn-harvest`](../crates/autumn-harvest)) instead
+**Reach for the Postgres core ([`autumn-harvest`](../crates/autumn-harvest)) today
 when** you need distributed / multi-worker execution, multi-server crash
-recovery, high throughput, `LISTEN`/`NOTIFY` push wake-ups, DAGs, the full
-management API, worker sessions, or sharding. `HarvestPlugin` serves the core
-management routes on this backend: see [`sqlite-plugin.md`](sqlite-plugin.md)
-(epic #2466).
+recovery, high throughput, `LISTEN`/`NOTIFY` push wake-ups, worker sessions,
+sharding, or a management route that this backend does not serve yet.
+`HarvestPlugin` serves the core management routes on this backend: see
+[`sqlite-plugin.md`](sqlite-plugin.md) (epic #2466).
+
+None of these is a non-goal. Every feature is meant to run on both backends.
+Each gap has an issue under epic #2019. [§12](#12-gaps-and-follow-ups) lists
+them.
 
 | | SQLite backend | Postgres core |
 | --- | --- | --- |
@@ -69,7 +74,8 @@ management routes on this backend: see [`sqlite-plugin.md`](sqlite-plugin.md)
 | Crash recovery | Single-process reopen | Multi-server heartbeat/reclaim |
 | Throughput | Modest, single-writer | High, horizontally scaled |
 | Schedules, retention | Yes (issue #2031) | Yes |
-| Extras (DAGs, mgmt API, sharding) | v0.1 non-goals | Yes |
+| DAGs | Yes (issue #2934) | Yes |
+| Sessions, full mgmt API, sharding | Gaps under epic #2019 | Yes |
 
 ---
 
@@ -362,7 +368,7 @@ match rt.outcome(exec)? {
 
 
 `poll_once()`/`run_until_idle()` drive every execution in a pass even if an
-earlier one errors — see [§12](#12-v01-non-goals-and-follow-ups) for what
+earlier one errors — see [§12](#12-gaps-and-follow-ups) for what
 happens to a rejected execution. `run_until_blocked(exec)` is the one
 fail-fast driver, since it targets one execution. It also drives each run that
 `exec` waits on, so an error from that run can return too (see
@@ -666,7 +672,10 @@ loop {
   a `catchup_policy` other than `SkipAll`, the buffer and cancel overlap
   policies, `calendar`, `end_at`, `max_runs`, `consecutive_failure_limit`,
   `retry_policy`, `execution_timeout`, `chain_execution_timeout`,
-  `all_writable_shards`, `dag_name` and a `queue_name` other than `default`.
+  `all_writable_shards`, a `dag_name` that differs from the
+  `workflow_name`, and a `queue_name` other than `default`. Issue #2940
+  ports these fields. A `dag_name` equal to the `workflow_name` fires a
+  registered DAG ([§9b](#9b-dags)).
 
 **Retention.** `purge_terminal(older_than)` removes each terminal run closed
 more than `older_than` ago, with its events, tasks, timers, signals,
@@ -1231,6 +1240,55 @@ Call the runtime methods.
 
 ---
 
+## 9b. DAGs
+
+A `#[dag]` runs on this backend (issue #2934). Since issue #256 a unified DAG
+lowers onto a shadow workflow, and its handler is
+`autumn_harvest::dag::run_unified_dag`. So the drive and the replay are the
+same code on both backends. Every DAG feature works: `input_from`
+bindings, `map_activity(..).over(..)` with `FailFast` and `CollectAll`,
+trigger rules, `.condition(..)` skips, `.compensate(..)`, `signal_gate` and
+`signal_gate_with_timeout`.
+
+```rust,ignore
+rt.register_dag(&__autumn_dag_info_etl());
+rt.register_activity(&extract_info());
+rt.register_activity(&load_info());
+
+// A scheduled DAG: upsert its schedule, as for any workflow.
+if let Some(schedule) = __autumn_dag_info_etl().as_workflow_schedule() {
+    rt.upsert_schedule(&schedule)?;
+}
+
+let exec = rt.trigger_dag("etl", Some(json!({ "day": "2026-12-06" })))?;
+rt.run_until_blocked(exec).await?;
+```
+
+- `register_dag` panics at setup on a graph that does not build, and on a
+  node or a compensator that names a local activity. The Postgres builder
+  fails its build on the same definitions. `HarvestPlugin::dags` calls it.
+- `trigger_dag` is the Postgres trigger contract. The run's `workflow_id` is
+  `<dag>-<uuid>`. A paused DAG schedule refuses the trigger, and so does a
+  schedule at its `max_active_runs` under `skip`. Both are
+  `SqliteError::DagTriggerRejected`. A DAG with no schedule row gets a
+  `Manual` row at its first trigger, as on Postgres. That row holds the
+  `max_active_runs` and the `AllowAll` choice of the DAG, and never fires.
+  Each trigger refreshes it from the code and keeps its pause and override.
+  A trigger never installs the cadence of a scheduled DAG, so a tenant file
+  gets no recurring runs from it. An unknown DAG is
+  `SqliteError::UnknownDag`.
+- A `WorkflowSchedule` with a `dag_name` fires the DAG. Its `workflow_name`
+  must be the DAG name, and the DAG must be registered.
+
+The SQLite crate turns on `autumn-harvest/unified-dag-execution`, so a
+`#[dag]` in an app on this backend always lowers.
+
+Two DAG operations are still missing: the DAG schedule override
+(`PATCH /dags/{dag_name}`, #2940) and a retry from a node, which needs reset
+(#2939).
+
+---
+
 ## 10. Durability and crash recovery
 
 All durable state lives in the database. Dropping a runtime and re-`open`-ing the
@@ -1351,7 +1409,7 @@ next `open`. A single-process design has no heartbeat-timeout reclaimer for a
 
 ---
 
-## 12. v0.1 non-goals and follow-ups
+## 12. Gaps and follow-ups
 
 Out-of-subset workflow primitives are rejected **loudly, by name** — never
 silently dropped. A workflow reaching one of these surfaces
@@ -1403,13 +1461,36 @@ still converges the rest of the fleet in one call (issue #1555). Both report
 the first execution error to the caller. A sealed execution is terminal, so
 later passes skip it.
 
-Backend-level non-goals: distributed / multi-writer workers, `LISTEN`/`NOTIFY`
-push wake-ups, multi-server crash recovery, the full management API, worker
-sessions, sharding, and DAGs. `HarvestPlugin` serves the core management
-routes on this backend since issue #2467. See
-[`sqlite-plugin.md`](sqlite-plugin.md). Schedules and retention shipped under issue
-#2031. Rejection is deliberate, so a
-partial, silently-wrong implementation never ships.
+This backend has no non-goals. Every feature is meant to run on both
+backends, and each gap below has an issue under epic #2019. A gap is
+rejected by name until its issue ships, so a partial, silently-wrong
+implementation never ships.
+
+- Worker sessions: #2935.
+- Workflow admission options (`concurrency`, `debounce`, `batch`,
+  `throttle`, `quota`, a raised `max_input_bytes`): #2936.
+- Activity dispatch options (`heartbeat_timeout`, `schedule_to_start`,
+  `circuit_breaker`, `rate_limit_*`, `max_concurrent`, `requires`, raised
+  caps): #2937.
+- Pause and resume of a run, an activity type and a queue: #2938.
+- Reset, fork and batch operations: #2939.
+- The schedule fields that `upsert_schedule` refuses, and the schedule
+  routes that answer `501`: #2940.
+- The management routes that answer `501`: #2941.
+- A continue-as-new to a different type: #2943.
+- The batch shapes above that Postgres accepts: #2944.
+- A payload store, the codec envelope, the fan-out result writer, erasure
+  and key rotation: #2945.
+- The SLA scanner and the observability options: #2946.
+- Tenants, workflow audit rows and the agent options: #2947.
+- Queues, several workers and several processes on one database,
+  multi-server crash recovery and push wake-ups: #2948.
+- Sharding, the Vantage write pages and dead letters: #2949.
+
+#2942 adds the CI guard: a refusal list that can only shrink. DAGs shipped
+under #2934. Schedules and retention shipped under issue #2031.
+`HarvestPlugin` serves the core management routes on this backend since
+issue #2467. See [`sqlite-plugin.md`](sqlite-plugin.md).
 
 The `WorkflowIdReusePolicy` matrix (see [§6](#6-starting-a-workflow)) shipped
 under issue #1068. It is no longer a non-goal. Child workflows and commands

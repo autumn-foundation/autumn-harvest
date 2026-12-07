@@ -31,6 +31,7 @@
 
 pub mod agent;
 mod api;
+pub(crate) mod dags;
 mod driver;
 mod fleet;
 mod handle;
@@ -163,6 +164,8 @@ struct StartParts {
     audit_retention_days: i64,
     /// The code schedules (issue #2471).
     schedules: Vec<autumn_harvest::policy::WorkflowSchedule>,
+    /// The `#[dag]` definitions (issue #2934).
+    dags: Vec<autumn_harvest::DagInfo>,
     /// `HarvestPlugin::retention` (issue #2471).
     retention: autumn_harvest::retention::RetentionConfig,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
@@ -225,6 +228,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         state: builder.take_state(),
         audit_retention_days: audit_retention_days(builder.retention_config()),
         schedules: builder.workflow_schedules().to_vec(),
+        dags: builder.dag_infos().to_vec(),
         retention: builder.retention_config().clone(),
     };
     // A login declares the boundary, as on Postgres.
@@ -430,10 +434,6 @@ fn api_router(
 /// The options set on the builder that have no SQLite port.
 fn builder_refusals(builder: &HarvestBuilder) -> Vec<(&'static str, u32)> {
     let mut refused = Vec::new();
-    if !builder.dag_infos().is_empty() {
-        // DAGs are an engine non-goal of the SQLite backend (#2019).
-        refused.push(("HarvestPlugin::dags", 2019));
-    }
     refused.extend(retention_refusals(builder.retention_config()));
     // The SQLite worker reads no cost hold, so a held type would run
     // (autumn#1720).
@@ -702,6 +702,7 @@ async fn start(
         log_policy: parts.log_policy,
         state: Arc::new(with_app_state(parts.state, state)),
         schedules: parts.schedules,
+        dags: parts.dags,
         scheduler_enabled: sqlite_scheduler(runtime_config.scheduler_enabled),
         retention: parts.retention,
     });

@@ -39,7 +39,7 @@ use crate::api::HarvestApiState;
 const WATCH_POLL: Duration = Duration::from_millis(100);
 
 /// The state of the SQLite management handlers, on the control Harvest.
-fn api_state(handle: HarvestSqlite, flags: &HarvestApiState) -> ApiState {
+pub(super) fn api_state(handle: HarvestSqlite, flags: &HarvestApiState) -> ApiState {
     let slot = OnceLock::new();
     let _ = slot.set(handle);
     ApiState {

@@ -56,7 +56,7 @@ impl SqliteRuntime {
         self.register_workflow_inner(info, false);
     }
 
-    fn register_workflow_inner(&mut self, info: &WorkflowInfo, warn_mcp: bool) {
+    pub(super) fn register_workflow_inner(&mut self, info: &WorkflowInfo, warn_mcp: bool) {
         if let Some((feature, hint)) = unsupported_workflow_feature(info) {
             panic!(
                 "autumn-harvest-sqlite (v0.1): workflow `{}` declares the unsupported \
@@ -237,6 +237,10 @@ impl SqliteRuntime {
                  {hint}",
                 info.name,
             );
+        }
+        if info.is_local {
+            self.check_local_activity_in_dags(info.name);
+            self.local_activities.insert(info.name.to_string());
         }
         // Derive the fallback attempt cap from the declared retry policy. On the
         // TYPED `execute_activity` path the WHOLE policy also reaches the worker in

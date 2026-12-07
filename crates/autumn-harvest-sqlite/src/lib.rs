@@ -291,12 +291,25 @@
 //! [`SqliteRuntime::extend_external_deadline`] moves it. When a run ends,
 //! its `PENDING` tokens become `CANCELLED`.
 //!
-//! # Non-goals (see issue #1068 follow-ups)
+//! # DAGs
 //!
-//! Out of scope for this backend: distributed / multi-writer workers, `LISTEN`/
-//! `NOTIFY` push wake-ups, multi-server crash recovery, the management API,
-//! worker sessions, sharding, and DAGs. Schedules and retention shipped under
-//! issue #2031.
+//! [`SqliteRuntime::register_dag`] registers a `#[dag]`, and
+//! [`SqliteRuntime::trigger_dag`] starts one run under the Postgres trigger
+//! rules (issue #2934). A unified DAG lowers onto a workflow, so the walker
+//! and the replay are those of Postgres.
+//!
+//! # Gaps (epic #2019)
+//!
+//! This backend has no non-goals. Some features do not run here yet, and
+//! each has an issue:
+//!
+//! - multi-writer workers, push wake-ups and multi-server crash recovery
+//!   (#2948);
+//! - worker sessions (#2935);
+//! - sharding (#2949);
+//! - the rest of the management API (#2941).
+//!
+//! Schedules and retention shipped under issue #2031.
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!

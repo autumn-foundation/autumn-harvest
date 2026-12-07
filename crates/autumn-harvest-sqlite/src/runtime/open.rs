@@ -1,6 +1,6 @@
 //! Opening the database and the runtime knobs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use autumn_harvest::WorkflowHistoryPolicy;
@@ -218,6 +218,8 @@ impl SqliteRuntime {
             workflow_infos: HashMap::new(),
             signal_handlers: HashMap::new(),
             schedules_enabled: true,
+            dags: BTreeMap::new(),
+            local_activities: HashSet::new(),
             claim_sync,
             history_cache: HistoryCache::new(DEFAULT_HISTORY_CACHE_BYTES),
         })

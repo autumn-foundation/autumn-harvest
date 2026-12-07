@@ -780,6 +780,8 @@ impl HarvestSqlite {
 pub struct Catalog {
     /// The `#[workflow]` definitions.
     pub workflows: Vec<WorkflowInfo>,
+    /// The `#[dag]` definitions (issue #2934).
+    pub dags: Vec<autumn_harvest::DagInfo>,
     /// The declared attempt cap of each `#[activity]`, by name.
     attempt_caps: HashMap<String, u32>,
     /// The declarative `#[signal]` handlers.
@@ -804,6 +806,7 @@ impl Catalog {
     pub fn of(registry: &super::driver::Registry) -> Self {
         Self {
             workflows: registry.workflows.clone(),
+            dags: registry.dags.clone(),
             attempt_caps: registry
                 .activities
                 .iter()
