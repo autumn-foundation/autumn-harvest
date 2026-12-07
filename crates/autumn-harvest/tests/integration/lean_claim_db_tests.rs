@@ -38,6 +38,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use autumn_harvest::builder::WorkerConfig;
@@ -52,7 +53,6 @@ use autumn_harvest::queue::{
 use autumn_harvest::replication::FenceRegistry;
 use autumn_harvest::types::ShardId;
 use autumn_harvest::worker::{DbPool, HandlerRegistry, Worker, WorkerRuntimeConfig};
-use diesel_async::pooled_connection::AsyncDieselConnectionManager;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -1301,16 +1301,64 @@ async fn a_lean_claim_defers_when_a_peer_commits_its_only_row() {
 
 // ── The worker claim loop ───────────────────────────────────────────────────
 
-fn small_pool(url: &str) -> DbPool {
-    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
-    deadpool::managed::Pool::builder(manager)
-        .max_size(4)
-        .build()
-        .expect("build the pool")
+/// A worker pool whose connections keep their claim counts.
+///
+/// The census reads `pg_prepared_statements`, which is the state of one
+/// session. A connection that leaves the pool takes its counts with it.
+///
+/// deadpool drops a connection when a caller cancels `get` during a recycle.
+/// The worker cancels such calls when it stops. The default manager recycles
+/// with `Verified`, which awaits a `SELECT 1`, so a cancel can land in it.
+/// Under CPU load that dropped a counted connection, and the census came up
+/// short.
+///
+/// This pool uses the engine manager, as a production pool does. It recycles
+/// with `Fast`, which has no await, so a cancel cannot drop a connection.
+/// [`CountingPool::forms`] still checks that each opened connection is in the
+/// pool. A lost count then fails with its cause, not as a short count.
+pub(crate) struct CountingPool {
+    pool: DbPool,
+    opened: Arc<AtomicUsize>,
+}
+
+impl CountingPool {
+    /// A pool of at most `max_size` connections to `url`.
+    pub(crate) fn new(url: &str, max_size: usize) -> Self {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&opened);
+        let pool = deadpool::managed::Pool::builder(autumn_harvest::pool::engine_manager(url))
+            .max_size(max_size)
+            .post_create(deadpool::managed::Hook::sync_fn(move |_, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }))
+            .build()
+            .expect("build the pool");
+        Self { pool, opened }
+    }
+
+    /// The pool, for the worker.
+    pub(crate) const fn pool(&self) -> &DbPool {
+        &self.pool
+    }
+
+    /// The claim forms that the connections of the pool sent.
+    ///
+    /// Panics when a connection left the pool, because its counts are then
+    /// lost.
+    pub(crate) async fn forms(&self) -> Forms {
+        let total = pool_forms(&self.pool).await;
+        assert_eq!(
+            self.pool.status().size,
+            self.opened.load(Ordering::SeqCst),
+            "a connection left the pool, so the census lost its claim counts: {total:?}"
+        );
+        total
+    }
 }
 
 /// The claim forms that the idle connections of `pool` sent.
-pub(crate) async fn pool_forms(pool: &DbPool) -> Forms {
+async fn pool_forms(pool: &DbPool) -> Forms {
     let mut held = Vec::new();
     for _ in 0..pool.status().size {
         held.push(pool.get().await.expect("a pool connection"));
@@ -1336,7 +1384,8 @@ async fn forms_of_a_worker_with_no_claim(
     queues: Vec<String>,
     enough: i64,
 ) -> Forms {
-    let pool = small_pool(url);
+    let counting = CountingPool::new(url, 4);
+    let pool = counting.pool();
     let mut config: WorkerRuntimeConfig = config.into();
     config.worker_id = unique_queue("lean-loop-worker");
     config.queues = queues;
@@ -1351,17 +1400,17 @@ async fn forms_of_a_worker_with_no_claim(
 
     // A census of a running pool can miss the connection that a claim
     // holds. It only decides when to stop. The census after the join is
-    // exact.
+    // exact, because no connection leaves a counting pool.
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let seen = pool_forms(&pool).await;
+        let seen = pool_forms(pool).await;
         if seen.lean + seen.window + seen.batch >= enough {
             break;
         }
     }
     worker.shutdown();
     handle.await.expect("the worker joins");
-    pool_forms(&pool).await
+    counting.forms().await
 }
 
 /// Runs a worker with no handler on an empty queue until its claim loop
