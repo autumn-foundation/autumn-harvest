@@ -5,6 +5,8 @@
 //! - [`agent_model_turn`] — one model call and the policy decisions.
 //! - [`agent_tool_call`] — one tool call.
 //! - [`agent_approval_notice`] — one notice before an approval wait.
+//! - [`agent_authorization_notice`] — one notice before a connect wait
+//!   (issue #2954).
 //! - an approval signal with a deadline, for a call the policy gates.
 //! - [`agent_memory_snapshot`] — the frozen memory of a segment.
 //! - [`agent_deliver`] — one report to the delivery.
@@ -39,11 +41,17 @@ use crate::agent::{
 };
 use crate::answer_check::{self, Checked};
 use crate::approval::{Approval, Decision, approval_signal, await_decision, decode_decision};
+use crate::authorization::{
+    self, AUTHORIZATION_REQUIRED, AskStep, AuthorizationAnswer, AuthorizationRequest, ResumeStep,
+    WaitEnd, authorization_signal,
+};
 use crate::bounds::{
     RoundBudget, full_round_resets, json_len, reaches_percent, reset_due, sibling_cap,
 };
 use crate::context_reset::{self, ProgressNotes, SAVE_PROGRESS_TOOL};
-use crate::delivery::{ParkedCall, Report, ReportSource, cut_arguments, report_text};
+use crate::delivery::{
+    ParkedAuthorization, ParkedCall, Report, ReportSource, cut_arguments, report_text,
+};
 use crate::draw::Draw;
 use crate::fan_out_plan::{Fit, Step, fan_out_plan};
 use crate::flow::Released;
@@ -147,6 +155,23 @@ const APPROVAL_NOTICE_PROBE: &str = "agent.approval_notice.probe";
 /// replay that expects the notice. The recorded answer keeps the choice the
 /// same on each replay, also after a cap change.
 const APPROVAL_NOTICE_FITS: &str = "agent.approval_notice.fits";
+
+/// The gate of the connect wait (issue #2954). A history from before the
+/// gate read a call that asks as a plain error, so its replay keeps that
+/// branch. The loop asks the gate only for a call that asks, so each other
+/// run records no marker.
+const AUTHORIZATION_PATCH: &str = "agent_tool_authorization";
+
+/// The signal probe of the connect wait. See [`APPROVAL_NOTICE_PROBE`].
+const AUTHORIZATION_PROBE: &str = "agent.authorization.probe";
+
+/// The side effect that records whether the notice input of a connect wait
+/// fits the caps. See [`APPROVAL_NOTICE_FITS`].
+const AUTHORIZATION_NOTICE_FITS: &str = "agent.authorization_notice.fits";
+
+/// The answer to a call whose connect wait an interrupt ended.
+const INTERRUPTED_AUTHORIZATION: &str =
+    "the call did not run: a person interrupted this op while it waited for an account";
 
 /// The registered workflow name.
 pub const WORKFLOW_NAME: &str = "agent_loop";
@@ -2223,11 +2248,7 @@ fn parked_call(
     let task = run.task;
     let max = max_tool_result_bytes(task.request_cap());
     let (arguments, arguments_truncated) = cut_arguments(call.arguments.clone(), max);
-    // The workflow id of a durable agent is its agent id. An inline child of
-    // the agent runs in the same workflow, so it names the agent too.
-    let agent_id = (ctx.workflow_type() == AGENT_WORKFLOW_NAME)
-        .then(|| AgentId::parse(ctx.workflow_id()).ok())
-        .flatten();
+    let agent_id = parked_agent(ctx);
     ParkedCall {
         run_id: RunId::new(progress.run_id.clone()),
         execution_id: ctx.execution_id(),
@@ -2364,6 +2385,8 @@ async fn run_tool(
         skill: None,
         allowed_effects: task.allowed_effects.clone(),
         probe_effects: task.probe.map(crate::types::Probe::effects),
+        principal: task.principal.clone(),
+        authorization_waits: 0,
     };
     if wants_skill {
         request.skill = Some(skill::lookup(
@@ -2372,8 +2395,69 @@ async fn run_tool(
             skill_room(task.request_cap(), &request),
         ));
     }
-    // Only a tool that opts in races an interrupt. Any other call runs to
-    // its end, because its side effect may be half done.
+    authorized_call(ctx, run, progress, slot, request).await
+}
+
+/// Run one tool-call activity. A call that asks for an authorization waits,
+/// then runs again (issue #2954). The kernel bounds the runs, so the loop
+/// ends.
+async fn authorized_call(
+    ctx: &WorkflowContext,
+    run: Run<'_>,
+    progress: &mut Progress,
+    slot: Slot<'_>,
+    mut request: ToolCallRequest,
+) -> Result<ToolOutcome, String> {
+    let task = run.task;
+    let can_wait = task.probe.is_none() && !task.unattended;
+    loop {
+        let outcome = dispatch(ctx, run, progress, slot, request.clone()).await?;
+        let Some(asked) = outcome.authorization.clone() else {
+            return Ok(outcome);
+        };
+        // A history from before the gate read the outcome as a plain
+        // error. Its replay keeps that branch.
+        if !authorization_gate(ctx)? {
+            return Ok(outcome);
+        }
+        let waits = request.authorization_waits;
+        if authorization::ask_step(waits, can_wait) == AskStep::Refuse {
+            let why = if can_wait {
+                format!("the tool still asks after {waits} connect waits")
+            } else {
+                "this run cannot wait for the user to connect the account".to_owned()
+            };
+            return Ok(authorization_refused(&asked, &why));
+        }
+        let wait = Wait {
+            slot,
+            waits,
+            call: &request.call,
+            asked: &asked,
+        };
+        let (end, why) = await_authorization(ctx, run, progress, wait).await?;
+        if end == WaitEnd::Interrupted {
+            progress.interrupted = true;
+            return Ok(ToolOutcome::error(INTERRUPTED_AUTHORIZATION));
+        }
+        match authorization::resume_step(end) {
+            ResumeStep::Retry => request.authorization_waits = waits.saturating_add(1),
+            ResumeStep::Refuse => return Ok(authorization_refused(&asked, &why)),
+        }
+    }
+}
+
+/// Run one tool-call activity, and adopt the workspace head it made.
+///
+/// Only a tool that opts in races an interrupt. Any other call runs to its
+/// end, because its side effect may be half done.
+async fn dispatch(
+    ctx: &WorkflowContext,
+    run: Run<'_>,
+    progress: &mut Progress,
+    slot: Slot<'_>,
+    request: ToolCallRequest,
+) -> Result<ToolOutcome, String> {
     if run.live && slot.interruptible {
         let winner = ctx
             .race()
@@ -2391,6 +2475,140 @@ async fn run_tool(
     }
     let outcome = call_tool(ctx, request).await?;
     Ok(adopt_workspace(progress, outcome))
+}
+
+/// One connect wait of one call (issue #2954).
+#[derive(Clone, Copy)]
+struct Wait<'a> {
+    /// Where the call sits.
+    slot: Slot<'a>,
+    /// The earlier waits of the call.
+    waits: u32,
+    /// The call that waits.
+    call: &'a ToolCall,
+    /// What the tool needs.
+    asked: &'a AuthorizationRequest,
+}
+
+/// Ask the patch gate of the connect wait. See [`AUTHORIZATION_PATCH`].
+fn authorization_gate(ctx: &WorkflowContext) -> Result<bool, String> {
+    ctx.try_wait_for_signal(AUTHORIZATION_PROBE)
+        .map_err(|err| err.to_string())?;
+    Ok(ctx.patched(AUTHORIZATION_PATCH))
+}
+
+/// The answer of a call that does not run again. The model reads the link.
+fn authorization_refused(asked: &AuthorizationRequest, why: &str) -> ToolOutcome {
+    let mut outcome = ToolOutcome::error(AUTHORIZATION_REQUIRED);
+    outcome.content = asked.refusal(why);
+    outcome
+}
+
+/// Send the notice of one connect wait, then wait for the answer.
+///
+/// Returns how the wait ended, and the text for the model when the call
+/// does not run again. The wait races the signal of this wait against a
+/// durable deadline. A durable agent also races an interrupt.
+async fn await_authorization(
+    ctx: &WorkflowContext,
+    run: Run<'_>,
+    progress: &Progress,
+    wait: Wait<'_>,
+) -> Result<(WaitEnd, String), String> {
+    let task = run.task;
+    let name = authorization_signal(
+        wait.slot.round,
+        wait.slot.position,
+        wait.waits,
+        &wait.call.id,
+    );
+    let timeout = Duration::from_secs(task.authorization_timeout_secs);
+    let parked = ParkedAuthorization {
+        run_id: RunId::new(progress.run_id.clone()),
+        execution_id: ctx.execution_id(),
+        agent_id: parked_agent(ctx),
+        session_id: task.session_id.clone(),
+        principal: task.principal.clone(),
+        signal: name.clone(),
+        tool: wait.call.name.clone(),
+        request: wait.asked.clone(),
+        timeout_secs: task.authorization_timeout_secs,
+    };
+    // The result changes nothing. Only an answer ends the wait.
+    if authorization_notice_fits(ctx, &parked)? {
+        tolerate(
+            ctx.execute_activity(&agent_authorization_notice_info(), parked)
+                .await,
+        )?;
+    }
+    let payload = if run.live {
+        let status = |name: &str| {
+            let attrs = [("agent_status".to_owned(), Some(serde_json::json!(name)))];
+            if let Err(err) = ctx.upsert_search_attrs(attrs) {
+                tracing::warn!(error = %err, "the agent status was not set");
+            }
+        };
+        status("waiting_authorization");
+        let winner = ctx
+            .race()
+            .signal(&name)
+            .signal(INTERRUPT_SIGNAL)
+            .timer(timeout)
+            .run()
+            .await
+            .map_err(|err| err.to_string())?;
+        status("running");
+        match winner.index {
+            0 => Some(winner.value),
+            1 => return Ok((WaitEnd::Interrupted, String::new())),
+            _ => None,
+        }
+    } else {
+        ctx.receive_signal_timeout(&name, timeout)
+            .await
+            .map_err(|err| err.to_string())?
+    };
+    Ok(match decode_decision::<AuthorizationAnswer>(payload) {
+        Decision::Decided(AuthorizationAnswer::Connected) => (WaitEnd::Connected, String::new()),
+        Decision::Decided(AuthorizationAnswer::Declined { reason }) => (
+            WaitEnd::Declined,
+            format!("the user declined: {}", cut_bytes(reason, REASON_CUT_BYTES)),
+        ),
+        Decision::Unreadable(why) => (
+            WaitEnd::Unreadable,
+            format!("the answer was not readable ({why})"),
+        ),
+        Decision::TimedOut => (
+            WaitEnd::TimedOut,
+            format!(
+                "no answer arrived within {}s",
+                task.authorization_timeout_secs
+            ),
+        ),
+    })
+}
+
+/// Record whether the notice input of a connect wait fits the caps. See
+/// [`APPROVAL_NOTICE_FITS`].
+fn authorization_notice_fits(
+    ctx: &WorkflowContext,
+    parked: &ParkedAuthorization,
+) -> Result<bool, String> {
+    let input = serde_json::to_value(parked).map_err(|err| err.to_string())?;
+    let name = agent_authorization_notice_info().name;
+    ctx.side_effect(AUTHORIZATION_NOTICE_FITS, || {
+        ctx.activity_input_fits(name, &input)
+    })
+    .map_err(|err| err.to_string())
+}
+
+/// The durable agent of the run, if any. The workflow id of a durable agent
+/// is its agent id. An inline child of the agent runs in the same workflow,
+/// so it names the agent too.
+fn parked_agent(ctx: &WorkflowContext) -> Option<AgentId> {
+    (ctx.workflow_type() == AGENT_WORKFLOW_NAME)
+        .then(|| AgentId::parse(ctx.workflow_id()).ok())
+        .flatten()
 }
 
 /// The bytes that the request cap `cap` leaves for a skill body in
@@ -2633,6 +2851,7 @@ async fn delegate(
         content: outcome,
         is_error: stop != AgentStop::Completed,
         workspace: None,
+        authorization: None,
     })
 }
 
@@ -3076,6 +3295,7 @@ fn merge_child(
         content: outcome,
         is_error: report.stop != AgentStop::Completed,
         workspace: None,
+        authorization: None,
     }
 }
 
@@ -3323,6 +3543,7 @@ fn peer_outcome(
                     content,
                     is_error: reply.stop != Some(AgentStop::Completed),
                     workspace: None,
+                    authorization: None,
                 }
             }
         }
@@ -3353,6 +3574,7 @@ fn peer_outcome(
                     .to_string(),
                     is_error: true,
                     workspace: None,
+                    authorization: None,
                 }
             } else {
                 ToolOutcome::error(&missing.legacy(&peer.name))
@@ -3531,6 +3753,9 @@ fn child_task(
         kind: None,
         // A child runs its whole task. Only the root of a step stops early.
         beam_step: false,
+        // A child acts for the end user of its parent (issue #2954).
+        principal: task.principal.clone(),
+        authorization_timeout_secs: task.authorization_timeout_secs,
     }
 }
 
@@ -3590,6 +3815,7 @@ fn refused(refusal: Refusal, peer: &str) -> ToolOutcome {
         .to_string(),
         is_error: true,
         workspace: None,
+        authorization: None,
     }
 }
 
@@ -3858,6 +4084,22 @@ pub async fn agent_approval_notice(ctx: &ActivityContext, call: ParkedCall) -> R
     harness(ctx)?.notify_approval(call).await
 }
 
+/// The notice of one connect wait, as an activity (issue #2954).
+///
+/// # Errors
+///
+/// Returns the delivery error. The loop records it and waits as before.
+#[activity(
+    start_to_close = "1m",
+    retry = RetryPolicy::exponential(3, Duration::from_secs(1))
+)]
+pub async fn agent_authorization_notice(
+    ctx: &ActivityContext,
+    wait: ParkedAuthorization,
+) -> Result<(), String> {
+    harness(ctx)?.notify_authorization(wait).await
+}
+
 /// The heartbeat precheck, as an activity.
 ///
 /// # Errors
@@ -3921,6 +4163,7 @@ pub fn activities() -> Vec<ActivityInfo> {
         agent_memory_snapshot_info(),
         agent_deliver_info(),
         agent_approval_notice_info(),
+        agent_authorization_notice_info(),
         agent_precheck_info(),
         agent_discover_peers_info(),
         agent_profile_info(),
@@ -3986,6 +4229,31 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use serde_json::json;
+
+    #[test]
+    fn a_delegated_child_acts_for_the_end_user_of_its_parent() {
+        let parent = AgentTask::new("go")
+            .principal(crate::Principal::end_user("u-1"))
+            .authorization_timeout(Duration::from_secs(90));
+        let peer = Peer::new("researcher", "Finds facts.");
+        let mandate = Mandate::new("planner").peers(["researcher"]);
+        let child = child_task(&parent, &peer, "find it".into(), mandate, None);
+        assert_eq!(child.principal, parent.principal);
+        assert_eq!(child.authorization_timeout_secs, 90);
+    }
+
+    #[test]
+    fn a_task_from_before_the_principal_decodes_with_the_defaults() {
+        let old = json!({"input": "go", "max_steps": 8, "approval_timeout_secs": 60});
+        let task: AgentTask = serde_json::from_value(old).unwrap();
+        assert_eq!(task.principal, None);
+        assert_eq!(
+            task.authorization_timeout_secs,
+            crate::authorization::DEFAULT_AUTHORIZATION_TIMEOUT_SECS
+        );
+        let wire = serde_json::to_value(AgentTask::new("go")).unwrap();
+        assert!(wire.get("principal").is_none(), "{wire}");
+    }
 
     #[tokio::test]
     async fn a_cancelled_activity_fires_the_token_of_its_tool() {

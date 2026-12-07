@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use crate::answer_check::AnswerCheck;
+use crate::authorization::{AuthorizationRequest, DEFAULT_AUTHORIZATION_TIMEOUT_SECS, Principal};
 use crate::context_reset::ContextReset;
 use crate::draw::{Draw, DrawId};
 use crate::flow::Released;
@@ -313,6 +314,21 @@ pub struct AgentTask {
     /// reset.
     #[serde(default, skip_serializing_if = "is_false")]
     pub beam_step: bool,
+    /// The end user that the run acts for (issue #2954). Each tool call
+    /// sees it. A delegated child keeps it. See
+    /// [`authorization`](crate::authorization).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
+    /// How long a call that asks for an authorization waits for the user
+    /// to connect the account (issue #2954). A recorded task with no field
+    /// decodes with the default of one hour.
+    #[serde(default = "default_authorization_timeout_secs")]
+    pub authorization_timeout_secs: u64,
+}
+
+/// The default of [`AgentTask::authorization_timeout_secs`].
+const fn default_authorization_timeout_secs() -> u64 {
+    DEFAULT_AUTHORIZATION_TIMEOUT_SECS
 }
 
 impl Serialize for AgentTask {
@@ -390,7 +406,25 @@ impl AgentTask {
             probe: None,
             kind: None,
             beam_step: false,
+            principal: None,
+            authorization_timeout_secs: DEFAULT_AUTHORIZATION_TIMEOUT_SECS,
         }
+    }
+
+    /// Act for the end user of `principal` (issue #2954). See
+    /// [`principal`](Self::principal).
+    #[must_use]
+    pub fn principal(mut self, principal: Principal) -> Self {
+        self.principal = Some(principal);
+        self
+    }
+
+    /// Wait at most `timeout` for the user to connect an account. The value
+    /// rounds up to whole seconds.
+    #[must_use]
+    pub const fn authorization_timeout(mut self, timeout: Duration) -> Self {
+        self.authorization_timeout_secs = Self::new_timeout_secs(timeout);
+        self
     }
 
     /// Check each final answer with `check`. See
@@ -892,6 +926,13 @@ pub struct ToolCallRequest {
     /// run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_effects: Option<BTreeSet<ToolEffect>>,
+    /// The end user that the run acts for (issue #2954). The tool reads it
+    /// in [`ToolContext::principal`](crate::ToolContext::principal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
+    /// The connect waits that this call already passed (issue #2954).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub authorization_waits: u32,
 }
 
 /// What a run holds for one `load_skill` call (issue #2373).
@@ -925,6 +966,11 @@ pub struct ToolOutcome {
     /// #2274). History records it, so it becomes the head of the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceRef>,
+    /// The request of a tool that needs the end user to connect an account
+    /// first (issue #2954). The loop then waits for the answer. `content`
+    /// is the refusal that the model reads when the call does not run again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorization: Option<AuthorizationRequest>,
 }
 
 impl ToolOutcome {
@@ -935,6 +981,7 @@ impl ToolOutcome {
             content: content.into(),
             is_error: false,
             workspace: None,
+            authorization: None,
         }
     }
 
@@ -945,6 +992,7 @@ impl ToolOutcome {
             content: serde_json::json!({ "error": message }).to_string(),
             is_error: true,
             workspace: None,
+            authorization: None,
         }
     }
 
@@ -959,6 +1007,7 @@ impl ToolOutcome {
             .to_string(),
             is_error: true,
             workspace: None,
+            authorization: None,
         }
     }
 }

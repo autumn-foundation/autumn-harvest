@@ -14,9 +14,10 @@ use tracing::Instrument;
 
 use crate::agent::AgentProfile;
 use crate::agent::overlay_store::ProfileOverlayStore;
+use crate::authorization::AUTHORIZATION_REQUIRED;
 use crate::bounds::{exceeds_bytes, json_len};
 use crate::consolidate_all::AgentDirectory;
-use crate::delivery::{Delivery, LogDelivery, ParkedCall, Report};
+use crate::delivery::{Delivery, LogDelivery, ParkedAuthorization, ParkedCall, Report};
 use crate::episode::EpisodeStore;
 use crate::error::{AgentError, ErrorKind};
 use crate::flow::{FlowRules, Released, call_labels};
@@ -1673,6 +1674,8 @@ impl AgentHarness {
             workspace: handle.clone(),
             cancel,
             deadline,
+            principal: request.principal,
+            authorization_waits: request.authorization_waits,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let execution = tool.execute(call.arguments, &ctx);
@@ -1695,6 +1698,11 @@ impl AgentHarness {
                         }
                     }
                     outcome
+                }
+                Ok(Err(err)) if err.authorization().is_some() => {
+                    // A call that asks saves no workspace change (issue
+                    // #2954). Its next run starts from the same head.
+                    authorization_outcome(&err)
                 }
                 Ok(Err(err)) => {
                     tracing::warn!(tool = %call.name, error = %err, "agent tool call failed");
@@ -1943,6 +1951,25 @@ impl AgentHarness {
             .await
             .map_err(|_| self.hook_timed_out("ApprovalNoticeTimeout", "the approval notice"))?
             .map_err(|err| model_failure(&err))
+    }
+
+    /// Send the notice of one connect wait to the delivery (issue #2954).
+    ///
+    /// The deadline is the clock of this worker plus the timeout of the wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns the delivery error. A retryable kind retries, and so does a
+    /// send over its time budget.
+    pub async fn notify_authorization(&self, wait: ParkedAuthorization) -> Result<(), String> {
+        let notice = wait.notice(Timestamp::now());
+        tokio::time::timeout(
+            self.hook_timeout,
+            self.delivery.notify_authorization(&notice),
+        )
+        .await
+        .map_err(|_| self.hook_timed_out("AuthorizationNoticeTimeout", "the authorization notice"))?
+        .map_err(|err| model_failure(&err))
     }
 
     /// Ask the precheck whether a heartbeat tick should run. With no
@@ -2288,6 +2315,27 @@ fn share_of(cap: u64, divisor: u64) -> usize {
 /// Cut `text` so that its recorded outcome fits the result cap.
 fn fit_result(text: String, cap: u64) -> String {
     cut_bytes(text, max_tool_result_bytes(cap))
+}
+
+/// The outcome of a call whose tool asks for an authorization (issue
+/// #2954).
+///
+/// A request that fails its check is a plain error, so the loop never parks
+/// on it. The content is the refusal that the model reads when the call
+/// does not run again.
+fn authorization_outcome(err: &AgentError) -> ToolOutcome {
+    let Some(request) = err.authorization() else {
+        return ToolOutcome::error(err.message());
+    };
+    match request.clone().checked() {
+        Ok(request) => {
+            let mut outcome = ToolOutcome::error(AUTHORIZATION_REQUIRED);
+            outcome.content = request.refusal("the account is not connected");
+            outcome.authorization = Some(request);
+            outcome
+        }
+        Err(why) => ToolOutcome::error(&why),
+    }
 }
 
 /// Cut `text` to at most `max` bytes on a char boundary, and mark the cut.

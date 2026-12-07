@@ -47,6 +47,7 @@ use serde_json::Value;
 use crate::agent::{AGENT_WORKFLOW_NAME, Agent, AgentId, AgentOp, AgentState, Control, agent_info};
 use crate::agent::{INTERRUPT_SIGNAL, Interrupt};
 use crate::approval::{Approval, approval_call_id};
+use crate::authorization::AuthorizationAnswer;
 use crate::consolidate::{CONSOLIDATE_WORKFLOW_NAME, ConsolidateTask};
 use crate::consolidate_all::{
     AgentDirectory, CONSOLIDATE_ALL_WORKFLOW_NAME, ConsolidateAll, LastPass,
@@ -316,6 +317,29 @@ pub async fn decide(
 ) -> HarvestResult<()> {
     let mut conn = pg.conn(pg.shard_of(exec).await?).await?;
     let payload = serde_json::to_value(approval)?;
+    send_signal_idempotent_with_codecs(&mut conn, exec, signal, payload, None, &pg.codecs).await?;
+    Ok(())
+}
+
+/// Send the answer of the end user to the connect wait that `signal` names
+/// (issue #2954).
+///
+/// Read `signal` from the [`AuthorizationNotice`](crate::AuthorizationNotice).
+/// An answer for a wait that already ended stays unread. It never ends a
+/// later wait.
+///
+/// # Errors
+///
+/// Returns an error when the run does not exist or has ended, or when the
+/// engine cannot record the signal.
+pub async fn authorize(
+    pg: &PostgresAgents,
+    exec: ExecutionId,
+    signal: &str,
+    answer: &AuthorizationAnswer,
+) -> HarvestResult<()> {
+    let mut conn = pg.conn(pg.shard_of(exec).await?).await?;
+    let payload = serde_json::to_value(answer)?;
     send_signal_idempotent_with_codecs(&mut conn, exec, signal, payload, None, &pg.codecs).await?;
     Ok(())
 }

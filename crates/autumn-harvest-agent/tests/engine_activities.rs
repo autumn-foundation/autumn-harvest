@@ -178,6 +178,8 @@ async fn the_tool_handler_runs_the_named_tool_with_its_context() {
         },
         workspace: None,
         probe_effects: None,
+        principal: None,
+        authorization_waits: 0,
     };
 
     let info = agent_tool_call_info();
@@ -209,6 +211,8 @@ fn tool_request(name: &str) -> ToolCallRequest {
         },
         workspace: None,
         probe_effects: None,
+        principal: None,
+        authorization_waits: 0,
     }
 }
 
@@ -439,6 +443,7 @@ fn the_engine_registration_builds() {
             "agent_memory_snapshot",
             "agent_deliver",
             "agent_approval_notice",
+            "agent_authorization_notice",
             "agent_precheck",
             "agent_discover_peers",
             "agent_profile",
@@ -595,6 +600,8 @@ async fn a_huge_tool_error_still_fits_the_result_cap() {
             },
             workspace: None,
             probe_effects: None,
+            principal: None,
+            authorization_waits: 0,
         })
         .await
         .unwrap();
@@ -850,6 +857,8 @@ async fn a_read_only_call_refuses_a_write_tool_at_run_time() {
             },
             workspace: None,
             probe_effects: None,
+            principal: None,
+            authorization_waits: 0,
         })
         .await
         .unwrap();
@@ -985,6 +994,8 @@ async fn a_zero_result_cap_leaves_a_big_reply_and_a_big_tool_result_alone() {
             },
             workspace: None,
             probe_effects: None,
+            principal: None,
+            authorization_waits: 0,
         })
         .await
         .unwrap();

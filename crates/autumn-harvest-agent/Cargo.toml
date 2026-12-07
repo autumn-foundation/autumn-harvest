@@ -389,6 +389,10 @@ harness = false
 name = "approval_notices"
 required-features = ["sqlite"]
 
+[[test]]
+name = "tool_authorization"
+required-features = ["sqlite"]
+
 # The durable stores on SQLite: the suite, a crash and an erase.
 [[test]]
 name = "agent_stores"
