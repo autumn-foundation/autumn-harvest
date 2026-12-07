@@ -393,6 +393,46 @@ async fn a_tool_request_with_a_bad_link_is_a_plain_error() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_request_over_the_result_cap_is_a_plain_error() {
+    let (_dir, db) = fresh_db();
+    let notices = Arc::new(Notices::default());
+    let long = format!("https://app.example/connect?pad={}", "p".repeat(1_900));
+    let tool = FnTool::new("big", "A tool.", json!({"type": "object"}), move |_input| {
+        let long = long.clone();
+        async move {
+            Err(AgentError::authorization_required(
+                AuthorizationRequest::new("github").connect_url(long),
+            ))
+        }
+    })
+    .effect(ToolEffect::ReadOnly)
+    .shared();
+    let harness = AgentHarness::new(ScriptedModel::new(vec![
+        calls(&[("b1", "big", json!({}))], 1),
+        answer("done", 1),
+    ]))
+    .tool(tool)
+    .delivery(Arc::clone(&notices) as Arc<dyn Delivery>)
+    .max_result_bytes(8 * 1024);
+    let mut rt = runtime(&db, harness);
+    let exec = sqlite::start(&mut rt, &task()).unwrap();
+    let report = report(rt.run_until_blocked(exec).await.unwrap());
+    let text = refusal(&report);
+    assert!(
+        text["error"]
+            .as_str()
+            .unwrap()
+            .contains("does not fit the tool result cap"),
+        "{text}"
+    );
+    assert_eq!(
+        notices.seen().len(),
+        0,
+        "a request over the cap parks nothing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_durable_agent_op_acts_for_the_sender() {
     let (_dir, db) = fresh_db();
     let (account, notices) = (Account::new(), Arc::new(Notices::default()));

@@ -1702,7 +1702,7 @@ impl AgentHarness {
                 Ok(Err(err)) if err.authorization().is_some() => {
                     // A call that asks saves no workspace change (issue
                     // #2954). Its next run starts from the same head.
-                    authorization_outcome(&err)
+                    self.authorization_outcome(&err)
                 }
                 Ok(Err(err)) => {
                     tracing::warn!(tool = %call.name, error = %err, "agent tool call failed");
@@ -1714,6 +1714,34 @@ impl AgentHarness {
                 )),
             },
         )
+    }
+
+    /// The outcome of a call whose tool asks for an authorization (issue
+    /// #2954).
+    ///
+    /// A request that fails its check is a plain error, so the loop never
+    /// parks on it. So is a request whose outcome does not fit the result
+    /// cap, because the engine would refuse the activity result. The content
+    /// is the refusal that the model reads when the call does not run again.
+    fn authorization_outcome(&self, err: &AgentError) -> ToolOutcome {
+        let Some(request) = err.authorization() else {
+            return self.error_outcome(err.message());
+        };
+        match request.clone().checked() {
+            Ok(request) => {
+                let mut outcome = ToolOutcome::error(AUTHORIZATION_REQUIRED);
+                outcome.content = request.refusal("the account is not connected");
+                outcome.authorization = Some(request);
+                let fits = outcome.content.len() <= max_tool_result_bytes(self.max_result_bytes)
+                    && !crate::bounds::exceeds_bytes(&outcome, self.max_result_bytes);
+                if fits {
+                    outcome
+                } else {
+                    self.error_outcome(AUTHORIZATION_TOO_LARGE)
+                }
+            }
+            Err(why) => self.error_outcome(&why),
+        }
     }
 
     #[cfg(feature = "eval")]
@@ -2317,26 +2345,10 @@ fn fit_result(text: String, cap: u64) -> String {
     cut_bytes(text, max_tool_result_bytes(cap))
 }
 
-/// The outcome of a call whose tool asks for an authorization (issue
-/// #2954).
-///
-/// A request that fails its check is a plain error, so the loop never parks
-/// on it. The content is the refusal that the model reads when the call
-/// does not run again.
-fn authorization_outcome(err: &AgentError) -> ToolOutcome {
-    let Some(request) = err.authorization() else {
-        return ToolOutcome::error(err.message());
-    };
-    match request.clone().checked() {
-        Ok(request) => {
-            let mut outcome = ToolOutcome::error(AUTHORIZATION_REQUIRED);
-            outcome.content = request.refusal("the account is not connected");
-            outcome.authorization = Some(request);
-            outcome
-        }
-        Err(why) => ToolOutcome::error(&why),
-    }
-}
+/// The error of an authorization request whose outcome passes the result
+/// cap (issue #2954).
+const AUTHORIZATION_TOO_LARGE: &str =
+    "the authorization request does not fit the tool result cap; shorten its connect URL or reason";
 
 /// Cut `text` to at most `max` bytes on a char boundary, and mark the cut.
 pub(crate) fn cut_bytes(text: String, max: usize) -> String {
