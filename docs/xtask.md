@@ -31,6 +31,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask audit action-sha-pin` | `xtask/src/audit/action_sha_pin.rs` | `docs/audits/action-sha-pin.py` |
 | `cargo xtask audit audit-catalog-coverage` | `xtask/src/audit/audit_catalog_coverage.rs` | `docs/audits/audit-catalog-coverage.py` |
 | `cargo xtask audit cli-flag-coverage` | `xtask/src/audit/cli_flag_coverage.rs` | `docs/audits/cli-flag-coverage.py` |
+| `cargo xtask audit code-path-drift` | `xtask/src/audit/code_path_drift.rs` | none (new command) |
 | `cargo xtask audit comment-hygiene` | `xtask/src/audit/comment_hygiene/mod.rs` | `docs/audits/comment-hygiene.py` |
 | `cargo xtask audit config-cli-drift` | `xtask/src/audit/config_cli_drift.rs` | `docs/audits/config-cli-drift.py` |
 | `cargo xtask audit corpus-link-check` | `xtask/src/audit/corpus_link_check/mod.rs` | `docs/audits/corpus-link-check.py` |

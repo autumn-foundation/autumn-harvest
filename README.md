@@ -1338,8 +1338,10 @@ cargo run --bin harvest-replay -- \
 ```
 
 Exit code 0 = `ReplaySucceeded`. Exit code 1 = non-determinism or workflow
-failure. Extend `harvest-replay/src/bin/harvest_replay.rs` with your own
-workflow handlers so the binary can replay against live code.
+failure. The binary registers no workflow of its own. Copy
+`crates/autumn-harvest-cli/src/bin/harvest_replay.rs` into your application
+and add your handlers to its `build_replayer()`, so the binary can replay
+against live code.
 
 ### Resetting a workflow after a bad deploy
 

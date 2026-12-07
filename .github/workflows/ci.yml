@@ -595,6 +595,17 @@ jobs:
       - name: Folio config/CLI drift scan (cargo xtask audit config-cli-drift)
         run: cargo xtask audit config-cli-drift
 
+      # Folio corpus harness: code-path drift scan (see
+      # xtask/src/audit/code_path_drift.rs). A page cites a source file in an
+      # inline code span. The link check strips code spans, so a module split
+      # or a crate move left such a path behind unseen. Ground truth is
+      # git ls-files. No network. A miss in a process artifact or a dated
+      # record is reported but does not fail the build.
+      - name: Folio code-path drift scan (cargo xtask audit code-path-drift)
+        run: |
+          cargo xtask audit code-path-drift --self-test
+          cargo xtask audit code-path-drift
+
       # Folio corpus harness: audit-catalog coverage scan (see
       # xtask/src/audit/audit_catalog_coverage.rs). docs/audits/README.md is
       # itself a docs page — the catalog a contributor reads to find out
