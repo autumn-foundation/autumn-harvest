@@ -13,11 +13,12 @@
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd as _, BorrowedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::FileTypeExt as _;
+use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use super::error::SandboxError;
 
@@ -107,8 +108,9 @@ pub enum FsIsolation {
     /// stop code that looks for a path. Use [`FsIsolation::Pivot`] for code
     /// that you do not trust.
     Mask(Vec<PathBuf>),
-    /// A new root. It holds the `read_only` paths, the work directory, a
-    /// private `/tmp` and a few device nodes, and nothing else.
+    /// A new root. It holds the `read_only` paths, the `read_write`
+    /// directories, the work directory, a private `/tmp` and a few device
+    /// nodes, and nothing else.
     ///
     /// The new root holds each link on the way to a listed path, so a chain
     /// of links resolves as on the host. The pivot binds the file or the
@@ -119,6 +121,16 @@ pub enum FsIsolation {
         /// The absolute host paths that the code can read. The code cannot
         /// write them.
         read_only: Vec<PathBuf>,
+        /// The absolute host directories that the code can read and write,
+        /// at the same path (issue #2952). A change stays on the host after
+        /// the run, so a project checkout or a tool cache outlives it.
+        ///
+        /// Each one must be a directory with no link on its path. It must
+        /// not overlap `/tmp`, the work directory, `/proc`, a device node, a
+        /// `read_only` entry or another `read_write` entry. The executor
+        /// opens each one before the fork and binds that open directory, so
+        /// a rename after the check binds nothing else.
+        read_write: Vec<PathBuf>,
     },
 }
 
@@ -128,6 +140,7 @@ impl FsIsolation {
     pub fn pivot() -> Self {
         Self::Pivot {
             read_only: PIVOT_READ_ONLY.iter().map(PathBuf::from).collect(),
+            read_write: Vec::new(),
         }
     }
 
@@ -154,11 +167,14 @@ impl FsIsolation {
         match self {
             Self::Shared => Ok(None),
             Self::Mask(paths) => mask_plan(paths, work).map(Some),
-            Self::Pivot { read_only } => {
+            Self::Pivot {
+                read_only,
+                read_write,
+            } => {
                 let dirs = dirs.ok_or_else(|| {
                     SandboxError::Unavailable("a pivot needs a directory for its root".into())
                 })?;
-                pivot_plan(read_only, dirs, work, tmp_bytes).map(Some)
+                pivot_plan(read_only, read_write, dirs, work, tmp_bytes).map(Some)
             }
         }
     }
@@ -222,6 +238,10 @@ enum Step {
 pub(super) struct FsPlan {
     steps: Vec<Step>,
     pivot: Option<Pivot>,
+    /// The open `read_write` directories. A step names each one by its
+    /// descriptor, so each stays open until the child binds it. Nothing
+    /// reads the field. It only owns the descriptors.
+    _held: Arc<Vec<OwnedFd>>,
 }
 
 /// The anchor and the target of a pivot.
@@ -611,7 +631,11 @@ fn mask_plan(paths: &[PathBuf], work: &Path) -> Result<FsPlan, SandboxError> {
             });
         }
     }
-    Ok(FsPlan { steps, pivot: None })
+    Ok(FsPlan {
+        steps,
+        pivot: None,
+        _held: Arc::default(),
+    })
 }
 
 /// The mount flags of `path` that a remount must keep. A user namespace
@@ -771,6 +795,13 @@ struct PivotBuild<'a> {
     seen: BTreeSet<PathBuf>,
     /// The links that a step recreates.
     links: BTreeSet<PathBuf>,
+    /// The `read_write` directories, as host paths.
+    writable: Vec<PathBuf>,
+    /// The open `read_write` directories.
+    held: Vec<OwnedFd>,
+    /// The steps that open each `read_write` directory again in the new
+    /// namespace. They run before any mount in the new root.
+    reopens: Vec<Step>,
 }
 
 impl<'a> PivotBuild<'a> {
@@ -783,6 +814,9 @@ impl<'a> PivotBuild<'a> {
             bound_dirs: Vec::new(),
             seen: BTreeSet::new(),
             links: BTreeSet::new(),
+            writable: Vec::new(),
+            held: Vec::new(),
+            reopens: Vec::new(),
         }
     }
 
@@ -858,6 +892,78 @@ impl<'a> PivotBuild<'a> {
         self.bind_read_only(&real, meta.is_dir())
     }
 
+    /// Add one `read_write` directory, after every `read_only` entry.
+    ///
+    /// The directory is opened here, before the fork. The child opens the
+    /// same path again in the new namespace, checks that it is the same
+    /// directory, and binds that descriptor. A bind needs a source in the
+    /// namespace of the child, so the open of the parent cannot be bound.
+    fn add_writable(&mut self, path: &Path) -> Result<(), SandboxError> {
+        check_absolute(path)?;
+        let refuse = |why: &str| {
+            Err(config(format!(
+                "the read-write path {} {why}",
+                path.display()
+            )))
+        };
+        if path == Path::new("/") || self.covers_scratch(path) || self.work.starts_with(path) {
+            return refuse("covers the root, /tmp or the work directory");
+        }
+        if path.starts_with(self.work) {
+            return refuse("lies in the work directory");
+        }
+        if path.starts_with("/proc") || DEVICES.iter().any(|d| Path::new(d).starts_with(path)) {
+            return refuse("covers /proc or a device node");
+        }
+        let overlaps = |other: &PathBuf| other.starts_with(path) || path.starts_with(other);
+        if self.seen.iter().any(overlaps)
+            || self.bound_dirs.iter().any(overlaps)
+            || self.links.iter().any(overlaps)
+        {
+            return refuse("overlaps a read-only entry");
+        }
+        if self.writable.iter().any(overlaps) {
+            return refuse("overlaps another read-write entry");
+        }
+        let resolved = resolve(path);
+        if !resolved.links.is_empty() || resolved.real.as_deref() != Some(path) {
+            return refuse("is missing or has a link on its path");
+        }
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(|e| {
+                config(format!(
+                    "cannot open the read-write path {}: {e}",
+                    path.display()
+                ))
+            })?;
+        let fd = OwnedFd::from(opened);
+        // A rename between the walk and the open would open another
+        // directory. The link of the descriptor names what the open found.
+        let named = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()));
+        if named.as_deref().ok() != Some(path) {
+            return refuse("changed while it was opened");
+        }
+        let dst = inside(path);
+        add_parents(&mut self.dirs, &dst);
+        self.dirs.insert(dst.clone());
+        let raw = fd.as_raw_fd();
+        self.reopens.push(Step::Reopen {
+            fd: raw,
+            path: cstring(path)?,
+        });
+        self.leaves.push(Step::Bind {
+            src: cstring(Path::new(&format!("/proc/self/fd/{raw}")))?,
+            dst: cstring(&dst)?,
+            remount: inherited_flags_of(fd.as_fd(), path)? | libc::MS_NOSUID | libc::MS_NODEV,
+        });
+        self.writable.push(path.to_path_buf());
+        self.held.push(fd);
+        Ok(())
+    }
+
     /// Recreate the host link `link` with its own `target`, unless an
     /// entry shows it.
     ///
@@ -930,6 +1036,11 @@ impl<'a> PivotBuild<'a> {
                 fd: self.open.work.as_raw_fd(),
                 path: cstring(&up.join(WORK_NAME))?,
             },
+        ];
+        // Each `read_write` directory is opened again while the child still
+        // sees the host paths, before it enters the new root.
+        steps.extend(self.reopens);
+        steps.extend([
             Step::Enter(cstring(&up.join(ROOT_NAME))?),
             Step::Mkdir(cstring(&tmp)?),
             Step::Tmpfs {
@@ -938,7 +1049,7 @@ impl<'a> PivotBuild<'a> {
                 options: CString::new(format!("mode=1777,size={tmp_bytes}"))
                     .map_err(|e| config(e.to_string()))?,
             },
-        ];
+        ]);
         // Each parent is a directory made here, or an earlier mount.
         for dir in self.dirs {
             if dir != tmp {
@@ -952,6 +1063,7 @@ impl<'a> PivotBuild<'a> {
                 root: self.open.root.as_raw_fd(),
                 work: cstring(self.work)?,
             }),
+            _held: Arc::new(self.held),
         })
     }
 }
@@ -959,6 +1071,7 @@ impl<'a> PivotBuild<'a> {
 /// The steps of a pivot.
 fn pivot_plan(
     read_only: &[PathBuf],
+    read_write: &[PathBuf],
     dirs: PivotDirs<'_>,
     work: &Path,
     tmp_bytes: u64,
@@ -967,6 +1080,9 @@ fn pivot_plan(
     let mut build = PivotBuild::new(dirs, work);
     for path in read_only {
         build.add_entry(path)?;
+    }
+    for path in read_write {
+        build.add_writable(path)?;
     }
     build.add_devices()?;
     build.add_work()?;
@@ -986,6 +1102,7 @@ pub async fn fs_isolation_available() -> bool {
     let probe = FsPlan {
         steps: Vec::new(),
         pivot: None,
+        _held: Arc::default(),
     };
     let mut command = tokio::process::Command::new("/bin/sh");
     command
@@ -1342,6 +1459,7 @@ mod tests {
                 .map(PathBuf::from)
                 .chain([dir.path().to_path_buf()])
                 .collect(),
+            read_write: Vec::new(),
         };
         let out = run(fs.clone(), &format!("cat {}", file.display())).await;
         assert_eq!(out.stdout, "s3cret", "{}", out.stderr);
@@ -1351,6 +1469,131 @@ mod tests {
         )
         .await;
         assert!(!out.stdout.contains("rc=0"), "{}", out.stdout);
+    }
+
+    /// A pivot with the default read-only list and `read_write`.
+    fn with_writable(read_write: Vec<PathBuf>) -> FsIsolation {
+        FsIsolation::Pivot {
+            read_only: PIVOT_READ_ONLY.iter().map(PathBuf::from).collect(),
+            read_write,
+        }
+    }
+
+    /// A directory that every uid can write, with a file in it.
+    fn shared_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::write(dir.path().join("seed.txt"), "seed").unwrap();
+        std::fs::set_permissions(
+            dir.path().join("seed.txt"),
+            std::fs::Permissions::from_mode(0o666),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_read_write_directory_outlives_the_run() {
+        if !needs_isolation().await {
+            return;
+        }
+        let dir = shared_dir();
+        let root = dir.path().display();
+        let code = format!(
+            "cat {root}/seed.txt && echo built > {root}/out.txt && mkdir {root}/target && \
+             echo x > {root}/target/a && touch /usr/planted 2>/dev/null; echo \" rc=$?\""
+        );
+        let out = run(with_writable(vec![dir.path().to_path_buf()]), &code).await;
+        assert!(
+            out.stdout.starts_with("seed rc="),
+            "{} {}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(
+            !out.stdout.contains("rc=0"),
+            "/usr stays read-only: {}",
+            out.stdout
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out.txt")).unwrap(),
+            "built\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("target/a")).unwrap(),
+            "x\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_write_directory_hides_its_siblings() {
+        if !needs_isolation().await {
+            return;
+        }
+        let parent = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(parent.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let project = parent.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::write(parent.path().join("secret.db"), "s3cret").unwrap();
+        let code = format!(
+            "cat {}/secret.db 2>&1; echo \" rc=$?\"",
+            parent.path().display()
+        );
+        let out = run(with_writable(vec![project]), &code).await;
+        assert!(!out.stdout.contains("s3cret"), "{}", out.stdout);
+        assert!(!out.stdout.contains("rc=0"), "{}", out.stdout);
+    }
+
+    #[test]
+    fn a_read_write_path_must_stand_alone() {
+        let layout = Layout::new();
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&inner, &link).unwrap();
+        let refused = |fs: FsIsolation, why: &str| {
+            let err = layout.prepare(&fs).expect_err(why);
+            assert!(matches!(err, SandboxError::Config(_)), "{why}: {err:?}");
+        };
+        refused(with_writable(vec!["relative".into()]), "a relative path");
+        refused(with_writable(vec!["/".into()]), "the root");
+        refused(with_writable(vec!["/tmp".into()]), "/tmp itself");
+        refused(with_writable(vec!["/dev".into()]), "a device folder");
+        refused(with_writable(vec!["/proc/self".into()]), "/proc");
+        refused(with_writable(vec!["/usr".into()]), "a read-only entry");
+        refused(
+            with_writable(vec!["/usr/share".into()]),
+            "inside a read-only entry",
+        );
+        refused(
+            with_writable(vec![dir.path().to_path_buf(), inner.clone()]),
+            "a nested read-write entry",
+        );
+        refused(with_writable(vec![link]), "a link");
+        refused(with_writable(vec![file]), "a file");
+        refused(
+            with_writable(vec![dir.path().join("missing")]),
+            "a missing path",
+        );
+        refused(
+            with_writable(vec![layout.work.clone()]),
+            "the work directory",
+        );
+        refused(
+            with_writable(vec![layout.work.parent().unwrap().to_path_buf()]),
+            "a folder over the work directory",
+        );
+        let plan = layout.plan(&with_writable(vec![inner]));
+        let reopens = plan
+            .steps
+            .iter()
+            .filter(|step| matches!(step, Step::Reopen { .. }))
+            .count();
+        assert_eq!(reopens, 2, "the work directory and the read-write one");
     }
 
     #[test]
@@ -1407,6 +1650,7 @@ mod tests {
         ] {
             let fs = FsIsolation::Pivot {
                 read_only: vec![bad.clone()],
+                read_write: Vec::new(),
             };
             let err = layout.prepare(&fs).expect_err("the path must be refused");
             assert!(matches!(err, SandboxError::Config(_)), "{bad:?}: {err:?}");
@@ -1422,7 +1666,10 @@ mod tests {
             let mut read_only: Vec<PathBuf> = PIVOT_READ_ONLY.iter().map(PathBuf::from).collect();
             read_only.push(extra.into());
             let out = try_run(
-                FsIsolation::Pivot { read_only },
+                FsIsolation::Pivot {
+                    read_only,
+                    read_write: Vec::new(),
+                },
                 &SandboxRequest::new("sh", "echo ok"),
             )
             .await
@@ -1435,6 +1682,7 @@ mod tests {
     fn a_pivot_path_with_dots_is_refused() {
         let fs = FsIsolation::Pivot {
             read_only: vec!["/usr/../etc".into()],
+            read_write: Vec::new(),
         };
         let err = Layout::new()
             .prepare(&fs)
@@ -1446,6 +1694,7 @@ mod tests {
     fn a_pivot_skips_a_missing_read_only_path() {
         let fs = FsIsolation::Pivot {
             read_only: vec!["/no/such/path/for/harvest".into()],
+            read_write: Vec::new(),
         };
         let plan = Layout::new().plan(&fs);
         assert!(plan.pivot.is_some());
@@ -1568,6 +1817,7 @@ mod tests {
     fn a_path_with_a_nul_byte_is_refused() {
         let fs = FsIsolation::Pivot {
             read_only: vec![PathBuf::from("/usr\0x")],
+            read_write: Vec::new(),
         };
         let err = Layout::new()
             .prepare(&fs)
@@ -1686,7 +1936,14 @@ mod tests {
             link.display(),
             other.display()
         );
-        let out = run(FsIsolation::Pivot { read_only }, &code).await;
+        let out = run(
+            FsIsolation::Pivot {
+                read_only,
+                read_write: Vec::new(),
+            },
+            &code,
+        )
+        .await;
         assert!(out.stdout.starts_with("s3cret\n"), "{}", out.stdout);
         assert!(
             !out.stdout.contains("no\n") || out.stdout.contains("No such"),
@@ -1709,7 +1966,14 @@ mod tests {
         let mut read_only: Vec<PathBuf> = PIVOT_READ_ONLY.iter().map(PathBuf::from).collect();
         read_only.push(link.clone());
         let code = format!("cat {}/secret.db", link.display());
-        let out = run(FsIsolation::Pivot { read_only }, &code).await;
+        let out = run(
+            FsIsolation::Pivot {
+                read_only,
+                read_write: Vec::new(),
+            },
+            &code,
+        )
+        .await;
         assert_eq!(out.stdout, "s3cret", "{}", out.stderr);
     }
 
@@ -1720,6 +1984,7 @@ mod tests {
         std::os::unix::fs::symlink("/", &link).unwrap();
         let fs = FsIsolation::Pivot {
             read_only: vec![link],
+            read_write: Vec::new(),
         };
         let err = Layout::new()
             .prepare(&fs)
@@ -1735,7 +2000,14 @@ mod tests {
         // On a merged-usr host, /bin is a link. The entry adds nothing.
         let mut read_only: Vec<PathBuf> = PIVOT_READ_ONLY.iter().map(PathBuf::from).collect();
         read_only.push("/bin/sh".into());
-        let out = run(FsIsolation::Pivot { read_only }, "echo ok").await;
+        let out = run(
+            FsIsolation::Pivot {
+                read_only,
+                read_write: Vec::new(),
+            },
+            "echo ok",
+        )
+        .await;
         assert_eq!(out.stdout, "ok\n", "{}", out.stderr);
     }
 
@@ -1769,7 +2041,10 @@ mod tests {
     fn pivot_with(extra: &[&Path]) -> FsIsolation {
         let mut read_only: Vec<PathBuf> = PIVOT_READ_ONLY.iter().map(PathBuf::from).collect();
         read_only.extend(extra.iter().map(|path| path.to_path_buf()));
-        FsIsolation::Pivot { read_only }
+        FsIsolation::Pivot {
+            read_only,
+            read_write: Vec::new(),
+        }
     }
 
     #[tokio::test]
@@ -1841,6 +2116,7 @@ mod tests {
         std::os::unix::fs::symlink(&middle, &link).unwrap();
         let plan = Layout::new().plan(&FsIsolation::Pivot {
             read_only: vec![link.clone()],
+            read_write: Vec::new(),
         });
         let links = links_of(&plan);
         assert!(
@@ -1866,6 +2142,7 @@ mod tests {
         std::os::unix::fs::symlink(ordinary.join("..").join("secret.db"), &link).unwrap();
         let plan = Layout::new().plan(&FsIsolation::Pivot {
             read_only: vec![link],
+            read_write: Vec::new(),
         });
         let secret = std::fs::canonicalize(dir.path()).unwrap().join("secret.db");
         let leaked = plan.steps.iter().any(|step| {
@@ -1886,6 +2163,7 @@ mod tests {
             std::os::unix::fs::symlink(&target, &link).unwrap();
             let plan = Layout::new().plan(&FsIsolation::Pivot {
                 read_only: vec![link],
+                read_write: Vec::new(),
             });
             let leaked = plan.steps.iter().any(|step| {
                 matches!(step, Step::Bind { src, .. } if src.as_bytes() == secret.as_os_str().as_bytes())
@@ -1903,6 +2181,7 @@ mod tests {
         let layout = Layout::new();
         let plan = layout.plan(&FsIsolation::Pivot {
             read_only: vec![link.clone()],
+            read_write: Vec::new(),
         });
         let work = cstring(&inside(&layout.work)).unwrap();
         for step in &plan.steps {
