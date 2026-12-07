@@ -39,3 +39,4 @@ them.
 | [0019](0019-sqlite-drive-path.md) | The SQLite drive path keeps plans, history and one sync fewer |
 | [0020](0020-consolidation-edit-verbs.md) | A consolidation pass can replace and remove facts |
 | [0021](0021-sqlite-driver-deadline-wait.md) | An idle SQLite driver waits for its next deadline |
+| [0022](0022-end-user-authorization.md) | A tool call can wait for the end user to connect an account |

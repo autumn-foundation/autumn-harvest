@@ -15,6 +15,12 @@
 //! retry can send it again, so dedupe on [`ApprovalNotice::key`]. A failed
 //! notice is recorded and ignored. Only a decision releases the call.
 //!
+//! A call that asks for an authorization sends one [`AuthorizationNotice`]
+//! before it parks (issue #2954). The send is the activity
+//! `agent_authorization_notice`. It follows the same rules as the approval
+//! notice: dedupe on [`AuthorizationNotice::key`], and a failed notice never
+//! fails the run and never ends the wait.
+//!
 //! The crate speaks no chat or mail protocol. The app implements
 //! [`Delivery`]. [`LogDelivery`] is the default.
 
@@ -24,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::AgentId;
+use crate::authorization::{AuthorizationRequest, Principal};
 use crate::error::AgentError;
 use crate::harness::cut_bytes;
 use crate::message::{RunId, SessionId};
@@ -220,6 +227,86 @@ impl ApprovalNotice {
     }
 }
 
+/// One call that waits for the end user to connect an account (issue
+/// #2954). It is the recorded input of the activity
+/// `agent_authorization_notice`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedAuthorization {
+    /// The run id that tools and the policy see.
+    pub run_id: RunId,
+    /// The run that waits. Send the answer to it.
+    pub execution_id: ExecutionId,
+    /// The durable agent that waits, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    /// The session of the run, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// The end user that the run acts for, if any. Show the notice to this
+    /// user only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
+    /// The authorization signal that ends the wait.
+    pub signal: String,
+    /// The tool name.
+    pub tool: String,
+    /// What the tool needs.
+    pub request: AuthorizationRequest,
+    /// The time of the wait, in seconds.
+    pub timeout_secs: u64,
+}
+
+impl ParkedAuthorization {
+    /// A key that is unique to this wait: the run id, the execution id and
+    /// the signal name. See [`ParkedCall::key`].
+    #[must_use]
+    pub fn key(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.run_id.as_str(),
+            self.execution_id,
+            self.signal
+        )
+    }
+
+    /// The notice for this wait. The deadline is `now` plus the timeout.
+    #[must_use]
+    pub fn notice(self, now: Timestamp) -> AuthorizationNotice {
+        let secs = i64::try_from(self.timeout_secs).unwrap_or(i64::MAX);
+        let deadline = now
+            .checked_add(SignedDuration::from_secs(secs))
+            .unwrap_or(Timestamp::MAX);
+        AuthorizationNotice {
+            wait: self,
+            deadline,
+        }
+    }
+}
+
+/// The notice that a call waits for the end user to connect an account
+/// (issue #2954).
+///
+/// Show `wait.request.connect_url` to the end user of `wait.principal`.
+/// When the user has connected the account, send
+/// [`AuthorizationAnswer::Connected`](crate::AuthorizationAnswer) to
+/// `wait.execution_id` on `wait.signal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizationNotice {
+    /// The call that waits.
+    #[serde(flatten)]
+    pub wait: ParkedAuthorization,
+    /// The earliest time that the wait can end with no answer.
+    pub deadline: Timestamp,
+}
+
+impl AuthorizationNotice {
+    /// A key that is unique to this wait. A retry keeps it.
+    #[must_use]
+    pub fn key(&self) -> String {
+        self.wait.key()
+    }
+}
+
 /// Cut `arguments` to `max` bytes of JSON text. The flag is `true` when the
 /// cut drops a byte. A cut value is a JSON string.
 pub(crate) fn cut_arguments(arguments: Value, max: usize) -> (Value, bool) {
@@ -256,6 +343,40 @@ pub trait Delivery: Send + Sync + std::fmt::Debug {
         log_notice(notice);
         Box::pin(std::future::ready(Ok(())))
     }
+
+    /// Tell the end user that a call waits for a connected account (issue
+    /// #2954).
+    ///
+    /// The default writes the names to the `tracing` log. It never logs the
+    /// end user, the link or the reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the send fails. A retryable kind retries. A
+    /// failed notice never fails the run and never ends the wait.
+    fn notify_authorization<'a>(
+        &'a self,
+        notice: &'a AuthorizationNotice,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        log_authorization(notice);
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+/// Write the names of `notice` to the `tracing` log. The end user, the link
+/// and the reason can be private, so the log leaves them out.
+fn log_authorization(notice: &AuthorizationNotice) {
+    let wait = &notice.wait;
+    tracing::info!(
+        run_id = %wait.run_id.as_str(),
+        execution_id = %wait.execution_id,
+        agent_id = wait.agent_id.as_ref().map(AgentId::as_str),
+        signal = %wait.signal,
+        tool = %wait.tool,
+        integration = %wait.request.integration,
+        deadline = %notice.deadline,
+        "agent authorization wait"
+    );
 }
 
 /// Write the names of `notice` to the `tracing` log. The arguments and the
@@ -410,6 +531,43 @@ mod tests {
         assert!(value.get("call").is_none(), "{value}");
         let back: ApprovalNotice = serde_json::from_value(value).unwrap();
         assert_eq!(back, notice);
+    }
+
+    fn waiting(timeout_secs: u64) -> ParkedAuthorization {
+        ParkedAuthorization {
+            run_id: RunId::new("r"),
+            execution_id: ExecutionId::new(),
+            agent_id: None,
+            session_id: None,
+            principal: Some(Principal::end_user("u-1")),
+            signal: "tool_authorization:0:0:0:g1".into(),
+            tool: "github_issues".into(),
+            request: AuthorizationRequest::new("github").connect_url("https://app/connect"),
+            timeout_secs,
+        }
+    }
+
+    #[test]
+    fn the_authorization_notice_is_flat_and_keyed_by_its_wait() {
+        let wait = waiting(60);
+        let key = format!("r:{}:tool_authorization:0:0:0:g1", wait.execution_id);
+        let now = Timestamp::now();
+        let notice = wait.notice(now);
+        assert_eq!(notice.key(), key);
+        assert_eq!(notice.deadline, now + SignedDuration::from_secs(60));
+        let value = serde_json::to_value(&notice).unwrap();
+        assert_eq!(value["principal"]["end_user_id"], "u-1");
+        assert_eq!(value["request"]["connect_url"], "https://app/connect");
+        assert!(value.get("wait").is_none(), "{value}");
+        let back: AuthorizationNotice = serde_json::from_value(value).unwrap();
+        assert_eq!(back, notice);
+        assert_eq!(waiting(u64::MAX).notice(now).deadline, Timestamp::MAX);
+    }
+
+    #[tokio::test]
+    async fn the_default_authorization_notice_only_logs() {
+        let notice = waiting(60).notice(Timestamp::now());
+        LogDelivery.notify_authorization(&notice).await.unwrap();
     }
 
     #[test]

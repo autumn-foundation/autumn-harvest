@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::authorization::Principal;
 use crate::error::AgentError;
 use crate::message::{RunId, SessionId, ToolDefinition};
 use crate::model::BoxFuture;
@@ -87,12 +88,24 @@ pub struct ToolContext {
     /// A tool can refuse work that cannot finish before it. Read it with
     /// [`ToolContext::time_left`].
     pub deadline: Option<Instant>,
+    /// The end user that the run acts for, if the app set one (issue
+    /// #2954).
+    ///
+    /// A tool that calls a third-party API for the user reads the
+    /// credential of this user. The app sets it on the task. The model
+    /// never sets it.
+    pub principal: Option<Principal>,
+    /// The connect waits that this call already passed (issue #2954).
+    ///
+    /// It is 0 on the first run. A run after the user connected an account
+    /// has 1 or more. The idempotency key stays the same.
+    pub authorization_waits: u32,
 }
 
 impl ToolContext {
     /// A context for `call_id` of `run_id` at step 0.
     ///
-    /// It has no session, no workspace and no deadline. Its token never fires
+    /// It has no session, no workspace, no deadline and no principal. Its token never fires
     /// unless the caller cancels it.
     #[must_use]
     pub fn new(run_id: RunId, call_id: impl Into<String>) -> Self {
@@ -104,6 +117,8 @@ impl ToolContext {
             workspace: None,
             cancel: CancellationToken::new(),
             deadline: None,
+            principal: None,
+            authorization_waits: 0,
         }
     }
 
@@ -368,6 +383,7 @@ mod tests {
         assert!(ctx.workspace.is_none());
         assert!(!ctx.cancel.is_cancelled());
         assert_eq!(ctx.time_left(), None);
+        assert_eq!((ctx.principal, ctx.authorization_waits), (None, 0));
     }
 
     #[test]

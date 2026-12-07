@@ -162,7 +162,8 @@ Section 2 shows how `FnTool::shared` makes a tool such as `lookup`.
 `workflows()` returns `agent_loop`, `agent_heartbeat` and the durable
 `agent` (section 15). `activities()` returns `agent_model_turn`,
 `agent_tool_call`, `agent_memory_snapshot`, `agent_deliver`,
-`agent_approval_notice` (section 5), `agent_precheck`,
+`agent_approval_notice` (section 5), `agent_authorization_notice`
+(section 5), `agent_precheck`,
 `agent_discover_peers`, `agent_profile`, `agent_profile_overlay`
 (section 15), `agent_memory_reset`,
 `agent_workspace_retain`, `agent_workspace_reset`, `agent_workspace_floor`,
@@ -557,6 +558,72 @@ size. The policy does not check edited arguments again. Whoever can send a
 signal to the run can therefore run a gated tool with any arguments. Guard
 the signal endpoint as you guard the tool.
 
+### Act for an end user (issue #2954)
+
+A run can act for one end user. Set `AgentTask::principal`, or
+`AgentOp::acting_for` on the message of a durable agent. Each call sees it
+in `ToolContext::principal`. A delegated child keeps it. A heartbeat, a
+follow-up and a peer message act for nobody. A steer joins a running op
+only when both act for the same end user. Any other steer runs as its own
+op.
+
+A tool that needs a connected account of the user returns
+`AgentError::authorization_required`. The call then waits for the user, as
+a gated call waits for a reviewer. [ADR 0022](adr/0022-end-user-authorization.md)
+gives the reasons.
+
+```rust
+use autumn_harvest_agent::{AgentError, AuthorizationRequest, FnTool, ToolContext};
+use serde_json::{Value, json};
+
+let issues = FnTool::with_context(
+    "github_issues",
+    "List the GitHub issues of the user.",
+    json!({"type": "object"}),
+    |_input: Value, ctx: ToolContext| async move {
+        let user = ctx.principal.as_ref().map(|p| p.end_user_id.as_str().to_owned());
+        // Read the grant of `user`. With no connection, ask for one.
+        let connected = user.is_some() && ctx.authorization_waits > 0;
+        if !connected {
+            return Err(AgentError::authorization_required(
+                AuthorizationRequest::new("github")
+                    .connect_url("https://app.example/connect?integration=github")
+                    .reason("connect GitHub to list your issues"),
+            ));
+        }
+        Ok(json!({"issues": []}))
+    },
+);
+# let _ = issues;
+```
+
+| Step | Effect |
+|---|---|
+| The tool asks | The call sends one `AuthorizationNotice`, then waits on `tool_authorization:<round>:<position>:<wait>:<call_id>`. |
+| `AuthorizationAnswer::Connected` | The same call runs again, with the same idempotency key. `ToolContext::authorization_waits` is one more. |
+| `AuthorizationAnswer::Declined { reason }` | The call does not run again. The model reads the link and the reason. |
+| No answer before `authorization_timeout_secs` | The call does not run again. The model reads the link. |
+| An interrupt of a durable agent | The call does not run again. The op ends as for an approval wait. |
+| A payload that is not an `AuthorizationAnswer` | The call does not run again. The run goes on. |
+| A probe or an unattended run | The call never parks. The model reads the link at once. |
+| The tool asks after 3 waits | The call does not run again (`MAX_AUTHORIZATION_WAITS`). |
+
+`Delivery::notify_authorization` gets the notice. `notice.wait` holds the
+run id, the execution id, the agent id, the session id, the principal, the
+signal, the tool, the request and the timeout. Show
+`notice.wait.request.connect_url` to the end user of
+`notice.wait.principal` only. After the user connects the account, send the
+answer with `sqlite::authorize` or `postgres::authorize`. The notice follows
+the rules of the approval notice: dedupe on `AuthorizationNotice::key`, and
+a failed notice never ends the wait. The default only logs the names.
+
+The resume never skips the check of the tool, because the tool runs again
+and reads the credential again. The request goes into history, so put no
+token in the link. The connect page signs the user in and checks that the
+user is the principal of the run. San Mateo ADR 0016 describes that page
+for a grant. A run that parked before this release replays as it ran. The
+patch `agent_tool_authorization` gates the wait.
+
 ### Cancellation and deadline of a tool call (issue #2913)
 
 On the engine path, the tool-call activity hands its tool the cancellation
@@ -844,6 +911,7 @@ it does in a plain run.
 | Follow-up | A durable timer, then a new segment in the same workflow | `AgentTask::followups` |
 | Delivery | Activity `agent_deliver` | `AgentTask::deliver`, `AgentHarness::delivery` |
 | Approval notice | Activity `agent_approval_notice`, before each approval wait (section 5) | `Delivery::notify_approval` |
+| Authorization notice | Activity `agent_authorization_notice`, before each connect wait (section 5) | `Delivery::notify_authorization` |
 | Memory | Activity `agent_memory_snapshot`, once per segment | `AgentTask::memory`, `AgentHarness::memory` |
 | Loop guard | A fingerprint of each recorded call, in the workflow | On by default: `AgentTask::loop_guard` |
 
@@ -1306,6 +1374,7 @@ change.
 | `agent_memory_snapshot` | The recorded snapshot, or an empty one. |
 | `agent_deliver` | A stub. No report leaves the harness. |
 | `agent_approval_notice` | A stub. No notice leaves the harness. |
+| `agent_authorization_notice` | A stub. No notice leaves the harness. |
 | `agent_discover_peers` | The recorded peers for the same names, or none. The candidate needs no roster. |
 | A child run of a fan-out | The recorded report of an unused child run with the same delegation chain and task text. With no match, the candidate run fails. No child runs live. |
 | Any other activity, such as `agent_precheck` | No mock. The candidate run fails. |
@@ -1421,6 +1490,7 @@ fork names the source. A worker that holds the same tools runs the fork.
 | The policy | Runs as in the source. Nobody answers a probe, so the approval wait is one second. A gated call times out to a deny. |
 | `agent_deliver` | Never runs. The probe input also sets `deliver` to `false`. |
 | `agent_approval_notice` | Never runs. Nobody answers a probe. |
+| `agent_authorization_notice` | Never runs. A probe never parks a call. |
 | A delegated child | Runs inline, as a probe with the same set. A fan-out child would be a separate run that notifies on its end. |
 | A durable peer | The delegation is refused. The peer runs its own effects. |
 | The workspace | A probe reads it and never moves its head. |

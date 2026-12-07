@@ -17,6 +17,23 @@ pub fn id_width(shared:& [usize], floor: usize, cap: usize) -> (r: usize) requir
 pub proof fn theorem_the_width_is_the_least_safe_width(shared: Seq < usize >, floor: int, cap: int, r: int) requires floor <= r <= cap, safe(shared, cap, r), r == floor || exists | i: int | 0 <= i < shared.len() && #[trigger] shared [i] < cap && r == shared [i] + 1, ensures forall | w: int | floor <= w < r ==>! safe(shared, cap, w),
 pub proof fn theorem_a_width_above_the_shared_count_splits_a_pair(a: Seq < u8 >, b: Seq < u8 >, width: int) requires common(a, b) < width, width <= a.len(), width <= b.len(), ensures a.subrange(0, width) != b.subrange(0, width),
 
+## formal/verus/src/agent_authorization.rs
+pub const MAX_AUTHORIZATION_WAITS: u32 = 3;
+pub enum AskStep { Wait, Refuse, }
+pub enum WaitEnd { Connected, Declined, Unreadable, TimedOut, Interrupted, }
+pub enum ResumeStep { Retry, Refuse, }
+pub open spec fn spec_ask_step(waits: int, can_wait: bool) -> AskStep { if can_wait && waits < MAX_AUTHORIZATION_WAITS as int { AskStep::Wait } else { AskStep::Refuse } }
+pub open spec fn spec_resume_step(end: WaitEnd) -> ResumeStep { match end { WaitEnd::Connected => ResumeStep::Retry, _ => ResumeStep::Refuse, } }
+pub fn ask_step(waits: u32, can_wait: bool) -> (r: AskStep) ensures r == spec_ask_step(waits as int, can_wait),
+pub fn resume_step(end: WaitEnd) -> (r: ResumeStep) ensures r == spec_resume_step(end),
+pub open spec fn runs(waits: int, can_wait: bool, ends: Seq < WaitEnd >) -> int decreases ends.len(), { match spec_ask_step(waits, can_wait) { AskStep::Refuse => 1, AskStep::Wait => if ends.len() == 0 { 1 } else { match spec_resume_step(ends [0]) { ResumeStep::Retry => 1 + runs(waits + 1, can_wait, ends.drop_first()), ResumeStep::Refuse => 1, } }, } }
+proof fn lemma_runs_bound(waits: int, can_wait: bool, ends: Seq < WaitEnd >) requires 0 <= waits <= MAX_AUTHORIZATION_WAITS as int, ensures 1 <= runs(waits, can_wait, ends) <= MAX_AUTHORIZATION_WAITS as int + 1 - waits, decreases ends.len(),
+pub proof fn theorem_a_call_runs_a_bounded_number_of_times(can_wait: bool, ends: Seq < WaitEnd >) ensures 1 <= runs(0, can_wait, ends) <= MAX_AUTHORIZATION_WAITS as int + 1,
+pub proof fn theorem_a_run_that_cannot_wait_never_parks(waits: int, ends: Seq < WaitEnd >) ensures spec_ask_step(waits, false) == AskStep::Refuse, runs(waits, false, ends) == 1,
+pub proof fn theorem_only_connected_retries(end: WaitEnd) ensures (spec_resume_step(end) == ResumeStep::Retry) <==> (end == WaitEnd::Connected),
+proof fn lemma_each_retry_follows_connected(waits: int, can_wait: bool, ends: Seq < WaitEnd >, k: int,) requires 0 <= k, k + 1 <= runs(waits, can_wait, ends), ensures k <= ends.len(), forall | i: int | 0 <= i < k ==> ends [i] == WaitEnd::Connected, decreases ends.len(),
+pub proof fn theorem_a_retry_needs_a_connected_answer(can_wait: bool, ends: Seq < WaitEnd >, k: int,) requires 0 <= k, k + 1 <= runs(0, can_wait, ends), ensures forall | i: int | 0 <= i < k ==> ends [i] == WaitEnd::Connected,
+
 ## formal/verus/src/agent_dedupe.rs
 pub open spec fn spec_is_new(floor: int, seq: int, in_above: bool) -> bool { seq > floor &&! in_above }
 pub open spec fn spec_next_floor(floor: int, next_in_above: bool) -> int { if next_in_above && floor < u64::MAX { floor + 1 } else { floor } }

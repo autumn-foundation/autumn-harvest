@@ -7,8 +7,10 @@
 //! history.
 //!
 //! The crate owns its agent primitives: [`AgentModel`], [`Tool`],
-//! [`ToolPolicy`], [`Approval`] and the message types. It also has the
-//! always-on primitives: [`heartbeat`], [`followup`], [`delivery`],
+//! [`ToolPolicy`], [`Approval`] and the message types. A run can act for an
+//! end user, its [`Principal`]. A tool can ask that user to connect an
+//! account, and the call waits for the answer. See [`authorization`]. It
+//! also has the always-on primitives: [`heartbeat`], [`followup`], [`delivery`],
 //! [`memory`] and [`loop_guard`]. [`context_reset`] lets a long run save
 //! notes and restart from them. A [`Scorer`] checks a run and returns a
 //! recorded [`Verdict`], and [`select`] picks the best draw (issue #2441).
@@ -96,6 +98,7 @@ pub mod answer_check;
 #[cfg(feature = "anthropic")]
 pub mod anthropic;
 pub mod approval;
+pub mod authorization;
 pub mod bounds;
 pub mod consolidate;
 pub mod consolidate_all;
@@ -174,6 +177,9 @@ pub use answer_check::{
     AnswerCheck, CheckAdmission, CheckRequest, agent_answer_check, agent_answer_check_info,
 };
 pub use approval::Approval;
+pub use authorization::{
+    AuthorizationAnswer, AuthorizationRequest, EndUserId, MAX_AUTHORIZATION_WAITS, Principal,
+};
 pub use consolidate::{
     CONSOLIDATE_WORKFLOW_NAME, ConsolidateTask, ConsolidationReport, ConsolidationStop,
     agent_consolidate, agent_consolidate_info,
@@ -183,7 +189,10 @@ pub use consolidate_all::{
     agent_consolidate_all, agent_consolidate_all_info,
 };
 pub use context_reset::{ContextReset, ProgressNotes};
-pub use delivery::{ApprovalNotice, Delivery, LogDelivery, ParkedCall, Report, ReportSource};
+pub use delivery::{
+    ApprovalNotice, AuthorizationNotice, Delivery, LogDelivery, ParkedAuthorization, ParkedCall,
+    Report, ReportSource,
+};
 pub use draw::{Draw, DrawId, run_draws};
 pub use episode::{
     Appended, Cleared, ConsolidationTrigger, Episode, EpisodeLog, EpisodeReset, EpisodeSettings,
@@ -244,11 +253,12 @@ pub use types::{
     PROBE_EFFECT_REFUSED, Probe, RunIdSource, ToolCallRequest, ToolOutcome,
 };
 pub use workflow::{
-    WORKFLOW_NAME, activities, agent_approval_notice, agent_approval_notice_info, agent_deliver,
-    agent_deliver_info, agent_discover_peers, agent_discover_peers_info, agent_loop,
-    agent_loop_info, agent_memory_snapshot, agent_memory_snapshot_info, agent_model_turn,
-    agent_model_turn_info, agent_precheck, agent_precheck_info, agent_tool_call,
-    agent_tool_call_info, register, workflows,
+    WORKFLOW_NAME, activities, agent_approval_notice, agent_approval_notice_info,
+    agent_authorization_notice, agent_authorization_notice_info, agent_deliver, agent_deliver_info,
+    agent_discover_peers, agent_discover_peers_info, agent_loop, agent_loop_info,
+    agent_memory_snapshot, agent_memory_snapshot_info, agent_model_turn, agent_model_turn_info,
+    agent_precheck, agent_precheck_info, agent_tool_call, agent_tool_call_info, register,
+    workflows,
 };
 pub use workspace::{
     DirWorkspaceBlobs, InMemoryWorkspaceBlobs, Workspace, WorkspaceBlobs, WorkspaceFile,

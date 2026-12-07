@@ -35,6 +35,7 @@ use crate::agent::{
 };
 use crate::answer_check::{CheckRequest, admission, agent_answer_check_info};
 use crate::approval::Approval;
+use crate::authorization::AuthorizationAnswer;
 use crate::consolidate::{
     CONSOLIDATE_WORKFLOW_NAME, CONSOLIDATION_ATTR, ConsolidateTask, agent_consolidate_info,
     agent_consolidate_read_info, agent_consolidate_turn_info, agent_consolidate_write_info,
@@ -60,9 +61,9 @@ use crate::sampling::{
 use crate::score::{SampleScore, agent_sample_score_info, agent_score_info, run_score};
 use crate::types::{AgentTask, ModelTurnRequest};
 use crate::workflow::{
-    WORKFLOW_NAME, agent_approval_notice_info, agent_deliver_info, agent_discover_peers_info,
-    agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info, agent_precheck_info,
-    agent_tool_call_info,
+    WORKFLOW_NAME, agent_approval_notice_info, agent_authorization_notice_info, agent_deliver_info,
+    agent_discover_peers_info, agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info,
+    agent_precheck_info, agent_tool_call_info,
 };
 
 /// Register the agent workflows and their activities against `harness`.
@@ -140,6 +141,10 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_approval_notice_info(), move |input| {
         call(input, |parked| h.notify_approval(parked))
+    });
+    let h = Arc::clone(&harness);
+    rt.register_activity_with_body(&agent_authorization_notice_info(), move |input| {
+        call(input, |wait| h.notify_authorization(wait))
     });
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_discover_peers_info(), move |input| {
@@ -579,6 +584,25 @@ pub fn decide(
     approval: &Approval,
 ) -> SqliteResult<()> {
     rt.send_signal(exec, signal, serde_json::to_value(approval)?)
+}
+
+/// Send the answer of the end user to the connect wait that `signal` names
+/// (issue #2954).
+///
+/// Read `signal` from the [`AuthorizationNotice`](crate::AuthorizationNotice)
+/// or from `RunState::WaitingSignal`. An answer for a wait that already
+/// ended stays unread. It never ends a later wait.
+///
+/// # Errors
+///
+/// Returns an error when the runtime cannot record the signal.
+pub fn authorize(
+    rt: &mut SqliteRuntime,
+    exec: ExecutionId,
+    signal: &str,
+    answer: &AuthorizationAnswer,
+) -> SqliteResult<()> {
+    rt.send_signal(exec, signal, serde_json::to_value(answer)?)
 }
 
 /// Send `op` to the durable agent `id`. Start the agent when it has no run.

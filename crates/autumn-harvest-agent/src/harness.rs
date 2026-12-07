@@ -14,9 +14,10 @@ use tracing::Instrument;
 
 use crate::agent::AgentProfile;
 use crate::agent::overlay_store::ProfileOverlayStore;
+use crate::authorization::AUTHORIZATION_REQUIRED;
 use crate::bounds::{exceeds_bytes, json_len};
 use crate::consolidate_all::AgentDirectory;
-use crate::delivery::{Delivery, LogDelivery, ParkedCall, Report};
+use crate::delivery::{Delivery, LogDelivery, ParkedAuthorization, ParkedCall, Report};
 use crate::episode::EpisodeStore;
 use crate::error::{AgentError, ErrorKind};
 use crate::flow::{FlowRules, Released, call_labels};
@@ -1673,6 +1674,8 @@ impl AgentHarness {
             workspace: handle.clone(),
             cancel,
             deadline,
+            principal: request.principal,
+            authorization_waits: request.authorization_waits,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let execution = tool.execute(call.arguments, &ctx);
@@ -1696,6 +1699,11 @@ impl AgentHarness {
                     }
                     outcome
                 }
+                Ok(Err(err)) if err.authorization().is_some() => {
+                    // A call that asks saves no workspace change (issue
+                    // #2954). Its next run starts from the same head.
+                    self.authorization_outcome(&err)
+                }
                 Ok(Err(err)) => {
                     tracing::warn!(tool = %call.name, error = %err, "agent tool call failed");
                     self.error_outcome(err.message())
@@ -1706,6 +1714,34 @@ impl AgentHarness {
                 )),
             },
         )
+    }
+
+    /// The outcome of a call whose tool asks for an authorization (issue
+    /// #2954).
+    ///
+    /// A request that fails its check is a plain error, so the loop never
+    /// parks on it. So is a request whose outcome does not fit the result
+    /// cap, because the engine would refuse the activity result. The content
+    /// is the refusal that the model reads when the call does not run again.
+    fn authorization_outcome(&self, err: &AgentError) -> ToolOutcome {
+        let Some(request) = err.authorization() else {
+            return self.error_outcome(err.message());
+        };
+        match request.clone().checked() {
+            Ok(request) => {
+                let mut outcome = ToolOutcome::error(AUTHORIZATION_REQUIRED);
+                outcome.content = request.refusal("the account is not connected");
+                outcome.authorization = Some(request);
+                let fits = outcome.content.len() <= max_tool_result_bytes(self.max_result_bytes)
+                    && !crate::bounds::exceeds_bytes(&outcome, self.max_result_bytes);
+                if fits {
+                    outcome
+                } else {
+                    self.error_outcome(AUTHORIZATION_TOO_LARGE)
+                }
+            }
+            Err(why) => self.error_outcome(&why),
+        }
     }
 
     #[cfg(feature = "eval")]
@@ -1943,6 +1979,25 @@ impl AgentHarness {
             .await
             .map_err(|_| self.hook_timed_out("ApprovalNoticeTimeout", "the approval notice"))?
             .map_err(|err| model_failure(&err))
+    }
+
+    /// Send the notice of one connect wait to the delivery (issue #2954).
+    ///
+    /// The deadline is the clock of this worker plus the timeout of the wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns the delivery error. A retryable kind retries, and so does a
+    /// send over its time budget.
+    pub async fn notify_authorization(&self, wait: ParkedAuthorization) -> Result<(), String> {
+        let notice = wait.notice(Timestamp::now());
+        tokio::time::timeout(
+            self.hook_timeout,
+            self.delivery.notify_authorization(&notice),
+        )
+        .await
+        .map_err(|_| self.hook_timed_out("AuthorizationNoticeTimeout", "the authorization notice"))?
+        .map_err(|err| model_failure(&err))
     }
 
     /// Ask the precheck whether a heartbeat tick should run. With no
@@ -2289,6 +2344,11 @@ fn share_of(cap: u64, divisor: u64) -> usize {
 fn fit_result(text: String, cap: u64) -> String {
     cut_bytes(text, max_tool_result_bytes(cap))
 }
+
+/// The error of an authorization request whose outcome passes the result
+/// cap (issue #2954).
+const AUTHORIZATION_TOO_LARGE: &str =
+    "the authorization request does not fit the tool result cap; shorten its connect URL or reason";
 
 /// Cut `text` to at most `max` bytes on a char boundary, and mark the cut.
 pub(crate) fn cut_bytes(text: String, max: usize) -> String {

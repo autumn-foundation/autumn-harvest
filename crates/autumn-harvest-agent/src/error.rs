@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::authorization::AuthorizationRequest;
+
 /// The category of an [`AgentError`].
 ///
 /// The loop reads the category of a model failure to decide on a retry. See
@@ -33,6 +35,10 @@ pub enum ErrorKind {
     Budget,
     /// An answer could not be decoded.
     Decode,
+    /// The tool needs the end user to connect an account first (issue
+    /// #2954). The error holds an
+    /// [`AuthorizationRequest`](crate::AuthorizationRequest).
+    AuthorizationRequired,
 }
 
 impl ErrorKind {
@@ -52,6 +58,7 @@ impl ErrorKind {
 pub struct AgentError {
     kind: ErrorKind,
     message: String,
+    authorization: Option<Box<AuthorizationRequest>>,
 }
 
 impl AgentError {
@@ -61,7 +68,29 @@ impl AgentError {
         Self {
             kind,
             message: message.into(),
+            authorization: None,
         }
+    }
+
+    /// A tool error that asks the end user to connect an account (issue
+    /// #2954).
+    ///
+    /// The loop parks the call until the user answers. The answer
+    /// `connected` runs the call again, with the same idempotency key. See
+    /// [`authorization`](crate::authorization).
+    #[must_use]
+    pub fn authorization_required(request: AuthorizationRequest) -> Self {
+        Self {
+            kind: ErrorKind::AuthorizationRequired,
+            message: format!("authorization required for {:?}", request.integration),
+            authorization: Some(Box::new(request)),
+        }
+    }
+
+    /// The request of an [`ErrorKind::AuthorizationRequired`] error.
+    #[must_use]
+    pub fn authorization(&self) -> Option<&AuthorizationRequest> {
+        self.authorization.as_deref()
     }
 
     /// The category.
@@ -97,6 +126,7 @@ mod tests {
             ErrorKind::Tool,
             ErrorKind::Budget,
             ErrorKind::Decode,
+            ErrorKind::AuthorizationRequired,
         ] {
             assert!(!kind.is_retryable(), "{kind:?}");
         }
@@ -108,5 +138,15 @@ mod tests {
         assert_eq!(err.to_string(), "[Tool] boom");
         assert_eq!(err.message(), "boom");
         assert_eq!(err.kind(), ErrorKind::Tool);
+        assert!(err.authorization().is_none());
+    }
+
+    #[test]
+    fn an_authorization_error_holds_its_request() {
+        let request = AuthorizationRequest::new("github");
+        let err = AgentError::authorization_required(request.clone());
+        assert_eq!(err.kind(), ErrorKind::AuthorizationRequired);
+        assert_eq!(err.authorization(), Some(&request));
+        assert!(err.message().contains("github"));
     }
 }

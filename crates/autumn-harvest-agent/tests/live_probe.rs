@@ -74,6 +74,8 @@ fn request(name: &str, read_only: bool, probe: Option<&[ToolEffect]>) -> ToolCal
         skill: None,
         allowed_effects: None,
         probe_effects: probe.map(|effects| effects.iter().copied().collect()),
+        principal: None,
+        authorization_waits: 0,
     }
 }
 

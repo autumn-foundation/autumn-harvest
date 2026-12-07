@@ -240,6 +240,51 @@ async fn a_steer_joins_the_running_op_and_its_own_op_does_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_steer_of_another_end_user_runs_as_its_own_op() {
+    use autumn_harvest_agent::Principal;
+    let (_dir, db) = fresh_db();
+    let recorder = Arc::new(Recorder::default());
+    let model = ScriptedModel::new(vec![
+        rate_limited(),
+        calls(&[("c1", "lookup", json!({}))], 1),
+        answer("checked the order", 1),
+        answer("checked the invoice", 1),
+    ]);
+    let harness = AgentHarness::new(model.clone())
+        .tool(recorded_tool("lookup", ToolEffect::ReadOnly, &recorder))
+        .agent(AgentProfile::new("support"));
+    let mut rt = runtime(&db, harness);
+    let agent = id("steer-9");
+    let first = AgentOp::message("check the order").acting_for(Principal::end_user("u-a"));
+    sqlite::send(&mut rt, &agent, &first, None).unwrap();
+    sqlite::drive(&mut rt, &agent).await.unwrap();
+
+    // Issue #2954: a steer of user B never joins the op of user A.
+    let steer = AgentOp::urgent("also check the invoice", "s-9", Urgency::Steer)
+        .acting_for(Principal::end_user("u-b"));
+    sqlite::send(&mut rt, &agent, &steer, Some("s-9")).unwrap();
+    drive_later(&mut rt, &agent, 60).await;
+    sqlite::drive(&mut rt, &agent).await.unwrap();
+
+    let user_texts = |at: usize| -> Vec<String> {
+        model.requests()[at]
+            .messages
+            .iter()
+            .filter(|message| message.role == ChatRole::User)
+            .filter_map(|message| match message.content.first() {
+                Some(ContentPart::Text(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    // The turn after the tool round of user A holds no text of user B.
+    assert_eq!(user_texts(2), ["check the order"]);
+    let state = state(&rt, &agent).await;
+    assert_eq!(state.segments, 2, "the steer op ran a segment of its own");
+    assert_eq!(state.last_answer.as_deref(), Some("checked the invoice"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_steer_taken_by_a_failed_op_runs_later_as_its_own_op() {
     let (_dir, db) = fresh_db();
     let recorder = Arc::new(Recorder::default());
