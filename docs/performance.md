@@ -3094,6 +3094,10 @@ standalone note rather than part of the claim-path attribution table above:
   — `fork::settle_holds` indexes the source terminals once per batch. The
   race-loser hold and scope-cancel paths go from cubic to quadratic in K.
   Hold at K=400: -82.3% instructions. At K=800: -90.6%.
+* [`docs/performance-fork-decision-compare.md`](performance-fork-decision-compare.md)
+  — `fork::settle_holds` compares the source and fork decisions once per
+  batch, not once per held loser. Baseline: the input comparison is 66.59% of
+  the race-loser hold path at K=400.
 * [`docs/performance-fork-validate.md`](performance-fork-validate.md)
   — the pure checks of one fork request, `reset::resolve_reset_point` then
   `fork::validate_fork` (issue #2000). The cost is linear in the history:
