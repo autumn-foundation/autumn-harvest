@@ -138,7 +138,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 futures = { workspace = true }
 lru = "0.19.0"
-croner = { version = "4.0", default-features = false }
+croner = { version = "5.0", default-features = false }
 seahash = "4.1"
 rand = { workspace = true }
 deadpool = { workspace = true, optional = true }
