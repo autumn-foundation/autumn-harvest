@@ -35,7 +35,8 @@ use crate::agent::{
 };
 use crate::answer_check::{CheckRequest, admission, agent_answer_check_info};
 use crate::approval::Approval;
-use crate::authorization::AuthorizationAnswer;
+use crate::authorization::{AuthorizationAnswer, EndUserId};
+use crate::connect_waits::{AUTHORIZATION_ATTR, PendingAuthorization, open_authorization_waits};
 use crate::consolidate::{
     CONSOLIDATE_WORKFLOW_NAME, CONSOLIDATION_ATTR, ConsolidateTask, agent_consolidate_info,
     agent_consolidate_read_info, agent_consolidate_turn_info, agent_consolidate_write_info,
@@ -603,6 +604,73 @@ pub fn authorize(
     answer: &AuthorizationAnswer,
 ) -> SqliteResult<()> {
     rt.send_signal(exec, signal, serde_json::to_value(answer)?)
+}
+
+/// The open connect waits of the run `exec`, oldest first (issue #2965).
+///
+/// Answer each one with [`authorize`]. A wait is open until its answer is
+/// read, its deadline fires, or an interrupt ends it. An answer that is sent
+/// but not driven yet still shows its wait. The read covers this run only,
+/// not its child runs. See [`crate::connect_waits`].
+///
+/// # Errors
+///
+/// Returns an error when the run does not exist or the read fails.
+pub fn pending_authorizations(
+    rt: &SqliteRuntime,
+    exec: ExecutionId,
+) -> SqliteResult<Vec<PendingAuthorization>> {
+    let history = rt.load_history(exec)?;
+    Ok(open_authorization_waits(exec, &history, |_signal| false))
+}
+
+/// The open connect waits of the end user `end_user`, over every running
+/// agent run (issue #2965).
+///
+/// Call it when the user connects an account, and answer each wait with
+/// [`authorize`]. It reads only the runs that carry [`AUTHORIZATION_ATTR`].
+/// A wait whose notice was over the activity input cap names no end user,
+/// so this read skips it.
+///
+/// # Errors
+///
+/// Returns an error when a read fails.
+pub fn waiting_authorizations(
+    rt: &SqliteRuntime,
+    end_user: &EndUserId,
+) -> SqliteResult<Vec<PendingAuthorization>> {
+    let mut runs = Vec::new();
+    for workflow_name in [WORKFLOW_NAME, AGENT_WORKFLOW_NAME] {
+        let filter = ExecutionFilter::new()
+            .workflow_name(workflow_name)
+            .state("RUNNING")
+            .search_attribute(AUTHORIZATION_ATTR, serde_json::json!(true));
+        let mut cursor = None;
+        loop {
+            let page =
+                cursor.map_or_else(|| filter.clone(), |cursor| filter.clone().before(cursor));
+            let found = rt.list_executions(&page)?;
+            runs.extend(
+                found
+                    .executions
+                    .iter()
+                    .filter_map(autumn_harvest_sqlite::ExecutionSummary::execution_id),
+            );
+            match found.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+    }
+    let mut waits = Vec::new();
+    for exec in runs {
+        let open = pending_authorizations(rt, exec)?;
+        waits.extend(
+            open.into_iter()
+                .filter(|wait| wait.end_user() == Some(end_user)),
+        );
+    }
+    Ok(waits)
 }
 
 /// Send `op` to the durable agent `id`. Start the agent when it has no run.

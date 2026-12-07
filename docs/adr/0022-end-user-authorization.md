@@ -80,6 +80,10 @@ call.
 - `ToolCallRequest`, `ToolOutcome`, `AgentTask`, `UserMessage` and
   `AgentProfile` have new public fields. A struct literal of one of them
   must add the fields. `ToolContext::new` and `AgentTask::new` set them.
-- A list of pending connect waits on Postgres is not in this change. The
-  notice carries each field that an answer needs. The agent status of a
-  durable agent is `waiting_authorization` during a wait.
+- The notice carries each field that an answer needs. The agent status of
+  a durable agent is `waiting_authorization` during a wait.
+- Issue #2965 adds the list of open waits, by run and by end user, on both
+  backends. It reads the history, so it adds no event. A run that parks
+  sets the search attribute `agent_authorization` with its notice, so the
+  cross-run read lists only those runs. The attribute stays set, because
+  the history decides which waits are open.

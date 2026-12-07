@@ -48,6 +48,7 @@ use crate::authorization::{
 use crate::bounds::{
     RoundBudget, full_round_resets, json_len, reaches_percent, reset_due, sibling_cap,
 };
+use crate::connect_waits::AUTHORIZATION_ATTR;
 use crate::context_reset::{self, ProgressNotes, SAVE_PROGRESS_TOOL};
 use crate::delivery::{
     ParkedAuthorization, ParkedCall, Report, ReportSource, cut_arguments, report_text,
@@ -2544,6 +2545,13 @@ async fn await_authorization(
         request: wait.asked.clone(),
         timeout_secs: task.authorization_timeout_secs,
     };
+    // A list query finds the run by this mark (issue #2965). The upsert
+    // appends no event, so an old history replays unchanged. It goes
+    // with the notice in one commit, so a list never misses a noticed wait.
+    let mark = [(AUTHORIZATION_ATTR.to_owned(), Some(serde_json::json!(true)))];
+    if let Err(err) = ctx.upsert_search_attrs(mark) {
+        tracing::warn!(error = %err, "the authorization mark was not set");
+    }
     // The result changes nothing. Only an answer ends the wait.
     if authorization_notice_fits(ctx, &parked)? {
         tolerate(
