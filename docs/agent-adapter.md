@@ -617,6 +617,38 @@ answer with `sqlite::authorize` or `postgres::authorize`. The notice follows
 the rules of the approval notice: dedupe on `AuthorizationNotice::key`, and
 a failed notice never ends the wait. The default only logs the names.
 
+The app can also find the open waits itself (issue #2965). It needs them
+when a notice is lost, or when the user connects from another place, such
+as a San Mateo connection webhook:
+
+| Read | What it returns |
+| --- | --- |
+| `postgres::pending_authorizations(&pg, exec)`, `sqlite::pending_authorizations(&rt, exec)` | The open connect waits of one run, oldest first. |
+| `postgres::waiting_authorizations(&pg, &end_user)`, `sqlite::waiting_authorizations(&rt, &end_user)` | The open connect waits of one end user, over every running agent run. |
+| `postgres::run_state(&pg, exec)` | `WaitingSignal` with the connect signal, when the run has no open approval wait. |
+
+Each `PendingAuthorization` holds the execution id, the signal and the
+notice. Answer each wait with `authorize`:
+
+```rust,no_run
+# use autumn_harvest_agent::{AuthorizationAnswer, EndUserId, postgres};
+# async fn example(pg: &postgres::PostgresAgents) -> autumn_harvest::error::HarvestResult<()> {
+let user = EndUserId::new("u-42");
+for wait in postgres::waiting_authorizations(pg, &user).await? {
+    if wait.integration() == Some("github") {
+        postgres::authorize(pg, wait.execution_id, &wait.signal, &AuthorizationAnswer::Connected)
+            .await?;
+    }
+}
+# Ok(())
+# }
+```
+
+A run that parks sets the search attribute `agent_authorization`, so the
+cross-run read lists only those runs. The history decides which waits are
+still open. A wait whose notice was over the activity input cap names no
+end user, so only `pending_authorizations` shows it.
+
 The resume never skips the check of the tool, because the tool runs again
 and reads the credential again. The request goes into history, so put no
 token in the link. The connect page signs the user in and checks that the

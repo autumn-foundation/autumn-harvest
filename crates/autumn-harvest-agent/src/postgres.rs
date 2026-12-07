@@ -47,7 +47,8 @@ use serde_json::Value;
 use crate::agent::{AGENT_WORKFLOW_NAME, Agent, AgentId, AgentOp, AgentState, Control, agent_info};
 use crate::agent::{INTERRUPT_SIGNAL, Interrupt};
 use crate::approval::{Approval, approval_call_id};
-use crate::authorization::AuthorizationAnswer;
+use crate::authorization::{AuthorizationAnswer, EndUserId};
+use crate::connect_waits::{AUTHORIZATION_ATTR, PendingAuthorization, open_authorization_waits};
 use crate::consolidate::{CONSOLIDATE_WORKFLOW_NAME, ConsolidateTask};
 use crate::consolidate_all::{
     AgentDirectory, CONSOLIDATE_ALL_WORKFLOW_NAME, ConsolidateAll, LastPass,
@@ -649,7 +650,7 @@ pub enum RunState {
     Completed(Value),
     /// The run failed with this error.
     Failed(String),
-    /// The run waits for the approval signal with this name.
+    /// The run waits for the approval or connect signal with this name.
     WaitingSignal(String),
     /// The run ended in another terminal state, such as `CANCELLED`.
     Ended {
@@ -665,7 +666,9 @@ pub enum RunState {
 /// Where the run `exec` stands now.
 ///
 /// A running run with an open approval wait reads as
-/// [`RunState::WaitingSignal`], with the first open wait.
+/// [`RunState::WaitingSignal`], with the first open wait. A run with no open
+/// approval wait and an open connect wait reads the same, with that wait
+/// (issue #2965).
 ///
 /// # Errors
 ///
@@ -687,11 +690,16 @@ pub async fn run_state(pg: &PostgresAgents, exec: ExecutionId) -> HarvestResult<
         }
         _ => {
             drop(conn);
-            pending_approvals(pg, exec)
-                .await?
-                .into_iter()
-                .next()
-                .map_or(RunState::Running, RunState::WaitingSignal)
+            match pending_approvals(pg, exec).await?.into_iter().next() {
+                Some(signal) => RunState::WaitingSignal(signal),
+                None => pending_authorizations(pg, exec)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .map_or(RunState::Running, |wait| {
+                        RunState::WaitingSignal(wait.signal)
+                    }),
+            }
         }
     };
     Ok(state)
@@ -746,6 +754,80 @@ pub async fn pending_approvals(
     let mut open = open_approval_waits(&history.events);
     open.retain(|signal| !queued.iter().any(|row| &row.signal_name == signal));
     Ok(open)
+}
+
+/// The open connect waits of the run `exec`, oldest first (issue #2965).
+///
+/// Answer each one with [`authorize`]. A wait is open until its answer
+/// arrives, its deadline fires, or an interrupt ends it. An answer that is
+/// queued but not yet read also closes the wait. The read covers this run
+/// only, not its child runs. See [`crate::connect_waits`].
+///
+/// # Errors
+///
+/// Returns an error when a read fails.
+pub async fn pending_authorizations(
+    pg: &PostgresAgents,
+    exec: ExecutionId,
+) -> HarvestResult<Vec<PendingAuthorization>> {
+    let mut conn = pg.conn(pg.shard_of(exec).await?).await?;
+    let queued = autumn_harvest::signal::load_pending_signals(&conn, exec).await?;
+    let history =
+        autumn_harvest::store::load_history_with_codecs(&mut conn, exec, &pg.codecs).await?;
+    Ok(open_authorization_waits(exec, &history.events, |signal| {
+        queued.iter().any(|row| row.signal_name == signal)
+    }))
+}
+
+/// The open connect waits of the end user `end_user`, over every running
+/// agent run on each database (issue #2965).
+///
+/// Call it when the user connects an account, for example from a San Mateo
+/// connection webhook, and answer each wait with [`authorize`]. It reads only
+/// the runs that carry [`AUTHORIZATION_ATTR`]. A wait whose notice was over
+/// the activity input cap names no end user, so this read skips it. Read it
+/// with [`pending_authorizations`].
+///
+/// # Errors
+///
+/// Returns an error when a read fails.
+pub async fn waiting_authorizations(
+    pg: &PostgresAgents,
+    end_user: &EndUserId,
+) -> HarvestResult<Vec<PendingAuthorization>> {
+    let attrs = serde_json::json!({ AUTHORIZATION_ATTR: true });
+    let mut runs = Vec::new();
+    for shard in pg.group_shards() {
+        let mut conn = pg.conn(shard).await?;
+        for workflow_name in [WORKFLOW_NAME, AGENT_WORKFLOW_NAME] {
+            let mut after = None;
+            loop {
+                let page = list_running_with_search_attrs(
+                    &mut conn,
+                    workflow_name,
+                    &attrs,
+                    after,
+                    SCAN_PAGE,
+                )
+                .await?;
+                let full = page.len() >= SCAN_PAGE as usize;
+                after = page.last().map(|(exec, _id)| *exec);
+                runs.extend(page.into_iter().map(|(exec, _id)| exec));
+                if !full {
+                    break;
+                }
+            }
+        }
+    }
+    let mut waits = Vec::new();
+    for exec in runs {
+        let open = pending_authorizations(pg, exec).await?;
+        waits.extend(
+            open.into_iter()
+                .filter(|wait| wait.end_user() == Some(end_user)),
+        );
+    }
+    Ok(waits)
 }
 
 /// The open approval waits of `events`, in the order that they started.

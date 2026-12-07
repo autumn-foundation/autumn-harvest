@@ -15,6 +15,8 @@
 //! - One consolidation firing serves each agent of a scheduled kind, and
 //!   skips an idle agent and an agent whose pass still runs.
 //! - A two-shard target finds the run on the shard that the router picked.
+//! - A connect wait reads as `WaitingSignal`, lists by run and by end user,
+//!   and leaves both lists after its answer (issue #2965).
 //!
 //! The tests use `HARVEST_TEST_DATABASE_URL` when it is set. Point it at a
 //! dedicated database, and pass `--test-threads=1`. Each worker also polls
@@ -46,8 +48,9 @@ use autumn_harvest_agent::mesh_control::MeshSpend;
 use autumn_harvest_agent::postgres::{self, Directory, LedgerSpend, PostgresAgents, RunState};
 use autumn_harvest_agent::{
     AgentError, AgentHarness, AgentId, AgentMemory, AgentModel, AgentOp, AgentProfile, AgentReport,
-    AgentState, AgentStatus, AgentTask, Approval, BoxFuture, ChatRequest, ChatResponse, ChatRole,
-    ContentPart, InMemoryMemoryStore, Rule, ToolEffect, ToolRules,
+    AgentState, AgentStatus, AgentTask, Approval, AuthorizationAnswer, AuthorizationRequest,
+    BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, EndUserId, FnTool,
+    InMemoryMemoryStore, Principal, Rule, ToolEffect, ToolRules,
 };
 use common::{Recorder, Reply, ScriptedModel, TryFnModel, answer, calls, recorded_tool};
 use diesel_async::pooled_connection::AsyncDieselConnectionManager;
@@ -1188,5 +1191,91 @@ async fn a_notice_over_the_worker_cap_is_skipped_and_the_run_fails_cleanly() {
     assert!(
         !matches!(replay.status, ReplayStatus::NonDeterminismDetected { .. }),
         "{replay}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connect_wait_lists_by_run_and_by_end_user() {
+    let (url, _container) = database().await;
+    let queue = unique("pg-connect");
+    let user = unique("user");
+    let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tool = {
+        let connected = Arc::clone(&connected);
+        FnTool::new(
+            "github_issues",
+            "List the GitHub issues of the user.",
+            json!({"type": "object"}),
+            move |_input: serde_json::Value| {
+                let connected = Arc::clone(&connected);
+                async move {
+                    if connected.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Ok(json!({"issues": [1]}));
+                    }
+                    Err(AgentError::authorization_required(
+                        AuthorizationRequest::new("github")
+                            .connect_url("https://app.example/connect?integration=github"),
+                    ))
+                }
+            },
+        )
+        .effect(ToolEffect::ReadOnly)
+        .shared()
+    };
+    let model = ScriptedModel::new(vec![
+        calls(&[("g1", "github_issues", json!({}))], 3),
+        answer("one issue", 2),
+    ]);
+    let harness = AgentHarness::new(model).tool(tool);
+    let pg = PostgresAgents::single(pool(&url)).with_queue(&queue);
+    let _worker = run_worker(&url, &queue, harness, &[ShardId::new(0)]);
+
+    let task = AgentTask::new("List my issues.").principal(Principal::end_user(user.as_str()));
+    let exec = postgres::start(&pg, &task).await.unwrap();
+    let RunState::WaitingSignal(signal) = postgres::wait_run(&pg, exec, LIMIT).await.unwrap()
+    else {
+        panic!("the run should wait for a connect answer");
+    };
+    assert!(signal.starts_with("tool_authorization:"), "{signal}");
+    let open = postgres::pending_authorizations(&pg, exec).await.unwrap();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].signal, signal);
+    assert_eq!(open[0].integration(), Some("github"));
+    let end_user = EndUserId::new(user.as_str());
+    let mine = postgres::waiting_authorizations(&pg, &end_user)
+        .await
+        .unwrap();
+    assert_eq!(mine, open, "the cross-run list finds the run of the user");
+    let nobody = EndUserId::new(unique("nobody"));
+    assert_eq!(
+        postgres::waiting_authorizations(&pg, &nobody)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    connected.store(true, std::sync::atomic::Ordering::SeqCst);
+    postgres::authorize(&pg, exec, &signal, &AuthorizationAnswer::Connected)
+        .await
+        .unwrap();
+    let RunState::Completed(output) = postgres::wait_run(&pg, exec, LIMIT).await.unwrap() else {
+        panic!("the run should complete");
+    };
+    let report: AgentReport = serde_json::from_value(output).unwrap();
+    assert_eq!(report.text, "one issue");
+    assert_eq!(
+        postgres::pending_authorizations(&pg, exec)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        postgres::waiting_authorizations(&pg, &end_user)
+            .await
+            .unwrap()
+            .len(),
+        0
     );
 }

@@ -100,6 +100,7 @@ pub mod anthropic;
 pub mod approval;
 pub mod authorization;
 pub mod bounds;
+pub mod connect_waits;
 pub mod consolidate;
 pub mod consolidate_all;
 pub mod context_reset;
@@ -180,6 +181,7 @@ pub use approval::Approval;
 pub use authorization::{
     AuthorizationAnswer, AuthorizationRequest, EndUserId, MAX_AUTHORIZATION_WAITS, Principal,
 };
+pub use connect_waits::{AUTHORIZATION_ATTR, PendingAuthorization};
 pub use consolidate::{
     CONSOLIDATE_WORKFLOW_NAME, ConsolidateTask, ConsolidationReport, ConsolidationStop,
     agent_consolidate, agent_consolidate_info,

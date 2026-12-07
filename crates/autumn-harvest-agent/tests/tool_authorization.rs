@@ -10,6 +10,8 @@
 //!   model reads the link;
 //! - a tool that keeps asking stops after `MAX_AUTHORIZATION_WAITS` waits;
 //! - an unattended run never parks;
+//! - the open waits list by run and by end user, and each answer, deadline
+//!   and interrupt takes its wait off the list (issue #2965);
 //! - each history replays strictly.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -25,8 +27,9 @@ use autumn_harvest_agent::authorization::{AUTHORIZATION_REQUIRED, authorization_
 use autumn_harvest_agent::delivery::{AuthorizationNotice, Delivery, Report};
 use autumn_harvest_agent::{
     AgentError, AgentHarness, AgentId, AgentOp, AgentProfile, AgentStop, AgentTask,
-    AuthorizationAnswer, AuthorizationRequest, BoxFuture, FnTool, MAX_AUTHORIZATION_WAITS,
-    Principal, ToolContext, ToolEffect, Urgency, agent_info, agent_loop_info, sqlite,
+    AuthorizationAnswer, AuthorizationRequest, BoxFuture, EndUserId, FnTool,
+    MAX_AUTHORIZATION_WAITS, PendingAuthorization, Principal, ToolContext, ToolEffect, Urgency,
+    agent_info, agent_loop_info, sqlite,
 };
 use autumn_harvest_sqlite::{ExecutionId, RunState, SqliteRuntime};
 use common::{ScriptedModel, answer, calls, report, runtime, tool_results};
@@ -266,6 +269,11 @@ async fn refused_by(answer: Option<Value>, advance: Option<i64>) -> (Value, Arc<
     let report = report(state);
     assert_eq!(report.stop, AgentStop::Completed);
     assert_replays(&rt, exec).await;
+    assert_eq!(
+        sqlite::pending_authorizations(&rt, exec).unwrap().len(),
+        0,
+        "an ended wait is off the list"
+    );
     (refusal(&report), account)
 }
 
@@ -509,10 +517,26 @@ async fn a_durable_agent_resumes_after_connect() {
     assert_eq!(seen[0].wait.agent_id.as_ref(), Some(&agent));
     assert_eq!(seen[0].wait.principal, Some(Principal::end_user("u-2")));
 
-    account.connect();
     let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+    assert_eq!(
+        signals(&sqlite::waiting_authorizations(&rt, &EndUserId::new("u-2")).unwrap()),
+        vec![signal.clone()],
+        "the live wait of a durable agent lists for its end user"
+    );
+    assert_eq!(
+        signals(&sqlite::pending_authorizations(&rt, exec).unwrap()),
+        vec![signal.clone()]
+    );
+
+    account.connect();
     sqlite::authorize(&mut rt, exec, &signal, &AuthorizationAnswer::Connected).unwrap();
     sqlite::drive(&mut rt, &agent).await.unwrap();
+    assert_eq!(
+        sqlite::waiting_authorizations(&rt, &EndUserId::new("u-2"))
+            .unwrap()
+            .len(),
+        0
+    );
     assert_eq!(
         agent_results(&rt, &agent).await,
         vec![json!({"issues": [1, 2]}).to_string()]
@@ -533,9 +557,17 @@ async fn an_interrupt_ends_a_connect_wait() {
     let mut rt = runtime(&db, harness);
     let agent = AgentId::new("support", "acct-3").unwrap();
     agent_parked(&mut rt, &agent, &AgentOp::message("list my issues")).await;
+    let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+    assert_eq!(sqlite::pending_authorizations(&rt, exec).unwrap().len(), 1);
     let stop = AgentOp::urgent("never mind", "m-2", Urgency::Interrupt);
     sqlite::send(&mut rt, &agent, &stop, Some("m-2")).unwrap();
     sqlite::drive(&mut rt, &agent).await.unwrap();
+    let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+    assert_eq!(
+        sqlite::pending_authorizations(&rt, exec).unwrap().len(),
+        0,
+        "an interrupt takes the wait off the list"
+    );
     let results = agent_results(&rt, &agent).await;
     assert_eq!(results.len(), 1, "{results:?}");
     assert!(results[0].contains("interrupted"), "{results:?}");
@@ -550,4 +582,74 @@ async fn an_interrupt_ends_a_connect_wait() {
 fn a_heartbeat_op_acts_for_nobody() {
     let op = AgentOp::HeartbeatTick.acting_for(Principal::end_user("u-1"));
     assert!(matches!(op, AgentOp::HeartbeatTick));
+}
+
+/// The signals of `waits`, in order.
+fn signals(waits: &[PendingAuthorization]) -> Vec<String> {
+    waits.iter().map(|wait| wait.signal.clone()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_open_waits_list_by_run_and_by_end_user() {
+    let (_dir, db) = fresh_db();
+    let (account, notices) = (Account::new(), Arc::new(Notices::default()));
+    let replies = vec![
+        calls(&[("g1", "github_issues", json!({}))], 1),
+        calls(&[("g2", "github_issues", json!({}))], 1),
+        answer("two issues", 1),
+    ];
+    let mut rt = runtime(&db, harness(replies, &account, &notices));
+    let first = sqlite::start(&mut rt, &task()).unwrap();
+    let first_signal = parked(&mut rt, first).await;
+    let other = task().principal(Principal::end_user("u-2"));
+    let second = sqlite::start(&mut rt, &other).unwrap();
+    let second_signal = parked(&mut rt, second).await;
+
+    let open = sqlite::pending_authorizations(&rt, first).unwrap();
+    assert_eq!(signals(&open), vec![first_signal.clone()]);
+    assert_eq!(open[0].execution_id, first);
+    assert_eq!(open[0].end_user(), Some(&EndUserId::new("u-1")));
+    assert_eq!(open[0].integration(), Some("github"));
+    let notice = open[0].notice.as_ref().expect("the notice");
+    assert_eq!(notice.request.connect_url.as_deref(), Some(CONNECT_URL));
+    assert_eq!(notice.tool, "github_issues");
+
+    let mine = sqlite::waiting_authorizations(&rt, &EndUserId::new("u-1")).unwrap();
+    assert_eq!(signals(&mine), vec![first_signal.clone()]);
+    let theirs = sqlite::waiting_authorizations(&rt, &EndUserId::new("u-2")).unwrap();
+    assert_eq!(signals(&theirs), vec![second_signal]);
+    assert_eq!(theirs[0].execution_id, second);
+    assert_eq!(
+        sqlite::waiting_authorizations(&rt, &EndUserId::new("u-3"))
+            .unwrap()
+            .len(),
+        0
+    );
+
+    account.connect();
+    for wait in mine {
+        sqlite::authorize(
+            &mut rt,
+            wait.execution_id,
+            &wait.signal,
+            &AuthorizationAnswer::Connected,
+        )
+        .unwrap();
+    }
+    let done = report(rt.run_until_blocked(first).await.unwrap());
+    assert_eq!(done.text, "two issues");
+    assert_eq!(sqlite::pending_authorizations(&rt, first).unwrap().len(), 0);
+    assert_eq!(
+        sqlite::waiting_authorizations(&rt, &EndUserId::new("u-1"))
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        sqlite::waiting_authorizations(&rt, &EndUserId::new("u-2"))
+            .unwrap()
+            .len(),
+        1,
+        "the answer for one user leaves the other wait open"
+    );
 }
