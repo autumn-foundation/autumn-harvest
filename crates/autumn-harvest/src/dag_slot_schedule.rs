@@ -12,7 +12,8 @@
 //!
 //! List scheduling is a heuristic. Its makespan is at most twice the optimum
 //! (Graham's bound). It is not monotone either: one more slot can make a rare
-//! DAG finish later. `min_slots` therefore scans every slot count from one up.
+//! DAG finish later. `min_slots` therefore scans the slot counts in order.
+//! It starts at the fewest slots that can hold the total task time.
 
 use crate::dag::DagDefinition;
 use crate::dag_slack::DagSlackReport;
@@ -105,14 +106,61 @@ impl<'a> DagSlotScheduler<'a> {
     /// Schedule the run on `slots` worker slots.
     #[must_use]
     pub fn schedule(&self, slots: NonZeroUsize) -> SlotSchedule {
+        let run = self.run(&self.downstreams(), slots);
+        self.placed(slots, &run)
+    }
+
+    /// Fewest slots whose schedule finishes by `target`.
+    ///
+    /// Returns `None` when `target` is shorter than the run time with
+    /// unlimited slots. No slot count can meet that target.
+    #[must_use]
+    pub fn min_slots(&self, target: Duration) -> Option<SlotSchedule> {
+        if target < self.report.makespan {
+            return None;
+        }
+        // With one slot per task, every task starts at its earliest start.
+        // So the scan always ends by that slot count.
+        let last = self.report.tasks.len().max(1);
+        // `k` slots hold at most `k * makespan` of busy time. A slot count
+        // under `work / target` therefore misses the target, and the scan
+        // starts at that bound. It skips no slot count that can succeed.
+        let work: u128 = self
+            .report
+            .tasks
+            .iter()
+            .map(|t| t.duration.as_nanos())
+            .sum();
+        let first = match target.as_nanos() {
+            0 => 1,
+            per_slot => usize::try_from(work.div_ceil(per_slot)).unwrap_or(last),
+        }
+        .clamp(1, last);
+        // The scan rejects most slot counts, so it builds the edge lists once
+        // and builds placements only for the slot count it returns.
+        let downstreams = self.downstreams();
+        (first..=last).filter_map(NonZeroUsize::new).find_map(|k| {
+            let run = self.run(&downstreams, k);
+            (run.makespan <= target).then(|| self.placed(k, &run))
+        })
+    }
+
+    /// Downstream task indices of each task.
+    fn downstreams(&self) -> Vec<Vec<usize>> {
         let tasks = self.dag.tasks();
-        let mut waiting: Vec<usize> = tasks.iter().map(|t| t.upstreams.len()).collect();
         let mut downstreams: Vec<Vec<usize>> = vec![Vec::new(); tasks.len()];
         for (i, task) in tasks.iter().enumerate() {
             for &up in &task.upstreams {
                 downstreams[up].push(i);
             }
         }
+        downstreams
+    }
+
+    /// Run the list scheduler on `slots` slots.
+    fn run(&self, downstreams: &[Vec<usize>], slots: NonZeroUsize) -> Run {
+        let tasks = self.dag.tasks();
+        let mut waiting: Vec<usize> = tasks.iter().map(|t| t.upstreams.len()).collect();
 
         // Each heap pops its smallest key first. A ready task sorts by its
         // latest start, then by index, so the order is deterministic.
@@ -174,6 +222,22 @@ impl<'a> DagSlotScheduler<'a> {
             }
         }
 
+        let makespan = self
+            .report
+            .tasks
+            .iter()
+            .map(|task| start[task.index] + task.duration)
+            .max()
+            .unwrap_or(Duration::ZERO);
+        Run {
+            start,
+            slot_of,
+            makespan,
+        }
+    }
+
+    /// Build the placements of one run.
+    fn placed(&self, slots: NonZeroUsize, run: &Run) -> SlotSchedule {
         let placements: Vec<SlotPlacement> = self
             .report
             .tasks
@@ -181,40 +245,25 @@ impl<'a> DagSlotScheduler<'a> {
             .map(|task| SlotPlacement {
                 index: task.index,
                 name: task.name.clone(),
-                slot: slot_of[task.index],
-                start: start[task.index],
-                finish: start[task.index] + task.duration,
+                slot: run.slot_of[task.index],
+                start: run.start[task.index],
+                finish: run.start[task.index] + task.duration,
             })
             .collect();
-        let makespan = placements
-            .iter()
-            .map(|p| p.finish)
-            .max()
-            .unwrap_or(Duration::ZERO);
         SlotSchedule {
             slots: slots.get(),
-            makespan,
-            delay: makespan.saturating_sub(self.report.makespan),
+            makespan: run.makespan,
+            delay: run.makespan.saturating_sub(self.report.makespan),
             placements,
         }
     }
+}
 
-    /// Fewest slots whose schedule finishes by `target`.
-    ///
-    /// Returns `None` when `target` is shorter than the run time with
-    /// unlimited slots. No slot count can meet that target.
-    #[must_use]
-    pub fn min_slots(&self, target: Duration) -> Option<SlotSchedule> {
-        if target < self.report.makespan {
-            return None;
-        }
-        // With one slot per task, every task starts at its earliest start.
-        // So the scan always ends by that slot count.
-        (1..=self.report.tasks.len().max(1))
-            .filter_map(NonZeroUsize::new)
-            .map(|k| self.schedule(k))
-            .find(|plan| plan.makespan <= target)
-    }
+/// Start time and slot of each task in one list-scheduled run.
+struct Run {
+    start: Vec<Duration>,
+    slot_of: Vec<Option<usize>>,
+    makespan: Duration,
 }
 
 #[cfg(test)]
@@ -349,6 +398,24 @@ mod tests {
         let plan = scheduler.min_slots(report.makespan).unwrap();
         assert!(plan.slots <= upper);
         assert_eq!(plan.makespan, report.makespan);
+    }
+
+    /// The scan from the work bound returns what a scan from one slot returns.
+    #[test]
+    fn min_slots_matches_a_scan_from_one_slot() {
+        for (dag, report) in [diamond(), fan()] {
+            let scheduler = DagSlotScheduler::new(&dag, &report);
+            for ms in (0..=12_000).step_by(250) {
+                let target = Duration::from_millis(ms);
+                let scan = (target >= report.makespan).then(|| {
+                    (1..=report.tasks.len())
+                        .map(|k| scheduler.schedule(slots(k)))
+                        .find(|plan| plan.makespan <= target)
+                        .unwrap()
+                });
+                assert_eq!(scheduler.min_slots(target), scan, "target {target:?}");
+            }
+        }
     }
 
     #[test]

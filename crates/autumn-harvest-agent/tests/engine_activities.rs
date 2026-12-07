@@ -65,6 +65,7 @@ fn turn_request() -> ModelTurnRequest {
         messages: vec![ChatMessage::text(ChatRole::User, "go")],
         max_output_tokens: Some(64),
         read_only: false,
+        unattended: false,
         memory_scope: None,
         extra_tools: Vec::new(),
         tenant: None,
@@ -177,6 +178,8 @@ async fn the_tool_handler_runs_the_named_tool_with_its_context() {
         },
         workspace: None,
         probe_effects: None,
+        principal: None,
+        authorization_waits: 0,
     };
 
     let info = agent_tool_call_info();
@@ -187,6 +190,162 @@ async fn the_tool_handler_runs_the_named_tool_with_its_context() {
 
     assert!(!outcome.is_error);
     assert_eq!(recorder.runs(), vec![json!({"k": 1})]);
+}
+
+fn tool_request(name: &str) -> ToolCallRequest {
+    ToolCallRequest {
+        skill: None,
+        allowed_effects: None,
+        run_id: "run-1".into(),
+        session_id: None,
+        step: 0,
+        memory_scope: None,
+        read_only: false,
+        allowed_tools: None,
+        labels: None,
+        flow_labels: std::collections::BTreeSet::new(),
+        call: ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: json!({}),
+        },
+        workspace: None,
+        probe_effects: None,
+        principal: None,
+        authorization_waits: 0,
+    }
+}
+
+/// A tool that answers the time left of its call, in whole seconds.
+fn clock_tool() -> Arc<dyn autumn_harvest_agent::Tool> {
+    autumn_harvest_agent::FnTool::with_context(
+        "clock",
+        "The time left.",
+        json!({"type": "object"}),
+        |_input, ctx| async move { Ok(json!(ctx.time_left().map(|left| left.as_secs()))) },
+    )
+    .effect(ToolEffect::ReadOnly)
+    .shared()
+}
+
+#[tokio::test]
+async fn the_tool_handler_hands_the_attempt_deadline_to_the_tool() {
+    let harness = AgentHarness::new(ScriptedModel::new(Vec::new())).tool(clock_tool());
+    let deadline = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(90);
+    let ctx = with_harness(harness).with_deadline(Some(deadline));
+    let raw = (agent_tool_call_info().handler)(
+        &ctx,
+        serde_json::to_value(tool_request("clock")).unwrap(),
+    )
+    .await
+    .unwrap();
+    let outcome: ToolOutcome = serde_json::from_value(raw).unwrap();
+    let left: u64 = serde_json::from_str(&outcome.content).unwrap();
+    assert!(
+        (80..=90).contains(&left),
+        "the tool sees the attempt deadline: {left}"
+    );
+}
+
+#[tokio::test]
+async fn an_attempt_without_a_deadline_gives_the_tool_none() {
+    let harness = AgentHarness::new(ScriptedModel::new(Vec::new())).tool(clock_tool());
+    let ctx = with_harness(harness);
+    let raw = (agent_tool_call_info().handler)(
+        &ctx,
+        serde_json::to_value(tool_request("clock")).unwrap(),
+    )
+    .await
+    .unwrap();
+    let outcome: ToolOutcome = serde_json::from_value(raw).unwrap();
+    assert_eq!(outcome.content, "null");
+}
+
+#[tokio::test]
+async fn the_harness_hands_the_tool_its_cancellation() {
+    let wait = autumn_harvest_agent::FnTool::with_context(
+        "wait",
+        "Wait for the cancellation.",
+        json!({"type": "object"}),
+        |_input, ctx| async move {
+            ctx.cancel.cancelled().await;
+            Ok(json!("stopped"))
+        },
+    )
+    .effect(ToolEffect::ReadOnly)
+    .shared();
+    let harness = AgentHarness::new(ScriptedModel::new(Vec::new())).tool(wait);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let call = harness.tool_call_with(tool_request("wait"), cancel.clone(), None);
+    let stop = async {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cancel.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(call, stop)
+    })
+    .await
+    .expect("the token reaches the tool");
+    let outcome = outcome.unwrap();
+    assert!(!outcome.is_error, "{outcome:?}");
+    assert_eq!(outcome.content, json!("stopped").to_string());
+}
+
+/// A mesh spend that a test sets.
+#[derive(Debug, Default)]
+struct SetSpend(std::sync::atomic::AtomicU64);
+
+impl autumn_harvest_agent::MeshSpend for SetSpend {
+    fn spent<'a>(
+        &'a self,
+        _mesh: &'a str,
+        _since: autumn_harvest::time::Timestamp,
+    ) -> autumn_harvest_agent::BoxFuture<'a, Result<autumn_harvest_agent::Spend, AgentError>> {
+        let tokens = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(autumn_harvest_agent::Spend {
+            tokens,
+            cost_usd_micros: 0,
+        })))
+    }
+}
+
+/// A spent mesh cap refuses a live call, and lets a cache hit through
+/// (issue #2913).
+#[tokio::test]
+async fn a_spent_mesh_cap_lets_a_cache_hit_through() {
+    let model = ScriptedModel::named("m-1", vec![answer("one", 3), answer("two", 3)]);
+    let store = Arc::new(MemStore::default());
+    let spend = Arc::new(SetSpend::default());
+    let harness = AgentHarness::new(model.clone())
+        .response_cache(response_cache(&store))
+        .mesh_budget(autumn_harvest_agent::MeshBudget::daily("support").max_tokens(10))
+        .mesh_spend(Arc::clone(&spend) as _);
+    let ctx = with_harness(harness);
+    let info = agent_model_turn_info();
+    let turn = |text: &str| {
+        let request = ModelTurnRequest {
+            mesh: Some("support".to_owned()),
+            messages: vec![ChatMessage::text(ChatRole::User, text)],
+            ..turn_request()
+        };
+        (info.handler)(&ctx, serde_json::to_value(request).unwrap())
+    };
+
+    let first: ModelTurn = serde_json::from_value(turn("go").await.unwrap()).unwrap();
+    assert!(!first.cache_hit);
+    spend.0.store(100, std::sync::atomic::Ordering::SeqCst);
+
+    let repeat: ModelTurn =
+        serde_json::from_value(turn("go").await.expect("a hit passes")).unwrap();
+    assert!(repeat.cache_hit);
+    assert_eq!(repeat.content, first.content);
+
+    let refused = turn("other").await.expect_err("a live call is refused");
+    assert!(
+        refused.contains(autumn_harvest_agent::mesh_control::MESH_BUDGET_EXCEEDED),
+        "{refused}"
+    );
+    assert_eq!(model.calls(), 1);
 }
 
 #[tokio::test]
@@ -284,6 +443,7 @@ fn the_engine_registration_builds() {
             "agent_memory_snapshot",
             "agent_deliver",
             "agent_approval_notice",
+            "agent_authorization_notice",
             "agent_precheck",
             "agent_discover_peers",
             "agent_profile",
@@ -440,6 +600,8 @@ async fn a_huge_tool_error_still_fits_the_result_cap() {
             },
             workspace: None,
             probe_effects: None,
+            principal: None,
+            authorization_waits: 0,
         })
         .await
         .unwrap();
@@ -610,11 +772,11 @@ async fn a_failed_model_turn_records_no_ledger_call() {
     assert_eq!(ctx.llm_calls(), Vec::new());
 }
 
-/// A model whose id the ledger refuses.
+/// A scripted model with a fixed id.
 #[derive(Debug)]
-struct BadIdModel(Arc<ScriptedModel>);
+struct IdModel(Arc<ScriptedModel>, &'static str);
 
-impl AgentModel for BadIdModel {
+impl AgentModel for IdModel {
     fn chat<'a>(
         &'a self,
         request: &'a ChatRequest,
@@ -623,14 +785,37 @@ impl AgentModel for BadIdModel {
     }
 
     fn model_id(&self) -> Option<&str> {
-        Some("a model id with spaces")
+        Some(self.1)
     }
+}
+
+// OpenRouter names a moving alias with a leading `~`. The ledger records it
+// as it is, not as "unknown".
+#[tokio::test]
+async fn an_openrouter_alias_records_the_turn_under_its_own_id() {
+    let model = ScriptedModel::new(vec![calls(&[], 7)]);
+    let ctx = with_harness(AgentHarness::new(Arc::new(IdModel(
+        model,
+        "~google/gemini-neon-latest",
+    ))));
+
+    let info = agent_model_turn_info();
+    (info.handler)(&ctx, serde_json::to_value(turn_request()).unwrap())
+        .await
+        .unwrap();
+
+    let ledger = ctx.llm_calls();
+    assert_eq!(ledger.len(), 1, "{ledger:?}");
+    assert_eq!(ledger[0].model(), "~google/gemini-neon-latest");
 }
 
 #[tokio::test]
 async fn a_refused_model_id_still_records_the_turn_as_unknown() {
     let model = ScriptedModel::new(vec![calls(&[], 7)]);
-    let ctx = with_harness(AgentHarness::new(Arc::new(BadIdModel(model))));
+    let ctx = with_harness(AgentHarness::new(Arc::new(IdModel(
+        model,
+        "a model id with spaces",
+    ))));
 
     let info = agent_model_turn_info();
     let result = (info.handler)(&ctx, serde_json::to_value(turn_request()).unwrap()).await;
@@ -672,6 +857,8 @@ async fn a_read_only_call_refuses_a_write_tool_at_run_time() {
             },
             workspace: None,
             probe_effects: None,
+            principal: None,
+            authorization_waits: 0,
         })
         .await
         .unwrap();
@@ -807,6 +994,8 @@ async fn a_zero_result_cap_leaves_a_big_reply_and_a_big_tool_result_alone() {
             },
             workspace: None,
             probe_effects: None,
+            principal: None,
+            authorization_waits: 0,
         })
         .await
         .unwrap();

@@ -311,6 +311,25 @@ mod tests {
     }
 
     #[test]
+    fn clamped_reads_keep_the_last_in_range_instant() {
+        // jiff 1.0.1 refused these values, so the read clamped them (jiff #723).
+        let last_milli = Timestamp::MAX.as_millisecond();
+        let read = from_millisecond_clamped(last_milli);
+        assert_eq!(read.as_millisecond(), last_milli);
+        assert!(read < Timestamp::MAX);
+        let last_micro = Timestamp::MAX.as_microsecond();
+        assert_eq!(
+            from_microsecond_clamped(last_micro).as_microsecond(),
+            last_micro
+        );
+        let first_milli = Timestamp::MIN.as_millisecond();
+        assert_eq!(
+            from_millisecond_clamped(first_milli).as_millisecond(),
+            first_milli
+        );
+    }
+
+    #[test]
     fn from_std_bounded_keeps_the_chrono_range() {
         let max_ms = std::time::Duration::from_millis(u64::try_from(i64::MAX).unwrap());
         assert_eq!(from_std_bounded(max_ms), Some(CHRONO_MAX_DURATION));

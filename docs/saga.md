@@ -894,7 +894,7 @@ Added by the post-review hardening pass:
 Build-time and preflight guards are covered by unit tests in
 `crates/autumn-harvest/src/dag.rs` (gate / empty / collision / shared-compensator /
 last-wins / `compensate_named` trimming),
-`crates/autumn-harvest/src/builder.rs` (classic-DAG and local-activity rejections),
+`crates/autumn-harvest/src/builder/validate_dags.rs` (classic-DAG and local-activity rejections),
 `crates/autumn-harvest/src/saga.rs` (`push_compensation` registers without running;
 `compensate_all_after` carries the caller's original error), and
 `crates/autumn-harvest-plugin/src/preflight.rs` (unregistered compensator). A worked

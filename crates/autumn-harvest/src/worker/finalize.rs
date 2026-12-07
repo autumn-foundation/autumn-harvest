@@ -1,8 +1,9 @@
 //! Final writes of failed tasks and of activity completions and failures.
 
 use super::activity_start::{
-    ActivityEpoch, activity_epoch_check, lock_workflow_execution_and_load_history,
-    lock_workflow_execution_row_only, log_lease_lost, pending_activity_id_for_task,
+    ActivityEpoch, PendingActivity, activity_epoch_check,
+    lock_workflow_execution_and_find_pending_activity, lock_workflow_execution_row_only,
+    log_lease_lost,
 };
 use super::persist_timing::PersistTimer;
 use super::retry_timing::task_attempt;
@@ -315,11 +316,18 @@ pub(super) async fn finalize_activity_completion_write(
             // of the event insert.
             crate::notify::coalesced(conn, async |conn| {
                 let mut output = output.clone();
-                let history =
-                    lock_workflow_execution_and_load_history(conn, exec_id, codecs).await?;
-                if pending_activity_id_for_task(&history.events, task, activity_name)?.is_none() {
+                let Some(PendingActivity { next_event_id, .. }) =
+                    lock_workflow_execution_and_find_pending_activity(
+                        conn,
+                        exec_id,
+                        task,
+                        activity_name,
+                        codecs,
+                    )
+                    .await?
+                else {
                     return Ok(queue::ClaimWrite::LeaseLost);
-                }
+                };
                 // A lost lease is a no-op, not an error. The later claim owns the
                 // outcome of this activity.
                 let Some(claim) = queue::TaskClaim::of(task) else {
@@ -363,7 +371,7 @@ pub(super) async fn finalize_activity_completion_write(
                     conn,
                     exec_id,
                     &[completion_event],
-                    history.next_event_id,
+                    next_event_id,
                     offloader,
                     codecs,
                 )
@@ -371,7 +379,7 @@ pub(super) async fn finalize_activity_completion_write(
                 crate::llm_ledger::insert_ledger_rows(
                     conn,
                     exec_id,
-                    history.next_event_id,
+                    next_event_id,
                     activity_name,
                     llm_calls,
                 )
@@ -479,11 +487,18 @@ pub(super) async fn finalize_activity_failure_write(
             // of the event insert.
             crate::notify::coalesced(conn, async |conn| {
                 let error = error.to_string();
-                let history =
-                    lock_workflow_execution_and_load_history(conn, exec_id, codecs).await?;
-                if pending_activity_id_for_task(&history.events, task, activity_name)?.is_none() {
+                let Some(PendingActivity { next_event_id, .. }) =
+                    lock_workflow_execution_and_find_pending_activity(
+                        conn,
+                        exec_id,
+                        task,
+                        activity_name,
+                        codecs,
+                    )
+                    .await?
+                else {
                     return Ok(queue::ClaimWrite::LeaseLost);
-                }
+                };
                 // A lost lease is a no-op, not an error.
                 let Some(claim) = queue::TaskClaim::of(task) else {
                     log_lease_lost(task, "activity failure");
@@ -513,7 +528,7 @@ pub(super) async fn finalize_activity_failure_write(
                     conn,
                     exec_id,
                     &[failed_event],
-                    history.next_event_id,
+                    next_event_id,
                     codecs,
                 )
                 .await?;

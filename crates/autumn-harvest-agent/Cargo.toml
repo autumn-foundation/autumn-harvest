@@ -22,13 +22,13 @@ postgres = ["autumn-harvest/db"]
 # test engine, so it needs the engine's `testing` surface.
 eval = ["autumn-harvest/testing"]
 # A tool that runs agent code in a sandbox. See `docs/sandbox-activities.md`.
-sandbox = ["autumn-harvest/sandbox-activities", "dep:tokio-util"]
+sandbox = ["autumn-harvest/sandbox-activities"]
 # A Claude model over the Anthropic Messages API. It adds an HTTP client, so
 # it is off by default. See `docs/agent-adapter.md`.
-anthropic = ["dep:reqwest", "dep:rustls"]
+anthropic = ["dep:reqwest", "autumn-harvest/pq-tls"]
 # A model over any OpenAI-compatible Chat Completions API: OpenAI,
 # OpenRouter, Ollama, vLLM, a LiteLLM proxy. The same HTTP client.
-openai = ["dep:reqwest", "dep:rustls"]
+openai = ["dep:reqwest", "autumn-harvest/pq-tls"]
 
 [dependencies]
 # The backend-neutral core only: no Diesel, no Postgres, no autumn-web.
@@ -45,13 +45,12 @@ sha2 = "0.11"
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
-# The cancellation token of a sandbox run. The core crate already depends on
-# this version.
-tokio-util = { version = "0.7", optional = true }
+# The cancellation token of a tool call (issue #2913). The core crate already
+# depends on this version.
+tokio-util = "0.7"
 # The HTTP client of the `anthropic` and `openai` features. The examples already lock
-# these versions. The TLS provider is `ring`.
+# these versions. The TLS provider is `autumn_harvest::pq_tls` (issue #2865).
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 
 [dev-dependencies]
 # `testing` adds `ActivityContext::new_test_with_state` for the engine path.
@@ -62,8 +61,6 @@ proptest = { workspace = true }
 tempfile = "3"
 # The store tests read the rows of the SQLite file. Already in the lockfile.
 rusqlite = { workspace = true }
-# The sandbox tool tests pass a cancellation token.
-tokio-util = "0.7"
 # Measures gzip against delta encoding (issue #2009). Already in the lockfile.
 flate2 = "1"
 tokio = { workspace = true }
@@ -392,6 +389,10 @@ harness = false
 name = "approval_notices"
 required-features = ["sqlite"]
 
+[[test]]
+name = "tool_authorization"
+required-features = ["sqlite"]
+
 # The durable stores on SQLite: the suite, a crash and an erase.
 [[test]]
 name = "agent_stores"
@@ -400,6 +401,11 @@ required-features = ["sqlite"]
 # The same suite on Postgres, with a worker in the process.
 [[test]]
 name = "agent_stores_postgres"
+required-features = ["postgres"]
+
+# Ledger evidence for the consolidation dispatcher (`#[ignore]`d capture).
+[[test]]
+name = "consolidation_last_pass_perf"
 required-features = ["postgres"]
 
 # A live check against a real OpenAI-compatible server. Its tests are

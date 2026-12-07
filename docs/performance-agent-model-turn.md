@@ -351,7 +351,8 @@ Notes on the ideas:
   idea needs a new trait method and its own safety argument. Without the
   check, the rest of the `delta` body is 359,884,682 `Ir`. That rest is still
   quadratic, from the other four passes.
-- The hex idea overlaps the first idea. `window` makes 40,400 of the 40,801
+- The hex idea is done. See [performance-transcript-hex.md](performance-transcript-hex.md).
+  It overlaps the first idea. `window` makes 40,400 of the 40,801
   `hex` calls, almost all of them in the prefix check. The output string
   stays the same, so recorded digests still match.
 - The shared-window idea changes the public `TranscriptStore` and

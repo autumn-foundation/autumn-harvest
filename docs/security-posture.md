@@ -777,6 +777,135 @@ when every client presents a certificate.
 
 ---
 
+## Post-quantum TLS key exchange (issue #2865)
+
+A quantum adversary breaks the classical key exchange of TLS (ECDHE over
+X25519, P-256 or P-384). Traffic recorded today can be decrypted later. The
+NSA advisory of 2 December 2026 asks for an immediate move to post-quantum
+cryptography. Epic #2870 tracks that move.
+
+Every TLS client that Harvest opens offers the hybrid `X25519MLKEM768` group
+first. It combines X25519 with ML-KEM-768 (FIPS 203), so a session stays
+secret while either part holds. The clients are the Postgres connections of
+`pg_tls` and `harvest migrate`, the Redis adapter, the plugin HTTP clients
+(webhooks, completion callbacks, connectors), the agent model providers and
+the CLI. `autumn_harvest::pq_tls` holds the provider.
+
+- The provider is `aws-lc-rs`. The `ring` provider has no post-quantum group.
+  A build therefore needs cmake and a C compiler.
+- A peer without ML-KEM answers with a `HelloRetryRequest`. The connection
+  then uses a classical group, so no existing server breaks. Postgres and
+  Redis servers built on OpenSSL 3.5 or later support `X25519MLKEM768`.
+- `MLKEM1024`, the CNSA 2.0 parameter set, is the second choice.
+- An application that installs its own process provider first keeps it.
+  Harvest logs a warning when that provider does not prefer a post-quantum
+  group.
+
+### Requiring post-quantum key exchange (issue #2866)
+
+The `[harvest.tls] key_exchange` setting chooses what a client does when a
+server offers no post-quantum group:
+
+```toml
+[harvest.tls]
+key_exchange = "require-pq"   # or "prefer-hybrid", the default
+```
+
+The environment variable is `AUTUMN_HARVEST_TLS__KEY_EXCHANGE`. An unknown
+value or key stops the boot.
+
+- `prefer-hybrid` offers `X25519MLKEM768` first and accepts a classical
+  group. No existing server breaks.
+- `require-pq` offers only post-quantum groups. A handshake with a server
+  without ML-KEM fails. The server usually ends it, so the error can come
+  from the server and not name `require-pq`. The client also refuses a
+  classical group that a server picks.
+- TLS 1.2 has no post-quantum group, so `require-pq` refuses a TLS 1.2-only
+  server. It also refuses a resumed TLS 1.2 session, whose keys come from an
+  earlier classical exchange. A group that the client cached from a
+  classical server does not block the hybrid group later.
+
+The policy covers every client in the list above. The `harvest` CLI reads
+`AUTUMN_HARVEST_TLS__KEY_EXCHANGE` itself, and an unknown value stops it.
+An embedder that runs no `HarvestPlugin` calls
+`autumn_harvest::pq_tls::set_policy`, or reads the same variable with
+`autumn_harvest::pq_tls::policy_from_env`. The call changes
+each later handshake of the process with no restart. A connection that is
+already open keeps its keys.
+
+Before you turn on `require-pq`, find the servers that still fall back.
+`autumn_harvest::pq_tls::kx_stats` counts the completed post-quantum
+exchanges, the completed classical exchanges and the refusals of the
+process. Each refusal also logs a warning with the group name. Read the
+counters under `prefer-hybrid`: a nonzero classical count names a server
+that `require-pq` breaks. Under `require-pq`, the refused counter counts
+only the refusals of the client gates. A classical-only server usually
+ends the handshake itself, so its failure shows as a connection error of
+the client that opened it, and not in the refused counter. Postgres and
+Redis built on OpenSSL 3.5 or later accept `X25519MLKEM768`.
+
+An application that installs its own process provider before Harvest is not
+covered. Harvest logs an error when the policy is `require-pq` and the
+process provider is not the Harvest one.
+
+### Changing the policy of a running fleet (issue #2920)
+
+An operator can store a policy for the whole fleet, with no restart:
+
+```sh
+curl -X PUT /admin/tls/key-exchange-policy -d '{"key_exchange": "require-pq"}'
+curl -X DELETE /admin/tls/key-exchange-policy   # the config decides again
+```
+
+- The row lives in `harvest_tls_policy` on the default shard. A stored
+  policy beats `[harvest.tls] key_exchange`. A reset stores no policy, so
+  the config of each process decides again.
+- The serving process applies a change at once. Each other `HarvestPlugin`
+  process reads the row every 5 seconds.
+- A process that cannot read the row keeps the policy that it has. A
+  database outage so never turns `require-pq` off.
+- A new process starts under its config policy. Its first read of the row
+  comes about one second after start, over a connection that the config
+  policy opened. To cover that window, set `require-pq` in the config too.
+- `PUT` and `DELETE` are `Mutating` admin routes. A read-only principal gets
+  403. Each request writes a `harvest_audit_log` row with the operation
+  `tls.key_exchange_policy.set` or `tls.key_exchange_policy.reset`.
+- `GET /admin/tls/key-exchange-policy` and the `tls` key of
+  `GET /admin/config` show the policy of the process, its config, the stored
+  row and the counters of `kx_stats`.
+- The metrics export carries the counters as
+  `harvest_tls_key_exchange_total{class="post_quantum|classical|refused"}`.
+  The starter dashboard has a **TLS key exchange** row. A classical rate
+  above zero under `prefer-hybrid` names a process that `require-pq` breaks.
+
+An embedder that runs no `HarvestPlugin` reads the row with
+`autumn_harvest::pq_tls::store::refresh`. Call it every
+`store::REFRESH_TTL`.
+
+### Crypto inventory (issue #2869)
+
+This table records each public surface, its algorithm, and its quantum
+status. Update it when a surface or an algorithm changes.
+
+| Surface | Algorithm | Quantum status | Tracking |
+|---|---|---|---|
+| Outbound TLS (Postgres, Redis, HTTP, model providers, CLI) | Hybrid `X25519MLKEM768`, classical fallback | Safe when the peer supports ML-KEM | #2865, policy in #2866 and #2920 |
+| Inbound TLS (autumn-web `[server.tls]`, mTLS) | ECDHE through `ring` | Broken by a quantum adversary | #2868, needs autumn-web |
+| WASM module publisher signatures | Ed25519, ML-DSA-87 (FIPS 204), or both | Safe under a `ml-dsa` or `composite` requirement | #2867 |
+| OIDC and JWT verification | RS256, ES256 or EdDSA, as the identity provider chooses | Broken by a quantum adversary | No change until providers ship ML-DSA for JOSE |
+| Release signing (Sigstore keyless, GitHub attestations) | ECDSA P-256 | Broken by a quantum adversary | Owned by Sigstore |
+| Kafka (`rdkafka`, vendored librdkafka) | The groups of the linked OpenSSL | Safe with OpenSSL 3.5 or later | None |
+| Payload codec, owner disk cache | AES-256-GCM | Safe | None |
+| Webhook, completion callback, audit chain and hot swap MACs | HMAC-SHA-256 | Safe | None |
+| API token hashes, content hashes | SHA-256 | Safe | None |
+
+Grover's algorithm halves the effective key length of a symmetric cipher.
+AES-256 and HMAC-SHA-256 therefore keep about 128 bits of security.
+
+Inbound TLS is not covered yet. autumn-web terminates `[server.tls]` with the
+`ring` provider (issue #2868). A deployment that needs a post-quantum
+management API terminates TLS at a proxy that supports `X25519MLKEM768`.
+
 ## API rate limiting
 
 Issue #1827. One client or one leaked token can flood the start, signal and
@@ -1307,6 +1436,84 @@ version a trusted key ever signed, including an old, vulnerable one. To
 revoke a version, remove its key from the trusted set and re-sign the
 versions you keep with a new key. See [ADR 0004](adr/0004-security-extras.md).
 
+### Post-quantum publisher signatures (issue #2867)
+
+An Ed25519 signature falls to a quantum adversary. A worker can therefore
+trust ML-DSA-87 (FIPS 204) keys beside its Ed25519 keys, and require a
+post-quantum scheme. The ML-DSA code comes from `aws-lc-rs`, the audited
+backend that the post-quantum TLS also uses.
+
+| Scheme | Stored signature | Sign with |
+|---|---|---|
+| Ed25519 | 128 hex characters | `sign_wasm_module` |
+| ML-DSA-87 | `mldsa87:` then 9254 hex characters | `sign_wasm_module_ml_dsa` |
+| Composite | `ed25519+mldsa87:`, Ed25519 hex, `.`, ML-DSA hex | `sign_wasm_module_composite` |
+
+A composite signature is valid only when a trusted Ed25519 key and a trusted
+ML-DSA key both verify it. It stays safe if either algorithm breaks.
+
+`HarvestBuilder::wasm_signature_requirement` sets the schemes a worker
+accepts:
+
+| Requirement | Accepts |
+|---|---|
+| `SignatureRequirement::Any` (default) | Every scheme. Existing Ed25519 signatures keep verifying. |
+| `SignatureRequirement::MlDsa` | ML-DSA-87 and composite. An Ed25519-only module is refused. |
+| `SignatureRequirement::Composite` | Composite only. |
+
+`try_build` fails when a requirement has no trusted key of each of its
+algorithms.
+
+ML-DSA signatures sign a v2 message: the domain `harvest-wasm-module-v2`,
+then the scheme tag, the activity name and the module hash. An Ed25519
+signature signs the v1 message. So no signature can be replayed as another
+scheme, and nobody can strip one part from a composite signature.
+
+**Generate a key.** Run this offline, on the publisher host:
+
+```rust
+use autumn_harvest::wasm_signing::MlDsaSigningKey;
+
+let seed = MlDsaSigningKey::generate_seed()?; // 32 bytes. Keep it secret.
+let key = MlDsaSigningKey::from_seed(&seed)?;
+let public_key = key.public_key_bytes(); // 2592 bytes. Give it to workers.
+```
+
+The seed derives the whole key pair. Store the seed as you store the Ed25519
+signing key. Workers get only the public key, through
+`HarvestBuilder::wasm_trusted_ml_dsa_publisher_key`.
+
+**Sign a module.**
+
+```rust
+use autumn_harvest::wasm_signing::{sign_wasm_module_composite, sign_wasm_module_ml_dsa};
+
+let ml_dsa_only = sign_wasm_module_ml_dsa(&key, "checksum", &module_bytes)?;
+let composite = sign_wasm_module_composite(&ed25519_key, &key, "checksum", &module_bytes)?;
+```
+
+Attach the result with `WasmActivityRegistration::with_signature`, or pass it
+to `wasm_store::publish_signed_wasm_module`. The `signature` column is
+`TEXT`, so no migration is needed.
+
+**Rotate from Ed25519.** Change one thing at a time, so that every module
+keeps running:
+
+1. Generate an ML-DSA key. Add its public key to every worker with
+   `wasm_trusted_ml_dsa_publisher_key`. Keep the Ed25519 key and the default
+   `Any` requirement.
+2. Re-sign every module you keep, with `sign_wasm_module_composite` (or
+   `sign_wasm_module_ml_dsa`). Seed or publish each new signature under the
+   new policy. A verified signature replaces the stored one.
+3. Set `wasm_signature_requirement(SignatureRequirement::Composite)` (or
+   `MlDsa`) on every worker. From then on, a module that has only an Ed25519
+   signature does not run.
+4. Under `MlDsa`, you can then remove the Ed25519 key.
+
+A module that still has only its Ed25519 signature after step 3 fails each run
+with the non-retryable `WasmModuleInvalid` error. Its message names the
+requirement and the scheme.
+
 ---
 
 ## Payload encryption at rest (issue #1825)
@@ -1636,7 +1843,7 @@ costs. Accept that before your activities record calls.
 The ledger holds no prompt and no answer. Those stay in the encrypted
 `input` and `output` fields. The model id is the only free-form text. The
 engine accepts only a token of 1 to 200 bytes: ASCII letters, digits and
-`._:/@+-`. A prompt or a sentence does not fit, but the engine cannot detect
+`._:/@+~-`. A prompt or a sentence does not fit, but the engine cannot detect
 PII. Keep PII out of the model id.
 
 Erasure (issue #495) deletes the rows of the run and reports

@@ -7,7 +7,7 @@
 //! - the dashboard model parses, is versioned, and follows the Grafana ≥ 10
 //!   conventions (stable uid, schemaVersion, templated datasource);
 //! - **every** metric in the live catalogue appears on at least one panel.
-//!   The test extracts the catalogue from `src/telemetry.rs` at runtime, so a
+//!   The test extracts the catalogue from `src/telemetry/` at runtime, so a
 //!   future `METRIC_*` constant with no panel turns this red;
 //! - every `PromQL` token resolves to a real, correctly-suffixed Prometheus
 //!   series (`_total` on counters, `_bucket`/`_count`/`_sum` on histograms,
@@ -30,13 +30,13 @@ const RUNBOOK_PATH: &str = "docs/runbooks/harvest-alerts.md";
 const DASHBOARD_UID: &str = "harvest-starter-pack";
 const PACK_VERSION: &str = "0.1.0";
 
-/// Minimum number of `METRIC_*` constants the telemetry.rs extraction must
+/// Minimum number of `METRIC_*` constants the `src/telemetry/` extraction must
 /// find. If the declaration format changes and the extraction silently finds
 /// fewer, this floor turns the rot red instead of green.
 const EXTRACTION_SANITY_FLOOR: usize = 55;
 
 /// Prometheus-visible gauges emitted by the metrics-rs adapter under literal
-/// names (no `METRIC_*` constant exists in telemetry.rs for them).
+/// names (no `METRIC_*` constant exists in `src/telemetry/` for them).
 const SUPPLEMENTAL_METRICS: &[&str] = &[
     "harvest_concurrency_in_flight",
     "harvest_concurrency_deferred",
@@ -151,6 +151,8 @@ const DASHBOARD_PROMETHEUS_SERIES: &[&str] = &[
     "harvest_build_ramp_aborted_total",
     // API rate limiting (issue #1827).
     "harvest_api_rate_limited_total",
+    // TLS key exchange classes (issue #2920).
+    "harvest_tls_key_exchange_total",
     "harvest_codec_reencrypted_total",
     "harvest_rate_limit_throttled_total",
     "harvest_webhook_received_total",
@@ -488,6 +490,7 @@ const SERIES_LABELS: &[(&str, &[&str])] = &[
     ("harvest_load_shed_rejected", &["queue"]),
     ("harvest_build_ramp_aborted", &["queue", "reason"]),
     ("harvest_api_rate_limited", &["route_class", "client_kind"]),
+    ("harvest_tls_key_exchange", &["class"]),
     ("harvest_codec_reencrypted", &["shard"]),
     (
         "harvest_payload_bytes",
@@ -542,7 +545,7 @@ const FORBIDDEN_QUERY_SUBSTRINGS: &[&str] = &[
     "execution.id",
     "execution_id",
     "harvest.execution.id",
-    // The remaining unbounded identifiers from telemetry.rs's own
+    // The remaining unbounded identifiers from the telemetry module's own
     // `validate_user_metric` forbidden-label set.
     "run_id",
     "idempotency_key",
@@ -1349,7 +1352,7 @@ fn workspace_path(relative: &str) -> PathBuf {
         .join(relative)
 }
 
-/// Extracts every `METRIC_*` constant value from `src/telemetry.rs` and
+/// Extracts every `METRIC_*` constant value from `src/telemetry/` and
 /// normalizes it to a Prometheus base series name (dots → underscores).
 ///
 /// This is the anti-drift device. A newly added `METRIC_*` constant appears
@@ -1357,9 +1360,7 @@ fn workspace_path(relative: &str) -> PathBuf {
 /// panel for it. Label constants (`METRIC_LABEL_*`) carry non-`harvest.`
 /// values and are skipped.
 fn extract_catalogue() -> BTreeSet<String> {
-    let telemetry =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/telemetry.rs"))
-            .expect("failed to read src/telemetry.rs");
+    let telemetry = super::docs_guard_support::telemetry_source();
 
     let mut metrics = BTreeSet::new();
     for declaration in telemetry.split("pub const METRIC_").skip(1) {
@@ -1378,14 +1379,14 @@ fn extract_catalogue() -> BTreeSet<String> {
 
     assert!(
         metrics.len() >= EXTRACTION_SANITY_FLOOR,
-        "telemetry.rs METRIC_* extraction found only {} metrics (floor {EXTRACTION_SANITY_FLOOR}) — \
+        "src/telemetry/ METRIC_* extraction found only {} metrics (floor {EXTRACTION_SANITY_FLOOR}) — \
          the extraction logic has rotted and would silently under-enforce coverage",
         metrics.len()
     );
     metrics
 }
 
-/// Full coverage set: telemetry.rs constants plus the literal-named
+/// Full coverage set: `src/telemetry/` constants plus the literal-named
 /// concurrency gauges the adapter emits without a constant.
 fn catalogue_base_series() -> BTreeSet<String> {
     let mut catalogue = extract_catalogue();

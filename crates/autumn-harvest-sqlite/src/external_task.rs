@@ -226,9 +226,9 @@ pub struct Task {
 /// The latest deadline that a handoff stores, in epoch milliseconds.
 ///
 /// A longer deadline saturates to it. It is the millisecond of
-/// [`Timestamp::MAX`]. A row that `chrono` wrote can hold the later sentinel
-/// of the year 262142. A read clamps each stored deadline to
-/// [`Timestamp::MAX`], so both rows load.
+/// [`Timestamp::MAX`], and it reads back as that millisecond. A row that
+/// `chrono` wrote can hold the later sentinel of the year 262142. A read
+/// clamps that sentinel to [`Timestamp::MAX`], so both rows load.
 fn latest_deadline() -> i64 {
     Timestamp::MAX.as_millisecond()
 }
@@ -580,7 +580,10 @@ mod tests {
         assert_eq!(bounded_deadline(i64::MAX), latest_deadline());
         assert_eq!(bounded_deadline(5), 5);
         let read = autumn_harvest::time::from_millisecond_clamped;
-        assert_eq!(read(latest_deadline()), jiff::Timestamp::MAX);
+        // The last millisecond is in range, so it loads as itself.
+        let latest = read(latest_deadline());
+        assert_eq!(latest.as_millisecond(), latest_deadline());
+        assert!(latest <= jiff::Timestamp::MAX);
         // The sentinel that `chrono` stored, `MAX_UTC` in milliseconds.
         assert_eq!(read(8_210_266_876_799_999), jiff::Timestamp::MAX);
     }

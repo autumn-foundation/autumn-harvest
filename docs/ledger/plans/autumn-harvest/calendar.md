@@ -50,7 +50,7 @@ Statements: 1. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT "harvest_calendar_exclusions"."excluded_date" FROM "harvest_calendar_exclusions" WHERE ("h...` | `harvest_calendar_exclusions`: Bitmap Heap Scan on `harvest_calendar_exclusions_name_idx` |
+| 1 | `SELECT "harvest_calendar_exclusions"."excluded_date" FROM "harvest_calendar_exclusions" WHERE ("h...` | `harvest_calendar_exclusions`: Bitmap Heap Scan on `harvest_calendar_exclusions_unique` |
 
 ## `load_exclusions_for_calendars`
 
@@ -58,7 +58,7 @@ Statements: 1. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT "harvest_calendar_exclusions"."calendar_name", "harvest_calendar_exclusions"."excluded_dat...` | `harvest_calendar_exclusions`: Bitmap Heap Scan on `harvest_calendar_exclusions_name_idx` |
+| 1 | `SELECT "harvest_calendar_exclusions"."calendar_name", "harvest_calendar_exclusions"."excluded_dat...` | `harvest_calendar_exclusions`: Bitmap Heap Scan on `harvest_calendar_exclusions_unique` |
 
 ## `replace_calendar_exclusions`
 
@@ -66,6 +66,6 @@ Statements: 2. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `DELETE FROM "harvest_calendar_exclusions" WHERE ("harvest_calendar_exclusions"."calendar_name" = $1)` | `harvest_calendar_exclusions`: Bitmap Heap Scan on `harvest_calendar_exclusions_name_idx`<br>`harvest_calendar_exclusions`: ModifyTable |
+| 1 | `DELETE FROM "harvest_calendar_exclusions" WHERE ("harvest_calendar_exclusions"."calendar_name" = $1)` | `harvest_calendar_exclusions`: Bitmap Heap Scan on `harvest_calendar_exclusions_unique`<br>`harvest_calendar_exclusions`: ModifyTable |
 | 2 | `INSERT INTO "harvest_calendar_exclusions" ("calendar_name", "excluded_date") VALUES ($1, $2), ($3...` | `harvest_calendar_exclusions`: ModifyTable |
 

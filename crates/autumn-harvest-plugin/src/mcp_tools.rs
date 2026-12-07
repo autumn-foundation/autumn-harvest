@@ -1116,6 +1116,16 @@ async fn start_dag_tool(
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
+    // A SQLite app triggers through its handle (issue #2934).
+    #[cfg(feature = "sqlite")]
+    if let Some(sqlite) = api_state.sqlite_handle() {
+        return match sqlite {
+            Ok(handle) => {
+                crate::sqlite::dags::start_tool(handle, &api_state, dag_name, headers, body).await
+            }
+            Err(error) => error.into_response(),
+        };
+    }
     let conf = if body.is_null() { None } else { Some(body) };
     Box::pin(crate::api::trigger_dag_run_inner(
         &api_state,

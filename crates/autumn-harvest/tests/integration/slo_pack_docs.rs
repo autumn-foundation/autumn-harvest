@@ -449,15 +449,28 @@ fn exp_alerts(case: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// Every `.rs` file under `dir`, each subdirectory included.
+///
+/// A module that is a directory, such as `telemetry/` (issue #2883), keeps
+/// its constants in the catalogue.
+fn rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("src must be readable") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            rust_files(&path, files);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+}
+
 /// Collects the Prometheus form of every `harvest.*` metric constant.
 fn metric_catalogue() -> BTreeSet<String> {
     let src = workspace_path("crates/autumn-harvest/src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
     let mut names = BTreeSet::new();
-    for entry in fs::read_dir(&src).expect("src must be readable") {
-        let path = entry.expect("dir entry").path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-            continue;
-        }
+    for path in files {
         let source = fs::read_to_string(&path).expect("source must be readable");
         for line in source.lines() {
             let line = line.trim();

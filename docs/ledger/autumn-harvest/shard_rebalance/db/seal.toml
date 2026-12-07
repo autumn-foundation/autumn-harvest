@@ -1,0 +1,29 @@
+# Ledger profiles for `crates/autumn-harvest/src/shard_rebalance/db/seal.rs`. See `docs/ledger/README.md`.
+
+["live_copy_is_terminal"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries", "harvest_workflow_executions"]
+measured = "unmeasured"
+
+["reconcile_migrated_seal_terminality"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["reconcile_migrated_seals_after"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["resolve_continuation_outcome"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries", "harvest_workflow_executions"]
+measured = "unmeasured"

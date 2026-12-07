@@ -1,0 +1,151 @@
+//! Activity bodies, activity specs and workflow policies.
+
+use autumn_harvest::ActivityHandlerFn;
+use autumn_harvest::llm_ledger::LlmCall;
+use jiff::Timestamp;
+use serde_json::Value;
+
+use crate::error::SqliteResult;
+use crate::store;
+
+use super::support::duration_to_millis_ceil;
+
+/// A synchronous activity body, keyed by name.
+///
+/// [`ActivitySpec::new`] and
+/// [`register_activity_with_body`](crate::SqliteRuntime::register_activity_with_body)
+/// take one. It gets no `ActivityContext`. The default
+/// [`register_activity`](crate::SqliteRuntime::register_activity) runs the
+/// `#[activity]` body instead (issue #2024).
+pub type ActivityBody = Box<dyn Fn(Value) -> Result<Value, String> + Send + Sync>;
+
+/// A synchronous activity body that returns its LLM calls with its output
+/// (issue #2275). See
+/// [`register_activity_with_ledger`](crate::SqliteRuntime::register_activity_with_ledger).
+pub type LedgerActivityBody =
+    Box<dyn Fn(Value, Timestamp) -> Result<(Value, Vec<LlmCall>), String> + Send + Sync>;
+
+/// What runs for one registered activity (issue #2024).
+// Crate-internal like the `ActivitySpec` fields that hold it.
+#[allow(clippy::redundant_pub_crate)]
+pub enum ActivityRunner {
+    /// A synchronous closure. It runs inline and gets no `ActivityContext`.
+    Closure(ActivityBody),
+    /// A synchronous closure that also returns the LLM calls of the attempt
+    /// (issue #2275). The completion writes them to the cost ledger.
+    Ledger(LedgerActivityBody),
+    /// The `#[activity]` handler. The drain awaits it with an `ActivityContext`.
+    Handler(ActivityHandlerFn),
+}
+
+/// A registered activity: its body plus the declared-default metadata this
+/// backend honors at dispatch/finalize.
+pub struct ActivitySpec {
+    // `ActivitySpec` is re-exported publicly; these fields are crate-internal
+    // (read by the worker). `pub` would leak them onto the public type, so
+    // `pub(crate)` is deliberate and NOT redundant despite the private module.
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) body: ActivityRunner,
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) max_attempts: u32,
+    /// The activity's declared total (cross-retry) deadline
+    /// (`#[activity(schedule_to_close = "…")]` → `ActivityInfo::default_schedule_to_close`,
+    /// issue #378). Only the info-based
+    /// [`register_activity`](crate::SqliteRuntime::register_activity) sets it. The
+    /// hand-made [`ActivitySpec::new`] path has no `ActivityInfo`, so it is `None`.
+    /// The `ScheduleActivity` command does NOT carry this field (issue #1069).
+    /// So the dispatch site resolves it by name from this registry entry, as the
+    /// Postgres worker does from its `HandlerRegistry`. `None` = no total deadline.
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) schedule_to_close: Option<std::time::Duration>,
+    /// The activity's declared full default retry policy
+    /// (`#[activity(retry = …)]` → `ActivityInfo::default_retry_policy`). Only
+    /// the info-based [`register_activity`](crate::SqliteRuntime::register_activity)
+    /// sets it. The hand-made [`ActivitySpec::new`] path has no `ActivityInfo`,
+    /// so it is `None` and carries only [`Self::max_attempts`].
+    ///
+    /// The whole policy also reaches the worker per dispatch in the command's
+    /// `retry_policy_override`, but ONLY on the TYPED `execute_activity` path.
+    /// The RAW `execute_activity_raw` path carries NO override
+    /// (`task.retry_policy == None`). So the worker resolves this registry entry
+    /// BY NAME at CLAIM time (issue #1069). This mirrors the Postgres dispatch
+    /// fallback to the registered activity's `default_retry_policy`. A raw call
+    /// to an info-registered activity then honors the WHOLE policy (backoff
+    /// timing + `non_retryable_errors`), not just [`Self::max_attempts`].
+    /// `None` = no declared policy (raw-registered, or `#[activity]` with no
+    /// `retry`).
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) default_retry_policy: Option<autumn_harvest::policy::RetryPolicy>,
+    /// The activity's declared per-attempt start-to-close budget
+    /// (`#[activity(start_to_close = "…")]` → `ActivityInfo::default_start_to_close`,
+    /// issue #1069). Only the info-based
+    /// [`register_activity`](crate::SqliteRuntime::register_activity) sets it. The
+    /// hand-made [`ActivitySpec::new`] path leaves it `None`.
+    ///
+    /// Like [`Self::default_retry_policy`], it reaches the worker per dispatch in
+    /// the command's `start_to_close_override` ONLY on the TYPED path. The RAW
+    /// `execute_activity_raw` path carries NO override. So the worker resolves
+    /// this registry entry BY NAME at CLAIM time (issue #1069). Otherwise a raw
+    /// call to an info-registered activity silently loses its declared budget.
+    /// `None` = no per-attempt budget (unbounded).
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) start_to_close: Option<std::time::Duration>,
+}
+
+impl ActivitySpec {
+    /// Register an activity body that may be attempted up to `max_attempts` times
+    /// (`1` = no retry; values below `1` are clamped to `1`).
+    ///
+    /// This is the **hand-made** spec used by
+    /// [`register_activity_raw`](crate::SqliteRuntime::register_activity_raw): it carries
+    /// no [`ActivityInfo`](autumn_harvest::ActivityInfo), so no declared-default
+    /// audit runs and no `ActivityInfo`-level deadline
+    /// (`schedule_to_close`) is honored. For the audited, `ActivityInfo`-driven
+    /// path use [`register_activity`](crate::SqliteRuntime::register_activity).
+    #[must_use]
+    pub fn new(
+        max_attempts: u32,
+        body: impl Fn(Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            body: ActivityRunner::Closure(Box::new(body)),
+            max_attempts: max_attempts.max(1),
+            schedule_to_close: None,
+            default_retry_policy: None,
+            start_to_close: None,
+        }
+    }
+}
+
+/// The timeout and retry declarations of a registered workflow (issue #2029).
+pub struct WorkflowPolicy {
+    /// `#[workflow(execution_timeout = ..)]`.
+    pub(super) execution_timeout: Option<std::time::Duration>,
+    /// `#[workflow(retry = ..)]`.
+    pub(super) retry_policy: Option<autumn_harvest::policy::RetryPolicy>,
+}
+
+/// The [`store::RunConfig`] of a fresh run that starts at `now`, from its
+/// type's `policy` (issue #2029). A start and a child start share it.
+pub fn fresh_run_config(
+    policy: Option<&WorkflowPolicy>,
+    now: i64,
+) -> SqliteResult<store::RunConfig> {
+    // Round up, so a sub-millisecond timeout never fires at once.
+    let timeout_ms = policy
+        .and_then(|p| p.execution_timeout)
+        .map(duration_to_millis_ceil);
+    let retry_policy_json = policy
+        .and_then(|p| p.retry_policy.as_ref())
+        .map(serde_json::to_string)
+        .transpose()?;
+    Ok(store::RunConfig {
+        execution_timeout_ms: timeout_ms,
+        deadline_at: timeout_ms.map(|ms| now.saturating_add(ms)),
+        start_at: None,
+        attempt: 1,
+        retry_policy_json,
+        retry_of: None,
+        local_retry_at: None,
+    })
+}

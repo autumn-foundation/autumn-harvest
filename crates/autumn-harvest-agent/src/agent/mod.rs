@@ -52,6 +52,7 @@ use autumn_harvest::prelude::*;
 use autumn_harvest::time::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::authorization::{DEFAULT_AUTHORIZATION_TIMEOUT_SECS, Principal};
 use crate::consolidate::{
     ConsolidateTask, ConsolidationReport, EpisodeAppend, EpisodeResetRequest,
     agent_consolidate_info, agent_episode_append_info, agent_episode_reset_info, episode_scope,
@@ -252,6 +253,11 @@ pub struct UserMessage {
     /// the agent apply. A steer message with a strategy runs as its own op.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<OpSample>,
+    /// The end user that the op acts for (issue #2954). The app sets it
+    /// from the user who sent the message. Each tool call of the op sees
+    /// it. A heartbeat, a follow-up and a peer message act for nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
 }
 
 /// The payload of [`STEER_SIGNAL`].
@@ -261,6 +267,11 @@ pub struct Steer {
     pub text: String,
     /// The id of the message. The op with this id is then a no-op.
     pub message_id: String,
+    /// The end user of the message (issue #2954). A segment takes the steer
+    /// only when it acts for the same end user. Any other steer runs as its
+    /// own op, so its text never runs under the credentials of another user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<Principal>,
 }
 
 /// The payload of [`INTERRUPT_SIGNAL`].
@@ -604,6 +615,7 @@ impl AgentOp {
             message_id: None,
             urgency: Urgency::Queue,
             sample: None,
+            principal: None,
         })
     }
 
@@ -615,7 +627,19 @@ impl AgentOp {
             message_id: Some(message_id.into()),
             urgency: Urgency::Queue,
             sample: None,
+            principal: None,
         })
+    }
+
+    /// Act for the end user of `principal` (issue #2954). It sets
+    /// [`UserMessage::principal`]. Any other op acts for nobody, so it
+    /// stays as it is.
+    #[must_use]
+    pub fn acting_for(mut self, principal: Principal) -> Self {
+        if let Self::UserMessage(message) = &mut self {
+            message.principal = Some(principal);
+        }
+        self
     }
 
     /// A message from another agent.
@@ -636,6 +660,7 @@ impl AgentOp {
             message_id: Some(message_id.into()),
             urgency,
             sample: None,
+            principal: None,
         })
     }
 
@@ -712,6 +737,13 @@ pub struct AgentProfile {
     /// How long a gated call waits for a decision.
     #[serde(default = "default_approval_timeout")]
     pub approval_timeout_secs: u64,
+    /// How long a call waits for the end user to connect an account (issue
+    /// #2954).
+    #[serde(
+        default = "default_authorization_timeout",
+        skip_serializing_if = "crate::types::is_default_authorization_timeout"
+    )]
+    pub authorization_timeout_secs: u64,
     /// The activity-input cap of the workers. See
     /// [`AgentTask::max_request_bytes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -797,6 +829,10 @@ const fn default_max_steps() -> u32 {
     DEFAULT_MAX_STEPS
 }
 
+const fn default_authorization_timeout() -> u64 {
+    DEFAULT_AUTHORIZATION_TIMEOUT_SECS
+}
+
 const fn default_approval_timeout() -> u64 {
     DEFAULT_APPROVAL_TIMEOUT_SECS
 }
@@ -816,6 +852,7 @@ impl AgentProfile {
             max_total_tokens: None,
             max_output_tokens: None,
             approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
+            authorization_timeout_secs: DEFAULT_AUTHORIZATION_TIMEOUT_SECS,
             max_request_bytes: None,
             read_only: false,
             deliver: false,
@@ -949,6 +986,14 @@ impl AgentProfile {
         self
     }
 
+    /// Set how long a call waits for the end user to connect an account
+    /// (issue #2954).
+    #[must_use]
+    pub const fn authorization_timeout(mut self, timeout: Duration) -> Self {
+        self.authorization_timeout_secs = AgentTask::new_timeout_secs(timeout);
+        self
+    }
+
     /// Refuse every tool call that writes or acts outside the app.
     #[must_use]
     pub const fn read_only(mut self) -> Self {
@@ -1022,7 +1067,7 @@ impl AgentProfile {
             .as_ref()
             .is_some_and(|mandate| mandate.read_only);
         let (unattended, actions) = match mode {
-            Mode::Attended => (false, true),
+            Mode::Attended(_) => (false, true),
             Mode::Heartbeat(beat) => (true, beat.allow_actions),
             Mode::Followup => (
                 true,
@@ -1038,6 +1083,10 @@ impl AgentProfile {
         task.max_total_tokens = self.max_total_tokens;
         task.max_output_tokens = self.max_output_tokens;
         task.approval_timeout_secs = self.approval_timeout_secs;
+        task.authorization_timeout_secs = self.authorization_timeout_secs;
+        if let Mode::Attended(principal) = mode {
+            task.principal = principal.cloned();
+        }
         task.max_request_bytes = self.max_request_bytes;
         task.deliver = self.deliver;
         task.memory_scope = self.memory_scope(id);
@@ -1085,8 +1134,9 @@ impl AgentProfile {
 /// Who started a segment.
 #[derive(Debug, Clone, Copy)]
 enum Mode<'a> {
-    /// A message from a person or a peer.
-    Attended,
+    /// A message from a person, with the end user that it acts for, if
+    /// any (issue #2954).
+    Attended(Option<&'a Principal>),
     /// A heartbeat tick.
     Heartbeat(&'a AgentHeartbeat),
     /// A booked follow-up.
@@ -1098,7 +1148,7 @@ enum Mode<'a> {
 impl Mode<'_> {
     const fn source(self) -> ReportSource {
         match self {
-            Self::Attended => ReportSource::Run,
+            Self::Attended(_) => ReportSource::Run,
             Self::Heartbeat(_) => ReportSource::Heartbeat,
             Self::Followup => ReportSource::Followup,
             Self::Peer => ReportSource::Peer,
@@ -1371,6 +1421,7 @@ impl Agent {
                 serde_json::json!(Steer {
                     text: message.text.clone(),
                     message_id: id.clone(),
+                    principal: message.principal.clone(),
                 }),
             )),
             (Urgency::Interrupt, id) => Some((
@@ -2205,7 +2256,13 @@ impl AgentRun<'_> {
                     // A person is present, so a new follow-up chain starts.
                     state.chain = 0;
                     let (mut state, outcome) = self
-                        .boxed_sampled(state, &message.text, sample, Mode::Attended, None)
+                        .boxed_sampled(
+                            state,
+                            &message.text,
+                            sample,
+                            Mode::Attended(message.principal.as_ref()),
+                            None,
+                        )
                         .await;
                     // A mesh budget refused each draw before it spent a
                     // token. The message waits for the next period, first in
@@ -2229,7 +2286,8 @@ impl AgentRun<'_> {
                 state.chain = 0;
                 let rounds = state.rounds;
                 let retry = message.clone();
-                let mut state = self.segment(state, &message.text, Mode::Attended).await;
+                let mode = Mode::Attended(message.principal.as_ref());
+                let mut state = self.segment(state, &message.text, mode).await;
                 // A mesh budget refused the first turn, so no tool ran. The
                 // message waits for the next period, first in line.
                 if refused_untouched(&state, rounds) {
@@ -3520,7 +3578,7 @@ mod tests {
             .system("Be brief.")
             .memory(AgentMemory::Store)
             .deliver();
-        let task = profile.segment_task(&id, "hi", Mode::Attended);
+        let task = profile.segment_task(&id, "hi", Mode::Attended(None));
         assert_eq!(task.input, "hi");
         assert_eq!(task.system.as_deref(), Some("Be brief."));
         assert_eq!(task.session_id, Some(SessionId::new("support/a")));

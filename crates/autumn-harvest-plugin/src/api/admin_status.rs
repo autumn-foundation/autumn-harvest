@@ -96,6 +96,11 @@ pub(super) async fn admin_status(
 /// The body also carries `overrides`, the count of the stored operator overrides. It is `null` when
 /// the runtime has no storage pool.
 ///
+/// The body also carries `tls`, the key exchange policy and counters of this
+/// process (issue #2920). Its `stored` row is `null` when no operator stored a
+/// policy, or when the read fails. `GET /admin/tls/key-exchange-policy` tells
+/// the two apart.
+///
 /// [`EffectiveConfigView`]: autumn_harvest::effective_config::EffectiveConfigView
 pub(super) async fn effective_config(
     Extension(api_state): Extension<HarvestApiState>,
@@ -110,7 +115,18 @@ pub(super) async fn effective_config(
         .await
         .ok()
         .map(|overrides| overrides.counts());
-    Ok(Json(EffectiveConfigResponse { view, overrides }))
+    let stored = crate::tls_policy_api::read_stored(&api_state)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(error = %error, "the stored TLS key exchange policy is unreadable");
+            None
+        });
+    let tls = crate::tls_policy_api::TlsPolicyView::current(stored);
+    Ok(Json(EffectiveConfigResponse {
+        view,
+        overrides,
+        tls,
+    }))
 }
 
 /// The body of `GET /admin/config`.
@@ -119,6 +135,7 @@ pub(super) struct EffectiveConfigResponse {
     #[serde(flatten)]
     view: autumn_harvest::effective_config::EffectiveConfigView,
     overrides: Option<crate::overrides_api::OverrideCounts>,
+    tls: crate::tls_policy_api::TlsPolicyView,
 }
 
 /// `GET /admin/canary` — synthetic liveness canary freshness report.

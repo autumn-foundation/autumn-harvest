@@ -22,7 +22,7 @@
 //! into memory, exported for tests and local development". Its `write()` only
 //! pushes into an in-process `Mutex<Vec<...>>`, and nothing reaches Postgres.
 //! `PostgresDeadLetterSink` writes `harvest_connector_dead_letters`.
-//! `HarvestPlugin` installs it in `crates/autumn-harvest-plugin/src/plugin.rs`, as
+//! `HarvestPlugin` installs it in `crates/autumn-harvest-plugin/src/plugin/startup.rs`, as
 //! the "default mode" that this example claims to reproduce.
 //!
 //! The section addresses a newcomer who embeds a runtime directly. A copy of
@@ -113,7 +113,7 @@ fn evaluate(root: &Path) -> Report {
         ));
         report.err("");
         report.fail(
-            "Fix: use PostgresDeadLetterSink::new(pool) — the sink HarvestPlugin itself installs as the real default (crates/autumn-harvest-plugin/src/plugin.rs).",
+            "Fix: use PostgresDeadLetterSink::new(pool) — the sink HarvestPlugin itself installs as the real default (crates/autumn-harvest-plugin/src/plugin/startup.rs).",
         );
         return report;
     }

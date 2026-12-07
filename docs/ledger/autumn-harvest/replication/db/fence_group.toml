@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/replication/db/fence_group.rs`. See `docs/ledger/README.md`.
+
+["assert_database_fence"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_shard_generation"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"
+
+["assert_no_unpinned_rows"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_shard_generation"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"
+
+["generation_shard_ids"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_shard_generation"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"

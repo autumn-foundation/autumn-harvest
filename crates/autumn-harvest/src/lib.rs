@@ -477,6 +477,9 @@ pub mod pg_tls;
 pub mod poison_pill;
 pub mod policy;
 pub mod pool;
+/// The post-quantum TLS crypto provider for every connection Harvest opens.
+#[cfg(feature = "pq-tls")]
+pub mod pq_tls;
 pub mod prelude;
 /// Types and definitions for querying workflow state and metadata.
 pub mod query;
@@ -1120,16 +1123,34 @@ pub fn task_duration(s: &str) -> Option<std::time::Duration> {
 /// because those guards also run without the `db` feature.
 #[cfg(test)]
 pub(crate) fn worker_source() -> String {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/worker");
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .expect("read the worker module directory")
-        .map(|entry| entry.expect("read a worker directory entry").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-        .collect();
+    module_source("worker")
+}
+
+/// Every source file under `src/<module>`, joined in path order (issue #2850).
+///
+/// The walk includes each subdirectory, so a guard over a nested module such
+/// as `context` scans each of its files.
+#[cfg(test)]
+pub(crate) fn module_source(module: &str) -> String {
+    fn collect(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read a module directory") {
+            let path = entry.expect("read a module directory entry").path();
+            if path.is_dir() {
+                collect(&path, files);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join(module);
+    let mut files = Vec::new();
+    collect(&dir, &mut files);
     files.sort();
     files
         .iter()
-        .map(|path| std::fs::read_to_string(path).expect("read a worker source file"))
+        .map(|path| std::fs::read_to_string(path).expect("read a module source file"))
         .collect::<Vec<_>>()
         .join("\n")
 }

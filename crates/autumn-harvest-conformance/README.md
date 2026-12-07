@@ -67,7 +67,7 @@ Add a rule only with its reason, here and in `compare.rs`.
 - Each kind that SQLite rejects has a rejection scenario. So does each kind
   in `REJECTED_IN_LAST_CYCLE`.
 - `REJECTED_IN_LAST_CYCLE` matches the arms of the SQLite terminal drain.
-- Each named rejection in `crates/autumn-harvest-sqlite/src/runtime.rs` has a
+- Each named rejection in `crates/autumn-harvest-sqlite/src/runtime/` has a
   rejection scenario, or a reason in `UNREACHABLE_REJECTIONS`.
 
 `timing.rs` runs without Docker too. Each corpus activity has a retry

@@ -214,7 +214,7 @@ fn note_ambient(model: &Model, ty: &str, fired: &mut BTreeSet<String>) {
 ///
 /// The classes without a key are `Trusted`, `UnmodeledCtxMethod`, `Unclassified`
 /// and the `WorkflowContext` tables. `model_coverage.rs` already pins those
-/// tables exhaustively against `context.rs`.
+/// tables exhaustively against `context/`.
 fn class_key(class: &CallClass<'_>) -> Option<String> {
     match class {
         CallClass::Source(rule) => Some(key("source", &rule.path, rule.receiver.as_deref())),

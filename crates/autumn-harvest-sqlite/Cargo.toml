@@ -17,9 +17,11 @@ default = []
 [dependencies]
 # The pure, backend-neutral determinism core: `default-features = false` drops
 # `db` (Diesel/Postgres) so only `run_workflow`, `WorkflowEvent`, the replay
-# engine, and `WorkflowContext` are pulled in.
-autumn-harvest = { version = "0.11.0", path = "../autumn-harvest", default-features = false }
-rusqlite = { workspace = true }
+# engine, and `WorkflowContext` are pulled in. `unified-dag-execution` lowers a
+# `#[dag]` onto a workflow, so a DAG runs on this backend (issue #2934).
+autumn-harvest = { version = "0.11.0", path = "../autumn-harvest", default-features = false, features = ["unified-dag-execution"] }
+# `trace` reports each finished statement to an embedder's observer.
+rusqlite = { workspace = true, features = ["trace"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 jiff = { workspace = true }
@@ -32,7 +34,7 @@ tokio = { workspace = true }
 
 [dev-dependencies]
 # `testing` gives the cross-backend replay harness (`WorkflowReplayer`).
-autumn-harvest = { version = "0.11.0", path = "../autumn-harvest", default-features = false, features = ["testing"] }
+autumn-harvest = { version = "0.11.0", path = "../autumn-harvest", default-features = false, features = ["testing", "unified-dag-execution"] }
 # Used directly by the orphan-reclaim test to inspect raw `harvest_tasks` state.
 rusqlite = { workspace = true }
 tempfile = "3"

@@ -83,6 +83,14 @@ pub const OP_AGENT_SAMPLING_POLICY_SET: &str = "agent.sampling_policy.set";
 /// Audit operation: Reset the sampling policy of an agent kind to every
 /// default (issue #2439).
 pub const OP_AGENT_SAMPLING_POLICY_RESET: &str = "agent.sampling_policy.reset";
+/// Audit operation: Stored the TLS key exchange policy of the fleet (issue
+/// #2920).
+///
+/// A succeeded row keeps the old and the new policy in `error_summary`.
+pub const OP_TLS_KEY_EXCHANGE_POLICY_SET: &str = "tls.key_exchange_policy.set";
+/// Audit operation: Removed the stored TLS key exchange policy, so the config
+/// of each process decides again (issue #2920).
+pub const OP_TLS_KEY_EXCHANGE_POLICY_RESET: &str = "tls.key_exchange_policy.reset";
 /// Audit operation: Activated an agent profile overlay version (issue
 /// #2374).
 ///
@@ -345,6 +353,8 @@ pub const TARGET_WORKFLOW_TYPE: &str = "workflow_type";
 pub const TARGET_ACTIVITY_TYPE: &str = "activity_type";
 /// Audit target type: an agent kind (issue #2439).
 pub const TARGET_AGENT_KIND: &str = "agent_kind";
+/// Audit target type: the TLS key exchange policy of the fleet (issue #2920).
+pub const TARGET_TLS_POLICY: &str = "tls_policy";
 /// Audit target type: the overlay pointer of one agent kind (issue #2374).
 pub const TARGET_AGENT_PROFILE: &str = "agent_profile";
 
@@ -607,6 +617,14 @@ pub const CLASSIFIED_ROUTES: &[(&str, RouteClass)] = &[
     ),
     (
         "DELETE /admin/agents/{kind}/sampling-policy",
+        RouteClass::Mutating,
+    ),
+    // The TLS key exchange policy of the fleet (issue #2920). Only an
+    // operator sets or resets it.
+    ("GET /admin/tls/key-exchange-policy", RouteClass::ReadOnly),
+    ("PUT /admin/tls/key-exchange-policy", RouteClass::Mutating),
+    (
+        "DELETE /admin/tls/key-exchange-policy",
         RouteClass::Mutating,
     ),
     // Agent profile overlays (issue #2374). The writes are not admin-only,
@@ -1018,6 +1036,8 @@ pub const AUDITED_OPERATIONS: &[&str] = &[
     OP_ACTIVITY_TYPE_DEFAULTS,
     OP_AGENT_SAMPLING_POLICY_SET,
     OP_AGENT_SAMPLING_POLICY_RESET,
+    OP_TLS_KEY_EXCHANGE_POLICY_SET,
+    OP_TLS_KEY_EXCHANGE_POLICY_RESET,
     OP_AGENT_PROFILE_ACTIVATE,
     OP_AGENT_PROFILE_ROLLBACK,
     OP_AGENT_PROFILE_POLICY_SET,
@@ -1402,6 +1422,16 @@ pub const ALL_MUTATION_ROUTES: &[(&str, Option<&str>)] = &[
     (
         "DELETE /admin/agents/{kind}/sampling-policy",
         Some(OP_AGENT_SAMPLING_POLICY_RESET),
+    ),
+    // The TLS key exchange policy of the fleet (issue #2920).
+    ("GET /admin/tls/key-exchange-policy", None),
+    (
+        "PUT /admin/tls/key-exchange-policy",
+        Some(OP_TLS_KEY_EXCHANGE_POLICY_SET),
+    ),
+    (
+        "DELETE /admin/tls/key-exchange-policy",
+        Some(OP_TLS_KEY_EXCHANGE_POLICY_RESET),
     ),
     // Agent profile overlays (issue #2374).
     ("GET /agents/{kind}/profile", None),

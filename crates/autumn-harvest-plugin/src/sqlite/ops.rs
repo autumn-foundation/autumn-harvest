@@ -132,7 +132,7 @@ impl Entry {
 }
 
 /// The stored expression and the time zone of `schedule`, as on Postgres.
-fn expr_of(schedule: &Schedule) -> (String, String) {
+pub(super) fn expr_of(schedule: &Schedule) -> (String, String) {
     let utc = || "UTC".to_owned();
     match schedule {
         Schedule::Cron(expr) => (format!("cron:{expr}"), utc()),
@@ -410,11 +410,11 @@ async fn entry_of(handle: &HarvestSqlite, workflow_name: &str) -> Result<Json<Va
 }
 
 /// The parts of one audit row.
-struct Audit<'a> {
-    operation: &'a str,
-    target_type: &'a str,
-    target_id: Option<&'a str>,
-    route: &'a str,
+pub(super) struct Audit<'a> {
+    pub(super) operation: &'a str,
+    pub(super) target_type: &'a str,
+    pub(super) target_id: Option<&'a str>,
+    pub(super) route: &'a str,
 }
 
 /// `POST /admin/x` on tenant `acme` gives `POST /tenants/acme/admin/x`.
@@ -442,7 +442,12 @@ fn failure<T>(outcome: &Result<T, AutumnError>) -> Option<String> {
 ///
 /// All rows go to the control store. A tenant route names its tenant in
 /// the route, because a schedule id is the same in every tenant.
-async fn audit(state: &ApiState, headers: &HeaderMap, row: &Audit<'_>, error: Option<String>) {
+pub(super) async fn audit(
+    state: &ApiState,
+    headers: &HeaderMap,
+    row: &Audit<'_>,
+    error: Option<String>,
+) {
     let flags = &state.flags;
     let Some(store) = flags.auth_store() else {
         return;

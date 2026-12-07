@@ -6,7 +6,7 @@
 //! cargo xtask ci coverage convert IN.json --root DIR --output OUT
 //! cargo xtask ci coverage merge [--root DIR] --output OUT IN...
 //! cargo xtask ci coverage summary IN --json OUT --markdown OUT [--baseline B]
-//! cargo xtask ci coverage ratchet --baseline B --summary S [--update]
+//! cargo xtask ci coverage ratchet --baseline B --summary S [--update] [--lcov L]
 //! cargo xtask ci coverage --self-test
 //! ```
 //!
@@ -122,6 +122,10 @@ pub enum Step {
         /// Raise each floor; never lower one.
         #[arg(long)]
         update: bool,
+        /// The merged LCOV of the run. A failed module then prints its
+        /// missed lines.
+        #[arg(long)]
+        lcov: Option<String>,
     },
 }
 
@@ -687,16 +691,24 @@ fn count_of(value: &Value) -> Result<usize> {
 /// the gate in silence. A `null` floor is not recorded yet, so it passes. The
 /// guard forbids a `null` floor in the committed baseline.
 pub fn check(baseline: &Value, summary: &Value) -> Result<Vec<String>> {
+    Ok(check_modules(baseline, summary)?
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect())
+}
+
+/// The failures of [`check`], each with the baseline path that failed.
+fn check_modules(baseline: &Value, summary: &Value) -> Result<Vec<(String, String)>> {
     let mut found = Vec::new();
     for (path, floors) in baseline.index("modules")?.items()? {
         let global = baseline.index("tolerance")?;
         let tolerance = get(floors, "tolerance")?.unwrap_or(global);
         let Some(row) = summary_row(summary, path)? else {
-            found.push(format!("{path}: no coverage data"));
+            found.push((path.clone(), format!("{path}: no coverage data")));
             continue;
         };
         if !row.index("lines_total")?.truthy() {
-            found.push(format!("{path}: no coverage data"));
+            found.push((path.clone(), format!("{path}: no coverage data")));
             continue;
         }
         for kind in ["lines", "branches"] {
@@ -706,22 +718,83 @@ pub fn check(baseline: &Value, summary: &Value) -> Result<Vec<String>> {
                 continue;
             };
             if current.is_null() {
-                found.push(format!(
-                    "{path}: no branch data, but the {kind} floor is {}",
-                    floor.py_str()
+                found.push((
+                    path.clone(),
+                    format!(
+                        "{path}: no branch data, but the {kind} floor is {}",
+                        floor.py_str()
+                    ),
                 ));
             } else if current.number()? < pyjson::py_round(floor.number()? - tolerance.number()?, 2)
             {
-                found.push(format!(
-                    "{path}: {kind} coverage {}% is below the floor {}% minus the tolerance {}",
-                    current.py_str(),
-                    floor.py_str(),
-                    tolerance.py_str()
+                found.push((
+                    path.clone(),
+                    format!(
+                        "{path}: {kind} coverage {}% is below the floor {}% minus the tolerance {}",
+                        current.py_str(),
+                        floor.py_str(),
+                        tolerance.py_str()
+                    ),
                 ));
             }
         }
     }
     Ok(found)
+}
+
+/// The missed lines of each file under a baseline `path`, most missed first.
+///
+/// A `path` that ends in `/` takes each file under it, as [`summary_row`]
+/// does. One range spans the missed lines between two hit lines, so blank
+/// lines and comments do not split it. A failed nightly prints this report,
+/// so its log names the code that needs a test.
+pub fn missed_report(records: &Records, path: &str) -> String {
+    let mut rows: Vec<(usize, usize, &str, Vec<String>)> = Vec::new();
+    for (file, data) in records {
+        let under = if path.ends_with('/') {
+            file.starts_with(path)
+        } else {
+            file == path
+        };
+        if !under {
+            continue;
+        }
+        let mut ranges = Vec::new();
+        let mut run: Option<(i64, i64)> = None;
+        for (number, hits) in &data.lines {
+            if *hits > 0 {
+                ranges.extend(run.take().map(line_range));
+            } else {
+                run = Some(run.map_or((*number, *number), |(first, _)| (first, *number)));
+            }
+        }
+        ranges.extend(run.map(line_range));
+        let missed = data.lines.values().filter(|h| **h <= 0).count();
+        if missed > 0 {
+            rows.push((missed, data.lines.len(), file, ranges));
+        }
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(b.2)));
+    let mut out = vec![format!("Missed lines under {path}, most missed first:")];
+    if rows.is_empty() {
+        out.push("  none".to_string());
+    }
+    for (missed, total, file, ranges) in rows {
+        out.push(format!(
+            "  {file}: {missed} of {total} lines missed: {}",
+            ranges.join(", ")
+        ));
+    }
+    out.join("\n") + "\n"
+}
+
+/// A run of lines as `a-b`, or `a` for one line.
+fn line_range((first, last): (i64, i64)) -> String {
+    if first == last {
+        first.to_string()
+    } else {
+        format!("{first}-{last}")
+    }
 }
 
 /// Rounds a percentage down to two places.
@@ -990,6 +1063,7 @@ fn run_step(step: Step) -> Result<ExitCode> {
             baseline: baseline_path,
             summary,
             update,
+            lcov,
         } => {
             let baseline = read_json(&baseline_path)?;
             let summary = read_json(&summary)?;
@@ -999,9 +1073,17 @@ fn run_step(step: Step) -> Result<ExitCode> {
                 println!("updated {baseline_path}");
                 return Ok(ExitCode::SUCCESS);
             }
-            let found = check(&baseline, &summary)?;
-            for message in &found {
+            let found = check_modules(&baseline, &summary)?;
+            for (_, message) in &found {
                 println!("FAIL: {message}");
+            }
+            if let Some(lcov) = lcov.filter(|_| !found.is_empty()) {
+                let records = parse_lcov(&read_text(&lcov)?, "")?;
+                let mut paths: Vec<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
+                paths.dedup();
+                for path in paths {
+                    print!("{}", missed_report(&records, path));
+                }
             }
             if found.is_empty() {
                 println!("No critical module is below its floor.");

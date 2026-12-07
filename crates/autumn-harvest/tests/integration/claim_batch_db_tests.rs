@@ -20,7 +20,7 @@ use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use uuid::Uuid;
 
 use crate::decision_owner_claim_tests::OwnDb;
-use crate::integration_e2e::{build_test_pool, wait_for_execution_state_with_timeout};
+use crate::integration_e2e::wait_for_execution_state_with_timeout;
 use crate::lean_claim_db_tests as lean;
 
 async fn connect(url: &str) -> AsyncPgConnection {
@@ -1460,7 +1460,8 @@ impl MetricsRecorder for RowClaims {
 /// statements that took a row.
 async fn drain_a_backlog(db: &OwnDb, config: WorkerConfig, runs: u64) -> (lean::Forms, u64) {
     let queue = unique_queue("batch-default");
-    let pool = build_test_pool(&db.url);
+    let counting = lean::CountingPool::new(&db.url, 20);
+    let pool = counting.pool();
     let mut conn = db.conn().await;
     let client = WorkflowHandleClient::single(pool.clone(), db.url.clone());
     let mut started = Vec::new();
@@ -1508,7 +1509,7 @@ async fn drain_a_backlog(db: &OwnDb, config: WorkerConfig, runs: u64) -> (lean::
     }
     worker.shutdown();
     handle.await.expect("the worker joins");
-    (lean::pool_forms(&pool).await, claims.with_a_row())
+    (counting.forms().await, claims.with_a_row())
 }
 
 /// A worker with no knob set claims in batches, and it completes each task.

@@ -161,13 +161,37 @@ window are the same instant. The transaction rolls back.
   fixture has a row exactly on the window start and one 1 µs before it, a
   run that ended on the window start and one 1 µs before it, unpriced calls,
   a `MIGRATING` copy, a `MIGRATED` source with and without a committed move,
-  a run with no key, a run of another tenant, a run with no rows, and the
-  largest token and cost values that the ledger accepts. All 20 spends are
-  identical, and the test pins the expected sums.
+  a run with no key, a run of another tenant, a run with no rows, a run
+  whose worker clock trails the database, and the largest token and cost
+  values that the ledger accepts. All 22 spends are identical, and the test
+  pins the expected sums.
 
 The existing `llm_budget_tests` and `llm_ledger_tests` pass unchanged. Run
 together on one shared database, two `llm_budget_tests` fail with and
 without the index. Each suite passes on its own.
+
+## ⏱️ Clock margin
+
+`completed_at` comes from the worker clock, and `recorded_at` from the
+database clock. A worker clock that trails the database can stamp an end
+before the window start on a run whose last row is in the window. The run
+bound then skipped that run, and the tenant sum dropped its spend. So the
+run bound now starts one hour before the window
+(`TENANT_SPEND_CLOCK_MARGIN_SQL`). `l.recorded_at` still decides each row.
+PR #2853 gives the mesh spend read the same margin (issue #2841).
+
+A re-run of the harness with the margin kept the plan.
+`idx_harvest_we_llm_tenant` still finds the runs, with the margin in its
+index condition. The committed artifacts are from before the margin. This
+table is from the re-run, on the same fixture:
+
+| Scope | Runs found, before | Runs found, with margin | Buffers per read, before | Buffers per read, with margin |
+|---|---|---|---|---|
+| large | 571 | 595 | 16,915 | 17,035 |
+| medium | 154 | 159 | 3,488 | 3,512 |
+| small | 79 | 80 | 1,191 | 1,196 |
+
+The margin adds about 4% of runs and under 1% of buffers.
 
 ## 💸 Write cost
 

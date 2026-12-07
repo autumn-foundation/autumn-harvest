@@ -403,7 +403,7 @@ impl HistoryIndex {
     /// `open_timer_arms` and `timer_order` are excluded for a related
     /// reason. `counts.timers` counts every `TimerStarted` row, but
     /// `reset_timer`'s sliding-window pattern re-arms the same timer id
-    /// repeatedly (`docs`, `context.rs`'s `reset_timer`). Both collections
+    /// repeatedly (`docs`, `context/workflow/timers.rs`'s `reset_timer`). Both collections
     /// key or index by distinct timer id, guarded by
     /// `open_timer_arms.contains_key`, so re-arms grow a `VecDeque` inside
     /// an existing entry rather than adding one. A history that resets one

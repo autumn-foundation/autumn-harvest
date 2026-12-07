@@ -314,7 +314,7 @@ jobs:
         # (crates/autumn-harvest-plugin/src/connector/dead_letter.rs). It never
         # writes harvest_connector_dead_letters -- that is
         # PostgresDeadLetterSink, which is what HarvestPlugin itself
-        # installs as the real default (crates/autumn-harvest-plugin/src/plugin.rs).
+        # installs as the real default (crates/autumn-harvest-plugin/src/plugin/startup.rs).
         # A newcomer who copies the example gets a runtime that compiles,
         # runs, and acknowledges poison messages with no error, but never
         # durably records them: they vanish on restart. See
@@ -585,7 +585,7 @@ jobs:
       # Folio corpus harness: config-key / env-var / CLI-flag drift scan (see
       # xtask/src/audit/config_cli_drift.rs). Ground truth is extracted
       # mechanically from crates/autumn-harvest-plugin/src/config.rs and
-      # crates/autumn-harvest-cli/src/lib.rs, so this stays accurate as the config
+      # crates/autumn-harvest-cli/src/, so this stays accurate as the config
       # schema and CLI evolve without hand-maintaining a list here. No
       # network. Exits 1 only on a drift hit
       # inside the reader corpus; a hit inside docs/plans/,
@@ -594,6 +594,17 @@ jobs:
       # convention above.
       - name: Folio config/CLI drift scan (cargo xtask audit config-cli-drift)
         run: cargo xtask audit config-cli-drift
+
+      # Folio corpus harness: code-path drift scan (see
+      # xtask/src/audit/code_path_drift.rs). A page cites a source file in an
+      # inline code span. The link check strips code spans, so a module split
+      # or a crate move left such a path behind unseen. Ground truth is
+      # git ls-files. No network. A miss in a process artifact or a dated
+      # record is reported but does not fail the build.
+      - name: Folio code-path drift scan (cargo xtask audit code-path-drift)
+        run: |
+          cargo xtask audit code-path-drift --self-test
+          cargo xtask audit code-path-drift
 
       # Folio corpus harness: audit-catalog coverage scan (see
       # xtask/src/audit/audit_catalog_coverage.rs). docs/audits/README.md is
@@ -630,7 +641,7 @@ jobs:
           cargo xtask audit required-migration-versions-sync --self-test
           cargo xtask audit required-migration-versions-sync
 
-      # Issue #2521: crates/autumn-harvest-cli/src/lib.rs and
+      # Issue #2521: crates/autumn-harvest-cli/src/migrate.rs and
       # crates/autumn-harvest-plugin/src/dev/dsn.rs each define
       # is_connection_keyword with the same libpq KEYWORDS list. Two copies
       # are below the rule-of-three merge bar, and hoisting the list into
@@ -722,7 +733,7 @@ jobs:
       # This deliberately does NOT cap comment length. The long rationale
       # blocks in this tree are load-bearing — the ABBA lock-ordering argument
       # at `materialize_due_child_timeout_deadlines`, the `cohort`-key
-      # argument in `partition.rs`, the codec-rotation scope guarantee
+      # argument in `partition/mod.rs`, the codec-rotation scope guarantee
       # CLAUDE.md cites — and a word budget would reward deleting exactly
       # those. Tier B is per-SENTENCE, so a long block passes once it is
       # written as several sentences.
@@ -1630,7 +1641,7 @@ jobs:
           manifest-key: ${{ github.job }}-${{ strategy.job-index }}
       # The shards install the same version. The archive format is internal
       # to nextest, so the two ends must agree.
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         if: needs.changes.outputs.code == 'true'
         with:
           tool: cargo-nextest@0.9.111
@@ -1680,6 +1691,9 @@ jobs:
   test-db-linux:
     name: Test DB (linux, shard ${{ matrix.shard }})
     needs: [lint, changes, test-db-archive]
+    # The slowest shard of 60 sampled runs took 49 minutes. Without a limit,
+    # GitHub waits six hours for a stalled step.
+    timeout-minutes: 75
     # Same draft-skip pattern as `test` (see its comment above): job-level
     # `if:` only gates draft-PR pushes, so every shard leg still spins up and
     # reports a conclusion; the step-level `needs.changes.outputs.code` guard
@@ -1871,12 +1885,24 @@ jobs:
           sudo docker image prune --all --force > /dev/null 2>&1 || true
           df -h /
       # The same version as `test-db-archive`, which wrote the archive.
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         if: needs.changes.outputs.code == 'true'
         with:
           tool: cargo-nextest@0.9.111
+      # A healthy download takes one to five minutes. On PR #2950, one shard
+      # waited 2h56m here and ran no test. So each attempt has its own limit,
+      # and a stalled first attempt gets one retry on the same runner.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        id: archive-download
         if: needs.changes.outputs.code == 'true'
+        timeout-minutes: 10
+        continue-on-error: true
+        with:
+          name: nextest-db-archive
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.changes.outputs.code == 'true' && steps.archive-download.outcome == 'failure'
+        timeout-minutes: 10
         with:
           name: nextest-db-archive
           path: ${{ runner.temp }}
@@ -2274,7 +2300,7 @@ jobs:
           s3-access-key-id: ${{ secrets.KACHE_S3_ACCESS_KEY_ID }}
           s3-secret-access-key: ${{ secrets.KACHE_S3_SECRET_ACCESS_KEY }}
           manifest-key: ${{ github.job }}-${{ strategy.job-index }}
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       - name: Build quickstart
@@ -2340,7 +2366,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
       # The build runs through `cargo xtask`, so the job needs a toolchain.
@@ -3328,7 +3354,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-deny@0.20.2
       - name: cargo deny check (advisories, licenses, bans, sources)

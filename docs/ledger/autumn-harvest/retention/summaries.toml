@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/retention/summaries.rs`. See `docs/ledger/README.md`.
+
+["list_execution_summaries"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_execution_summaries"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/retention.md"
+
+["purge_expired_summaries"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_execution_summaries"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/retention.md"
+
+["purge_expired_trigger_fires"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_completion_trigger_fires", "harvest_completion_trigger_outbox", "harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/retention.md"

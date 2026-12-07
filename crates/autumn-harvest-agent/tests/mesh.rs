@@ -562,6 +562,8 @@ async fn the_tool_call_activity_checks_the_mandate_again() {
             flow_labels: std::collections::BTreeSet::new(),
             workspace: None,
             probe_effects: None,
+            principal: None,
+            authorization_waits: 0,
         })
         .await
         .unwrap();
@@ -1098,6 +1100,7 @@ async fn a_turn_records_labels_only_with_flow_rules() {
         )],
         max_output_tokens: None,
         read_only: false,
+        unattended: false,
         memory_scope: None,
         extra_tools: Vec::new(),
         tenant: None,
@@ -1378,6 +1381,7 @@ fn turn_request() -> ModelTurnRequest {
         )],
         max_output_tokens: None,
         read_only: false,
+        unattended: false,
         memory_scope: None,
         extra_tools: Vec::new(),
         tenant: None,
@@ -2103,6 +2107,8 @@ async fn the_tool_call_activity_refuses_a_tool_whose_labels_grew() {
         flow_labels: std::collections::BTreeSet::new(),
         workspace: None,
         probe_effects: None,
+        principal: None,
+        authorization_waits: 0,
     };
     // The deciding worker saw a read-only tool.
     let grown = harness

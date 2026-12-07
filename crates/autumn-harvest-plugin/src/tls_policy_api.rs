@@ -1,0 +1,274 @@
+//! `GET`, `PUT` and `DELETE /admin/tls/key-exchange-policy` (issue #2920).
+//!
+//! The routes read, store and reset the TLS key exchange policy of the
+//! fleet. The row lives in `harvest_tls_policy` on the default shard. A
+//! stored policy beats `[harvest.tls] key_exchange` of each process.
+//!
+//! `PUT` and `DELETE` are `Mutating` routes. So a read-only principal gets
+//! 403 before the handler runs, and nothing changes. Each `PUT` and `DELETE`
+//! that reaches the handler also writes one `harvest_audit_log` row, a
+//! refused request included.
+//!
+//! The process that serves a change applies it at once. Each other process
+//! reads the row within one
+//! [`REFRESH_TTL`](autumn_harvest::pq_tls::store::REFRESH_TTL), with no
+//! restart.
+
+use autumn_harvest::audit::{
+    self, OP_TLS_KEY_EXCHANGE_POLICY_RESET, OP_TLS_KEY_EXCHANGE_POLICY_SET, STATUS_FAILED,
+    STATUS_SUCCEEDED, TARGET_TLS_POLICY,
+};
+use autumn_harvest::error::HarvestError;
+use autumn_harvest::models::NewAuditRecord;
+use autumn_harvest::pq_tls::store::{self, KxPolicyChange, StoredKxPolicy};
+use autumn_harvest::pq_tls::{self, KxPolicy, KxStats};
+use autumn_web::AutumnError;
+use autumn_web::reexports::axum;
+use axum::extract::{Extension, Json};
+use serde::{Deserialize, Serialize};
+
+use crate::api::{HarvestApiState, acquire_conn, audit_context, map_error};
+
+const ROUTE_PUT: &str = "PUT /admin/tls/key-exchange-policy";
+const ROUTE_DELETE: &str = "DELETE /admin/tls/key-exchange-policy";
+
+/// The TLS state of this process.
+///
+/// `GET /admin/tls/key-exchange-policy` returns it, and the `tls` key of
+/// `GET /admin/config` holds it.
+#[derive(Debug, Clone, Serialize)]
+pub struct TlsPolicyView {
+    /// The policy that this process applies now.
+    pub key_exchange: KxPolicy,
+    /// The policy of the config of this process.
+    pub config: KxPolicy,
+    /// The stored row. `null` when no operator ever stored a policy.
+    pub stored: Option<StoredKxPolicy>,
+    /// The key exchange counters of this process.
+    pub stats: KxStats,
+}
+
+impl TlsPolicyView {
+    /// The view of this process, with the stored row `stored`.
+    #[must_use]
+    pub fn current(stored: Option<StoredKxPolicy>) -> Self {
+        Self {
+            key_exchange: pq_tls::policy(),
+            config: pq_tls::config_policy(),
+            stored,
+            stats: pq_tls::kx_stats(),
+        }
+    }
+}
+
+/// The body of a `PUT` or a `DELETE`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TlsPolicyChangeView {
+    /// The stored policy before the change. `null` when none was stored.
+    pub old: Option<KxPolicy>,
+    /// The stored policy after the change. `null` after a reset.
+    pub new: Option<KxPolicy>,
+    /// The revision after the change.
+    pub revision: u64,
+    /// The policy that this process applies after the change.
+    pub key_exchange: KxPolicy,
+}
+
+/// The body of `PUT /admin/tls/key-exchange-policy`. An unknown key or
+/// policy fails the decode.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsPolicyPutRequest {
+    key_exchange: KxPolicy,
+}
+
+/// Read the stored row on the default shard.
+pub async fn read_stored(
+    api_state: &HarvestApiState,
+) -> Result<Option<StoredKxPolicy>, AutumnError> {
+    let pool = api_state.storage_pool().map_err(map_error)?;
+    let mut conn = acquire_conn(pool.default_pool()).await?;
+    store::read(&mut conn).await.map_err(map_error)
+}
+
+/// `GET /admin/tls/key-exchange-policy`.
+pub async fn get_tls_policy(
+    Extension(api_state): Extension<HarvestApiState>,
+) -> Result<Json<TlsPolicyView>, AutumnError> {
+    let stored = read_stored(&api_state).await?;
+    Ok(Json(TlsPolicyView::current(stored)))
+}
+
+/// The audit fields of one request.
+struct AuditCall<'a> {
+    actor: &'a str,
+    source: &'a str,
+    request_id: Option<&'a str>,
+    operation: &'static str,
+    route: &'static str,
+}
+
+impl<'a> AuditCall<'a> {
+    fn new(
+        context: &'a (String, String, Option<String>),
+        operation: &'static str,
+        route: &'static str,
+    ) -> Self {
+        Self {
+            actor: &context.0,
+            source: &context.1,
+            request_id: context.2.as_deref(),
+            operation,
+            route,
+        }
+    }
+}
+
+/// Insert one `harvest_audit_log` row.
+///
+/// A failed request logs its audit error and keeps its own error. A
+/// succeeded request returns the audit error, because an unaudited change
+/// must not report success.
+async fn audit_call(
+    api_state: &HarvestApiState,
+    call: &AuditCall<'_>,
+    outcome: Result<&str, &str>,
+) -> Result<(), AutumnError> {
+    let (status, error_summary) = match outcome {
+        Ok(summary) => (STATUS_SUCCEEDED, summary),
+        Err(summary) => (STATUS_FAILED, summary),
+    };
+    let record = NewAuditRecord {
+        actor: call.actor,
+        operation: call.operation,
+        target_type: TARGET_TLS_POLICY,
+        target_id: None,
+        route_or_command: call.route,
+        request_id: call.request_id,
+        idempotency_key: None,
+        status,
+        error_summary: Some(error_summary),
+        shard_id: None,
+        source: call.source,
+    };
+    let inserted = async {
+        let pool = api_state.storage_pool().map_err(map_error)?;
+        let mut conn = acquire_conn(pool.default_pool()).await?;
+        audit::insert_audit(&mut conn, &record)
+            .await
+            .map_err(map_error)
+    }
+    .await;
+    match inserted {
+        Ok(_) => Ok(()),
+        Err(error) if outcome.is_err() => {
+            tracing::warn!(
+                error = %error,
+                "audit insert failed for a TLS key exchange policy change"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The name of a stored policy in an audit summary.
+fn stored_name(policy: Option<KxPolicy>) -> &'static str {
+    policy.map_or("config", KxPolicy::as_str)
+}
+
+/// Store `policy`, apply it to this process, and audit the outcome.
+async fn change(
+    api_state: &HarvestApiState,
+    call: &AuditCall<'_>,
+    policy: Option<KxPolicy>,
+) -> Result<Json<TlsPolicyChangeView>, AutumnError> {
+    let result: Result<KxPolicyChange, AutumnError> = async {
+        let pool = api_state.storage_pool().map_err(map_error)?;
+        let mut conn = acquire_conn(pool.default_pool()).await?;
+        store::store(&mut conn, policy, call.actor)
+            .await
+            .map_err(map_error)
+    }
+    .await;
+    match result {
+        Ok(change) => {
+            let summary = format!(
+                "from {} to {}, revision {}",
+                stored_name(change.old),
+                stored_name(change.new),
+                change.revision
+            );
+            audit_call(api_state, call, Ok(&summary)).await?;
+            let key_exchange = change.new.unwrap_or_else(pq_tls::config_policy);
+            pq_tls::set_policy(key_exchange);
+            Ok(Json(TlsPolicyChangeView {
+                old: change.old,
+                new: change.new,
+                revision: change.revision,
+                key_exchange,
+            }))
+        }
+        Err(error) => {
+            audit_call(api_state, call, Err(&error.to_string())).await?;
+            Err(error)
+        }
+    }
+}
+
+/// `PUT /admin/tls/key-exchange-policy`.
+pub async fn put_tls_policy(
+    Extension(api_state): Extension<HarvestApiState>,
+    headers: axum::http::HeaderMap,
+    request: Result<Json<TlsPolicyPutRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<TlsPolicyChangeView>, AutumnError> {
+    let context = audit_context(&headers, &api_state);
+    let call = AuditCall::new(&context, OP_TLS_KEY_EXCHANGE_POLICY_SET, ROUTE_PUT);
+    // The handler takes the rejection itself. So a bad body is an audited
+    // 400 of this route, not the plain-text 422 of axum.
+    let request = match request {
+        Ok(Json(request)) => request,
+        Err(rejection) => {
+            let summary = format!("invalid request body: {}", rejection.body_text());
+            audit_call(&api_state, &call, Err(&summary)).await?;
+            return Err(map_error(HarvestError::Config(summary)));
+        }
+    };
+    change(&api_state, &call, Some(request.key_exchange)).await
+}
+
+/// `DELETE /admin/tls/key-exchange-policy`.
+pub async fn delete_tls_policy(
+    Extension(api_state): Extension<HarvestApiState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<TlsPolicyChangeView>, AutumnError> {
+    let context = audit_context(&headers, &api_state);
+    let call = AuditCall::new(&context, OP_TLS_KEY_EXCHANGE_POLICY_RESET, ROUTE_DELETE);
+    change(&api_state, &call, None).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_put_body_takes_a_policy_and_refuses_anything_else() {
+        let request: TlsPolicyPutRequest =
+            serde_json::from_str(r#"{"key_exchange": "require-pq"}"#).expect("decodes");
+        assert_eq!(request.key_exchange, KxPolicy::RequirePq);
+        let error = serde_json::from_str::<TlsPolicyPutRequest>(r#"{"key_exchange": "classical"}"#)
+            .expect_err("an unknown policy fails");
+        assert!(error.to_string().contains("classical"), "{error}");
+        let error = serde_json::from_str::<TlsPolicyPutRequest>(
+            r#"{"key_exchange": "require-pq", "reason": "x"}"#,
+        )
+        .expect_err("an unknown key fails");
+        assert!(error.to_string().contains("reason"), "{error}");
+    }
+
+    #[test]
+    fn an_audit_summary_names_a_reset_as_the_config() {
+        assert_eq!(stored_name(None), "config");
+        assert_eq!(stored_name(Some(KxPolicy::RequirePq)), "require-pq");
+    }
+}

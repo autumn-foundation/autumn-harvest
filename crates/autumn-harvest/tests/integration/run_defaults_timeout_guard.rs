@@ -28,7 +28,7 @@ const SOURCE_DIRS: [&str; 4] = [
 /// The scan blanks each string. A literal here starts no run.
 const ALLOWED: [(&str, &str); 1] = [(
     // A unit test of the struct-update syntax.
-    "crates/autumn-harvest/src/execution.rs",
+    "crates/autumn-harvest/src/execution/params.rs",
     "priority: Priority::High",
 )];
 

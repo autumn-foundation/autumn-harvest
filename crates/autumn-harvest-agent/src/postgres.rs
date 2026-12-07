@@ -26,7 +26,7 @@ use autumn_harvest::entity_state::ProjectedSnapshot;
 use autumn_harvest::error::{HarvestError, HarvestResult};
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::execution::{
-    SignalWithStartOutcome, SignalWithStartParams, StartWorkflowParams, latest_with_search_attrs,
+    SignalWithStartOutcome, SignalWithStartParams, StartWorkflowParams, latest_consolidation_pass,
     list_running_with_search_attrs, load_execution, resolve_execution_id_by_workflow_id,
     signal_with_start_workflow_execution_with_metrics_and_codecs,
     start_or_load_workflow_execution_with_codecs,
@@ -47,7 +47,9 @@ use serde_json::Value;
 use crate::agent::{AGENT_WORKFLOW_NAME, Agent, AgentId, AgentOp, AgentState, Control, agent_info};
 use crate::agent::{INTERRUPT_SIGNAL, Interrupt};
 use crate::approval::{Approval, approval_call_id};
-use crate::consolidate::{CONSOLIDATE_WORKFLOW_NAME, CONSOLIDATION_ATTR, ConsolidateTask};
+use crate::authorization::{AuthorizationAnswer, EndUserId};
+use crate::connect_waits::{AUTHORIZATION_ATTR, PendingAuthorization, open_authorization_waits};
+use crate::consolidate::{CONSOLIDATE_WORKFLOW_NAME, ConsolidateTask};
 use crate::consolidate_all::{
     AgentDirectory, CONSOLIDATE_ALL_WORKFLOW_NAME, ConsolidateAll, LastPass,
 };
@@ -316,6 +318,29 @@ pub async fn decide(
 ) -> HarvestResult<()> {
     let mut conn = pg.conn(pg.shard_of(exec).await?).await?;
     let payload = serde_json::to_value(approval)?;
+    send_signal_idempotent_with_codecs(&mut conn, exec, signal, payload, None, &pg.codecs).await?;
+    Ok(())
+}
+
+/// Send the answer of the end user to the connect wait that `signal` names
+/// (issue #2954).
+///
+/// Read `signal` from the [`AuthorizationNotice`](crate::AuthorizationNotice).
+/// An answer for a wait that already ended stays unread. It never ends a
+/// later wait.
+///
+/// # Errors
+///
+/// Returns an error when the run does not exist or has ended, or when the
+/// engine cannot record the signal.
+pub async fn authorize(
+    pg: &PostgresAgents,
+    exec: ExecutionId,
+    signal: &str,
+    answer: &AuthorizationAnswer,
+) -> HarvestResult<()> {
+    let mut conn = pg.conn(pg.shard_of(exec).await?).await?;
+    let payload = serde_json::to_value(answer)?;
     send_signal_idempotent_with_codecs(&mut conn, exec, signal, payload, None, &pg.codecs).await?;
     Ok(())
 }
@@ -625,7 +650,7 @@ pub enum RunState {
     Completed(Value),
     /// The run failed with this error.
     Failed(String),
-    /// The run waits for the approval signal with this name.
+    /// The run waits for the approval or connect signal with this name.
     WaitingSignal(String),
     /// The run ended in another terminal state, such as `CANCELLED`.
     Ended {
@@ -641,7 +666,9 @@ pub enum RunState {
 /// Where the run `exec` stands now.
 ///
 /// A running run with an open approval wait reads as
-/// [`RunState::WaitingSignal`], with the first open wait.
+/// [`RunState::WaitingSignal`], with the first open wait. A run with no open
+/// approval wait and an open connect wait reads the same, with that wait
+/// (issue #2965).
 ///
 /// # Errors
 ///
@@ -663,11 +690,16 @@ pub async fn run_state(pg: &PostgresAgents, exec: ExecutionId) -> HarvestResult<
         }
         _ => {
             drop(conn);
-            pending_approvals(pg, exec)
-                .await?
-                .into_iter()
-                .next()
-                .map_or(RunState::Running, RunState::WaitingSignal)
+            match pending_approvals(pg, exec).await?.into_iter().next() {
+                Some(signal) => RunState::WaitingSignal(signal),
+                None => pending_authorizations(pg, exec)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .map_or(RunState::Running, |wait| {
+                        RunState::WaitingSignal(wait.signal)
+                    }),
+            }
         }
     };
     Ok(state)
@@ -724,6 +756,80 @@ pub async fn pending_approvals(
     Ok(open)
 }
 
+/// The open connect waits of the run `exec`, oldest first (issue #2965).
+///
+/// Answer each one with [`authorize`]. A wait is open until its answer
+/// arrives, its deadline fires, or an interrupt ends it. An answer that is
+/// queued but not yet read also closes the wait. The read covers this run
+/// only, not its child runs. See [`crate::connect_waits`].
+///
+/// # Errors
+///
+/// Returns an error when a read fails.
+pub async fn pending_authorizations(
+    pg: &PostgresAgents,
+    exec: ExecutionId,
+) -> HarvestResult<Vec<PendingAuthorization>> {
+    let mut conn = pg.conn(pg.shard_of(exec).await?).await?;
+    let queued = autumn_harvest::signal::load_pending_signals(&conn, exec).await?;
+    let history =
+        autumn_harvest::store::load_history_with_codecs(&mut conn, exec, &pg.codecs).await?;
+    Ok(open_authorization_waits(exec, &history.events, |signal| {
+        queued.iter().any(|row| row.signal_name == signal)
+    }))
+}
+
+/// The open connect waits of the end user `end_user`, over every running
+/// agent run on each database (issue #2965).
+///
+/// Call it when the user connects an account, for example from a San Mateo
+/// connection webhook, and answer each wait with [`authorize`]. It reads only
+/// the runs that carry [`AUTHORIZATION_ATTR`]. A wait whose notice was over
+/// the activity input cap names no end user, so this read skips it. Read it
+/// with [`pending_authorizations`].
+///
+/// # Errors
+///
+/// Returns an error when a read fails.
+pub async fn waiting_authorizations(
+    pg: &PostgresAgents,
+    end_user: &EndUserId,
+) -> HarvestResult<Vec<PendingAuthorization>> {
+    let attrs = serde_json::json!({ AUTHORIZATION_ATTR: true });
+    let mut runs = Vec::new();
+    for shard in pg.group_shards() {
+        let mut conn = pg.conn(shard).await?;
+        for workflow_name in [WORKFLOW_NAME, AGENT_WORKFLOW_NAME] {
+            let mut after = None;
+            loop {
+                let page = list_running_with_search_attrs(
+                    &mut conn,
+                    workflow_name,
+                    &attrs,
+                    after,
+                    SCAN_PAGE,
+                )
+                .await?;
+                let full = page.len() >= SCAN_PAGE as usize;
+                after = page.last().map(|(exec, _id)| *exec);
+                runs.extend(page.into_iter().map(|(exec, _id)| exec));
+                if !full {
+                    break;
+                }
+            }
+        }
+    }
+    let mut waits = Vec::new();
+    for exec in runs {
+        let open = pending_authorizations(pg, exec).await?;
+        waits.extend(
+            open.into_iter()
+                .filter(|wait| wait.end_user() == Some(end_user)),
+        );
+    }
+    Ok(waits)
+}
+
 /// The open approval waits of `events`, in the order that they started.
 fn open_approval_waits(events: &[WorkflowEvent]) -> Vec<String> {
     let mut open: Vec<(String, String)> = Vec::new();
@@ -762,6 +868,8 @@ fn approval_wait(timer_id: &str) -> Option<&str> {
 ///
 /// It sums the ledger rows of every run whose search attribute [`MESH_ATTR`]
 /// names the mesh, child runs included. It reads each physical database once.
+/// Each read touches only the runs that can hold a row in the window (issue
+/// #2841).
 /// The Postgres form of `sqlite::LedgerSpend`.
 #[derive(Debug, Clone)]
 pub struct LedgerSpend {
@@ -776,13 +884,10 @@ impl LedgerSpend {
     }
 
     async fn read(&self, mesh: &str, since: Timestamp) -> HarvestResult<Spend> {
-        let attrs = serde_json::json!({ MESH_ATTR: mesh });
         let mut spend = Spend::default();
         for shard in self.pg.group_shards() {
             let mut conn = self.pg.conn(shard).await?;
-            let total =
-                autumn_harvest::llm_ledger::spend_for_search_attrs(&mut conn, &attrs, since)
-                    .await?;
+            let total = autumn_harvest::llm_ledger::spend_for_mesh(&mut conn, mesh, since).await?;
             spend = Spend {
                 tokens: spend.tokens.saturating_add(total.tokens),
                 cost_usd_micros: spend.cost_usd_micros.saturating_add(total.cost_usd_micros),
@@ -851,18 +956,19 @@ impl Directory {
         Ok(ids)
     }
 
-    /// The last run of `workflow_name` that carries `attrs`, over each
-    /// database. A running run comes first. Each database returns one row.
-    async fn last_run(
-        &self,
-        workflow_name: &str,
-        attrs: &Value,
-    ) -> HarvestResult<Option<LastPass>> {
+    /// The last consolidation pass of `agent`, over each database. A running
+    /// pass comes first. Each database returns one row.
+    ///
+    /// Each read walks `idx_harvest_we_consolidation_pass` and stops at the
+    /// first row. A firing sends one read for each due agent, so a read that
+    /// fetched every retained pass made the firing grow with the history.
+    async fn last_run(&self, agent: &AgentId) -> HarvestResult<Option<LastPass>> {
         let mut last: Option<LastPass> = None;
         for shard in self.pg.group_shards() {
             let mut conn = self.pg.conn(shard).await?;
             let Some((state, started_at)) =
-                latest_with_search_attrs(&mut conn, workflow_name, attrs).await?
+                latest_consolidation_pass(&mut conn, CONSOLIDATE_WORKFLOW_NAME, agent.as_str())
+                    .await?
             else {
                 continue;
             };
@@ -906,8 +1012,7 @@ impl AgentDirectory for Directory {
         agent: &'a AgentId,
     ) -> BoxFuture<'a, Result<Option<LastPass>, AgentError>> {
         Box::pin(async move {
-            let attrs = serde_json::json!({ CONSOLIDATION_ATTR: agent.as_str() });
-            self.last_run(CONSOLIDATE_WORKFLOW_NAME, &attrs)
+            self.last_run(agent)
                 .await
                 .map_err(|err| AgentError::new(ErrorKind::Transport, err.to_string()))
         })

@@ -1,0 +1,168 @@
+//! The embedded, single-writer runtime: registration, start/signal ingress, the
+//! decision loop, and the two atomic-persist sites (dispatch + terminal).
+
+mod apply;
+mod block;
+mod cancel;
+mod cancel_seal;
+mod checks;
+mod commands;
+mod cycle;
+mod dags;
+mod drive;
+mod external;
+mod features;
+mod loaded_cycle;
+mod local_activity;
+mod open;
+mod outcome;
+mod purge;
+mod queries;
+mod read;
+mod register;
+mod run_rows;
+mod schedule_activity;
+mod schedules;
+mod signal;
+mod spec;
+mod start;
+mod start_tx;
+mod support;
+mod terminal;
+mod updates;
+
+#[cfg(test)]
+mod tests;
+
+pub use outcome::{
+    AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
+    SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
+};
+pub use spec::{
+    ActivityBody, ActivityRunner, ActivitySpec, LedgerActivityBody, WorkflowPolicy,
+    fresh_run_config,
+};
+pub use support::duration_to_millis_saturating;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use autumn_harvest::context::{SharedState, WorkflowLogPolicy};
+use autumn_harvest::{
+    DagInfo, ExecutionId, QueryHandlerInfo, SignalHandlerInfo, UpdateHandlerInfo,
+    WorkflowHandlerFn, WorkflowHistoryPolicy, WorkflowInfo,
+};
+use jiff::Timestamp;
+use rusqlite::Connection;
+
+use crate::history_cache::HistoryCache;
+use crate::lock::WriterLock;
+use crate::worker::ClaimSync;
+
+/// A single-writer, single-server, embedded workflow runtime backed by one `SQLite`
+/// database.
+///
+/// All durable state lives in the database. So dropping a runtime and
+/// re-opening the same file is a faithful crash and restart.
+/// [`open`](Self::open) reclaims any task stranded `RUNNING` by the previous
+/// process (see the crash model in [`worker`](crate::worker)). The workflow
+/// then resumes purely by deterministic replay of the recorded history.
+///
+/// # Stack
+///
+/// A drive polls the workflow on the thread that awaits it. A debug build
+/// makes large poll frames there (issue #2752). Box a large child future of
+/// your own workflow with [`autumn_harvest::frame::boxed`]. The guide
+/// `docs/sqlite-backend.md` gives the stack need.
+pub struct SqliteRuntime {
+    conn: Connection,
+    workflows: HashMap<String, WorkflowHandlerFn>,
+    /// The `execution_timeout` and retry policy of each workflow (issue
+    /// #2029). A start freezes them on the run row.
+    workflow_policies: HashMap<String, WorkflowPolicy>,
+    activities: HashMap<String, ActivitySpec>,
+    /// Declarative `#[update]` handlers, keyed by workflow name (issue #2025).
+    update_handlers: HashMap<String, Vec<UpdateHandlerInfo>>,
+    /// Declarative `#[query]` handlers, keyed by workflow name (issue #2468).
+    query_handlers: HashMap<String, Vec<QueryHandlerInfo>>,
+    /// The durable log sink policy (issue #2468). `None` stores no line.
+    log_policy: Option<WorkflowLogPolicy>,
+    /// The time limit for one update handler (issue #2025).
+    update_timeout: std::time::Duration,
+    /// Consecutive contained-workflow-panic strike counter, keyed by execution
+    /// (issue #782 analog). It is in-process and resets on restart, like the
+    /// Postgres worker's strike map. Each panicked decision cycle increments it.
+    /// Any non-panic outcome clears it, so only *consecutive* panics count
+    /// against [`WORKFLOW_PANIC_MAX_ATTEMPTS`](outcome::WORKFLOW_PANIC_MAX_ATTEMPTS).
+    workflow_panic_strikes: HashMap<ExecutionId, u32>,
+    /// Wall-clock source for the public drivers (issue #1069).
+    /// [`run_until_blocked`](Self::run_until_blocked) and
+    /// [`poll_once`](Self::poll_once) read it **once per decision cycle**. A
+    /// timer can arm in a later cycle, e.g. after a real-time activity. It then
+    /// anchors its deadline to its true arm time, not to the start of the outer
+    /// call.
+    /// Defaults to [`Timestamp::now`]; tests install a controllable clock via
+    /// [`set_clock`](Self::set_clock). The `_as_of`
+    /// drivers bypass it: they take a caller-fixed timestamp, the
+    /// deterministic-simulation seam.
+    now_fn: NowFn,
+    /// The single-writer lock (issue #1834). It is released when the runtime
+    /// drops.
+    writer_lock: Option<WriterLock>,
+    /// The history caps and the soft continue-as-new threshold (issue #2023).
+    /// The defaults match the Postgres worker.
+    history_policy: WorkflowHistoryPolicy,
+    /// The waited-on runs that one `run_until_blocked` call found blocked
+    /// (issue #2026). The call clears it at its start and end. Any progress
+    /// also clears it, because progress can unblock a run.
+    drive_blocked: HashSet<ExecutionId>,
+    /// The time limit of one query replay (issue #2022).
+    query_timeout: std::time::Duration,
+    /// The app state that `ctx.state::<T>()` reads, in workflows, activities
+    /// and query replays (issue #2467). It is empty by default.
+    shared_state: SharedState,
+    /// The registered workflow definitions, for their `input_schema`
+    /// (issue #2467).
+    workflow_infos: HashMap<String, WorkflowInfo>,
+    /// The declarative `#[signal]` handlers that carry an `arg_schema`, by
+    /// `(workflow, signal)` (issue #2467).
+    signal_handlers: HashMap<(String, String), SignalHandlerInfo>,
+    /// `false` fires no schedule (issue #2471). The plugin sets it from
+    /// `harvest.scheduler_enabled`.
+    schedules_enabled: bool,
+    /// The registered `#[dag]` definitions, by name (issue #2934).
+    dags: BTreeMap<String, DagInfo>,
+    /// The names of the registered local activities. A DAG node must not
+    /// name one (issue #2934).
+    local_activities: HashSet<String>,
+    /// Whether a claim commit is synced. The open sets it from the journal
+    /// mode. See [`ClaimSync`].
+    claim_sync: ClaimSync,
+    /// The warm history of each run that a drive read last. See
+    /// [`history_cache`](crate::history_cache).
+    history_cache: HistoryCache,
+}
+
+impl Drop for SqliteRuntime {
+    fn drop(&mut self) {
+        if let Some(lock) = &self.writer_lock {
+            lock.release(&self.conn);
+        }
+    }
+}
+
+/// Who checkpoints the WAL of the runtime's file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Checkpointer {
+    /// `SQLite`, with its default auto checkpoint.
+    Sqlite,
+    /// An external replicator. The runtime never checkpoints.
+    External,
+}
+
+/// A wall-clock source for the public drivers — see [`SqliteRuntime::set_clock`].
+///
+/// It is an `Fn`, not a stored timestamp, so each decision cycle can re-read
+/// it. `Arc` + `Send`/`Sync` keeps [`SqliteRuntime`] cheaply cloneable in bound
+/// and usable across the async drivers. The closure runs synchronously and is
+/// never held across an `.await`.
+type NowFn = std::sync::Arc<dyn Fn() -> Timestamp + Send + Sync>;

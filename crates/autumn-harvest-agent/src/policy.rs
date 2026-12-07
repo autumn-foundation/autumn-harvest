@@ -26,6 +26,9 @@ pub struct RunInfo {
     pub max_steps: u32,
     /// Tokens spent so far, this turn included.
     pub usage: TokenUsage,
+    /// No person watches the run, such as a heartbeat tick or a follow-up.
+    /// A policy can narrow such a run beyond the read-only rule.
+    pub unattended: bool,
 }
 
 /// A policy's answer for one call.
@@ -317,6 +320,7 @@ mod tests {
             steps_used: 0,
             max_steps: 1,
             usage: TokenUsage::default(),
+            unattended: false,
         };
         let write = tool("write", ToolEffect::Write);
         let ask: Arc<dyn ToolPolicy> = Arc::new(ToolRules::ask_before_acting());

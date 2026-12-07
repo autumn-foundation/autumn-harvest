@@ -78,7 +78,7 @@ pub trait AgentModel: Send + Sync + std::fmt::Debug {
     ///
     /// The agent cost ledger records the id in clear (issue #1996), so do
     /// not put PII in it. The ledger takes a token of at most 200 bytes:
-    /// ASCII letters, digits and `._:/@+-`. It records `None` or any other
+    /// ASCII letters, digits and `._:/@+~-`. It records `None` or any other
     /// id as [`UNKNOWN_MODEL_ID`].
     fn model_id(&self) -> Option<&str> {
         None

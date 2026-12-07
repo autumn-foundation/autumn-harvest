@@ -1,7 +1,7 @@
 //! Worker sessions (issue #606): co-locate an activity pipeline on one worker.
 //!
 //! Complements the author-facing `WorkflowContext::create_session`/`Session`
-//! API in `context.rs`. This module owns the fleet-side, engine-internal
+//! API in `context/session.rs`. This module owns the fleet-side, engine-internal
 //! concerns:
 //!
 //! - Pure eligibility and broken-session decision functions (no database

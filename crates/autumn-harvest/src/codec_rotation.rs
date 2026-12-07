@@ -3740,14 +3740,18 @@ mod tests {
         // `store.rs` is excluded: it *defines* the loaders, and its own
         // delegation between them is the thing every other file must not do.
         let worker = crate::worker_source();
+        let context = crate::module_source("context");
+        let timeout = crate::module_source("timeout");
+        let execution = crate::module_source("execution");
+        let retention = crate::module_source("retention");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
-            ("timeout.rs", include_str!("timeout.rs")),
-            ("execution.rs", include_str!("execution.rs")),
+            ("timeout/", timeout.as_str()),
+            ("execution/", execution.as_str()),
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
-            ("context.rs", include_str!("context.rs")),
-            ("retention.rs", include_str!("retention.rs")),
+            ("context/", context.as_str()),
+            ("retention/", retention.as_str()),
             ("testing.rs", include_str!("testing.rs")),
             ("reset.rs", include_str!("reset.rs")),
             ("handle.rs", include_str!("handle.rs")),
@@ -3829,18 +3833,22 @@ mod tests {
         // carry a `PAYLOAD_FIELD_KEYS` field, so identity is exact here.
         // `reset.rs` keeps its fork marker and source-execution terminal, also
         // both free of payload fields.
-        const KNOWN_IDENTITY_APPENDS: &[(&str, usize)] = &[("execution.rs", 5), ("reset.rs", 2)];
+        const KNOWN_IDENTITY_APPENDS: &[(&str, usize)] = &[("execution/", 5), ("reset.rs", 2)];
 
         let worker = crate::worker_source();
+        let context = crate::module_source("context");
+        let timeout = crate::module_source("timeout");
+        let execution = crate::module_source("execution");
+        let retention = crate::module_source("retention");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
-            ("timeout.rs", include_str!("timeout.rs")),
-            ("execution.rs", include_str!("execution.rs")),
+            ("timeout/", timeout.as_str()),
+            ("execution/", execution.as_str()),
             ("sessions.rs", include_str!("sessions.rs")),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
-            ("context.rs", include_str!("context.rs")),
+            ("context/", context.as_str()),
             ("reset.rs", include_str!("reset.rs")),
-            ("retention.rs", include_str!("retention.rs")),
+            ("retention/", retention.as_str()),
             ("testing.rs", include_str!("testing.rs")),
             ("external_task.rs", include_str!("external_task.rs")),
             (
@@ -4016,10 +4024,13 @@ mod tests {
         // count here could only go down.
         const KNOWN_PLAIN_WRITES: &[(&str, &str, usize)] = &[];
         let worker = crate::worker_source();
+        let timeout = crate::module_source("timeout");
+        let execution = crate::module_source("execution");
+        let scheduler = crate::module_source("scheduler");
         let engine_sources: &[(&str, &str)] = &[
             ("worker/", worker.as_str()),
-            ("timeout.rs", include_str!("timeout.rs")),
-            ("execution.rs", include_str!("execution.rs")),
+            ("timeout/", timeout.as_str()),
+            ("execution/", execution.as_str()),
             ("poison_pill.rs", include_str!("poison_pill.rs")),
             ("batch.rs", include_str!("batch.rs")),
             (
@@ -4032,7 +4043,7 @@ mod tests {
             ),
             ("reset.rs", include_str!("reset.rs")),
             ("cross_shard_child.rs", include_str!("cross_shard_child.rs")),
-            ("scheduler.rs", include_str!("scheduler.rs")),
+            ("scheduler/", scheduler.as_str()),
         ];
         for (name, src) in engine_sources {
             for call in PLAIN_WRITES {

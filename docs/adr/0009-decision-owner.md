@@ -487,16 +487,16 @@ The writer classes, from the inventory of issue #2253:
 
 | Class | Writer | Wake | Evicts |
 |---|---|---|---|
-| Activity result | `worker/finalize.rs`: `finalize_activity_completion_write`, `finalize_activity_failure_write`. `worker/activity_timeout.rs`: `record_schedule_to_close_activity_timeout`. `context.rs`: `run_transactional` | `wake_workflow_task` | No |
+| Activity result | `worker/finalize.rs`: `finalize_activity_completion_write`, `finalize_activity_failure_write`. `worker/activity_timeout.rs`: `record_schedule_to_close_activity_timeout`. `context/activity/transaction.rs`: `run_transactional` | `wake_workflow_task` | No |
 | Activity start | `worker/activity_start.rs`: `append_activity_started_if_pending` | None. Nothing becomes claimable. | No |
-| Child terminal into parent | `worker/child_completion.rs`: `wake_parent_for_child_completion_with_codecs`, `wake_parent_for_child_failure`, `materialize_due_child_timeout_deadlines`. `execution.rs`: `notify_awaited_parent_of_child_terminal` | `wake_workflow_task` | No |
-| Activity and outbox timeouts | `timeout.rs`: `enforce_activity_timeout`, `force_fail_activity`, `enforce_external_task_timeouts`, `wake_parent_for_child_timeout`, `enforce_external_signals_outbox`, `enforce_external_cancels_outbox`, `enforce_external_awaits_outbox` | `wake_workflow_task` | No |
-| Run timeouts | `timeout.rs`: `commit_workflow_execution_timeout`, `enforce_workflow_timeout`, `enforce_workflow_history_ceiling_with_codecs` | Store append of a terminal | Yes |
-| Cancel and terminate | `execution.rs`: `cancel_workflow_execution_collect_mode`, `inline_cancel`, `terminate_workflow_execution_collect` | Store append of a terminal | Yes |
-| Deferred cancel | `execution.rs`: `defer_cancel_for_open_block` | None. The open block reads it. | No |
-| Pause and resume | `execution.rs`: `pause_workflow_execution`, `resume_workflow_execution` | Store append. A resume also calls `wake_workflow_task`. | Yes |
-| Reactivate | `execution.rs`: `reactivate_failed_execution_at`. `dlq.rs`: `redrive_dead_letter_at` | Store append, then `enqueue` | Yes |
-| Parent close cascade | `execution.rs`: `apply_parent_close_cascade`, `cascade_cancel_detached_child`, `cascade_terminate_detached_child` | Store append of a terminal | Yes |
+| Child terminal into parent | `worker/child_completion.rs`: `wake_parent_for_child_completion_with_codecs`, `wake_parent_for_child_failure`, `materialize_due_child_timeout_deadlines`. `execution/cancel.rs`: `notify_awaited_parent_of_child_terminal` | `wake_workflow_task` | No |
+| Activity and outbox timeouts | `timeout/activity_timeout.rs`: `enforce_activity_timeout`. `timeout/force_fail.rs`: `force_fail_activity`. `timeout/external_task.rs`: `enforce_external_task_timeouts`. `timeout/execution_timeout.rs`: `wake_parent_for_child_timeout`. `timeout/signals_outbox.rs`: `enforce_external_signals_outbox`. `timeout/cancels_outbox.rs`: `enforce_external_cancels_outbox`. `timeout/awaits_outbox.rs`: `enforce_external_awaits_outbox` | `wake_workflow_task` | No |
+| Run timeouts | `timeout/execution_timeout.rs`: `commit_workflow_execution_timeout`. `timeout/workflow_timeout.rs`: `enforce_workflow_timeout`. `timeout/history_ceiling.rs`: `enforce_workflow_history_ceiling_with_codecs` | Store append of a terminal | Yes |
+| Cancel and terminate | `execution/cancel.rs`: `cancel_workflow_execution_collect_mode`, `inline_cancel`. `execution/terminate.rs`: `terminate_workflow_execution_collect` | Store append of a terminal | Yes |
+| Deferred cancel | `execution/cancel.rs`: `defer_cancel_for_open_block` | None. The open block reads it. | No |
+| Pause and resume | `execution/pause.rs`: `pause_workflow_execution`. `execution/resume.rs`: `resume_workflow_execution` | Store append. A resume also calls `wake_workflow_task`. | Yes |
+| Reactivate | `execution/reactivate.rs`: `reactivate_failed_execution_at`. `dlq.rs`: `redrive_dead_letter_at` | Store append, then `enqueue` | Yes |
+| Parent close cascade | `execution/cascade.rs`: `apply_parent_close_cascade`, `cascade_cancel_detached_child`, `cascade_terminate_detached_child` | Store append of a terminal | Yes |
 | Cross-shard relay | `cross_shard_child.rs`: `deliver_terminal`, `apply_cascade_bookkeeping`, `start_child_on_target` | `wake_workflow_task`, store append, `enqueue` | Cascade only |
 | External tasks | `external_task.rs`: `complete_externally_with_codecs`, `fail_externally` | `wake_workflow_task` | No |
 | External deadline | `external_task.rs`: `extend_deadline` | None. Nothing becomes claimable. | No |
@@ -505,15 +505,15 @@ The writer classes, from the inventory of issue #2253:
 | Fork | `fork.rs`: `fork_in_transaction`, `copy_prefix` | `enqueue` | No. A new run. |
 | Poison pill | `poison_pill.rs`: `fail_owning_workflow` | Store append of a terminal, `wake_workflow_task` for the parent | Yes |
 | Update admission | `store.rs`: `admit_update_event_with_codecs` | Each caller then calls `wake_workflow_task` | No |
-| Signals | `signal.rs`: `send_signal_idempotent_with_codecs`. `execution.rs`: `stage_signal_with_idempotency` | `wake_workflow_task` | No |
+| Signals | `signal.rs`: `send_signal_idempotent_with_codecs`. `execution/with_start.rs`: `stage_signal_with_idempotency` | `wake_workflow_task` | No |
 | Mutex release | `mutex.rs`: `release_lock`, `reclaim_expired_leases_and_wake` | `wake_workflow_task` | No |
-| Start and continue-as-new | `execution.rs`: `start_or_load_workflow_execution`, `replace_execution` | `enqueue` | No |
-| Rebalance | `shard_rebalance.rs`: `commit_cutover`, `activate_target_inner` | `notify_owner` on each database | Yes |
+| Start and continue-as-new | `execution/start_variants.rs`: `start_or_load_workflow_execution`. `execution/replace.rs`: `replace_execution` | `enqueue` | No |
+| Rebalance | `shard_rebalance/db/cutover.rs`: `commit_cutover`. `shard_rebalance/db/activate.rs`: `activate_target_inner` | `notify_owner` on each database | Yes |
 | Dead or stuck worker re-pend | `poison_pill.rs`: `requeue_orphan`, `requeue_stuck_task` | `notify_owner` | No |
-| Claim-held workflow re-pend | `queue.rs`: `requeue_claimed_workflow_task_with_backoff` | `notify_owner` when the row is due now (issue #2255) | No |
+| Claim-held workflow re-pend | `queue/requeue.rs`: `requeue_claimed_workflow_task_with_backoff` | `notify_owner` when the row is due now (issue #2255) | No |
 | Queue resume | `queue_pause.rs`: `notify_resumed_queue` | None. The queue wake reaches each claim loop. | No |
-| Partition layout | `partition.rs`: `disable_partitioning`, `drain_default_bounded_inner` | None | No. Each row keeps its id and bytes. |
-| Retention | `retention.rs`: `delete_candidate_execution` | None | No. It deletes terminal runs only. |
+| Partition layout | `partition/disable.rs`: `disable_partitioning`. `partition/drain.rs`: `drain_default_bounded_inner` | None | No. Each row keeps its id and bytes. |
+| Retention | `retention/candidate.rs`: `delete_candidate_execution` | None | No. It deletes terminal runs only. |
 
 A durable timer is not a foreign write. The decision that starts it also
 schedules its task with `reschedule_task`. The two sanctioned `event_data`

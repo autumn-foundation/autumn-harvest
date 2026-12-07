@@ -2614,7 +2614,7 @@ async fn test_race_two_activities_discards_loser_and_replays_deterministically()
     // The cancel path for a still-open loser (a durable resource) is covered by
     // the `race_activity_replays_winner_and_records_marker_plus_cancel_losers`
     // and `race_activity_winner_is_stable_across_randomized_completion_positions`
-    // unit tests in `context.rs`. They construct that history state directly.
+    // unit tests in `context/`. They construct that history state directly.
     assert!(
         !outcome
             .events()

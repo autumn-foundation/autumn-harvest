@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/execution/schedule_runs.rs`. See `docs/ledger/README.md`.
+
+["list_schedule_runs"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"
+
+["schedule_run_state_summary"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"

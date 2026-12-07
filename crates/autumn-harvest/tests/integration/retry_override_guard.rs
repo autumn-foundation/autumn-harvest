@@ -30,9 +30,9 @@ const SOURCE_DIRS: [&str; 4] = [
 ///
 /// A path that ends in `/` names every file of that module directory.
 const SCHEDULE_FILES: [(&str, &str); 3] = [
-    ("crates/autumn-harvest/src/scheduler.rs", "schedule"),
+    ("crates/autumn-harvest/src/scheduler/", "schedule"),
     ("crates/autumn-harvest-plugin/src/api/", "schedule"),
-    ("crates/autumn-harvest-plugin/src/ui.rs", "row"),
+    ("crates/autumn-harvest-plugin/src/ui/", "row"),
 ];
 
 /// The lines that may decode a stored retry policy by hand, as

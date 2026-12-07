@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/scheduler/buffered_drain.rs`. See `docs/ledger/README.md`.
+
+["claim_and_drain_buffered_schedule"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
+
+["drain_buffered_schedule_runs"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
+
+["drain_claimed_buffered_schedule"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/scheduler.md"

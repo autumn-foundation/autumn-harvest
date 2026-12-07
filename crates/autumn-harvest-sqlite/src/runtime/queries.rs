@@ -1,0 +1,87 @@
+//! Workflow queries.
+
+use autumn_harvest::ExecutionId;
+use serde_json::Value;
+
+use crate::error::SqliteResult;
+use crate::query::QueryReplay;
+
+use super::SqliteRuntime;
+
+impl SqliteRuntime {
+    /// Run the query `name` on `exec` with `args`, and return its answer
+    /// (issue #2022).
+    ///
+    /// The query replays the stored history to the run's frontier, then calls
+    /// the handler that `ctx.register_query` registered. It writes nothing:
+    /// no event, no row, no staged-signal delivery, no activity body.
+    ///
+    /// - A running run answers with the state at its frontier: the first
+    ///   command that the history does not record.
+    /// - A terminal run answers with the state at its recorded end.
+    ///
+    /// The replay runs workflow code up to the frontier, as a drive does.
+    /// Code past the last recorded event runs again in each query. That
+    /// includes a `ctx.side_effect` closure the history does not record yet.
+    ///
+    /// The call reads the rows immediately. The returned future then replays
+    /// them, so it borrows nothing from the runtime. The answer is a
+    /// point-in-time read as of the call.
+    ///
+    /// ```no_run
+    /// # async fn example(
+    /// #     rt: &autumn_harvest_sqlite::SqliteRuntime,
+    /// #     exec: autumn_harvest_sqlite::ExecutionId,
+    /// # ) -> autumn_harvest_sqlite::SqliteResult<()> {
+    /// let stage = rt.query(exec, "stage", serde_json::Value::Null).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The future resolves to an error in these cases:
+    ///
+    /// - [`SqliteError::ExecutionNotFound`](crate::SqliteError::ExecutionNotFound): the id is unknown.
+    /// - [`SqliteError::UnknownWorkflow`](crate::SqliteError::UnknownWorkflow): the workflow is not registered.
+    /// - [`SqliteError::QueryNotFound`](crate::SqliteError::QueryNotFound): the replay registers no handler
+    ///   named `name`.
+    /// - [`SqliteError::QueryFailed`](crate::SqliteError::QueryFailed): the handler returns `Err`.
+    /// - [`SqliteError::QueryPanicked`](crate::SqliteError::QueryPanicked): the handler panics, or the workflow
+    ///   panics during the replay of a running run.
+    /// - [`SqliteError::QueryTimedOut`](crate::SqliteError::QueryTimedOut): the replay passes the query timeout.
+    /// - [`SqliteError::QueryUnavailable`](crate::SqliteError::QueryUnavailable): a terminal run cannot give a
+    ///   stable answer.
+    /// - [`SqliteError::NonDeterministic`](crate::SqliteError::NonDeterministic): the workflow code changed, so the
+    ///   replay of a running run diverges. A drive returns the same error.
+    /// - A persistence error: a row cannot be read.
+    pub fn query(
+        &self,
+        exec: ExecutionId,
+        name: &str,
+        args: Value,
+    ) -> impl std::future::Future<Output = SqliteResult<Value>> + Send + 'static {
+        let loaded = QueryReplay::load(
+            &self.conn,
+            &self.workflows,
+            &self.query_handlers,
+            self.history_policy,
+            self.shared_state.clone(),
+            exec,
+        );
+        let name = name.to_string();
+        let timeout = self.query_timeout;
+        async move { loaded?.run(name, args, timeout).await }
+    }
+
+    /// Set the time limit of a query replay. The default is
+    /// [`DEFAULT_QUERY_TIMEOUT`](crate::DEFAULT_QUERY_TIMEOUT), 5 s.
+    ///
+    /// A future that [`query`](Self::query) already returned keeps the old
+    /// limit. A limit too large to add to the current time means no limit.
+    pub const fn set_query_timeout(&mut self, timeout: std::time::Duration) {
+        self.query_timeout = timeout;
+    }
+
+    // ── Drivers ──────────────────────────────────────────────────────────────
+}

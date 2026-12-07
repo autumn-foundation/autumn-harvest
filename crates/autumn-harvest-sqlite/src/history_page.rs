@@ -123,7 +123,7 @@ pub fn history_page(
     // One JSON array parameter holds every type, so a long filter binds no
     // more parameters.
     let types = serde_json::to_string(&filter.event_types)?;
-    let mut statement = conn.prepare(&history_page_query(has_recorded_at(conn)?))?;
+    let mut statement = conn.prepare_cached(&history_page_query(has_recorded_at(conn)?))?;
     let mut rows = statement.query(params![
         exec,
         from_seq,
@@ -170,13 +170,14 @@ fn history_page_query(recorded_at: bool) -> String {
 }
 
 /// Does the file have `harvest_events.recorded_at`?
+///
+/// It reads the column names of a cached statement, as
+/// [`present_columns`](crate::visibility::present_columns) does. The table
+/// function `pragma_table_info` compiles an inner `PRAGMA` on each call.
 fn has_recorded_at(conn: &Connection) -> SqliteResult<bool> {
-    Ok(conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('harvest_events') \
-           WHERE name = 'recorded_at')",
-        [],
-        |row| row.get(0),
-    )?)
+    let mut statement = conn.prepare_cached("SELECT * FROM harvest_events LIMIT 0")?;
+    statement.query([])?.next()?;
+    Ok(statement.column_names().any(|name| name == "recorded_at"))
 }
 
 #[cfg(test)]

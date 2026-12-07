@@ -21,10 +21,12 @@ pub const MAX_MODEL_ID_BYTES: usize = 200;
 
 /// The characters a model id can hold, besides ASCII letters and digits.
 ///
-/// A model id is a token, such as `claude-sonnet-5-5` or
-/// `models/gemini-2.0:latest`. No space or control character can appear, so
-/// a prompt or a sentence does not fit.
-pub const MODEL_ID_PUNCTUATION: &str = "._:/@+-";
+/// A model id is a token, such as `claude-sonnet-5-5`,
+/// `models/gemini-2.0:latest` or the `OpenRouter` alias
+/// `~google/gemini-neon-latest`. No space or control character can appear,
+/// so a prompt or a sentence does not fit. The `-` stays last, so the set
+/// reads as a literal bracket expression in SQL.
+pub const MODEL_ID_PUNCTUATION: &str = "._:/@+~-";
 
 /// The most calls one activity attempt can record.
 pub const MAX_LLM_CALLS_PER_ATTEMPT: usize = 256;
@@ -367,7 +369,7 @@ pub struct LedgerTotal {
 /// The SUM is numeric in Postgres. `LEAST` caps it at the largest `bigint`
 /// before the cast, so a huge total saturates and does not fail the read.
 #[cfg(feature = "db")]
-const SPEND_FOR_SEARCH_ATTRS_SQL: &str = "\
+pub const SPEND_FOR_SEARCH_ATTRS_SQL: &str = "\
     SELECT LEAST(COALESCE(SUM(l.input_tokens + l.output_tokens), 0), \
                  9223372036854775807)::bigint AS tokens, \
            LEAST(COALESCE(SUM(l.cost_usd_micros), 0), 9223372036854775807)::bigint \
@@ -394,6 +396,9 @@ struct LedgerTotalRow {
 /// count too. The read has no upper time bound, as the `SQLite` reader has
 /// none.
 ///
+/// The read fetches every run that carries `attrs`, so its cost grows with
+/// the retained history. Read the spend of a mesh with [`spend_for_mesh`].
+///
 /// # Errors
 ///
 /// Returns [`crate::error::HarvestError::Database`] if the read fails.
@@ -417,9 +422,102 @@ pub async fn spend_for_search_attrs(
     })
 }
 
+/// The search attribute that names the mesh of an agent run (issue #2841).
+///
+/// `idx_harvest_we_agent_mesh` indexes this key, and [`SPEND_FOR_MESH_SQL`]
+/// reads it. The agent crate publishes each mesh under it.
+pub const MESH_SEARCH_ATTR: &str = "agent_mesh";
+
+/// The clock margin of the end bound in [`SPEND_FOR_MESH_SQL`].
+///
+/// It covers a worker clock that trails the database clock by up to one
+/// hour. The statement holds the same literal, and a unit test keeps the two
+/// equal.
+pub const MESH_SPEND_CLOCK_MARGIN_SQL: &str = "interval '1 hour'";
+
+/// The sum over each ledger row of a run of one mesh, from `$2` on.
+///
+/// `$1` is the mesh as a JSON string. The read keeps the semantics of
+/// [`spend_for_search_attrs`] with `{"agent_mesh": $1}`. For a scalar value,
+/// `@>` and the equality of `->` match the same runs. An array or an object
+/// under the key matches neither.
+///
+/// A ledger row is never newer than the end of its run. So only a run that
+/// is active, or that ended in the window, can hold a row in the window.
+/// `idx_harvest_we_agent_mesh` finds those runs by the mesh and the end
+/// time. The cost of the read then follows the runs in the window, not the
+/// retained history of the mesh.
+///
+/// The two times come from two clocks. `recorded_at` is the database
+/// `NOW()`, and `completed_at` is the clock of the worker host. A worker
+/// clock that trails the database can stamp an end before the window start
+/// on a run whose last row is in the window. So the end bound starts
+/// [`MESH_SPEND_CLOCK_MARGIN_SQL`] before the window. The margin adds only
+/// the runs that ended in that hour, and `l.recorded_at` still decides each
+/// row.
+///
+/// The predicates must stay in the shape of the index expressions, or the
+/// planner cannot use it. `mesh_spend_window_perf` guards the plan.
+///
+/// It is public so that the Ledger harness can explain the exact statement.
+#[cfg(feature = "db")]
+pub const SPEND_FOR_MESH_SQL: &str = "\
+    SELECT LEAST(COALESCE(SUM(l.input_tokens + l.output_tokens), 0), \
+                 9223372036854775807)::bigint AS tokens, \
+           LEAST(COALESCE(SUM(l.cost_usd_micros), 0), 9223372036854775807)::bigint \
+               AS cost_usd_micros \
+      FROM harvest_llm_ledger l \
+      JOIN harvest_workflow_executions e ON e.id = l.workflow_exec_id \
+     WHERE (e.search_attrs -> 'agent_mesh') = $1 \
+       AND COALESCE(e.completed_at, 'infinity'::timestamptz) >= $2 - interval '1 hour' \
+       AND l.recorded_at >= $2 \
+       AND e.state NOT IN ('MIGRATED', 'MIGRATING')";
+
+/// Sum the ledger rows of every run of `mesh`, from `since` on, on ONE shard
+/// (issue #2841).
+///
+/// A run belongs to the mesh when its search attribute [`MESH_SEARCH_ATTR`]
+/// is the string `mesh`. Child runs that carry the pair count too. The
+/// result equals [`spend_for_search_attrs`] with `{"agent_mesh": mesh}`, but
+/// the read touches only the runs that can hold a row in the window. See
+/// [`SPEND_FOR_MESH_SQL`].
+///
+/// # Errors
+///
+/// Returns [`crate::error::HarvestError::Database`] if the read fails.
+#[cfg(feature = "db")]
+pub async fn spend_for_mesh(
+    conn: &mut diesel_async::AsyncPgConnection,
+    mesh: &str,
+    since: jiff::Timestamp,
+) -> crate::error::HarvestResult<LedgerTotal> {
+    use diesel_async::RunQueryDsl as _;
+
+    let mesh = serde_json::Value::String(mesh.to_owned());
+    let row = diesel::sql_query(SPEND_FOR_MESH_SQL)
+        .bind::<diesel::sql_types::Jsonb, _>(&mesh)
+        .bind::<diesel::sql_types::Timestamptz, _>(since.to_diesel())
+        .get_result::<LedgerTotalRow>(conn)
+        .await
+        .map_err(crate::error::database_error)?;
+    Ok(LedgerTotal {
+        tokens: u64::try_from(row.tokens).unwrap_or(0),
+        cost_usd_micros: u64::try_from(row.cost_usd_micros).unwrap_or(0),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "db")]
+    #[test]
+    fn the_mesh_read_holds_the_clock_margin() {
+        let bound = format!(
+            "COALESCE(e.completed_at, 'infinity'::timestamptz) >= $2 - {MESH_SPEND_CLOCK_MARGIN_SQL}"
+        );
+        assert!(SPEND_FOR_MESH_SQL.contains(&bound), "{SPEND_FOR_MESH_SQL}");
+    }
 
     #[test]
     fn a_valid_call_passes_the_check() {
@@ -511,6 +609,7 @@ mod tests {
             "models/gemini-2.0:latest",
             "anthropic.claude-v2:1",
             "org/llama+lora@v3",
+            "~google/gemini-neon-latest",
         ] {
             assert_eq!(LlmCall::new(model, 1, 1).validate(), Ok(()), "{model}");
         }
@@ -527,6 +626,9 @@ mod tests {
     #[test]
     fn the_rust_limits_match_the_table_checks() {
         let up = include_str!("../migrations/20261009050156_harvest_llm_ledger/up.sql");
+        // The OpenRouter alias migration replaces the model check of the table.
+        let model =
+            include_str!("../migrations/20261206190355_harvest_llm_ledger_model_tilde/up.sql");
         for check in [
             format!("octet_length(model) BETWEEN 1 AND {MAX_MODEL_ID_BYTES}"),
             format!("input_tokens BETWEEN 0 AND {MAX_TOKENS_PER_CALL}"),
@@ -534,11 +636,19 @@ mod tests {
             format!("cost_usd_micros BETWEEN 0 AND {MAX_COST_USD_MICROS}"),
             format!("latency_ms BETWEEN 0 AND {MAX_LATENCY_MS}"),
             format!("call_index BETWEEN 0 AND {}", MAX_LLM_CALLS_PER_ATTEMPT - 1),
+        ] {
+            assert!(up.contains(&check), "up.sql must hold `{check}`");
+        }
+        for check in [
+            format!("octet_length(model) BETWEEN 1 AND {MAX_MODEL_ID_BYTES}"),
             // The pattern only: the `~` operator would read as raw SQL to the
             // SQLite feasibility audit.
             format!("'^[A-Za-z0-9{MODEL_ID_PUNCTUATION}]+$'"),
         ] {
-            assert!(up.contains(&check), "up.sql must hold `{check}`");
+            assert!(
+                model.contains(&check),
+                "the model migration must hold `{check}`"
+            );
         }
     }
 

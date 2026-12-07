@@ -15,6 +15,8 @@ mod activity_default_timeout_tests;
 mod activity_enqueue_batch_perf;
 mod activity_failure_tests;
 #[cfg(feature = "db")]
+mod activity_history_read_tests;
+#[cfg(feature = "db")]
 mod activity_info_tests;
 mod activity_interceptor_tests;
 mod activity_outcome_metrics_tests;
@@ -260,6 +262,8 @@ mod macros_dag;
 mod macros_query_handlers;
 mod macros_webhook;
 mod macros_workflow;
+#[cfg(feature = "db")]
+mod mesh_spend_window_perf;
 mod metrics_coverage;
 mod metrics_integration;
 mod metrics_rs_adapter;
@@ -348,6 +352,7 @@ mod rate_limit_key_tests;
 #[cfg(feature = "db")]
 mod rebalance_markers_db_tests;
 mod redrive_tests;
+mod redundant_prefix_index_tests;
 mod release_pr_ci;
 #[cfg(all(feature = "testing", feature = "db"))]
 mod remote_task_db_tests;
@@ -487,6 +492,8 @@ mod throwaway_db;
 mod timeout_refill_shared_page_perf;
 #[cfg(feature = "db")]
 mod timer_pending_exec_lookup_perf;
+#[cfg(all(feature = "db", feature = "pq-tls", feature = "testing"))]
+mod tls_policy_db_tests;
 // The recorder is used by the chaos suite only. Its unit tests run in
 // every build, so the exporter is checked on each PR (issue #2003).
 #[cfg_attr(not(feature = "chaos"), allow(dead_code))]

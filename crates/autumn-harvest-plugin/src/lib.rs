@@ -104,6 +104,7 @@ pub mod status_summary;
 pub mod strict_query;
 /// Tenant binding for the management API (issue #1977).
 pub mod tenant;
+mod tls_policy_api;
 /// Test-only keepers that keep the tracing callsite cache stable (issue
 /// #2762).
 #[cfg(test)]
@@ -168,7 +169,8 @@ pub use api::{
 pub use config::{
     HarvestBatchConfig, HarvestDatabaseConfig, HarvestMode, HarvestOutboxConfig,
     HarvestReadinessConfig, HarvestRedisConfig, HarvestRetentionConfig, HarvestRuntimeConfig,
-    HarvestStartupConfig, HarvestWorkerConfig, OrphanStartupAction, RetentionRunOn,
+    HarvestStartupConfig, HarvestTlsConfig, HarvestWorkerConfig, OrphanStartupAction,
+    RetentionRunOn,
 };
 pub use embedding::{HarvestEmbedding, HarvestEmbeddingRuntime};
 pub use outbox::{

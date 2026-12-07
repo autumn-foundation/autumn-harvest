@@ -561,7 +561,7 @@ fn cardinality_no_execution_id_label_on_any_metric() {
 #[test]
 fn signal_update_lifecycle_counters_reachable_with_bounded_labels() {
     // Issue #684: the six signal/update lifecycle counters must be reachable
-    // via the trait with the bounded label sets in telemetry.rs. Construction
+    // via the trait with the bounded label sets of the telemetry module. Construction
     // forbids execution.id (ADR-0001 §7). The asserted label keys belong to
     // the RecordingMetrics test double, so this pins the reachable surface.
     // The metrics_rs_adapter bridge test and the context-level tests pin

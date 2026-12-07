@@ -106,9 +106,10 @@ pub struct WasmActivityRegistration {
     pub capabilities: WasmCapabilities,
     /// Per-invocation resource budget.
     pub limits: WasmLimits,
-    /// Hex Ed25519 publisher signature over this module (issue #1838).
+    /// Publisher signature over this module (issues #1838 and #2867).
     ///
-    /// Required when the builder has a trusted publisher key. See
+    /// It holds an Ed25519, ML-DSA-87 or composite signature. It is required
+    /// when the builder has a trusted publisher key. See
     /// [`crate::wasm_signing`].
     pub signature: Option<String>,
 }
@@ -133,7 +134,9 @@ impl WasmActivityRegistration {
     }
 
     /// Attach the publisher signature from
-    /// [`crate::wasm_signing::sign_wasm_module`].
+    /// [`crate::wasm_signing::sign_wasm_module`],
+    /// [`crate::wasm_signing::sign_wasm_module_ml_dsa`] or
+    /// [`crate::wasm_signing::sign_wasm_module_composite`].
     #[must_use]
     pub fn with_signature(mut self, signature: impl Into<String>) -> Self {
         self.signature = Some(signature.into());

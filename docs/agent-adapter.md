@@ -162,7 +162,8 @@ Section 2 shows how `FnTool::shared` makes a tool such as `lookup`.
 `workflows()` returns `agent_loop`, `agent_heartbeat` and the durable
 `agent` (section 15). `activities()` returns `agent_model_turn`,
 `agent_tool_call`, `agent_memory_snapshot`, `agent_deliver`,
-`agent_approval_notice` (section 5), `agent_precheck`,
+`agent_approval_notice` (section 5), `agent_authorization_notice`
+(section 5), `agent_precheck`,
 `agent_discover_peers`, `agent_profile`, `agent_profile_overlay`
 (section 15), `agent_memory_reset`,
 `agent_workspace_retain`, `agent_workspace_reset`, `agent_workspace_floor`,
@@ -436,7 +437,7 @@ encrypted turn output, so the usage report can sum it per tenant. Two
 
 - `model_id()` — the model id, which the response cache also keys on. The
   default is `None`. The ledger stores the id in clear, so do not put PII
-  in it. It takes a token of ASCII letters, digits and `._:/@+-`, and
+  in it. It takes a token of ASCII letters, digits and `._:/@+~-`, and
   records `None` or any other id as `"unknown"`.
 - `cost_usd_micros(usage)` — the cost of one call, in millionths of a US
   dollar. The default is `None`, which counts the call as unpriced.
@@ -556,6 +557,126 @@ A signal payload is capped at 256 KiB, so keep edited arguments under that
 size. The policy does not check edited arguments again. Whoever can send a
 signal to the run can therefore run a gated tool with any arguments. Guard
 the signal endpoint as you guard the tool.
+
+### Act for an end user (issue #2954)
+
+A run can act for one end user. Set `AgentTask::principal`, or
+`AgentOp::acting_for` on the message of a durable agent. Each call sees it
+in `ToolContext::principal`. A delegated child keeps it. A heartbeat, a
+follow-up and a peer message act for nobody. A steer joins a running op
+only when both act for the same end user. Any other steer runs as its own
+op.
+
+A tool that needs a connected account of the user returns
+`AgentError::authorization_required`. The call then waits for the user, as
+a gated call waits for a reviewer. [ADR 0022](adr/0022-end-user-authorization.md)
+gives the reasons.
+
+```rust
+use autumn_harvest_agent::{AgentError, AuthorizationRequest, FnTool, ToolContext};
+use serde_json::{Value, json};
+
+let issues = FnTool::with_context(
+    "github_issues",
+    "List the GitHub issues of the user.",
+    json!({"type": "object"}),
+    |_input: Value, ctx: ToolContext| async move {
+        let user = ctx.principal.as_ref().map(|p| p.end_user_id.as_str().to_owned());
+        // Read the grant of `user`. With no connection, ask for one.
+        let connected = user.is_some() && ctx.authorization_waits > 0;
+        if !connected {
+            return Err(AgentError::authorization_required(
+                AuthorizationRequest::new("github")
+                    .connect_url("https://app.example/connect?integration=github")
+                    .reason("connect GitHub to list your issues"),
+            ));
+        }
+        Ok(json!({"issues": []}))
+    },
+);
+# let _ = issues;
+```
+
+| Step | Effect |
+|---|---|
+| The tool asks | The call sends one `AuthorizationNotice`, then waits on `tool_authorization:<round>:<position>:<wait>:<call_id>`. |
+| `AuthorizationAnswer::Connected` | The same call runs again, with the same idempotency key. `ToolContext::authorization_waits` is one more. |
+| `AuthorizationAnswer::Declined { reason }` | The call does not run again. The model reads the link and the reason. |
+| No answer before `authorization_timeout_secs` | The call does not run again. The model reads the link. |
+| An interrupt of a durable agent | The call does not run again. The op ends as for an approval wait. |
+| A payload that is not an `AuthorizationAnswer` | The call does not run again. The run goes on. |
+| A probe or an unattended run | The call never parks. The model reads the link at once. |
+| The tool asks after 3 waits | The call does not run again (`MAX_AUTHORIZATION_WAITS`). |
+
+`Delivery::notify_authorization` gets the notice. `notice.wait` holds the
+run id, the execution id, the agent id, the session id, the principal, the
+signal, the tool, the request and the timeout. Show
+`notice.wait.request.connect_url` to the end user of
+`notice.wait.principal` only. After the user connects the account, send the
+answer with `sqlite::authorize` or `postgres::authorize`. The notice follows
+the rules of the approval notice: dedupe on `AuthorizationNotice::key`, and
+a failed notice never ends the wait. The default only logs the names.
+
+The app can also find the open waits itself (issue #2965). It needs them
+when a notice is lost, or when the user connects from another place, such
+as a San Mateo connection webhook:
+
+| Read | What it returns |
+| --- | --- |
+| `postgres::pending_authorizations(&pg, exec)`, `sqlite::pending_authorizations(&rt, exec)` | The open connect waits of one run, oldest first. |
+| `postgres::waiting_authorizations(&pg, &end_user)`, `sqlite::waiting_authorizations(&rt, &end_user)` | The open connect waits of one end user, over every running agent run. |
+| `postgres::run_state(&pg, exec)` | `WaitingSignal` with the connect signal, when the run has no open approval wait. |
+
+Each `PendingAuthorization` holds the execution id, the signal and the
+notice. Answer each wait with `authorize`:
+
+```rust,no_run
+# use autumn_harvest_agent::{AuthorizationAnswer, EndUserId, postgres};
+# async fn example(pg: &postgres::PostgresAgents) -> autumn_harvest::error::HarvestResult<()> {
+let user = EndUserId::new("u-42");
+for wait in postgres::waiting_authorizations(pg, &user).await? {
+    if wait.integration() == Some("github") {
+        postgres::authorize(pg, wait.execution_id, &wait.signal, &AuthorizationAnswer::Connected)
+            .await?;
+    }
+}
+# Ok(())
+# }
+```
+
+A run that parks sets the search attribute `agent_authorization`, so the
+cross-run read lists only those runs. The history decides which waits are
+still open. A wait whose notice was over the activity input cap names no
+end user, so only `pending_authorizations` shows it, and only for a run that
+is not live. A live wait with no notice shows only as the agent status
+`waiting_authorization`.
+
+The resume never skips the check of the tool, because the tool runs again
+and reads the credential again. The request goes into history, so put no
+token in the link. The connect page signs the user in and checks that the
+user is the principal of the run. San Mateo ADR 0016 describes that page
+for a grant. A run that parked before this release replays as it ran. The
+patch `agent_tool_authorization` gates the wait.
+
+### Cancellation and deadline of a tool call (issue #2913)
+
+On the engine path, the tool-call activity hands its tool the cancellation
+and the deadline of its attempt:
+
+- `ToolContext::cancel` fires when the activity is cancelled or its run is
+  terminated. A tool that runs for long stops on it.
+- `ToolContext::deadline` is the end of the attempt, and
+  `ToolContext::time_left` reads the time left.
+
+`SandboxTool` passes both to the sandbox runtime, as the engine sandbox
+activity does. A cancelled run stops with its cleanup grace. A run that
+cannot finish before the deadline is refused before it starts.
+
+The SQLite backend runs the tool call in a closure with no activity context.
+There the token never fires, and the call has no deadline.
+
+Build a context with `ToolContext::new`, and set the other fields after it.
+A struct literal breaks each time a field is added.
 
 ## 6. What a crash costs
 
@@ -679,8 +800,9 @@ count the whole prompt, cached tokens included. Some providers report the
 cached tokens apart, so add them to `input_tokens` in your `AgentModel`.
 
 A response cache hit calls no model. It spends no tokens and records no
-row. The budget check still runs before the cache lookup, so a spent cap
-refuses a turn that the cache could answer.
+row. The budget checks run only before a live model call (issue #2913). So
+a spent run, tenant or mesh cap still lets a cache hit through. A cached
+turn over the result cap falls back to the model, and that call is checked.
 
 A failed spend read retries the turn, and uses one of its four attempts.
 The turn calls no model before the check passes, so the retry pays nothing.
@@ -823,6 +945,7 @@ it does in a plain run.
 | Follow-up | A durable timer, then a new segment in the same workflow | `AgentTask::followups` |
 | Delivery | Activity `agent_deliver` | `AgentTask::deliver`, `AgentHarness::delivery` |
 | Approval notice | Activity `agent_approval_notice`, before each approval wait (section 5) | `Delivery::notify_approval` |
+| Authorization notice | Activity `agent_authorization_notice`, before each connect wait (section 5) | `Delivery::notify_authorization` |
 | Memory | Activity `agent_memory_snapshot`, once per segment | `AgentTask::memory`, `AgentHarness::memory` |
 | Loop guard | A fingerprint of each recorded call, in the workflow | On by default: `AgentTask::loop_guard` |
 
@@ -1285,6 +1408,7 @@ change.
 | `agent_memory_snapshot` | The recorded snapshot, or an empty one. |
 | `agent_deliver` | A stub. No report leaves the harness. |
 | `agent_approval_notice` | A stub. No notice leaves the harness. |
+| `agent_authorization_notice` | A stub. No notice leaves the harness. |
 | `agent_discover_peers` | The recorded peers for the same names, or none. The candidate needs no roster. |
 | A child run of a fan-out | The recorded report of an unused child run with the same delegation chain and task text. With no match, the candidate run fails. No child runs live. |
 | Any other activity, such as `agent_precheck` | No mock. The candidate run fails. |
@@ -1400,6 +1524,7 @@ fork names the source. A worker that holds the same tools runs the fork.
 | The policy | Runs as in the source. Nobody answers a probe, so the approval wait is one second. A gated call times out to a deny. |
 | `agent_deliver` | Never runs. The probe input also sets `deliver` to `false`. |
 | `agent_approval_notice` | Never runs. Nobody answers a probe. |
+| `agent_authorization_notice` | Never runs. A probe never parks a call. |
 | A delegated child | Runs inline, as a probe with the same set. A fan-out child would be a separate run that notifies on its end. |
 | A durable peer | The delegation is refused. The peer runs its own effects. |
 | The workspace | A probe reads it and never moves its head. |
@@ -1998,7 +2123,8 @@ With the durable stores of the `stores` module, the erase removes the
 data of the agent from each store:
 
 - Each transcript row of the session of the agent goes.
-- The memory row stays as an empty tombstone, with no entry and no key.
+- The memory row stays as a tombstone, with no entry and no key. It holds
+  only the generation of the scope, which the clear moves on.
 - The episode row stays as a tombstone. It holds the generation, the key
   of the clear and its result: the episode count and the fact hash of
   each derived fact (16 hex digits of SHA-256). It holds no episode text.
@@ -2133,7 +2259,14 @@ fn support(
   subject of its entry, and needs no episode. The write drops a remove of
   an entry with a label that the pass lacks, and an edit whose target is
   gone. A dropped edit consumes its episodes. The report counts it under
-  `edits_dropped`, with a reason in `edit_drops`.
+  `edits_dropped`, with a reason in `edit_drops`. The store runs these
+  checks inside its atomic write, through `MemoryStore::apply_guarded`, on
+  the live entry (issue #2912). So a label that another run adds after the
+  read still stops the remove. The built-in stores close the race. The
+  trait default checks a fresh read before the write, so a custom store
+  keeps working, but it closes the race only when it overrides the method.
+- **Reply.** The pass reads the first JSON object of the reply that holds
+  a `facts` list. Text around it may hold braces (issue #2912).
 - **Dates.** Each episode in the request has a UTC `date`. The pass writes
   a value that can change, such as a setting, as of that date.
 - **Output cap.** The engine sets no cap on the reply of a pass. An app
@@ -2171,7 +2304,10 @@ fn support(
   recorded before these counts replays with no count. `harvest agents
   erase` also erases each pass that a schedule started, by the search
   attribute `agent_consolidation_of`. A pass that runs across
-  the reset writes no fact after it and ends as `reset`. A pass that still
+  the reset writes no fact after it and ends as `reset`. The pass reads
+  the memory generation, and each clear moves it on. The guarded write
+  compares it in the same atomic write, so a reset between the episode
+  check and the write still stops the pass (issue #2912). A pass that still
   runs is a failure in the report, so erase again after it ends.
 
 The crate ships `InMemoryEpisodeStore`, and the durable

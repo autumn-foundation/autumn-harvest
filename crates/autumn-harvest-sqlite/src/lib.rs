@@ -291,12 +291,25 @@
 //! [`SqliteRuntime::extend_external_deadline`] moves it. When a run ends,
 //! its `PENDING` tokens become `CANCELLED`.
 //!
-//! # Non-goals (see issue #1068 follow-ups)
+//! # DAGs
 //!
-//! Out of scope for this backend: distributed / multi-writer workers, `LISTEN`/
-//! `NOTIFY` push wake-ups, multi-server crash recovery, the management API,
-//! worker sessions, sharding, and DAGs. Schedules and retention shipped under
-//! issue #2031.
+//! [`SqliteRuntime::register_dag`] registers a `#[dag]`, and
+//! [`SqliteRuntime::trigger_dag`] starts one run under the Postgres trigger
+//! rules (issue #2934). A unified DAG lowers onto a workflow, so the walker
+//! and the replay are those of Postgres.
+//!
+//! # Gaps (epic #2019)
+//!
+//! This backend has no non-goals. Some features do not run here yet, and
+//! each has an issue:
+//!
+//! - multi-writer workers, push wake-ups and multi-server crash recovery
+//!   (#2948);
+//! - worker sessions (#2935);
+//! - sharding (#2949);
+//! - the rest of the management API (#2941).
+//!
+//! Schedules and retention shipped under issue #2031.
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!
@@ -401,7 +414,7 @@
 //!   name (`ScheduleActivity`, `StartTimer`, `WaitForSignal`). This backend
 //!   accepts an unawaited `ctx.start_timer`, which records `TimerStarted`.
 //!
-//! The command-name table (`runtime.rs`) is EXHAUSTIVE. A future core
+//! The command-name table (`runtime/features.rs`) is EXHAUSTIVE. A future core
 //! `WorkflowCommand` variant is a compile error in this backend. That forces an
 //! explicit supported / unsupported decision, not a silent `"Unknown"`.
 //!
@@ -854,6 +867,7 @@ mod retention;
 mod runtime;
 mod schedule;
 mod schema;
+pub mod statement_trace;
 mod store;
 mod swarm_board;
 mod update;
@@ -900,6 +914,7 @@ pub use crate::runtime::{
     StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
+pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
 #[doc(hidden)]
 pub use crate::swarm_board::SqliteSwarmBoard;

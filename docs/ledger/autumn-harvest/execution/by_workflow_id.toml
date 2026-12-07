@@ -1,0 +1,30 @@
+# Ledger profiles for `crates/autumn-harvest/src/execution/by_workflow_id.rs`. See `docs/ledger/README.md`.
+
+["latest_consolidation_pass"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-consolidation-last-pass.md"
+
+["latest_with_search_attrs"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "docs/performance-consolidation-last-pass.md"
+
+["list_running_with_search_attrs"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["resolve_execution_id_by_workflow_id"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"

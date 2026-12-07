@@ -2598,6 +2598,7 @@ async fn test_runner_startup_fails_on_sync_failure() {
             redis: autumn_harvest_plugin::HarvestRedisConfig::default(),
             retention: autumn_harvest_plugin::HarvestRetentionConfig::default(),
             worker: autumn_harvest_plugin::HarvestWorkerConfig::default(),
+            tls: autumn_harvest_plugin::HarvestTlsConfig::default(),
         },
         HarvestRunnerResources::new(bad_pool),
     )

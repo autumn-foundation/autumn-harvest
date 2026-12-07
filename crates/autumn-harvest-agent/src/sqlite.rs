@@ -35,6 +35,8 @@ use crate::agent::{
 };
 use crate::answer_check::{CheckRequest, admission, agent_answer_check_info};
 use crate::approval::Approval;
+use crate::authorization::{AuthorizationAnswer, EndUserId};
+use crate::connect_waits::{AUTHORIZATION_ATTR, PendingAuthorization, open_authorization_waits};
 use crate::consolidate::{
     CONSOLIDATE_WORKFLOW_NAME, CONSOLIDATION_ATTR, ConsolidateTask, agent_consolidate_info,
     agent_consolidate_read_info, agent_consolidate_turn_info, agent_consolidate_write_info,
@@ -60,9 +62,9 @@ use crate::sampling::{
 use crate::score::{SampleScore, agent_sample_score_info, agent_score_info, run_score};
 use crate::types::{AgentTask, ModelTurnRequest};
 use crate::workflow::{
-    WORKFLOW_NAME, agent_approval_notice_info, agent_deliver_info, agent_discover_peers_info,
-    agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info, agent_precheck_info,
-    agent_tool_call_info,
+    WORKFLOW_NAME, agent_approval_notice_info, agent_authorization_notice_info, agent_deliver_info,
+    agent_discover_peers_info, agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info,
+    agent_precheck_info, agent_tool_call_info,
 };
 
 /// Register the agent workflows and their activities against `harness`.
@@ -115,7 +117,7 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
             let model = request.model.clone();
             // The budget window reads the drive clock, as the ledger rows do.
             let (turn, latency) = h
-                .model_turn_timed_in(request, tenant, |_| {}, None, at)
+                .model_turn_timed_in(request, tenant, |_| {}, None, at, crate::harness::no_gate)
                 .await?;
             // A cache hit calls no model, so it has no latency and no call.
             let calls = latency
@@ -140,6 +142,10 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_approval_notice_info(), move |input| {
         call(input, |parked| h.notify_approval(parked))
+    });
+    let h = Arc::clone(&harness);
+    rt.register_activity_with_body(&agent_authorization_notice_info(), move |input| {
+        call(input, |wait| h.notify_authorization(wait))
     });
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_discover_peers_info(), move |input| {
@@ -581,6 +587,92 @@ pub fn decide(
     rt.send_signal(exec, signal, serde_json::to_value(approval)?)
 }
 
+/// Send the answer of the end user to the connect wait that `signal` names
+/// (issue #2954).
+///
+/// Read `signal` from the [`AuthorizationNotice`](crate::AuthorizationNotice)
+/// or from `RunState::WaitingSignal`. An answer for a wait that already
+/// ended stays unread. It never ends a later wait.
+///
+/// # Errors
+///
+/// Returns an error when the runtime cannot record the signal.
+pub fn authorize(
+    rt: &mut SqliteRuntime,
+    exec: ExecutionId,
+    signal: &str,
+    answer: &AuthorizationAnswer,
+) -> SqliteResult<()> {
+    rt.send_signal(exec, signal, serde_json::to_value(answer)?)
+}
+
+/// The open connect waits of the run `exec`, oldest first (issue #2965).
+///
+/// Answer each one with [`authorize`]. A wait is open until its answer is
+/// read, its deadline fires, or an interrupt ends it. An answer that is sent
+/// but not driven yet still shows its wait. The read covers this run only,
+/// not its child runs. See [`crate::connect_waits`].
+///
+/// # Errors
+///
+/// Returns an error when the run does not exist or the read fails.
+pub fn pending_authorizations(
+    rt: &SqliteRuntime,
+    exec: ExecutionId,
+) -> SqliteResult<Vec<PendingAuthorization>> {
+    let history = rt.load_history(exec)?;
+    Ok(open_authorization_waits(exec, &history, |_signal| false))
+}
+
+/// The open connect waits of the end user `end_user`, over every running
+/// agent run (issue #2965).
+///
+/// Call it when the user connects an account, and answer each wait with
+/// [`authorize`]. It reads only the runs that carry [`AUTHORIZATION_ATTR`].
+/// A wait whose notice was over the activity input cap names no end user,
+/// so this read skips it.
+///
+/// # Errors
+///
+/// Returns an error when a read fails.
+pub fn waiting_authorizations(
+    rt: &SqliteRuntime,
+    end_user: &EndUserId,
+) -> SqliteResult<Vec<PendingAuthorization>> {
+    let mut runs = Vec::new();
+    for workflow_name in [WORKFLOW_NAME, AGENT_WORKFLOW_NAME] {
+        let filter = ExecutionFilter::new()
+            .workflow_name(workflow_name)
+            .state("RUNNING")
+            .search_attribute(AUTHORIZATION_ATTR, serde_json::json!(true));
+        let mut cursor = None;
+        loop {
+            let page =
+                cursor.map_or_else(|| filter.clone(), |cursor| filter.clone().before(cursor));
+            let found = rt.list_executions(&page)?;
+            runs.extend(
+                found
+                    .executions
+                    .iter()
+                    .filter_map(autumn_harvest_sqlite::ExecutionSummary::execution_id),
+            );
+            match found.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+    }
+    let mut waits = Vec::new();
+    for exec in runs {
+        let open = pending_authorizations(rt, exec)?;
+        waits.extend(
+            open.into_iter()
+                .filter(|wait| wait.end_user() == Some(end_user)),
+        );
+    }
+    Ok(waits)
+}
+
 /// Send `op` to the durable agent `id`. Start the agent when it has no run.
 ///
 /// The send does not drive the agent. Call [`drive`] for that. Pass the
@@ -713,42 +805,20 @@ impl LedgerSpend {
         }
     }
 
+    /// One `JOIN` and `SUM` over the ledger rows of the mesh (issue #2913).
+    ///
+    /// A row of a simulated drive can be later than the wall clock, so the
+    /// read has no upper bound (issue #2272).
     fn read(&self, mesh: &str, since: Timestamp) -> SqliteResult<Spend> {
-        let reader = SqliteReader::open(&self.path)?;
-        let filter = ExecutionFilter::new().search_attribute(MESH_ATTR, serde_json::json!(mesh));
-        let mut runs = std::collections::HashSet::new();
-        let mut cursor = None;
-        loop {
-            let page =
-                cursor.map_or_else(|| filter.clone(), |cursor| filter.clone().before(cursor));
-            let found = reader.list_executions(&page)?;
-            runs.extend(
-                found
-                    .executions
-                    .iter()
-                    .filter_map(autumn_harvest_sqlite::ExecutionSummary::execution_id),
-            );
-            match found.next {
-                Some(next) => cursor = Some(next),
-                None => break,
-            }
-        }
-        // A row of a simulated drive can be later than the wall clock, so the
-        // read has no upper bound (issue #2272).
-        let rows = reader.llm_ledger_between(since, Timestamp::MAX)?;
-        let spend = rows.iter().filter(|row| runs.contains(&row.exec_id)).fold(
-            Spend::default(),
-            |spend, row| Spend {
-                tokens: spend
-                    .tokens
-                    .saturating_add(row.input_tokens)
-                    .saturating_add(row.output_tokens),
-                cost_usd_micros: spend
-                    .cost_usd_micros
-                    .saturating_add(row.cost_usd_micros.unwrap_or(0)),
-            },
-        );
-        Ok(spend)
+        let total = SqliteReader::open(&self.path)?.llm_spend_for_search_attribute(
+            MESH_ATTR,
+            &serde_json::json!(mesh),
+            since,
+        )?;
+        Ok(Spend {
+            tokens: total.tokens,
+            cost_usd_micros: total.cost_usd_micros,
+        })
     }
 }
 

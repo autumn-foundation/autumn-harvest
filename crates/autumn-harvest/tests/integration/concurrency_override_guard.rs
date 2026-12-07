@@ -27,7 +27,7 @@ const ALLOWED_FILES: [&str; 3] = [
     // The declaration, its builder method, its `Debug` output and its tests.
     "crates/autumn-harvest/src/info.rs",
     // The startup check of the declared limit.
-    "crates/autumn-harvest/src/builder.rs",
+    "crates/autumn-harvest/src/builder/validate_workflows.rs",
     // The `code` view and the checks of the run-defaults route.
     "crates/autumn-harvest-plugin/src/run_defaults_api.rs",
 ];
@@ -297,7 +297,8 @@ fn the_scan_covers_every_start_path_file() {
         "crates/autumn-harvest/src/dlq.rs",
         "crates/autumn-harvest/src/handle.rs",
         "crates/autumn-harvest/src/reset.rs",
-        "crates/autumn-harvest/src/scheduler.rs",
+        "crates/autumn-harvest/src/scheduler/buffered_drain.rs",
+        "crates/autumn-harvest/src/scheduler/tick_one.rs",
         "crates/autumn-harvest/src/worker/child_workflows.rs",
         "crates/autumn-harvest/src/worker/continue_as_new.rs",
         "crates/autumn-harvest/src/worker/registry.rs",
