@@ -3202,6 +3202,11 @@ standalone note rather than part of the claim-path attribution table above:
   `harvest_worker_task_stats_updated_at_idx` serves (prune buffers -97.5%,
   -98.3% and -98.2% for live fleets of 500, 2,000 and 8,000 workers,
   `pg_stat_statements`).
+* [`docs/performance-scheduler-registration-pass.md`](performance-scheduler-registration-pass.md)
+  — each scheduler tick read the stored row of each registered workflow
+  schedule twice, also on a converged shard. The pass now reads them with one
+  statement (statements per idle tick 110, 410 and 1,610 to 11 for 50, 200
+  and 800 schedules, buffers -92.3% to -98.4%, `pg_stat_statements`).
 * [`docs/performance-redundant-index-drop.md`](performance-redundant-index-drop.md)
   — an audit of the 73 indexes of the three hot tables (issue #2684). Five
   indexes of `harvest_events` and `harvest_workflow_executions` duplicated

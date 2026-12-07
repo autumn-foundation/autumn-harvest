@@ -1,0 +1,148 @@
+# Scheduler registration pass capture: baseline
+
+One shard, 10 idle ticks of `tick_once_sharded_with_backoff`, pg_stat_statements per database.
+
+## 50 registered schedules
+
+Heap 24576 bytes, TOAST 0 bytes. The converging tick sent 560 statements.
+
+| ticks | total buffers | hit | read | total calls | calls per tick | WAL bytes | temp blocks written |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 10 | 1693 | 1693 | 0 | 1100 | 110.0 | 0 | 0 |
+
+Registration reads: 1000 calls (90.9% of calls, 100.0 per tick), 1560 buffers (92.1% of buffers).
+
+harvest_schedules over the window: seq_scan 1022, seq_tup_read 26600, idx_scan 0, idx_tup_fetch 0, heap blocks 1652, index blocks 480, TOAST blocks 0.
+
+Full digest before the window `fa3bf8b5c9e0e03041e9a6c09571fd22`, after `fa3bf8b5c9e0e03041e9a6c09571fd22`. Normalized digest converged `8fed2dbd5c82a5cc58e02f844ac896bf`, after the drift tick `db065c596c8cd523cd67c1d849b47669`. The drift tick sent 132 statements.
+
+### Top 10 by buffers
+
+| buffers | % | calls | rows | statement |
+|--:|--:|--:|--:|---|
+| 780 | 46.1 | 500 | 500 | `SELECT "harvest_schedules"."id" FROM "harvest_schedules" WHERE ("harvest_schedules"."workflow_name" = $1) LIMIT $2` |
+| 780 | 46.1 | 500 | 500 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 40 | 2.4 | 10 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
+| 33 | 1.9 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 30 | 1.8 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 30 | 1.8 | 10 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
+| 0 | 0.0 | 10 | 0 | `SELECT "harvest_activity_default_overrides"."activity_name", "harvest_activity_default_overrides"."retry_max_attempts", "harvest_a` |
+| 0 | 0.0 | 10 | 0 | `SELECT "harvest_run_default_overrides"."workflow_name", "harvest_run_default_overrides"."sla_secs", "harvest_run_default_overrides` |
+| 0 | 0.0 | 10 | 0 | `SELECT "harvest_schedule_overrides"."kind", "harvest_schedule_overrides"."name", "harvest_schedule_overrides"."schedule_expr", "ha` |
+| 0 | 0.0 | 10 | 10 | `SELECT $1` |
+
+### Top 10 by calls
+
+| calls | % | buffers | rows | statement |
+|--:|--:|--:|--:|---|
+| 500 | 45.5 | 780 | 500 | `SELECT "harvest_schedules"."id" FROM "harvest_schedules" WHERE ("harvest_schedules"."workflow_name" = $1) LIMIT $2` |
+| 500 | 45.5 | 780 | 500 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 0.9 | 0 | 0 | `SELECT "harvest_activity_default_overrides"."activity_name", "harvest_activity_default_overrides"."retry_max_attempts", "harvest_a` |
+| 10 | 0.9 | 40 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
+| 10 | 0.9 | 0 | 0 | `SELECT "harvest_run_default_overrides"."workflow_name", "harvest_run_default_overrides"."sla_secs", "harvest_run_default_overrides` |
+| 10 | 0.9 | 0 | 0 | `SELECT "harvest_schedule_overrides"."kind", "harvest_schedule_overrides"."name", "harvest_schedule_overrides"."schedule_expr", "ha` |
+| 10 | 0.9 | 30 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 0.9 | 33 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 0.9 | 0 | 10 | `SELECT $1` |
+| 10 | 0.9 | 30 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
+
+### Statements with WAL
+
+None.
+
+## 200 registered schedules
+
+Heap 49152 bytes, TOAST 0 bytes. The converging tick sent 2210 statements.
+
+| ticks | total buffers | hit | read | total calls | calls per tick | WAL bytes | temp blocks written |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 10 | 8190 | 8190 | 0 | 4100 | 410.0 | 0 | 0 |
+
+Registration reads: 4000 calls (97.6% of calls, 400.0 per tick), 8000 buffers (97.7% of buffers).
+
+harvest_schedules over the window: seq_scan 22, seq_tup_read 4400, idx_scan 4000, idx_tup_fetch 4000, heap blocks 4191, index blocks 4474, TOAST blocks 0.
+
+Full digest before the window `01ea4a316482b888ea48782fc2859086`, after `01ea4a316482b888ea48782fc2859086`. Normalized digest converged `0ec191504e0a1b4bccba20709e4522d0`, after the drift tick `2a26809d0ccd73f7b3fddb9682c70855`. The drift tick sent 487 statements.
+
+### Top 10 by buffers
+
+| buffers | % | calls | rows | statement |
+|--:|--:|--:|--:|---|
+| 4000 | 48.8 | 2000 | 2000 | `SELECT "harvest_schedules"."id" FROM "harvest_schedules" WHERE ("harvest_schedules"."workflow_name" = $1) LIMIT $2` |
+| 4000 | 48.8 | 2000 | 2000 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 60 | 0.7 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 60 | 0.7 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 40 | 0.5 | 10 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
+| 30 | 0.4 | 10 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
+| 0 | 0.0 | 10 | 0 | `SELECT "harvest_activity_default_overrides"."activity_name", "harvest_activity_default_overrides"."retry_max_attempts", "harvest_a` |
+| 0 | 0.0 | 10 | 0 | `SELECT "harvest_run_default_overrides"."workflow_name", "harvest_run_default_overrides"."sla_secs", "harvest_run_default_overrides` |
+| 0 | 0.0 | 10 | 0 | `SELECT "harvest_schedule_overrides"."kind", "harvest_schedule_overrides"."name", "harvest_schedule_overrides"."schedule_expr", "ha` |
+| 0 | 0.0 | 10 | 10 | `SELECT $1` |
+
+### Top 10 by calls
+
+| calls | % | buffers | rows | statement |
+|--:|--:|--:|--:|---|
+| 2000 | 48.8 | 4000 | 2000 | `SELECT "harvest_schedules"."id" FROM "harvest_schedules" WHERE ("harvest_schedules"."workflow_name" = $1) LIMIT $2` |
+| 2000 | 48.8 | 4000 | 2000 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 0.2 | 0 | 0 | `SELECT "harvest_activity_default_overrides"."activity_name", "harvest_activity_default_overrides"."retry_max_attempts", "harvest_a` |
+| 10 | 0.2 | 40 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
+| 10 | 0.2 | 0 | 0 | `SELECT "harvest_run_default_overrides"."workflow_name", "harvest_run_default_overrides"."sla_secs", "harvest_run_default_overrides` |
+| 10 | 0.2 | 0 | 0 | `SELECT "harvest_schedule_overrides"."kind", "harvest_schedule_overrides"."name", "harvest_schedule_overrides"."schedule_expr", "ha` |
+| 10 | 0.2 | 60 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 0.2 | 60 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 0.2 | 0 | 10 | `SELECT $1` |
+| 10 | 0.2 | 30 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
+
+### Statements with WAL
+
+None.
+
+## 800 registered schedules
+
+Heap 196608 bytes, TOAST 0 bytes. The converging tick sent 8810 statements.
+
+| ticks | total buffers | hit | read | total calls | calls per tick | WAL bytes | temp blocks written |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 10 | 48550 | 48550 | 0 | 16100 | 1610.0 | 0 | 0 |
+
+Registration reads: 16000 calls (99.4% of calls, 1600.0 per tick), 48000 buffers (98.9% of buffers).
+
+harvest_schedules over the window: seq_scan 22, seq_tup_read 17600, idx_scan 16000, idx_tup_fetch 16000, heap blocks 16751, index blocks 32510, TOAST blocks 0.
+
+Full digest before the window `99eba553263f95518385b6f99431eb3b`, after `99eba553263f95518385b6f99431eb3b`. Normalized digest converged `7da823b73025c41cf069ff22ca1f253e`, after the drift tick `0502fd2dd4483f6797c914d90e80104a`. The drift tick sent 1907 statements.
+
+### Top 10 by buffers
+
+| buffers | % | calls | rows | statement |
+|--:|--:|--:|--:|---|
+| 24000 | 49.4 | 8000 | 8000 | `SELECT "harvest_schedules"."id" FROM "harvest_schedules" WHERE ("harvest_schedules"."workflow_name" = $1) LIMIT $2` |
+| 24000 | 49.4 | 8000 | 8000 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 240 | 0.5 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 240 | 0.5 | 10 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 40 | 0.1 | 10 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
+| 30 | 0.1 | 10 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
+| 0 | 0.0 | 10 | 0 | `SELECT "harvest_activity_default_overrides"."activity_name", "harvest_activity_default_overrides"."retry_max_attempts", "harvest_a` |
+| 0 | 0.0 | 10 | 0 | `SELECT "harvest_run_default_overrides"."workflow_name", "harvest_run_default_overrides"."sla_secs", "harvest_run_default_overrides` |
+| 0 | 0.0 | 10 | 0 | `SELECT "harvest_schedule_overrides"."kind", "harvest_schedule_overrides"."name", "harvest_schedule_overrides"."schedule_expr", "ha` |
+| 0 | 0.0 | 10 | 10 | `SELECT $1` |
+
+### Top 10 by calls
+
+| calls | % | buffers | rows | statement |
+|--:|--:|--:|--:|---|
+| 8000 | 49.7 | 24000 | 8000 | `SELECT "harvest_schedules"."id" FROM "harvest_schedules" WHERE ("harvest_schedules"."workflow_name" = $1) LIMIT $2` |
+| 8000 | 49.7 | 24000 | 8000 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 0.1 | 0 | 0 | `SELECT "harvest_activity_default_overrides"."activity_name", "harvest_activity_default_overrides"."retry_max_attempts", "harvest_a` |
+| 10 | 0.1 | 40 | 0 | `SELECT "harvest_admission_gates"."id", "harvest_admission_gates"."scope_kind", "harvest_admission_gates"."scope_value", "harvest_a` |
+| 10 | 0.1 | 0 | 0 | `SELECT "harvest_run_default_overrides"."workflow_name", "harvest_run_default_overrides"."sla_secs", "harvest_run_default_overrides` |
+| 10 | 0.1 | 0 | 0 | `SELECT "harvest_schedule_overrides"."kind", "harvest_schedule_overrides"."name", "harvest_schedule_overrides"."schedule_expr", "ha` |
+| 10 | 0.1 | 240 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 0.1 | 240 | 0 | `SELECT "harvest_schedules"."id", "harvest_schedules"."dag_name", "harvest_schedules"."schedule_expr", "harvest_schedules"."timezon` |
+| 10 | 0.1 | 0 | 10 | `SELECT $1` |
+| 10 | 0.1 | 30 | 10 | `SELECT md5(COALESCE(string_agg(kind \|\| $1 \|\| name \|\| $2 \|\| xmin::text, $3 ORDER BY kind, name), $4)) AS fingerprint FROM harvest_s` |
+
+### Statements with WAL
+
+None.
+

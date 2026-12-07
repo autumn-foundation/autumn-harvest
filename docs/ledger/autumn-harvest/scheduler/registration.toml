@@ -8,13 +8,12 @@ tables = ["harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
 
-["find_converged_workflow_schedule"]
-driver = "setup"
+["load_registered_rows"]
+driver = "per_tick"
 backend = ["postgres"]
 kind = ["read"]
 tables = ["harvest_schedules"]
-measured = "unmeasured"
-plan = "docs/ledger/plans/autumn-harvest/scheduler.md"
+measured = "docs/performance-scheduler-registration-pass.md"
 
 ["try_take_registration_lock"]
 driver = "setup"

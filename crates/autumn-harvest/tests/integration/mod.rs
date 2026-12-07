@@ -427,6 +427,8 @@ mod scheduler_overdue_pass_perf;
 #[cfg(feature = "db")]
 mod scheduler_overdue_tests;
 #[cfg(feature = "db")]
+mod scheduler_registration_pass_perf;
+#[cfg(feature = "db")]
 mod scheduler_registration_tests;
 mod security;
 #[cfg(feature = "db")]
