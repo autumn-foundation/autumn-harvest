@@ -8,6 +8,7 @@ pub mod action_sha_pin;
 pub mod audit_catalog_coverage;
 pub mod byte_size_parse_sync;
 pub mod cli_flag_coverage;
+pub mod code_path_drift;
 pub mod comment_hygiene;
 pub mod config_cli_drift;
 pub mod corpus_link_check;
@@ -44,6 +45,8 @@ pub enum Command {
     ByteSizeParseSync(byte_size_parse_sync::Args),
     /// Port of `docs/audits/cli-flag-coverage.py`.
     CliFlagCoverage(cli_flag_coverage::Args),
+    /// Checks each repository path that a doc cites in inline code.
+    CodePathDrift(code_path_drift::Args),
     /// Port of `docs/audits/comment-hygiene.py`.
     CommentHygiene(comment_hygiene::Args),
     /// Port of `docs/audits/config-cli-drift.py`.
@@ -99,6 +102,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::AuditCatalogCoverage(args) => audit_catalog_coverage::run(args),
         Command::ByteSizeParseSync(args) => byte_size_parse_sync::run(args),
         Command::CliFlagCoverage(args) => cli_flag_coverage::run(args),
+        Command::CodePathDrift(args) => code_path_drift::run(args),
         Command::CommentHygiene(args) => comment_hygiene::run(args),
         Command::ConfigCliDrift(args) => config_cli_drift::run(args),
         Command::CorpusLinkCheck(args) => corpus_link_check::run(args),
