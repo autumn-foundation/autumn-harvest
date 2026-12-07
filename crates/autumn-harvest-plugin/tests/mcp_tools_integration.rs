@@ -212,7 +212,7 @@ async fn build_app(db: &TestPg) -> TestClient {
 /// A migrated Postgres 16 container for one test.
 ///
 /// `TestDb` starts Postgres 11. There, the worker claim query fails on
-/// `MATERIALIZED`, so no task runs (issue #1959). Harvest needs Postgres 12+.
+/// `MATERIALIZED`, so no task runs (issue #1959). Harvest needs Postgres 13+.
 ///
 /// The Harvest schema comes from `test_init_sql()`, not from `run_pending`.
 /// Six Harvest migrations share a version with a framework migration.

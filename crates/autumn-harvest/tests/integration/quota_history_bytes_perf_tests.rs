@@ -462,8 +462,9 @@ async fn zz_capture_quota_history_bytes_evidence() {
         // match exact. The exact `calls` check below asserts it.
         //
         // A fourth way this can fail is distinct from the other three. PG12
-        // (this crate's stated minimum, see README's "Postgres 12+") names
-        // this column `mean_time`. Only PG13 renames it to `mean_exec_time`.
+        // names this column `mean_time`. Only PG13 renames it to
+        // `mean_exec_time`. PG12 is below the README floor, but a developer
+        // can point the harness at an older local server.
         // Queried as `Result` rather than a version probe, so it folds into
         // the same skip path as the others. A version probe would add a second
         // way to detect "cannot get this snapshot here".

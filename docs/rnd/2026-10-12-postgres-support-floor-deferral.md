@@ -1,5 +1,11 @@
 # 🏛️ Keystone [deferred]: raise the documented Postgres floor (trigger: 2026-11-12 PG14 end of life, or a first feature outside the partitioned layout that needs SQL newer than 12)
 
+> **Decided (2026-12-07).** The maintainer chose to raise the floor to 13+.
+> The README, `skills/SKILL.md` and `docs/performance.md` now state 13+. The test
+> harnesses keep their version-neutral cleanup, so an older local server still
+> leaks no database. The migration comments that cite 12 are left as written,
+> because those migrations have shipped.
+
 > **Closed (2026-12-07, Keystone).** The deferral no longer holds. Its own test
 > said either result of the tier 3 run closes the question. Assay #18 gave a
 > failure, so the default path "keep 12+" is refuted as written.

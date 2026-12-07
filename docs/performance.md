@@ -1356,7 +1356,7 @@ change. Design record: [`docs/design/DESIGN-1971.md`](design/DESIGN-1971.md).
   continuation is due at `scheduled_at`, a new start 30 s later. So each
   head is already in claim order, `priority DESC, due ASC`. The due time
   itself cannot be an index key: `timestamptz + interval` is not
-  immutable, and Harvest supports Postgres 12 and later.
+  immutable, and Harvest supports Postgres 13 and later.
 - The task type in the index lets a claim for one kind skip the heads of
   the other kind. A saturated worker claims for one kind only.
 - A pin head reads every live pin of this worker through
