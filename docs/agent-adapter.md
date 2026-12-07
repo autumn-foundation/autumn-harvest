@@ -647,7 +647,9 @@ for wait in postgres::waiting_authorizations(pg, &user).await? {
 A run that parks sets the search attribute `agent_authorization`, so the
 cross-run read lists only those runs. The history decides which waits are
 still open. A wait whose notice was over the activity input cap names no
-end user, so only `pending_authorizations` shows it.
+end user, so only `pending_authorizations` shows it, and only for a run that
+is not live. A live wait with no notice shows only as the agent status
+`waiting_authorization`.
 
 The resume never skips the check of the tool, because the tool runs again
 and reads the credential again. The request goes into history, so put no

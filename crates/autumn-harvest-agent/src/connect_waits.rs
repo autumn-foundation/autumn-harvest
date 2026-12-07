@@ -83,23 +83,33 @@ struct Open {
 }
 
 impl Open {
-    fn live(&self) -> bool {
+    /// Whether the wait is the plain signal wait of a run that is not live.
+    /// Only a live wait races an interrupt.
+    fn plain(&self) -> bool {
         self.timer
             .as_deref()
-            .is_some_and(|timer| timer.starts_with(RACE_TIMER_PREFIX))
+            .is_some_and(|timer| timer.starts_with(SIGNAL_TIMEOUT_PREFIX))
     }
 }
 
 /// The connect waits of `events` that are still open, in the order that they
-/// started.
+/// started. The backends read it. A custom store of the history can call it
+/// too.
 ///
 /// A wait opens with its notice activity, or with the deadline timer of its
 /// signal when the run sent no notice. The tool calls of one run run one
 /// after another, so the next race timer after a notice is the deadline of
 /// that wait. A wait closes when its signal arrives, when its deadline fires,
-/// or when an interrupt ends a live wait. `answered` names a signal that is
-/// queued but not read yet, which also closes its wait.
-pub(crate) fn open_authorization_waits(
+/// or when an interrupt ends it. Only a plain wait never reads an interrupt.
+/// A live race that finds the interrupt already queued arms no timer, so the
+/// interrupt also closes a wait with no timer yet. `answered` names a signal
+/// that is queued but not read yet, which also closes its wait.
+///
+/// A live wait whose notice was over the activity input cap has no record
+/// of its signal in the history, so this read does not show it. The search
+/// attribute `agent_status` of the agent reads `waiting_authorization`
+/// during it.
+pub fn open_authorization_waits(
     exec: ExecutionId,
     events: &[WorkflowEvent],
     answered: impl Fn(&str) -> bool,
@@ -130,7 +140,7 @@ pub(crate) fn open_authorization_waits(
             WorkflowEvent::SignalReceived { signal_name, .. }
                 if signal_name == INTERRUPT_SIGNAL =>
             {
-                open.retain(|wait| !wait.live());
+                open.retain(Open::plain);
             }
             WorkflowEvent::SignalReceived { signal_name, .. } => {
                 open.retain(|wait| &wait.signal != signal_name);
@@ -309,6 +319,17 @@ mod tests {
             signals(&open_authorization_waits(exec, &events, |_| false)),
             vec![plain.as_str()]
         );
+    }
+
+    #[test]
+    fn an_interrupt_before_the_race_timer_ends_the_wait() {
+        let exec = exec();
+        let name = authorization_signal(1, 0, 0, "c1");
+        let events = vec![
+            scheduled(&notice(exec, &name, "u1")),
+            signal(INTERRUPT_SIGNAL),
+        ];
+        assert_eq!(open_authorization_waits(exec, &events, |_| false).len(), 0);
     }
 
     #[test]
