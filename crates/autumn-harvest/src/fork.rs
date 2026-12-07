@@ -1802,6 +1802,7 @@ pub fn settle_holds(
         .collect::<HashSet<_>>();
     // Only a held loser reads the index, so a batch with no hold never builds it.
     let mut terminals = None;
+    let mut decisions = DecisionVerdicts::default();
     batch
         .into_iter()
         .map(|(id, resolution)| {
@@ -1809,7 +1810,14 @@ pub fn settle_holds(
                 return (id, resolution);
             }
             let terminals = terminals.get_or_insert_with(|| SourceTerminals::of(source_events));
-            if held_for_its_winner(fork_events, source_events, terminals, id, &served) {
+            if held_for_its_winner(
+                fork_events,
+                source_events,
+                terminals,
+                &mut decisions,
+                id,
+                &served,
+            ) {
                 return (id, resolution);
             }
             let settled = scheduled_occurrence(fork_events, |own| own == id)
@@ -1834,6 +1842,7 @@ fn held_for_its_winner(
     fork_events: &[WorkflowEvent],
     source_events: &[WorkflowEvent],
     terminals: &SourceTerminals,
+    decisions: &mut DecisionVerdicts,
     id: ActivityExecId,
     served: &HashSet<ActivityExecId>,
 ) -> bool {
@@ -1851,10 +1860,12 @@ fn held_for_its_winner(
     let fork_batch = decision_siblings(fork_events, fork_index);
     let same_decision = source_batch.len() == fork_batch.len()
         && source_index - source_batch.start == fork_index - fork_batch.start
-        && source_events[source_batch.clone()]
-            .iter()
-            .zip(&fork_events[fork_batch.clone()])
-            .all(|(source, fork)| same_command(source, fork));
+        && decisions.same_commands(
+            &source_events[source_batch.clone()],
+            source_batch.start,
+            &fork_events[fork_batch.clone()],
+            fork_batch.start,
+        );
     if !same_decision {
         return false;
     }
@@ -1868,6 +1879,41 @@ fn held_for_its_winner(
             !timer_ended(fork_events, fork_winner, timer_id)
         }
         _ => false,
+    }
+}
+
+/// The command comparison of each decision pair that one batch has checked.
+///
+/// Every held loser of a race sits in the same decision. Without the memo,
+/// each of K losers compares the K commands again, so a batch costs K × K
+/// input comparisons. With it, each decision pair costs one comparison.
+#[derive(Default)]
+struct DecisionVerdicts {
+    /// The verdict, keyed by the start of the source run and of the fork run.
+    by_start: HashMap<(usize, usize), bool>,
+}
+
+impl DecisionVerdicts {
+    /// Whether the two runs schedule the same commands, in the same order.
+    ///
+    /// [`decision_siblings`] returns a maximal run of commands, so its start
+    /// fixes its end. The start pair is therefore a complete key.
+    fn same_commands(
+        &mut self,
+        source: &[WorkflowEvent],
+        source_start: usize,
+        fork: &[WorkflowEvent],
+        fork_start: usize,
+    ) -> bool {
+        *self
+            .by_start
+            .entry((source_start, fork_start))
+            .or_insert_with(|| {
+                source
+                    .iter()
+                    .zip(fork)
+                    .all(|(source, fork)| same_command(source, fork))
+            })
     }
 }
 
@@ -2953,6 +2999,77 @@ mod tests {
         ];
         let settled = settle(&[z], &fork);
         assert!(is_unavailable(&settled[0].1), "{:?}", settled[0].1);
+    }
+
+    #[test]
+    fn each_decision_of_a_batch_keeps_its_own_verdict() {
+        let lost = |id| WorkflowEvent::ActivityFailed {
+            activity_id: id,
+            error: RACE_LOSER_ERROR.to_string(),
+            attempt: 1,
+            error_type: "Error".to_string(),
+            non_retryable: true,
+            details: None,
+        };
+        let won = |id| WorkflowEvent::ActivityCompleted {
+            activity_id: id,
+            output: json!("won"),
+        };
+        let [a1, b1, a2, b2, c2] = std::array::from_fn(|_| ActivityExecId::new());
+        let source = vec![
+            started(json!({})),
+            scheduled(a1, "fast", json!({})),
+            scheduled(b1, "slow", json!({})),
+            won(a1),
+            lost(b1),
+            scheduled(a2, "fast", json!({})),
+            scheduled(b2, "slow", json!({})),
+            scheduled(c2, "extra", json!({"n": 1})),
+            won(a2),
+            lost(b2),
+            won(c2),
+        ];
+        // The second fork decision changes the input of a command that is
+        // not in the race. So the second race is not repeated.
+        let [x1, y1, x2, y2, z2] = std::array::from_fn(|_| ActivityExecId::new());
+        let fork = vec![
+            started(json!({})),
+            marker(ForkEffects::Recorded),
+            scheduled(x1, "fast", json!({})),
+            scheduled(y1, "slow", json!({})),
+            // Any event that is not a command ends the first decision.
+            WorkflowEvent::TimerFired {
+                timer_id: crate::types::TimerId::new("t-gap"),
+            },
+            scheduled(x2, "fast", json!({})),
+            scheduled(y2, "slow", json!({})),
+            scheduled(z2, "extra", json!({"n": 2})),
+        ];
+        let batch = [x1, y1, x2, y2]
+            .iter()
+            .map(|id| (*id, resolve_activity(&fork, &source, *id)))
+            .collect::<Vec<_>>();
+        let settled = settle_holds(&fork, &source, batch);
+        assert!(matches!(settled[0].1, ForkResolution::Serve(_)));
+        assert!(
+            matches!(settled[1].1, ForkResolution::Hold),
+            "{:?}",
+            settled[1].1
+        );
+        assert!(matches!(settled[2].1, ForkResolution::Serve(_)));
+        assert!(is_unavailable(&settled[3].1), "{:?}", settled[3].1);
+    }
+
+    #[test]
+    fn a_decision_verdict_is_keyed_by_both_starts() {
+        let source = [scheduled(ActivityExecId::new(), "a", json!({}))];
+        let same = [scheduled(ActivityExecId::new(), "a", json!({}))];
+        let other = [scheduled(ActivityExecId::new(), "a", json!({"n": 1}))];
+        let mut decisions = DecisionVerdicts::default();
+        assert!(decisions.same_commands(&source, 1, &same, 2));
+        assert!(!decisions.same_commands(&source, 1, &other, 5));
+        assert!(decisions.same_commands(&source, 1, &same, 2));
+        assert_eq!(decisions.by_start.len(), 2);
     }
 
     /// The scan that [`SourceTerminals`] replaced. It reads the source once per

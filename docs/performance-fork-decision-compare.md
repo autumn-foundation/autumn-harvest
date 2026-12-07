@@ -95,3 +95,68 @@ a maximal run of commands, so its start fixes the range. A memo keyed by the
 start of the source range and of the fork range answers every loser after
 the first with one lookup. The input comparison then runs once per decision
 pair, K pairs per batch, not K × K.
+
+## The change
+
+`settle_holds` now keeps a `DecisionVerdicts` memo for its batch.
+`held_for_its_winner` still checks the run lengths and the loser position
+per loser. Those checks are O(1). It asks the memo for the command
+comparison. The memo runs the comparison on its first request for a pair of
+starts, and returns the stored verdict after that. The result is identical.
+A batch with no held loser never asks the memo, and an empty `HashMap` does
+not allocate.
+
+Two tests cover the key. `each_decision_of_a_batch_keeps_its_own_verdict`
+settles one batch with losers in two decisions. The first decision repeats
+the source, and the second changes the input of one command. So the first
+loser is held, and the second fails closed. `a_decision_verdict_is_keyed_by_both_starts`
+asks the memo about two fork runs beside one source run. Both tests fail when
+the memo keeps one verdict for the whole batch.
+
+## After
+
+Same harness, same host, same session.
+
+| Shape | K | Total Ir before | Total Ir after | Delta | `settle_holds` before | `settle_holds` after | Delta |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `hold` | 100 | 16,885,475 | 6,823,028 | -59.6% | 13,336,094 | 3,278,033 | -75.4% |
+| `hold` | 200 | 61,731,067 | 20,999,040 | -66.0% | 53,403,263 | 12,675,622 | -76.3% |
+| `hold` | 400 | 235,411,713 | 71,622,081 | -69.6% | 213,258,132 | 49,472,886 | -76.8% |
+| `hold` | 800 | 915,950,749 | 266,849,911 | -70.9% | 845,133,793 | 196,037,341 | -76.8% |
+| `scope` | 100 | 17,353,971 | 7,222,256 | -58.4% | 13,774,566 | 3,647,237 | -73.5% |
+| `scope` | 200 | 62,977,494 | 22,194,322 | -64.8% | 54,591,492 | 13,812,706 | -74.7% |
+| `scope` | 400 | 240,408,879 | 76,517,842 | -68.2% | 217,767,216 | 53,880,565 | -75.3% |
+| `scope` | 800 | 937,917,114 | 284,343,668 | -69.7% | 866,822,540 | 213,253,480 | -75.4% |
+| `serve` | 1000 | 119,646,427 | 119,642,358 | -0.003% | | | |
+
+`Value::eq` falls from 156,761,727 to 781,854 `Ir` for `hold` at K=400, and
+from 619,661,610 to 1,547,220 at K=800. It now grows linearly in K. A second
+`hold` run at K=400 gave 71,648,113, 0.04% from the first. The `serve`
+control moves within the `RandomState` noise of its `HashSet`.
+
+dhat, `hold` at K=400:
+
+| | Before | After |
+|---|---:|---:|
+| Total bytes | 1,961,714 | 1,961,830 |
+| Total blocks | 15,236 | 15,237 |
+| Peak bytes | 1,636,439 | 1,636,439 |
+
+The memo costs one block of 116 bytes for one decision pair.
+
+## What remains
+
+At K=400 after the change, `source_race_winner` is 51.88% of `hold`. Its
+sibling walk is 49.37%. For each held loser it walks the K siblings of the
+decision and looks each one up in `SourceTerminals`. So the hold path is
+still quadratic. The winner of a race does not depend on which loser asks,
+except that the asking loser is left out and its cancel position bounds the
+window. A per-decision index of sibling outcomes could answer each loser in
+O(log K). That needs proof that it keeps the "exactly one provable winner"
+rule, so it is left for a later change.
+
+`RandomState::hash_one::<&UpdateId>` and SipHash are 18.64% and 16.90% of
+self cost. They come from `resolve_activity`, which this change does not
+touch. The fourth idea of the
+[resolve-shapes table](performance-fork-resolve-shapes.md#ideas-not-implemented)
+covers that path.
