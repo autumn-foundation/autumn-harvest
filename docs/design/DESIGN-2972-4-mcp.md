@@ -39,6 +39,11 @@ A short path is relative to `crates/autumn-harvest-plugin/src/`.
   (`mcp_tasks.rs:774-790`). A workflow declares no reversibility class.
 - The Tasks route marks every tool `readOnlyHint: false`
   (`crates/autumn-harvest-plugin/src/mcp_tasks.rs:1199-1212`).
+- `signal_{wf}` and the Tasks answer `tasks/update` deliver a signal
+  (`mcp_tools.rs:1227-1276`, `mcp_tasks.rs:1355`, `:1402-1426`). The
+  [hub section 1.6](DESIGN-2972.md#16-reserved-signal-namespaces) makes
+  both refuse a reserved name. The import adapter of this phase sends no
+  signal, so this phase adds no ingress.
 
 ## 3. Options and decisions
 

@@ -97,6 +97,12 @@ Two conflicts of the [hub][hm] bind it too:
 - [M6][hm]: a request with a precondition or an undo intent goes to
   `agent_tool_effect`.
 
+Two options of the hub bind it: [O28][h05] and [O31][h05]. Each generic
+signal ingress refuses `tool_undo:*`, `undo_authorization:*` and
+`undo_request:*`. The `undo` answer routes deliver `tool_undo:*`. The
+`authorization` answer routes deliver `undo_authorization:*`. Only the
+post-terminal route sends `undo_request:*`.
+
 | # | Option | Verdict |
 |---|---|---|
 | O10 | Capture inside the tool-call activity. | Rejected. A crash after `execute` loses the before-image, and a re-run captures the post-write state. |
@@ -133,6 +139,11 @@ phase. Two rows that other records own also name phase 3:
   The fences ship in this phase.
 - R19, in the [phase 1 record][p1-rb]: a tool declares `Residue` but returns
   no token. That is a violation. Tokens first exist in this phase.
+
+The hub owns R30 to R38, on the reserved signal namespaces. R34 and R36
+bind this phase: a forged `tool_undo`, a forged post-terminal request and a
+generic start of `agent_compensation` must not start a compensation
+([hub section 0.6][h06]).
 
 ## 5. Design
 
@@ -308,8 +319,13 @@ again, or escalates it.
 - Cancellation never compensates by itself.
 - v1 triggers are a person, a probe end and a fork end. A person uses the
   signal `tool_undo:{round}:{position}:{call_id}` in a live run, or the
-  post-terminal route. The live signal goes through the role-checked route
-  of the pending gate in the [phase 2 record][p2].
+  post-terminal route `POST /workflows/{id}/agent-compensation`. Its `{id}`
+  is the root execution.
+- `tool_undo:` is a reserved signal namespace ([hub section 1.6][h16]).
+  Each generic signal ingress refuses it. Of the management API routes,
+  only the `undo` answer routes deliver the live signal, under the answer
+  grant. The route decodes the undo request and writes `requested_by` from
+  the audit actor.
 - An undo covers the suffix from the newest open step back to the named
   step. The registry admits it only while that step's unit is `Open`. After
   a pivot, the workflow refuses backward recovery with `Refused { code:
@@ -341,8 +357,18 @@ again, or escalates it.
   `agent_compensation:<root>`, refs only. Each continue-as-new input also
   carries the folded statuses. So a restarted run never compensates a token
   that an earlier run already finished.
-- Signal-with-start with `workflow_id = "agent_compensation:" +
-  root_exec_id` and `AllowDuplicate`. So one serializer exists per tree.
+- The post-terminal route calls the engine signal-with-start with
+  `workflow_id = "agent_compensation:" + root_exec_id` and
+  `AllowDuplicate`. So one serializer exists per tree.
+- `agent_compensation` is a reserved workflow type ([hub section
+  1.6][h16]). Each generic start ingress refuses it with `403`: start,
+  signal-with-start, update-with-start, `batch_start`, a schedule create or
+  update, rerun and fork. The hub lists which of them SQLite has. A fork with a new input or a
+  new id would otherwise start a second serializer.
+- The request signal is `undo_request:tree`, under the reserved prefix
+  `undo_request:`. Each generic signal ingress refuses it. No answer route
+  accepts it. So only the post-terminal route starts the type or signals
+  it, and its grant check and `requested_by` stamp always run.
 - Input and history hold refs only: the source execution, call refs, the
   requester and statuses.
 - The activity `agent_tool_compensate` reads the source history through a
@@ -352,7 +378,7 @@ again, or escalates it.
   and a fixed code, never tool text. So no payload copy lands outside the
   erased run.
 - Each post-terminal token carries a finite `valid_until`, capped by a
-  harness `undo_window`. The run stays open on `undo_request` signals until
+  harness `undo_window`. The run stays open on `undo_request:tree` until
   each token is compensated or expired. It continues as new every 64
   compensations.
 - A compensation is a forward call under the undo key. So
@@ -377,9 +403,17 @@ again, or escalates it.
 - an unattended trigger records `NeedsAuthorization` with capability residue
   and escalates.
 
-The post-terminal route needs the role that approves the run's calls, and
-records `requested_by`. The compensation's `ToolEffect` must not exceed the
-forward's.
+`undo_authorization:` is a reserved signal namespace too
+([hub section 1.6][h16]). Of the management API routes, only the
+`authorization` answer routes deliver its `AuthorizationAnswer`.
+
+The post-terminal route needs the answer grant of [hub section 1.6][h16].
+It joins `CLASSIFIED_ROUTES` as `Mutating`, so a custom role can name it.
+It joins `ADMIN_SCOPE_ROUTES`, so the `mutate` scope does not reach it. It
+records `requested_by` from the audit actor. It joins the SQLite router too,
+under `require_harvest_admin`, as the answer routes do. It writes one
+`workflow.agent_answer` audit row. The compensation's
+`ToolEffect` must not exceed the forward's.
 
 **Erasure.** Inline before-images and tokens live in
 `ActivityCompleted.output`. `erase.rs` already tombstones that field, and
@@ -477,6 +511,12 @@ one included, deletes the head or the before-image of a live in-op token.
   a restart of `agent_compensation`.
 - A restore over a concurrent write ends in `Conflict` and keeps the target
   bytes.
+- A `tool_undo`, `undo_authorization` or `undo_request` signal on any
+  generic signal ingress is refused, and no compensation starts or resumes.
+  A generic start ingress refuses `agent_compensation`.
+- Of the management API routes, only the `undo` answer routes and the
+  post-terminal route accept an undo, under the answer grant. Embedder
+  engine calls stay open ([O30][h05]).
 
 The [hub acceptance criteria][h5] hold the shared rows, such as
 byte-identical histories for a run with no opt-in.
@@ -501,6 +541,14 @@ byte-identical histories for a run with no opt-in.
 | same | A memory `add` of text that is already there returns `Inverse::Discard`. Its undo leaves the older entry in place. | 3 |
 | same | A `KeyedCreate` forward, a concurrent edit of the object, then undo: `Conflict`, and the object stays. | 3 |
 | same | `compensate` raises `authorization_required`: an attended run waits on `undo_authorization:*`; an unattended trigger records `NeedsAuthorization`. Both use the forward principal. | 3 |
+| `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs` | A live `tool_undo` on the generic signal route and on the by-id signal route each gets `403`. No compensation runs, and the registry is unchanged. | 3 |
+| same | The same `tool_undo` through the `undo` answer route compensates. The recorded payload carries `requested_by` from the actor. | 3 |
+| same | A generic start of `agent_compensation`, a signal-with-start of `agent_compensation:<root>` and a fork of an `agent_compensation` run with a new input each get `403` `reserved_workflow_type`. No compensation starts. | 3 |
+| same | An `undo_request:tree` signal on the generic signal route, on the by-id signal route and through signal-with-start each gets `403`. No compensation starts or resumes. | 3 |
+| same | The `undo` and `authorization` answer routes each refuse an `undo_request:` name with `400`. | 3 |
+| `crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` | The SQLite post-terminal route starts a compensation. A SQLite generic start of `agent_compensation` gets `403`. | 3 |
+| same | A forged `undo_authorization` `Connected` on each generic route gets `403`. The compensation stays parked. | 3 |
+| same | The post-terminal route refuses a caller with the `mutate` scope, and admits a custom role that names it. | 3 |
 | same | `state0 → do → undo → state0` for each `Clean` built-in. | 3 |
 | `crates/autumn-harvest-agent/tests/crash_resume.rs` | A crash after the remote write: reconcile finds the key stamp, and compensation restores once across replays. A crash before the write: the fencing write bumps the version, and a delayed zombie fails. | 3 |
 | `crates/autumn-harvest-agent/tests/agent_workspace.rs` | A suffix undo of three calls is one head move. The workflow refuses a non-tail single undo. After `retain` the undo returns `Expired`. A stale `retain` of op N-1 after a restore deletes nothing live. | 3 |
@@ -521,6 +569,11 @@ no token.
   and `IfPresent`.
 - Ships: the registry, `tool_undo` and the workspace suffix undo.
 - Ships: `agent_compensation` with `UndoSource`, and `undo_authorization`.
+- Ships: the `undo` answer routes with the decode of the undo request, and
+  the post-terminal route, on both backends. `agent_compensation` joins
+  `RESERVED_WORKFLOW_TYPES`. The name builders of `tool_undo`,
+  `undo_authorization` and `undo_request` join the prefix test of
+  [hub section 1.6][h16].
 - Ships: the memory and swarm compensations, keyed by their legacy keys.
 - Gate: V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase
   3 rows of [section 9](#9-tests).
@@ -582,3 +635,6 @@ reference?
 [p0-tests]: DESIGN-2972-0-types.md#9-tests
 [p1-tests]: DESIGN-2972-1-shadow.md#9-tests
 [h61]: DESIGN-2972.md#61-audits-every-phase-passes
+[h05]: DESIGN-2972.md#05-options-and-decisions
+[h06]: DESIGN-2972.md#06-reverse-brainstorm-how-can-this-design-fail
+[h16]: DESIGN-2972.md#16-reserved-signal-namespaces

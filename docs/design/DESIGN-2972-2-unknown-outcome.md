@@ -96,7 +96,9 @@ after a full path in the same bullet is in the crate of that full path.
 
 The [hub fact on capability miss](DESIGN-2972.md#02-facts-found-before-the-plan-shared-by-several-phases)
 states how a worker with no handler releases a task, and when the task
-fails. The same hub section states that `AgentState` is
+fails. The hub fact group "Signal ingress and its authorization" lists each
+path that delivers a signal. It also states that no route checks a role per
+signal name. The same hub section states that `AgentState` is
 `#[serde(default)]`, and how `decide()` and `gated_call` act on each
 recorded decision.
 
@@ -129,6 +131,9 @@ These hub rows bind this phase:
   the activity sets `kind` only on an opted-in request or a fault path.
   The workflow sets `ToolCallRequest.approval` only when the effective mode
   is not `Off`.
+- [O28](DESIGN-2972.md#05-options-and-decisions): each generic
+  signal ingress refuses `tool_reconcile:*`, and the `reconcile` answer
+  routes deliver it ([O31](DESIGN-2972.md#05-options-and-decisions)).
 
 | # | Option | Verdict |
 |---|---|---|
@@ -156,6 +161,11 @@ These hub rows bind this phase:
 
 This record owns R1 to R10. R7 also applies in phase 3, where fences first
 ship. The [phase 3 record][p3] cites it.
+
+The hub owns R30 to R38, on the reserved signal namespaces. R30, R31, R34
+and R38 bind this phase. A forged answer must not lift a pending entry. A
+forged key must not suppress a real one
+([hub section 0.6](DESIGN-2972.md#06-reverse-brainstorm-how-can-this-design-fail)).
 
 ## 5. Design
 
@@ -284,7 +294,9 @@ relied on at-least-once runs.
 
 A residual `start_to_close` timeout still fails the run. A
 `ForkEffects::Live` fork and a reset re-run effects under a new execution id,
-so under new keys. They are explicit operator choices.
+so under new keys. They are explicit operator choices. The `mutate` scope
+keeps them ([hub section 1.6](DESIGN-2972.md#16-reserved-signal-namespaces)
+states this scope).
 
 **P4, interrupt.** An interrupted `interruptible` call is
 `Unknown{Interrupted}`, not reconcilable. When `ModelTurn.classes` records
@@ -340,12 +352,24 @@ The model reads one merged result per call id:
 - A person's `NotLanded` lifts the entry. The next call of that tool still
   gets `RequireApproval` once, with a reason that names the answer. It never
   changes the recorded outcome to `NoEffect` for the model.
-- The generic signal route checks no role per signal name. So a dedicated
-  route sends `tool_reconcile:*` and live `tool_undo:*` signals. It needs
-  the role that approves the run's calls, and it records `answered_by` in
-  the payload. The workflow cannot tell that payload from a forged one on
-  the generic route. That is why a person's answer never yields
-  `NoEffect`.
+- `tool_reconcile:` is a reserved signal namespace
+  ([hub section 1.6](DESIGN-2972.md#16-reserved-signal-namespaces)).
+  Each generic signal ingress refuses it, the Vantage form and MCP Tasks
+  included. Of the management API routes, only the `reconcile` answer
+  routes deliver it, under the answer grant, on both backends.
+- The route decodes the payload as a `ReconcileAnswer`, and refuses an
+  undecodable one with `400`. It writes `answered_by` from the audit actor
+  into the payload.
+- Embedder code can still send the signal through the engine. The workflow
+  therefore trusts an answer as far as it trusts the embedder.
+- No `harvest.entity.op` control op clears `AgentState.unresolved`. A
+  `mutate` caller can send a control op on the generic route. The control
+  arms reset other fields of `AgentState` (`agent/mod.rs:1857-1919`).
+  `ClearTranscript`, `ResetMemory` and `ResetWorkspace` keep the map and
+  its `overflowed` flags.
+- A person's answer never yields `NoEffect`. A person applies no fence, so
+  the answer cannot meet the `NotLanded` rule of
+  [M4](DESIGN-2972.md#04-conflicts-resolved-against-the-code).
 - When an entry remains, Deny stays Deny. Allow and `RequireApproval` become
   `RequireApproval` with a reason that names the pending call and its
   signal.
@@ -435,6 +459,12 @@ target ([section 9](#9-tests)).
 - Under `Enforce`, a pending unknown outcome gates the next call of the
   same tool, so a model re-call needs approval. An approval releases one
   call and never resolves the entry.
+- A `tool_reconcile` answer on any generic signal ingress is refused and
+  leaves the pending entry. Of the management API routes, only the
+  `reconcile` answer routes lift an entry, and the payload names the actor
+  in `answered_by`. Embedder engine calls can also lift one
+  ([section 5.5](#55-unknown-outcome-and-reconcile)).
+- No control op of a durable agent clears a pending entry.
 
 The [hub acceptance criteria](DESIGN-2972.md#5-acceptance-criteria)
 hold the shared rows, such as byte-identical histories for a run with no
@@ -459,6 +489,12 @@ a durable fan-out, also gates this phase.
 | same | A reconcile that fails until `schedule_to_close` ends unresolved and does not fail the run. | 2 |
 | same | Five unknown outcomes of one tool, then four answers: the gate stays. Only an operator `ClearAll` lifts it. | 2 |
 | same | A person's `NotLanded` lifts the entry. The next call of that tool still asks once. The model never reads `NoEffect` for that call. | 2 |
+| `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs` | A forged `tool_reconcile` `Landed` on the generic signal route and on the by-id signal route each gets `403`. The pending entry stays, and the next call still asks. | 2 |
+| same | The same `Landed` through the `reconcile` answer route lifts the entry. The recorded payload carries `answered_by` from the actor, also when the caller sent another value. | 2 |
+| same | The `reconcile` answer route refuses an undecodable `ReconcileAnswer` with `400`. No signal goes in, and the entry stays. It refuses a `tool_approval:` name with `400`. | 2 |
+| same | A role that names only the `approval` routes gets `403` on the `reconcile` routes. | 2 |
+| `crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` | The SQLite `reconcile` answer route lifts an entry. A forged `tool_reconcile` on the SQLite signal route gets `403`. | 2 |
+| `crates/autumn-harvest-agent/tests/agent_reversibility.rs` | A durable agent with a pending entry gets `ClearTranscript`, `ResetMemory` and `ResetWorkspace` in turn. The entry and the `overflowed` flag stay, and the next call still asks. | 2 |
 | same | `ErrorKind::Refused` from a compiled-in `Write` tool gives `NoEffect` and no entry. `ErrorKind::Tool` gives `Unknown`. An interrupted shared call is P. | 2 |
 | same | A pre-patch history with a timeout outcome replays with no reconcile and no gate. An `Enforce` history with an entry replays to the same gate decisions. `AgentState.unresolved` crosses continue-as-new. | 2 |
 | `crates/autumn-harvest-agent/tests/agent_workspace.rs` | A save failure after a non-confined tool succeeded: the tool runs once, the outcome is `Effect` with the note, the head stays. A confined sandbox still runs up to three times. | 2 |
@@ -479,11 +515,19 @@ a durable fan-out, also gates this phase.
 - Ships: `ToolContext.attempt` and `ToolContext.approval`.
 - Ships: `reconcile`, `agent_tool_reconcile`, the pending gate, its signal
   and its search attribute.
+- Ships: the `reconcile` answer routes on both backends, with the
+  `ReconcileAnswer` decode. The `tool_reconcile` name builder joins the
+  prefix test of the
+  [hub section 1.6](DESIGN-2972.md#16-reserved-signal-namespaces).
+- Depends on: the reserved-namespace fix of the hub. If it has not landed,
+  this phase ships it.
 - Allows: `Enforce`, once outcome kinds exist. Classes with a basis other
   than `HarnessVerified` stay clamped to `Irreversible` until phase 3.
 - Gate: V11 to V16, the phase 2 rows of [section 9](#9-tests), the
   [phase 1 rows that name `Enforce`](DESIGN-2972-1-shadow.md#9-tests),
-  and the conformance scenario.
+  and the conformance scenario. The
+  [hub reserved-namespace tests](DESIGN-2972.md#16-reserved-signal-namespaces)
+  also gate it.
 - Risk retired: Harvest itself no longer repeats or loses a write on the
   four paths, in every mode. Under `Enforce`, a model re-call of the same
   tool also needs approval.

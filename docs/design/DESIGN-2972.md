@@ -122,6 +122,124 @@ rule of phase 1 and the pending gate of phase 2 both run there.
 [section 2.3](#23-drain-precondition-and-old-workers) and
 [M7](#04-conflicts-resolved-against-the-code) use these facts.
 
+**Signal ingress and its authorization**
+
+In this group, a short path is relative to `crates/autumn-harvest-plugin/src/`.
+The code of these facts did not change between commit `6c94681` and commit
+`ca793dc`.
+
+These management paths deliver a signal whose name or payload the caller
+chooses:
+
+- `POST /workflows/{id}/signal/{signal_name}` runs `signal_workflow`
+  (`api/router.rs:388-391`, `api/signal_query.rs:36`).
+- `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}`
+  resolves the business id, then calls `signal_workflow`
+  (`api/router.rs:243-246`, `api/by_id.rs:322-352`).
+- `POST /workflows/{workflow_name}/signal-with-start` reads `signal_name`
+  from the body (`api/router.rs:321-324`, `api/workflow_bodies.rs:589`). It
+  also reaches a run that is already live.
+- The MCP tool `signal_{wf}` calls `signal_workflow` on Postgres
+  (`mcp_tools.rs:1227-1276`). On SQLite it calls the SQLite signal handler
+  (`sqlite/mcp.rs:204-230`).
+- The MCP Tasks method `tasks/update` answers an open wait with a payload
+  that the client chooses (`mcp_tasks.rs:1355`). On Postgres it calls
+  `signal_workflow` (`mcp_tasks.rs:1402-1426`). On SQLite it calls
+  `signal_routed` (`mcp_tasks.rs:2022-2030`).
+- The Vantage form `POST /ui/workflows/{id}/signal` calls
+  `send_signal_with_codecs` itself (`ui/router.rs:86`,
+  `ui/workflow_actions.rs:296-409`). It skips `signal_workflow`. It is the
+  only signal form of Vantage (`ui/workflow_detail_render.rs:414-419`).
+  Vantage has no approval view.
+- The CLI command `harvest workflow signal <exec> <signal_name>` posts to
+  the generic route
+  (`crates/autumn-harvest-cli/src/workflow_commands.rs:438-456`,
+  `crates/autumn-harvest-cli/src/workflow_requests.rs:509-535`). It
+  percent-encodes the name (`crates/autumn-harvest-cli/src/paths.rs:154`).
+  An operator can answer an approval with it today.
+- `POST /batch-operations` with the `Signal` action reads `signal_name` from
+  the body (`api/batch_ops.rs:35`, `:198`). It is admin-gated
+  (`api/router.rs:839-842`).
+- The SQLite API has its own signal, by-id signal and signal-with-start
+  handlers (`sqlite/api.rs:226`, `:238-241`, `:261-264`, `:1199`, `:1324`,
+  `:1359`).
+
+These paths do not take a name from the caller:
+
+- A connector or webhook binding names its signal in embedder code, as a
+  `&'static str` (`connector/binding.rs:124`, `:277`). The webhook receiver
+  passes that name to `signal_with_start_workflow`
+  (`webhook_receiver.rs:571`).
+- Two CLI commands fix the signal name. `harvest agents profile approve`
+  posts `refine_approval:{run}` to the generic route
+  (`crates/autumn-harvest-cli/src/agent_profile.rs:232`, `:862`).
+  `harvest agents pause` posts `harvest.entity.op` to the by-id route
+  (`crates/autumn-harvest-cli/src/agents.rs:402`).
+- The workspace has no gRPC ingress.
+- Embedder code sends a signal through `signal::send_signal` and its
+  variants (`crates/autumn-harvest/src/signal.rs:36`). The agent crate
+  ships a relay API on them. `postgres::decide` and `postgres::authorize`
+  send an approval and an authorization answer
+  (`crates/autumn-harvest-agent/src/postgres.rs:313-346`). The SQLite
+  `decide` and `authorize` do the same
+  (`crates/autumn-harvest-agent/src/sqlite.rs:581-607`), and so does the
+  plugin's `sqlite::agent::decide`
+  (`crates/autumn-harvest-plugin/src/sqlite/agent.rs:206-224`). Workflow code sends
+  one through `ctx.signal_external_workflow*`. The one agent call of that
+  API sends `ENTITY_OP_SIGNAL` only
+  (`crates/autumn-harvest-agent/src/workflow.rs:3394-3401`).
+
+Authorization is per route, never per signal name:
+
+- Each signal route is `RouteClass::Mutating`
+  (`crates/autumn-harvest/src/audit.rs:693-696`, `:705-708`, `:869-872`).
+- A role allows a route by its scope or by a route that it names
+  (`roles.rs:241-249`). The `mutate` scope reaches each route outside
+  `ADMIN_SCOPE_ROUTES` (`crates/autumn-harvest/src/audit.rs:1012`).
+- `signal_workflow` checks the idempotency key and the promise settlement
+  rules. It checks no role for the signal name
+  (`api/signal_query.rs:66-83`).
+- Under a declared auth boundary with no role layer, the admin check admits
+  each caller that the embedder admits (`api/auth.rs:620-628`).
+- No plugin route is dedicated to an approval or an authorization answer.
+  No plugin file calls `approval_signal` or `authorization_signal`.
+- A precedent exists. A caller may not send an idempotency key under the
+  reserved prefix `conn:`
+  (`crates/autumn-harvest/src/start_idempotency.rs:127-134`).
+  `signal_workflow` refuses it with `400` (`api/signal_query.rs:66-72`,
+  `api/start_support.rs:214-228`).
+- Signal dedupe is scoped by the execution and the idempotency key. It
+  ignores the signal name (`api/signal_query.rs:62-64`; the unique index
+  `uq_harvest_signals_idem` in
+  `crates/autumn-harvest/migrations/20260518000000_harvest_signal_idempotency/up.sql:15-17`).
+- The generic start routes are `Mutating` and outside `ADMIN_SCOPE_ROUTES`
+  (`crates/autumn-harvest/src/audit.rs:689-708`, `:1012`). Signal-with-start
+  checks the payload schema of a registered signal handler. It checks no
+  caller right for the workflow type (`api/signal_with_start.rs:240-258`).
+  A fork takes a new input and a new workflow id
+  (`crates/autumn-harvest/src/fork.rs:58-81`).
+- An API token has the scope `Read`, `Mutate` or `Admin`, and no role
+  (`api_token.rs:97-108`). `ADMIN_SCOPE_ROUTES` holds token management,
+  because a token that mints tokens can copy itself
+  (`crates/autumn-harvest/src/audit.rs:1003-1012`).
+
+**The shipped gap.** Two answer namespaces that ship today have this
+exposure. Any caller that may send an ordinary signal can answer a wait in
+them:
+
+- `tool_approval:` (`crates/autumn-harvest-agent/src/approval.rs:47`,
+  `:55-57`). The doc of `Approval::Edit` says that the policy does not check
+  the edited arguments again (`approval.rs:33-34`). So a forged `Edit` runs a
+  gated call with arguments that the caller chooses.
+- `tool_authorization:`
+  (`crates/autumn-harvest-agent/src/authorization.rs:43`, `:218-220`). A
+  forged `Connected` costs one more ask, because the tool reads the
+  credential again (`authorization.rs:17-19`). A forged `Declined` refuses
+  the call.
+
+[Section 1.6](#16-reserved-signal-namespaces) closes the gap. The gap does
+not depend on this design, so it gets its own fix.
+
 ### 0.3 Corrections to the report
 
 | # | The report says | The code shows | This design |
@@ -174,6 +292,12 @@ Each row names two positions that the planning weighed against each other.
 | O1 | A new rung on `ToolEffect`. | Rejected. Three constructors list variants by name and let a new one through (`policy.rs:111-139`, `flow.rs:178-189`). |
 | O2 | A second axis, `Reversibility`, per call, bounded per tool. | **Chosen.** It touches no recorded `ToolEffect` string. |
 | O3 | A fourth "windowed" class. | Rejected. The token carries `valid_until`, and `rev_at(t)` is non-decreasing. |
+| O28 | Each generic signal ingress refuses a reserved name. Dedicated routes deliver it, under the answer grant. | **Chosen** ([section 1.6](#16-reserved-signal-namespaces)). The route layers already decide per route. The grant check then lives in one place. |
+| O29 | Each generic ingress admits a reserved name for a caller that holds the grant of an answer route. | Rejected. A role allows a route, not a signal name (`roles.rs:241-249`). Each of the generic handlers would repeat the grant check, and the Vantage form and MCP Tasks would each need their own copy. |
+| O30 | The engine refuses a reserved name in `signal::send_signal` and its variants. | Rejected. The shipped relay API sends approvals and authorization answers through them. It holds `postgres::decide` and `postgres::authorize` (`crates/autumn-harvest-agent/src/postgres.rs:313-346`), the SQLite `decide` and `authorize` (`crates/autumn-harvest-agent/src/sqlite.rs:581-607`), and the plugin's `sqlite::agent::decide` (`crates/autumn-harvest-plugin/src/sqlite/agent.rs:206-224`). A test also approves through `send_signal` (`crates/autumn-harvest/tests/integration/resident_hit_rate_db_tests.rs:305`). The engine cannot tell an app relay from a forgery. |
+| O31 | One answer route pair per answer kind: approval, authorization, reconcile and undo. | **Chosen** ([section 1.6](#16-reserved-signal-namespaces)). A role names whole route templates (`roles.rs:241-249`). With one route for all kinds, a connect relay could also send an approval `Edit`. |
+| O32 | A new API token scope for answers. | Rejected for the fix. `TokenScope` is an ordered ladder, `Read` < `Mutate` < `Admin` (`api_token.rs:97`). An answer scope fits no rung. [Question 29](#7-open-questions) keeps a narrow token open. |
+| O33 | A relay that authenticates with an API token holds an `admin` token. | **Chosen** for the fix, with R37. A relay that needs a narrow grant authenticates through the role layer instead. |
 
 The other option rows keep their numbers and live in the phase records:
 
@@ -193,9 +317,26 @@ Each phase record owns its rows and keeps the source numbers.
 | R12, R23 to R27 | [phase 3][p3] |
 | R28 | [phase 4][p4] |
 | R29 | [phase 5][p5] |
+| R30 to R38 | this record, below |
 
 The `Phase` column of a row can also name a later phase. R7 names phases 2
 and 3, and R19 names phases 1 and 3.
+
+This record owns R30 to R38. They cover the reserved signal namespaces of
+[section 1.6](#16-reserved-signal-namespaces). In their `Phase` column,
+`fix` names the independent fix of that section.
+
+| # | Failure | Answer | Phase |
+|---|---|---|---|
+| R30 | A caller with the `mutate` scope posts a forged `tool_approval` `Edit` to the generic signal route. | Each generic ingress refuses a reserved name with `403`. Only the answer route of its kind delivers it, under the answer grant. | fix |
+| R31 | A forged keyed retry meets the keyed replay probe and reads `202`. | The reserved-name check runs before that probe (`crates/autumn-harvest-plugin/src/api/signal_query.rs:169`). | fix |
+| R32 | A new ingress, such as a second form, skips the check. | A route walk test lists each route that carries a signal name, answers a wait, or can start a run of a named workflow type. It fails on a route with no check. `cargo xtask audit signal-send-sites` lists each plugin call of an engine signal-send function. It fails on a call that no allow list classifies. | fix |
+| R33 | An MCP Tasks client answers a parked approval as an elicitation. | MCP Tasks never offers a wait in a reserved namespace. `tasks/update` refuses an answer to one. | fix |
+| R34 | A forged `tool_reconcile` `Landed` lifts a pending entry, or a forged `tool_undo` starts a compensation. | The fix reserves both names before phases 2 and 3 use them. R36 covers a forged post-terminal undo. | 2, 3 |
+| R35 | An app already sends a signal of its own under a reserved prefix. | The match includes the colon, so `tool_approvals` stays free. The changelog fragment of the fix names the change. Embedder calls through the engine keep working. | fix |
+| R36 | A `mutate` caller starts or attaches `agent_compensation:<root>` through a generic start route, with refs and a requester that it chooses. Or it sends the post-terminal request signal to that run. | `agent_compensation` is a reserved workflow type. Each generic start ingress refuses it with `403`. The request signal is under the reserved prefix `undo_request:`. Only the post-terminal route starts the type or sends that signal. | 3 |
+| R37 | A relay that authenticates with an API token needs an `admin` token. That token can also mint tokens and reach every route ([O33](#05-options-and-decisions)). | The fix documents the risk in the upgrade guide. A relay that needs a narrow grant uses the role layer, with a role that names only its kind. A `HarvestAuthorizer` can narrow by path. [Question 29](#7-open-questions) asks for a narrow token. | fix |
+| R38 | A forger claims the idempotency key of a legitimate answer first, with an ordinary signal. Dedupe ignores the signal name, so the real answer reads the `202` replay and never lands. The gated call then times out. | The answer routes store each key under the reserved key prefix `agent_answer:`, with the signal name inside. Each generic ingress refuses a key under that prefix with `400`, as it refuses `conn:`. | fix |
 
 ### 0.7 Six thinking hats
 
@@ -469,6 +610,289 @@ Unit state in `Tree`, the fan-out bound and the follow-up seed are in the
 
 The roles of a durable-peer Ask are in the [phase 1 record][p1].
 
+### 1.6 Reserved signal namespaces
+
+A person answers an agent wait with a signal. Under `Enforce`, an approval
+is the unit boundary of [section 1.5](#15-units-and-the-pivot-rule). A
+`tool_reconcile` answer lifts a pending entry, and a `tool_undo` request
+starts a compensation. So only a caller with the answer grant may send one
+over the management API. Today any caller that may send an ordinary signal
+can send one ([the shipped gap](#02-facts-found-before-the-plan-shared-by-several-phases)).
+
+**Scope.** The fix stops the forgery of an answer. It does not narrow the
+other powers of the `mutate` scope:
+
+- A `mutate` caller can still reset, fork or terminate an agent run
+  (`crates/autumn-harvest/src/audit.rs:697-704`). A reset or a `Live` fork
+  re-runs a write under new keys.
+- It can still send a `harvest.entity.op` control op to a durable agent on
+  the generic route.
+- These stay operator powers, as today. The [phase 2 record][p2] requires
+  that no control op clears a pending entry.
+
+**The namespaces.**
+
+| Prefix | Payload | Answer kind | Defined in |
+|---|---|---|---|
+| `tool_approval:` | `Approval` | approval | `crates/autumn-harvest-agent/src/approval.rs:47` |
+| `tool_authorization:` | `AuthorizationAnswer` | authorization | `crates/autumn-harvest-agent/src/authorization.rs:43` |
+| `tool_reconcile:` | `ReconcileAnswer` | reconcile | the [phase 2 record][p2] |
+| `tool_undo:` | the undo request | undo | the [phase 3 record][p3] |
+| `undo_authorization:` | `AuthorizationAnswer` | authorization | the [phase 3 record][p3] |
+| `undo_request:` | the post-terminal undo request | none | the [phase 3 record][p3] |
+
+- The fix reserves all six prefixes at once. A reservation before use costs
+  nothing, and no app can adopt the name in the meantime.
+- No answer route accepts `undo_request:`. Only the post-terminal route of
+  the [phase 3 record][p3] sends it, through an engine call.
+- The match is case-sensitive and includes the colon. A name such as
+  `tool_approvals` is not reserved.
+- The check does not trim the name or fold its case. A name that differs
+  in case or by a lookalike character is not reserved. No agent wait
+  matches it, because the engine compares signal names byte for byte.
+- The `conn:` key prefix is a precedent for a reserved name, not a model of
+  the match. It trims the key before it matches
+  (`crates/autumn-harvest/src/start_idempotency.rs:133`).
+- The check runs on the decoded name that the axum `Path`, `Form` or `Json`
+  extractor yields. It never runs on the raw URI, in a middleware or in an
+  authorizer. So a percent-encoded name such as `tool_approval%3A0%3A0%3Ac1`
+  is refused too. The CLI percent-encodes each path segment
+  (`crates/autumn-harvest-cli/src/paths.rs:154`).
+- One constant, `autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES`, holds the
+  list beside the name builders. The plugin already depends on the agent
+  crate (`crates/autumn-harvest-plugin/Cargo.toml:108`).
+
+**The reserved workflow type.** Phase 3 adds `agent_compensation`, which
+compensates a terminal run. Its input names refs and a requester. So a
+generic start of it would forge an undo.
+
+- A second constant, `autumn_harvest_agent::RESERVED_WORKFLOW_TYPES`, holds
+  the reserved types. Phase 3 adds `agent_compensation` to it.
+- Each generic ingress that can start a run of a named type refuses a
+  reserved type with `403` and the error code `reserved_workflow_type`.
+- On Postgres that is start, signal-with-start, update-with-start,
+  `batch_start`, a schedule create or update, rerun and fork. On SQLite it is
+  start and signal-with-start.
+- `agent_compensation` has no `#[workflow(mcp)]`, so no MCP tool starts it.
+- A reset stays open. It keeps the workflow id and replays the recorded
+  input, which the post-terminal route stamped.
+- Only the post-terminal route starts the type, through an engine call.
+
+**Reserved idempotency keys.** Signal dedupe ignores the signal name
+([the facts](#02-facts-found-before-the-plan-shared-by-several-phases)). So
+a forger could claim the key of a legitimate answer first (R38).
+
+- The answer routes store each caller key as
+  `agent_answer:{len}:{signal_name}:{key}`. `len` is the byte length of the
+  signal name. Two answers with one caller key then never collide.
+- Each generic ingress that takes a key refuses a key under `agent_answer:`
+  with `400`, on both backends. It refuses `conn:` the same way
+  (`api/signal_query.rs:66-72`).
+
+**Where the plugin enforces it.** Each generic ingress refuses a reserved
+name. It checks before any delivery, dedupe probe, business id resolution
+or start:
+
+| Ingress | Check point |
+|---|---|
+| `signal_workflow` | It splits in two. The public handler runs the check first, before the keyed replay probe (`api/signal_query.rs:169`). An inner `deliver_signal` holds the delivery path. The Postgres MCP tool and the Postgres MCP Tasks answer call the public handler. |
+| `signal_workflow_by_id` | First, before the business id resolves (`api/by_id.rs:329-343`). A forge against an unknown id then gets `403`, not `404`. |
+| `signal_with_start_workflow` | Before the replay probe and before any start. It covers the webhook receiver. |
+| `signal_workflow_ui` | Before `send_signal_with_codecs` (`ui/workflow_actions.rs:329`). The form shows the refusal and names the answer route. |
+| `submit_batch_operation` | At submit. A reserved name targets one call of one run, so a batch never needs it. |
+| SQLite `signal` and `signal_with_start` | Before the backend call. The SQLite MCP tool calls `signal`. |
+| SQLite `signal_by_id` | First, before the business id resolves. |
+| MCP Tasks | A wait in a reserved namespace is never an elicitation. The task shows it as text. `tasks/update` refuses an answer to it, on both backends. |
+
+The paths above are relative to `crates/autumn-harvest-plugin/src/`.
+
+- A connector or webhook binding that names a reserved prefix fails the
+  plugin build. The name is embedder config, so the build is the first
+  point that can see it.
+- The refusal is `403` with the error code `reserved_signal_namespace`. The
+  message names the answer route of the kind.
+- The refusal writes one audit row under the operation and source of its
+  own ingress. A signal route writes `OP_WORKFLOW_SIGNAL`. Signal-with-start
+  writes `OP_WORKFLOW_SIGNAL_WITH_START`. A batch writes `OP_BATCH_SUBMIT`.
+- The Vantage form writes the source `SOURCE_UI`. Each row has
+  `STATUS_FAILED`, the `error_summary` `reserved_signal_namespace` and the
+  actor. So an operator can find each forge attempt.
+
+**The call sites of the engine send functions.** The Vantage form and the
+SQLite MCP Tasks answer already skip `signal_workflow`. So a route walk
+alone cannot see a new ingress.
+
+- `cargo xtask audit signal-send-sites` lists each plugin call of an engine
+  signal-send function. These are `send_signal_with_codecs`,
+  `signal_routed`, `signal_by_workflow_id`, `signal_with_start_reply` and
+  their variants.
+- Each call must sit in an allow list, marked `reserved-checked` or
+  `embedder-api`. The `embedder-api` mark fits `sqlite::agent::decide`.
+- Today the list starts with `ui/workflow_actions.rs:329`,
+  `mcp_tasks.rs:2030`, `sqlite/api.rs:1339`, `sqlite/triggers.rs:57`,
+  `sqlite/agent.rs:45`, `:136` and `:215`, and `sqlite/driver.rs:1093` and
+  `:1113`.
+- A new call site fails the `lint` job until someone classifies it.
+
+**The answer routes.** One route pair serves each answer kind. So a custom
+role can name only the kind that it relays ([O31](#05-options-and-decisions)).
+
+| Kind | Prefixes it accepts | Payload | Ships in |
+|---|---|---|---|
+| `approval` | `tool_approval:` | `Approval` | fix |
+| `authorization` | `tool_authorization:`, `undo_authorization:` | `AuthorizationAnswer` | fix |
+| `reconcile` | `tool_reconcile:` | `ReconcileAnswer` | phase 2 |
+| `undo` | `tool_undo:` | the undo request | phase 3 |
+
+- Each kind has two routes:
+  `POST /workflows/{id}/agent-answers/{kind}/{signal_name}` and
+  `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/{kind}/{signal_name}`.
+- `{kind}` is a literal segment, not a path parameter. So each kind is its
+  own route template, and a role names it
+  (`crates/autumn-harvest-plugin/src/roles.rs:241-249`).
+- The by-id form serves a durable agent, whose execution id changes at
+  continue-as-new.
+- A connect relay then holds the `authorization` routes only. It cannot
+  send an approval `Edit`, a reconcile `ClearAll` or an undo.
+- Each route joins `CLASSIFIED_ROUTES` as `Mutating` and joins
+  `ADMIN_SCOPE_ROUTES`. Each takes `require_admin` as a route layer.
+- The doc of `ADMIN_SCOPE_ROUTES` names token management as its only reason
+  (`crates/autumn-harvest/src/audit.rs:1003-1012`). The fix adds the answer
+  grant as a second reason.
+- The answer grant is the `admin` scope, or a custom role that names the
+  route of the kind. The `harvest-operator` role does not reach it.
+- A deployment adds one role per relay, such as `agent-approver` for the
+  `approval` routes and `agent-connect-relay` for the `authorization`
+  routes.
+- Here "role" means a management API role. It is not a step role of
+  [section 1.5](#15-units-and-the-pivot-rule).
+- An API token has no role, only a scope
+  (`crates/autumn-harvest-plugin/src/api_token.rs:97-108`). So a relay
+  that authenticates with a token needs an `admin` token, which can also
+  mint tokens ([O33](#05-options-and-decisions), R37).
+- A relay that needs a narrow grant authenticates through the role layer
+  instead, for example with a session. The upgrade guide states this.
+- Under a declared auth boundary with no role layer, the embedder admits
+  the caller. A `HarvestAuthorizer` sees the route class, the method and the
+  path, so the embedder can narrow the grant
+  (`crates/autumn-harvest-plugin/src/authz.rs:130-158`).
+- A route takes a name under a prefix of its own kind only. Any other name
+  gets `400`, also a reserved name of another kind.
+- It decodes the payload as the type of its kind. An undecodable payload
+  gets `400`, and no signal goes in.
+- The `reconcile` route writes `answered_by` from the audit actor into the
+  payload. The `undo` route writes `requested_by`. Each overwrites a value
+  that the caller sent.
+- It stores the caller key under `agent_answer:`, as stated above.
+- It calls the inner `deliver_signal` of `signal_workflow`, never the public
+  handler. So the public handler has no bypass flag. `deliver_signal` holds
+  live-attempt routing, the idempotency key and the payload cap.
+- The by-id form resolves the business id, then calls `deliver_signal`.
+- It writes one audit row per request under a new operation,
+  `workflow.agent_answer`, with the actor and the signal name.
+- `workflow.agent_answer` joins `AUDITED_OPERATIONS`
+  (`crates/autumn-harvest/src/audit.rs:1021`). Each answer route joins
+  `ALL_MUTATION_ROUTES` with it (`audit.rs:1306`). The guard
+  `audit_coverage_all_mutation_routes_declared` then covers each route.
+
+**The SQLite answer routes.** The SQLite API has its own router
+(`crates/autumn-harvest-plugin/src/sqlite/api.rs:197-266`). Without these
+routes, a SQLite app could answer a wait only from in-process Rust.
+
+- The same answer routes join the SQLite `routes()`. Each takes
+  `crate::api::require_harvest_admin` as a route layer, as the SQLite admin
+  reads do (`sqlite/api.rs:282-313`).
+- They decode the prefix, stamp the actor, store the key and audit, as on
+  Postgres.
+- The id form delivers through `signal_routed`
+  (`crates/autumn-harvest-plugin/src/sqlite/handle.rs:433`). The by-id form
+  delivers through `signal_by_workflow_id` (`sqlite/handle.rs:458`).
+
+**Clients of the answer routes.**
+
+- The CLI gets `harvest agents answer <exec> <kind> <signal_name>`, with
+  `--payload-json`, `--payload-file` and `--idempotency-key`. A `--by-id
+  <workflow_name> <workflow_id>` form posts to the by-id route.
+- `harvest workflow signal` keeps the generic route. For a reserved name it
+  prints the `403` and names `harvest agents answer`.
+- Vantage gets an answer form on the workflow detail page. It posts to
+  `POST /ui/workflows/{id}/agent-answers/{kind}`, under the
+  `require_harvest_admin` route layer, as the terminate form is
+  (`ui/router.rs:80-83`). So only an admin session answers there.
+- A custom role that names only the API answer routes uses the API or the
+  CLI, not Vantage.
+- MCP Tasks offers no answer to a reserved wait. An MCP Tasks client that
+  answered an approval as an elicitation moves to the answer route.
+
+**What stays open.**
+
+- Engine calls (`signal::send_signal*`) and workflow calls
+  (`ctx.signal_external_workflow*`) stay open. They are embedder code, so
+  the embedder owns their trust ([O30](#05-options-and-decisions)).
+- A parent or peer workflow may still send any name. No in-tree agent sends
+  a reserved name. No agent tool sends a signal under a name that the model
+  chooses.
+- `harvest.entity.op` stays on the generic route. It is the op channel of a
+  durable agent (`crates/autumn-harvest-cli/src/agents.rs:402`). The
+  receiver narrows a peer mandate by its own local mandate
+  (`crates/autumn-harvest-agent/src/agent/mod.rs:2324`).
+- `refine_approval:` stays on the generic route for now. Open question 28
+  asks whether to reserve it.
+
+**Phase.** The fix of the shipped gap does not depend on this design. It
+gets its own issue, and it should land before phase 1.
+
+- It ships both constants, the refusal at each generic ingress, the build
+  check of bindings and the `agent_answer:` key prefix.
+- It ships the `approval` and `authorization` answer routes on both
+  backends, the CLI command, the Vantage answer form and the call-site
+  audit.
+- It changes behaviour. A client that answers an approval or an
+  authorization on a generic ingress gets `403`. It moves to the answer
+  route of its kind.
+- The affected clients are `harvest workflow signal`, the Vantage signal
+  form, an MCP Tasks client and the MCP tool `signal_{wf}`. So is an app
+  relay that posts to the generic route.
+- The changelog fragment and the upgrade guide say so. The fix also
+  updates the pages that name the wait names: `docs/agent-adapter.md`
+  section 5, `docs/agent-mesh.md` section 8 and ADR 0022.
+- Phase 1 does not depend on it. `Shadow` changes no decision.
+- Phase 2 depends on it, because phase 2 first allows `Enforce`. The
+  phase 2 gate includes the tests below. If the fix has not landed, phase 2
+  ships it.
+- Phase 2 adds the `reconcile` answer routes. Phase 3 adds the `undo`
+  answer routes, the post-terminal route and `agent_compensation` in
+  `RESERVED_WORKFLOW_TYPES`.
+
+**Tests.**
+
+| File | Case | Phase |
+|---|---|---|
+| `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs` (new) | For each reserved prefix, `POST /workflows/{id}/signal/{signal_name}` gets `403` `reserved_signal_namespace`. This holds for a `mutate` token, an `admin` token and an admin session. No signal row lands, and one failed audit row names the actor. | fix |
+| same | The same cases on `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}`. | fix |
+| same | A reserved forge on the by-id signal route with an unknown business id gets `403`, not `404`. | fix |
+| same | A percent-encoded reserved name, such as `tool_approval%3A0%3A0%3Ac1`, on the generic signal route gets `403`. | fix |
+| same | A keyed delivery through the answer route, then a keyed forge with the same key on each generic route: `403`, never the `202` replay. | fix |
+| same | An ordinary signal with a key under `agent_answer:` gets `400`. An answer with the key that the forger tried first then lands. | fix |
+| same | `signal-with-start` with a reserved `signal_name` gets `403`, against a live run and against a new id. No run starts. One failed audit row has `OP_WORKFLOW_SIGNAL_WITH_START`. | fix |
+| same | `POST /batch-operations` with a `Signal` action and a reserved name gets `403` at submit. | fix |
+| same | The MCP tool `signal_{wf}` with a reserved name gets `403`. | fix |
+| same | MCP Tasks shows a parked approval as text, not as an elicitation. `tasks/update` with an answer to it is refused, and the call stays parked. | fix |
+| same | The `approval` route refuses an unreserved name with `400`, a `tool_authorization:` name with `400` and an undecodable `Approval` with `400`. A valid `Approve` releases the parked call. | fix |
+| same | The `approval` route refuses a `mutate` token with `403` and admits an `admin` token. One `workflow.agent_answer` audit row names the actor and the signal name. | fix |
+| same | A route walk covers `CLASSIFIED_ROUTES`, the MCP routes, the Vantage routes and the SQLite routes. Each route that carries a signal name or answers a wait refuses a reserved name. Each route that can start a run of a named type refuses a reserved type. | fix |
+| `crates/autumn-harvest/tests/integration/audit_tests.rs` | `audit_coverage_all_mutation_routes_declared` covers each answer route under `workflow.agent_answer`. | fix |
+| `crates/autumn-harvest-plugin/tests/ui_integration.rs` | The Vantage signal form with a reserved name shows the refusal and sends nothing. The audit row has `SOURCE_UI`. The answer form answers an approval for an admin session. | fix |
+| `crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` | The SQLite signal, by-id signal, signal-with-start, MCP tool and MCP Tasks answer each refuse a reserved name. | fix |
+| same | The SQLite `approval` route answers an approval and refuses an unreserved name with `400`. The by-id form reaches a durable agent. | fix |
+| `crates/autumn-harvest-plugin/tests/custom_roles.rs` | A role that names only the `approval` routes answers an approval and gets `403` on the `authorization` routes. `harvest-operator` gets `403` on each answer route. A role that names the generic signal route still gets `403` for a reserved name. | fix |
+| `crates/autumn-harvest-plugin/tests/connector_integration.rs` | A connector binding and a webhook binding that name a reserved prefix each fail the plugin build. | fix |
+| `crates/autumn-harvest-cli` tests | `harvest agents answer` posts to the answer route of its kind, with the name percent-encoded. | fix |
+| `xtask` tests | `audit signal-send-sites` fails on an unclassified call of `send_signal_with_codecs` in a fixture. | fix |
+| `crates/autumn-harvest-agent/src/approval.rs` unit tests | `approval_signal` and `authorization_signal` each return a name under a prefix of `RESERVED_SIGNAL_PREFIXES`. Phases 2 and 3 add their name builders to this test. | fix |
+
+The phase 2 and phase 3 records add the rows that use the answers.
+
 ---
 
 ## 2. Replay and upgrade
@@ -569,6 +993,7 @@ codec rotation, stay the only ones. No exception joins the list in
 | Agent overlays and refine policy | A waiver key joins the refused list beside `POLICY_KEYS`. No overlay or policy row changes. |
 | Erasure | Tokens and inline before-images sit in erased payload fields. The compensation run holds refs and codes only. A remote before-image expires, and a fixed hook discards it. The export holds keyed digests whose key erasure destroys. |
 | Search attributes | `agent_unknown_outcome` and `agent_compensation_of`. |
+| Management API routes | The fix of [section 1.6](#16-reserved-signal-namespaces) adds a pair of answer routes per kind to `CLASSIFIED_ROUTES` and `ADMIN_SCOPE_ROUTES`, and one audit operation. Phases 2 and 3 add their kinds, and phase 3 adds the post-terminal route. Each generic signal ingress refuses a reserved name. Each generic start ingress refuses a reserved workflow type. |
 | Recorded bytes | A run with no opt-in and no fault records the same bytes. |
 
 ---
@@ -609,6 +1034,11 @@ issue copies the split list.
 - No new `WorkflowEvent` variant and no new writer of `harvest_events`
   land. No Postgres migration lands in phases 0 to 4. The sanctioned
   writer list in `CLAUDE.md` does not change.
+- No generic signal ingress of the management API delivers a name under a
+  reserved prefix of [section 1.6](#16-reserved-signal-namespaces), for any
+  caller, on either backend. Of the management API routes, only the answer
+  route of its kind delivers one, under the answer grant. This holds before
+  phase 2 allows `Enforce`.
 
 Tests: each phase record holds its test rows. A phase 1 row that names
 `Enforce` lands in phase 2, when the ceiling first allows `Enforce`
@@ -623,7 +1053,8 @@ Tests: each phase record holds its test rows. A phase 1 row that names
 Each phase lands behind its gate. A phase also passes these audits:
 `cargo xtask audit comment-hygiene --base origin/trunk-dev`,
 `audit ledger-profiles`, `audit diesel-table-width`, `audit root-files` and
-`audit corpus-link-check`.
+`audit corpus-link-check`. Once the reserved-namespace fix lands, a phase
+also passes `audit signal-send-sites`.
 
 ### 6.2 Phase index
 
@@ -633,13 +1064,18 @@ Each record holds the full Ships, Gate and Risk bullets of its phase.
 |---|---|---|---|---|---|
 | 0 | [Agree the types][p0] | The types, the built-in declarations and the pure kernel | V1 to V6, the wire and kernel unit tests, the declaration table test and `reversibility_docs.rs` | ADR 0023, these records, a changelog fragment, the phase 0 Tool API rows, the startup lint | not started |
 | 1 | [Shadow first][p1] | Classes, the table layer, the mode, units, waivers, `attended`, the fan-out bound and the speculative rule | V7 to V10 and the `Shadow` test rows of phase 1 | `ModelTurn.classes`, the activity re-check, the patch and vocab, unit state, the shadow counters and a guide section; `Shadow` only | not started |
-| 2 | [The unknown outcome][p2] | The four paths, `earlier_starts`, the reconcile and the pending gate | V11 to V16, the phase 2 test rows, the phase 1 rows that name `Enforce`, and the conformance scenario | `ErrorKind::Refused`, `OutcomeKind`, P1 to P4, the SQLite column, `agent_tool_reconcile`; allows `Enforce` | not started |
+| 2 | [The unknown outcome][p2] | The four paths, `earlier_starts`, the reconcile and the pending gate | V11 to V16, the phase 2 test rows, the phase 1 rows that name `Enforce`, the conformance scenario and the tests of [section 1.6](#16-reserved-signal-namespaces) | `ErrorKind::Refused`, `OutcomeKind`, P1 to P4, the SQLite column, `agent_tool_reconcile`; allows `Enforce` | not started |
 | 3 | [Compensation][p3] | Keys, capture, fences, tokens and undo | V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase 3 test rows | `agent_tool_capture`, `agent_tool_effect`, the registry, `tool_undo`, `agent_compensation`; lifts the class clamp | not started |
 | 4 | [MCP][p4] | The import adapter, the manifest and the export hints | The phase 4 test rows | The adapter, the manifest and the `reversibility` argument of `#[workflow(mcp)]` | not started |
 | 5 | [Write ledger export][p5] | The opt-in export, Postgres only | The phase 5 test row | The export, its own Postgres migration and its Ledger profiles | not started |
 
 `Enforce` stays opt-in per task or profile. An operator turns it on only from
 shadow data.
+
+**The reserved-namespace fix.** It is not a phase of this design. It closes
+a gap in code that ships today, so it gets its own issue and should land
+before phase 1. Phase 2 depends on it, and ships it if it has not landed.
+[Section 1.6](#16-reserved-signal-namespaces) holds its scope and tests.
 
 ---
 
@@ -655,6 +1091,8 @@ their numbers and live in the phase records:
 - 26: the [phase 5 record][p5];
 - 27: the [phase 4 record][p4].
 
+This record keeps questions 8, 16, 25, 28 and 29.
+
 **8.** A catch-all in workflow code relies on the contained-panic path, which
 ends after `workflow_panic_max_attempts`. Does the engine need a call that
 re-queues a workflow task for a newer worker with no strike?
@@ -663,6 +1101,23 @@ re-queues a workflow task for a newer worker with no strike?
 data.
 
 **25.** A hold window that races a durable timer against a cancel signal.
+
+**28.** Should `refine_approval:` join the reserved namespaces? It has the
+same exposure. A forged `Edit` puts a new overlay version within the
+ceilings, then activates it
+(`crates/autumn-harvest-agent/src/refine/gate.rs:95-101`). The overlay
+routes have no put (`crates/autumn-harvest-plugin/src/agent_profile_api.rs:45-48`).
+So a forged `Edit` does more than the `mutate` scope can do on those
+routes. But `harvest agents profile approve` posts to the generic route
+(`crates/autumn-harvest-cli/src/agent_profile.rs:232`, `:862`). A
+reservation needs a CLI change and a choice of grant for refine decisions.
+
+**29.** Should an API token carry a narrow answer grant? Today a token has
+the scope `Read`, `Mutate` or `Admin` only
+(`crates/autumn-harvest-plugin/src/api_token.rs:97-108`). So a token relay
+needs an `admin` token (R37). A token that carries a role, or a list of
+routes, would let a chat approval bot hold the `approval` routes only. O32
+rejects a new rung on the scope ladder.
 
 ### Questions that the split raises
 

@@ -77,6 +77,13 @@ the speculative rule under `Enforce` and records it under `Shadow`.
 | O23 | Pivot from the bound only, or from the outcome only. | Rejected. A hybrid gates on the bound and moves on the outcome. |
 | O24 | `unit_boundary` as a tool or a signal. | Rejected. A person's approval of a pivot-rule Ask is the boundary. |
 
+O24 trusts that only a person with the answer grant sends an approval.
+Today any caller that may send an ordinary signal can send one. The
+[hub section 1.6](DESIGN-2972.md#16-reserved-signal-namespaces) closes
+that gap with its own fix. This phase does not depend on the fix, because
+`Shadow` changes no decision. Phase 2 depends on it, because it first
+allows `Enforce`.
+
 ## 4. Reverse brainstorm
 
 | # | Failure | Answer | Phase |
