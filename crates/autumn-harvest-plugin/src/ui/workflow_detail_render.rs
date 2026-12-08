@@ -432,6 +432,41 @@ pub(super) fn render_workflow_detail_live(
                         button type="submit" style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer;align-self:flex-start" { "Send" }
                     }
                 }
+                // Issue #2972: an agent wait takes its answer here, never on
+                // the signal form. Only an admin sees the form, as the route
+                // takes the admin gate. Each button posts to the route of its kind.
+                @if logs.admin {
+                    details style="display:inline-block" open[action_echo.answer_error.is_some()] {
+                        summary style="cursor:pointer;color:#93c5fd;font-size:12px;display:inline-block;padding:6px 12px;border:1px solid #2563eb;border-radius:6px" { "Answer agent wait" }
+                        form method="post" action={ (exec_id_str) "/agent-answers/approval" } style="margin-top:8px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:280px" {
+                            label style="font-size:12px;color:#94a3b8" {
+                                "Wait signal name"
+                                input type="text" name="signal_name" required placeholder="e.g. tool_approval:0:0:c1"
+                                    value=(action_echo.answer_signal_name.as_deref().unwrap_or(""))
+                                    style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-size:12px";
+                            }
+                            label style="font-size:12px;color:#94a3b8" {
+                                "Answer (JSON)"
+                                textarea name="payload" required placeholder="{\"verdict\":\"approve\"}" rows="3" style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-family:ui-monospace,monospace;font-size:12px" {
+                                    (action_echo.answer_payload.as_deref().unwrap_or(""))
+                                }
+                            }
+                            label style="font-size:12px;color:#94a3b8" {
+                                "Idempotency key (optional)"
+                                input type="text" name="idempotency_key"
+                                    value=(action_echo.answer_key.as_deref().unwrap_or(""))
+                                    style="display:block;width:100%;margin-top:4px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:4px;padding:6px 8px;font-size:12px";
+                            }
+                            @if let Some(error) = action_echo.answer_error.as_deref() {
+                                span.field-error role="alert" { (error) }
+                            }
+                            div style="display:flex;gap:8px" {
+                                button type="submit" style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer" { "Answer approval" }
+                                button type="submit" formaction={ (exec_id_str) "/agent-answers/authorization" } style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer" { "Answer authorization" }
+                            }
+                        }
+                    }
+                }
                 details style="display:inline-block" open[action_echo.reset_error.is_some()] {
                     summary style="cursor:pointer;color:#93c5fd;font-size:12px;display:inline-block;padding:6px 12px;border:1px solid #2563eb;border-radius:6px" { "Reset to event N" }
                     form method="post" action={ (exec_id_str) "/reset" } style="margin-top:8px;background:#1e293b;border:1px solid #334155;border-radius:6px;padding:12px;display:flex;flex-direction:column;gap:8px;min-width:280px" {
@@ -789,7 +824,7 @@ pub(super) fn render_workflow_detail_live(
 
     // See `layout`'s own doc comment for why this is a real `<base>`
     // element and not just a string prefix (issue #1687 review).
-    let html_base = rendered_at_action_url.then_some("..");
+    let html_base = rendered_at_action_url.then(|| action_echo.action_base.unwrap_or(".."));
     // A run that ended has no more events. A page from a rejected action
     // holds typed values that a swap must not remove. `last_event_id` is
     // `None` for a page that is not live.

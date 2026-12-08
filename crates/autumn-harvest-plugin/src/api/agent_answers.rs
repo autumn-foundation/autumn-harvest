@@ -98,9 +98,35 @@ struct AnswerRequest {
     kind: AnswerKind,
     target: AnswerTarget,
     signal_name: String,
-    query: SignalQuery,
-    headers: axum::http::HeaderMap,
-    payload: Value,
+    /// The caller key, or the error of an invalid key.
+    caller_key: Result<Option<String>, AutumnError>,
+    /// The payload, or the parse error of a payload that is not JSON.
+    payload: Result<Value, String>,
+}
+
+/// The audit identity of one answer request.
+pub struct AnswerCaller {
+    /// The actor of the request.
+    pub actor: String,
+    /// The audit source, such as `api`, `cli` or `ui`.
+    pub source: String,
+    /// The correlation id of the request, if any.
+    pub request_id: Option<String>,
+}
+
+/// One answer to a run by its execution id, from a surface outside the
+/// management API, such as the Vantage answer form.
+pub struct ExecutionAnswer {
+    /// The answer kind of the route.
+    pub kind: AnswerKind,
+    /// The execution id as the caller sent it.
+    pub execution_id: String,
+    /// The decoded signal name.
+    pub signal_name: String,
+    /// The caller key, before the route stores it under `agent_answer:`.
+    pub caller_key: Option<String>,
+    /// The payload, or the parse error of a payload that is not JSON.
+    pub payload: Result<Value, String>,
 }
 
 /// `POST /workflows/{id}/agent-answers/approval/{signal_name}`.
@@ -113,15 +139,16 @@ pub(super) async fn answer_approval(
     headers: axum::http::HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
-    let request = AnswerRequest {
-        kind: AnswerKind::Approval,
-        target: AnswerTarget::Execution(id),
+    let target = AnswerTarget::Execution(id);
+    let request = api_request(
+        AnswerKind::Approval,
+        target,
         signal_name,
         query,
-        headers,
+        &headers,
         payload,
-    };
-    answer(&api_state, request).await
+    );
+    answer_route_request(&api_state, request, &headers).await
 }
 
 /// `POST /workflows/{id}/agent-answers/authorization/{signal_name}`.
@@ -135,15 +162,16 @@ pub(super) async fn answer_authorization(
     headers: axum::http::HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
-    let request = AnswerRequest {
-        kind: AnswerKind::Authorization,
-        target: AnswerTarget::Execution(id),
+    let target = AnswerTarget::Execution(id);
+    let request = api_request(
+        AnswerKind::Authorization,
+        target,
         signal_name,
         query,
-        headers,
+        &headers,
         payload,
-    };
-    answer(&api_state, request).await
+    );
+    answer_route_request(&api_state, request, &headers).await
 }
 
 /// `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}`.
@@ -157,18 +185,19 @@ pub(super) async fn answer_approval_by_id(
     headers: axum::http::HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
-    let request = AnswerRequest {
-        kind: AnswerKind::Approval,
-        target: AnswerTarget::BusinessId {
-            workflow_name,
-            workflow_id,
-        },
+    let target = AnswerTarget::BusinessId {
+        workflow_name,
+        workflow_id,
+    };
+    let request = api_request(
+        AnswerKind::Approval,
+        target,
         signal_name,
         query,
-        headers,
+        &headers,
         payload,
-    };
-    answer(&api_state, request).await
+    );
+    answer_route_request(&api_state, request, &headers).await
 }
 
 /// `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}`.
@@ -181,18 +210,19 @@ pub(super) async fn answer_authorization_by_id(
     headers: axum::http::HeaderMap,
     Json(payload): Json<Value>,
 ) -> Response {
-    let request = AnswerRequest {
-        kind: AnswerKind::Authorization,
-        target: AnswerTarget::BusinessId {
-            workflow_name,
-            workflow_id,
-        },
+    let target = AnswerTarget::BusinessId {
+        workflow_name,
+        workflow_id,
+    };
+    let request = api_request(
+        AnswerKind::Authorization,
+        target,
         signal_name,
         query,
-        headers,
+        &headers,
         payload,
-    };
-    answer(&api_state, request).await
+    );
+    answer_route_request(&api_state, request, &headers).await
 }
 
 /// The route of an audit row: the template, with the decoded signal name.
@@ -311,25 +341,98 @@ async fn resolve_target(
     }
 }
 
+/// The request of an answer route: the key and the payload as the
+/// extractors gave them.
+fn api_request(
+    kind: AnswerKind,
+    target: AnswerTarget,
+    signal_name: String,
+    query: SignalQuery,
+    headers: &axum::http::HeaderMap,
+    payload: Value,
+) -> AnswerRequest {
+    AnswerRequest {
+        kind,
+        target,
+        signal_name,
+        caller_key: signal_request_key(headers, query.idempotency_key),
+        payload: Ok(payload),
+    }
+}
+
+/// Answer one request of an answer route, with the audit identity of its
+/// headers.
+async fn answer_route_request(
+    api_state: &HarvestApiState,
+    request: AnswerRequest,
+    headers: &axum::http::HeaderMap,
+) -> Response {
+    let (actor, source, request_id) = audit_context(headers, api_state);
+    let caller = AnswerCaller {
+        actor,
+        source,
+        request_id,
+    };
+    answer(api_state, request, &caller, headers).await
+}
+
+/// Answer a run by its execution id, from a surface outside the API.
+///
+/// It runs the checks, the key transform, the delivery and the audit row
+/// of the answer routes. The audit row has the source of `caller`. The
+/// caller reads the outcome from the status and the JSON body. An empty
+/// caller key counts as no key, as on the query parameter of the routes.
+pub async fn answer_execution(
+    api_state: &HarvestApiState,
+    answer_request: ExecutionAnswer,
+    caller: &AnswerCaller,
+) -> Response {
+    let ExecutionAnswer {
+        kind,
+        execution_id,
+        signal_name,
+        caller_key,
+        payload,
+    } = answer_request;
+    let request = AnswerRequest {
+        kind,
+        target: AnswerTarget::Execution(execution_id),
+        signal_name,
+        caller_key: Ok(caller_key.filter(|key| !key.is_empty())),
+        payload,
+    };
+    // Only a by-id target reads the headers, so an empty map is enough.
+    answer(api_state, request, caller, &axum::http::HeaderMap::new()).await
+}
+
 /// Check, decode and deliver one answer.
 ///
 /// Each request writes one audit row under `workflow.agent_answer`. A
 /// refusal here writes it through [`audit_refusal`]. A delivery writes it
-/// through `deliver_signal`.
-async fn answer(api_state: &HarvestApiState, request: AnswerRequest) -> Response {
+/// through `deliver_signal`. Only the audit row of a failed business id
+/// resolution reads the headers.
+async fn answer(
+    api_state: &HarvestApiState,
+    request: AnswerRequest,
+    caller: &AnswerCaller,
+    headers: &axum::http::HeaderMap,
+) -> Response {
     let AnswerRequest {
         kind,
         target,
         signal_name,
-        query,
-        headers,
+        caller_key,
         payload,
     } = request;
-    let (actor, source, request_id) = audit_context(&headers, api_state);
+    let AnswerCaller {
+        actor,
+        source,
+        request_id,
+    } = caller;
     let template = answer_route(kind, target.form());
     let route = audited_route(template, &signal_name);
     let target_id = target.audit_id();
-    let (caller_key, key_error) = match signal_request_key(&headers, query.idempotency_key) {
+    let (caller_key, key_error) = match caller_key {
         Ok(key) => (key, None),
         Err(error) => (None, Some(error)),
     };
@@ -337,11 +440,11 @@ async fn answer(api_state: &HarvestApiState, request: AnswerRequest) -> Response
         request_id: request_id.as_deref(),
         idempotency_key: caller_key.as_deref(),
         ..RefusalAudit::workflow(
-            &actor,
+            actor,
             OP_WORKFLOW_AGENT_ANSWER,
             Some(&target_id),
             &route,
-            &source,
+            source,
         )
     };
 
@@ -354,7 +457,11 @@ async fn answer(api_state: &HarvestApiState, request: AnswerRequest) -> Response
         audit_refusal(api_state, &refusal, INVALID_IDEMPOTENCY_KEY).await;
         return error.into_response();
     }
-    let payload = match decode_answer_payload(kind, payload) {
+    let decoded = match payload {
+        Ok(payload) => decode_answer_payload(kind, payload),
+        Err(message) => Err(Box::new(bad_answer(kind, UNDECODABLE_ANSWER, &message))),
+    };
+    let payload = match decoded {
         Ok(payload) => payload,
         Err(response) => {
             audit_refusal(api_state, &refusal, UNDECODABLE_ANSWER).await;
@@ -368,7 +475,7 @@ async fn answer(api_state: &HarvestApiState, request: AnswerRequest) -> Response
     let stored_key = caller_key
         .as_deref()
         .map(|key| agent_answer_idempotency_key(&signal_name, key));
-    let (id, resolved) = match resolve_target(api_state, &headers, target, &route).await {
+    let (id, resolved) = match resolve_target(api_state, headers, target, &route).await {
         Ok(resolved) => resolved,
         Err(error) => return error.into_response(),
     };
@@ -378,8 +485,8 @@ async fn answer(api_state: &HarvestApiState, request: AnswerRequest) -> Response
         payload,
         idempotency_key: stored_key.as_deref(),
         audit: DeliveryAudit {
-            actor: &actor,
-            source: &source,
+            actor,
+            source,
             request_id: request_id.as_deref(),
             operation: OP_WORKFLOW_AGENT_ANSWER,
             route: &route,

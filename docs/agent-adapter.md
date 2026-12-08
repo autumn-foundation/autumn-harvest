@@ -2049,6 +2049,18 @@ so a list of the agents due to wake reads only those agents.
 | `harvest agents profile approve <run>` | `POST /workflows/{run}/signal/refine_approval:{run}` |
 | `harvest agents profile reject <run> [--reason text]` | the same route, with `reject` |
 | `harvest agents profile edit <run> --file overlay.json` | the same route, with `edit` |
+| `harvest agents answer <exec> <kind> <signal_name> --payload-json <answer>` | `POST /workflows/{id}/agent-answers/{kind}/{signal_name}` |
+| `harvest agents answer --by-id <workflow_name> <workflow_id> <kind> <signal_name> --payload-file <path> [--idempotency-key <key>]` | `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/{kind}/{signal_name}` |
+
+**Answers (issue #2972).** `harvest agents answer` answers a wait under a
+reserved signal name. The kind `approval` takes an `Approval`, such as
+`{"verdict":"approve"}`. The kind `authorization` takes an
+`AuthorizationAnswer`, such as `{"outcome":"connected"}`. The route needs
+the `admin` scope, or a role that names it. The `--idempotency-key` value
+goes to the `?idempotency_key=` parameter. `harvest workflow signal` keeps
+the generic route. For a reserved name it prints the `403` and names
+`harvest agents answer`. On the workflow detail page of Vantage, an admin
+answers a wait with the "Answer agent wait" form.
 
 **Profile overlays (issue #2374).** The `profile` commands use the routes
 of the overlay store. Install the store with

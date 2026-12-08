@@ -2,6 +2,7 @@
 
 use super::common::url_encode;
 use super::forms::WorkflowActionEcho;
+use super::forms::WorkflowAnswerForm;
 use super::forms::WorkflowCancelForm;
 use super::forms::WorkflowPauseForm;
 use super::forms::WorkflowResetForm;
@@ -12,6 +13,7 @@ use super::workflow_detail::render_workflow_detail_page;
 use crate::api::HarvestApiState;
 use crate::api::db_conn_for_execution;
 use crate::api::parse_execution_id;
+use crate::api::{AnswerCaller, ExecutionAnswer, answer_execution, audit_context};
 use crate::api::{AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, ReservedSignal};
 use autumn_harvest::audit::OP_WORKFLOW_CANCEL;
 use autumn_harvest::audit::OP_WORKFLOW_PAUSE;
@@ -35,6 +37,7 @@ use autumn_harvest::signal::send_signal_with_codecs;
 use autumn_harvest::store::admit_update_event_with_codecs;
 use autumn_harvest::terminate_workflow_execution;
 use autumn_harvest::types::UpdateId;
+use autumn_harvest_agent::AnswerKind;
 use autumn_web::error::AutumnError;
 use autumn_web::extract::Path;
 use autumn_web::reexports::axum;
@@ -419,6 +422,124 @@ pub(super) async fn signal_workflow_ui(
         echo,
         true,
         "POST /workflows/{id}/signal",
+        &headers,
+        maybe_session,
+    )
+    .await?;
+    Ok(markup.into_response())
+}
+
+/// The route of the Vantage answer form, for the payload-decode audit of a
+/// re-rendered page.
+const ANSWER_UI_ROUTE: &str = "POST /ui/workflows/{id}/agent-answers/{kind}";
+
+/// The payload of the answer form, or the message of a payload that is not
+/// JSON. An empty payload is an error, because each answer type needs a field.
+fn answer_form_payload(raw: &str) -> Result<serde_json::Value, String> {
+    if raw.is_empty() {
+        return Err("the answer is empty: give it as a JSON object".to_owned());
+    }
+    serde_json::from_str(raw).map_err(|error| format!("the answer is not JSON: {error}"))
+}
+
+/// The message of a refused answer: the `error` text of the answer route,
+/// or the `detail` text of a problem body.
+fn answer_refusal_message(status: axum::http::StatusCode, body: &serde_json::Value) -> String {
+    ["error", "detail"]
+        .into_iter()
+        .find_map(|field| body.get(field).and_then(serde_json::Value::as_str))
+        .map_or_else(|| format!("the answer failed: {status}"), str::to_owned)
+}
+
+/// `POST /ui/workflows/{id}/agent-answers/{kind}`: the Vantage answer form
+/// of an agent wait (issue #2972).
+///
+/// The route takes the `require_harvest_admin` route layer, as the terminate
+/// form does. The handler sends the form through `answer_execution`, the
+/// shared path of the API answer routes. So the kind check, the payload
+/// decode, the key transform and the audit row are the same. The audit row
+/// has the source `ui`.
+///
+/// A delivery redirects with a flash. A refusal renders the page with the
+/// typed values, so the answer never goes into a URL.
+pub(super) async fn answer_workflow_ui(
+    Extension(api_state): Extension<HarvestApiState>,
+    headers: axum::http::HeaderMap,
+    Path((id, kind)): Path<(String, String)>,
+    maybe_session: Option<Extension<Session>>,
+    Form(form): Form<WorkflowAnswerForm>,
+) -> Result<axum::response::Response, AutumnError> {
+    let Some(kind) = AnswerKind::from_route_segment(&kind) else {
+        return Err(AutumnError::not_found_msg(format!(
+            "no agent answer kind '{kind}'"
+        )));
+    };
+    let raw_payload = form.payload.as_deref().unwrap_or("").trim().to_owned();
+    let caller_key = form
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .map(str::to_owned);
+    let (actor, _source, request_id) = audit_context(&headers, &api_state);
+    let caller = AnswerCaller {
+        actor,
+        source: SOURCE_UI.to_owned(),
+        request_id,
+    };
+    let request = ExecutionAnswer {
+        kind,
+        execution_id: id.clone(),
+        signal_name: form.signal_name.clone(),
+        caller_key: caller_key.clone(),
+        payload: answer_form_payload(&raw_payload),
+    };
+    let response = answer_execution(&api_state, request, &caller).await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .unwrap_or(serde_json::Value::Null);
+
+    if status.is_success() {
+        let delivered = body
+            .get("signal_delivered")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let message = if delivered {
+            format!("Answer '{}' delivered", form.signal_name)
+        } else {
+            format!(
+                "Answer '{}' was already delivered under this key",
+                form.signal_name
+            )
+        };
+        let redirect_url = format!("../../../workflows/{id}?flash={}", url_encode(&message));
+        return Ok(axum::response::Redirect::to(&redirect_url).into_response());
+    }
+
+    // A refusal renders this page directly, with status 200 as the signal
+    // form does. A redirect would put the answer in the URL.
+    let error = answer_refusal_message(status, &body);
+    let echo = WorkflowActionEcho {
+        answer_error: Some(error.clone()),
+        answer_signal_name: Some(form.signal_name.clone()),
+        answer_payload: Some(raw_payload),
+        answer_key: caller_key,
+        action_base: Some("../.."),
+        ..Default::default()
+    };
+    let markup = render_workflow_detail_page(
+        &api_state,
+        &id,
+        None,
+        None,
+        None,
+        Some(&error),
+        echo,
+        true,
+        ANSWER_UI_ROUTE,
         &headers,
         maybe_session,
     )

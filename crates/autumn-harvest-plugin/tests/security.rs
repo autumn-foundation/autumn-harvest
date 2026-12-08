@@ -2546,6 +2546,22 @@ async fn nemesis_opt_out_restores_vantage_mutations() {
     }
 }
 
+/// The Vantage answer form of an agent wait keeps its admin gate (issue
+/// #2972). The opt-out admits an anonymous post to the ungated forms, but
+/// never to the answer form.
+#[tokio::test]
+async fn nemesis_vantage_answer_form_needs_an_admin_under_the_opt_out() {
+    let api_state = HarvestApiState::new();
+    api_state.set_allow_unauthenticated_mutations(true);
+    let app = harvest_api_router(api_state.clone()).nest("/ui", harvest_ui_router(api_state));
+    for kind in ["approval", "authorization"] {
+        let uri =
+            format!("/ui/workflows/00000000-0000-0000-0000-000000000001/agent-answers/{kind}");
+        let res = app.clone().oneshot(post_json(&uri, "{}")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "POST {uri}");
+    }
+}
+
 /// An `OPTIONS` preflight is not a mutation, so the gate never answers it.
 #[tokio::test]
 async fn nemesis_options_preflight_is_not_refused_by_the_gate() {

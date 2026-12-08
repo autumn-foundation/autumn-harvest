@@ -10,7 +10,7 @@
 //! request builder here. The MCP, Vantage and SQLite parts of the walk live
 //! beside the tests of those surfaces. The MCP part is
 //! `each_mcp_tool_route_that_carries_a_signal_name_refuses_a_reserved_name`
-//! in `mcp_tools_integration.rs`.
+//! in `mcp_tools_integration.rs`. The Vantage part is `vantage_walk`.
 
 use super::*;
 

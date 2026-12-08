@@ -3,6 +3,7 @@
 use super::admin_requests::activity_mutation_should_gate;
 use super::admin_requests::queue_mutation_exit_code;
 use super::admin_requests::queue_mutation_should_gate;
+use super::agent_answer;
 use super::agent_profile;
 use super::agents;
 use super::args::BackupCommand;
@@ -46,6 +47,7 @@ use super::tables::version_usage_guard_exit_code;
 use super::tables::version_usage_should_guard;
 use super::token::run_token_bootstrap;
 use super::tui;
+use super::workflow_commands::WorkflowCommand;
 use super::workflow_tables::queue_coverage_exit_code;
 use super::workflow_tables::queue_coverage_is_strict;
 use super::workflow_tables::queue_coverage_should_gate;
@@ -339,6 +341,21 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
     let response = match execute(&cli).await {
         Ok(v) => v,
         Err(err) => {
+            // Issue #2972: a reserved name answers an agent wait, so the
+            // refusal names the answer command.
+            if let Commands::Workflow {
+                command:
+                    WorkflowCommand::Signal {
+                        execution_id,
+                        signal_name,
+                        ..
+                    },
+            } = &cli.command
+                && let Some(refusal) =
+                    agent_answer::reserved_signal_refusal(execution_id, signal_name, &err)
+            {
+                return Err(refusal);
+            }
             // Fail closed: a transport/API error on a reachability gate command must
             // exit 2 (deploy hazard) rather than exit 1 (generic error). Exit 1 is
             // labelled "transport/usage error" in the runbook and operators may

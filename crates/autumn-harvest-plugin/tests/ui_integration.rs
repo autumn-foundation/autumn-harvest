@@ -5709,6 +5709,285 @@ async fn detail_page_signal_action_refuses_a_reserved_name() {
     assert_eq!(others, 1, "the refusal must write no other audit row");
 }
 
+/// A UI app with no auth boundary. A request with the header
+/// `x-test-session` gets a session with that `role`, as host auth gives one.
+fn build_session_ui_app(database_url: &str) -> axum::Router {
+    use autumn_web::session::Session;
+    let pool = build_test_pool(database_url);
+    let api_state = HarvestApiState::new();
+    api_state.set_admin_auth_boundary(false);
+    api_state.install_storage_pool(HarvestDbPool::from(pool));
+    api_state.install(HarvestApiRuntime::new(
+        echo_registry(),
+        Arc::new(HashMap::new()),
+        Arc::new(Vec::new()),
+        None,
+        vec!["default".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        ShardRouter::single(),
+    ));
+    harvest_ui_router(api_state).layer(axum::middleware::from_fn(
+        |mut request: Request<Body>, next: axum::middleware::Next| async move {
+            let role = request
+                .headers()
+                .get("x-test-session")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            if let Some(role) = role {
+                let mut data = HashMap::new();
+                data.insert("role".to_string(), role.clone());
+                request
+                    .extensions_mut()
+                    .insert(Session::new_for_test(role, data));
+            }
+            next.run(request).await
+        },
+    ))
+}
+
+/// Post a form as a session with `role`.
+async fn post_form_as(
+    app: &axum::Router,
+    role: &str,
+    uri: &str,
+    body: &str,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("sec-fetch-site", "same-origin")
+                .header("x-test-session", role)
+                .header("x-harvest-actor", "ops-ada")
+                .body(Body::from(body.to_string()))
+                .expect("valid form request"),
+        )
+        .await
+        .expect("POST form request failed");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("failed to read response body");
+    (status, headers, String::from_utf8_lossy(&bytes).to_string())
+}
+
+/// Fetch a page as a session with `role`.
+async fn fetch_html_as(app: &axum::Router, role: &str, uri: &str) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header("x-test-session", role)
+                .body(Body::empty())
+                .expect("valid request"),
+        )
+        .await
+        .expect("GET request failed");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("failed to read response body");
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+#[derive(diesel::QueryableByName, Debug)]
+struct SignalRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    signal_name: String,
+    #[diesel(sql_type = diesel::sql_types::Jsonb)]
+    payload: Value,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    idempotency_key: Option<String>,
+}
+
+#[derive(diesel::QueryableByName, Debug)]
+struct AnswerAuditRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    actor: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    operation: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    route_or_command: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    status: String,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    error_summary: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    source: String,
+}
+
+async fn signal_rows(database_url: &str, exec_id: ExecutionId) -> Vec<SignalRow> {
+    let mut conn = AsyncPgConnection::establish(database_url)
+        .await
+        .expect("connect for the signal rows");
+    diesel::sql_query(format!(
+        "SELECT signal_name, payload, idempotency_key FROM harvest_signals \
+         WHERE workflow_exec_id = '{exec_id}' ORDER BY received_at"
+    ))
+    .load::<SignalRow>(&mut conn)
+    .await
+    .expect("signal rows query")
+}
+
+async fn answer_audit_rows(database_url: &str, exec_id: ExecutionId) -> Vec<AnswerAuditRow> {
+    let mut conn = AsyncPgConnection::establish(database_url)
+        .await
+        .expect("connect for the audit rows");
+    diesel::sql_query(format!(
+        "SELECT actor, operation, route_or_command, status, error_summary, source \
+         FROM harvest_audit_log WHERE target_id = '{exec_id}' ORDER BY occurred_at"
+    ))
+    .load::<AnswerAuditRow>(&mut conn)
+    .await
+    .expect("audit rows query")
+}
+
+/// Issue #2972: the answer form answers an approval for an admin session.
+/// The kind and payload checks of the API answer routes refuse a wrong
+/// name and a payload that is not JSON. Each request writes one
+/// `workflow.agent_answer` row with the source `ui`.
+#[tokio::test]
+async fn answer_form_answers_an_approval_for_an_admin_session() {
+    let (database_url, _container) = setup_test_database_url().await;
+    let exec_id =
+        insert_workflow_on_url(&database_url, ShardId::new(0), "answer_wf", "answer-1").await;
+    let app = build_session_ui_app(&database_url);
+
+    let (status, html) = fetch_html_as(&app, "admin", &format!("/workflows/{exec_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(
+        html.contains(&format!(r#"action="{exec_id}/agent-answers/approval""#)),
+        "an admin sees the answer form: {html}"
+    );
+    assert!(
+        html.contains(&format!(
+            r#"formaction="{exec_id}/agent-answers/authorization""#
+        )),
+        "the form has a button for each kind: {html}"
+    );
+
+    // A name of the other kind gets the kind check of the API route.
+    let (status, _, html) = post_form_as(
+        &app,
+        "admin",
+        &format!("/workflows/{exec_id}/agent-answers/approval"),
+        "signal_name=tool_authorization%3A0%3A0%3A0%3Ac1&payload=%7B%22verdict%22%3A%22approve%22%7D",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "a refusal renders the page: {html}");
+    assert!(html.contains("'authorization' kind"), "{html}");
+    assert!(
+        html.contains(r#"<base href="../..">"#),
+        "the page at the answer URL resolves its links from the run: {html}"
+    );
+    assert!(
+        html.contains(r#"value="tool_authorization:0:0:0:c1""#),
+        "{html}"
+    );
+
+    // A payload that is not JSON is refused before any delivery.
+    let (status, _, html) = post_form_as(
+        &app,
+        "admin",
+        &format!("/workflows/{exec_id}/agent-answers/approval"),
+        "signal_name=tool_approval%3A0%3A0%3Ac1&payload=approve",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(html.contains("the answer is not JSON"), "{html}");
+    assert!(signal_rows(&database_url, exec_id).await.is_empty());
+
+    let (status, headers, body) = post_form_as(
+        &app,
+        "admin",
+        &format!("/workflows/{exec_id}/agent-answers/approval"),
+        "signal_name=tool_approval%3A0%3A0%3Ac1\
+         &payload=%7B%22verdict%22%3A%22approve%22%2C%22extra%22%3A1%7D&idempotency_key=k1",
+    )
+    .await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    let location = headers
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .expect("a redirect location");
+    assert!(
+        location.starts_with(&format!("../../../workflows/{exec_id}?flash=")),
+        "{location}"
+    );
+
+    let signals = signal_rows(&database_url, exec_id).await;
+    assert_eq!(signals.len(), 1, "{signals:?}");
+    assert_eq!(signals[0].signal_name, "tool_approval:0:0:c1");
+    assert_eq!(
+        signals[0].payload,
+        json!({"verdict": "approve"}),
+        "the decoded answer lands"
+    );
+    assert_eq!(
+        signals[0].idempotency_key.as_deref(),
+        Some("agent_answer:20:tool_approval:0:0:c1:k1"),
+        "the caller key is stored under agent_answer:"
+    );
+
+    let rows = answer_audit_rows(&database_url, exec_id).await;
+    assert_eq!(rows.len(), 3, "one row per request: {rows:?}");
+    for row in &rows {
+        assert_eq!(row.operation, "workflow.agent_answer", "{row:?}");
+        assert_eq!(row.source, "ui", "{row:?}");
+        assert_eq!(row.actor, "ops-ada", "{row:?}");
+    }
+    assert_eq!(rows[0].status, "failed");
+    assert_eq!(
+        rows[0].error_summary.as_deref(),
+        Some("answer_kind_mismatch")
+    );
+    assert_eq!(rows[1].status, "failed");
+    assert_eq!(rows[1].error_summary.as_deref(), Some("undecodable_answer"));
+    assert_eq!(rows[2].status, "succeeded", "{rows:?}");
+    assert!(
+        rows[2]
+            .route_or_command
+            .ends_with("/agent-answers/approval/tool_approval:0:0:c1"),
+        "{rows:?}"
+    );
+}
+
+/// Issue #2972: a session that is not an admin never sees the answer form,
+/// and the route layer refuses its post. Nothing is sent or audited.
+#[tokio::test]
+async fn answer_form_is_refused_for_a_non_admin_session() {
+    let (database_url, _container) = setup_test_database_url().await;
+    let exec_id =
+        insert_workflow_on_url(&database_url, ShardId::new(0), "answer_wf", "answer-2").await;
+    let app = build_session_ui_app(&database_url);
+
+    let (status, html) = fetch_html_as(&app, "viewer", &format!("/workflows/{exec_id}")).await;
+    assert_eq!(status, StatusCode::OK, "{html}");
+    assert!(
+        !html.contains("agent-answers"),
+        "a non-admin never sees the answer form: {html}"
+    );
+
+    for kind in ["approval", "authorization"] {
+        let (status, _, body) = post_form_as(
+            &app,
+            "viewer",
+            &format!("/workflows/{exec_id}/agent-answers/{kind}"),
+            "signal_name=tool_approval%3A0%3A0%3Ac1&payload=%7B%22verdict%22%3A%22approve%22%7D",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{kind}: {body}");
+    }
+    assert!(signal_rows(&database_url, exec_id).await.is_empty());
+    assert!(answer_audit_rows(&database_url, exec_id).await.is_empty());
+}
+
 /// Detail page shows a "Jump to event" control in large histories.
 #[tokio::test]
 async fn detail_page_has_jump_to_event_n_control() {

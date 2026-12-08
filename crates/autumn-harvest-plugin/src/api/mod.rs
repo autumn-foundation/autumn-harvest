@@ -91,6 +91,7 @@ mod workflow_list;
 mod workflow_read;
 
 pub use agent_answers::{ANSWER_KIND_MISMATCH, UNDECODABLE_ANSWER};
+pub(crate) use agent_answers::{AnswerCaller, ExecutionAnswer, answer_execution};
 #[cfg(feature = "sqlite")]
 pub(crate) use agent_answers::{
     INVALID_IDEMPOTENCY_KEY, audited_route, bad_answer, decode_answer_payload, refuse_answer_kind,

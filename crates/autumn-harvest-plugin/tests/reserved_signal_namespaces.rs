@@ -17,7 +17,8 @@
 //!
 //! The answer routes deliver a reserved name of their own kind only, under
 //! the answer grant. Their tests live in `answers`. The route walk of
-//! `route_walk` checks each route that carries a signal name.
+//! `route_walk` checks each route that carries a signal name. The walk of
+//! `vantage_walk` checks each Vantage form that carries one.
 //!
 //! The rows come from the test table of section 1.6 of
 //! `docs/design/DESIGN-2972.md`. Set `HARVEST_TEST_DATABASE_URL` to a migrated
@@ -48,6 +49,7 @@ use autumn_harvest_plugin::api::{
     HarvestApiRuntime, HarvestApiState, HarvestRetentionRuntime, RESERVED_SIGNAL_NAMESPACE,
     RESERVED_WORKFLOW_TYPE, StandaloneAdminAuth, harvest_api_router,
 };
+use autumn_harvest_plugin::ui::harvest_ui_router;
 use autumn_web::reexports::axum;
 use autumn_web::session::Session;
 use axum::body::Body;
@@ -67,6 +69,8 @@ use tower::ServiceExt;
 mod answers;
 #[path = "reserved_signal_namespaces/route_walk.rs"]
 mod route_walk;
+#[path = "reserved_signal_namespaces/vantage_walk.rs"]
+mod vantage_walk;
 
 /// The registered workflow that signal-with-start can start.
 const SWS_WORKFLOW: &str = "reserved_sws_wf";
@@ -186,18 +190,25 @@ fn token_app(state: &HarvestApiState) -> axum::Router {
 fn session_app(state: &HarvestApiState) -> axum::Router {
     StandaloneAdminAuth::new()
         .mount(harvest_api_router(state.clone()), state)
-        .layer(axum::middleware::from_fn(
-            |mut request: Request, next: Next| async move {
-                if request.headers().contains_key(ADMIN_SESSION_HEADER) {
-                    let mut data = HashMap::new();
-                    data.insert("is_harvest_admin".to_string(), "true".to_string());
-                    request
-                        .extensions_mut()
-                        .insert(Session::new_for_test("admin".to_string(), data));
-                }
-                next.run(request).await
-            },
-        ))
+        .layer(axum::middleware::from_fn(attach_admin_session))
+}
+
+/// The Vantage dashboard, with the admin session layer of [`session_app`].
+fn ui_app(state: &HarvestApiState) -> axum::Router {
+    harvest_ui_router(state.clone()).layer(axum::middleware::from_fn(attach_admin_session))
+}
+
+/// Attach an admin session to a request that carries
+/// [`ADMIN_SESSION_HEADER`], as host auth does.
+async fn attach_admin_session(mut request: Request, next: Next) -> axum::response::Response {
+    if request.headers().contains_key(ADMIN_SESSION_HEADER) {
+        let mut data = HashMap::new();
+        data.insert("is_harvest_admin".to_string(), "true".to_string());
+        request
+            .extensions_mut()
+            .insert(Session::new_for_test("admin".to_string(), data));
+    }
+    next.run(request).await
 }
 
 /// One test database with the two apps and the three callers.
@@ -205,6 +216,7 @@ struct Fixture {
     pool: DbPool,
     token_app: axum::Router,
     session_app: axum::Router,
+    ui_app: axum::Router,
     callers: Vec<Caller>,
     _container: Option<ContainerAsync<Postgres>>,
 }
@@ -225,6 +237,7 @@ impl Fixture {
             pool,
             token_app: token_app(&state),
             session_app: session_app(&state),
+            ui_app: ui_app(&state),
             callers,
             _container: container,
         }

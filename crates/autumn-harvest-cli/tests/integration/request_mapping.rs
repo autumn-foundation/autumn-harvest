@@ -3939,3 +3939,109 @@ fn schedule_herd_maps_to_a_get_with_its_parameters() {
         "/admin/schedules/herd?from=2026-11-13T00:00:00Z&hours=48&bucket_secs=300&min_herd=3&limit=10"
     );
 }
+
+/// Issue #2972: `harvest agents answer` posts to the answer route of its
+/// kind. Each path segment is percent-encoded, so a space in the signal
+/// name and a slash in an agent id stay inside their segments. A colon is
+/// legal in a segment, so it stays as it is. The key
+/// rides the query parameter, and the body is the answer.
+#[test]
+fn agents_answer_posts_to_the_answer_route_of_its_kind() {
+    let cli = Cli::try_parse_from([
+        "harvest",
+        "agents",
+        "answer",
+        "00000000-0000-0000-0000-000000000001",
+        "approval",
+        "tool_approval:3:0:call 1",
+        "--payload-json",
+        r#"{"verdict":"approve"}"#,
+        "--idempotency-key",
+        "evt/1",
+    ])
+    .expect("agents answer args should parse");
+    let request = cli.api_request().expect("answer request should build");
+    assert_eq!(request.method, ApiMethod::Post);
+    assert_eq!(
+        request.path,
+        "/workflows/00000000-0000-0000-0000-000000000001/agent-answers/approval/\
+         tool_approval:3:0:call%201?idempotency_key=evt%2F1"
+    );
+    assert_eq!(request.body, Some(json!({"verdict": "approve"})));
+
+    let cli = Cli::try_parse_from([
+        "harvest",
+        "agents",
+        "answer",
+        "authorization",
+        "undo_authorization:7",
+        "--by-id",
+        "agent",
+        "support/ada",
+        "--payload-json",
+        r#"{"outcome":"declined","reason":"no"}"#,
+    ])
+    .expect("agents answer --by-id args should parse");
+    let request = cli
+        .api_request()
+        .expect("by-id answer request should build");
+    assert_eq!(
+        request.path,
+        "/workflows/by-id/agent/support%2Fada/agent-answers/authorization/undo_authorization:7"
+    );
+    assert_eq!(
+        request.body,
+        Some(json!({"outcome": "declined", "reason": "no"}))
+    );
+}
+
+/// Issue #2972: a wrong positional count or an unknown kind is refused
+/// before any request. An empty key is refused at parse time, as on
+/// `workflow signal`.
+#[test]
+fn agents_answer_refuses_a_wrong_shape() {
+    for args in [
+        &[
+            "answer",
+            "e-1",
+            "approve",
+            "tool_approval:x",
+            "--payload-json",
+            "{}",
+        ][..],
+        &["answer", "e-1", "approval", "tool_approval:x"][..],
+        &[
+            "answer",
+            "e-1",
+            "approval",
+            "tool_approval:x",
+            "--by-id",
+            "agent",
+            "a/b",
+            "--payload-json",
+            "{}",
+        ][..],
+    ] {
+        let all: Vec<&str> = ["harvest", "agents"]
+            .into_iter()
+            .chain(args.iter().copied())
+            .collect();
+        let cli = Cli::try_parse_from(&all).expect("the args parse");
+        assert!(cli.api_request().is_err(), "{args:?}");
+    }
+    assert!(
+        Cli::try_parse_from([
+            "harvest",
+            "agents",
+            "answer",
+            "e-1",
+            "approval",
+            "tool_approval:x",
+            "--payload-json",
+            "{}",
+            "--idempotency-key",
+            " ",
+        ])
+        .is_err()
+    );
+}

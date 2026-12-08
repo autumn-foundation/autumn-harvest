@@ -51,6 +51,48 @@ async fn execute_returns_api_errors_with_response_body() {
     }
 }
 
+/// Issue #2972: the generic signal route refuses a reserved name. The CLI
+/// keeps the message of the server and names `harvest agents answer`.
+#[tokio::test]
+async fn workflow_signal_names_the_answer_command_for_a_reserved_name() {
+    let (base_url, request_task) = spawn_one_response_server(
+        "403 Forbidden",
+        r#"{"error":"signal names under the reserved prefix 'tool_approval:' answer an agent wait, so a generic signal route never delivers one; send the answer to POST /workflows/{id}/agent-answers/approval/{signal_name} with the answer grant","error_code":"reserved_signal_namespace","reserved_prefix":"tool_approval:","answer_kind":"approval","answer_route":"POST /workflows/{id}/agent-answers/approval/{signal_name}"}"#,
+    )
+    .await;
+    let cli = Cli::try_parse_from([
+        "harvest",
+        "--base-url",
+        &base_url,
+        "workflow",
+        "signal",
+        "00000000-0000-0000-0000-000000000001",
+        "tool_approval:0:0:c1",
+        "--payload-json",
+        r#"{"verdict":"approve"}"#,
+    ])
+    .expect("CLI args should parse");
+
+    let error = run_cli(cli).await.expect_err("the refusal is an error");
+    let raw_request = request_task.await.expect("server task should finish");
+    assert!(raw_request.starts_with(
+        "POST /api/harvest/workflows/00000000-0000-0000-0000-000000000001/signal/tool_approval:0:0:c1 "
+    ));
+    assert!(
+        matches!(error, CliError::ReservedSignalName { .. }),
+        "{error:?}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("/agent-answers/approval/"), "{text}");
+    assert!(
+        text.contains(
+            "harvest agents answer 00000000-0000-0000-0000-000000000001 approval tool_approval:0:0:c1"
+        ),
+        "{text}"
+    );
+    assert_eq!(error.exit_code(), 1);
+}
+
 async fn spawn_one_response_server(
     status: &'static str,
     body: &'static str,

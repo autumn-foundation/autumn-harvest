@@ -389,6 +389,38 @@ fn agents_pause_and_resume_are_covered() {
     }
 }
 
+// ── harvest agents answer (issue #2972) ────────────────────────────────────
+
+#[test]
+fn agents_answer_is_covered() {
+    for args in [
+        &[
+            "agents",
+            "answer",
+            "00000000-0000-0000-0000-000000000001",
+            "approval",
+            "tool_approval:0:0:c1",
+            "--payload-json",
+            r#"{"verdict":"approve"}"#,
+        ][..],
+        &[
+            "agents",
+            "answer",
+            "--by-id",
+            "agent",
+            "support/ada",
+            "authorization",
+            "tool_authorization:0:0:0:c1",
+            "--payload-json",
+            r#"{"outcome":"connected"}"#,
+            "--idempotency-key",
+            "k1",
+        ][..],
+    ] {
+        assert_covered(args);
+    }
+}
+
 // ── harvest agents profile (issue #2374) ───────────────────────────────────
 
 #[test]
