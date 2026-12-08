@@ -138,15 +138,22 @@ today.
   workflow. `McpWorkflowDescriptor` carries it.
 - Each `start_{wf}` tool emits `destructiveHint: true` and
   `idempotentHint: false` by default.
-- A declared class sets `destructiveHint` only. Only `Clean` emits
-  `destructiveHint: false`, because the harness can take the change back.
-  `Residue` and `Irreversible` keep `destructiveHint: true`.
-- The class never sets `idempotentHint`. A compensable workflow can still
-  create a new object on each start. Only a separate `idempotent` argument
-  of `#[workflow(mcp)]` sets `idempotentHint: true`. That argument means
+- The class sets neither hint. MCP defines `destructiveHint: false` as
+  "only additive updates". A `Clean` workflow can overwrite data and
+  restore it, so the class does not prove that guarantee.
+- A separate `additive_only` argument of `#[workflow(mcp)]` sets
+  `destructiveHint: false`. It means that a start never overwrites or
+  deletes existing data.
+- A separate `idempotent` argument sets `idempotentHint: true`. It means
   that a repeated start with the same input has no effect beyond the first
+  start. A compensable workflow can still create a new object on each
   start. This matches the split of `reversibility()` and `idempotent()` on
   a tool.
+- The descriptor publishes the class under the vendor `_meta` key
+  `io.autumn-harvest/reversibility`, beside the existing
+  `io.autumn-harvest/idempotencyKey` (`mcp_tasks.rs:51`). A client that
+  reads the key gets the class. A client that does not read it sees only
+  the conservative hints.
 - The Tasks route reads the descriptor (`mcp_tasks.rs:774-790`,
   `1199-1212`). The workflow-tool route passes the hint to autumn-web only
   if autumn-web's route API carries annotations.
@@ -181,7 +188,7 @@ hold the two criteria that span every phase.
 | File | Case | Phase |
 |---|---|---|
 | MCP adapter unit tests | A missing entry fails closed. A changed definition demotes its pair. The adapter refuses a constant, model text or an unconfirmed `$.result` target. A digest mismatch refuses an undo. `readOnlyHint = true` with no entry gates as top. `idempotentHint = true` sets neither `idempotent()` nor `reconciles()`. A forward that was a no-op does not compensate. After drift, a waived tool asks again. | 4 |
-| `crates/autumn-harvest-plugin` tests | Each `start_{wf}` tool emits `destructiveHint: true` with no declared class. A declared `Clean` class sets `destructiveHint: false` on the Tasks route, and `Residue` keeps it `true`. A declared class leaves `idempotentHint: false`. Only the `idempotent` argument sets `idempotentHint: true`. | 4 |
+| `crates/autumn-harvest-plugin` tests | Each `start_{wf}` tool emits `destructiveHint: true` with no declared class. A declared class leaves both hints at their defaults and sets `_meta` `io.autumn-harvest/reversibility` on the Tasks route. Only `additive_only` sets `destructiveHint: false`. Only `idempotent` sets `idempotentHint: true`. | 4 |
 
 ## 10. Gate and what it ships
 
