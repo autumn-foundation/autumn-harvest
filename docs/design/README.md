@@ -36,3 +36,6 @@ is offline and operator-governed. `DESIGN-2383.md` holds its plan.
 [ADR 0017](../adr/0017-inference-strategies.md) records why inference
 strategies are workflows over durable child runs, scored by verifiers.
 `DESIGN-2450.md` holds its plan.
+[ADR 0023](../adr/0023-write-reversibility.md) records why a tool call
+carries a reversibility class, and `DESIGN-write-reversibility.md` holds
+its plan.
