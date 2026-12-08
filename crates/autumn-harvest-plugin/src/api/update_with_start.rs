@@ -5,6 +5,7 @@ use super::auth::has_harvest_admin_access;
 use super::db_access::{PoolConn, acquire_conn, db_conn_for_execution, db_conn_for_shard};
 use super::errors::{map_error, quota_exceeded_body};
 use super::parsing::parse_reuse_policy;
+use super::reserved_names::{RefusalAudit, refuse_reserved_workflow_type};
 use super::start_support::{
     clamp_info_default_sla, probe_committed_uws_replay, reject_empty_workflow_id,
     workflow_has_resolving_debounce,
@@ -61,6 +62,28 @@ pub(super) async fn update_with_start_workflow(
     use axum::response::IntoResponse as _;
 
     let route = "POST /workflows/{workflow_name}/update-with-start";
+
+    // Refuse a reserved workflow type first, before the admin gate and before any start (issue
+    // #2972). Only an engine call starts such a type.
+    {
+        let (actor, source, request_id) = audit_context(&headers, &api_state);
+        let refusal = RefusalAudit {
+            request_id: request_id.as_deref(),
+            idempotency_key: request.idempotency_key.as_deref(),
+            ..RefusalAudit::workflow(
+                &actor,
+                OP_WORKFLOW_UPDATE_WITH_START,
+                Some(&workflow_name),
+                route,
+                &source,
+            )
+        };
+        if let Some(response) =
+            refuse_reserved_workflow_type(&api_state, &workflow_name, &refusal).await
+        {
+            return response;
+        }
+    }
 
     // `terminate_if_running` requires admin access (same gate as signal_with_start).
     if matches!(

@@ -8,6 +8,7 @@ use super::parsing::{
     StartFailureAudit, audit_start_failure, parse_conflict_policy, parse_reuse_policy,
     parse_shard_placement,
 };
+use super::reserved_names::{RefusalAudit, refuse_reserved_workflow_type};
 use super::start_support::{
     extract_start_idempotency_header_key, handle_malformed_start_body, parse_delay_duration,
     probe_committed_start_replay, reject_empty_workflow_id, validate_start_idempotency_key,
@@ -56,6 +57,31 @@ pub async fn start_workflow(
     // The body cannot set a tenant.
     let tenant: Option<&str> = verified_tenant.as_ref().map(|Extension(t)| t.as_str());
 
+    // `audit_context` and `route` are cheap: no DB call, no runtime cost. Compute them once here.
+    // The reserved type check, the registry check, the empty-workflow_id check, and the probe below
+    // all need them.
+    let (actor, source, request_id) = audit_context(&headers, &api_state);
+    let route = "POST /workflows/{workflow_name}/start";
+
+    // Refuse a reserved workflow type first, before the malformed-body replay probe and before any
+    // start (issue #2972). Only an engine call starts such a type. The webhook receiver, the
+    // connector dispatch and the MCP start tool call this handler, so the check covers them too.
+    let refusal = RefusalAudit {
+        request_id: request_id.as_deref(),
+        ..RefusalAudit::workflow(
+            &actor,
+            OP_WORKFLOW_START,
+            Some(&workflow_name),
+            route,
+            &source,
+        )
+    };
+    if let Some(response) =
+        refuse_reserved_workflow_type(&api_state, &workflow_name, &refusal).await
+    {
+        return response;
+    }
+
     // Take the body as a `Result`, so a malformed JSON body does not short-circuit with axum's
     // `400`/`422` before the handler runs. A retry that carries its exactly-once key in the
     // `Idempotency-Key` HEADER goes to the committed-replay probe. Its body is irrelevant on a
@@ -74,11 +100,6 @@ pub async fn start_workflow(
             .await;
         }
     };
-
-    // `audit_context` and `route` are cheap: no DB call, no runtime cost. Compute them once here.
-    // The registry check, the empty-workflow_id check, and the probe below all need them.
-    let (actor, source, request_id) = audit_context(&headers, &api_state);
-    let route = "POST /workflows/{workflow_name}/start";
 
     // Workflow-start provenance: default `api` for the plain HTTP start route; a webhook-delegated
     // start (`from_webhook`) overrides it to `webhook`. Applied uniformly to the direct start and

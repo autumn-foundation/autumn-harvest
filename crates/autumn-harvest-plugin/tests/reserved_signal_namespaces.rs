@@ -8,6 +8,13 @@
 //! `reserved_signal_namespace`. It delivers nothing and writes one failed
 //! audit row that names the actor.
 //!
+//! The start ingresses refuse a reserved workflow type, such as
+//! `agent_compensation`, with `403` and the error code
+//! `reserved_workflow_type`. These are start, signal-with-start,
+//! update-with-start, a batch start, a schedule create or update, a DAG
+//! trigger, a completion trigger, a rerun and a fork. None of them starts a
+//! run.
+//!
 //! The rows come from the test table of section 1.6 of
 //! `docs/design/DESIGN-2972.md`. Set `HARVEST_TEST_DATABASE_URL` to a migrated
 //! database to run directly. Otherwise a fresh testcontainers Postgres boots.
@@ -18,8 +25,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use autumn_harvest::audit::{
-    AuditFilters, OP_BATCH_SUBMIT, OP_WORKFLOW_SIGNAL, OP_WORKFLOW_SIGNAL_WITH_START, SOURCE_API,
-    STATUS_FAILED, STATUS_SUCCEEDED, TARGET_BATCH, TARGET_WORKFLOW, list_audit,
+    AuditFilters, OP_BATCH_START, OP_BATCH_SUBMIT, OP_DAG_TRIGGER, OP_SCHEDULE_CREATE,
+    OP_SCHEDULE_UPDATE, OP_WORKFLOW_FORK, OP_WORKFLOW_RERUN, OP_WORKFLOW_SIGNAL,
+    OP_WORKFLOW_SIGNAL_WITH_START, OP_WORKFLOW_START, OP_WORKFLOW_UPDATE_WITH_START, SOURCE_API,
+    STATUS_FAILED, STATUS_SUCCEEDED, TARGET_BATCH, TARGET_DAG, TARGET_SCHEDULE, TARGET_WORKFLOW,
+    list_audit,
 };
 use autumn_harvest::context::WorkflowContext;
 use autumn_harvest::info::WorkflowInfo;
@@ -28,11 +38,11 @@ use autumn_harvest::scheduler::{DagCatalog, SchedulerMonitor};
 use autumn_harvest::shard::ShardRouter;
 use autumn_harvest::types::{ExecutionId, ShardId};
 use autumn_harvest::worker::{DbPool, HandlerRegistry};
-use autumn_harvest_agent::{AnswerKind, RESERVED_SIGNAL_PREFIXES};
+use autumn_harvest_agent::{AGENT_COMPENSATION_WORKFLOW, AnswerKind, RESERVED_SIGNAL_PREFIXES};
 use autumn_harvest_plugin::HarvestDbPool;
 use autumn_harvest_plugin::api::{
     HarvestApiRuntime, HarvestApiState, HarvestRetentionRuntime, RESERVED_SIGNAL_NAMESPACE,
-    StandaloneAdminAuth, harvest_api_router,
+    RESERVED_WORKFLOW_TYPE, StandaloneAdminAuth, harvest_api_router,
 };
 use autumn_web::reexports::axum;
 use autumn_web::session::Session;
@@ -118,12 +128,26 @@ fn sws_info() -> WorkflowInfo {
     }
 }
 
-/// The management API state over `pool`, with one registered workflow.
+/// A handler of the reserved type, so a refusal is never a `404`.
+///
+/// A start of a registered type would succeed. So each refusal below shows
+/// the reserved type check, not the registry check.
+fn reserved_type_info() -> WorkflowInfo {
+    WorkflowInfo {
+        name: AGENT_COMPENSATION_WORKFLOW,
+        ..sws_info()
+    }
+}
+
+/// The management API state over `pool`, with two registered workflows.
 fn api_state(pool: &DbPool) -> HarvestApiState {
     let state = HarvestApiState::new();
     state.install_storage_pool(HarvestDbPool::from(pool.clone()));
     state.install(HarvestApiRuntime::new(
-        Arc::new(HandlerRegistry::new(vec![sws_info()], vec![])),
+        Arc::new(HandlerRegistry::new(
+            vec![sws_info(), reserved_type_info()],
+            vec![],
+        )),
         Arc::new(DagCatalog::default()),
         Arc::new(Vec::new()),
         Some("reserved-names-test".to_string()),
@@ -205,7 +229,7 @@ impl Fixture {
 
     async fn send(&self, call: Call<'_>) -> (StatusCode, Value) {
         let mut builder = Request::builder()
-            .method("POST")
+            .method(call.method)
             .uri(call.uri)
             .header("content-type", "application/json");
         builder = match call.caller {
@@ -301,6 +325,15 @@ impl Fixture {
         .await
     }
 
+    /// The number of runs of `workflow_name`.
+    async fn runs_of_type(&self, workflow_name: &str) -> i64 {
+        self.count(&format!(
+            "SELECT COUNT(*) AS n FROM harvest_workflow_executions \
+             WHERE workflow_name = '{workflow_name}'"
+        ))
+        .await
+    }
+
     /// Seed one run of `workflow_name` in `state`.
     async fn seed_run(&self, workflow_name: &str, workflow_id: &str, state: &str) -> ExecutionId {
         let exec_id = ExecutionId::new_for_shard(ShardId::new(0));
@@ -363,8 +396,9 @@ impl Caller {
     }
 }
 
-/// One `POST`.
+/// One request. The method is `POST` unless the call sets another.
 struct Call<'a> {
+    method: &'a str,
     uri: &'a str,
     body: Value,
     caller: &'a Caller,
@@ -374,11 +408,17 @@ struct Call<'a> {
 impl<'a> Call<'a> {
     const fn new(uri: &'a str, body: Value, caller: &'a Caller) -> Self {
         Self {
+            method: "POST",
             uri,
             body,
             caller,
             key_header: None,
         }
+    }
+
+    const fn method(mut self, method: &'a str) -> Self {
+        self.method = method;
+        self
     }
 
     const fn key(mut self, key: &'a str) -> Self {
@@ -420,7 +460,7 @@ fn assert_refusal_body(body: &Value, name: &str, by_id: bool) {
 }
 
 /// Assert that `actor` has exactly `before + 1` failed rows, and the newest
-/// one is the refusal of one generic ingress.
+/// one is the reserved name refusal of one generic ingress.
 async fn assert_one_refusal_row(
     fixture: &Fixture,
     actor: &str,
@@ -429,6 +469,32 @@ async fn assert_one_refusal_row(
     target_type: &str,
     target_id: Option<&str>,
 ) {
+    let expected = Refused {
+        code: RESERVED_SIGNAL_NAMESPACE,
+        operation,
+        target_type,
+        target_id,
+    };
+    assert_one_row_of(fixture, actor, before, &expected).await;
+}
+
+/// The failed audit row that one refusal writes.
+struct Refused<'a> {
+    code: &'a str,
+    operation: &'a str,
+    target_type: &'a str,
+    target_id: Option<&'a str>,
+}
+
+/// Assert that `actor` has exactly `before + 1` failed rows, and one of
+/// them is the `expected` refusal.
+async fn assert_one_row_of(fixture: &Fixture, actor: &str, before: usize, expected: &Refused<'_>) {
+    let Refused {
+        code,
+        operation,
+        target_type,
+        target_id,
+    } = *expected;
     let rows = fixture.failed_rows(actor).await;
     assert_eq!(
         rows.len(),
@@ -442,10 +508,7 @@ async fn assert_one_refusal_row(
     assert_eq!(row.actor, actor);
     assert_eq!(row.target_type, target_type);
     assert_eq!(row.status, STATUS_FAILED);
-    assert_eq!(
-        row.error_summary.as_deref(),
-        Some(RESERVED_SIGNAL_NAMESPACE)
-    );
+    assert_eq!(row.error_summary.as_deref(), Some(code));
     assert_eq!(row.source, SOURCE_API);
 }
 
@@ -807,5 +870,317 @@ async fn a_keyed_forge_never_gets_the_replay_of_a_stored_key() {
         fixture.signal_rows(exec_id).await,
         1,
         "only the first signal"
+    );
+}
+
+/// Assert the body of a reserved workflow type refusal.
+fn assert_type_refusal_body(body: &Value) {
+    assert_eq!(body["error_code"], RESERVED_WORKFLOW_TYPE, "{body}");
+    assert_eq!(body["workflow_name"], AGENT_COMPENSATION_WORKFLOW, "{body}");
+    assert!(body["error"].is_string(), "{body}");
+}
+
+/// Send `call`, then assert its `403` and its one failed audit row.
+async fn assert_type_refused(fixture: &Fixture, call: Call<'_>, expected: &Refused<'_>) {
+    let actor = call.caller.actor().to_string();
+    let uri = call.uri.to_string();
+    let before = fixture.failed_rows(&actor).await.len();
+    let (status, body) = fixture.send(call).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+    assert_type_refusal_body(&body);
+    assert_one_row_of(fixture, &actor, before, expected).await;
+}
+
+/// A refusal on a workflow target under `operation`.
+const fn type_refused<'a>(operation: &'a str, target_id: Option<&'a str>) -> Refused<'a> {
+    Refused {
+        code: RESERVED_WORKFLOW_TYPE,
+        operation,
+        target_type: TARGET_WORKFLOW,
+        target_id,
+    }
+}
+
+/// Start, signal-with-start and update-with-start refuse the reserved type
+/// for each caller. The type is registered, so each start would succeed.
+/// No run starts, and each refusal writes one failed row under the
+/// operation of its own ingress.
+#[tokio::test]
+async fn each_start_route_refuses_the_reserved_type_for_each_caller() {
+    let fixture = Fixture::new().await;
+    let start = format!("/workflows/{AGENT_COMPENSATION_WORKFLOW}/start");
+    let sws = format!("/workflows/{AGENT_COMPENSATION_WORKFLOW}/signal-with-start");
+    let uws = format!("/workflows/{AGENT_COMPENSATION_WORKFLOW}/update-with-start");
+    let target = Some(AGENT_COMPENSATION_WORKFLOW);
+    let forged_input = json!({"refs": ["run-1"], "requested_by": "forger"});
+
+    for caller in &fixture.callers {
+        let body = json!({"workflow_id": "comp-1", "input": forged_input});
+        assert_type_refused(
+            &fixture,
+            Call::new(&start, body, caller),
+            &type_refused(OP_WORKFLOW_START, target),
+        )
+        .await;
+
+        // A key on the body or the header does not reach the replay probe.
+        let body = json!({"workflow_id": "comp-1", "idempotency_key": "k1"});
+        assert_type_refused(
+            &fixture,
+            Call::new(&start, body, caller).key("k1"),
+            &type_refused(OP_WORKFLOW_START, target),
+        )
+        .await;
+
+        let body = json!({
+            "workflow_id": "comp-1",
+            "signal_name": "order_event",
+            "signal_payload": forged_input,
+        });
+        assert_type_refused(
+            &fixture,
+            Call::new(&sws, body, caller),
+            &type_refused(OP_WORKFLOW_SIGNAL_WITH_START, target),
+        )
+        .await;
+
+        let body = json!({
+            "workflow_id": "comp-1",
+            "start_input": forged_input,
+            "update_name": "set_refs",
+        });
+        assert_type_refused(
+            &fixture,
+            Call::new(&uws, body, caller),
+            &type_refused(OP_WORKFLOW_UPDATE_WITH_START, target),
+        )
+        .await;
+    }
+    assert_eq!(
+        fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await,
+        0,
+        "no run starts"
+    );
+
+    // An ordinary type still starts on the same route.
+    let uri = format!("/workflows/{SWS_WORKFLOW}/start");
+    let (status, body) = fixture
+        .send(Call::new(
+            &uri,
+            json!({"workflow_id": "plain-start"}),
+            &fixture.callers[0],
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(fixture.runs_of("plain-start").await, 1);
+}
+
+/// The admin start ingresses refuse the reserved type too: a batch start,
+/// a schedule create, a DAG trigger and a completion trigger. Each caller
+/// has the admin grant. None of them
+/// stores a row or starts a run.
+#[tokio::test]
+async fn each_admin_start_ingress_refuses_the_reserved_type() {
+    let fixture = Fixture::new().await;
+    let target = Some(AGENT_COMPENSATION_WORKFLOW);
+
+    // The batch start route admits an admin session only. One reserved item
+    // refuses the whole batch, also its ordinary item.
+    let body = json!({
+        "items": [
+            {"workflow_name": SWS_WORKFLOW, "workflow_id": "batch-plain"},
+            {"workflow_name": AGENT_COMPENSATION_WORKFLOW, "workflow_id": "batch-comp"},
+        ],
+        "atomic": false,
+    });
+    assert_type_refused(
+        &fixture,
+        Call::new("/workflows/batch_start", body, &fixture.callers[2]),
+        &Refused {
+            code: RESERVED_WORKFLOW_TYPE,
+            operation: OP_BATCH_START,
+            target_type: TARGET_BATCH,
+            target_id: None,
+        },
+    )
+    .await;
+    assert_eq!(fixture.runs_of("batch-plain").await, 0, "no item starts");
+
+    for caller in &fixture.callers[1..] {
+        let body = json!({
+            "workflow_name": AGENT_COMPENSATION_WORKFLOW,
+            "schedule_expr": "@every 1h",
+            "input": {"refs": ["run-1"]},
+        });
+        assert_type_refused(
+            &fixture,
+            Call::new("/admin/schedules/workflow", body, caller),
+            &Refused {
+                code: RESERVED_WORKFLOW_TYPE,
+                operation: OP_SCHEDULE_CREATE,
+                target_type: TARGET_SCHEDULE,
+                target_id: target,
+            },
+        )
+        .await;
+
+        // The check runs before the DAG lookup, so the refusal is not a `404`.
+        let uri = format!("/dags/{AGENT_COMPENSATION_WORKFLOW}/trigger");
+        assert_type_refused(
+            &fixture,
+            Call::new(&uri, json!({"conf": {"refs": ["run-1"]}}), caller),
+            &Refused {
+                code: RESERVED_WORKFLOW_TYPE,
+                operation: OP_DAG_TRIGGER,
+                target_type: TARGET_DAG,
+                target_id: target,
+            },
+        )
+        .await;
+
+        // The completion trigger route has no audit operation, so it writes
+        // no row.
+        let before = fixture.failed_rows(caller.actor()).await.len();
+        let (status, body) = fixture
+            .send(Call::new(
+                "/admin/completion-triggers",
+                json!({
+                    "source_workflow_name": SWS_WORKFLOW,
+                    "target_workflow_name": AGENT_COMPENSATION_WORKFLOW,
+                }),
+                caller,
+            ))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_type_refusal_body(&body);
+        assert_eq!(fixture.failed_rows(caller.actor()).await.len(), before);
+    }
+
+    let schedules = fixture
+        .count("SELECT COUNT(*) AS n FROM harvest_schedules")
+        .await;
+    assert_eq!(schedules, 0, "no schedule is stored");
+    let triggers = fixture
+        .count("SELECT COUNT(*) AS n FROM harvest_completion_triggers")
+        .await;
+    assert_eq!(triggers, 0, "no completion trigger is stored");
+    assert_eq!(
+        fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await,
+        0,
+        "no run starts"
+    );
+}
+
+/// A rerun and a fork start a new run of the source type. So each refuses a
+/// source of the reserved type. The generic routes cannot start one, so the
+/// test seeds it in the database, as the engine call would.
+#[tokio::test]
+async fn a_rerun_and_a_fork_refuse_a_run_of_the_reserved_type() {
+    let fixture = Fixture::new().await;
+    let exec_id = fixture
+        .seed_run(AGENT_COMPENSATION_WORKFLOW, "comp-seeded", "COMPLETED")
+        .await;
+    let exec = exec_id.to_string();
+
+    for caller in &fixture.callers[1..] {
+        let uri = format!("/workflows/{exec}/rerun");
+        let body = json!({"input": {"refs": ["run-2"]}});
+        assert_type_refused(
+            &fixture,
+            Call::new(&uri, body, caller),
+            &type_refused(OP_WORKFLOW_RERUN, Some(&exec)),
+        )
+        .await;
+
+        let uri = format!("/workflows/{exec}/fork");
+        let body = json!({"workflow_id": "comp-fork", "effects": "live"});
+        assert_type_refused(
+            &fixture,
+            Call::new(&uri, body, caller),
+            &type_refused(OP_WORKFLOW_FORK, Some(&exec)),
+        )
+        .await;
+    }
+    assert_eq!(
+        fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await,
+        1,
+        "only the seeded run exists"
+    );
+}
+
+/// A patch of a schedule of the reserved type gets `403` and writes
+/// nothing. Only engine code can store such a schedule.
+#[tokio::test]
+async fn a_schedule_update_refuses_a_schedule_of_the_reserved_type() {
+    #[derive(diesel::QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        id: String,
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        max_active_runs: i32,
+    }
+
+    let fixture = Fixture::new().await;
+    let schedule = autumn_harvest::policy::WorkflowSchedule {
+        workflow_name: AGENT_COMPENSATION_WORKFLOW.to_string(),
+        dag_name: None,
+        schedule: autumn_harvest::policy::Schedule::Manual,
+        input: Value::Null,
+        catchup: false,
+        max_active_runs: 1,
+        paused: true,
+        queue_name: "default".to_string(),
+        jitter: std::time::Duration::ZERO,
+        overlap_policy: autumn_harvest::OverlapPolicy::Skip,
+        buffer_all_max: 100,
+        execution_timeout: None,
+        chain_execution_timeout: None,
+        calendar: None,
+        skip_policy: autumn_harvest::policy::SkipPolicy::Skip,
+        consecutive_failure_limit: None,
+        end_at: None,
+        max_runs: None,
+        catchup_policy: None,
+        retry_policy: None,
+        all_writable_shards: false,
+    };
+    let read_row = || async {
+        let mut conn = fixture.conn().await;
+        diesel::sql_query(
+            "SELECT id::text AS id, max_active_runs FROM harvest_schedules \
+             WHERE workflow_name = $1",
+        )
+        .bind::<diesel::sql_types::Text, _>(AGENT_COMPENSATION_WORKFLOW)
+        .get_result::<Row>(&mut conn)
+        .await
+        .expect("the seeded schedule")
+    };
+    {
+        let mut conn = fixture.conn().await;
+        autumn_harvest::scheduler::register_workflow_schedules(&mut conn, &[schedule])
+            .await
+            .expect("seed schedule");
+    }
+    let id = read_row().await.id;
+
+    for caller in &fixture.callers[1..] {
+        let uri = format!("/admin/schedules/{id}");
+        let body = json!({"max_active_runs": 5, "input": {"refs": ["run-1"]}});
+        assert_type_refused(
+            &fixture,
+            Call::new(&uri, body, caller).method("PATCH"),
+            &Refused {
+                code: RESERVED_WORKFLOW_TYPE,
+                operation: OP_SCHEDULE_UPDATE,
+                target_type: TARGET_SCHEDULE,
+                target_id: Some(&id),
+            },
+        )
+        .await;
+    }
+    assert_eq!(
+        read_row().await.max_active_runs,
+        1,
+        "the patch writes nothing"
     );
 }

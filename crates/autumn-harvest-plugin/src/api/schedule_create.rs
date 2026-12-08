@@ -4,6 +4,7 @@ use super::audit_list::audit_context;
 use super::backfill::parse_schedule_expr_with_tz;
 use super::db_access::acquire_conn;
 use super::errors::map_error;
+use super::reserved_names::{RefusalAudit, refuse_reserved_workflow_type};
 use super::schedule_bodies::{
     BackfillSummary, CreateWorkflowScheduleRequest, ScheduleEntry, ScheduleKind,
     UpdateWorkflowScheduleRequest, requested_jitter,
@@ -29,18 +30,56 @@ use axum::{Extension, Json};
 use diesel::{QueryDsl, SelectableHelper};
 use diesel_async::RunQueryDsl;
 
-#[allow(clippy::too_many_lines)]
+/// The route template of the schedule create route.
+const SCHEDULE_CREATE_ROUTE: &str = "POST /admin/schedules/workflow";
+
+/// `POST /admin/schedules/workflow` — create or replace a workflow schedule.
+///
+/// A schedule of a reserved workflow type gets `403` before any other check
+/// (issue #2972). Each fire would start a run of that type, and only an
+/// engine call starts one.
 pub(super) async fn create_workflow_schedule(
     Extension(api_state): Extension<HarvestApiState>,
     headers: axum::http::HeaderMap,
     Json(request): Json<CreateWorkflowScheduleRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
+    let (actor, source, request_id) = audit_context(&headers, &api_state);
+    let refusal = RefusalAudit {
+        target_type: TARGET_SCHEDULE,
+        request_id: request_id.as_deref(),
+        ..RefusalAudit::workflow(
+            &actor,
+            OP_SCHEDULE_CREATE,
+            Some(&request.workflow_name),
+            SCHEDULE_CREATE_ROUTE,
+            &source,
+        )
+    };
+    if let Some(response) =
+        refuse_reserved_workflow_type(&api_state, &request.workflow_name, &refusal).await
+    {
+        return response;
+    }
+    create_unreserved_workflow_schedule(&api_state, &headers, request)
+        .await
+        .into_response()
+}
+
+/// The schedule create route after the reserved type check.
+#[allow(clippy::too_many_lines)]
+async fn create_unreserved_workflow_schedule(
+    api_state: &HarvestApiState,
+    headers: &axum::http::HeaderMap,
+    request: CreateWorkflowScheduleRequest,
 ) -> Result<(axum::http::StatusCode, Json<ScheduleEntry>), AutumnError> {
     let runtime = api_state.runtime().map_err(map_error)?;
-    let (actor, source, request_id) = audit_context(&headers, &api_state);
-    let route = "POST /admin/schedules/workflow";
+    let (actor, source, request_id) = audit_context(headers, api_state);
+    let route = SCHEDULE_CREATE_ROUTE;
 
     reject_unknown_workflow_schedule_target(
-        &api_state,
+        api_state,
         &runtime,
         &actor,
         &source,
@@ -50,7 +89,7 @@ pub(super) async fn create_workflow_schedule(
     .await?;
 
     reject_workflow_schedule_for_registered_dag(
-        &api_state,
+        api_state,
         &runtime,
         &actor,
         &source,
@@ -64,7 +103,7 @@ pub(super) async fn create_workflow_schedule(
         Err(e) => {
             let err_summary = format!("invalid schedule_expr: {e}");
             schedule_create_audit_failed(
-                &api_state,
+                api_state,
                 &actor,
                 &source,
                 request_id.as_deref(),
@@ -90,7 +129,7 @@ pub(super) async fn create_workflow_schedule(
                     autumn_harvest::OverlapPolicy::VALID_VALUES
                 );
                 schedule_create_audit_failed(
-                    &api_state,
+                    api_state,
                     &actor,
                     &source,
                     request_id.as_deref(),
@@ -108,7 +147,7 @@ pub(super) async fn create_workflow_schedule(
                 "invalid skip_policy '{v}'; valid values: skip, run_next_business_day, run_prev_business_day"
             );
             schedule_create_audit_failed(
-                &api_state,
+                api_state,
                 &actor,
                 &source,
                 request_id.as_deref(),
@@ -133,7 +172,7 @@ pub(super) async fn create_workflow_schedule(
                         "invalid catchup_policy '{v}'; valid values: skip_all, most_recent, window, unbounded"
                     );
                     schedule_create_audit_failed(
-                        &api_state,
+                        api_state,
                         &actor,
                         &source,
                         request_id.as_deref(),
@@ -158,7 +197,7 @@ pub(super) async fn create_workflow_schedule(
                     "calendar '{cal_name}' not found; create it first with POST /calendars"
                 );
                 schedule_create_audit_failed(
-                    &api_state,
+                    api_state,
                     &actor,
                     &source,
                     request_id.as_deref(),

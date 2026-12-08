@@ -2100,6 +2100,30 @@
               "description": "Machine-readable rejection detail, naming the rule that refused the target (allowlist, scheme, or IP literal)."
             }
           ]
+        },
+        {
+          "status": 403,
+          "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. No run starts. One failed workflow.start audit row records the refusal.",
+          "fields": [
+            {
+              "name": "error",
+              "type": "string",
+              "required": true,
+              "description": "The refusal message."
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "required": true,
+              "description": "Always 'reserved_workflow_type'."
+            },
+            {
+              "name": "workflow_name",
+              "type": "string",
+              "required": true,
+              "description": "The reserved workflow type."
+            }
+          ]
         }
       ],
       "error_responses": [
@@ -2259,6 +2283,44 @@
               "name": "reason",
               "type": "string",
               "description": "The gate's stated reason."
+            }
+          ]
+        },
+        {
+          "status": 403,
+          "description": "A reserved name or type (issue #2972). Error code `reserved_signal_namespace`: the signal name starts with a reserved agent answer prefix, such as `tool_approval:`, and only the answer route of its kind delivers it. Error code `reserved_workflow_type`: the workflow type is reserved for the agent runtime, such as `agent_compensation`, and only an engine call starts it. No signal lands and no run starts. One failed workflow.signal_with_start audit row records the refusal.",
+          "fields": [
+            {
+              "name": "error",
+              "type": "string",
+              "required": true,
+              "description": "The refusal message. For a reserved signal name it names the answer route of its kind."
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "required": true,
+              "description": "'reserved_signal_namespace' or 'reserved_workflow_type'."
+            },
+            {
+              "name": "workflow_name",
+              "type": "string",
+              "description": "The reserved workflow type. Present for 'reserved_workflow_type'."
+            },
+            {
+              "name": "reserved_prefix",
+              "type": "string",
+              "description": "The reserved prefix of the signal name. Present for 'reserved_signal_namespace'."
+            },
+            {
+              "name": "answer_kind",
+              "type": "string",
+              "description": "'approval', 'authorization', or null when no management API route accepts the name. Present for 'reserved_signal_namespace'."
+            },
+            {
+              "name": "answer_route",
+              "type": "string",
+              "description": "The by-id answer route of the kind, or null. Present for 'reserved_signal_namespace'."
             }
           ]
         }
@@ -2456,6 +2518,30 @@
               "name": "reason",
               "type": "string",
               "description": "The gate's stated reason."
+            }
+          ]
+        },
+        {
+          "status": 403,
+          "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. No run starts and no update is admitted. One failed workflow.update_with_start audit row records the refusal.",
+          "fields": [
+            {
+              "name": "error",
+              "type": "string",
+              "required": true,
+              "description": "The refusal message."
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "required": true,
+              "description": "Always 'reserved_workflow_type'."
+            },
+            {
+              "name": "workflow_name",
+              "type": "string",
+              "required": true,
+              "description": "The reserved workflow type."
             }
           ]
         }
@@ -2807,6 +2893,32 @@
         {
           "status": 500,
           "description": "Database error."
+        }
+      ],
+      "additional_responses": [
+        {
+          "status": 403,
+          "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. The source run is of that type, so no run starts. One failed workflow.rerun audit row records the refusal.",
+          "fields": [
+            {
+              "name": "error",
+              "type": "string",
+              "required": true,
+              "description": "The refusal message."
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "required": true,
+              "description": "Always 'reserved_workflow_type'."
+            },
+            {
+              "name": "workflow_name",
+              "type": "string",
+              "required": true,
+              "description": "The reserved workflow type."
+            }
+          ]
         }
       ]
     },
@@ -3690,6 +3802,32 @@
           "status": 503,
           "description": "An admission gate blocks new starts for the fork (issue #618), a shard migration moved the source during the fork (retry; the retry follows the forwarding pointer), the node has not finished start-up, or the audit insert failed. The fork commits with its audit row, so no fork exists after a 503, and a retry is safe."
         }
+      ],
+      "additional_responses": [
+        {
+          "status": 403,
+          "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. The source run is of that type, so no fork starts. One failed workflow.fork audit row records the refusal.",
+          "fields": [
+            {
+              "name": "error",
+              "type": "string",
+              "required": true,
+              "description": "The refusal message."
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "required": true,
+              "description": "Always 'reserved_workflow_type'."
+            },
+            {
+              "name": "workflow_name",
+              "type": "string",
+              "required": true,
+              "description": "The reserved workflow type."
+            }
+          ]
+        }
       ]
     },
     {
@@ -4448,6 +4586,32 @@
         {
           "status": 503,
           "description": "An admission gate blocks the trigger, or the run started but the audit record insert failed."
+        }
+      ],
+      "additional_responses": [
+        {
+          "status": 403,
+          "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. No run starts. One failed dag.trigger audit row records the refusal.",
+          "fields": [
+            {
+              "name": "error",
+              "type": "string",
+              "required": true,
+              "description": "The refusal message."
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "required": true,
+              "description": "Always 'reserved_workflow_type'."
+            },
+            {
+              "name": "workflow_name",
+              "type": "string",
+              "required": true,
+              "description": "The reserved workflow type."
+            }
+          ]
         }
       ]
     },
@@ -5882,6 +6046,32 @@
         {
           "status": 500,
           "description": "Database error."
+        }
+      ],
+      "additional_responses": [
+        {
+          "status": 403,
+          "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. One item names a reserved type, so no item starts. One failed batch.start audit row records the refusal.",
+          "fields": [
+            {
+              "name": "error",
+              "type": "string",
+              "required": true,
+              "description": "The refusal message."
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "required": true,
+              "description": "Always 'reserved_workflow_type'."
+            },
+            {
+              "name": "workflow_name",
+              "type": "string",
+              "required": true,
+              "description": "The reserved workflow type."
+            }
+          ]
         }
       ]
     },
@@ -9104,6 +9294,32 @@
           "status": 500,
           "description": "Database error."
         }
+      ],
+      "additional_responses": [
+        {
+          "status": 403,
+          "description": "The target workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it, so no trigger is stored. This route has no audit operation.",
+          "fields": [
+            {
+              "name": "error",
+              "type": "string",
+              "required": true,
+              "description": "The refusal message."
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "required": true,
+              "description": "Always 'reserved_workflow_type'."
+            },
+            {
+              "name": "workflow_name",
+              "type": "string",
+              "required": true,
+              "description": "The reserved workflow type."
+            }
+          ]
+        }
       ]
     },
     {
@@ -9340,6 +9556,32 @@
           "status": 500,
           "description": "Database error."
         }
+      ],
+      "additional_responses": [
+        {
+          "status": 403,
+          "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. So no schedule of it is stored. One failed schedule.create audit row records the refusal.",
+          "fields": [
+            {
+              "name": "error",
+              "type": "string",
+              "required": true,
+              "description": "The refusal message."
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "required": true,
+              "description": "Always 'reserved_workflow_type'."
+            },
+            {
+              "name": "workflow_name",
+              "type": "string",
+              "required": true,
+              "description": "The reserved workflow type."
+            }
+          ]
+        }
       ]
     },
     {
@@ -9508,6 +9750,32 @@
         {
           "status": 500,
           "description": "Database error."
+        }
+      ],
+      "additional_responses": [
+        {
+          "status": 403,
+          "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. The stored schedule targets it, so the patch writes nothing. One failed schedule.update audit row records the refusal.",
+          "fields": [
+            {
+              "name": "error",
+              "type": "string",
+              "required": true,
+              "description": "The refusal message."
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "required": true,
+              "description": "Always 'reserved_workflow_type'."
+            },
+            {
+              "name": "workflow_name",
+              "type": "string",
+              "required": true,
+              "description": "The reserved workflow type."
+            }
+          ]
         }
       ]
     },

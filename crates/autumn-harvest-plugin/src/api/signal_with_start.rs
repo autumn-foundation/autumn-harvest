@@ -5,7 +5,9 @@ use super::auth::has_harvest_admin_access;
 use super::db_access::{PoolConn, acquire_conn, db_conn_for_shard};
 use super::errors::{map_error, quota_exceeded_body};
 use super::parsing::parse_reuse_policy;
-use super::reserved_names::{AnswerRouteForm, RefusalAudit, refuse_reserved_signal};
+use super::reserved_names::{
+    AnswerRouteForm, RefusalAudit, refuse_reserved_signal, refuse_reserved_workflow_type,
+};
 use super::start_support::{
     clamp_info_default_sla, probe_committed_sws_replay, reject_empty_workflow_id,
     reject_reserved_idempotency_key, workflow_has_resolving_debounce,
@@ -49,8 +51,8 @@ pub async fn signal_with_start_workflow(
 
     let route = "POST /workflows/{workflow_name}/signal-with-start";
 
-    // Refuse a reserved signal name first, before the replay probe and before any start (issue
-    // #2972). The webhook receiver and the connector dispatch call this handler, so the check
+    // Refuse a reserved signal name or workflow type first, before the replay probe and before any
+    // start (issue #2972). The webhook receiver and the connector dispatch call this handler, so the check
     // covers them too. The request names its run by business id, so the refusal names the by-id
     // answer route.
     {
@@ -73,6 +75,13 @@ pub async fn signal_with_start_workflow(
             &refusal,
         )
         .await
+        {
+            return response;
+        }
+        // A reserved workflow type starts only through an engine call. So refuse it here too,
+        // before the registry check, which would answer `404` for an unregistered type.
+        if let Some(response) =
+            refuse_reserved_workflow_type(&api_state, &workflow_name, &refusal).await
         {
             return response;
         }

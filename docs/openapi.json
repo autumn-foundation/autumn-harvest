@@ -2043,6 +2043,35 @@
           "400": {
             "description": "Invalid input layout."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "description": "The refusal message.",
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "description": "Always 'reserved_workflow_type'.",
+                      "type": "string"
+                    },
+                    "workflow_name": {
+                      "description": "The reserved workflow type.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "error_code",
+                    "workflow_name"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The target workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it, so no trigger is stored. This route has no audit operation."
+          },
           "404": {
             "description": "The source or target workflow name is not registered."
           },
@@ -4291,6 +4320,35 @@
           "400": {
             "description": "Invalid cron expression or missing required fields."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "description": "The refusal message.",
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "description": "Always 'reserved_workflow_type'.",
+                      "type": "string"
+                    },
+                    "workflow_name": {
+                      "description": "The reserved workflow type.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "error_code",
+                    "workflow_name"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. So no schedule of it is stored. One failed schedule.create audit row records the refusal."
+          },
           "404": {
             "description": "The target workflow name is not registered."
           },
@@ -4544,6 +4602,35 @@
           },
           "400": {
             "description": "Malformed schedule id, unknown/typo'd body field (the body is rejected with deny-unknown-fields semantics), workflow_name present in the body (not editable), DAG schedule row, invalid cron/interval expression or timezone, unknown overlap/skip/catchup policy, unknown calendar, or a timezone-only patch on a row whose stored schedule expression is unparseable. Nothing is written."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "description": "The refusal message.",
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "description": "Always 'reserved_workflow_type'.",
+                      "type": "string"
+                    },
+                    "workflow_name": {
+                      "description": "The reserved workflow type.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "error_code",
+                    "workflow_name"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. The stored schedule targets it, so the patch writes nothing. One failed schedule.update audit row records the refusal."
           },
           "404": {
             "description": "Schedule not found."
@@ -7942,6 +8029,35 @@
             },
             "description": "Success."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "description": "The refusal message.",
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "description": "Always 'reserved_workflow_type'.",
+                      "type": "string"
+                    },
+                    "workflow_name": {
+                      "description": "The reserved workflow type.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "error_code",
+                    "workflow_name"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. No run starts. One failed dag.trigger audit row records the refusal."
+          },
           "404": {
             "description": "DAG not found."
           },
@@ -9624,6 +9740,35 @@
           },
           "401": {
             "description": "The caller lacks harvest admin access."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "description": "The refusal message.",
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "description": "Always 'reserved_workflow_type'.",
+                      "type": "string"
+                    },
+                    "workflow_name": {
+                      "description": "The reserved workflow type.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "error_code",
+                    "workflow_name"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. One item names a reserved type, so no item starts. One failed batch.start audit row records the refusal."
           },
           "409": {
             "description": "atomic=true and at least one item failed validation or was blocked by an admission gate."
@@ -12806,6 +12951,35 @@
           "401": {
             "description": "Admin authentication required."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "description": "The refusal message.",
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "description": "Always 'reserved_workflow_type'.",
+                      "type": "string"
+                    },
+                    "workflow_name": {
+                      "description": "The reserved workflow type.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "error_code",
+                    "workflow_name"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. The source run is of that type, so no fork starts. One failed workflow.fork audit row records the refusal."
+          },
           "404": {
             "description": "Execution not found, or the workflow type of the source is not registered on this node (a fork would fail on every worker, as for a rerun)."
           },
@@ -13582,6 +13756,35 @@
           },
           "401": {
             "description": "Admin authentication required."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "description": "The refusal message.",
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "description": "Always 'reserved_workflow_type'.",
+                      "type": "string"
+                    },
+                    "workflow_name": {
+                      "description": "The reserved workflow type.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "error_code",
+                    "workflow_name"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. The source run is of that type, so no run starts. One failed workflow.rerun audit row records the refusal."
           },
           "404": {
             "description": "Execution not found, or its workflow type is no longer registered."
@@ -14908,6 +15111,46 @@
           "401": {
             "description": "id_reuse_policy=terminate_if_running requires admin authentication."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "answer_kind": {
+                      "description": "'approval', 'authorization', or null when no management API route accepts the name. Present for 'reserved_signal_namespace'.",
+                      "type": "string"
+                    },
+                    "answer_route": {
+                      "description": "The by-id answer route of the kind, or null. Present for 'reserved_signal_namespace'.",
+                      "type": "string"
+                    },
+                    "error": {
+                      "description": "The refusal message. For a reserved signal name it names the answer route of its kind.",
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "description": "'reserved_signal_namespace' or 'reserved_workflow_type'.",
+                      "type": "string"
+                    },
+                    "reserved_prefix": {
+                      "description": "The reserved prefix of the signal name. Present for 'reserved_signal_namespace'.",
+                      "type": "string"
+                    },
+                    "workflow_name": {
+                      "description": "The reserved workflow type. Present for 'reserved_workflow_type'.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "error_code"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "A reserved name or type (issue #2972). Error code `reserved_signal_namespace`: the signal name starts with a reserved agent answer prefix, such as `tool_approval:`, and only the answer route of its kind delivers it. Error code `reserved_workflow_type`: the workflow type is reserved for the agent runtime, such as `agent_compensation`, and only an engine call starts it. No signal lands and no run starts. One failed workflow.signal_with_start audit row records the refusal."
+          },
           "404": {
             "description": "Workflow function not registered."
           },
@@ -15243,6 +15486,35 @@
           "401": {
             "description": "Requires admin authentication only when the request can forcibly cancel a currently-ACTIVE (RUNNING/PAUSED) prior — i.e. the resolved active-conflict behavior is Terminate (issue #685): conflict_policy=terminate_existing (any reuse_policy), or reuse_policy=terminate_if_running with the default/omitted conflict_policy. Non-destructive combinations — e.g. reuse_policy=terminate_if_running combined with conflict_policy=use_existing (the idempotent-starter shape) or conflict_policy=fail — cannot cancel a live run and do NOT require admin. Returned when admin is required and admin auth is absent. Outside the dev profile, with no declared auth boundary, also returned to any caller with no scoped token or admin session (issue #1802)."
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "description": "The refusal message.",
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "description": "Always 'reserved_workflow_type'.",
+                      "type": "string"
+                    },
+                    "workflow_name": {
+                      "description": "The reserved workflow type.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "error_code",
+                    "workflow_name"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. No run starts. One failed workflow.start audit row records the refusal."
+          },
           "404": {
             "description": "Workflow function not registered."
           },
@@ -15419,6 +15691,35 @@
           },
           "401": {
             "description": "id_reuse_policy=terminate_if_running requires admin authentication."
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "error": {
+                      "description": "The refusal message.",
+                      "type": "string"
+                    },
+                    "error_code": {
+                      "description": "Always 'reserved_workflow_type'.",
+                      "type": "string"
+                    },
+                    "workflow_name": {
+                      "description": "The reserved workflow type.",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "error",
+                    "error_code",
+                    "workflow_name"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The workflow type is reserved for the agent runtime (issue #2972), such as `agent_compensation`. Only an engine call starts a run of it. No run starts and no update is admitted. One failed workflow.update_with_start audit row records the refusal."
           },
           "404": {
             "description": "Workflow function not registered."

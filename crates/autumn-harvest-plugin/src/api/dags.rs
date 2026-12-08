@@ -6,6 +6,7 @@ use super::decode::decode_graph_history;
 use super::errors::map_error;
 use super::list_query::fanout_list_json;
 use super::parsing::parse_execution_id;
+use super::reserved_names::{RefusalAudit, refuse_reserved_workflow_type};
 use super::shard_loads::load_schedules_from_shards;
 use super::state::HarvestApiState;
 use super::workflow_bodies::{
@@ -213,21 +214,31 @@ pub(super) async fn get_dag_run_graph(
     (axum::http::StatusCode::OK, Json(response)).into_response()
 }
 
-#[allow(clippy::too_many_lines)]
+/// `POST /dags/{dag_name}/trigger` — start a run of a registered DAG.
+///
+/// A DAG run is a run of the type `dag_name`. So a reserved type gets `403`
+/// before any other check (issue #2972).
 pub async fn trigger_dag_run(
     Extension(api_state): Extension<HarvestApiState>,
     Path(dag_name): Path<String>,
     headers: axum::http::HeaderMap,
     Json(request): Json<DagTriggerRequest>,
-) -> Result<(axum::http::StatusCode, Json<StartWorkflowResponse>), AutumnError> {
-    trigger_dag_run_inner(
-        &api_state,
-        dag_name,
-        &headers,
-        request,
-        "POST /dags/{dag_name}/trigger",
-    )
-    .await
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
+    let route = "POST /dags/{dag_name}/trigger";
+    let (actor, source, request_id) = audit_context(&headers, &api_state);
+    let refusal = RefusalAudit {
+        target_type: TARGET_DAG,
+        request_id: request_id.as_deref(),
+        ..RefusalAudit::workflow(&actor, OP_DAG_TRIGGER, Some(&dag_name), route, &source)
+    };
+    if let Some(response) = refuse_reserved_workflow_type(&api_state, &dag_name, &refusal).await {
+        return response;
+    }
+    trigger_dag_run_inner(&api_state, dag_name, &headers, request, route)
+        .await
+        .into_response()
 }
 
 /// Shared implementation of the HTTP trigger route and the MCP `start_{dag}`
