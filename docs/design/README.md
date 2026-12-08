@@ -11,6 +11,7 @@ files by path.
 |---|---|---|
 | Design record for an issue | `docs/design/` | `DESIGN-<issue>.md` |
 | Design record for a feature with no single issue | `docs/design/` | `DESIGN-<slug>.md` |
+| Phase record of a design split by phase | `docs/design/` | `DESIGN-<issue>-<n>-<phase-slug>.md`, linked from its hub `DESIGN-<issue>.md` |
 | Architecture decision | [`docs/adr/`](../adr/) | `NNNN-<slug>.md` |
 | Implementation plan | [`docs/plans/`](../plans/) | `YYYY-MM-DD-<slug>.md` |
 | R&D note, spike or preregistration | [`docs/rnd/`](../rnd/) | `YYYY-MM-DD-<slug>.md` |
@@ -37,5 +38,6 @@ is offline and operator-governed. `DESIGN-2383.md` holds its plan.
 strategies are workflows over durable child runs, scored by verifiers.
 `DESIGN-2450.md` holds its plan.
 [ADR 0023](../adr/0023-write-reversibility.md) records why a tool call
-carries a reversibility class, and `DESIGN-write-reversibility.md` holds
-its plan.
+carries a reversibility class. `DESIGN-2972.md` is the hub
+of its plan. The phase records hang off the hub. Each one,
+`DESIGN-2972-<n>-<slug>.md`, holds the plan of one phase.

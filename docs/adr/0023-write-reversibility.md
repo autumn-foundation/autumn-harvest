@@ -161,5 +161,13 @@ authorization proofs of [ADR 0022](0022-end-user-authorization.md).
   it. So it expires no later than its token, and a fixed hook discards it.
 - Compensation under an operator grant, when the user's grant cannot reach
   the inverse, needs an amendment to ADR 0022.
-- The plan, the phases, the proof targets and the tests are in
-  [the design record](../design/DESIGN-write-reversibility.md).
+- The plan is in [the design hub](../design/DESIGN-2972.md)
+  and its phase records:
+  [phase 0](../design/DESIGN-2972-0-types.md),
+  [phase 1](../design/DESIGN-2972-1-shadow.md),
+  [phase 2](../design/DESIGN-2972-2-unknown-outcome.md),
+  [phase 3](../design/DESIGN-2972-3-compensation.md),
+  [phase 4](../design/DESIGN-2972-4-mcp.md) and
+  [phase 5](../design/DESIGN-2972-5-ledger-export.md). The
+  hub holds the shared model and the phase index. Each phase record holds
+  the proof targets and the tests of its phase.
