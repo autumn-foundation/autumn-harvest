@@ -5,6 +5,7 @@ use super::auth::has_harvest_admin_access;
 use super::db_access::{PoolConn, acquire_conn, db_conn_for_shard};
 use super::errors::{map_error, quota_exceeded_body};
 use super::parsing::parse_reuse_policy;
+use super::reserved_names::{AnswerRouteForm, RefusalAudit, refuse_reserved_signal};
 use super::start_support::{
     clamp_info_default_sla, probe_committed_sws_replay, reject_empty_workflow_id,
     reject_reserved_idempotency_key, workflow_has_resolving_debounce,
@@ -47,6 +48,35 @@ pub async fn signal_with_start_workflow(
     use axum::response::IntoResponse as _;
 
     let route = "POST /workflows/{workflow_name}/signal-with-start";
+
+    // Refuse a reserved signal name first, before the replay probe and before any start (issue
+    // #2972). The webhook receiver and the connector dispatch call this handler, so the check
+    // covers them too. The request names its run by business id, so the refusal names the by-id
+    // answer route.
+    {
+        let (actor, source, request_id) = audit_context(&headers, &api_state);
+        let refusal = RefusalAudit {
+            request_id: request_id.as_deref(),
+            idempotency_key: request.idempotency_key.as_deref(),
+            ..RefusalAudit::workflow(
+                &actor,
+                OP_WORKFLOW_SIGNAL_WITH_START,
+                Some(&workflow_name),
+                route,
+                &source,
+            )
+        };
+        if let Some(response) = refuse_reserved_signal(
+            &api_state,
+            &request.signal_name,
+            AnswerRouteForm::BusinessId,
+            &refusal,
+        )
+        .await
+        {
+            return response;
+        }
+    }
 
     if matches!(
         request.id_reuse_policy.as_deref(),

@@ -12,6 +12,7 @@ use super::workflow_detail::render_workflow_detail_page;
 use crate::api::HarvestApiState;
 use crate::api::db_conn_for_execution;
 use crate::api::parse_execution_id;
+use crate::api::{AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, ReservedSignal};
 use autumn_harvest::audit::OP_WORKFLOW_CANCEL;
 use autumn_harvest::audit::OP_WORKFLOW_PAUSE;
 use autumn_harvest::audit::OP_WORKFLOW_RESET;
@@ -293,6 +294,9 @@ pub(super) async fn resume_workflow_ui(
     Ok(axum::response::Redirect::to(&redirect_url).into_response())
 }
 
+// One linear form handler: refusal, payload checks, delivery, audit and render. A split would only
+// move the lines.
+#[allow(clippy::too_many_lines)]
 pub(super) async fn signal_workflow_ui(
     Extension(api_state): Extension<HarvestApiState>,
     headers: axum::http::HeaderMap,
@@ -311,9 +315,23 @@ pub(super) async fn signal_workflow_ui(
     } else {
         serde_json::from_str(payload_str).map_err(|e| format!("Invalid JSON payload: {e}"))
     };
-    let (status, error_summary, flash) = match payload_result {
-        Err(e) => (STATUS_FAILED, Some(e.clone()), url_encode(&e)),
-        Ok(payload_json) => {
+    // A reserved name answers an agent wait, so this form never sends one (issue #2972). The
+    // check runs on the decoded form field, before any delivery. The audit row keeps the error
+    // code, and the page shows the message, which names the answer route.
+    let reserved = ReservedSignal::check(&form.signal_name, AnswerRouteForm::Execution);
+    let mut shown_error: Option<String> = None;
+    let (status, error_summary, flash) = match (reserved, payload_result) {
+        (Some(refusal), _) => {
+            let msg = refusal.message();
+            shown_error = Some(msg.clone());
+            (
+                STATUS_FAILED,
+                Some(RESERVED_SIGNAL_NAMESPACE.to_owned()),
+                url_encode(&msg),
+            )
+        }
+        (None, Err(e)) => (STATUS_FAILED, Some(e.clone()), url_encode(&e)),
+        (None, Ok(payload_json)) => {
             let cap = api_state
                 .runtime()
                 .ok()
@@ -379,7 +397,7 @@ pub(super) async fn signal_workflow_ui(
     // limit. `conn` is dropped first: the render acquires its own
     // connection, and holding two at once can deadlock a pool-size-one
     // shard.
-    let Some(error) = error_summary else {
+    let Some(error) = shown_error.or(error_summary) else {
         drop(conn);
         let redirect_url = format!("../../workflows/{id}?flash={flash}");
         return Ok(axum::response::Redirect::to(&redirect_url).into_response());

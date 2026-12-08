@@ -5645,6 +5645,70 @@ async fn detail_page_signal_action_with_invalid_payload_preserves_entered_values
     );
 }
 
+/// The Vantage signal form refuses a reserved signal name (issue #2972).
+///
+/// The page shows the refusal and names the answer route. No signal row
+/// lands. One failed audit row has the source `ui` and the error code.
+#[tokio::test]
+async fn detail_page_signal_action_refuses_a_reserved_name() {
+    let (database_url, _container) = setup_test_database_url().await;
+    let exec_id =
+        insert_workflow_on_url(&database_url, ShardId::new(0), "signal_wf4", "signal-4").await;
+
+    let app = build_single_shard_ui_app(&database_url);
+    let (status, _headers, html) = post_form(
+        &app,
+        &format!("/workflows/{exec_id}/signal"),
+        "signal_name=tool_approval%3A0%3A0%3Ac1&payload=%7B%22decision%22%3A%22approve%22%7D",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a refused signal must render the detail page directly: {html}"
+    );
+    assert!(
+        html.contains("/workflows/{id}/agent-answers/approval/{signal_name}"),
+        "the refusal must name the answer route: {html}"
+    );
+    assert!(
+        html.contains(r#"value="tool_approval:0:0:c1""#),
+        "the entered signal name must be redisplayed: {html}"
+    );
+
+    let mut conn = AsyncPgConnection::establish(&database_url)
+        .await
+        .expect("connect for the refusal assertions");
+    let signals: i64 = diesel::sql_query(format!(
+        "SELECT COUNT(*) AS value FROM harvest_signals WHERE workflow_exec_id = '{exec_id}'"
+    ))
+    .get_result::<CountValue>(&mut conn)
+    .await
+    .expect("signal count query")
+    .value;
+    assert_eq!(signals, 0, "a refused signal must send nothing");
+
+    let audits: i64 = diesel::sql_query(format!(
+        "SELECT COUNT(*) AS value FROM harvest_audit_log \
+         WHERE target_id = '{exec_id}' AND operation = 'workflow.signal' AND source = 'ui' \
+         AND status = 'failed' AND error_summary = 'reserved_signal_namespace' \
+         AND actor = 'anonymous'"
+    ))
+    .get_result::<CountValue>(&mut conn)
+    .await
+    .expect("audit count query")
+    .value;
+    assert_eq!(audits, 1, "the refusal must write one failed UI audit row");
+    let others: i64 = diesel::sql_query(format!(
+        "SELECT COUNT(*) AS value FROM harvest_audit_log WHERE target_id = '{exec_id}'"
+    ))
+    .get_result::<CountValue>(&mut conn)
+    .await
+    .expect("audit count query")
+    .value;
+    assert_eq!(others, 1, "the refusal must write no other audit row");
+}
+
 /// Detail page shows a "Jump to event" control in large histories.
 #[tokio::test]
 async fn detail_page_has_jump_to_event_n_control() {

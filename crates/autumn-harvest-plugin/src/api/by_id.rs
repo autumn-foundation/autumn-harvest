@@ -5,8 +5,9 @@ use super::children::list_workflow_children;
 use super::db_access::acquire_conn;
 use super::errors::map_error;
 use super::lifecycle::{cancel_workflow, pause_workflow, resume_workflow};
+use super::reserved_names::{AnswerRouteForm, RefusalAudit, refuse_reserved_signal};
 use super::signal_query::{
-    QueryWorkflowResponse, query_workflow, query_workflow_post, signal_workflow,
+    QueryWorkflowResponse, query_workflow, query_workflow_post, signal_request_key, signal_workflow,
 };
 use super::stack::get_workflow_stack;
 use super::state::HarvestApiState;
@@ -317,6 +318,10 @@ pub(super) async fn list_workflow_children_by_id(
     finalize_by_id(out, exec_id)
 }
 
+/// The route template of the by-id signal route.
+const SIGNAL_BY_ID_ROUTE: &str =
+    "POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}";
+
 /// `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` — signal by business
 /// id. The `SignalAck` body is re-wrapped to include the resolved `execution_id`.
 pub(super) async fn signal_workflow_by_id(
@@ -326,6 +331,32 @@ pub(super) async fn signal_workflow_by_id(
     headers: axum::http::HeaderMap,
     Json(payload): Json<Value>,
 ) -> axum::response::Response {
+    // Refuse a reserved name first, before the business id resolves. A forge
+    // against an unknown id then gets `403`, not `404` (issue #2972).
+    let (actor, source, request_id) = audit_context(&headers, &api_state);
+    let target_id = format!("{workflow_name}/{workflow_id}");
+    let key = signal_request_key(&headers, query.idempotency_key.clone());
+    let refusal = RefusalAudit {
+        request_id: request_id.as_deref(),
+        idempotency_key: key.as_ref().ok().and_then(Option::as_deref),
+        ..RefusalAudit::workflow(
+            &actor,
+            OP_WORKFLOW_SIGNAL,
+            Some(&target_id),
+            SIGNAL_BY_ID_ROUTE,
+            &source,
+        )
+    };
+    if let Some(response) = refuse_reserved_signal(
+        &api_state,
+        &signal_name,
+        AnswerRouteForm::BusinessId,
+        &refusal,
+    )
+    .await
+    {
+        return response;
+    }
     let exec_id =
         match resolve_workflow_by_business_id(&api_state, &workflow_name, &workflow_id).await {
             Ok(id) => id,
@@ -334,7 +365,7 @@ pub(super) async fn signal_workflow_by_id(
                     &api_state,
                     &headers,
                     OP_WORKFLOW_SIGNAL,
-                    "POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}",
+                    SIGNAL_BY_ID_ROUTE,
                     &workflow_name,
                     &workflow_id,
                 )

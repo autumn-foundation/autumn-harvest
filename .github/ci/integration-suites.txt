@@ -418,6 +418,7 @@ linux        autumn-harvest-plugin  remote_tasks_integration         mcp,unified
 linux        autumn-harvest-plugin  replay_canary_integration        -                          -
 linux        autumn-harvest-plugin  replay_diagnosis_integration     -                          -
 linux        autumn-harvest-plugin  replay_sample_export_integration  -                          -
+linux        autumn-harvest-plugin  reserved_signal_namespaces       -                          -
 linux        autumn-harvest-plugin  retirement_check_integration     -                          -
 linux        autumn-harvest-plugin  retry_chain_routing_integration  -                          -
 linux        autumn-harvest-plugin  retry_override_integration       -                          -
