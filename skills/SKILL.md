@@ -70,7 +70,7 @@ autumn-web = { version = "0.11", features = ["ws"] }
 # ... plus standard deps (serde_json, jiff, uuid, tokio, tracing, etc.)
 ```
 
-The `db` feature (default) pulls Diesel + diesel-async. Requirements: Postgres 12+. CI runs Harvest's own DB suites on Postgres 16 and does not test 12 to 15.
+The `db` feature (default) pulls Diesel + diesel-async. Requirements: Postgres 13+. CI runs Harvest's own DB suites on Postgres 16 and does not test 13 to 15.
 
 ## Defining Workflows
 

@@ -3263,10 +3263,10 @@ pub mod db {
                 failures.push(format!("{name}: could not reconnect to drop it"));
                 continue;
             };
-            // `WITH (FORCE)` is PostgreSQL 13+, and the engine supports 12+
-            // (README). On 12 it is a *syntax error*, and these failures are
-            // only recorded. So every scenario would silently leak its
-            // databases against a supported server. Reuse the sibling
+            // `WITH (FORCE)` needs PostgreSQL 13+. A developer can point the
+            // harness at an older local server. On 12 it is a *syntax error*,
+            // and these failures are only recorded. So every scenario would
+            // silently leak its databases there. Reuse the sibling
             // harness's version-neutral drop, not a second definition.
             super::super::claim_bench_support::db::drop_database_version_neutral(&mut admin, name)
                 .await;

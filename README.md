@@ -1122,16 +1122,12 @@ The embedded Vantage UI (`harvest_ui_router`, typically mounted at `/api/harvest
   release pinned in `rust-toolchain.toml` (currently 1.99.1); `rustup`
   installs it on the first `cargo` call. CI uses the same pin, so a new
   stable release changes CI only when that file changes.
-- Postgres 12+ — except for `cargo dev`, whose `dev-runtime-managed` tier
+- Postgres 13+ — except for `cargo dev`, whose `dev-runtime-managed` tier
   downloads one for you. CI runs Harvest's own DB suites on Postgres 16 and
-  does not test 12 to 15.
-  - On Postgres 12, `gen_random_uuid()` comes only from `pgcrypto`. Put the
-    schema that holds `pgcrypto` on the `search_path` of every Harvest
-    migration and every Harvest connection. Otherwise a migration or a
-    throttled start fails with `gen_random_uuid() does not exist`. This
-    hits an install outside `public`, or a second install in another
-    schema ([assay 18](docs/assays/0018-postgres-12-pgcrypto-schema.md)).
-    Postgres 13 and later have the function in core.
+  does not test 13 to 15. Postgres 12 is not supported: it has
+  `gen_random_uuid()` only through `pgcrypto`, and an install outside
+  `public` fails there
+  ([assay 18](docs/assays/0018-postgres-12-pgcrypto-schema.md)).
 - The `db` feature is enabled by default and pulls Diesel + diesel-async; build
   with `--no-default-features` for pure compile-checks on systems without
   libpq.

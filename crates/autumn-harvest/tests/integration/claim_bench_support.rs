@@ -2862,10 +2862,11 @@ mod pure_tests {
 
     /// No cleanup here may reach for `DROP DATABASE ... WITH (FORCE)`.
     ///
-    /// That clause is `PostgreSQL` 13+ and the engine supports 12+ (README).
-    /// Every cleanup site discards its result, because a failed cleanup must
-    /// not fail the run. So on 12 the statement is a syntax error that
-    /// vanishes, and the database leaks instead.
+    /// That clause needs `PostgreSQL` 13+. The README floor is 13+, but a
+    /// developer can point the harness at an older local server. Every cleanup
+    /// site discards its result, because a failed cleanup must not fail the
+    /// run. So on 12 the statement is a syntax error that vanishes, and the
+    /// database leaks instead.
     /// [`db::drop_database_version_neutral`] is the version-neutral
     /// replacement.
     ///
@@ -2895,9 +2896,8 @@ mod pure_tests {
                 assert!(
                     !trimmed.contains(needle),
                     "{}:{} emits the PostgreSQL 13+ clause: {trimmed}\n\
-                     The engine supports Postgres 12+ and cleanup results are \
-                     discarded, so on 12 this is a syntax error that leaks the \
-                     database silently. Use db::drop_database_version_neutral.",
+                     Cleanup results are discarded, so on an older local server \
+                     this is a syntax error that leaks the database silently. Use db::drop_database_version_neutral.",
                     file,
                     index + 1,
                 );
@@ -3509,10 +3509,11 @@ pub mod db {
         }
     }
 
-    /// `DROP DATABASE`, on every `PostgreSQL` the engine supports.
+    /// `DROP DATABASE`, on every `PostgreSQL` server version.
     ///
-    /// `DROP DATABASE ... WITH (FORCE)` is tidier but is `PostgreSQL` 13+, and the
-    /// engine supports 12+ (see the README). On 12 it is a *syntax error*.
+    /// `DROP DATABASE ... WITH (FORCE)` is tidier but needs `PostgreSQL` 13+. The
+    /// README floor is 13+, but a developer can point the harness at an older
+    /// local server. On 12 the clause is a *syntax error*.
     /// Every caller here ignores the result, because a cleanup that fails must
     /// not fail the run. So the database silently accumulates forever instead.
     /// Terminate-then-drop is version-neutral and equivalent in effect.
