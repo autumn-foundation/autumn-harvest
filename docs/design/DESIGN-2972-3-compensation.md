@@ -281,12 +281,25 @@ compensation branch leaves P false for good.
 | Fence | P | Compensation |
 |---|---|---|
 | `VersionCas` | `version == v0`, a write counter | At `post_version`: restore with `If-Match post_version`. At `v0`: a no-op write with `If-Match v0`, which returns `Fenced`. Else: `Conflict`. |
-| `KeyedCreate` | the name N from the effect key is absent | Present at `post_version`: delete by N with `If-Match post_version`, and keep N reserved until `valid_until` plus the zombie horizon. Present at another version: `Conflict`, and the object stays. Absent: create a tombstone at N with `IfAbsent`, which returns `Fenced`. |
+| `KeyedCreate` | the name N from the effect key is absent | Present at `post_version`: delete by N with `If-Match post_version`, and keep N reserved for good. Present at another version: `Conflict`, and the object stays. Absent: create a tombstone at N with `IfAbsent`, which returns `Fenced`. |
 
 A `KeyedCreate` forward records `post_version` from the create. The name
 stops a second create at N only. It does not stop a later writer from
 editing the object. So a target that cannot guard a delete by version is
 capped at `Residue`.
+
+The reservation of N never expires. A late forward can arrive after any
+time-based horizon, because a tool can spawn a detached task. A released
+name makes `IfAbsent` true again, and that late forward then creates the
+object after the compensation. A target qualifies for `Clean` in one of two
+ways:
+
+- It keeps the reservation or the tombstone at N for good.
+- It enforces a deadline that the forward request carries, and it refuses
+  a create after that deadline atomically. The reservation can then end at
+  that deadline.
+
+A target that does neither is capped at `Residue`.
 
 These are no fence: a key dedupe with no pre-emption, a content-hash ETag, a
 delete by id, a harness-side tombstone, and any MCP server claim.

@@ -137,8 +137,16 @@ today.
 - A new `reversibility` argument of `#[workflow(mcp)]` sets the class of a
   workflow. `McpWorkflowDescriptor` carries it.
 - Each `start_{wf}` tool emits `destructiveHint: true` and
-  `idempotentHint: false`, unless its descriptor declares a class. A
-  declared class sets both hints.
+  `idempotentHint: false` by default.
+- A declared class sets `destructiveHint` only. Only `Clean` emits
+  `destructiveHint: false`, because the harness can take the change back.
+  `Residue` and `Irreversible` keep `destructiveHint: true`.
+- The class never sets `idempotentHint`. A compensable workflow can still
+  create a new object on each start. Only a separate `idempotent` argument
+  of `#[workflow(mcp)]` sets `idempotentHint: true`. That argument means
+  that a repeated start with the same input has no effect beyond the first
+  start. This matches the split of `reversibility()` and `idempotent()` on
+  a tool.
 - The Tasks route reads the descriptor (`mcp_tasks.rs:774-790`,
   `1199-1212`). The workflow-tool route passes the hint to autumn-web only
   if autumn-web's route API carries annotations.
@@ -173,7 +181,7 @@ hold the two criteria that span every phase.
 | File | Case | Phase |
 |---|---|---|
 | MCP adapter unit tests | A missing entry fails closed. A changed definition demotes its pair. The adapter refuses a constant, model text or an unconfirmed `$.result` target. A digest mismatch refuses an undo. `readOnlyHint = true` with no entry gates as top. `idempotentHint = true` sets neither `idempotent()` nor `reconciles()`. A forward that was a no-op does not compensate. After drift, a waived tool asks again. | 4 |
-| `crates/autumn-harvest-plugin` tests | Each `start_{wf}` tool emits `destructiveHint: true` with no declared class. A declared class sets `destructiveHint` and `idempotentHint` on the Tasks route. | 4 |
+| `crates/autumn-harvest-plugin` tests | Each `start_{wf}` tool emits `destructiveHint: true` with no declared class. A declared `Clean` class sets `destructiveHint: false` on the Tasks route, and `Residue` keeps it `true`. A declared class leaves `idempotentHint: false`. Only the `idempotent` argument sets `idempotentHint: true`. | 4 |
 
 ## 10. Gate and what it ships
 
