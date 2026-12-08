@@ -101,3 +101,72 @@ provable winner when exactly one other sibling resolves before `c`. So a
 list of the sibling resolve positions, sorted once per decision, answers
 each loser from its first three entries. The walk then runs once per
 decision, not once per loser.
+
+## The change
+
+`settle_holds` now keeps a `RaceOutcomes` memo for its batch. On the first
+request for a decision, the memo walks the siblings once. It records the
+resolve position of each sibling that resolves, then sorts the pairs. An
+activity resolves at its first outcome in `SourceTerminals`. A timer
+resolves at its first fire after it starts. `source_race_winner` reads the
+sorted prefix that resolves before the cancel of its loser. It leaves the
+loser out, and stops after two candidates. So it reads at most three
+entries. `held_for_its_winner` passes the decision range that it already
+holds, so the winner no longer walks the run again.
+
+The rule is the same. A sibling counts when it resolves before the loser
+cancel, and exactly one counting sibling is the winner. The old walk
+returned the first counting sibling by position. With exactly one, the
+first by position and the first by resolve order are the same sibling. A
+batch with no held loser never asks the memo, and an empty `HashMap` does
+not allocate.
+
+Two tests cover the change.
+`the_terminal_index_finds_the_winner_that_the_scan_finds` compares the
+memo with the reference scan on 25,443 race histories. It now shares one
+memo across every loser of a history, as a batch does.
+`each_decision_of_a_history_ranks_its_own_race` asks about two races in two
+decisions. It fails when the memo keeps one ranking for the whole history.
+
+## After
+
+Same harness, same host, same session.
+
+| Shape | K | Total Ir before | Total Ir after | Delta | `settle_holds` before | `settle_holds` after | Delta |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `hold` | 100 | 6,836,962 | 4,560,073 | -33.3% | 3,286,201 | 1,013,730 | -69.2% |
+| `hold` | 200 | 20,956,064 | 11,787,115 | -43.8% | 12,626,880 | 3,462,358 | -72.6% |
+| `hold` | 400 | 71,660,253 | 34,816,500 | -51.4% | 49,505,292 | 12,665,966 | -74.4% |
+| `hold` | 800 | 266,973,945 | 119,103,838 | -55.4% | 196,155,609 | 48,289,929 | -75.4% |
+| `scope` | 100 | 7,206,837 | 4,946,593 | -31.4% | 3,626,066 | 1,370,240 | -62.2% |
+| `scope` | 200 | 22,200,272 | 13,054,408 | -41.2% | 13,812,904 | 4,671,458 | -66.2% |
+| `scope` | 400 | 76,510,664 | 39,723,092 | -48.1% | 53,867,635 | 17,084,481 | -68.3% |
+| `scope` | 800 | 283,928,377 | 136,180,811 | -52.0% | 212,832,437 | 65,089,289 | -69.4% |
+| `serve` | 1000 | 119,647,242 | 119,642,917 | -0.004% | | | |
+
+`source_race_winner` falls from 37,202,604 to 267,897 `Ir` for `hold` at
+K=400 (-99.3%), and from 148,727,621 to 535,567 at K=800 (-99.6%). It now
+grows linearly in K. The `serve` control holds no loser, and moves within
+the `RandomState` noise of its `HashSet`.
+
+dhat, `hold` at K=400:
+
+| | Before | After |
+|---|---:|---:|
+| Total bytes | 1,961,830 | 1,962,042 |
+| Total blocks | 15,237 | 15,239 |
+| Peak bytes | 1,636,439 | 1,636,439 |
+
+The memo costs two blocks, 212 bytes in all, for one decision.
+
+## What remains
+
+At K=400 after the change, the self cost of `held_for_its_winner` is 24.21%
+of `hold`, and `resolve_activity` is 26.68%. Both still scan the history
+once per activity. `held_for_its_winner` finds the fork position of the
+loser with `position`, then finds its source position with
+`scheduled_occurrence` and `nth_scheduled`. Each is O(N) per loser, so the
+hold path stays quadratic. One index of scheduled positions per batch could
+answer each of them with a lookup. `resolve_activity` is a public entry
+point that the worker calls once per activity, so an index there needs a
+change to its signature. Both are left for a later change.

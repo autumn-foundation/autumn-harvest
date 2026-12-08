@@ -1803,6 +1803,7 @@ pub fn settle_holds(
     // Only a held loser reads the index, so a batch with no hold never builds it.
     let mut terminals = None;
     let mut decisions = DecisionVerdicts::default();
+    let mut outcomes = RaceOutcomes::default();
     batch
         .into_iter()
         .map(|(id, resolution)| {
@@ -1815,6 +1816,7 @@ pub fn settle_holds(
                 source_events,
                 terminals,
                 &mut decisions,
+                &mut outcomes,
                 id,
                 &served,
             ) {
@@ -1843,6 +1845,7 @@ fn held_for_its_winner(
     source_events: &[WorkflowEvent],
     terminals: &SourceTerminals,
     decisions: &mut DecisionVerdicts,
+    outcomes: &mut RaceOutcomes,
     id: ActivityExecId,
     served: &HashSet<ActivityExecId>,
 ) -> bool {
@@ -1869,7 +1872,13 @@ fn held_for_its_winner(
     if !same_decision {
         return false;
     }
-    let Some(winner) = source_race_winner(source_events, terminals, source_index) else {
+    let Some(winner) = source_race_winner(
+        source_events,
+        terminals,
+        outcomes,
+        source_batch.clone(),
+        source_index,
+    ) else {
         return false;
     };
     let fork_winner = fork_batch.start + (winner - source_batch.start);
@@ -1995,7 +2004,7 @@ fn decision_siblings(events: &[WorkflowEvent], index: usize) -> std::ops::Range<
 }
 
 /// The source index of the provable winner of the race that the source loser
-/// at `index` lost.
+/// at `index` lost. `siblings` is the [`decision_siblings`] run of `index`.
 ///
 /// A race schedules its branches in one decision. The source cancels a loser
 /// only after a branch resolves. So the winner is a sibling whose outcome
@@ -2005,6 +2014,8 @@ fn decision_siblings(events: &[WorkflowEvent], index: usize) -> std::ops::Range<
 fn source_race_winner(
     source_events: &[WorkflowEvent],
     terminals: &SourceTerminals,
+    outcomes: &mut RaceOutcomes,
+    siblings: std::ops::Range<usize>,
     index: usize,
 ) -> Option<usize> {
     let WorkflowEvent::ActivityScheduled {
@@ -2014,29 +2025,85 @@ fn source_race_winner(
         return None;
     };
     let cancelled = terminals.first_terminal(*loser)?;
-    let resolved_before = |sibling: usize| {
-        match &source_events[sibling] {
-        WorkflowEvent::ActivityScheduled { activity_id, .. } => terminals
-            .first_outcome(*activity_id)
-            .is_some_and(|outcome| outcome < cancelled),
-        // A cancelled timer lost, so only a fired timer can win.
-        WorkflowEvent::TimerStarted { timer_id, .. } => source_events[sibling + 1..cancelled]
-            .iter()
-            .any(|event| matches!(event, WorkflowEvent::TimerFired { timer_id: fired } if fired == timer_id)),
-        _ => false,
-    }
-    };
-    let mut winners = decision_siblings(source_events, index)
-        .filter(|sibling| *sibling != index && resolved_before(*sibling));
+    // The ranked list is in resolve order, so the siblings that resolve
+    // before the cancel are a prefix. The walk stops after two of them.
+    let mut winners = outcomes
+        .of_decision(source_events, terminals, siblings)
+        .iter()
+        .take_while(|(resolved, _)| *resolved < cancelled)
+        .filter(|(_, sibling)| *sibling != index)
+        .map(|(_, sibling)| *sibling);
     let winner = winners.next()?;
     winners.next().is_none().then_some(winner)
 }
 
+/// The siblings of each source decision that one batch has ranked by their
+/// resolve position.
+///
+/// Every held loser of a race sits in the same decision. The resolve position
+/// of a sibling does not depend on the loser that asks. Without the memo, each
+/// of K losers walks the K siblings again, so a batch costs K × K lookups.
+/// With it, each decision costs one walk and one sort.
+#[derive(Default)]
+struct RaceOutcomes {
+    /// The `(resolve position, sibling index)` pairs of the siblings that
+    /// resolve, in ascending order. The key is the start of the source run.
+    by_start: HashMap<usize, Vec<(usize, usize)>>,
+}
+
+impl RaceOutcomes {
+    /// The ranked siblings of the decision run `siblings`.
+    ///
+    /// [`decision_siblings`] returns a maximal run of commands, so its start
+    /// fixes its end. The start is therefore a complete key.
+    fn of_decision(
+        &mut self,
+        source_events: &[WorkflowEvent],
+        terminals: &SourceTerminals,
+        siblings: std::ops::Range<usize>,
+    ) -> &[(usize, usize)] {
+        self.by_start.entry(siblings.start).or_insert_with(|| {
+            let mut ranked = siblings
+                .filter_map(|sibling| {
+                    resolved_at(source_events, terminals, sibling).map(|at| (at, sibling))
+                })
+                .collect::<Vec<_>>();
+            ranked.sort_unstable();
+            ranked
+        })
+    }
+}
+
+/// The source position where the command at `sibling` resolves, if it does.
+///
+/// An activity resolves at its first terminal that is not a race loser. A
+/// timer resolves at its first fire after it starts. A cancelled timer lost,
+/// so only a fired timer can win.
+fn resolved_at(
+    source_events: &[WorkflowEvent],
+    terminals: &SourceTerminals,
+    sibling: usize,
+) -> Option<usize> {
+    match &source_events[sibling] {
+        WorkflowEvent::ActivityScheduled { activity_id, .. } => {
+            terminals.first_outcome(*activity_id)
+        }
+        WorkflowEvent::TimerStarted { timer_id, .. } => source_events[sibling + 1..]
+            .iter()
+            .position(|event| {
+                matches!(event, WorkflowEvent::TimerFired { timer_id: fired } if fired == timer_id)
+            })
+            .map(|after| sibling + 1 + after),
+        _ => None,
+    }
+}
+
 /// The terminal positions of each source activity, found in one pass.
 ///
-/// [`source_race_winner`] asks two questions per sibling of each held loser.
-/// A scan of the source per question makes a batch of K losers cost O(K³).
-/// This index answers each question with one lookup, so the batch is O(K²).
+/// [`source_race_winner`] asks for the cancel position of each held loser.
+/// [`RaceOutcomes`] asks for the outcome position of each sibling. A scan of
+/// the source per question made a batch of K losers cost O(K³). This index
+/// answers each question with one lookup.
 struct SourceTerminals {
     /// The index of the first terminal of each activity, and the index of its
     /// first terminal that is not a race loser.
@@ -3190,10 +3257,13 @@ mod tests {
         let mut provable = 0_usize;
         for source in &histories {
             let terminals = SourceTerminals::of(source);
+            // One memo serves every loser of the history, as in a batch.
+            let mut outcomes = RaceOutcomes::default();
             for index in 0..source.len() {
                 let expected = race_winner_by_scan(source, index);
+                let siblings = decision_siblings(source, index);
                 assert_eq!(
-                    source_race_winner(source, &terminals, index),
+                    source_race_winner(source, &terminals, &mut outcomes, siblings, index),
                     expected,
                     "loser at {index} of {source:#?}"
                 );
@@ -3203,6 +3273,54 @@ mod tests {
         // The histories reach both answers, so the check is not vacuous.
         assert!(provable > 0, "no history has a provable winner");
         assert_eq!(histories.len(), 25_443);
+    }
+
+    #[test]
+    fn each_decision_of_a_history_ranks_its_own_race() {
+        // Two races in two decisions. `a1` wins the first, and `b2` the second.
+        let [a1, a2, b1, b2] = [(); 4].map(|()| ActivityExecId::new());
+        let lost = |id| WorkflowEvent::ActivityFailed {
+            activity_id: id,
+            error: RACE_LOSER_ERROR.to_string(),
+            attempt: 1,
+            error_type: "Error".to_string(),
+            non_retryable: true,
+            details: None,
+        };
+        let won = |id| WorkflowEvent::ActivityCompleted {
+            activity_id: id,
+            output: json!("won"),
+        };
+        let source = vec![
+            started(json!({})),
+            scheduled(a1, "a", json!({})),
+            scheduled(a2, "a", json!({})),
+            won(a1),
+            lost(a2),
+            scheduled(b1, "b", json!({})),
+            scheduled(b2, "b", json!({})),
+            won(b2),
+            lost(b1),
+        ];
+        let terminals = SourceTerminals::of(&source);
+        let mut outcomes = RaceOutcomes::default();
+        let mut winner_of = |index| {
+            let siblings = decision_siblings(&source, index);
+            source_race_winner(&source, &terminals, &mut outcomes, siblings, index)
+        };
+        assert_eq!(winner_of(2), Some(1));
+        assert_eq!(winner_of(5), Some(6));
+        // Asking again reads the memo, and the answers stay the same.
+        assert_eq!(winner_of(2), Some(1));
+        assert_eq!(winner_of(5), Some(6));
+        for index in [2, 5] {
+            assert_eq!(
+                race_winner_by_scan(&source, index),
+                winner_of(index),
+                "loser at {index}"
+            );
+        }
+        assert_eq!(outcomes.by_start.len(), 2);
     }
 
     #[test]
