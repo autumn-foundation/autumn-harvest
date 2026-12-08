@@ -4,6 +4,10 @@
 
 Accepted.
 
+Amended by issue #2972: only the `authorization` answer route of the
+management API delivers an answer. See
+[the amendment](#amendment-the-answer-route-issue-2972).
+
 ## Context
 
 - An agent often acts for one end user. A tool that calls a third-party
@@ -72,7 +76,8 @@ call.
   more ask, never a call without a credential.
 - Whoever can send a signal to the run can end a wait. Guard the signal
   path as you guard the approval path. The worst case is the bound of
-  waits, then a refusal.
+  waits, then a refusal. The amendment below narrows this path on the
+  management API.
 - Each wait has its own signal name. A late answer to one wait never ends
   the next wait of the same call.
 - The request goes into workflow history. It must hold no secret. The
@@ -87,3 +92,44 @@ call.
   sets the search attribute `agent_authorization` with its notice, so the
   cross-run read lists only those runs. The attribute stays set, because
   the history decides which waits are open.
+
+## Amendment: the answer route (issue #2972)
+
+### Context
+
+- The decision above sent the answer as an ordinary signal. Any caller
+  that could send a signal could therefore send `Connected` or `Declined`.
+  A forged `Declined` refused the call. A forged `Connected` cost one more
+  ask.
+- An approval had the same gap, and there a forged `Edit` ran a gated tool
+  with arguments of the caller's choice.
+  [`DESIGN-2972.md`](../design/DESIGN-2972.md#16-reserved-signal-namespaces)
+  section 1.6 holds the fix.
+
+### Decision
+
+- `tool_authorization:` and `undo_authorization:` are reserved signal
+  prefixes, in `autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES`.
+- Each generic signal ingress of the management API refuses a name under
+  them with `403` and the error code `reserved_signal_namespace`. MCP Tasks
+  shows such a wait as text, never as an elicitation.
+- The management API delivers the answer only through
+  `POST /workflows/{id}/agent-answers/authorization/{signal_name}` and its
+  by-id form. The route decodes the payload as an `AuthorizationAnswer`.
+  It needs the answer grant: the `admin` scope, or a custom role that names
+  the route.
+- A connect relay then holds the `authorization` routes only. It cannot
+  send an approval.
+- `postgres::authorize` and `sqlite::authorize` do not change. They are app
+  code, and the app owns their trust.
+
+### Consequences
+
+- A connect page that posted the answer to the generic signal route must
+  move to the answer route. A relay that uses an API token needs an `admin`
+  token, because a token has no role.
+  [The upgrade note](../upgrading/agent-answer-routes.md) gives the steps
+  and the role `agent-connect-relay`.
+- Each answer writes one `workflow.agent_answer` audit row with the actor.
+  Each refused forge writes one failed row under the operation of its
+  ingress.

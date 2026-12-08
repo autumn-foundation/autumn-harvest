@@ -317,7 +317,7 @@ it.
 | Scope | Reaches | Denied (`403`) |
 |---|---|---|
 | `read` | Every `ReadOnly` and `PublicSafe` route. | Every mutating route. |
-| `mutate` | Every route except the admin-only ones. | `POST /admin/tokens`, `DELETE /admin/tokens/{id}`. |
+| `mutate` | Every route except the admin-only ones. | `POST /admin/tokens`, `DELETE /admin/tokens/{id}`, and the four agent answer routes `POST .../agent-answers/{approval,authorization}/{signal_name}`. |
 | `admin` | Every route. | Nothing. |
 
 The `read` gate uses the same `audit::CLASSIFIED_ROUTES` taxonomy as the
@@ -330,6 +330,17 @@ management is there because a token that mints tokens can copy itself. No
 management route publishes a workflow module today. A future publish route
 runs code, so it goes in the same list. A guard test fails if a mutating
 `/admin/tokens` or `/modules` route is missing from it.
+
+The agent answer routes are there for a second reason (issue #2972). An
+answer releases a gated tool call, and an approval `Edit` runs it with new
+arguments. So the answer grant is the `admin` scope, or a
+[custom role](#custom-roles) that names the route of the kind. A guard test
+fails if an `/agent-answers/` route is missing from the list. Each generic
+signal ingress refuses a reserved answer name with `403`
+`reserved_signal_namespace`, so the `mutate` scope cannot answer there
+either. A token has no role, so a token relay needs an `admin` token. A
+relay that needs a narrow grant signs in through the role layer. See
+[the upgrade note](upgrading/agent-answer-routes.md#3-the-answer-grant).
 
 Every scope deny writes an `authz.deny` audit row. See
 [Deny audit](#deny-audit-issue-1803).

@@ -583,8 +583,9 @@ no token.
 - Ships: the registry, `tool_undo` and the workspace suffix undo.
 - Ships: `agent_compensation` with `UndoSource`, and `undo_authorization`.
 - Ships: the `undo` answer routes with the decode of the undo request, and
-  the post-terminal route, on both backends. `agent_compensation` joins
-  `RESERVED_WORKFLOW_TYPES`. The name builders of `tool_undo`,
+  the post-terminal route, on both backends. `agent_compensation` is
+  already in `RESERVED_WORKFLOW_TYPES`: the reserved-namespace fix put it
+  there before this phase. The name builders of `tool_undo`,
   `undo_authorization` and `undo_request` join the prefix test of
   [hub section 1.6][h16].
 - Ships: the memory and swarm compensations, keyed by their legacy keys.

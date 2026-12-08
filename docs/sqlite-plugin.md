@@ -609,6 +609,7 @@ stores, so it can be a subset of the Postgres body.
 | `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output` |
 | `GET /workflows/by-id/{workflow_name}/{workflow_id}` | also `/result` |
 | `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` | |
+| `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `.../authorization/{signal_name}` | admin or a role that names the route. Also by-id. See [Agent answers](#agent-answers) |
 | `GET /workflows/count` | `group_by`, `workflow_name`, `state`, `started_after`, `started_before`, `limit_groups` (#2468) |
 | `GET /workflows/summaries` | admin only. Always empty: this backend never demotes a run |
 | `GET /workflows/registered/{name}/schema`, `/interface` | |
@@ -663,6 +664,35 @@ marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
 Every other management route answers `501` and links the epic.
+
+### Agent answers
+
+A name under a reserved prefix, such as `tool_approval:`, answers an agent
+wait (issue #2972). The SQLite API follows the Postgres rules of
+[Agent answers](management-api.md#agent-answers-issue-2972):
+
+- The signal route, the by-id signal route and signal-with-start refuse a
+  reserved name with `403` `reserved_signal_namespace`. The MCP tool
+  `signal_{wf}` calls the signal route, so it refuses too. MCP Tasks shows
+  a reserved wait as text and refuses an answer to it.
+- Start, signal-with-start, schedule create and the DAG trigger refuse the
+  reserved workflow type `agent_compensation` with `403`
+  `reserved_workflow_type`.
+- A key under `agent_answer:` gets `400` on the signal routes and on
+  signal-with-start.
+- The four answer routes deliver an answer. Each one takes the Harvest
+  admin gate as a route layer, so it needs the answer grant: the `admin`
+  scope or a role that names the route. The by-id form reaches a durable
+  agent by its business id.
+- Each refusal writes one failed audit row to the Harvest file, under the
+  operation of its route. Each answer request writes one
+  `workflow.agent_answer` row. A tenant route names the tenant in the row.
+- The webhook and connector trigger refuses a reserved name and a reserved
+  type with the same `403`, and writes no row, because it has no request
+  context.
+- One difference: a body that is not JSON gets `400` `undecodable_answer`
+  with an audit row. On Postgres the request extractor refuses it first,
+  with no row.
 
 ## Schedules and retention
 
@@ -928,7 +958,9 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
   epic. Neither runs the request unchecked.
 - **The workflow routes write no audit row.** On Postgres, a start, a
   signal, a cancel and the other mutations each write one. On SQLite,
-  `GET /admin/audit` lists the token and deny rows only.
+  `GET /admin/audit` lists the token and deny rows. It also lists each
+  refusal of a reserved name or type, and each agent answer (issue #2972).
+  See [Agent answers](#agent-answers).
 - The token and audit routes serve the control Harvest. No
   `/tenants/{key}/..` route serves them.
 

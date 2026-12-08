@@ -238,7 +238,7 @@ them:
   the call.
 
 [Section 1.6](#16-reserved-signal-namespaces) closes the gap. The gap does
-not depend on this design, so it gets its own fix.
+not depend on this design, so it gets its own fix. That fix has landed.
 
 ### 0.3 Corrections to the report
 
@@ -667,13 +667,22 @@ compensates a terminal run. Its input names refs and a requester. So a
 generic start of it would forge an undo.
 
 - A second constant, `autumn_harvest_agent::RESERVED_WORKFLOW_TYPES`, holds
-  the reserved types. Phase 3 adds `agent_compensation` to it.
+  the reserved types. The fix ships it with `agent_compensation` in it.
+- **Deviation, deliberate.** The first plan put `agent_compensation` in the
+  list in phase 3. The fix reserves it now, for the reason that reserves all
+  six prefixes at once. A reservation before use costs nothing, and no app
+  can adopt the name in the meantime. The reservation also makes each
+  refusal of a start ingress testable before phase 3.
 - Each generic ingress that can start a run of a named type refuses a
   reserved type with `403` and the error code `reserved_workflow_type`.
 - On Postgres that is start, signal-with-start, update-with-start,
   `batch_start`, a schedule create or update, rerun and fork. On SQLite it is
   start and signal-with-start.
+- The fix also refuses a reserved type on the Postgres DAG trigger and
+  completion trigger routes, and on the SQLite schedule create and DAG
+  trigger routes. [As built](#as-built) lists each one.
 - `agent_compensation` has no `#[workflow(mcp)]`, so no MCP tool starts it.
+  The MCP tool list also leaves out each reserved type.
 - A reset stays open. It keeps the workflow id and replays the recorded
   input, which the post-terminal route stamped.
 - Only the post-terminal route starts the type, through an engine call.
@@ -728,10 +737,11 @@ alone cannot see a new ingress.
   their variants.
 - Each call must sit in an allow list, marked `reserved-checked` or
   `embedder-api`. The `embedder-api` mark fits `sqlite::agent::decide`.
-- Today the list starts with `ui/workflow_actions.rs:329`,
+- At planning time the list started with `ui/workflow_actions.rs:329`,
   `mcp_tasks.rs:2030`, `sqlite/api.rs:1339`, `sqlite/triggers.rs:57`,
   `sqlite/agent.rs:45`, `:136` and `:215`, and `sqlite/driver.rs:1093` and
-  `:1113`.
+  `:1113`. The shipped audit keys each entry by file, enclosing function
+  and callee, not by line. [As built](#as-built) gives the list.
 - A new call site fails the `lint` job until someone classifies it.
 
 **The answer routes.** One route pair serves each answer kind. So a custom
@@ -842,6 +852,9 @@ routes, a SQLite app could answer a wait only from in-process Rust.
 **Phase.** The fix of the shipped gap does not depend on this design. It
 gets its own issue, and it should land before phase 1.
 
+**Status: landed.** The commits of the fix cite #2972. The changes from this
+plan are in [As built](#as-built).
+
 - It ships both constants, the refusal at each generic ingress, the build
   check of bindings and the `agent_answer:` key prefix.
 - It ships the `approval` and `authorization` answer routes on both
@@ -861,8 +874,9 @@ gets its own issue, and it should land before phase 1.
   phase 2 gate includes the tests below. If the fix has not landed, phase 2
   ships it.
 - Phase 2 adds the `reconcile` answer routes. Phase 3 adds the `undo`
-  answer routes, the post-terminal route and `agent_compensation` in
-  `RESERVED_WORKFLOW_TYPES`.
+  answer routes, the post-terminal route and the `agent_compensation`
+  workflow. The fix already put `agent_compensation` in
+  `RESERVED_WORKFLOW_TYPES`, so phase 3 does not add it again.
 
 **Tests.**
 
@@ -892,6 +906,121 @@ gets its own issue, and it should land before phase 1.
 | `crates/autumn-harvest-agent/src/approval.rs` unit tests | `approval_signal` and `authorization_signal` each return a name under a prefix of `RESERVED_SIGNAL_PREFIXES`. Phases 2 and 3 add their name builders to this test. | fix |
 
 The phase 2 and phase 3 records add the rows that use the answers.
+
+#### As built
+
+The fix landed as planned above, with the changes below. Each one is
+recorded here so that the plan and the code agree.
+
+**Where the constants live.**
+
+- `crates/autumn-harvest-agent/src/reserved.rs` holds
+  `RESERVED_SIGNAL_PREFIXES`, one constant per prefix,
+  `RESERVED_WORKFLOW_TYPES`, the lookups `reserved_signal_prefix`,
+  `is_reserved_signal_name` and `is_reserved_workflow_type`, and
+  `AnswerKind`. The agent crate root re-exports each one.
+- `AnswerKind` maps a kind to its route segment and its accepted prefixes.
+  It is not `#[non_exhaustive]`. So the `reconcile` and `undo` kinds of
+  phases 2 and 3 break each `match` until the code handles them.
+- The engine crate cannot depend on the agent crate. It holds the four
+  route templates in `autumn_harvest::audit::AGENT_ANSWER_ROUTES`. A plugin
+  test and a CLI test compare their own copies with that list.
+
+**The reserved type.** `RESERVED_WORKFLOW_TYPES` holds `agent_compensation`
+now, as stated above. The refusal reaches more ingresses than the plan
+lists:
+
+- Postgres: start, signal-with-start, update-with-start, `batch_start`,
+  schedule create, schedule update, rerun, fork, the DAG trigger route and
+  the completion trigger create route.
+- The completion trigger route has no audit operation. So its refusal
+  writes no audit row.
+- A `batch_start` with one reserved item refuses the whole batch.
+- Schedule trigger-now, schedule backfill and DLQ replay stay open. Each
+  one runs a stored schedule or re-queues a run that exists. No API path
+  can now store a schedule of a reserved type.
+- MCP: the tool list leaves out each reserved type, with a warning log. So
+  no `start_{wf}` or `start_{dag}` tool and no MCP Tasks tool starts one.
+- SQLite: start, signal-with-start, schedule create and the DAG trigger.
+  The webhook and connector trigger of the SQLite backend refuses the type
+  too, with no audit row, because it has no request context.
+
+**The refusal of a reserved name.**
+
+- The body of a `403` is `{error, error_code, reserved_prefix,
+  answer_kind, answer_route}`. `answer_route` is `null` for
+  `tool_reconcile:`, `tool_undo:` and `undo_request:`, which no route
+  accepts yet. The route has the form of the refusing ingress, by id or by
+  business id.
+- A batch `Signal` action is refused at submit. A dry run is not, because
+  a dry run checks no signal and writes nothing.
+- The Vantage signal form shows the refusal on the page with status `200`,
+  as it shows its other errors.
+- MCP Tasks: `tasks/update` refuses an answer to a reserved wait with the
+  JSON-RPC error `-32602`, not HTTP `403`. The error data is the `403` body
+  above. The refusal writes one failed `workflow.signal` row with the route
+  `MCP tasks/update`. A reserved wait reads as `working`, with the status
+  text `waiting for an agent answer: <name> (answer it on <route>)`.
+- The MCP tool `signal_{wf}` checks first, before the ownership check. Its
+  refusal row has the route `MCP tool: signal_{wf}`.
+- A refusal on a SQLite tenant route names the tenant in its audit route.
+
+**The answer routes.**
+
+- A name of another kind, or an unreserved name, gets `400` with the error
+  code `answer_kind_mismatch`. A payload that does not decode gets `400`
+  with `undecodable_answer`. Each `400` body also holds `answer_kind` and
+  `accepted_prefixes`.
+- The route delivers the decoded payload, encoded again. So an unknown
+  field is dropped and a default is filled in. The agent reads exactly
+  what the route checked.
+- `NewAuditRecord` has no field for the signal name. So the audit row of
+  an answer holds the decoded name in its route, in place of
+  `{signal_name}`.
+- Neither `Approval` nor `AuthorizationAnswer` has an actor field. So the
+  fix stamps no actor. The `reconcile` and `undo` routes of phases 2 and 3
+  do.
+- On Postgres, a body that is not JSON fails in the `Json` extractor. It
+  gets a `4xx` with no audit row. On SQLite and in Vantage it gets `400`
+  `undecodable_answer` with a row.
+- The SQLite by-id route delivers through `HarvestSqlite::signal_by_key`,
+  the command under `signal_by_workflow_id`. It returns the resolved
+  execution id, which the by-id answer carries.
+- The Vantage answer form writes its row under the API answer route, with
+  the source `ui`. Only an admin session sees the form and passes its route
+  layer. A custom role that names the API answer routes does not.
+
+**The call-site audit.** `cargo xtask audit signal-send-sites` parses the
+plugin source with `syn`. Its allow list `SITES` holds 21 calls when the fix
+lands. Each entry names a file, an enclosing function, a callee and a call
+count. A second call of a listed callee in one function fails too.
+
+| Mark | Sites |
+|---|---|
+| `reserved-checked` | `api/signal_query.rs` `deliver_signal`, `api/signal_with_start.rs` `signal_with_start_workflow`, `ui/workflow_actions.rs` `signal_workflow_ui`, `mcp_tasks.rs` `sqlite_tasks::answer`, four in `sqlite/api.rs` and one in `sqlite/triggers.rs` |
+| `embedder-api` | Four in `sqlite/agent.rs`, three handle methods in `sqlite/handle.rs` and the driver wrappers in `sqlite/driver.rs` |
+
+**The build check.** A connector binding or a webhook trigger that names a
+reserved signal panics at `HarvestPlugin::build`, as every other binding
+check does. A binding that names a reserved workflow type is not refused
+at build. The start route refuses it at run time with `403`.
+
+**Where the tests live.** The table above names one file for most rows. The
+code puts some of them elsewhere:
+
+- The answer route rows and the route walk are in submodules of
+  `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs`. A
+  Vantage walk reads the forms of the admin detail page, because Vantage has
+  no route list.
+- The MCP rows are in
+  `crates/autumn-harvest-plugin/tests/mcp_tools_integration.rs` and
+  `crates/autumn-harvest-plugin/tests/mcp_tasks_integration.rs`.
+- The SQLite rows are in the `reserved_parity`, `auth_parity` and
+  `trigger_parity` modules of
+  `crates/autumn-harvest-plugin/tests/sqlite_plugin.rs`.
+- The test of each failed audit row of a refusal is
+  `a_reserved_signal_refusal_writes_one_failed_audit_row` in
+  `crates/autumn-harvest-plugin/tests/authz_integration.rs`.
 
 ---
 
@@ -1076,6 +1205,8 @@ shadow data.
 a gap in code that ships today, so it gets its own issue and should land
 before phase 1. Phase 2 depends on it, and ships it if it has not landed.
 [Section 1.6](#16-reserved-signal-namespaces) holds its scope and tests.
+Status: landed. [As built](#as-built) records how the code differs from the
+plan, such as `agent_compensation`, which the fix already reserves.
 
 ---
 
