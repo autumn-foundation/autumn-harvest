@@ -6182,6 +6182,119 @@ async fn ui_trigger_now_takes_the_chain_cap_override_and_the_ceiling() {
     );
 }
 
+/// Issue #2969: a UI trigger-now takes the concurrency policy of the type,
+/// as the API trigger-now does. Commit `ea6c173c` gave that policy to the API
+/// route only, so a UI trigger started a run with no per-key limit.
+#[tokio::test]
+async fn ui_trigger_now_takes_the_concurrency_policy_and_its_override() {
+    let (database_url, _container) = overdue_read_database_url().await;
+    let pool = build_test_pool(&database_url);
+    // A unique name, so a run left over on a shared database is no overlap.
+    let workflow_name: &'static str =
+        Box::leak(format!("ui_trigger_conc_wf_{}", uuid::Uuid::new_v4().simple()).into_boxed_str());
+    let info = WorkflowInfo {
+        concurrency: Some(autumn_harvest::concurrency::ConcurrencyPolicy::new(
+            "input.tenant",
+            3,
+        )),
+        ..bare_workflow_info(workflow_name)
+    };
+    let registry = Arc::new(HandlerRegistry::new(vec![info], vec![]));
+    let schedule_id = insert_test_schedule(&database_url, "Workflow", workflow_name, false).await;
+    {
+        let mut conn = AsyncPgConnection::establish(&database_url)
+            .await
+            .expect("connect");
+        diesel::sql_query(
+            "UPDATE harvest_schedules SET workflow_input = '{\"tenant\":\"acme\"}'::jsonb \
+             WHERE id = $1",
+        )
+        .bind::<diesel::sql_types::Uuid, _>(schedule_id)
+        .execute(&mut conn)
+        .await
+        .expect("set the schedule input");
+    }
+    let api_state = HarvestApiState::new();
+    // Issue #1802: set the opt-out. This test exercises the handler, not auth.
+    api_state.set_allow_unauthenticated_mutations(true);
+    api_state.install_storage_pool(HarvestDbPool::from(pool.clone()));
+    api_state.install(HarvestApiRuntime::new(
+        Arc::clone(&registry),
+        Arc::new(autumn_harvest::scheduler::DagCatalog::default()),
+        Arc::new(Vec::new()),
+        Some("scheduler-only".to_string()),
+        vec!["default".to_string()],
+        SchedulerMonitor::offline(),
+        HarvestRetentionRuntime::disabled(autumn_harvest::RetentionConfig::default()),
+        ShardRouter::single(),
+    ));
+    let app = harvest_ui_router(api_state);
+    let url = database_url.clone();
+    let trigger = move |app: axum::Router| {
+        let url = url.clone();
+        async move {
+            let (status, _headers, _body) = post_form(
+                &app,
+                &format!("/schedules/{schedule_id}/trigger-now"),
+                String::new(),
+            )
+            .await;
+            assert!(
+                status.is_redirection(),
+                "UI trigger must redirect; got {status}"
+            );
+            let run = load_latest_workflow_execution_by_name_from_url(&url, workflow_name)
+                .await
+                .expect("triggered execution should exist");
+            let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+            let task: TaskConcurrency = diesel::sql_query(
+                "SELECT concurrency_key, concurrency_cap FROM harvest_task_queue \
+                 WHERE workflow_exec_id = $1",
+            )
+            .bind::<diesel::sql_types::Uuid, _>(run.id)
+            .get_result(&mut conn)
+            .await
+            .expect("the workflow task of the triggered run");
+            // Complete the run, so the next trigger is not an overlap.
+            diesel::sql_query(
+                "UPDATE harvest_workflow_executions \
+                 SET state = 'COMPLETED', completed_at = NOW() WHERE id = $1",
+            )
+            .bind::<diesel::sql_types::Uuid, _>(run.id)
+            .execute(&mut conn)
+            .await
+            .expect("complete the run");
+            (task.concurrency_key, task.concurrency_cap)
+        }
+    };
+
+    // The declared policy applies: the key comes from the schedule input.
+    let (key, cap) = trigger(app.clone()).await;
+    assert_eq!(key.as_deref(), Some("acme"));
+    assert_eq!(cap, Some(3));
+
+    // An operator override of the limit wins (issue #2407).
+    registry.run_defaults().write_through(
+        workflow_name,
+        autumn_harvest::run_defaults::RunDefaultFields {
+            concurrency_limit: Some(1),
+            ..autumn_harvest::run_defaults::RunDefaultFields::default()
+        },
+    );
+    let (key, cap) = trigger(app).await;
+    assert_eq!(key.as_deref(), Some("acme"));
+    assert_eq!(cap, Some(1));
+}
+
+/// The concurrency columns of one workflow task row.
+#[derive(diesel::QueryableByName)]
+struct TaskConcurrency {
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    concurrency_key: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    concurrency_cap: Option<i32>,
+}
+
 /// A bare `WorkflowInfo` that declares no durations.
 fn bare_workflow_info(name: &'static str) -> WorkflowInfo {
     WorkflowInfo {
