@@ -649,18 +649,7 @@ async fn execute_schedule_trigger_ui(
     // as the API trigger-now does. An operator override of the limit wins
     // (issue #2407).
     let (concurrency_key, concurrency_limit, concurrency_on_conflict) =
-        runtime.registry().concurrency_policy(workflow_name).map_or(
-            (
-                None,
-                None,
-                autumn_harvest::concurrency::ConcurrencyOnConflict::Defer,
-            ),
-            |policy| {
-                let key =
-                    autumn_harvest::concurrency::resolve_concurrency_key(policy.key_expr, &input);
-                (key, Some(policy.limit), policy.on_conflict)
-            },
-        );
+        runtime.registry().start_concurrency(workflow_name, &input);
     let result = start_or_load_workflow_execution_with_metrics_and_codecs(
         conn,
         StartWorkflowParams {
