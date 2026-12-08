@@ -9,6 +9,7 @@
 mod activity_ops;
 mod activity_pause;
 mod admin_status;
+mod agent_answers;
 mod audit_export;
 mod audit_list;
 mod auth;
@@ -89,6 +90,7 @@ mod workflow_detail;
 mod workflow_list;
 mod workflow_read;
 
+pub use agent_answers::{ANSWER_KIND_MISMATCH, UNDECODABLE_ANSWER};
 pub(crate) use audit_list::audit_context;
 pub use audit_list::run_batch_executor_once;
 pub(crate) use auth::{

@@ -7140,6 +7140,9 @@
             },
             "description": "Success."
           },
+          "403": {
+            "description": "A Signal action names a signal under a reserved agent prefix (error_code reserved_signal_namespace). No job is created."
+          },
           "500": {
             "description": "Database error."
           }
@@ -10012,6 +10015,379 @@
         "x-harvest-route-class": "read_only"
       }
     },
+    "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}": {
+      "post": {
+        "description": "Answer an agent approval wait of the current run of a business (workflow_name, workflow_id) (issue #2972). It serves a durable agent, whose execution id changes at continue-as-new. The route resolves the business id, then delivers as the execution id form does. The signal name must start with tool_approval:, and the body must decode as an Approval. The generic signal routes refuse a reserved name with 403, so this route is the only management API route that delivers one. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded Approval, not the raw body. Each request writes one workflow.agent_answer audit row. Its route_or_command holds the decoded signal name.",
+        "operationId": "post_workflows_by_id_by_workflow_name_by_workflow_id_agent_answers_approval_by_signal_name",
+        "parameters": [
+          {
+            "description": "Business workflow type name (uniqueness scope is (workflow_name, workflow_id)).",
+            "in": "path",
+            "name": "workflow_name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Business workflow id assigned by the embedder at start.",
+            "in": "path",
+            "name": "workflow_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The signal name of the wait, under tool_approval:. The match is case-sensitive and runs on the decoded segment.",
+            "in": "path",
+            "name": "signal_name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exactly-once delivery key. Wins over the idempotency_key query param. A present but empty or non-UTF-8 value is rejected with 400.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exactly-once delivery key. Lower precedence than the Idempotency-Key header.",
+            "in": "query",
+            "name": "idempotency_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "An Approval, tagged by its first field.",
+                "properties": {
+                  "arguments": {
+                    "description": "The arguments to run the call with. Required when verdict is edit."
+                  },
+                  "reason": {
+                    "description": "Why, for the model. Required when verdict is reject."
+                  },
+                  "verdict": {
+                    "description": "approve, edit or reject. It selects the variant."
+                  }
+                },
+                "required": [
+                  "verdict"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "execution_id": {},
+                    "ok": {},
+                    "routed_execution_id": {},
+                    "signal_delivered": {}
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "signal_delivered is false for a deduplicated retry. routed_execution_id is present only when the answer landed on another retry attempt.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The signal name is not under tool_approval: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as an Approval (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated request.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No run for (workflow_name, workflow_id).",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The payload exceeds max_signal_payload_bytes.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Database error.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The business id could not be resolved: an expected shard has no pool in this process, or its connection could not be acquired.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Answer an agent approval wait of the current run of a business (workflow_name, workflow_id) (issue #2972).",
+        "tags": [
+          "workflow"
+        ],
+        "x-harvest-idempotency": "Optional exactly-once delivery, with the Idempotency-Key header or the idempotency_key query param, as on the generic signal route. The route stores the caller key as agent_answer:{len}:{signal_name}:{key}, where len is the byte length of the signal name. So two answers that share a caller key never collide. Each generic signal ingress refuses a key under agent_answer: with 400, so no forger can claim the stored key first.",
+        "x-harvest-read-only": false,
+        "x-harvest-route-class": "mutating"
+      }
+    },
+    "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}": {
+      "post": {
+        "description": "Answer an agent authorization wait of the current run of a business (workflow_name, workflow_id) (issue #2972). It serves a durable agent, whose execution id changes at continue-as-new. The route resolves the business id, then delivers as the execution id form does. The signal name must start with tool_authorization: or undo_authorization:, and the body must decode as an AuthorizationAnswer. The generic signal routes refuse a reserved name with 403, so this route is the only management API route that delivers one. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded AuthorizationAnswer, not the raw body. Each request writes one workflow.agent_answer audit row. Its route_or_command holds the decoded signal name.",
+        "operationId": "post_workflows_by_id_by_workflow_name_by_workflow_id_agent_answers_authorization_by_signal_name",
+        "parameters": [
+          {
+            "description": "Business workflow type name (uniqueness scope is (workflow_name, workflow_id)).",
+            "in": "path",
+            "name": "workflow_name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Business workflow id assigned by the embedder at start.",
+            "in": "path",
+            "name": "workflow_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The signal name of the wait, under tool_authorization: or undo_authorization:. The match is case-sensitive and runs on the decoded segment.",
+            "in": "path",
+            "name": "signal_name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exactly-once delivery key. Wins over the idempotency_key query param. A present but empty or non-UTF-8 value is rejected with 400.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exactly-once delivery key. Lower precedence than the Idempotency-Key header.",
+            "in": "query",
+            "name": "idempotency_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "An AuthorizationAnswer, tagged by its first field.",
+                "properties": {
+                  "outcome": {
+                    "description": "connected or declined. It selects the variant."
+                  },
+                  "reason": {
+                    "description": "Why the user declined, for the model. Defaults to an empty string."
+                  }
+                },
+                "required": [
+                  "outcome"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "execution_id": {},
+                    "ok": {},
+                    "routed_execution_id": {},
+                    "signal_delivered": {}
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "signal_delivered is false for a deduplicated retry. routed_execution_id is present only when the answer landed on another retry attempt.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The signal name is not under tool_authorization: or undo_authorization: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as an AuthorizationAnswer (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated request.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No run for (workflow_name, workflow_id).",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The payload exceeds max_signal_payload_bytes.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Database error.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The business id could not be resolved: an expected shard has no pool in this process, or its connection could not be acquired.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Absent when resolution itself failed.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Answer an agent authorization wait of the current run of a business (workflow_name, workflow_id) (issue #2972).",
+        "tags": [
+          "workflow"
+        ],
+        "x-harvest-idempotency": "Optional exactly-once delivery, with the Idempotency-Key header or the idempotency_key query param, as on the generic signal route. The route stores the caller key as agent_answer:{len}:{signal_name}:{key}, where len is the byte length of the signal name. So two answers that share a caller key never collide. Each generic signal ingress refuses a key under agent_answer: with 400, so no forger can claim the stored key first.",
+        "x-harvest-read-only": false,
+        "x-harvest-route-class": "mutating"
+      }
+    },
     "/workflows/by-id/{workflow_name}/{workflow_id}/cancel": {
       "post": {
         "description": "Cancel the current run of a business (workflow_name, workflow_id). Admin-guarded (parity with POST /workflows/{id}/cancel). Resolves (workflow_name, workflow_id) to the current run: the single active (non-terminal) run if one exists, else the most recent terminal run, else 404 (never 500). Shard-aware. The resolved execution_id is returned on every response in the X-Harvest-Execution-Id header (and in the JSON body where present); acting by business id always reaches the live run even after a continue-as-new/reset fork.",
@@ -11024,6 +11400,17 @@
           },
           "400": {
             "description": "The idempotency key is empty, not UTF-8, or reserved, or the payload failed schema validation for this signal.",
+            "headers": {
+              "X-Harvest-Execution-Id": {
+                "description": "The execution id this call resolved to. Stamped on every response the delegate returns, success or error. Absent when resolution itself failed, so a 404 for an unknown (workflow_name, workflow_id) does not carry it.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The signal name is under a reserved agent prefix (error_code reserved_signal_namespace). The body names the answer route of its kind. Nothing is delivered.",
             "headers": {
               "X-Harvest-Execution-Id": {
                 "description": "The execution id this call resolved to. Stamped on every response the delegate returns, success or error. Absent when resolution itself failed, so a 404 for an unknown (workflow_name, workflow_id) does not carry it.",
@@ -12231,6 +12618,249 @@
           "workflow"
         ],
         "x-harvest-idempotency": "Idempotent: calling on an already-eligible task (scheduled_at <= now) returns advanced=false and performs no update. Calling twice after advancing also returns advanced=false on the second call.",
+        "x-harvest-read-only": false,
+        "x-harvest-route-class": "mutating"
+      }
+    },
+    "/workflows/{id}/agent-answers/approval/{signal_name}": {
+      "post": {
+        "description": "Answer an agent approval wait of one run (issue #2972). The signal name must start with tool_approval:, and the body must decode as an Approval. The generic signal routes refuse a reserved name with 403, so this route is the only management API route that delivers one. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded Approval, not the raw body. Each request writes one workflow.agent_answer audit row. Its route_or_command holds the decoded signal name.",
+        "operationId": "post_workflows_by_id_agent_answers_approval_by_signal_name",
+        "parameters": [
+          {
+            "description": "Execution UUID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The signal name of the wait, under tool_approval:. The match is case-sensitive and runs on the decoded segment.",
+            "in": "path",
+            "name": "signal_name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exactly-once delivery key. Wins over the idempotency_key query param. A present but empty or non-UTF-8 value is rejected with 400.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exactly-once delivery key. Lower precedence than the Idempotency-Key header.",
+            "in": "query",
+            "name": "idempotency_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "An Approval, tagged by its first field.",
+                "properties": {
+                  "arguments": {
+                    "description": "The arguments to run the call with. Required when verdict is edit."
+                  },
+                  "reason": {
+                    "description": "Why, for the model. Required when verdict is reject."
+                  },
+                  "verdict": {
+                    "description": "approve, edit or reject. It selects the variant."
+                  }
+                },
+                "required": [
+                  "verdict"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "routed_execution_id": {
+                      "description": "Present when the answer landed on another retry attempt. A UUID.",
+                      "type": "string"
+                    },
+                    "signal_delivered": {
+                      "description": "False for a deduplicated retry.",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "signal_delivered"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "description": "The signal name is not under tool_approval: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as an Approval (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
+          },
+          "401": {
+            "description": "Unauthenticated request."
+          },
+          "403": {
+            "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial."
+          },
+          "404": {
+            "description": "Execution not found."
+          },
+          "413": {
+            "description": "The payload exceeds max_signal_payload_bytes."
+          },
+          "500": {
+            "description": "Database error."
+          }
+        },
+        "summary": "Answer an agent approval wait of one run (issue #2972).",
+        "tags": [
+          "workflow"
+        ],
+        "x-harvest-idempotency": "Optional exactly-once delivery, with the Idempotency-Key header or the idempotency_key query param, as on the generic signal route. The route stores the caller key as agent_answer:{len}:{signal_name}:{key}, where len is the byte length of the signal name. So two answers that share a caller key never collide. Each generic signal ingress refuses a key under agent_answer: with 400, so no forger can claim the stored key first.",
+        "x-harvest-read-only": false,
+        "x-harvest-route-class": "mutating"
+      }
+    },
+    "/workflows/{id}/agent-answers/authorization/{signal_name}": {
+      "post": {
+        "description": "Answer an agent authorization wait of one run (issue #2972). The signal name must start with tool_authorization: or undo_authorization:, and the body must decode as an AuthorizationAnswer. The generic signal routes refuse a reserved name with 403, so this route is the only management API route that delivers one. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded AuthorizationAnswer, not the raw body. Each request writes one workflow.agent_answer audit row. Its route_or_command holds the decoded signal name.",
+        "operationId": "post_workflows_by_id_agent_answers_authorization_by_signal_name",
+        "parameters": [
+          {
+            "description": "Execution UUID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The signal name of the wait, under tool_authorization: or undo_authorization:. The match is case-sensitive and runs on the decoded segment.",
+            "in": "path",
+            "name": "signal_name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exactly-once delivery key. Wins over the idempotency_key query param. A present but empty or non-UTF-8 value is rejected with 400.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Exactly-once delivery key. Lower precedence than the Idempotency-Key header.",
+            "in": "query",
+            "name": "idempotency_key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "An AuthorizationAnswer, tagged by its first field.",
+                "properties": {
+                  "outcome": {
+                    "description": "connected or declined. It selects the variant."
+                  },
+                  "reason": {
+                    "description": "Why the user declined, for the model. Defaults to an empty string."
+                  }
+                },
+                "required": [
+                  "outcome"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "routed_execution_id": {
+                      "description": "Present when the answer landed on another retry attempt. A UUID.",
+                      "type": "string"
+                    },
+                    "signal_delivered": {
+                      "description": "False for a deduplicated retry.",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "ok",
+                    "signal_delivered"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "description": "The signal name is not under tool_authorization: or undo_authorization: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as an AuthorizationAnswer (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
+          },
+          "401": {
+            "description": "Unauthenticated request."
+          },
+          "403": {
+            "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial."
+          },
+          "404": {
+            "description": "Execution not found."
+          },
+          "413": {
+            "description": "The payload exceeds max_signal_payload_bytes."
+          },
+          "500": {
+            "description": "Database error."
+          }
+        },
+        "summary": "Answer an agent authorization wait of one run (issue #2972).",
+        "tags": [
+          "workflow"
+        ],
+        "x-harvest-idempotency": "Optional exactly-once delivery, with the Idempotency-Key header or the idempotency_key query param, as on the generic signal route. The route stores the caller key as agent_answer:{len}:{signal_name}:{key}, where len is the byte length of the signal name. So two answers that share a caller key never collide. Each generic signal ingress refuses a key under agent_answer: with 400, so no forger can claim the stored key first.",
         "x-harvest-read-only": false,
         "x-harvest-route-class": "mutating"
       }
@@ -14247,6 +14877,9 @@
           },
           "400": {
             "description": "The idempotency key is empty, not UTF-8, or reserved, or the payload failed schema validation for this signal."
+          },
+          "403": {
+            "description": "The signal name is under a reserved agent prefix (error_code reserved_signal_namespace). The body names the answer route of its kind. Nothing is delivered."
           },
           "404": {
             "description": "Execution not found."

@@ -67,6 +67,15 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         ("POST", "/workflows/{id}/reset"),
         ("POST", "/workflows/{id}/fork"),
         ("POST", "/workflows/{id}/signal/{signal_name}"),
+        // The agent answer routes (issue #2972). Each kind is a literal segment.
+        (
+            "POST",
+            "/workflows/{id}/agent-answers/approval/{signal_name}",
+        ),
+        (
+            "POST",
+            "/workflows/{id}/agent-answers/authorization/{signal_name}",
+        ),
         ("GET", "/workflows/{id}/queries"),
         ("GET", "/workflows/{id}/query/{query_name}"),
         ("POST", "/workflows/{id}/query/{query_name}"),
@@ -96,6 +105,14 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         (
             "POST",
             "/workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}",
+        ),
+        (
+            "POST",
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+        ),
+        (
+            "POST",
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
         ),
         (
             "GET",
@@ -454,6 +471,17 @@ pub const fn management_api_request_fields()
             ]),
         ),
         ("POST", "/workflows/{id}/signal/{signal_name}", None), // free-form
+        // An answer body is the answer type of its kind.
+        (
+            "POST",
+            "/workflows/{id}/agent-answers/approval/{signal_name}",
+            Some(&["verdict", "arguments", "reason"]),
+        ),
+        (
+            "POST",
+            "/workflows/{id}/agent-answers/authorization/{signal_name}",
+            Some(&["outcome", "reason"]),
+        ),
         (
             "POST",
             "/workflows/{id}/query/{query_name}",
@@ -466,6 +494,16 @@ pub const fn management_api_request_fields()
             "POST",
             "/workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}",
             None, // free-form
+        ),
+        (
+            "POST",
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+            Some(&["verdict", "arguments", "reason"]),
+        ),
+        (
+            "POST",
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
+            Some(&["outcome", "reason"]),
         ),
         (
             "POST",
@@ -1362,6 +1400,16 @@ pub const fn management_api_response_fields()
             // the live retry attempt the signal actually landed on; omitted otherwise.
             Some(&["ok", "signal_delivered", "routed_execution_id"]),
         ),
+        (
+            "POST",
+            "/workflows/{id}/agent-answers/approval/{signal_name}",
+            Some(&["ok", "signal_delivered", "routed_execution_id"]),
+        ),
+        (
+            "POST",
+            "/workflows/{id}/agent-answers/authorization/{signal_name}",
+            Some(&["ok", "signal_delivered", "routed_execution_id"]),
+        ),
         ("GET", "/workflows/{id}/queries", None), // Vec<String> query names
         ("GET", "/workflows/{id}/query/{query_name}", None), // opaque handler return
         (
@@ -1397,6 +1445,26 @@ pub const fn management_api_response_fields()
         (
             "POST",
             "/workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}",
+            Some(&[
+                "execution_id",
+                "ok",
+                "signal_delivered",
+                "routed_execution_id",
+            ]),
+        ),
+        (
+            "POST",
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+            Some(&[
+                "execution_id",
+                "ok",
+                "signal_delivered",
+                "routed_execution_id",
+            ]),
+        ),
+        (
+            "POST",
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
             Some(&[
                 "execution_id",
                 "ok",

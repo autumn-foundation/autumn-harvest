@@ -347,21 +347,6 @@ pub async fn refuse_reserved_workflow_type(
     Some(refusal.response())
 }
 
-/// The handler of each answer route until its delivery path lands.
-///
-/// Each answer route is classified, admin-scoped and audited (issue #2972).
-/// So the router mounts it now, behind `require_admin`, and an anonymous
-/// caller gets `401` there. This handler answers `501` and delivers nothing.
-pub(super) async fn agent_answer_unavailable() -> Response {
-    (
-        StatusCode::NOT_IMPLEMENTED,
-        Json(serde_json::json!({
-            "error": "this server does not deliver agent answers yet"
-        })),
-    )
-        .into_response()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

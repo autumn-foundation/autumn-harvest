@@ -10,6 +10,9 @@ use super::admin_status::{
     admin_canary, admin_status, codec_rotation_status, effective_config, preflight, queue_coverage,
     shards_health, version_gate_retirement_check, version_usage, workflow_types_reachability,
 };
+use super::agent_answers::{
+    answer_approval, answer_approval_by_id, answer_authorization, answer_authorization_by_id,
+};
 use super::audit_export::{
     audit_export_decommission_handler, audit_export_reactivate_handler,
     audit_export_redrive_handler, audit_export_status_handler,
@@ -77,7 +80,6 @@ use super::rate_limits::{
     clear_rate_limit_pacing_override, list_rate_limits, set_rate_limit,
     set_rate_limit_pacing_override,
 };
-use super::reserved_names::agent_answer_unavailable;
 use super::reset_fork::{fork_workflow, reset_workflow};
 use super::retention_replay::{
     replay_diagnosis, retention_run_now, retention_status, run_replay_canary_handler,
@@ -247,11 +249,11 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
         )
         .route(
             "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
-            post(agent_answer_unavailable).route_layer(require_admin.clone()),
+            post(answer_approval_by_id).route_layer(require_admin.clone()),
         )
         .route(
             "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
-            post(agent_answer_unavailable).route_layer(require_admin.clone()),
+            post(answer_authorization_by_id).route_layer(require_admin.clone()),
         )
         .route(
             "/workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}",
@@ -401,11 +403,11 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
         // The agent answer routes (issue #2972). Each needs the answer grant.
         .route(
             "/workflows/{id}/agent-answers/approval/{signal_name}",
-            post(agent_answer_unavailable).route_layer(require_admin.clone()),
+            post(answer_approval).route_layer(require_admin.clone()),
         )
         .route(
             "/workflows/{id}/agent-answers/authorization/{signal_name}",
-            post(agent_answer_unavailable).route_layer(require_admin.clone()),
+            post(answer_authorization).route_layer(require_admin.clone()),
         )
         .route(
             "/workflows/{id}/query/{query_name}",

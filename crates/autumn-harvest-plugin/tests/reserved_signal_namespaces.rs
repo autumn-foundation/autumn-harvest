@@ -15,6 +15,10 @@
 //! trigger, a completion trigger, a rerun and a fork. None of them starts a
 //! run.
 //!
+//! The answer routes deliver a reserved name of their own kind only, under
+//! the answer grant. Their tests live in `answers`. The route walk of
+//! `route_walk` checks each route that carries a signal name.
+//!
 //! The rows come from the test table of section 1.6 of
 //! `docs/design/DESIGN-2972.md`. Set `HARVEST_TEST_DATABASE_URL` to a migrated
 //! database to run directly. Otherwise a fresh testcontainers Postgres boots.
@@ -58,6 +62,11 @@ use testcontainers::ImageExt;
 use testcontainers_modules::postgres::Postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use tower::ServiceExt;
+
+#[path = "reserved_signal_namespaces/answers.rs"]
+mod answers;
+#[path = "reserved_signal_namespaces/route_walk.rs"]
+mod route_walk;
 
 /// The registered workflow that signal-with-start can start.
 const SWS_WORKFLOW: &str = "reserved_sws_wf";

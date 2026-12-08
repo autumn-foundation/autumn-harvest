@@ -160,7 +160,7 @@ pub async fn resolve_workflow_by_business_id(
 /// Best-effort: a failed audit write never fails the request. The audit
 /// `target_id` is the unresolved business id (`"{workflow_name}/{workflow_id}"`).
 /// `route_or_command` is the by-id route, so the provenance is accurate.
-async fn audit_by_id_resolution_failure(
+pub(super) async fn audit_by_id_resolution_failure(
     api_state: &HarvestApiState,
     headers: &axum::http::HeaderMap,
     operation: &str,
@@ -381,7 +381,18 @@ pub(super) async fn signal_workflow_by_id(
         Json(payload),
     )
     .await;
-    // `signal_workflow` returns an opaque `Response`, so it can emit the field-level
+    rewrap_by_id_signal_ack(result, exec_id).await
+}
+
+/// Re-wrap the response of a signal delivery for a by-id caller.
+///
+/// The by-id signal route and the by-id answer routes share it. Each stamps
+/// the resolved execution id header on the response.
+pub(super) async fn rewrap_by_id_signal_ack(
+    result: axum::response::Response,
+    exec_id: ExecutionId,
+) -> axum::response::Response {
+    // The delivery returns an opaque `Response`, so it can emit the field-level
     // schema-validation 400 body. On the 202 success path re-wrap the `{ok, signal_delivered}` ack
     // body with `execution_id`. Forward any error or validation response verbatim. Either way stamp
     // the resolved execution id header.
