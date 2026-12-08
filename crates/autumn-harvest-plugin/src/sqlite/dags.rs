@@ -272,16 +272,33 @@ struct TriggerBody {
     conf: Option<Value>,
 }
 
-/// `POST /dags/{dag_name}/trigger`: one run now. It answers `201` with the
-/// Postgres start body. A paused schedule or a full run limit is a `409`.
+/// The route template of the DAG trigger route.
 // `{dag_name}` is an axum path in an audit label, not a format argument.
 #[allow(clippy::literal_string_with_formatting_args)]
+const TRIGGER_ROUTE: &str = "POST /dags/{dag_name}/trigger";
+
+/// `POST /dags/{dag_name}/trigger`: one run now. It answers `201` with the
+/// Postgres start body. A paused schedule or a full run limit is a `409`.
+///
+/// A DAG run is a run of the type `dag_name`. So a reserved type gets `403`
+/// before any other check, as on Postgres (issue #2972).
 async fn trigger(
     State(state): State<ApiState>,
     Path(DagParams { dag_name }): Path<DagParams>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AutumnError> {
+    let caller = super::api::Caller::of(&headers, &state);
+    let route = super::api::audit_route(&state, TRIGGER_ROUTE);
+    let refusal = crate::api::RefusalAudit {
+        target_type: TARGET_DAG,
+        ..caller.refusal(OP_DAG_TRIGGER, Some(&dag_name), &route)
+    };
+    if let Some(response) =
+        crate::api::refuse_reserved_workflow_type(&state.flags, &dag_name, &refusal).await
+    {
+        return Ok(response);
+    }
     let conf = if body.is_empty() {
         None
     } else {
@@ -289,14 +306,7 @@ async fn trigger(
             .map_err(|error| AutumnError::bad_request_msg(format!("invalid body: {error}")))?
             .conf
     };
-    trigger_reply(
-        &state,
-        dag_name,
-        &headers,
-        conf,
-        "POST /dags/{dag_name}/trigger",
-    )
-    .await
+    trigger_reply(&state, dag_name, &headers, conf, TRIGGER_ROUTE).await
 }
 
 /// Trigger a run of `dag_name`, write its audit row and answer the Postgres

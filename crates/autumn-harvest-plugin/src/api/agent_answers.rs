@@ -58,7 +58,7 @@ pub const ANSWER_KIND_MISMATCH: &str = "answer_kind_mismatch";
 pub const UNDECODABLE_ANSWER: &str = "undecodable_answer";
 
 /// The error summary of an audit row whose caller key is invalid.
-const INVALID_IDEMPOTENCY_KEY: &str = "invalid_idempotency_key";
+pub const INVALID_IDEMPOTENCY_KEY: &str = "invalid_idempotency_key";
 
 /// The run that one answer request names.
 enum AnswerTarget {
@@ -199,7 +199,7 @@ pub(super) async fn answer_authorization_by_id(
 ///
 /// `NewAuditRecord` has no field for a signal name. So the name takes the
 /// place of the `{signal_name}` placeholder.
-fn audited_route(template: &str, signal_name: &str) -> String {
+pub fn audited_route(template: &str, signal_name: &str) -> String {
     template.replace("{signal_name}", signal_name)
 }
 
@@ -227,7 +227,7 @@ fn canonical<T: DeserializeOwned + Serialize>(
 }
 
 /// The `400` body of an answer route.
-fn bad_answer(kind: AnswerKind, error_code: &str, message: &str) -> Response {
+pub fn bad_answer(kind: AnswerKind, error_code: &str, message: &str) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(serde_json::json!({
@@ -256,6 +256,26 @@ fn kind_mismatch_message(kind: AnswerKind, signal_name: &str) -> String {
             )
         },
     )
+}
+
+/// The `400` of a name that the route of `kind` does not accept.
+///
+/// Returns `None` for a name under a prefix of `kind`. The match is exact:
+/// no trim and no case fold, as on the generic ingresses. Both backends
+/// run this check first.
+pub fn refuse_answer_kind(kind: AnswerKind, signal_name: &str) -> Option<Response> {
+    if kind.accepts(signal_name) {
+        return None;
+    }
+    let message = kind_mismatch_message(kind, signal_name);
+    Some(bad_answer(kind, ANSWER_KIND_MISMATCH, &message))
+}
+
+/// The payload of `kind` in its decoded form, or the `400` of an
+/// undecodable payload. Both backends deliver the decoded form.
+pub fn decode_answer_payload(kind: AnswerKind, payload: Value) -> Result<Value, Box<Response>> {
+    decode_answer(kind, payload)
+        .map_err(|message| Box::new(bad_answer(kind, UNDECODABLE_ANSWER, &message)))
 }
 
 /// The execution id to deliver to, and the resolved id of a by-id target.
@@ -325,22 +345,20 @@ async fn answer(api_state: &HarvestApiState, request: AnswerRequest) -> Response
         )
     };
 
-    // The name is the decoded path segment. The match is exact: no trim and
-    // no case fold, as on the generic ingresses.
-    if !kind.accepts(&signal_name) {
+    // The name is the decoded path segment.
+    if let Some(response) = refuse_answer_kind(kind, &signal_name) {
         audit_refusal(api_state, &refusal, ANSWER_KIND_MISMATCH).await;
-        let message = kind_mismatch_message(kind, &signal_name);
-        return bad_answer(kind, ANSWER_KIND_MISMATCH, &message);
+        return response;
     }
     if let Some(error) = key_error {
         audit_refusal(api_state, &refusal, INVALID_IDEMPOTENCY_KEY).await;
         return error.into_response();
     }
-    let payload = match decode_answer(kind, payload) {
+    let payload = match decode_answer_payload(kind, payload) {
         Ok(payload) => payload,
-        Err(message) => {
+        Err(response) => {
             audit_refusal(api_state, &refusal, UNDECODABLE_ANSWER).await;
-            return bad_answer(kind, UNDECODABLE_ANSWER, &message);
+            return *response;
         }
     };
 

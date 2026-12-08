@@ -262,6 +262,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
             "/workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}",
             post(signal_by_id),
         )
+        .merge(super::answers::routes(flags))
         .merge(read_routes(flags))
         .merge(super::ops::routes(flags))
         .merge(super::dags::routes(flags))
@@ -1110,6 +1111,11 @@ fn signal_error(error: HarvestSqliteError) -> Response {
     }
 }
 
+/// `POST /workflows/{workflow_name}/start`.
+///
+/// A reserved workflow type gets `403` first, before the body parses and
+/// before the registry check (issue #2972). Only an engine call starts such
+/// a type.
 pub(super) async fn start(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
@@ -1117,6 +1123,18 @@ pub(super) async fn start(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Response, AutumnError> {
+    let caller = Caller::of(&headers, &state);
+    let route = audit_route(&state, START_ROUTE);
+    let refusal = caller.refusal(
+        autumn_harvest::audit::OP_WORKFLOW_START,
+        Some(&workflow_name),
+        &route,
+    );
+    if let Some(response) =
+        crate::api::refuse_reserved_workflow_type(&state.flags, &workflow_name, &refusal).await
+    {
+        return Ok(response);
+    }
     let request: SqliteStartBody = optional_body(&body)?;
     if let Err(response) = crate::api::reject_empty_workflow_id(request.workflow_id.as_deref()) {
         return Ok(response);
@@ -1173,7 +1191,7 @@ pub(super) async fn start_reply(
         .into_response()
 }
 
-/// `POST /workflows/{workflow_name}/signal-with-start`.
+/// The body of `POST /workflows/{workflow_name}/signal-with-start`.
 #[derive(Debug, Deserialize)]
 struct SignalWithStartBody {
     workflow_id: String,
@@ -1196,12 +1214,43 @@ struct SignalWithStartBody {
     execution_timeout_secs: Option<i64>,
 }
 
+/// `POST /workflows/{workflow_name}/signal-with-start`.
+///
+/// A reserved signal name or workflow type gets `403` first, before any
+/// key check and before any start (issue #2972). The request names its run
+/// by business id, so the refusal names the by-id answer route.
 async fn signal_with_start(
     State(state): State<ApiState>,
     Path(NameParams { workflow_name }): Path<NameParams>,
     session: Option<axum::Extension<Session>>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<SignalWithStartBody>,
 ) -> Result<Response, AutumnError> {
+    let caller = Caller::of(&headers, &state);
+    let route = audit_route(&state, SIGNAL_WITH_START_ROUTE);
+    let refusal = crate::api::RefusalAudit {
+        idempotency_key: body.idempotency_key.as_deref(),
+        ..caller.refusal(
+            autumn_harvest::audit::OP_WORKFLOW_SIGNAL_WITH_START,
+            Some(&workflow_name),
+            &route,
+        )
+    };
+    if let Some(response) = crate::api::refuse_reserved_signal(
+        &state.flags,
+        &body.signal_name,
+        crate::api::AnswerRouteForm::BusinessId,
+        &refusal,
+    )
+    .await
+    {
+        return Ok(response);
+    }
+    if let Some(response) =
+        crate::api::refuse_reserved_workflow_type(&state.flags, &workflow_name, &refusal).await
+    {
+        return Ok(response);
+    }
     if let Err(response) = crate::api::reject_empty_workflow_id(Some(&body.workflow_id)) {
         return Ok(response);
     }
@@ -1292,7 +1341,7 @@ fn idempotency_key(
 }
 
 /// The key as the request carries it, before the namespace check.
-fn raw_idempotency_key(
+pub(super) fn raw_idempotency_key(
     headers: &axum::http::HeaderMap,
     raw_query: Option<&str>,
 ) -> Result<Option<String>, AutumnError> {
@@ -1324,6 +1373,65 @@ fn raw_idempotency_key(
 /// The route template of the SQLite signal route, as on Postgres.
 const SIGNAL_ROUTE: &str = "POST /workflows/{id}/signal/{signal_name}";
 
+/// The route template of the SQLite by-id signal route, as on Postgres.
+const SIGNAL_BY_ID_ROUTE: &str =
+    "POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}";
+
+/// The route template of the SQLite start route, as on Postgres.
+const START_ROUTE: &str = "POST /workflows/{workflow_name}/start";
+
+/// The route template of the SQLite signal-with-start route, as on Postgres.
+const SIGNAL_WITH_START_ROUTE: &str = "POST /workflows/{workflow_name}/signal-with-start";
+
+/// The route of an audit row. A tenant request names its tenant in the
+/// route, as the schedule rows do.
+pub(super) fn audit_route(state: &ApiState, route: &str) -> String {
+    let tenant = state
+        .handle()
+        .ok()
+        .and_then(|handle| handle.tenant().map(ToString::to_string));
+    super::ops::tenant_route(route, tenant.as_deref())
+}
+
+/// The caller fields of an audit row: the actor, the source and the request
+/// id.
+pub(super) struct Caller {
+    pub(super) actor: String,
+    pub(super) source: String,
+    pub(super) request_id: Option<String>,
+}
+
+impl Caller {
+    /// The caller of `headers`, as `crate::api::audit_context` reads it.
+    pub(super) fn of(headers: &axum::http::HeaderMap, state: &ApiState) -> Self {
+        let (actor, source, request_id) = crate::api::audit_context(headers, &state.flags);
+        Self {
+            actor,
+            source,
+            request_id,
+        }
+    }
+
+    /// The audit fields of a refusal on a workflow target.
+    pub(super) fn refusal<'a>(
+        &'a self,
+        operation: &'a str,
+        target_id: Option<&'a str>,
+        route: &'a str,
+    ) -> crate::api::RefusalAudit<'a> {
+        crate::api::RefusalAudit {
+            request_id: self.request_id.as_deref(),
+            ..crate::api::RefusalAudit::workflow(
+                &self.actor,
+                operation,
+                target_id,
+                route,
+                &self.source,
+            )
+        }
+    }
+}
+
 /// `POST /workflows/{id}/signal/{signal_name}`. The MCP `signal_{wf}` tool
 /// calls it too.
 ///
@@ -1337,17 +1445,9 @@ pub(super) async fn signal(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Response, AutumnError> {
-    let (actor, source, request_id) = crate::api::audit_context(&headers, &state.flags);
-    let refusal = crate::api::RefusalAudit {
-        request_id: request_id.as_deref(),
-        ..crate::api::RefusalAudit::workflow(
-            &actor,
-            autumn_harvest::audit::OP_WORKFLOW_SIGNAL,
-            Some(&id),
-            SIGNAL_ROUTE,
-            &source,
-        )
-    };
+    let caller = Caller::of(&headers, &state);
+    let route = audit_route(&state, SIGNAL_ROUTE);
+    let refusal = caller.refusal(autumn_harvest::audit::OP_WORKFLOW_SIGNAL, Some(&id), &route);
     if let Some(response) = crate::api::refuse_reserved_signal(
         &state.flags,
         &signal_name,
@@ -1364,13 +1464,28 @@ pub(super) async fn signal(
         Err(response) => return Ok(*response),
     };
     let payload: Value = optional_body::<Option<Value>>(&body)?.unwrap_or(Value::Null);
-    let routed = match state
-        .handle()?
-        .signal_routed(exec, &signal_name, payload, key)
-        .await
-    {
+    let (response, _) = deliver_to_exec(&state.handle()?, exec, &signal_name, payload, key).await;
+    Ok(response)
+}
+
+/// Deliver one signal to `exec`, and answer the Postgres `SignalAck`.
+///
+/// The generic signal route and the answer routes share it, so both answer
+/// one shape. The second value is the error text of a refused delivery,
+/// for an audit row. The caller checks the name and the key first.
+pub(super) async fn deliver_to_exec(
+    handle: &HarvestSqlite,
+    exec: ExecutionId,
+    signal_name: &str,
+    payload: Value,
+    key: Option<String>,
+) -> (Response, Option<String>) {
+    let routed = match handle.signal_routed(exec, signal_name, payload, key).await {
         Ok(routed) => routed,
-        Err(error) => return Ok(signal_error(error)),
+        Err(error) => {
+            let text = error.to_string();
+            return (signal_error(error), Some(text));
+        }
     };
     // The fields of the Postgres `SignalAck`. `routed_execution_id` names the
     // live retry of a failed run (issue #843), and is absent otherwise.
@@ -1383,9 +1498,14 @@ pub(super) async fn signal(
     {
         fields.insert("routed_execution_id".into(), routed.exec.to_string().into());
     }
-    Ok((StatusCode::ACCEPTED, Json(ack)).into_response())
+    ((StatusCode::ACCEPTED, Json(ack)).into_response(), None)
 }
 
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}`.
+///
+/// A reserved signal name gets `403` first, before the business id
+/// resolves (issue #2972). A forge against an unknown id then gets `403`,
+/// not `404`.
 async fn signal_by_id(
     State(state): State<ApiState>,
     Path(ByIdSignalParams {
@@ -1397,6 +1517,24 @@ async fn signal_by_id(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Response, AutumnError> {
+    let caller = Caller::of(&headers, &state);
+    let route = audit_route(&state, SIGNAL_BY_ID_ROUTE);
+    let target_id = format!("{workflow_name}/{workflow_id}");
+    let refusal = caller.refusal(
+        autumn_harvest::audit::OP_WORKFLOW_SIGNAL,
+        Some(&target_id),
+        &route,
+    );
+    if let Some(response) = crate::api::refuse_reserved_signal(
+        &state.flags,
+        &signal_name,
+        crate::api::AnswerRouteForm::BusinessId,
+        &refusal,
+    )
+    .await
+    {
+        return Ok(response);
+    }
     let key = match idempotency_key(&headers, raw.as_deref()) {
         Ok(key) => key,
         Err(response) => return Ok(*response),
@@ -1407,22 +1545,66 @@ async fn signal_by_id(
             "workflow_id must not be empty",
         ));
     }
-    let handle = state.handle()?;
+    let signal = ByIdSignal {
+        workflow_name: &workflow_name,
+        workflow_id: &workflow_id,
+        signal_name: &signal_name,
+        payload,
+        key,
+    };
+    let (response, _) = deliver_by_key(&state.handle()?, signal).await;
+    Ok(response)
+}
+
+/// One signal to the run of a `(workflow_name, workflow_id)` key.
+pub(super) struct ByIdSignal<'a> {
+    pub(super) workflow_name: &'a str,
+    pub(super) workflow_id: &'a str,
+    pub(super) signal_name: &'a str,
+    pub(super) payload: Value,
+    pub(super) key: Option<String>,
+}
+
+/// Deliver one signal by business id, and answer the Postgres by-id
+/// `SignalAck`.
+///
+/// The by-id signal route and the by-id answer routes share it. The second
+/// value is the error text of a refused delivery, for an audit row.
+pub(super) async fn deliver_by_key(
+    handle: &HarvestSqlite,
+    signal: ByIdSignal<'_>,
+) -> (Response, Option<String>) {
     // `execution_id` and the header name the run that the key resolves to,
     // as on Postgres (issue #805). The driver resolves it in the command that
     // delivers, so the answer names the run that governed the delivery. The
     // run that took the signal can differ: a failed run hands it to its live
     // retry (issue #843).
-    let keyed = handle
-        .signal_by_key(&workflow_name, &workflow_id, &signal_name, payload, key)
+    let keyed = match handle
+        .signal_by_key(
+            signal.workflow_name,
+            signal.workflow_id,
+            signal.signal_name,
+            signal.payload,
+            signal.key,
+        )
         .await
-        .map_err(map_error)?;
+    {
+        Ok(keyed) => keyed,
+        Err(error) => {
+            let text = error.to_string();
+            return (map_error(error).into_response(), Some(text));
+        }
+    };
     let delivery = match (HarvestSqlite::lift_reply(keyed.delivery), keyed.resolved) {
         (Ok(delivery), _) => delivery,
         (Err(error), Some(resolved)) => {
-            return Ok(with_execution_id(signal_error(error), resolved));
+            let text = error.to_string();
+            return (with_execution_id(signal_error(error), resolved), Some(text));
         }
-        (Err(error), None) => return Ok(signal_error(error)),
+        (Err(error), None) => {
+            let text = error.to_string();
+            return (signal_error(error), Some(text));
+        }
     };
     let resolved = keyed.resolved.unwrap_or(delivery.exec_id);
     let mut ack = json!({
@@ -1439,10 +1621,8 @@ async fn signal_by_id(
             delivery.exec_id.to_string().into(),
         );
     }
-    Ok(with_execution_id(
-        (StatusCode::ACCEPTED, Json(ack)).into_response(),
-        resolved,
-    ))
+    let response = with_execution_id((StatusCode::ACCEPTED, Json(ack)).into_response(), resolved);
+    (response, None)
 }
 
 /// The body of cancel and terminate. Both take an optional reason.

@@ -418,7 +418,7 @@ pub(super) struct Audit<'a> {
 }
 
 /// `POST /admin/x` on tenant `acme` gives `POST /tenants/acme/admin/x`.
-fn tenant_route(route: &str, tenant: Option<&str>) -> String {
+pub(super) fn tenant_route(route: &str, tenant: Option<&str>) -> String {
     match (tenant, route.split_once(' ')) {
         (Some(tenant), Some((method, path))) => format!("{method} /tenants/{tenant}{path}"),
         _ => route.to_owned(),
@@ -501,24 +501,56 @@ async fn get_one(
     Ok(Json(json!(Entry::of(&row))))
 }
 
+/// The route template of the schedule create route.
+const CREATE_ROUTE: &str = "POST /admin/schedules/workflow";
+
 /// `POST /admin/schedules/workflow`. It upserts, as on Postgres, and answers
 /// `201`.
+///
+/// A schedule of a reserved workflow type gets `403` before the registry
+/// check, as on Postgres (issue #2972). Each fire would start that type.
 async fn create(
     State(state): State<ApiState>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AutumnError> {
+    if let Some(response) = refuse_reserved_schedule(&state, &headers, &body).await {
+        return Ok(response);
+    }
     let outcome = create_inner(&state, &body).await;
     let target = outcome.as_ref().ok().map(|(name, _)| name.clone());
     let row = Audit {
         operation: OP_SCHEDULE_CREATE,
         target_type: TARGET_SCHEDULE,
         target_id: target.as_deref(),
-        route: "POST /admin/schedules/workflow",
+        route: CREATE_ROUTE,
     };
     audit(&state, &headers, &row, failure(&outcome)).await;
     let (_, entry) = outcome?;
     Ok((StatusCode::CREATED, entry).into_response())
+}
+
+/// The `403` of a create body that names a reserved workflow type.
+///
+/// It reads only `workflow_name`. A body that does not parse goes on to
+/// `create_inner`, which answers its `400`.
+async fn refuse_reserved_schedule(
+    state: &ApiState,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Option<Response> {
+    #[derive(Deserialize)]
+    struct Named {
+        workflow_name: String,
+    }
+    let Named { workflow_name } = serde_json::from_slice(body).ok()?;
+    let caller = super::api::Caller::of(headers, state);
+    let route = super::api::audit_route(state, CREATE_ROUTE);
+    let refusal = crate::api::RefusalAudit {
+        target_type: TARGET_SCHEDULE,
+        ..caller.refusal(OP_SCHEDULE_CREATE, Some(&workflow_name), &route)
+    };
+    crate::api::refuse_reserved_workflow_type(&state.flags, &workflow_name, &refusal).await
 }
 
 async fn create_inner(
