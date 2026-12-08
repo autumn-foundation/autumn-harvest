@@ -34,7 +34,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `SELECT event_data->>'type', CASE WHEN jsonb_typeof(event_data->'data'->'error') = 'string' THEN e...` | `harvest_events`: Index Scan on `idx_harvest_events_exec` |
 
-## `load_task`
+## `load_task_rows`
 
 Statements: 1. Tables with no usable index: none.
 

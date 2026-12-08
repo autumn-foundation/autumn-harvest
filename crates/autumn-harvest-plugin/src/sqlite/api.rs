@@ -1321,6 +1321,15 @@ fn raw_idempotency_key(
     Ok(None)
 }
 
+/// The route template of the SQLite signal route, as on Postgres.
+const SIGNAL_ROUTE: &str = "POST /workflows/{id}/signal/{signal_name}";
+
+/// `POST /workflows/{id}/signal/{signal_name}`. The MCP `signal_{wf}` tool
+/// calls it too.
+///
+/// A reserved signal name gets `403` first, before the id parses and before
+/// the key is read (issue #2972). The refusal writes one failed
+/// `workflow.signal` row to the audit store of the file.
 pub(super) async fn signal(
     State(state): State<ApiState>,
     Path(SignalParams { id, signal_name }): Path<SignalParams>,
@@ -1328,6 +1337,27 @@ pub(super) async fn signal(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Response, AutumnError> {
+    let (actor, source, request_id) = crate::api::audit_context(&headers, &state.flags);
+    let refusal = crate::api::RefusalAudit {
+        request_id: request_id.as_deref(),
+        ..crate::api::RefusalAudit::workflow(
+            &actor,
+            autumn_harvest::audit::OP_WORKFLOW_SIGNAL,
+            Some(&id),
+            SIGNAL_ROUTE,
+            &source,
+        )
+    };
+    if let Some(response) = crate::api::refuse_reserved_signal(
+        &state.flags,
+        &signal_name,
+        crate::api::AnswerRouteForm::Execution,
+        &refusal,
+    )
+    .await
+    {
+        return Ok(response);
+    }
     let exec = parse_exec(&id)?;
     let key = match idempotency_key(&headers, raw.as_deref()) {
         Ok(key) => key,

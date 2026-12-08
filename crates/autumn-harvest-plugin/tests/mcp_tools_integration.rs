@@ -161,15 +161,20 @@ fn agent_mcp_dag(dag: &mut DagBuilder) {
 
 // ── Harness ───────────────────────────────────────────────────────────────────
 
+/// The workflows of the app. The route walk derives the tool routes from
+/// the same list.
+fn workflow_infos() -> Vec<autumn_harvest::info::WorkflowInfo> {
+    vec![
+        __autumn_workflow_info_agent_approval_flow().with_input_schema_fn(approval_input_schema),
+        __autumn_workflow_info_agent_other_flow(),
+        __autumn_workflow_info_agent_relay_flow(),
+        __autumn_workflow_info_agent_relay_signal_flow(),
+    ]
+}
+
 fn harvest_plugin() -> HarvestPlugin {
     let plugin = HarvestPlugin::new()
-        .workflows(vec![
-            __autumn_workflow_info_agent_approval_flow()
-                .with_input_schema_fn(approval_input_schema),
-            __autumn_workflow_info_agent_other_flow(),
-            __autumn_workflow_info_agent_relay_flow(),
-            __autumn_workflow_info_agent_relay_signal_flow(),
-        ])
+        .workflows(workflow_infos())
         .updates(updates![set_priority, set_priority_validated, ping_relay])
         .worker(WorkerConfig::default())
         .api("/api/harvest")
@@ -900,4 +905,201 @@ async fn dag_tool_set_has_no_signal_tool() {
         !names.contains(&"signal_agent_mcp_dag"),
         "a DAG must never surface a signal tool, got: {names:?}"
     );
+}
+
+// ── Reserved signal namespaces (issue #2972) ─────────────────────────────────
+
+/// The mount prefix of the tool routes in this app.
+const TOOLS_PREFIX: &str = "/api/harvest/mcp";
+
+/// Counts the rows of `sql` that bind one text parameter.
+async fn count_where(db: &TestPg, sql: &str, bind: &str) -> i64 {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let mut conn = db.pool.get().await.expect("pool connection");
+    diesel::sql_query(sql)
+        .bind::<diesel::sql_types::Text, _>(bind)
+        .get_result::<Count>(&mut conn)
+        .await
+        .expect("count rows")
+        .n
+}
+
+/// The failed `workflow.signal` rows that a `signal_{wf}` refusal writes.
+async fn signal_tool_refusal_rows(db: &TestPg) -> i64 {
+    count_where(
+        db,
+        "SELECT COUNT(*) AS n FROM harvest_audit_log \
+         WHERE operation = 'workflow.signal' AND status = 'failed' \
+         AND error_summary = 'reserved_signal_namespace' AND route_or_command = $1",
+        autumn_harvest_plugin::mcp_tools::SIGNAL_TOOL_ROUTE,
+    )
+    .await
+}
+
+/// The signal rows of one run.
+async fn signal_rows(db: &TestPg, execution_id: &str) -> i64 {
+    count_where(
+        db,
+        "SELECT COUNT(*) AS n FROM harvest_signals WHERE workflow_exec_id::text = $1",
+        execution_id,
+    )
+    .await
+}
+
+/// The JSON body of a tool error that carries an HTTP `403`.
+fn forbidden_body(tool_error: &Value) -> Value {
+    let text = tool_error.as_str().unwrap_or_default();
+    let json = text
+        .strip_prefix("handler returned HTTP 403: ")
+        .unwrap_or_else(|| panic!("not a 403 tool error: {text}"));
+    serde_json::from_str(json).expect("a JSON body")
+}
+
+/// A name under `prefix`, as an agent wait builds it.
+fn reserved_name(prefix: &str) -> String {
+    format!("{prefix}0:0:c1")
+}
+
+/// `signal_{wf}` refuses each reserved prefix with `403` and the error code
+/// `reserved_signal_namespace`, through `tools/call` and on its HTTP route.
+/// It refuses for an unknown handle too, and before the ownership check.
+/// Nothing lands, and each refusal writes one failed audit row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_signal_tool_refuses_each_reserved_name() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let db = setup_db().await;
+    let client = build_app(&db).await;
+
+    let (is_error, started) = call_tool(
+        &client,
+        "start_agent_approval_flow",
+        json!({"body": "reserved-1"}),
+    )
+    .await;
+    assert!(!is_error, "{started}");
+    let handle = started["execution_id"].as_str().unwrap().to_string();
+    wait_for_status(&client, "agent_approval_flow_status", &handle, |s| {
+        s["state"] == "RUNNING"
+    })
+    .await;
+    let unknown = uuid::Uuid::new_v4().to_string();
+
+    let mut refusals = 0;
+    for prefix in autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES {
+        let name = reserved_name(prefix);
+        for target in [&handle, &unknown] {
+            let (is_error, body) = call_tool(
+                &client,
+                "signal_agent_approval_flow",
+                json!({"handle": target, "signal_name": name, "body": {"verdict": "approve"}}),
+            )
+            .await;
+            assert!(is_error, "{name} on {target}: {body}");
+            let body = forbidden_body(&body);
+            assert_eq!(body["error_code"], "reserved_signal_namespace", "{body}");
+            assert_eq!(body["reserved_prefix"], prefix, "{body}");
+            refusals += 1;
+        }
+        let resp = client
+            .post(&format!(
+                "{TOOLS_PREFIX}/workflows/agent_approval_flow/{handle}/signal/{name}"
+            ))
+            .json(&json!({"verdict": "approve"}))
+            .send()
+            .await;
+        resp.assert_status(403);
+        let body = resp.json::<Value>();
+        assert_eq!(body["error_code"], "reserved_signal_namespace", "{body}");
+        refusals += 1;
+    }
+
+    // The check runs on the decoded name, so a percent-encoded name is
+    // refused too.
+    let resp = client
+        .post(&format!(
+            "{TOOLS_PREFIX}/workflows/agent_approval_flow/{handle}/signal/tool_approval%3A0%3A0%3Ac1"
+        ))
+        .json(&json!({"verdict": "approve"}))
+        .send()
+        .await;
+    resp.assert_status(403);
+    refusals += 1;
+
+    assert_eq!(signal_rows(&db, &handle).await, 0, "no forge may land");
+    assert_eq!(signal_tool_refusal_rows(&db).await, refusals);
+
+    // A name that only looks reserved is an ordinary signal.
+    let (is_error, ack) = call_tool(
+        &client,
+        "signal_agent_approval_flow",
+        json!({"handle": handle, "signal_name": "Tool_Approval:0:0:c1", "body": {}}),
+    )
+    .await;
+    assert!(!is_error, "{ack}");
+    assert_eq!(signal_rows(&db, &handle).await, 1);
+}
+
+/// The MCP part of the route walk. Each generated tool route that carries a
+/// signal name refuses each reserved prefix. No tool starts a reserved
+/// workflow type, because `collect_descriptors` exposes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// The braces name route placeholders, not format arguments.
+#[allow(clippy::literal_string_with_formatting_args)]
+async fn each_mcp_tool_route_that_carries_a_signal_name_refuses_a_reserved_name() {
+    use autumn_harvest_plugin::mcp_tools::{ToolKind, collect_descriptors, tool_route_specs};
+
+    let _ = tracing_subscriber::fmt::try_init();
+    let db = setup_db().await;
+    let client = build_app(&db).await;
+
+    let descriptors = collect_descriptors(&workflow_infos(), &[], &[]);
+    let mut walked = 0;
+    for descriptor in &descriptors {
+        for spec in tool_route_specs(TOOLS_PREFIX, descriptor) {
+            let carries_name = spec.path_params.contains(&"signal_name");
+            assert_eq!(
+                carries_name,
+                spec.kind == ToolKind::Signal,
+                "{}: only the signal tool may carry a signal name",
+                spec.path
+            );
+            if !carries_name {
+                continue;
+            }
+            let (is_error, started) = call_tool(
+                &client,
+                &format!("start_{}", descriptor.name),
+                json!({"body": if descriptor.name.contains("relay") { json!(1) } else { json!("walk") }}),
+            )
+            .await;
+            assert!(!is_error, "{started}");
+            let handle = started["execution_id"].as_str().unwrap().to_string();
+            for prefix in autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES {
+                let path = spec
+                    .path
+                    .replace("{handle}", &handle)
+                    .replace("{signal_name}", &reserved_name(prefix));
+                let resp = client.post(&path).json(&json!({})).send().await;
+                resp.assert_status(403);
+                assert_eq!(
+                    resp.json::<Value>()["error_code"],
+                    "reserved_signal_namespace",
+                    "{path}"
+                );
+                walked += 1;
+            }
+            assert_eq!(signal_rows(&db, &handle).await, 0, "{}", spec.path);
+        }
+    }
+    assert!(walked > 0, "the walk found no signal tool");
+    for reserved in autumn_harvest_agent::RESERVED_WORKFLOW_TYPES {
+        assert!(
+            descriptors.iter().all(|d| d.name != reserved),
+            "{reserved} must get no tool"
+        );
+    }
 }

@@ -157,23 +157,26 @@ impl ReservedSignal {
         )
     }
 
-    /// The `403` response of the refusal.
+    /// The JSON body of the refusal.
     ///
     /// The body holds the message, the error code, the prefix and the
-    /// answer route or `null`.
+    /// answer route or `null`. An MCP Tasks refusal carries it as its error
+    /// data.
+    #[must_use]
+    pub fn body(&self) -> serde_json::Value {
+        serde_json::json!({
+            "error": self.message(),
+            "error_code": RESERVED_SIGNAL_NAMESPACE,
+            "reserved_prefix": self.prefix,
+            "answer_kind": self.kind.map(AnswerKind::route_segment),
+            "answer_route": self.answer_route,
+        })
+    }
+
+    /// The `403` response of the refusal, with [`Self::body`].
     #[must_use]
     pub fn response(&self) -> Response {
-        (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": self.message(),
-                "error_code": RESERVED_SIGNAL_NAMESPACE,
-                "reserved_prefix": self.prefix,
-                "answer_kind": self.kind.map(AnswerKind::route_segment),
-                "answer_route": self.answer_route,
-            })),
-        )
-            .into_response()
+        (StatusCode::FORBIDDEN, Json(self.body())).into_response()
     }
 }
 

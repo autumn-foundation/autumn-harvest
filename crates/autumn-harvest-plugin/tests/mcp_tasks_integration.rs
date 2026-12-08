@@ -126,6 +126,17 @@ async fn task_flaky_flow(ctx: &WorkflowContext, input: String) -> Result<String,
     Ok("recovered".to_string())
 }
 
+/// The name of the agent approval wait of `task_reserved_wait_flow`.
+const RESERVED_WAIT: &str = "tool_approval:0:0:c1";
+
+/// Parks on a wait in a reserved signal namespace, as a gated agent call
+/// does (issue #2972).
+#[workflow(mcp)]
+async fn task_reserved_wait_flow(ctx: &WorkflowContext, _input: String) -> Result<(), String> {
+    let _ = ctx.wait_for_signal(RESERVED_WAIT).await;
+    Ok(())
+}
+
 /// Not an MCP workflow. Its runs are not tasks.
 #[workflow]
 async fn task_hidden_flow(ctx: &WorkflowContext, _input: String) -> Result<(), String> {
@@ -146,6 +157,7 @@ fn harvest_plugin() -> HarvestPlugin {
                 autumn_harvest::policy::RetryPolicy::exponential(3, Duration::from_millis(200)),
             ),
             __autumn_workflow_info_task_hidden_flow(),
+            __autumn_workflow_info_task_reserved_wait_flow(),
         ])
         .activities(activities![flaky_gate])
         .worker(WorkerConfig::default())
@@ -910,4 +922,120 @@ async fn a_client_without_the_extension_gets_a_plain_tool_result() {
     assert_eq!(out["isError"], false, "{out}");
     let handle: Value = serde_json::from_str(out["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(handle["execution_id"].is_string(), "{handle}");
+}
+
+// ── Reserved signal namespaces (issue #2972) ─────────────────────────────────
+
+/// Counts the rows of `sql` that bind one text parameter.
+async fn count_where(db: &TestPg, sql: &str, bind: &str) -> i64 {
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let mut conn = db.pool.get().await.expect("pool connection");
+    diesel::sql_query(sql)
+        .bind::<diesel::sql_types::Text, _>(bind)
+        .get_result::<Count>(&mut conn)
+        .await
+        .expect("count rows")
+        .n
+}
+
+/// The id of the last history event of a run: the position of its wait.
+async fn history_position(db: &TestPg, run: &str) -> i32 {
+    #[derive(diesel::QueryableByName)]
+    struct Head {
+        #[diesel(sql_type = diesel::sql_types::Integer)]
+        position: i32,
+    }
+    let mut conn = db.pool.get().await.expect("pool connection");
+    diesel::sql_query(
+        "SELECT MAX(event_id) AS position FROM harvest_events WHERE workflow_exec_id::text = $1",
+    )
+    .bind::<diesel::sql_types::Text, _>(run)
+    .get_result::<Head>(&mut conn)
+    .await
+    .expect("history head")
+    .position
+}
+
+/// A parked approval is text, not an elicitation. `tasks/update` refuses an
+/// answer to it with the error code `reserved_signal_namespace`, delivers
+/// nothing and writes one failed audit row. The call stays parked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reserved_wait_is_text_and_tasks_update_refuses_its_answer() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let db = setup_db().await;
+    let client = build_app(&db).await;
+
+    let created = create_task(&client, "start_task_reserved_wait_flow", json!("r1")).await;
+    let task_id = created["taskId"].as_str().expect("taskId").to_string();
+    let mut seen = vec![status_of(&created)];
+    let parked = poll_until(&client, &task_id, &mut seen, |t| {
+        t["statusMessage"]
+            .as_str()
+            .is_some_and(|m| m.contains(RESERVED_WAIT))
+    })
+    .await;
+    assert_eq!(parked["status"], "working", "{parked}");
+    assert!(parked.get("inputRequests").is_none(), "{parked}");
+    let message = parked["statusMessage"].as_str().unwrap();
+    assert!(
+        message.contains("/agent-answers/approval/"),
+        "the text names the answer route: {message}"
+    );
+
+    // The client answers with the key that an elicitation would carry.
+    let run = uuid::Uuid::parse_str(&task_id).expect("task id");
+    let key = autumn_harvest_plugin::mcp_tasks::input_request_key(
+        run,
+        RESERVED_WAIT,
+        history_position(&db, &task_id).await,
+    );
+    let out = rpc_with(
+        &client,
+        update_call(
+            &task_id,
+            &key,
+            "accept",
+            &form(&json!({"verdict": "approve"})),
+        ),
+        None,
+    )
+    .await;
+    let error = out.get("error").unwrap_or_else(|| panic!("refused: {out}"));
+    assert_eq!(error["code"], -32602, "{out}");
+    assert_eq!(
+        error["data"]["error_code"], "reserved_signal_namespace",
+        "{out}"
+    );
+    assert_eq!(error["data"]["answer_kind"], "approval", "{out}");
+
+    // Nothing landed, and the run still waits.
+    let signals = count_where(
+        &db,
+        "SELECT COUNT(*) AS n FROM harvest_signals WHERE workflow_exec_id::text = $1",
+        &task_id,
+    )
+    .await;
+    assert_eq!(signals, 0, "the answer must not land");
+    let audited = count_where(
+        &db,
+        "SELECT COUNT(*) AS n FROM harvest_audit_log \
+         WHERE operation = 'workflow.signal' AND status = 'failed' \
+         AND error_summary = 'reserved_signal_namespace' AND route_or_command = $1",
+        autumn_harvest_plugin::mcp_tasks::TASKS_UPDATE_ROUTE,
+    )
+    .await;
+    assert_eq!(audited, 1, "one failed audit row");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let still = get_task(&client, &task_id).await;
+    assert_eq!(still["status"], "working", "{still}");
+    assert!(
+        still["statusMessage"]
+            .as_str()
+            .is_some_and(|m| m.contains(RESERVED_WAIT)),
+        "{still}"
+    );
 }

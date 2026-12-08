@@ -16,7 +16,7 @@ tables = ["harvest_events"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-plugin/mcp_tasks.md"
 
-["load_task"]
+["load_task_rows"]
 driver = "per_request"
 backend = ["postgres"]
 kind = ["read"]

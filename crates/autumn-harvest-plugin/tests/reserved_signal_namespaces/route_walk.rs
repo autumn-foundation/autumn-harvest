@@ -8,7 +8,9 @@
 //!
 //! A new route that carries a signal name fails the walk until it gets a
 //! request builder here. The MCP, Vantage and SQLite parts of the walk live
-//! beside the tests of those surfaces.
+//! beside the tests of those surfaces. The MCP part is
+//! `each_mcp_tool_route_that_carries_a_signal_name_refuses_a_reserved_name`
+//! in `mcp_tools_integration.rs`.
 
 use super::*;
 
