@@ -349,12 +349,10 @@ async fn drain_claimed_buffered_schedule(
         }
 
         buffered.remove(0);
-        // Clone-class note: the concurrency-key resolution and the
-        // owner/runbook/severity merge below repeat verbatim in
-        // `tick_one_workflow_schedule`. Apply any change to either
-        // block to both functions. Two instances only, so the merge
-        // bar is not met yet. See the note in
-        // `tick_one_workflow_schedule`.
+        // Clone-class note: the owner/runbook/severity merge below repeats
+        // verbatim in `tick_one_workflow_schedule` and in the API and UI
+        // trigger-now paths. Apply any change to all four copies. See the
+        // note in `tick_one_workflow_schedule` (issue #2969).
         let workflow_id = scheduled_workflow_id(schedule.id, wf_name, scheduled_for);
         let exec_id = scheduled_fire_exec_id(wf_name, schedule.dag_name.is_some(), current_shard);
         // A stored input that does not decode never starts a run. The error
@@ -366,13 +364,7 @@ async fn drain_claimed_buffered_schedule(
         let wf_info = registry.workflows.get(wf_name);
         // Issue #2407: an operator override wins over the declared limit.
         let (concurrency_key, concurrency_limit, concurrency_on_conflict) =
-            registry.concurrency_policy(wf_name).map_or(
-                (None, None, crate::concurrency::ConcurrencyOnConflict::Defer),
-                |policy| {
-                    let key = crate::concurrency::resolve_concurrency_key(policy.key_expr, &input);
-                    (key, Some(policy.limit), policy.on_conflict)
-                },
-            );
+            registry.start_concurrency(wf_name, &input);
         let (owner, runbook_url, severity) = {
             let wf_meta = wf_info.map(|info| (info.owner, info.runbook_url, info.severity));
             let dag_meta = registered_dags.get(wf_name).map(|dag| {

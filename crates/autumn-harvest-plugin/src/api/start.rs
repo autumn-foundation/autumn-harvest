@@ -1068,18 +1068,7 @@ pub async fn start_workflow(
 
     // Resolve per-key concurrency policy from WorkflowInfo.
     let (concurrency_key, concurrency_limit, concurrency_on_conflict) =
-        runtime.registry.concurrency_policy(&workflow_name).map_or(
-            (
-                None,
-                None,
-                autumn_harvest::concurrency::ConcurrencyOnConflict::Defer,
-            ),
-            |policy| {
-                let key =
-                    autumn_harvest::concurrency::resolve_concurrency_key(policy.key_expr, &input);
-                (key, Some(policy.limit), policy.on_conflict)
-            },
-        );
+        runtime.registry.start_concurrency(&workflow_name, &input);
 
     // Capture trace context for debounced starts. It must happen before the debounce
     // branch returns 202, because the normal path captures it inside a later OTel span.

@@ -392,18 +392,7 @@ pub(super) async fn trigger_schedule_now(
         .chain_execution_timeout(&workflow_name)
         .and_then(autumn_harvest::time::from_std_bounded);
     let (concurrency_key, concurrency_limit, concurrency_on_conflict) =
-        runtime.registry.concurrency_policy(&workflow_name).map_or(
-            (
-                None,
-                None,
-                autumn_harvest::concurrency::ConcurrencyOnConflict::Defer,
-            ),
-            |policy| {
-                let key =
-                    autumn_harvest::concurrency::resolve_concurrency_key(policy.key_expr, &input);
-                (key, Some(policy.limit), policy.on_conflict)
-            },
-        );
+        runtime.registry.start_concurrency(&workflow_name, &input);
     // Schedule-level retry_policy takes precedence over the workflow-type default, mirroring the
     // automated tick and backfill paths (scheduler/). A schedule policy carries its source.
     let (manual_trigger_retry_policy, manual_trigger_retry_source) =

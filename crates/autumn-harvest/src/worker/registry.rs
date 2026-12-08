@@ -669,6 +669,37 @@ impl HandlerRegistry {
         )
     }
 
+    /// The concurrency key, limit and `on_conflict` of a new run (issue #2969).
+    ///
+    /// Each path that admits a fresh run resolves its triple here: a scheduler
+    /// fire, an API start, a trigger-now and a with-start route. The limit
+    /// comes from [`Self::concurrency_policy`], so an operator override wins.
+    /// The key comes from the input. A type with no policy gets no key, no
+    /// limit and `Defer`.
+    ///
+    /// A worker-side continuation resolves only the key and the limit, in
+    /// `terminal_persist::resolve_workflow_concurrency`. Latest-wins is an
+    /// admission decision, so a continuation takes no `on_conflict` (issue
+    /// #811).
+    #[must_use]
+    pub fn start_concurrency(
+        &self,
+        workflow_name: &str,
+        input: &serde_json::Value,
+    ) -> (
+        Option<String>,
+        Option<u32>,
+        crate::concurrency::ConcurrencyOnConflict,
+    ) {
+        self.concurrency_policy(workflow_name).map_or(
+            (None, None, crate::concurrency::ConcurrencyOnConflict::Defer),
+            |policy| {
+                let key = crate::concurrency::resolve_concurrency_key(policy.key_expr, input);
+                (key, Some(policy.limit), policy.on_conflict)
+            },
+        )
+    }
+
     /// The concurrency key and the effective cap of a registered activity.
     ///
     /// The key is the declared `concurrency_key`, or the activity name when
@@ -1656,6 +1687,67 @@ mod resolve_dispatch_deadline_tests {
             "an override needs a declared policy"
         );
         assert_eq!(registry.concurrency_policy("unregistered"), None);
+    }
+
+    /// Issue #2969: a start resolves the key from its input, the effective
+    /// limit and the declared `on_conflict`. A type with no policy, a key
+    /// that does not resolve and an unknown type each get the defaults.
+    #[test]
+    fn a_start_resolves_its_concurrency_triple() {
+        use crate::concurrency::{ConcurrencyOnConflict, ConcurrencyPolicy};
+        let mut declared = deadline_info_fixture("wf", None, None);
+        declared.concurrency = Some(ConcurrencyPolicy::new("input.tenant", 2));
+        let mut latest = deadline_info_fixture("latest", None, None);
+        latest.concurrency = Some(ConcurrencyPolicy {
+            on_conflict: ConcurrencyOnConflict::CancelRunning,
+            ..ConcurrencyPolicy::new("input.tenant", 1)
+        });
+        let registry = HandlerRegistry::new(
+            vec![declared, latest, deadline_info_fixture("plain", None, None)],
+            vec![],
+        );
+        let input = serde_json::json!({ "tenant": "acme" });
+        assert_eq!(
+            registry.start_concurrency("wf", &input),
+            (
+                Some("acme".to_string()),
+                Some(2),
+                ConcurrencyOnConflict::Defer
+            )
+        );
+        assert_eq!(
+            registry.start_concurrency("latest", &input),
+            (
+                Some("acme".to_string()),
+                Some(1),
+                ConcurrencyOnConflict::CancelRunning
+            )
+        );
+        assert_eq!(
+            registry.start_concurrency("wf", &serde_json::json!({ "other": 1 })),
+            (None, Some(2), ConcurrencyOnConflict::Defer),
+            "a key that does not resolve keeps the limit"
+        );
+        let none = (None, None, ConcurrencyOnConflict::Defer);
+        assert_eq!(registry.start_concurrency("plain", &input), none);
+        assert_eq!(registry.start_concurrency("unregistered", &input), none);
+
+        registry.run_defaults().write_through(
+            "wf",
+            crate::run_defaults::RunDefaultFields {
+                concurrency_limit: Some(7),
+                ..crate::run_defaults::RunDefaultFields::default()
+            },
+        );
+        assert_eq!(
+            registry.start_concurrency("wf", &input),
+            (
+                Some("acme".to_string()),
+                Some(7),
+                ConcurrencyOnConflict::Defer
+            ),
+            "the operator override wins"
+        );
     }
 
     /// Issue #2407: a same-type successor or a retry keeps its stored cap,

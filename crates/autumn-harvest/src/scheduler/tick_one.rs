@@ -879,17 +879,16 @@ pub(super) async fn tick_one_workflow_schedule(
         {
             break;
         }
-        // Clone-class note: the concurrency-key resolution and the
-        // owner/runbook/severity merge below repeat verbatim in
-        // `drain_claimed_buffered_schedule`. Apply any change to either
-        // block to both functions.
+        // Clone-class note: the owner/runbook/severity merge below repeats
+        // verbatim in `drain_claimed_buffered_schedule`, in the API
+        // trigger-now (`api/schedule_trigger.rs`) and in the UI trigger-now
+        // (`ui/schedule_actions.rs`). Apply any change to all four copies.
         //
-        // Two instances only. Commit 6b3fb18c (issue #372, PR #550)
-        // introduced both copies together. Commit f138c3b0 (issue #811,
-        // PR #1196) later updated both copies together again. No
-        // missed-fix has occurred on either copy since. The merge bar
-        // (rule of three, or a missed-fix) is not met yet, so the
-        // duplication stays.
+        // Commit 6b3fb18c (issue #372, PR #550) introduced all four copies
+        // together. No later commit changed one of them, and no missed-fix
+        // has occurred. The merge bar is not met, so the duplication stays
+        // (issue #2969). The concurrency triple is shared through
+        // `HandlerRegistry::start_concurrency`.
         let workflow_id = scheduled_workflow_id(schedule.id, wf_name, *original_slot);
         let exec_id = scheduled_fire_exec_id(wf_name, schedule.dag_name.is_some(), current_shard);
         // A stored input that does not decode never starts a run. The error
@@ -901,13 +900,7 @@ pub(super) async fn tick_one_workflow_schedule(
         let wf_info = registry.workflows.get(wf_name);
         // Issue #2407: an operator override wins over the declared limit.
         let (concurrency_key, concurrency_limit, concurrency_on_conflict) =
-            registry.concurrency_policy(wf_name).map_or(
-                (None, None, crate::concurrency::ConcurrencyOnConflict::Defer),
-                |policy| {
-                    let key = crate::concurrency::resolve_concurrency_key(policy.key_expr, &input);
-                    (key, Some(policy.limit), policy.on_conflict)
-                },
-            );
+            registry.start_concurrency(wf_name, &input);
         let (owner, runbook_url, severity) = {
             let wf_meta = wf_info.map(|info| (info.owner, info.runbook_url, info.severity));
             let dag_meta = registered_dags.get(wf_name).map(|dag| {

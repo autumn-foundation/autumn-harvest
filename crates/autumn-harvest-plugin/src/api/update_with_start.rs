@@ -492,21 +492,9 @@ pub(super) async fn update_with_start_workflow(
     )
     .in_scope(|| runtime.registry.telemetry().capture_trace_context());
 
-    let (concurrency_key, concurrency_limit, concurrency_on_conflict) =
-        runtime.registry.concurrency_policy(&workflow_name).map_or(
-            (
-                None,
-                None,
-                autumn_harvest::concurrency::ConcurrencyOnConflict::Defer,
-            ),
-            |policy| {
-                let key = autumn_harvest::concurrency::resolve_concurrency_key(
-                    policy.key_expr,
-                    &start_input,
-                );
-                (key, Some(policy.limit), policy.on_conflict)
-            },
-        );
+    let (concurrency_key, concurrency_limit, concurrency_on_conflict) = runtime
+        .registry
+        .start_concurrency(&workflow_name, &start_input);
 
     let (owner, runbook_url, severity, info_sla, info_execution_timeout, info_retry_policy_uws) =
         runtime.registry.workflows.get(&workflow_name).map_or(
