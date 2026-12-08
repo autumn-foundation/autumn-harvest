@@ -1,0 +1,653 @@
+# Design — reversibility of agent writes, phase 3: compensation
+
+This record is phase 3 of the [write-reversibility design][hub], the hub.
+[ADR 0023](../adr/0023-write-reversibility.md) records the decision. The hub
+holds the shared model, the corrections, the conflicts and the phase index.
+Where this record and the hub differ, the hub wins.
+
+Tracking issue: #2972. This record read the facts below at commit
+`6c94681`.
+
+**Phase 3 adds no new `WorkflowEvent` variant and no migration.** It adds
+one new workflow, `agent_compensation`, and new activities:
+`agent_tool_capture`, `agent_tool_effect` and `agent_tool_compensate`. An
+opted-in run whose effective mode is not `Off` records the
+`agent_reversibility_compensation` patch. The class
+clamp of the [hub two-axes section][h11] lifts. A run that does not opt in
+and meets no fault records the same bytes as before.
+
+---
+
+## 1. Problem
+
+`ToolEffect` measures who can see a change. It does not say whether the
+harness can take the change back. Harvest can enforce the saga rule:
+compensable steps, then at most one pivot, then retriable steps only. That
+rule needs real compensation for the compensable steps.
+
+Until phase 3, no tool returns a token, and no `compensate` exists. So the
+harness clamps each class with a basis other than `HarnessVerified` to
+`Irreversible`. Phase 3 ships the keys, the capture, the fences, the undo
+tokens and the compensation runs. The clamp then lifts. The [hub
+problem][h01] states the larger gap. The [hub units section][h15] defines
+the C role that a token makes real.
+
+## 2. Facts found before the plan
+
+A short path is under `crates/autumn-harvest-agent/src/`, unless the path
+names another crate.
+
+**Idempotency keys**
+
+- `ToolContext` says that `run_id`, `step` and `call_id` form an idempotency
+  key (`tool.rs:56-61`). Two built-ins already build a key string from them.
+  `EditKey::for_call` joins them with `:` (`memory.rs:497-505`), and the
+  memory tool stores it as its dedupe key (`memory.rs:1061`). The swarm
+  tools stamp the same join on each board write (`swarm/tools.rs:113-116`).
+- A child run id is `{root}:d{n}` and a draw run id is `{root}:s{n}`
+  (`crates/autumn-harvest-agent/src/message.rs:8-13`). A key joined with `:`
+  can collide.
+- The engine `IdempotencyKey` is the `ActivityExecId`
+  (`crates/autumn-harvest/src/types.rs:1205-1212`). The workspace re-run and
+  the authorization re-run each schedule a new activity
+  (`crates/autumn-harvest-agent/src/workflow.rs:2424-2457`, `2683-2706`). So
+  the engine key changes across them.
+
+[K6 in the hub][hk] and the keys of [section 5.3](#53-keys) rest on these
+facts.
+
+**Erasure, retention and history readers**
+
+- Erasure is terminal-only and counts `CONTINUED_AS_NEW` as terminal
+  (`crates/autumn-harvest/src/erase.rs:21-24`). It tombstones the payload
+  fields `input`, `output`, `payload`, `details`, `value` and
+  `last_completion_result` (`erase.rs:73-80`). The payload codec encrypts
+  them. Erasure does not.
+- `retain` deletes keys of the same or an older generation than the kept
+  head (`workspace.rs:963-972`). Only durable ops run it
+  (`agent/mod.rs:2595-2597`, `2233-2249`).
+- `holds_tombstone` refuses an erased source before any decoder
+  (`eval.rs:1693-1696`, `2235-2246`). App helpers read history through
+  `load_history_with_codecs` (`postgres.rs:741-754`).
+- Signal-with-start attaches to a running run, and starts fresh over a
+  terminal one under `AllowDuplicate`
+  (`crates/autumn-harvest/src/execution/with_start.rs:43`, `59-70`).
+
+The post-terminal undo, the workspace undo window and the erasure rules of
+[section 5.4](#54-compensation-and-undo-tokens) rest on these facts. The
+[hub facts][h02] hold the capability miss. An old worker releases an
+`agent_tool_effect` task by capability miss.
+
+## 3. Options and decisions
+
+Three corrections of the [hub][hk] bind this phase:
+
+- [K5][hk]: a key dedupe is no fence, so a Stripe hold is `Residue`, not
+  `Clean`.
+- [K6][hk]: each tool that opts in to phase 3 gets a length-prefixed,
+  purpose-tagged key. The memory store and the swarm board keep the legacy
+  key in v1.
+- [K7][hk]: no retention pins in v1. A workspace window ends at its op
+  `retain`.
+
+Two conflicts of the [hub][hm] bind it too:
+
+- [M4][hm]: `NotLanded` needs a strongly consistent lookup by key and a
+  fence that the reconcile itself applied.
+- [M6][hm]: a request with a precondition or an undo intent goes to
+  `agent_tool_effect`.
+
+Two options of the hub bind it: [O28][h05] and [O31][h05]. Each generic
+signal ingress refuses `tool_undo:*`, `undo_authorization:*` and
+`undo_request:*`. The `undo` answer routes deliver `tool_undo:*`. The
+`authorization` answer routes deliver `undo_authorization:*`. Only the
+post-terminal route sends `undo_request:*`.
+
+| # | Option | Verdict |
+|---|---|---|
+| O10 | Capture inside the tool-call activity. | Rejected. A crash after `execute` loses the before-image, and a re-run captures the post-write state. |
+| O11 | `agent_tool_capture` for every call. | Rejected. A workspace call already has its before-image in `ActivityScheduled`. |
+| O12 | `agent_tool_capture` only for a tool with `captures()`, after the approval gate. | **Chosen.** It records the class before dispatch and sees `Approval::Edit` arguments. |
+| O13 | Before-images in a new blob store with pins. | Rejected for v1 ([K7][hk]). |
+| O14 | A delimited key `run:step:call#undo`. | Rejected ([K6][hk]). |
+| O15 | A harness-side tombstone as a remote fence. | Rejected. It is check-then-act. |
+| O16 | `VersionCas` on a write counter, or `KeyedCreate` at a key-derived name. | **Chosen.** In every branch the forward precondition stays false after compensation. |
+| O17 | One `agent_compensation` workflow per token. | Rejected. Two serializers can break reverse order on one target. |
+| O18 | One `agent_compensation` workflow per tree root, refs only. | **Chosen.** |
+| O27 | Compensation under an operator grant. | Rejected for v1. It needs an ADR 0022 amendment. |
+
+[Question 9](#11-open-questions) asks whether a later version may allow O27.
+The hub lists compensation under an operator grant as [out of scope][h08].
+
+## 4. Reverse brainstorm
+
+| # | Failure | Answer | Phase |
+|---|---|---|---|
+| R12 | An old worker drops `precondition` and writes unguarded. | Such a request goes only to `agent_tool_effect`. An old worker releases it by capability miss. | 3 |
+| R23 | A key of one call equals the undo key of another. | The preimage is length-prefixed with a purpose byte. Verus proves it injective. | 3 |
+| R24 | A concurrent write lands between capture and execute. | `execute` enforces `If-Match v0` and fails with no effect. | 3 |
+| R25 | A concurrent write lands between forward and undo. | The restore uses `If-Match post_version`. A mismatch is `Conflict` and never overwrites. | 3 |
+| R26 | Erasure runs while a post-terminal undo waits. | The activity reads the source and returns `Erased` on a tombstone. The compensation run holds refs only. | 3 |
+| R27 | A post-terminal undo races a live durable agent. | `agent_compensation` refuses durable-agent runs and `CONTINUED_AS_NEW` or `MIGRATED` roots. | 3 |
+
+This record owns R12 and R23 to R27. R12 keeps its source number. It
+lives here because `precondition` and `agent_tool_effect` ship in this
+phase. Two rows that other records own also name phase 3:
+
+- R7, in the [phase 2 record][p2]: a zombie forward lands after a readback
+  found nothing. `NotLanded` needs a fence that the reconcile applied (M4).
+  The fences ship in this phase.
+- R19, in the [phase 1 record][p1-rb]: a tool declares `Residue` but returns
+  no token. That is a violation. Tokens first exist in this phase.
+
+The hub owns R30 to R38, on the reserved signal namespaces. R34 and R36
+bind this phase: a forged `tool_undo`, a forged post-terminal request and a
+generic start of `agent_compensation` must not start a compensation
+([hub section 0.6][h06]).
+
+## 5. Design
+
+Phase 3 adds `ToolCallRequest.precondition`, `undo_intent` and
+`ToolOutcome.undo`. The `entry_digest` of the same request row ships with
+the import adapter of phase 4. The [hub wire table][h13] gives each shape
+and its reader.
+
+### 5.1 Tool API: phase 3 methods
+
+Each new method is provided, so no app tool breaks.
+
+| Method | Default | Phase |
+|---|---|---|
+| `fn compensates(&self) -> bool` | `false` | 3 |
+| `fn captures(&self) -> bool` | `false` | 3 |
+| `fn classify(&self, input, ctx) -> BoxFuture<Result<Classified, AgentError>>` | the static bound, basis `Declared` | 3 |
+| `fn execute_effect(&self, input, ctx) -> BoxFuture<Result<Executed, AgentError>>` | wraps `execute` with no token | 3 |
+| `fn compensate(&self, token, cx) -> BoxFuture<Result<CompensationStatus, AgentError>>` | `Unsupported` | 3 |
+
+The [phase 0 record][p0-api] adds `reversibility()`, `idempotent()`,
+`retriable()` and `confinement()`. The [phase 2 record][p2] adds
+`reconciles()` and `reconcile()`. [M3][hm] gives `reconcile` an optional
+capture, which exists only from phase 3. The [hub Tool API summary][h12]
+lists all of them.
+
+Phase 3 adds `precondition: Option<Precondition>`, `effect_key()` and
+`compensation_key()` to `ToolContext`. The [phase 2 record][p2] adds
+`attempt: u32` and `approval: Option<String>`. The `ToolContext` doc asks a
+caller to build it with `::new` plus fields, so a new field breaks no such
+caller (`tool.rs:62-64`). A full struct literal still breaks.
+
+### 5.2 Effect keys and legacy keys
+
+`effect_key()` and `compensation_key()` apply only to a tool that opts in to
+phase 3. The memory store and the swarm board keep their legacy key in v1,
+because their dedupe depends on it. A crash re-run on a new worker must
+match a write that an old worker made. The legacy keys can collide
+([K6][hk]). This is a known limit of v1. A later dual-key migration can
+retire it.
+
+### 5.3 Keys
+
+```text
+preimage = b"AH" || 0x01 || purpose || u64be(len run_id) || run_id
+           || u32be(step) || u64be(len call_id) || call_id
+purpose  = 0 Forward | 1 Undo | 2 Fence
+wire key = "ah1f-" | "ah1u-" | "ah1x-"  +  hex(SHA-256(preimage))
+```
+
+- The key has 69 ASCII characters. It fits an `Idempotency-Key` header and
+  an object name.
+- The preimage is injective. The purpose byte separates forward and undo
+  keys. The hash adds collision resistance only.
+- The key is stable across the workspace re-run and the authorization
+  re-run, unlike the engine key.
+- At compensate time the harness recomputes the key from the recorded
+  forward tuple and refuses a mismatch.
+
+### 5.4 Compensation and undo tokens
+
+The [phase 2 record][p2] defines `earlier_starts`, `may_execute` (V11) and
+the reconcile. This section builds on them.
+
+**Shapes.**
+
+```rust
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Precondition { IfMatch { version: String }, IfAbsent { name: String },
+                        #[serde(other)] Unknown }
+
+pub struct Classified { class: Reversibility, basis: Basis,
+                        precondition: Option<Precondition>,
+                        before: Option<BeforeImage>, fence: Fence,
+                        target: TargetRef /* opaque, <= 512 bytes, no secret */ }
+
+pub enum BeforeImage { Inline { value: Value }, Remote { locator: String },
+                       #[serde(other)] Unknown }
+
+pub struct UndoToken { v: u8, key: String, target: TargetRef, inverse: Inverse,
+                       before_image_ref: Option<BeforeImageRef>,
+                       post_version: Option<String>,
+                       valid_until: Option<jiff::Timestamp>,
+                       fence: Fence, residue: Vec<Residue> }
+
+pub enum BeforeImageRef { Workspace { head: Option<WorkspaceRef> }, Capture,
+                          Remote { locator: String }, #[serde(other)] Unknown }
+pub enum Inverse { Restore, Discard, Native { data: Value },
+                   Mcp { entry_digest: String, tool: String, args: Value },
+                   #[serde(other)] Unknown }
+pub enum Fence { None, VersionCas, KeyedCreate, HarnessHistory,
+                 #[serde(other)] Unknown }
+pub enum CompensationStatus { Restored, AlreadyRestored, Fenced, NotLanded,
+                              Expired, Conflict, Erased, NeedsAuthorization,
+                              Refused { code: String }, Unsupported,
+                              InDoubt, #[serde(other)] Unknown }
+```
+
+No token, `Classified` or `Executed` field holds a secret. This is the rule
+of `AuthorizationRequest`.
+
+**Capture point.**
+
+- A workspace call gets no capture activity. Its before-image is the
+  pre-call head in `ToolCallRequest.workspace`, which `ActivityScheduled`
+  commits. History is the fence, because only a recorded result moves the
+  head.
+- That head undoes only the files. A workspace tool that is not confined
+  gets no `HarnessVerified` basis from it (the [hub two-axes section][h11]).
+- A tool with `captures()` gets `agent_tool_capture` after the approval gate
+  and before dispatch. It runs `classify` and returns `Classified`.
+- Recording the capture first keeps the before-image after a crash. It gives
+  pivot accounting the execution-time class before the call. It refuses the
+  call as `NoEffect` when the capture fails or is too large.
+
+**Precondition binding.**
+
+- The workflow copies `Classified.precondition`, never the before-image,
+  into `ToolCallRequest.precondition`.
+- A request with a precondition, a class or an undo intent goes to
+  `agent_tool_effect`. `agent_tool_call` stays for other calls.
+- `execute_effect` returns `precondition_echo`. A missing or different echo
+  on a call whose lowered class depended on it is an effect at the bound
+  class plus a violation. The run halts for escalation.
+- The echo catches wiring drift only. A conformance case proves atomic
+  enforcement for each compiled-in tool that lowers a class.
+- The activity refuses an `Unknown` precondition, or a precondition for a
+  tool with `captures() == false`, as `NoEffect`.
+
+**Remote fence.** A non-workspace target is `Clean` only with a fence.
+Otherwise its class is capped at `Residue`. A fence exists only when the
+target enforces a predicate P on the forward atomically, and every
+compensation branch leaves P false for good.
+
+| Fence | P | Compensation |
+|---|---|---|
+| `VersionCas` | `version == v0`, a write counter | At `post_version`: restore with `If-Match post_version`. At `v0`: a no-op write with `If-Match v0`, which returns `Fenced`. Else: `Conflict`. |
+| `KeyedCreate` | the name N from the effect key is absent | Present at `post_version`: delete by N with `If-Match post_version`, and keep N reserved for good. Present at another version: `Conflict`, and the object stays. Absent: create a tombstone at N with `IfAbsent`, which returns `Fenced`. |
+
+A `KeyedCreate` forward records `post_version` from the create. The name
+stops a second create at N only. It does not stop a later writer from
+editing the object. So a target that cannot guard a delete by version is
+capped at `Residue`.
+
+The reservation of N never expires. A late forward can arrive after any
+time-based horizon, because a tool can spawn a detached task. A released
+name makes `IfAbsent` true again, and that late forward then creates the
+object after the compensation. A target qualifies for `Clean` in one of two
+ways:
+
+- It keeps the reservation or the tombstone at N for good.
+- It enforces a deadline that the forward request carries, and it refuses
+  a create after that deadline atomically. The reservation can then end at
+  that deadline.
+
+A target that does neither is capped at `Residue`.
+
+These are no fence: a key dedupe with no pre-emption, a content-hash ETag, a
+delete by id, a harness-side tombstone, and any MCP server claim.
+
+A `Residue` compensation that returns `NotLanded` schedules a readback at
+`now + 2 × tool_timeout + slack`. That horizon is a heuristic, because a
+tool can spawn a detached task. The workflow compensates a late landing
+again, or escalates it.
+
+**`IfPresent` and unknown outcomes.**
+
+- An `IfPresent` compensation runs only after a reconcile that proved
+  presence by key. One of two proofs counts. The object is at the
+  key-derived name. Or the same atomic write that gave `post_version`
+  stamped the key. Not-landed needs `version == v0`.
+- Presence is never inferred from similar content or from an id in the
+  untrusted result.
+- A create-style call is findable by key only with a declared
+  `KeyPlacement`: `ClientAssignedName`, `RemoteKeyLookup` or `Metadata {
+  strongly_consistent }`.
+- With no placement, an unknown outcome escalates and counts as P.
+
+**Registry and triggers.**
+
+- The workflow folds its registry from recorded requests, outcomes and
+  compensation statuses. It does not use `Saga`, which is an in-memory stack
+  (`crates/autumn-harvest/src/saga.rs:17-48`).
+- Compensation runs newest-first and stops at the first status that is not a
+  success.
+- Cancellation never compensates by itself.
+- v1 triggers are a person, a probe end and a fork end. A person uses the
+  signal `tool_undo:{round}:{position}:{call_id}` in a live run, or the
+  post-terminal route `POST /workflows/{id}/agent-compensation`. Its `{id}`
+  is the root execution.
+- `tool_undo:` is a reserved signal namespace ([hub section 1.6][h16]).
+  Each generic signal ingress refuses it. Of the management API routes,
+  only the `undo` answer routes deliver the live signal, under the answer
+  grant. The route decodes the undo request and writes `requested_by` from
+  the audit actor.
+- An undo covers the suffix from the newest open step back to the named
+  step. The registry admits it only while that step's unit is `Open`. After
+  a pivot, the workflow refuses backward recovery with `Refused { code:
+  "unit_committed" }`.
+- After a live undo, the workflow appends a fixed-text note to the
+  transcript before the next turn. It names only the call refs that it undid
+  and their statuses. It holds no requester text, so a prompt cannot enter
+  through it. The model then does not build on state that is gone.
+
+**Workspace undo.**
+
+- A suffix undo of workspace calls is one guarded head move. The guard is
+  `head == newest post`, and each before equals the previous post.
+- The workflow refuses a non-tail single undo.
+- A token's window ends when the op's recorded `retain` runs
+  (`agent/mod.rs:2595-2597`). The registry drops the token there, with no
+  clock. `retain`, `reset` and `erase` do not change.
+- A restore can move the head back to the op-start head, which has an older
+  generation. The TLA model gets that action.
+- In v1 a workspace token is never admitted after its run or op ends.
+
+**Post-terminal undo: `agent_compensation`.**
+
+- Admission needs a terminal root that is not `CONTINUED_AS_NEW` or
+  `MIGRATED`, and a run that is not a durable agent. A durable agent's undo
+  goes through its live `tool_undo` signal only.
+- Admission takes only tokens whose unit stayed `Open` to the run end.
+- At admission, an activity re-reads the statuses of every earlier run of
+  `agent_compensation:<root>`, refs only. Each continue-as-new input also
+  carries the folded statuses. So a restarted run never compensates a token
+  that an earlier run already finished.
+- The post-terminal route calls the engine signal-with-start with
+  `workflow_id = "agent_compensation:" + root_exec_id` and
+  `AllowDuplicate`. So one serializer exists per tree.
+- `agent_compensation` is a reserved workflow type ([hub section
+  1.6][h16]). Each generic start ingress refuses it with `403`: start,
+  signal-with-start, update-with-start, `batch_start`, a schedule create or
+  update, rerun and fork. The hub lists which of them SQLite has. A fork with a new input or a
+  new id would otherwise start a second serializer.
+- The request signal is `undo_request:tree`, under the reserved prefix
+  `undo_request:`. Each generic signal ingress refuses it. No answer route
+  accepts it. So only the post-terminal route starts the type or signals
+  it, and its grant check and `requested_by` stamp always run.
+- Input and history hold refs only: the source execution, call refs, the
+  requester and statuses.
+- The activity `agent_tool_compensate` reads the source history through a
+  harness-installed `UndoSource`. Postgres uses `load_history_with_codecs`
+  and SQLite `rt.load_history`, so no query is new.
+- It returns `Erased` when the source holds a tombstone. It returns a status
+  and a fixed code, never tool text. So no payload copy lands outside the
+  erased run.
+- Each post-terminal token carries a finite `valid_until`, capped by a
+  harness `undo_window`. The run stays open on `undo_request:tree` until
+  each token is compensated or expired. It continues as new every 64
+  compensations.
+- A compensation is a forward call under the undo key. So
+  `agent_tool_compensate` applies `may_execute(earlier_starts, ...)` with
+  the inverse's own flags. A re-dispatch after a crash, a reclaim or a
+  redrive then never runs a non-idempotent inverse twice.
+- A re-run that the guard stops, or a transport error after the inverse may
+  have landed, gives the status `InDoubt`. `InDoubt` escalates, and the
+  workflow never retries it.
+- Retries use `RetryPolicy::exponential(3, 1s)` on transport errors, and
+  only for an inverse declared idempotent under the undo key. After that the
+  run fails, so a person can restart it.
+- The search attribute `agent_compensation_of` names the root.
+
+**Principal.** Compensation runs under the forward's recorded
+`ToolCallRequest.principal`, never a wider grant. When `compensate` raises
+`authorization_required`:
+
+- a live run that can wait, or a post-terminal undo that a person asked for,
+  parks on `undo_authorization:{call_ref}:{wait}`, bounded by
+  `MAX_AUTHORIZATION_WAITS`;
+- an unattended trigger records `NeedsAuthorization` with capability residue
+  and escalates.
+
+`undo_authorization:` is a reserved signal namespace too
+([hub section 1.6][h16]). Of the management API routes, only the
+`authorization` answer routes deliver its `AuthorizationAnswer`.
+
+The post-terminal route needs the answer grant of [hub section 1.6][h16].
+It joins `CLASSIFIED_ROUTES` as `Mutating`, so a custom role can name it.
+It joins `ADMIN_SCOPE_ROUTES`, so the `mutate` scope does not reach it. It
+records `requested_by` from the audit actor. It joins the SQLite router too,
+under `require_harvest_admin`, as the answer routes do. It writes one
+`workflow.agent_answer` audit row. The compensation's
+`ToolEffect` must not exceed the forward's.
+
+**Erasure.** Inline before-images and tokens live in
+`ActivityCompleted.output`. `erase.rs` already tombstones that field, and
+the payload codec encrypts it. Marker and signal names carry only `step` and
+`call_id`.
+
+A remote before-image is a copy of personal data in a third-party system.
+Harvest erasure does not reach it, so the design bounds its life:
+
+- Each `Remote` before-image carries an expiry no later than the token's
+  `valid_until`.
+- A `discard_before_image` step deletes the copy. It runs on compensation,
+  on expiry and on erasure of the source execution, under a fixed hook.
+- A tool that cannot delete the copy may not use `Remote`. Its class is
+  capped at `Residue`.
+
+### 5.5 Memory compensation and legacy keys
+
+The memory store tool row of the [phase 0 built-in
+declarations][p0-builtins] is `Residue`, and `Irreversible` until phase 3.
+Its role is R until phase 3, then C. The `swarm_claim` row is `Residue`, and
+`Irreversible` until phase 3.
+
+**Memory compensation (phase 3).**
+
+- `apply_op` treats an `add` of text that is already present as a silent
+  no-op (`memory.rs:163-166`). So the forward call records whether it
+  appended.
+- It returns a token only when it appended. A no-op `add` returns
+  `Inverse::Discard`, and its compensation status is `AlreadyRestored`.
+- The compensation of `add` removes the entry only under a guard that this
+  effect key appended it. A per-entry writer key carries that fact. The text
+  alone is no guard, because an earlier run can hold the same text.
+- `replace` and `remove` compensate by restoring the captured old entry
+  (`memory.rs:158-203`). The restore puts back the captured flow labels with
+  the text, because an edit must never drop a label.
+- Until phase 3 ships, the harness clamps the tool to `Irreversible`.
+
+**Legacy keys.** The memory store dedupes on `EditKey::for_call`, and the
+swarm board stamps `call_key` on each write. Both keep that legacy key in v1
+([section 5.2](#52-effect-keys-and-legacy-keys)). The memory and swarm
+compensations look up an entry by the legacy key, not by `effect_key()`.
+
+## 6. Replay and upgrade
+
+- The `agent_reversibility_compensation` patch gates `agent_tool_capture`,
+  `agent_tool_effect`, the registry and `tool_undo`. The workflow asks it
+  only when the effective mode is not `Off`. A run that started under an
+  earlier phase never schedules these commands on replay ([M5][hm]).
+- `precondition` and undo intents travel only to `agent_tool_effect`. An old
+  worker releases the task by capability miss, so it never runs the write
+  unguarded. Past its redelivery budget, such a run fails. So the drain of
+  old workers stays the liveness precondition ([M6][hm]).
+- Every new field is `serde(default, skip_serializing_if)`. Every enum with
+  data has a catch-all unit variant, so `Precondition`, `BeforeImage`,
+  `BeforeImageRef`, `Inverse`, `Fence` and `CompensationStatus` decode an
+  unknown kind.
+- Capture and compensation are activities, so phase 3 adds no
+  `WorkflowEvent` variant. Nothing new writes `harvest_events` ([hub section
+  2.4][h24]).
+- Tokens and inline before-images sit in erased payload fields. The
+  compensation run holds refs and codes only. A remote before-image expires,
+  and a fixed hook discards it.
+- Phase 3 adds the search attribute `agent_compensation_of`.
+
+The [hub mode section][h21], the [hub patch ids][h22] and the [hub drain
+precondition][h23] hold the shared rules. The [hub invariant notes][h3] list
+each engine invariant.
+
+## 7. Verus proof targets
+
+The proofs go in `formal/verus/src/agent_reversibility.rs`. The kernel lives
+in `crates/autumn-harvest-agent/src/reversibility/kernel.rs`. The [hub Verus
+section][h4] states the contract regeneration and indexes every target.
+
+| # | Target | Phase |
+|---|---|---|
+| V17 | The key preimage is injective over `(purpose, run_id, step, call_id)`. A forward key never equals an undo key. | 3 |
+| V18 | Under a monotonic counter, the fence branch restores or deletes only at `post_version`. It bumps at `v0`. It leaves the forward precondition false in every branch. This holds for `VersionCas` and `KeyedCreate`. | 3 |
+| V19 | `IfPresent` admits compensation only on a key-provenance predicate. An unknown reconcile gives P and escalation. | 3 |
+| V20 | A token compensates at most once, across a re-dispatch, a retry after the inverse landed, and a restart of `agent_compensation`. A terminal status or `InDoubt` never schedules a second compensate. | 3 |
+| V21 | Post-terminal admission refuses a non-terminal, `CONTINUED_AS_NEW` or `MIGRATED` root, a durable-agent run, and a token of a committed unit. | 3 |
+| V22 | Compensation is newest-first within a tree and stops at the first status that is not a success. No backward compensation follows a pivot. | 3 |
+| V23 | An accepted class is at most the bound. Only a basis with an enforced precondition lowers it. A workspace tool that is not confined has no `HarnessVerified` basis. | 3 |
+| V24 | `rev_at(t)` is non-decreasing in `t`. | 3 |
+
+TLA, phase 3: `formal/tla/AgentWorkspaceRetention.tla` gets the action
+"head := op-start head within the op". No `retain` or `reset` attempt, a stale
+one included, deletes the head or the before-image of a live in-op token.
+
+## 8. Acceptance criteria
+
+- A compensation runs newest-first, at most once per token, never after a
+  pivot and never on cancellation alone. This holds across a re-dispatch and
+  a restart of `agent_compensation`.
+- A restore over a concurrent write ends in `Conflict` and keeps the target
+  bytes.
+- A `tool_undo`, `undo_authorization` or `undo_request` signal on any
+  generic signal ingress is refused, and no compensation starts or resumes.
+  A generic start ingress refuses `agent_compensation`.
+- Of the management API routes, only the `undo` answer routes and the
+  post-terminal route accept an undo, under the answer grant. Embedder
+  engine calls stay open ([O30][h05]).
+
+The [hub acceptance criteria][h5] hold the shared rows, such as
+byte-identical histories for a run with no opt-in.
+
+## 9. Tests
+
+| File | Case | Phase |
+|---|---|---|
+| `crates/autumn-harvest-agent/src/reversibility/` unit tests | `("r", 2, "3:c")` and `("r:2", 3, "c")` both join naively to `"r:2:3:c"`, and their forward keys differ. `fwd("x#undo")` differs from `undo("x")`. | 3 |
+| same | An unknown `Precondition`, `UndoToken`, `BeforeImageRef` or `Inverse` kind decodes to its catch-all. | 3 |
+| `crates/autumn-harvest-agent/tests/agent_reversibility.rs` | An old fleet without `agent_tool_effect` never runs a request with a precondition. | 3 |
+| same | Capture, a concurrent write, then execute: `If-Match v0` fails, and the outcome is `NoEffect`. | 3 |
+| same | Forward, a concurrent write, then undo: `Conflict`, and the target bytes stay. | 3 |
+| same | A `KeyedCreate` tool with an unknown outcome: a lookup at the key name finds it, and delete-with-reservation makes a zombie create fail. | 3 |
+| same | An eventually consistent placement returns `Unknowable`, never `NotLanded`. | 3 |
+| same | A missing echo on a capture-lowered call halts the run with a violation. | 3 |
+| same | A post-terminal undo with the source erased mid-request returns `Erased`. The compensation history holds no source payload. | 3 |
+| same | Admission refuses a post-terminal undo for a durable-agent run, a `CONTINUED_AS_NEW` root and a committed unit. | 3 |
+| same | Two concurrent undo requests for one tree attach to one run, newest-first. The run continues as new after 64 compensations. | 3 |
+| same | The compensation run fails, and a person restarts it. No token compensates twice. A transport error after the inverse landed gives `InDoubt`, with no retry. | 3 |
+| same | A live undo appends the fixed-text note, and the model reads it before the next turn. | 3 |
+| same | A memory `add` of text that is already there returns `Inverse::Discard`. Its undo leaves the older entry in place. | 3 |
+| same | A `KeyedCreate` forward, a concurrent edit of the object, then undo: `Conflict`, and the object stays. | 3 |
+| same | `compensate` raises `authorization_required`: an attended run waits on `undo_authorization:*`; an unattended trigger records `NeedsAuthorization`. Both use the forward principal. | 3 |
+| `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs` | A live `tool_undo` on the generic signal route and on the by-id signal route each gets `403`. No compensation runs, and the registry is unchanged. | 3 |
+| same | The same `tool_undo` through the `undo` answer route compensates. The recorded payload carries `requested_by` from the actor. | 3 |
+| same | A generic start of `agent_compensation`, a signal-with-start of `agent_compensation:<root>` and a fork of an `agent_compensation` run with a new input each get `403` `reserved_workflow_type`. No compensation starts. | 3 |
+| same | An `undo_request:tree` signal on the generic signal route, on the by-id signal route and through signal-with-start each gets `403`. No compensation starts or resumes. | 3 |
+| same | The `undo` and `authorization` answer routes each refuse an `undo_request:` name with `400`. | 3 |
+| `crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` | The SQLite post-terminal route starts a compensation. A SQLite generic start of `agent_compensation` gets `403`. | 3 |
+| same | A forged `undo_authorization` `Connected` on each generic route gets `403`. The compensation stays parked. | 3 |
+| same | The post-terminal route refuses a caller with the `mutate` scope, and admits a custom role that names it. | 3 |
+| same | `state0 → do → undo → state0` for each `Clean` built-in. | 3 |
+| `crates/autumn-harvest-agent/tests/crash_resume.rs` | A crash after the remote write: reconcile finds the key stamp, and compensation restores once across replays. A crash before the write: the fencing write bumps the version, and a delayed zombie fails. | 3 |
+| `crates/autumn-harvest-agent/tests/agent_workspace.rs` | A suffix undo of three calls is one head move. The workflow refuses a non-tail single undo. After `retain` the undo returns `Expired`. A stale `retain` of op N-1 after a restore deletes nothing live. | 3 |
+| conformance kit for tools | Each compiled-in tool that declares `VersionCas` or `KeyedCreate` passes a concurrent-write case. The startup lint lists a lowering tool without one. | 3 |
+
+The [phase 0 record][p0-tests] holds the rest of the two kernel unit test
+rows. They test each kernel function over its full input space, and the
+`ClassWire` and `OutcomeKind` catch-alls. The [phase 1 record][p1-tests] holds the
+violation row marked `1, 3`: an `FnTool` that declares `Residue` and returns
+no token.
+
+## 10. Gate and what it ships
+
+- Ships: the keys, `compensates`, `captures`, `classify`, `execute_effect`
+  and `compensate`. The class clamp of the [hub two-axes section][h11]
+  lifts.
+- Ships: `agent_tool_capture`, `agent_tool_effect`, preconditions, fences
+  and `IfPresent`.
+- Ships: the registry, `tool_undo` and the workspace suffix undo.
+- Ships: `agent_compensation` with `UndoSource`, and `undo_authorization`.
+- Ships: the `undo` answer routes with the decode of the undo request, and
+  the post-terminal route, on both backends. `agent_compensation` joins
+  `RESERVED_WORKFLOW_TYPES`. The name builders of `tool_undo`,
+  `undo_authorization` and `undo_request` join the prefix test of
+  [hub section 1.6][h16].
+- Ships: the memory and swarm compensations, keyed by their legacy keys.
+- Gate: V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase
+  3 rows of [section 9](#9-tests).
+- Risk retired: real compensation, ordered by the saga rule.
+
+Phase 3 also passes the audits of the [hub phased plan][h61].
+
+## 11. Open questions
+
+The hub keeps the numbers of the open questions. This record owns these
+nine.
+
+**9.** May an operator grant run a compensation when the user's grant cannot
+reach the inverse? This needs an ADR 0022 amendment. O27 rejects it for v1.
+
+**10.** The default `undo_window` for post-terminal tokens trades storage
+and erasure scope against review latency.
+
+**11.** Cross-op workspace undo for durable agents, and post-terminal undo
+of `agent_loop` workspace tokens, need a pin key form and TLA work.
+
+**12.** Does `UndoSource` belong on `AgentHarness`, or is it a narrower
+trait that each backend's history reader implements?
+
+**13.** Should the harness forbid detached tasks in a tool that declares a
+fence?
+
+**14.** A per-provider catalogue of targets that meet `VersionCas` or
+`KeyedCreate` does not exist.
+
+**15.** Does erasure reclaim an offloaded payload blob, or only the envelope
+reference?
+
+**23.** A model-visible `undo(call_ref)` tool, with the report's taint rule.
+
+**24.** The shape of an explicit rollback policy as an undo trigger.
+
+[hub]: DESIGN-2972.md
+[h11]: DESIGN-2972.md#11-two-axes-and-the-call-class
+[h01]: DESIGN-2972.md#01-problem
+[h15]: DESIGN-2972.md#15-units-and-the-pivot-rule
+[hk]: DESIGN-2972.md#03-corrections-to-the-report
+[h02]: DESIGN-2972.md#02-facts-found-before-the-plan-shared-by-several-phases
+[hm]: DESIGN-2972.md#04-conflicts-resolved-against-the-code
+[h08]: DESIGN-2972.md#08-out-of-scope
+[p2]: DESIGN-2972-2-unknown-outcome.md
+[p1-rb]: DESIGN-2972-1-shadow.md#4-reverse-brainstorm
+[h13]: DESIGN-2972.md#13-wire-shapes
+[p0-api]: DESIGN-2972-0-types.md#52-tool-api-phase-0-methods
+[h12]: DESIGN-2972.md#12-tool-api
+[p0-builtins]: DESIGN-2972-0-types.md#54-built-in-declarations
+[h24]: DESIGN-2972.md#24-no-new-event-rewriter
+[h21]: DESIGN-2972.md#21-mode
+[h22]: DESIGN-2972.md#22-patch-ids
+[h23]: DESIGN-2972.md#23-drain-precondition-and-old-workers
+[h3]: DESIGN-2972.md#3-invariant-notes
+[h4]: DESIGN-2972.md#4-verus-proof-targets
+[h5]: DESIGN-2972.md#5-acceptance-criteria
+[p0-tests]: DESIGN-2972-0-types.md#9-tests
+[p1-tests]: DESIGN-2972-1-shadow.md#9-tests
+[h61]: DESIGN-2972.md#61-audits-every-phase-passes
+[h05]: DESIGN-2972.md#05-options-and-decisions
+[h06]: DESIGN-2972.md#06-reverse-brainstorm-how-can-this-design-fail
+[h16]: DESIGN-2972.md#16-reserved-signal-namespaces

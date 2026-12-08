@@ -40,3 +40,4 @@ them.
 | [0020](0020-consolidation-edit-verbs.md) | A consolidation pass can replace and remove facts |
 | [0021](0021-sqlite-driver-deadline-wait.md) | An idle SQLite driver waits for its next deadline |
 | [0022](0022-end-user-authorization.md) | A tool call can wait for the end user to connect an account |
+| [0023](0023-write-reversibility.md) | A tool call carries a reversibility class, and a unit of work allows one pivot |
