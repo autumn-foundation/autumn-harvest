@@ -673,6 +673,15 @@ jobs:
           cargo xtask audit diesel-table-width --self-test
           cargo xtask audit diesel-table-width
 
+      # Issue #2972: each plugin call of an engine signal-send function sits in
+      # an allow list, marked reserved-checked or embedder-api. A route walk
+      # cannot see an ingress that calls the engine directly, so a new call
+      # fails here until someone classifies it.
+      - name: Signal send sites (cargo xtask audit signal-send-sites)
+        run: |
+          cargo xtask audit signal-send-sites --self-test
+          cargo xtask audit signal-send-sites
+
       # Only listed files sit at the repository root. A design record goes in
       # docs/design/. The command lists each root file with a reason.
       - name: Root files (cargo xtask audit root-files)

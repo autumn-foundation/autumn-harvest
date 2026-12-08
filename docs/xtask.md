@@ -46,6 +46,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask audit required-migration-versions-sync` | `xtask/src/audit/required_migration_versions_sync.rs` | `docs/audits/required-migration-versions-sync.py` |
 | `cargo xtask audit root-files` | `xtask/src/audit/root_files.rs` | `docs/audits/root-files.py` |
 | `cargo xtask audit shard-weight-drift` | `xtask/src/audit/shard_weight_drift.rs` | `docs/audits/shard-weight-drift.py` |
+| `cargo xtask audit signal-send-sites` | `xtask/src/audit/signal_send_sites.rs` | none (new command) |
 | `cargo xtask audit standalone-chapter-sync` | `xtask/src/audit/standalone_chapter_sync.rs` | `docs/audits/standalone-chapter-sync.py` |
 | `cargo xtask audit tenant-header-validation-sync` | `xtask/src/audit/tenant_header_validation_sync.rs` | `docs/audits/tenant-header-validation-sync.py` |
 | `cargo xtask audit tracked-artifacts` | `xtask/src/audit/tracked_artifacts.rs` | `docs/audits/tracked-artifacts.py` |

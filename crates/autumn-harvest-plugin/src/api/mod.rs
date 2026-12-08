@@ -176,6 +176,7 @@ pub use reserved_names::{
     RefusalAudit, ReservedSignal, ReservedWorkflowType, agent_answer_idempotency_key,
     agent_answer_key_message, answer_route, audit_refusal, is_agent_answer_key,
     refuse_reserved_signal, refuse_reserved_workflow_type, reject_agent_answer_key,
+    reserved_binding_signal,
 };
 pub use router::harvest_api_router;
 #[cfg(feature = "sqlite")]

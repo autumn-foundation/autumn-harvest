@@ -9594,12 +9594,14 @@ name = "xtask"
 version = "0.11.0"
 dependencies = [
  "fancy-regex 0.21.0",
+ "proc-macro2",
  "regex",
  "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",
  "smop",
+ "syn 3.0.10",
  "toml",
  "walkdir",
 ]

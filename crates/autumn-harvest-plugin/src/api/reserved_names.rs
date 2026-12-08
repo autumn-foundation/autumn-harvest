@@ -180,6 +180,22 @@ impl ReservedSignal {
     }
 }
 
+/// The build error of an embedder binding that names a reserved signal.
+///
+/// `binding` describes the binding, for example `connector binding 'orders'`.
+/// Returns `None` for an unreserved name. A connector binding and a webhook
+/// trigger name their signal in embedder code. So the plugin build is the
+/// first point that sees the name, and it fails there.
+#[must_use]
+pub fn reserved_binding_signal(binding: &str, signal_name: &str) -> Option<String> {
+    let prefix = reserved_signal_prefix(signal_name)?;
+    Some(format!(
+        "{binding} delivers the signal '{signal_name}', which is under the reserved prefix \
+         '{prefix}'. Names under that prefix answer an agent wait, and only the agent answer \
+         routes deliver them. Rename the signal (issue #2972)"
+    ))
+}
+
 /// A workflow type that a generic start ingress refuses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReservedWorkflowType {
@@ -384,6 +400,22 @@ mod tests {
         let mut engine = AGENT_ANSWER_ROUTES.to_vec();
         engine.sort_unstable();
         assert_eq!(seen, engine, "one engine route per kind and form");
+    }
+
+    #[test]
+    fn a_binding_build_error_names_the_binding_and_the_prefix() {
+        for prefix in RESERVED_SIGNAL_PREFIXES {
+            let name = format!("{prefix}0:0:c1");
+            let message =
+                reserved_binding_signal("connector binding 'orders'", &name).expect("reserved");
+            assert!(
+                message.starts_with("connector binding 'orders'"),
+                "{message}"
+            );
+            assert!(message.contains(&format!("'{prefix}'")), "{message}");
+        }
+        assert_eq!(reserved_binding_signal("b", "tool_approvals"), None);
+        assert_eq!(reserved_binding_signal("b", "Tool_Approval:1"), None);
     }
 
     #[test]

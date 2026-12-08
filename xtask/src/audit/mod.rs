@@ -23,6 +23,7 @@ pub mod openapi_response_coverage;
 pub mod required_migration_versions_sync;
 pub mod root_files;
 pub mod shard_weight_drift;
+pub mod signal_send_sites;
 pub mod standalone_chapter_sync;
 pub mod tenant_header_validation_sync;
 pub mod tracked_artifacts;
@@ -75,6 +76,9 @@ pub enum Command {
     RootFiles(root_files::Args),
     /// Port of `docs/audits/shard-weight-drift.py`.
     ShardWeightDrift(shard_weight_drift::Args),
+    /// Lists each plugin call of an engine signal-send function, each in an
+    /// allow list (issue #2972).
+    SignalSendSites(signal_send_sites::Args),
     /// Port of `docs/audits/standalone-chapter-sync.py`.
     StandaloneChapterSync(standalone_chapter_sync::Args),
     /// Port of `docs/audits/tenant-header-validation-sync.py`.
@@ -117,6 +121,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::RequiredMigrationVersionsSync(args) => required_migration_versions_sync::run(args),
         Command::RootFiles(args) => root_files::run(args),
         Command::ShardWeightDrift(args) => shard_weight_drift::run(args),
+        Command::SignalSendSites(args) => signal_send_sites::run(args),
         Command::StandaloneChapterSync(args) => standalone_chapter_sync::run(args),
         Command::TenantHeaderValidationSync(args) => tenant_header_validation_sync::run(args),
         Command::TrackedArtifacts(args) => tracked_artifacts::run(args),

@@ -86,7 +86,8 @@ pub use autumn_web::webhook::{WebhookConfig, WebhookConfigError, WebhookEndpoint
 ///
 /// Panics when [`validate_webhook_triggers`] rejects the set (duplicate or
 /// malformed binding paths). Also panics when a trigger targets a registered
-/// DAG (use `POST /dags/{name}/trigger`) or an unregistered workflow. A mount
+/// DAG (use `POST /dags/{name}/trigger`) or an unregistered workflow. It
+/// panics on a signal name under a reserved agent prefix (issue #2972). A mount
 /// conflict or dangling target must fail at `HarvestPlugin::build` time, not
 /// on the first live request.
 #[must_use]
@@ -234,6 +235,18 @@ fn validate_triggers_or_panic(
         .map(|d| d.name)
         .collect();
     for trigger in triggers {
+        // Issue #2972: an agent answer travels only on its answer route.
+        if let WebhookTarget::SignalsWithStart { signal_name, .. } = trigger.target
+            && let Some(message) = crate::api::reserved_binding_signal(
+                &format!(
+                    "webhook trigger '{}' (path '{}')",
+                    trigger.name, trigger.path
+                ),
+                signal_name,
+            )
+        {
+            panic!("HarvestPlugin::webhooks(...) failed validation: {message}");
+        }
         let workflow = trigger.target.workflow();
         assert!(
             !dag_names.contains(workflow),
