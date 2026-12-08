@@ -3099,6 +3099,11 @@ standalone note rather than part of the claim-path attribution table above:
   batch, not once per held loser. The input comparison was 66.59% of the
   race-loser hold path at K=400. Hold at K=400: -69.6% instructions. At
   K=800: -70.9%.
+* [`docs/performance-fork-race-outcomes.md`](performance-fork-race-outcomes.md)
+  — the sibling walk of `fork::source_race_winner` ran once per held race
+  loser. It is 49.40% of the race-loser hold path at K=400. It now ranks the
+  siblings once per decision. Hold at K=400: -51.4% instructions. At K=800:
+  -55.4%.
 * [`docs/performance-fork-validate.md`](performance-fork-validate.md)
   — the pure checks of one fork request, `reset::resolve_reset_point` then
   `fork::validate_fork` (issue #2000). The cost is linear in the history:
