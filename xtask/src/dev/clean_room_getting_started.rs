@@ -107,7 +107,7 @@ pub struct Pasted {
 ///
 /// A block opens with three backticks, a word and a newline. It ends at the
 /// next three backticks.
-fn blocks(text: &str) -> Result<Vec<(String, String)>> {
+pub fn blocks(text: &str) -> Result<Vec<(String, String)>> {
     let fence = Regex::new(r"(?s)```(\w+)\n(.*?)```")?;
     Ok(fence
         .captures_iter(text)
@@ -254,7 +254,7 @@ fn names_pin(value: &str, channel: &str) -> bool {
 /// The command drops a `RUSTUP_TOOLCHAIN` that names the pin of this
 /// repository. The rustup proxy of `cargo xtask` sets it, and the old
 /// script never saw it. A value that names another toolchain stays.
-fn step_cargo(repo: &Path, krate: &Path) -> Command {
+pub fn step_cargo(repo: &Path, krate: &Path) -> Command {
     let mut command = Command::new("cargo");
     command.current_dir(krate);
     let inherited = std::env::var("RUSTUP_TOOLCHAIN").ok();
@@ -382,17 +382,17 @@ pub fn run(args: Args) -> Result<ExitCode> {
 }
 
 /// The step log of one clean-room run.
-struct Steps {
-    work: PathBuf,
-    log: PathBuf,
-    count: u32,
-    failures: u32,
-    seconds: u64,
+pub struct Steps {
+    pub work: PathBuf,
+    pub log: PathBuf,
+    pub count: u32,
+    pub failures: u32,
+    pub seconds: u64,
 }
 
 impl Steps {
     /// Runs `command` as the step `name` and records it.
-    fn command(&mut self, name: &str, command: &mut Command) -> Result<bool> {
+    pub fn command(&mut self, name: &str, command: &mut Command) -> Result<bool> {
         let line = std::iter::once(command.get_program())
             .chain(command.get_args())
             .map(|word| word.to_string_lossy().into_owned())
@@ -422,7 +422,7 @@ impl Steps {
 
     /// Runs `body` in process as the step `name`. The body gets the step
     /// output. A failure writes its message there and counts as exit code 1.
-    fn record(
+    pub fn record(
         &mut self,
         name: &str,
         line: &str,

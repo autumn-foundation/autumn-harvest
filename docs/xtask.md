@@ -67,6 +67,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask dev run-standalone-chapter` | `xtask/src/dev/run_standalone_chapter.rs` | `scripts/run-standalone-chapter.sh` |
 | `cargo xtask dev run-mixed-version-smoke` | `xtask/src/dev/run_mixed_version_smoke.rs` | `scripts/run-mixed-version-smoke.sh` |
 | `cargo xtask dev clean-room-getting-started` | `xtask/src/dev/clean_room_getting_started.rs` | `scripts/clean-room-getting-started.sh` |
+| `cargo xtask dev clean-room-upgrade` | `xtask/src/dev/clean_room_upgrade.rs` | — (new) |
 | `cargo xtask dev formal-traces` | `xtask/src/dev/formal_traces.rs` | `scripts/formal_traces.py` |
 | `cargo xtask dev fuzz-smoke` | `xtask/src/dev/fuzz_smoke.rs` | `fuzz/smoke.sh` |
 
