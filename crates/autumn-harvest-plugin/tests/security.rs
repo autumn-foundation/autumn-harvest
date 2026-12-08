@@ -1826,6 +1826,43 @@ async fn eris_a_near_miss_idempotency_key_is_not_refused_as_reserved() {
     }
 }
 
+/// Issue #2972: an answer route stores its keys under `agent_answer:`.
+///
+/// Signal dedupe ignores the signal name. So a caller who lands the key of an
+/// answer first turns the answer into a replay that never delivers. The
+/// generic signal route refuses the prefix with `400`, in the header and in
+/// the query parameter, before any database read.
+#[tokio::test]
+async fn an_answer_route_idempotency_key_is_refused_on_the_signal_route() {
+    let key = "agent_answer:20:tool_approval:0:0:c1:k";
+    let base = "/workflows/00000000-0000-0000-0000-000000000001/signal/order_event";
+    for (uri, header) in [
+        (base.to_string(), Some(key)),
+        (format!("{base}?idempotency_key={key}"), None),
+    ] {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(&uri)
+            .header("Content-Type", "application/json");
+        if let Some(value) = header {
+            request = request.header("Idempotency-Key", value);
+        }
+        let res = unauthenticated_app()
+            .oneshot(request.body(Body::from("{}")).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let body = autumn_web::reexports::axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("agent_answer:"),
+            "the refusal must name the answer key prefix: {text}"
+        );
+    }
+}
+
 /// Posts a signal through the real router with no storage configured.
 async fn post_signal_without_storage(
     signal_name: &str,

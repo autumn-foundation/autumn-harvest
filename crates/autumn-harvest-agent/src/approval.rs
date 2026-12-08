@@ -126,6 +126,25 @@ mod tests {
         assert_eq!(approval_call_id(&name), Some("toolu_1"));
     }
 
+    /// Each answer name builder returns a name in a reserved namespace, so
+    /// no generic signal ingress delivers it (issue #2972). Phases 2 and 3
+    /// add their name builders to this test.
+    #[test]
+    fn each_answer_name_builder_returns_a_reserved_name() {
+        use crate::reserved::{AnswerKind, RESERVED_SIGNAL_PREFIXES, reserved_signal_prefix};
+
+        let approval = approval_signal(3, 1, "toolu_9");
+        let authorization = crate::authorization::authorization_signal(3, 1, 0, "toolu_9");
+        for (name, kind) in [
+            (approval, AnswerKind::Approval),
+            (authorization, AnswerKind::Authorization),
+        ] {
+            let prefix = reserved_signal_prefix(&name).expect("a reserved name");
+            assert!(RESERVED_SIGNAL_PREFIXES.contains(&prefix), "{name}");
+            assert_eq!(AnswerKind::for_signal(&name), Some(kind), "{name}");
+        }
+    }
+
     #[test]
     fn a_foreign_or_malformed_name_has_no_call_id() {
         assert_eq!(approval_call_id("other:1:0:x"), None);

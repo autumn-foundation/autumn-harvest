@@ -427,6 +427,66 @@ async fn read_token_deny_is_audited() {
     assert_eq!(rows[0].actor, format!("token:{read_id}"));
 }
 
+/// A refused reserved signal name writes one failed audit row (issue #2972).
+///
+/// The row has the operation, source and actor of the refusing ingress, and
+/// the error code as its summary. An unreserved name writes no row.
+#[tokio::test]
+async fn a_reserved_signal_refusal_writes_one_failed_audit_row() {
+    use autumn_harvest::audit::{
+        AuditFilters, OP_WORKFLOW_SIGNAL, SOURCE_API, STATUS_FAILED, list_audit,
+    };
+    use autumn_harvest_plugin::api::{
+        AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, RefusalAudit, refuse_reserved_signal,
+    };
+
+    let (url, _c) = setup_database().await;
+    let pool = build_pool(&url);
+    let mut conn = pool.get().await.unwrap();
+    scrub(&mut conn).await;
+    let state = api_state(&pool);
+    let route = "POST /workflows/{id}/signal/{signal_name}";
+    let mut audit = RefusalAudit::workflow(
+        "token:forger",
+        OP_WORKFLOW_SIGNAL,
+        Some("wf-1"),
+        route,
+        SOURCE_API,
+    );
+    audit.idempotency_key = Some("k1");
+
+    let unreserved =
+        refuse_reserved_signal(&state, "order_event", AnswerRouteForm::Execution, &audit).await;
+    assert!(unreserved.is_none());
+
+    let refused = refuse_reserved_signal(
+        &state,
+        "tool_approval:0:0:c1",
+        AnswerRouteForm::Execution,
+        &audit,
+    )
+    .await
+    .expect("a reserved name is refused");
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+    let rows = list_audit(&mut conn, &AuditFilters::default())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.actor, "token:forger");
+    assert_eq!(row.operation, OP_WORKFLOW_SIGNAL);
+    assert_eq!(row.status, STATUS_FAILED);
+    assert_eq!(
+        row.error_summary.as_deref(),
+        Some(RESERVED_SIGNAL_NAMESPACE)
+    );
+    assert_eq!(row.target_id.as_deref(), Some("wf-1"));
+    assert_eq!(row.route_or_command, route);
+    assert_eq!(row.idempotency_key.as_deref(), Some("k1"));
+    assert_eq!(row.source, SOURCE_API);
+}
+
 // ── Authorizer hook ───────────────────────────────────────────────────────────
 
 /// A custom authorizer denies by tenant key.

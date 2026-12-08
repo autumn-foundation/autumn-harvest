@@ -53,6 +53,7 @@ mod progress_stream;
 mod queue_pause;
 mod quotas;
 mod rate_limits;
+mod reserved_names;
 mod reset_fork;
 mod retention_replay;
 mod router;
@@ -163,6 +164,12 @@ pub(crate) use parsing::{
     parse_reuse_policy, parse_workflow_result_wait_query, truncate_operator_reason,
 };
 pub(crate) use progress_stream::PROGRESS_STREAM_KEEPALIVE;
+pub use reserved_names::{
+    AGENT_ANSWER_KEY_PREFIX, AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, RESERVED_WORKFLOW_TYPE,
+    RefusalAudit, ReservedSignal, ReservedWorkflowType, agent_answer_idempotency_key,
+    agent_answer_key_message, answer_route, audit_refusal, is_agent_answer_key,
+    refuse_reserved_signal, refuse_reserved_workflow_type, reject_agent_answer_key,
+};
 pub use router::harvest_api_router;
 #[cfg(feature = "sqlite")]
 pub(crate) use run_chain::MAX_LEGACY_CANDIDATES;

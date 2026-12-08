@@ -188,7 +188,14 @@ pub(super) fn validate_start_idempotency_key(
                 )
                     .into_response());
             }
-            if !allow_engine_derived && let Some(resp) = reject_reserved_idempotency_key(trimmed) {
+            // The engine exemption covers the `conn:` prefix only. No engine-derived start key is
+            // under `agent_answer:`, so that prefix is refused on every path.
+            let refusal = if allow_engine_derived {
+                super::reserved_names::reject_agent_answer_key(trimmed)
+            } else {
+                reject_reserved_idempotency_key(trimmed)
+            };
+            if let Some(resp) = refusal {
                 return Err(resp);
             }
             Ok(Some(trimmed.to_string()))
@@ -208,13 +215,17 @@ pub(super) fn validate_start_idempotency_key(
 /// delivery read as an idempotent replay. That delivery is then acknowledged without
 /// ever dispatching its payload.
 ///
+/// An answer route stores its keys under `agent_answer:` (issue #2972). So this refuses that prefix
+/// too. Otherwise a forger could claim the key of an answer before the answer lands. The answer
+/// routes build their stored key after this check, so they never meet it.
+///
 /// Returns `Some(400)` when the key is reserved, `None` when it is fine. Uses
 /// the core predicate and message so every path refuses identically.
 #[must_use]
 pub fn reject_reserved_idempotency_key(key: &str) -> Option<axum::response::Response> {
     use axum::response::IntoResponse as _;
     if !autumn_harvest::start_idempotency::is_reserved_key(key) {
-        return None;
+        return super::reserved_names::reject_agent_answer_key(key);
     }
     Some(
         (
@@ -665,7 +676,15 @@ mod reserved_idempotency_key_tests {
             assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
         }
         // And must not over-reject: these cannot alias a derived key.
-        for ok in ["CONN:x", "conn", "connector", "xconn:y", "normal-key"] {
+        for ok in [
+            "CONN:x",
+            "conn",
+            "connector",
+            "xconn:y",
+            "normal-key",
+            "AGENT_ANSWER:x",
+            "agent_answers:x",
+        ] {
             assert!(
                 reject_reserved_idempotency_key(ok).is_none(),
                 "{ok} must be accepted"
@@ -707,6 +726,22 @@ mod reserved_idempotency_key_tests {
             validate_start_idempotency_key(Some(derived.to_string()), true).is_ok(),
             "the connector's own dispatch must not be refused"
         );
+    }
+
+    /// An answer route stores its keys under `agent_answer:` (issue #2972). Every generic path that
+    /// refuses `conn:` refuses that prefix too, and the engine exemption does not admit it.
+    #[test]
+    fn an_answer_route_key_is_refused_on_every_start_path() {
+        let key = "agent_answer:20:tool_approval:0:0:c1:k";
+        for allow_engine_derived in [false, true] {
+            let resp = validate_start_idempotency_key(Some(key.to_string()), allow_engine_derived)
+                .expect_err("a caller must not claim the key of an answer");
+            assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        }
+        let resp = reject_reserved_idempotency_key("  agent_answer:x").expect("refused");
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        // The engine predicate keeps its own scope: embedder calls stay open.
+        assert!(!autumn_harvest::start_idempotency::is_reserved_key(key));
     }
 
     /// The length cap must still win where it applies, so this guard does not reorder the existing

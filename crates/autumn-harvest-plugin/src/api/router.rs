@@ -77,6 +77,7 @@ use super::rate_limits::{
     clear_rate_limit_pacing_override, list_rate_limits, set_rate_limit,
     set_rate_limit_pacing_override,
 };
+use super::reserved_names::agent_answer_unavailable;
 use super::reset_fork::{fork_workflow, reset_workflow};
 use super::retention_replay::{
     replay_diagnosis, retention_run_now, retention_status, run_replay_canary_handler,
@@ -245,6 +246,14 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
             post(signal_workflow_by_id),
         )
         .route(
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+            post(agent_answer_unavailable).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
+            post(agent_answer_unavailable).route_layer(require_admin.clone()),
+        )
+        .route(
             "/workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}",
             get(query_workflow_by_id).post(query_workflow_post_by_id),
         )
@@ -388,6 +397,15 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
         .route(
             "/workflows/{id}/signal/{signal_name}",
             post(signal_workflow),
+        )
+        // The agent answer routes (issue #2972). Each needs the answer grant.
+        .route(
+            "/workflows/{id}/agent-answers/approval/{signal_name}",
+            post(agent_answer_unavailable).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/agent-answers/authorization/{signal_name}",
+            post(agent_answer_unavailable).route_layer(require_admin.clone()),
         )
         .route(
             "/workflows/{id}/query/{query_name}",

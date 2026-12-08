@@ -38,6 +38,12 @@ use crate::schema::harvest_audit_log;
 pub const OP_WORKFLOW_START: &str = "workflow.start";
 /// Audit operation: Signaled a running workflow execution.
 pub const OP_WORKFLOW_SIGNAL: &str = "workflow.signal";
+/// Audit operation: Delivered an agent answer on its answer route (issue #2972).
+///
+/// A generic signal ingress refuses a name in a reserved namespace. Only an
+/// answer route of [`AGENT_ANSWER_ROUTES`] delivers one, under the answer
+/// grant. Its audit row names the actor and the signal name.
+pub const OP_WORKFLOW_AGENT_ANSWER: &str = "workflow.agent_answer";
 /// Audit operation: Atomic start-or-attach + signal (issue #244).
 pub const OP_WORKFLOW_SIGNAL_WITH_START: &str = "workflow.signal_with_start";
 /// Audit operation: Atomic start-or-attach + update admission (issue #479).
@@ -706,6 +712,15 @@ pub const CLASSIFIED_ROUTES: &[(&str, RouteClass)] = &[
         "POST /workflows/{id}/signal/{signal_name}",
         RouteClass::Mutating,
     ),
+    // Agent answer routes (issue #2972). Each is in ADMIN_SCOPE_ROUTES too.
+    (
+        "POST /workflows/{id}/agent-answers/approval/{signal_name}",
+        RouteClass::Mutating,
+    ),
+    (
+        "POST /workflows/{id}/agent-answers/authorization/{signal_name}",
+        RouteClass::Mutating,
+    ),
     // Update appends UpdateAdmitted to history and wakes the workflow — mutating.
     // Audit disposition: excluded (synchronous RPC; the event history is the record).
     (
@@ -871,6 +886,14 @@ pub const CLASSIFIED_ROUTES: &[(&str, RouteClass)] = &[
         RouteClass::Mutating,
     ),
     (
+        "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+        RouteClass::Mutating,
+    ),
+    (
+        "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
+        RouteClass::Mutating,
+    ),
+    (
         "POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel",
         RouteClass::Mutating,
     ),
@@ -1002,14 +1025,42 @@ pub const CLASSIFIED_ROUTES: &[(&str, RouteClass)] = &[
 
 /// Routes that only an `admin`-scoped API token can reach (issue #1803).
 ///
-/// A `mutate` token reaches every other mutation. Token management is here
-/// because a token that mints tokens can copy itself. Each entry must also be
-/// a `Mutating` entry in [`CLASSIFIED_ROUTES`].
+/// A `mutate` token reaches every other mutation. Each entry must also be a
+/// `Mutating` entry in [`CLASSIFIED_ROUTES`]. A route is here for one of two
+/// reasons:
+///
+/// - Token management. A token that mints tokens can copy itself.
+/// - The answer grant (issue #2972). An agent answer releases a gated tool
+///   call or ends a connect wait. So a `mutate` caller must not send one.
+///   [`AGENT_ANSWER_ROUTES`] lists these routes. A custom role can still
+///   name the routes of one answer kind.
 ///
 /// No management route publishes a workflow module today. A future publish
 /// route runs code, so it belongs here. A guard test fails if a mutating
 /// `/modules` route is missing from this list.
-pub const ADMIN_SCOPE_ROUTES: &[&str] = &["POST /admin/tokens", "DELETE /admin/tokens/{id}"];
+pub const ADMIN_SCOPE_ROUTES: &[&str] = &[
+    "POST /admin/tokens",
+    "DELETE /admin/tokens/{id}",
+    "POST /workflows/{id}/agent-answers/approval/{signal_name}",
+    "POST /workflows/{id}/agent-answers/authorization/{signal_name}",
+    "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+    "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
+];
+
+/// The answer routes of the agent answer kinds (issue #2972).
+///
+/// Each answer kind has an id route and a by-id route. The kind segment is a
+/// literal, so a custom role can name the routes of one kind. Each route is
+/// `Mutating` in [`CLASSIFIED_ROUTES`], is in [`ADMIN_SCOPE_ROUTES`], and is
+/// audited under [`OP_WORKFLOW_AGENT_ANSWER`]. A guard test checks all three.
+/// The agent crate names the kinds, and a plugin test compares them with
+/// these templates.
+pub const AGENT_ANSWER_ROUTES: [&str; 4] = [
+    "POST /workflows/{id}/agent-answers/approval/{signal_name}",
+    "POST /workflows/{id}/agent-answers/authorization/{signal_name}",
+    "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+    "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
+];
 
 // ── Declarative route manifest ────────────────────────────────────────────────
 
@@ -1021,6 +1072,7 @@ pub const ADMIN_SCOPE_ROUTES: &[&str] = &["POST /admin/tokens", "DELETE /admin/t
 pub const AUDITED_OPERATIONS: &[&str] = &[
     OP_WORKFLOW_START,
     OP_WORKFLOW_SIGNAL,
+    OP_WORKFLOW_AGENT_ANSWER,
     OP_WORKFLOW_SIGNAL_WITH_START,
     OP_WORKFLOW_CANCEL,
     OP_WORKFLOW_TERMINATE,
@@ -1345,6 +1397,14 @@ pub const ALL_MUTATION_ROUTES: &[(&str, Option<&str>)] = &[
         "POST /workflows/{id}/signal/{signal_name}",
         Some(OP_WORKFLOW_SIGNAL),
     ),
+    (
+        "POST /workflows/{id}/agent-answers/approval/{signal_name}",
+        Some(OP_WORKFLOW_AGENT_ANSWER),
+    ),
+    (
+        "POST /workflows/{id}/agent-answers/authorization/{signal_name}",
+        Some(OP_WORKFLOW_AGENT_ANSWER),
+    ),
     ("GET /workflows/{id}/query/{query_name}", None),
     ("POST /workflows/{id}/query/{query_name}", None),
     ("GET /workflows/{id}/queries", None),
@@ -1636,6 +1696,14 @@ pub const ALL_MUTATION_ROUTES: &[(&str, Option<&str>)] = &[
     (
         "POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}",
         Some(OP_WORKFLOW_SIGNAL),
+    ),
+    (
+        "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+        Some(OP_WORKFLOW_AGENT_ANSWER),
+    ),
+    (
+        "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
+        Some(OP_WORKFLOW_AGENT_ANSWER),
     ),
     (
         "POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel",
@@ -2741,6 +2809,37 @@ mod tests {
                     .any(|(r, c)| r == route && *c == RouteClass::Mutating),
                 "{route} must be a classified Mutating route (issue #1803)"
             );
+        }
+    }
+
+    #[test]
+    fn agent_answer_routes_are_admin_scoped_audited_mutations() {
+        // Issue #2972: only the answer grant reaches an answer route, and
+        // each answer writes one `workflow.agent_answer` row.
+        assert!(AUDITED_OPERATIONS.contains(&OP_WORKFLOW_AGENT_ANSWER));
+        for route in AGENT_ANSWER_ROUTES {
+            assert!(
+                CLASSIFIED_ROUTES
+                    .iter()
+                    .any(|(r, c)| *r == route && *c == RouteClass::Mutating),
+                "{route} must be a classified Mutating route"
+            );
+            assert!(
+                ADMIN_SCOPE_ROUTES.contains(&route),
+                "{route} must be in ADMIN_SCOPE_ROUTES"
+            );
+            assert!(
+                ALL_MUTATION_ROUTES
+                    .iter()
+                    .any(|(r, op)| *r == route && *op == Some(OP_WORKFLOW_AGENT_ANSWER)),
+                "{route} must be audited under {OP_WORKFLOW_AGENT_ANSWER}"
+            );
+        }
+        // A new answer route must join AGENT_ANSWER_ROUTES.
+        for (route, _) in CLASSIFIED_ROUTES {
+            if route.contains("/agent-answers/") {
+                assert!(AGENT_ANSWER_ROUTES.contains(route), "{route}");
+            }
         }
     }
 

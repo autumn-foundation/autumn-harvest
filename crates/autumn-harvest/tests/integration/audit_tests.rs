@@ -657,6 +657,11 @@ fn audit_coverage_all_mutation_routes_declared() {
         "POST /admin/retention/run-now",
         "POST /activities/external/{token}/complete",
         "POST /activities/external/{token}/fail",
+        // Issue #2972: the agent answer routes.
+        "POST /workflows/{id}/agent-answers/approval/{signal_name}",
+        "POST /workflows/{id}/agent-answers/authorization/{signal_name}",
+        "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+        "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
     ];
 
     let declared_routes: std::collections::HashSet<&str> =
@@ -678,6 +683,16 @@ fn audit_coverage_all_mutation_routes_declared() {
         assert!(
             entry.1.is_some(),
             "Mutation route '{expected}' is declared as excluded (None) but should be audited"
+        );
+    }
+
+    // Each answer route is audited under its own operation (issue #2972).
+    for route in autumn_harvest::audit::AGENT_ANSWER_ROUTES {
+        assert!(
+            ALL_MUTATION_ROUTES.iter().any(|(r, op)| {
+                *r == route && *op == Some(autumn_harvest::audit::OP_WORKFLOW_AGENT_ANSWER)
+            }),
+            "answer route '{route}' must be audited under workflow.agent_answer"
         );
     }
 }

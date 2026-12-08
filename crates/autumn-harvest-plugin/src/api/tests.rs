@@ -6890,6 +6890,35 @@ fn requires_admin_scope_matches_only_token_management() {
 }
 
 #[test]
+fn requires_admin_scope_matches_the_agent_answer_routes() {
+    // Issue #2972: an answer route needs the answer grant. The generic signal
+    // routes stay open to a `mutate` caller.
+    let post = axum::http::Method::POST;
+    for kind in ["approval", "authorization"] {
+        assert!(requires_admin_scope(
+            &post,
+            &format!("/workflows/x/agent-answers/{kind}/tool_approval%3A0%3A0%3Ac1")
+        ));
+        assert!(requires_admin_scope(
+            &post,
+            &format!("/workflows/by-id/agent/a%2Fb/agent-answers/{kind}/n")
+        ));
+    }
+    assert!(!requires_admin_scope(
+        &post,
+        "/workflows/x/agent-answers/reconcile/n"
+    ));
+    assert!(!requires_admin_scope(
+        &post,
+        "/workflows/x/signal/tool_approval:0:0:c1"
+    ));
+    assert!(!requires_admin_scope(
+        &post,
+        "/workflows/by-id/agent/a/signal/tool_approval:0:0:c1"
+    ));
+}
+
+#[test]
 fn execution_id_in_path_decodes_only_execution_params() {
     use autumn_harvest::types::{ExecutionId, ShardId};
     // Only execution-id positions yield a shard.
