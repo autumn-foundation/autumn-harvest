@@ -162,14 +162,15 @@ declaration changes by mode or by phase has one row per case.
 | Tool | Scope | Class | Basis | Idempotent | Retriable | Role |
 |---|---|---|---|---|---|---|
 | `load_skill`, `swarm_board` | ReadOnly | Clean | HarnessVerified | yes | yes | Local |
-| `schedule_followup`, `save_progress`, state memory, inline `delegate` | Internal | Clean | HarnessVerified | yes | yes | Local |
+| `schedule_followup` | Internal | Clean | HarnessVerified | yes | yes | Local |
+| `save_progress`, state memory, inline `delegate` | Internal | Clean | HarnessVerified | no | no | Local |
 | durable `delegate`, read-only mandate, `Enforce` | Internal | Irreversible | HarnessVerified | no | no | Local |
 | durable `delegate`, any other case | Internal | Irreversible | Declared | no | no | P |
 | `sweep`, `Enforce` | Internal | Clean | HarnessVerified | no | no | Local |
 | `sweep`, `Shadow`, draw effects `ReadOnly` only | Internal | Clean | HarnessVerified | no | no | Local |
 | `sweep`, `Shadow`, any other draw effects | Internal | Irreversible | Declared | no | no | P |
 | memory store tool | Internal | Residue; `Irreversible` until phase 3 | Declared | yes | yes | R |
-| sandbox, microVM, no network | Internal | Clean | HarnessVerified | yes | yes | Local |
+| sandbox, microVM, no network | Internal | Clean | HarnessVerified | no | no | Local |
 | sandbox, host process | Write | Irreversible | CapabilityDerived | no | no | P |
 | sandbox, network allowed | External | Irreversible | CapabilityDerived | no | no | P |
 | `swarm_post` | Write | Irreversible | Declared | yes | no | P |
@@ -181,6 +182,16 @@ declaration changes by mode or by phase has one row per case.
 - The Role column holds the role of phases 0 to 2, under the class clamp.
   Phase 3 lifts the clamp. The memory store tool is then C. `swarm_claim`
   is then C, and a release at the claimed epoch compensates it.
+- A row is idempotent only when a repeat under the same call key changes
+  nothing more. Four Local rows do not read the key, so they are neither
+  idempotent nor retriable. Their Local role does not depend on the flags.
+  - The confined sandbox runs the code again on the workspace that it
+    mounts. Its `Confined` value keeps it Local.
+  - `save_progress` writes the notes again, so the last call wins.
+  - State memory applies its edit again. The memory store tool reads the
+    key through its edit key, so it stays idempotent.
+  - An inline `delegate` runs the peer again under a new run id and uses
+    one more fan-out slot. Each child call still passes its own gate.
 - `swarm_renew` is neither idempotent nor retriable. It does not read its
   call key, and a repeat sets the lease end again from the clock.
 - `swarm_renew` records `Interleaving` residue. `swarm_renew`,

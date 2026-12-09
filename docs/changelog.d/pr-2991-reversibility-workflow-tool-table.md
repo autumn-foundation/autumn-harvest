@@ -11,7 +11,8 @@ so the class of these tools comes from a static table in
 
 - **`schedule_followup`**, **`save_progress`**, state **`memory`** and an
   inline **`delegate`**: `(Internal, Clean)`, `HarnessVerified`, Local in
-  every case.
+  every case. Only `schedule_followup` is idempotent and retriable. The
+  other three do not read the call key, so a repeat lands again.
 - **Durable `delegate`**: `(Internal, Irreversible)`. It is
   `HarnessVerified` and Local only under `Enforce` with a read-only
   outbound mandate. Any other case is `Declared` and P.

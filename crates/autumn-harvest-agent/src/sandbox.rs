@@ -244,14 +244,17 @@ impl Tool for SandboxTool {
         }
     }
 
-    /// Each call starts clean, so a confined run lands the same files
-    /// again. Code with a network or on the host can act twice.
+    /// The tool does not read its call key. A repeat runs the code again on
+    /// the workspace that it mounts, and lands its outputs again. So no
+    /// sandbox is idempotent. A confined call keeps its Local role through
+    /// [`Tool::confinement`], not through this flag.
     fn idempotent(&self) -> bool {
-        self.confined()
+        false
     }
 
+    /// A sandbox is not idempotent, so a retry can land its effect twice.
     fn retriable(&self) -> bool {
-        self.confined()
+        false
     }
 
     /// Only a microVM with no network is confined.

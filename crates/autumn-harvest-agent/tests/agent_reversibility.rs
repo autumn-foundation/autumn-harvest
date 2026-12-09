@@ -353,7 +353,7 @@ mod sandbox {
                     ToolEffect::Internal,
                     Reversibility::Clean,
                     Basis::HarnessVerified,
-                    true,
+                    false,
                     true,
                     Role::Local,
                 ),
@@ -831,10 +831,10 @@ mod workflow_run {
             .draw_effects
             .is_some_and(|set| set.iter().all(|effect| *effect == ToolEffect::ReadOnly));
         let ((class, basis, role), flag) = match tool {
-            WorkflowRun::Followup
-            | WorkflowRun::SaveProgress
-            | WorkflowRun::StateMemory
-            | WorkflowRun::InlineDelegate => (local(Clean), true),
+            WorkflowRun::Followup => (local(Clean), true),
+            WorkflowRun::SaveProgress | WorkflowRun::StateMemory | WorkflowRun::InlineDelegate => {
+                (local(Clean), false)
+            }
             WorkflowRun::DurableDelegate => {
                 let row = if case.mode == RevMode::Enforce && case.read_only_mandate {
                     local(Irreversible)

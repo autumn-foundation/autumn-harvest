@@ -151,11 +151,18 @@ impl WorkflowRun {
 
     /// Whether the tool declares itself idempotent.
     ///
-    /// The four tools that only change the run itself are. A durable
-    /// `delegate` and a `sweep` start a child, so they are not.
+    /// Only `schedule_followup` is. A repeat plans the same follow-up and
+    /// replaces the planned one. The other tools do not read the call key:
+    ///
+    /// - `save_progress` writes the notes again with the labels of the
+    ///   moment, so the last call wins.
+    /// - State memory applies its edit again, because it takes no edit key.
+    /// - An inline `delegate` runs the peer again under a new run id, and
+    ///   uses one more fan-out slot.
+    /// - A durable `delegate` and a `sweep` start a child.
     #[must_use]
     pub const fn idempotent(self) -> bool {
-        !matches!(self, Self::DurableDelegate | Self::Sweep)
+        matches!(self, Self::Followup)
     }
 
     /// Whether the tool declares itself retriable.

@@ -21,8 +21,9 @@ Each native built-in now declares its row of section 5.4 of
 - **`swarm_release`**: `(Write, Irreversible)`, idempotent and retriable,
   on the trusted R list.
 - **`SandboxTool`**: a microVM with no network is `(Internal, Clean)`,
-  confined, idempotent and retriable. Any other sandbox is `Irreversible`,
-  on a `CapabilityDerived` basis.
+  confined, and neither idempotent nor retriable. A repeat runs the code
+  again on the mounted workspace. Any other sandbox is `Irreversible`, on a
+  `CapabilityDerived` basis.
 
 `autumn_harvest_agent::reversibility` adds the fixed lists
 `HARNESS_VERIFIED`, `TRUSTED_RETRIABLE` and `LOCAL_BY_NAME`,
