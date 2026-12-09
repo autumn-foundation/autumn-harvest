@@ -5,6 +5,7 @@ use super::auth::has_harvest_admin_access;
 use super::batch_reset::audit_batch_start_failure;
 use super::db_access::{acquire_conn, db_conn_for_shard};
 use super::errors::map_error;
+use super::reserved_names::{RefusalAudit, refuse_reserved_workflow_type};
 use super::start_support::{
     clamp_info_default_sla, workflow_has_resolving_debounce, workflow_resolving_throttle,
 };
@@ -17,6 +18,7 @@ use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest::schema::harvest_workflow_executions;
 use autumn_harvest::telemetry::{ATTR_EXECUTION_ID, ATTR_QUEUE, ATTR_SHARD_ID, ATTR_WORKFLOW_ID};
 use autumn_harvest::types::{ExecutionId, Priority, ShardId, WorkflowIdReusePolicy};
+use autumn_harvest_agent::is_reserved_workflow_type;
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use autumn_web::session::Session;
@@ -87,6 +89,25 @@ pub(super) async fn batch_start_workflows(
                 .into_response();
         }
     };
+
+    // Refuse the whole batch if one item names a reserved workflow type, before any item starts
+    // (issue #2972). Only an engine call starts such a type, so a batch never needs it.
+    if let Some(item) = request
+        .items
+        .iter()
+        .find(|item| is_reserved_workflow_type(&item.workflow_name))
+    {
+        let refusal = RefusalAudit {
+            target_type: TARGET_BATCH,
+            request_id: request_id.as_deref(),
+            ..RefusalAudit::workflow(&actor, OP_BATCH_START, None, route, &source)
+        };
+        if let Some(response) =
+            refuse_reserved_workflow_type(&api_state, &item.workflow_name, &refusal).await
+        {
+            return response;
+        }
+    }
 
     let max_items = api_state.batch_start_max_items();
     if request.items.len() > max_items {

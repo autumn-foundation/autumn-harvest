@@ -5,9 +5,8 @@ use super::backfill::{load_schedule_by_id_with_shard, parse_schedule_expr_with_t
 use super::db_access::db_conn_for_shard;
 use super::errors::map_error;
 use super::parsing::parse_uuid;
-use super::schedule_bodies::{
-    BackfillSummary, PauseResumeRequest, ScheduleEntry, UpdateWorkflowScheduleRequest,
-};
+use super::reserved_names::{RefusalAudit, refuse_reserved_workflow_type};
+use super::schedule_bodies::{BackfillSummary, PauseResumeRequest, UpdateWorkflowScheduleRequest};
 use super::schedule_create::{
     check_override_fields, code_declared_schedule, load_schedule_overdue_aux_by_shard,
     reanchor_schedule_timezone, schedule_entry_from_row, schedule_update_audit_failed,
@@ -47,7 +46,9 @@ pub(super) async fn update_schedule_handler(
     Path(id_str): Path<String>,
     headers: axum::http::HeaderMap,
     request: Result<Json<UpdateWorkflowScheduleRequest>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<ScheduleEntry>, AutumnError> {
+) -> Result<axum::response::Response, AutumnError> {
+    use axum::response::IntoResponse as _;
+
     let (actor, source, request_id) = audit_context(&headers, &api_state);
 
     let id = match parse_uuid(&id_str, "schedule id") {
@@ -135,6 +136,28 @@ pub(super) async fn update_schedule_handler(
         )
         .await;
         return Err(AutumnError::bad_request_msg(err_summary));
+    }
+
+    // A schedule of a reserved workflow type gets `403` before any write (issue #2972). Each fire
+    // would start a run of that type, and only an engine call starts one. An embedder can still
+    // declare such a schedule in code.
+    if let Some(workflow_name) = existing.workflow_name.as_deref() {
+        let refusal = RefusalAudit {
+            target_type: TARGET_SCHEDULE,
+            request_id: request_id.as_deref(),
+            ..RefusalAudit::workflow(
+                &actor,
+                OP_SCHEDULE_UPDATE,
+                Some(&id_str_owned),
+                "PATCH /admin/schedules/{id}",
+                &source,
+            )
+        };
+        if let Some(response) =
+            refuse_reserved_workflow_type(&api_state, workflow_name, &refusal).await
+        {
+            return Ok(response);
+        }
     }
 
     // A schedule declared in code takes an override, because the tick reverts a row edit. The
@@ -435,7 +458,8 @@ pub(super) async fn update_schedule_handler(
                 aux.at_capacity,
                 aux.effective_fire_at,
                 patch_registry,
-            )))
+            ))
+            .into_response())
         }
         Ok(ScheduleUpdateOutcome::NotFound) => {
             schedule_update_audit_failed(

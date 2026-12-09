@@ -32,6 +32,10 @@
 //! steer the running op, or interrupt it (issue #2265). See section 15 of
 //! `docs/agent-adapter.md`.
 //!
+//! The [`reserved`] module names the signal namespaces and workflow types
+//! that a generic ingress refuses (issue #2972). Only the answer route of
+//! an [`AnswerKind`] delivers an agent answer.
+//!
 //! The [`sampling`] module holds the operator sampling policy of each kind
 //! (issue #2439). [`sampling::agent_draws`] reads it once, then runs the
 //! draws of a strategy. [`sampling::agent_sample`] also scores the draws
@@ -131,6 +135,7 @@ pub mod postgres;
 pub mod provider;
 pub mod recall;
 pub mod refine;
+pub mod reserved;
 pub mod response_cache;
 pub mod sampling;
 #[cfg(feature = "sandbox")]
@@ -233,6 +238,10 @@ pub use refine::{
     OUTPUT_CONTRACT, OverlayProposer, ProposalAttempts, ProposalAttemptsError, ProposeContext,
     ProposeRequest, ProposerReply, Stage, StageOutcome, agent_refine_propose,
     agent_refine_propose_info,
+};
+pub use reserved::{
+    AGENT_COMPENSATION_WORKFLOW, AnswerKind, RESERVED_SIGNAL_PREFIXES, RESERVED_WORKFLOW_TYPES,
+    is_reserved_signal_name, is_reserved_workflow_type, reserved_signal_prefix,
 };
 pub use response_cache::{
     CacheIndex, CacheKey, CacheScope, InMemoryCacheIndex, KeyTenant, ResponseCache,

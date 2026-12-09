@@ -5526,6 +5526,60 @@ fn render_workflow_detail_shows_event_page_and_jump_event_errors() {
     );
 }
 
+/// Issue #2972: only an admin sees the answer form of an agent wait. A
+/// refused answer reopens the form with the typed values, and the page
+/// resolves its links from the run, one segment above the answer URL.
+#[test]
+fn render_workflow_detail_shows_the_answer_form_to_an_admin_only() {
+    let execution = stub_execution();
+    let blocked = stub_blocked_on();
+    let render = |admin: bool, echo: &WorkflowActionEcho, at_action_url: bool| {
+        render_workflow_detail(
+            &execution,
+            0,
+            &[],
+            &[],
+            &[],
+            false,
+            &[],
+            0,
+            &blocked,
+            None,
+            None,
+            None,
+            None,
+            &WorkflowLogsPanelData {
+                admin,
+                ..WorkflowLogsPanelData::default()
+            },
+            echo,
+            at_action_url,
+        )
+        .into_string()
+    };
+    let html = render(false, &WorkflowActionEcho::default(), false);
+    assert!(!html.contains("agent-answers"), "{html}");
+
+    let html = render(true, &WorkflowActionEcho::default(), false);
+    assert!(html.contains("/agent-answers/approval"), "{html}");
+    assert!(html.contains("/agent-answers/authorization"), "{html}");
+    assert!(!html.contains("<base"), "{html}");
+
+    let echo = WorkflowActionEcho {
+        answer_error: Some("the payload is not an Approval".to_string()),
+        answer_signal_name: Some("tool_approval:0:0:c1".to_string()),
+        answer_payload: Some("{\"verdict\":1}".to_string()),
+        answer_key: Some("k1".to_string()),
+        action_base: Some("../.."),
+        ..Default::default()
+    };
+    let html = render(true, &echo, true);
+    assert!(html.contains("the payload is not an Approval"), "{html}");
+    assert!(html.contains(r#"value="tool_approval:0:0:c1""#), "{html}");
+    assert!(html.contains(r#"value="k1""#), "{html}");
+    assert!(html.contains(r#"<base href="../..">"#), "{html}");
+}
+
 /// RED before this fix (issue #1687): a failed Send signal / Reset to
 /// event N / Trigger update submission redirected to `?flash={error}`
 /// alone. The collapsed `<details>` re-rendered closed and empty.
@@ -5549,6 +5603,7 @@ fn render_workflow_detail_echoes_entered_values_on_action_form_errors() {
         update_error: Some("Invalid JSON payload: expected value".to_string()),
         update_name: Some("set_priority".to_string()),
         update_payload: Some("{also not json".to_string()),
+        ..Default::default()
     };
     let html = render_workflow_detail(
         &execution,
@@ -7989,4 +8044,40 @@ async fn live_script_asset_is_served() {
     let script = String::from_utf8(body.to_vec()).expect("utf-8");
     assert!(script.contains("data-live-region"));
     assert!(script.contains("Last-Event-ID"));
+}
+
+/// The answer form checks the answer grant itself (issue #2972).
+///
+/// `require_harvest_admin` admits a request with any token principal. So
+/// a router mounted with no scope layer must still refuse a `mutate` token.
+#[tokio::test]
+async fn the_answer_form_refuses_a_mutate_token_principal_by_itself() {
+    use tower::ServiceExt as _;
+    let app = harvest_ui_router(crate::api::HarvestApiState::new());
+    for kind in ["approval", "authorization"] {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/workflows/00000000-0000-4000-8000-000000000001/agent-answers/{kind}"
+            ))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("sec-fetch-site", "same-origin")
+            .body(axum::body::Body::from(
+                "signal_name=tool_approval%3A0%3A0%3Ac1&payload=%7B%7D",
+            ))
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(crate::api_token::TokenPrincipal {
+                id: uuid::Uuid::nil(),
+                scope: crate::api_token::TokenScope::Mutate,
+                tenant: None,
+            });
+        let response = app.clone().oneshot(request).await.expect("response");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::FORBIDDEN,
+            "{kind}"
+        );
+    }
 }

@@ -108,6 +108,14 @@ that panics or runs for more than 5 s records a failure, and the tool returns
 that failure. A workflow task that waits on a timer does not wake for the
 update, so the call times out.
 
+`signal_foo` refuses a name under a reserved agent answer prefix, such as
+`tool_approval:`, with `403` `reserved_signal_namespace` (issue #2972). It
+checks before the handle lookup, on both backends, and writes one failed
+audit row. An answer goes to the
+[answer route](management-api.md#agent-answers-issue-2972) of its kind. The
+tool set also leaves out each reserved workflow type, such as
+`agent_compensation`, with a warning log.
+
 `{prefix}` defaults to `{api_path}/mcp` (`/api/harvest/mcp` when no management
 API is mounted); override with `mcp_tools_at`.
 
@@ -312,6 +320,7 @@ loses nothing. A retry or continue-as-new chain is followed to the live run.
 | `FAILED` with no retry left, `TIMED_OUT` | `completed` | `result`: a `CallToolResult` with the error, `isError: true` |
 | `CANCELLED`, `TERMINATED` | `cancelled` | `statusMessage`: the cancel reason |
 | Live, parked on `wait_for_signal` | `input_required` | `inputRequests`: one `elicitation/create` for each wait |
+| Live, parked only on a reserved agent answer, such as `tool_approval:...` | `working` | `statusMessage`: `waiting for an agent answer: <name> (answer it on <route>)` |
 | Live, any other wait | `working` | `statusMessage`: the `current_details` text |
 
 The `result` holds the stored output. With a payload codec, the output is
@@ -350,6 +359,14 @@ is a no-op.
 - A client must declare form-mode `elicitation` (an empty object, or one
   with `form`) in its client capabilities to get `inputRequests`. Without it, the task reads as `working`, and
   `statusMessage` names each signal. Such a client can use `signal_{wf}`.
+- A wait under a reserved agent answer prefix, such as `tool_approval:` or
+  `tool_authorization:`, is never an elicitation (issue #2972). The status
+  message names it and its answer route. `tasks/update` refuses an answer to
+  it with `-32602`. The `data` holds the error code
+  `reserved_signal_namespace` and the answer route, and the call stays
+  parked. One failed `workflow.signal` audit row records the attempt. Send
+  the answer to the [answer route](management-api.md#agent-answers-issue-2972)
+  of its kind. `signal_{wf}` refuses the name with `403` too.
 
 The route caches the replay result for each run and history position. So a
 fast poll of a parked run does not replay it again.

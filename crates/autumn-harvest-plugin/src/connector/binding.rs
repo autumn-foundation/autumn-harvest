@@ -494,6 +494,7 @@ pub const fn has_deferred_admission(info: &WorkflowInfo) -> bool {
 ///
 /// - an empty name, an empty stream, or no mapping function;
 /// - a duplicate name or a duplicate `(stream, target)` pair;
+/// - a signal name under a reserved agent prefix (issue #2972);
 /// - a target that is not a registered workflow, or is a registered DAG;
 /// - an explicit [`IdempotencyMode::BrokerCoordinates`] on a workflow whose
 ///   admission is deferred.
@@ -547,6 +548,15 @@ pub fn validate_bindings_refs(
                  `.map_raw(...)`",
                 b.name
             ));
+        }
+        // Issue #2972: an agent answer travels only on its answer route.
+        if let Some(signal_name) = b.target.signal_name()
+            && let Some(message) = crate::api::reserved_binding_signal(
+                &format!("connector binding '{}'", b.name),
+                signal_name,
+            )
+        {
+            return Err(message);
         }
         if !seen_names.insert(b.name) {
             return Err(format!(
@@ -916,6 +926,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("is a registered DAG"), "{err}");
+    }
+
+    #[test]
+    fn validate_rejects_a_signal_under_a_reserved_prefix() {
+        for prefix in autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES {
+            let signal: &'static str = Box::leak(format!("{prefix}0:0:c1").into_boxed_str());
+            let bindings = vec![
+                SourceBinding::signals_with_start("forge", "answers", "order_flow", signal)
+                    .map_raw(|_| Ok(ok_mapped())),
+            ];
+            let err = validate_bindings(&bindings, &[wf("order_flow")], &[]).unwrap_err();
+            assert!(err.contains("connector binding 'forge'"), "{err}");
+            assert!(
+                err.contains(&format!("reserved prefix '{prefix}'")),
+                "{err}"
+            );
+        }
+        let lookalike = vec![
+            SourceBinding::signals_with_start("ok", "answers", "order_flow", "Tool_Approval:1")
+                .map_raw(|_| Ok(ok_mapped())),
+        ];
+        assert!(validate_bindings(&lookalike, &[wf("order_flow")], &[]).is_ok());
     }
 
     #[test]

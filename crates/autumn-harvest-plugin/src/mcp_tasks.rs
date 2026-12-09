@@ -19,6 +19,9 @@
 //! - A run parked on `wait_for_signal` is `input_required`. The awaitables
 //!   replay (issue #615) finds the wait. An `accept` answer in `tasks/update`
 //!   delivers the signal, with the input key as the signal idempotency key.
+//! - A wait in a reserved signal namespace, such as an agent approval, is
+//!   never `input_required`. The task shows it as text that names its answer
+//!   route, and `tasks/update` refuses an answer to it (issue #2972).
 //! - A workflow error is a tool error. The task is `completed` with
 //!   `isError: true`. Harvest never reports `failed`.
 //!
@@ -187,6 +190,18 @@ pub fn tool_result(state: &str, output: Option<&Value>, error: Option<&str>) -> 
 #[must_use]
 pub fn input_request_key(run: uuid::Uuid, signal: &str, position: i32) -> String {
     format!("{run}:signal:{signal}:{position}")
+}
+
+/// The signal name of an input-request key, or `None` for another shape.
+///
+/// It inverts [`input_request_key`]. A run id holds no colon, and the
+/// position is the last segment. So a signal name with colons comes back
+/// whole.
+#[must_use]
+pub fn input_request_signal(key: &str) -> Option<&str> {
+    let (_, rest) = key.split_once(":signal:")?;
+    let (signal, position) = rest.rsplit_once(':')?;
+    position.parse::<i32>().ok().map(|_| signal)
 }
 
 /// `true` when the request declares form-mode elicitation.
@@ -591,8 +606,13 @@ pub struct TaskSnapshot {
     pub output: Option<Value>,
     /// The error of the live run.
     pub error: Option<String>,
-    /// The open signal waits.
+    /// The open signal waits that the client can answer.
     pub waits: Vec<SignalWait>,
+    /// The open waits in a reserved signal namespace (issue #2972).
+    ///
+    /// Only the answer route of its kind delivers such a name. So the task
+    /// shows each one as text, never as an elicitation.
+    pub reserved_waits: Vec<SignalWait>,
     /// The TTL in milliseconds.
     pub ttl_ms: Option<u64>,
 }
@@ -602,6 +622,42 @@ impl TaskSnapshot {
     #[must_use]
     pub fn status(&self) -> TaskStatus {
         status_for_state(&self.state, !self.waits.is_empty())
+    }
+
+    /// Move each wait in a reserved signal namespace to `reserved_waits`.
+    ///
+    /// Each task read calls it, on both backends. So a reserved wait never
+    /// becomes an elicitation, and `tasks/update` never delivers its answer.
+    pub fn set_aside_reserved_waits(&mut self) {
+        let (reserved, open): (Vec<SignalWait>, Vec<SignalWait>) = std::mem::take(&mut self.waits)
+            .into_iter()
+            .partition(|wait| autumn_harvest_agent::is_reserved_signal_name(&wait.signal_name));
+        self.waits = open;
+        self.reserved_waits.extend(reserved);
+    }
+
+    /// The text that names each reserved wait and the answer route of its
+    /// kind, or `None` when the run has no reserved wait.
+    fn reserved_wait_text(&self) -> Option<String> {
+        if self.reserved_waits.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = self
+            .reserved_waits
+            .iter()
+            .map(|wait| {
+                let route = crate::api::ReservedSignal::check(
+                    &wait.signal_name,
+                    crate::api::AnswerRouteForm::Execution,
+                )
+                .and_then(|refusal| refusal.answer_route);
+                route.map_or_else(
+                    || wait.signal_name.clone(),
+                    |route| format!("{} (answer it on {route})", wait.signal_name),
+                )
+            })
+            .collect();
+        Some(format!("waiting for an agent answer: {}", names.join(", ")))
     }
 
     /// Show the waits as text, for a client that cannot take an elicitation.
@@ -618,14 +674,19 @@ impl TaskSnapshot {
     }
 
     fn status_message(&self) -> Option<String> {
-        match self.status() {
+        let status = match self.status() {
             TaskStatus::InputRequired => {
                 let names: Vec<&str> = self.waits.iter().map(|w| w.signal_name.as_str()).collect();
                 Some(format!("waiting for signal: {}", names.join(", ")))
             }
-            TaskStatus::Cancelled => self.error.clone(),
+            TaskStatus::Cancelled => return self.error.clone(),
             TaskStatus::Working => self.current_details.clone(),
-            TaskStatus::Completed | TaskStatus::Failed => None,
+            TaskStatus::Completed | TaskStatus::Failed => return None,
+        };
+        // A live run shows its reserved waits as text only.
+        match (status, self.reserved_wait_text()) {
+            (Some(status), Some(reserved)) => Some(format!("{status}; {reserved}")),
+            (status, reserved) => status.or(reserved),
         }
     }
 }
@@ -1363,6 +1424,7 @@ async fn tasks_update(
         .get("inputResponses")
         .and_then(Value::as_object)
         .ok_or_else(|| RpcError::new(INVALID_PARAMS, "inputResponses is required"))?;
+    refuse_reserved_answers(api_state, headers, task_id, responses.keys()).await?;
     let (snapshot, live_served) = load_task(api_state, catalog, task_id, None).await?;
     let answers: Vec<(&SignalWait, &Value)> = snapshot
         .waits
@@ -1444,6 +1506,51 @@ async fn tasks_update(
         }
     }
     Ok(json!({"resultType": "complete"}))
+}
+
+/// The audit route of a `tasks/update` refusal.
+pub const TASKS_UPDATE_ROUTE: &str = "MCP tasks/update";
+
+/// Refuse an answer to a wait in a reserved signal namespace (issue #2972).
+///
+/// The check reads the signal name out of each input key. It runs before
+/// the task loads, so it needs no read and delivers nothing. The run then
+/// stays parked. The refusal writes one failed `workflow.signal` row, as
+/// the generic signal route does.
+async fn refuse_reserved_answers<'a>(
+    api_state: &HarvestApiState,
+    headers: &HeaderMap,
+    task_id: &str,
+    keys: impl Iterator<Item = &'a String>,
+) -> Result<(), RpcError> {
+    let Some((key, refusal)) = keys.into_iter().find_map(|key| {
+        let signal = input_request_signal(key)?;
+        crate::api::ReservedSignal::check(signal, crate::api::AnswerRouteForm::Execution)
+            .map(|refusal| (key, refusal))
+    }) else {
+        return Ok(());
+    };
+    let (actor, source, request_id) = crate::api::audit_context(headers, api_state);
+    let audit = crate::api::RefusalAudit {
+        request_id: request_id.as_deref(),
+        ..crate::api::RefusalAudit::workflow(
+            &actor,
+            autumn_harvest::audit::OP_WORKFLOW_SIGNAL,
+            Some(task_id),
+            TASKS_UPDATE_ROUTE,
+            &source,
+        )
+    };
+    crate::api::audit_refusal(api_state, &audit, crate::api::RESERVED_SIGNAL_NAMESPACE).await;
+    let mut err = RpcError::new(
+        INVALID_PARAMS,
+        format!(
+            "the answer to {key} is refused; the run still waits. {}",
+            refusal.message()
+        ),
+    );
+    err.data = Some(refusal.body());
+    Err(err)
 }
 
 /// `true` when the run is still parked on `wait`: no new history event, and
@@ -1542,6 +1649,18 @@ async fn load_task(
     task_id: &str,
     decode: Option<(&PayloadCodecs, &HeaderMap)>,
 ) -> Result<(TaskSnapshot, bool), RpcError> {
+    let (mut snapshot, live_served) = load_task_rows(api_state, catalog, task_id, decode).await?;
+    snapshot.set_aside_reserved_waits();
+    Ok((snapshot, live_served))
+}
+
+/// The body of [`load_task`], before the reserved waits are set aside.
+async fn load_task_rows(
+    api_state: &HarvestApiState,
+    catalog: &TaskCatalog,
+    task_id: &str,
+    decode: Option<(&PayloadCodecs, &HeaderMap)>,
+) -> Result<(TaskSnapshot, bool), RpcError> {
     // A SQLite app reads its own file (issue #2471).
     #[cfg(feature = "sqlite")]
     if let Some(handle) = sqlite_handle(api_state)? {
@@ -1624,8 +1743,7 @@ async fn load_task(
         .runtime()
         .ok()
         .and_then(|rt| rt.retention_config().effective_max_age(&ttl_workflow));
-    let terminal = crate::api::is_terminal_state(&live.state);
-    let (waits, last_event_at) = if terminal {
+    let (waits, last_event_at) = if crate::api::is_terminal_state(&live.state) {
         (Vec::new(), None)
     } else {
         open_signal_waits(api_state, catalog, &live).await?
@@ -1645,6 +1763,7 @@ async fn load_task(
         output: live.output,
         error: live.error,
         waits,
+        reserved_waits: Vec::new(),
     };
     Ok((snapshot, live_served))
 }
@@ -1955,6 +2074,7 @@ mod sqlite_tasks {
             output: live.output,
             error: live.error,
             waits,
+            reserved_waits: Vec::new(),
         };
         Ok((snapshot, live_served))
     }
@@ -2025,6 +2145,16 @@ mod sqlite_tasks {
         wait: &SignalWait,
         payload: Value,
     ) -> Result<(), RpcError> {
+        // The task sets each reserved wait aside, so none reaches this call.
+        // This engine call skips the signal route, so it checks again.
+        if let Some(refusal) = crate::api::ReservedSignal::check(
+            &wait.signal_name,
+            crate::api::AnswerRouteForm::Execution,
+        ) {
+            let mut err = RpcError::new(INVALID_PARAMS, refusal.message());
+            err.data = Some(refusal.body());
+            return Err(err);
+        }
         let exec = autumn_harvest::ExecutionId::from_uuid(run);
         match handle
             .signal_routed(exec, &wait.signal_name, payload, Some(wait.key.clone()))
@@ -2092,6 +2222,7 @@ mod tests {
             output: None,
             error: None,
             waits: Vec::new(),
+            reserved_waits: Vec::new(),
             ttl_ms: None,
         }
     }
@@ -2492,6 +2623,77 @@ mod tests {
         assert_eq!(task["status"], "working");
         assert_eq!(task["statusMessage"], "waiting for signal: approval");
         assert!(task.get("inputRequests").is_none(), "{task}");
+    }
+
+    /// A wait in a reserved namespace is never an elicitation (issue #2972).
+    /// The task shows it as text that names the answer route of its kind.
+    #[test]
+    fn a_reserved_wait_is_text_and_never_an_elicitation() {
+        let wait = |name: &str| SignalWait {
+            key: input_request_key(uuid::Uuid::nil(), name, 7),
+            signal_name: name.into(),
+            position: 7,
+        };
+        for prefix in autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES {
+            let name = format!("{prefix}0:0:c1");
+            let mut snap = snapshot("RUNNING");
+            snap.waits = vec![wait(&name)];
+            snap.set_aside_reserved_waits();
+            let task = detailed_task(&snap);
+            assert_eq!(task["status"], "working", "{task}");
+            assert!(task.get("inputRequests").is_none(), "{task}");
+            let message = task["statusMessage"].as_str().expect("statusMessage");
+            assert!(message.contains(&name), "{message}");
+            if let Some(kind) = autumn_harvest_agent::AnswerKind::for_signal(&name) {
+                let route = crate::api::answer_route(kind, crate::api::AnswerRouteForm::Execution);
+                assert!(message.contains(route), "{message}");
+            }
+        }
+
+        // An ordinary wait beside a reserved one stays an elicitation.
+        let mut snap = snapshot("RUNNING");
+        snap.waits = vec![wait("approval"), wait("tool_approval:0:0:c1")];
+        snap.set_aside_reserved_waits();
+        let task = detailed_task(&snap);
+        assert_eq!(task["status"], "input_required", "{task}");
+        let requests = task["inputRequests"].as_object().expect("inputRequests");
+        assert_eq!(requests.len(), 1, "{task}");
+        assert!(requests.keys().all(|key| key.contains(":signal:approval:")));
+        let message = task["statusMessage"].as_str().expect("statusMessage");
+        assert!(
+            message.starts_with("waiting for signal: approval; "),
+            "{message}"
+        );
+        assert!(message.contains("tool_approval:0:0:c1"), "{message}");
+
+        // A client without elicitation sees both as text.
+        let mut snap = snapshot("RUNNING");
+        snap.waits = vec![wait("approval"), wait("tool_approval:0:0:c1")];
+        snap.set_aside_reserved_waits();
+        snap.hide_input_requests();
+        let message = task_object(&snap)["statusMessage"].clone();
+        let message = message.as_str().expect("statusMessage");
+        assert!(
+            message.contains("waiting for signal: approval"),
+            "{message}"
+        );
+        assert!(message.contains("tool_approval:0:0:c1"), "{message}");
+    }
+
+    /// The signal name of an input key comes back whole, colons included.
+    #[test]
+    fn an_input_key_gives_back_its_signal_name() {
+        let run = uuid::Uuid::new_v4();
+        for name in ["approval", "tool_approval:0:0:c1", "étape", "a:b:"] {
+            let key = input_request_key(run, name, 42);
+            assert_eq!(input_request_signal(&key), Some(name), "{key}");
+        }
+        assert_eq!(input_request_signal("no-signal-segment"), None);
+        assert_eq!(
+            input_request_signal(&format!("{run}:signal:tool_approval:x")),
+            None,
+            "the last segment must be a position"
+        );
     }
 
     #[test]

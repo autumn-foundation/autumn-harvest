@@ -5,8 +5,8 @@ use super::activity_pause::{
     merge_activity_catalog_rows, summarise_activity_pause_provenance,
 };
 use super::auth::{
-    classify_route, execution_id_in_path, has_harvest_readonly_access, normalize_route_template,
-    requires_admin_scope, route_class_matchers,
+    classify_route, execution_id_in_path, has_answer_form_access, has_harvest_readonly_access,
+    normalize_route_template, requires_admin_scope, route_class_matchers,
 };
 use super::backfill::{
     BackfillPriorPrecheck, BackfillRunningCountCheck, backfill_max_active,
@@ -6887,6 +6887,71 @@ fn requires_admin_scope_matches_only_token_management() {
         &axum::http::Method::POST,
         "/workflows/x/cancel"
     ));
+}
+
+#[test]
+fn requires_admin_scope_matches_the_agent_answer_routes() {
+    // Issue #2972: an answer route needs the answer grant. The generic signal
+    // routes stay open to a `mutate` caller.
+    let post = axum::http::Method::POST;
+    for kind in ["approval", "authorization"] {
+        assert!(requires_admin_scope(
+            &post,
+            &format!("/workflows/x/agent-answers/{kind}/tool_approval%3A0%3A0%3Ac1")
+        ));
+        assert!(requires_admin_scope(
+            &post,
+            &format!("/workflows/by-id/agent/a%2Fb/agent-answers/{kind}/n")
+        ));
+    }
+    assert!(!requires_admin_scope(
+        &post,
+        "/workflows/x/agent-answers/reconcile/n"
+    ));
+    assert!(!requires_admin_scope(
+        &post,
+        "/workflows/x/signal/tool_approval:0:0:c1"
+    ));
+    assert!(!requires_admin_scope(
+        &post,
+        "/workflows/by-id/agent/a/signal/tool_approval:0:0:c1"
+    ));
+}
+
+#[test]
+fn requires_admin_scope_matches_the_vantage_answer_form() {
+    // Issue #2972: Vantage is nested at `/ui` inside the auth layers. The
+    // answer form needs the answer grant, as the API answer routes do.
+    let post = axum::http::Method::POST;
+    for kind in ["approval", "authorization", "anything"] {
+        assert!(requires_admin_scope(
+            &post,
+            &format!("/ui/workflows/x/agent-answers/{kind}")
+        ));
+    }
+    assert!(!requires_admin_scope(
+        &axum::http::Method::GET,
+        "/ui/workflows/x/agent-answers/approval"
+    ));
+    assert!(!requires_admin_scope(&post, "/ui/workflows/x/signal"));
+    assert!(!requires_admin_scope(&post, "/ui/workflows/x/cancel"));
+}
+
+#[tokio::test]
+async fn the_answer_form_admits_an_admin_token_only() {
+    // Issue #2972: the handler checks the grant again. A token passes on
+    // its scope alone, whatever the session holds.
+    use crate::api_token::TokenScope;
+    let state = HarvestApiState::new();
+    state.set_admin_auth_boundary(true);
+    assert!(has_answer_form_access(&state, Some(TokenScope::Admin), None).await);
+    for scope in [TokenScope::Mutate, TokenScope::Read] {
+        assert!(!has_answer_form_access(&state, Some(scope), None).await);
+    }
+    // With no token, the admin check of the session decides.
+    assert!(has_answer_form_access(&state, None, None).await);
+    state.set_admin_auth_boundary(false);
+    assert!(!has_answer_form_access(&state, None, None).await);
 }
 
 #[test]

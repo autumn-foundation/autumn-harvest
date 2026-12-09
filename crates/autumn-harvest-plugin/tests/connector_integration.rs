@@ -16,6 +16,8 @@
 //! | AC6 idempotent dead-lettering | `a_second_dead_letter_for_one_key_is_reported_as_already_recorded` |
 //! | AC8 provenance | `a_broker_started_execution_records_broker_provenance` |
 //! | metric | `soak_ten_thousand_messages_with_redeliveries_and_poison` |
+//! | #2972 reserved names | `a_connector_binding_naming_a_reserved_prefix_fails_the_plugin_build` |
+//! | #2972 reserved names | `a_webhook_binding_naming_a_reserved_prefix_fails_the_plugin_build` |
 //!
 //! Deliberately driven through [`ConnectorRuntime`] rather than a hand-rolled
 //! loop, so the ack ordering, poison accounting and backpressure under test
@@ -844,4 +846,106 @@ async fn soak_ten_thousand_messages_with_redeliveries_and_poison() {
     assert_eq!(distinct, executions, "0 duplicate executions");
 
     println!("soak: {delivered} deliveries settled in {elapsed:?}");
+}
+
+// ─────────────────────────── reserved signal names ───────────────────────────
+
+/// The panic message of one `HarvestPlugin` build, or `None` when it builds.
+///
+/// The build validates each binding before it needs a database. So these
+/// tests need no Postgres.
+fn plugin_build_panic(plugin: autumn_harvest_plugin::HarvestPlugin) -> Option<String> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        autumn_web::app().plugin(plugin)
+    }));
+    let err = result.err()?;
+    Some(
+        err.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default(),
+    )
+}
+
+/// A `&'static str` signal name, as an embedder writes it.
+fn leak(name: String) -> &'static str {
+    Box::leak(name.into_boxed_str())
+}
+
+/// Issue #2972: a broker binding cannot deliver an agent answer.
+#[test]
+fn a_connector_binding_naming_a_reserved_prefix_fails_the_plugin_build() {
+    let connector_plugin = |signal_name: &'static str| {
+        autumn_harvest_plugin::HarvestPlugin::new()
+            .workflows(vec![workflow_info("agent_flow")])
+            .connector(
+                SourceBinding::signals_with_start("answers", "answers", "agent_flow", signal_name)
+                    .map_raw(order_mapper),
+                Arc::new(MockSource::new("answers")),
+            )
+    };
+    for prefix in autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES {
+        let message = plugin_build_panic(connector_plugin(leak(format!("{prefix}0:0:c1"))))
+            .unwrap_or_else(|| panic!("a binding under '{prefix}' must fail the build"));
+        assert!(message.contains("connector binding 'answers'"), "{message}");
+        assert!(
+            message.contains(&format!("reserved prefix '{prefix}'")),
+            "{message}"
+        );
+    }
+    // The match is exact, so a lookalike name still builds.
+    assert_eq!(
+        plugin_build_panic(connector_plugin("Tool_Approval:0:0:c1")),
+        None
+    );
+}
+
+/// The mapping function of the webhook fixture. Its type is `WebhookHandlerFn`.
+#[cfg(feature = "webhooks")]
+#[allow(clippy::unnecessary_wraps)]
+fn map_webhook(
+    _ctx: &autumn_harvest::WebhookCtx,
+    _body: &Value,
+) -> Result<WorkflowId, autumn_harvest::WebhookHandlerError> {
+    Ok(WorkflowId::new("agent-1"))
+}
+
+/// Issue #2972: a webhook binding cannot deliver an agent answer.
+#[cfg(feature = "webhooks")]
+#[test]
+fn a_webhook_binding_naming_a_reserved_prefix_fails_the_plugin_build() {
+    use autumn_harvest::{WebhookTarget, WebhookTriggerInfo};
+
+    let webhook_plugin = |signal_name: &'static str| {
+        autumn_harvest_plugin::HarvestPlugin::new()
+            .workflows(vec![workflow_info("agent_flow")])
+            .webhooks(vec![WebhookTriggerInfo {
+                name: "map_answer",
+                module: "connector_integration",
+                path: "/hooks/answers",
+                target: WebhookTarget::SignalsWithStart {
+                    workflow: "agent_flow",
+                    signal_name,
+                },
+                handler: map_webhook,
+                queue: None,
+            }])
+    };
+    for prefix in autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES {
+        let message = plugin_build_panic(webhook_plugin(leak(format!("{prefix}0:0:c1"))))
+            .unwrap_or_else(|| panic!("a webhook under '{prefix}' must fail the build"));
+        assert!(
+            message.contains("webhook trigger 'map_answer' (path '/hooks/answers')"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("reserved prefix '{prefix}'")),
+            "{message}"
+        );
+    }
+    // The match is exact, so a lookalike name still builds.
+    assert_eq!(
+        plugin_build_panic(webhook_plugin("Tool_Approval:0:0:c1")),
+        None
+    );
 }

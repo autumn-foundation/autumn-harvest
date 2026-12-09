@@ -5,6 +5,7 @@ use super::db_access::{acquire_conn, db_conn_for_execution, load_execution};
 use super::decode::undecodable_stored_payload;
 use super::errors::map_error;
 use super::parsing::parse_execution_id;
+use super::reserved_names::{RESERVED_WORKFLOW_TYPE, ReservedWorkflowType};
 use super::start_support::{
     reject_empty_workflow_id, workflow_has_resolving_debounce, workflow_resolving_throttle,
 };
@@ -452,6 +453,20 @@ pub(super) async fn rerun_workflow(
             return map_error(e).into_response();
         }
     };
+
+    // A re-run starts a new run of the source type, from an input that the caller can override. So
+    // a reserved source type gets `403` (issue #2972). Only an engine call starts such a type. The
+    // audit row rides the caller's connection, as every rejection below does.
+    if let Some(refusal) = ReservedWorkflowType::check(&source.workflow_name) {
+        audit_rerun_failure_on(
+            &mut conn,
+            &audit_ctx,
+            Some(&exec_id_str),
+            RESERVED_WORKFLOW_TYPE,
+        )
+        .await;
+        return refusal.response();
+    }
 
     // Fail closed if the runtime is not installed (the boot window). `conn` and `exec_id_str` are
     // already in scope. So, like every other rejection path in this handler, this audits through

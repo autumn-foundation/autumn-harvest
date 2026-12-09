@@ -2,6 +2,7 @@
 
 use super::db_access::acquire_conn;
 use super::errors::map_error;
+use super::reserved_names::ReservedWorkflowType;
 use super::state::HarvestApiState;
 use autumn_harvest::completion_trigger::{InputMapping, TerminalState, TriggerCondition};
 use autumn_harvest::error::database_error;
@@ -66,14 +67,24 @@ pub(super) async fn list_completion_triggers(
     Ok(Json(rows))
 }
 
+/// `POST /admin/completion-triggers` — create or replace a completion trigger.
+///
+/// The trigger starts a run of `target_workflow_name` when a source run
+/// ends. So a reserved target type gets `403` before any other check (issue
+/// #2972). This route has no audit operation, so the refusal writes no row.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn create_completion_trigger(
     Extension(api_state): Extension<HarvestApiState>,
     Json(request): Json<CreateCompletionTriggerRequest>,
-) -> Result<(StatusCode, Json<CompletionTriggerDb>), AutumnError> {
+) -> Result<axum::response::Response, AutumnError> {
     use autumn_harvest::schema::harvest_completion_triggers::dsl as triggers_dsl;
+    use axum::response::IntoResponse as _;
     use diesel::prelude::*;
     use diesel_async::RunQueryDsl;
+
+    if let Some(refusal) = ReservedWorkflowType::check(&request.target_workflow_name) {
+        return Ok(refusal.response());
+    }
 
     let runtime = api_state.runtime().map_err(map_error)?;
     if !runtime
@@ -255,5 +266,5 @@ pub(super) async fn create_completion_trigger(
     let inserted_row = inserted_row
         .ok_or_else(|| AutumnError::internal_server_error_msg("no database shards configured"))?;
 
-    Ok((StatusCode::CREATED, Json(inserted_row)))
+    Ok((StatusCode::CREATED, Json(inserted_row)).into_response())
 }

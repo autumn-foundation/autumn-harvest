@@ -97,6 +97,15 @@ pub(super) struct WorkflowActionEcho {
     pub(super) update_error: Option<String>,
     pub(super) update_name: Option<String>,
     pub(super) update_payload: Option<String>,
+    /// The error of a refused agent answer (issue #2972).
+    pub(super) answer_error: Option<String>,
+    pub(super) answer_signal_name: Option<String>,
+    pub(super) answer_payload: Option<String>,
+    pub(super) answer_key: Option<String>,
+    /// The `<base href>` of a page that renders at an action URL. `None`
+    /// means `..`, the base of `/workflows/{id}/<action>`. The answer route
+    /// is one segment deeper, so it sets `../..`.
+    pub(super) action_base: Option<&'static str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -126,6 +135,19 @@ pub(super) struct WorkflowSignalForm {
     pub(super) signal_name: String,
     #[serde(default)]
     pub(super) payload: Option<String>,
+}
+
+/// The Vantage answer form of an agent wait (issue #2972).
+#[derive(Debug, Deserialize)]
+pub(super) struct WorkflowAnswerForm {
+    /// The signal name of the wait, such as `tool_approval:0:0:c1`.
+    pub(super) signal_name: String,
+    /// The answer as JSON text.
+    #[serde(default)]
+    pub(super) payload: Option<String>,
+    /// An optional caller key. The route stores it under `agent_answer:`.
+    #[serde(default)]
+    pub(super) idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -291,6 +291,7 @@ role_checks!(
     a_custom_role_reaches_only_its_extra_route,
     a_role_admits_an_admin_gated_read,
     an_operator_passes_the_mutation_gate,
+    the_operator_is_denied_the_vantage_answer_form,
     no_roles_and_unknown_roles_are_denied,
     public_routes_need_no_role,
     a_header_never_grants_a_role,
@@ -617,6 +618,74 @@ async fn a_mutate_token_starts_and_signals_a_run() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// The answer routes need the answer grant (issue #2972). A mutate token
+/// gets `403` on each of them, and on the generic route under a reserved
+/// name. An admin token answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_admin_token_reaches_the_answer_routes() {
+    let mut backend = Sqlite::new();
+    let app = backend.standalone().await;
+    let seeded = autumn_harvest::api_token::mint_secret();
+    backend
+        .seed_admin_token("root", &autumn_harvest::api_token::hash_secret(&seeded))
+        .await;
+    let mutate = mint_with(&app, &seeded, "relay", "mutate").await;
+    let (status, started) = send(
+        &app,
+        PREFIX,
+        Call::new("POST", "/workflows/wf/start")
+            .body(json!({ "workflow_id": "w-1" }))
+            .bearer(&mutate),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{started}");
+    let exec = started["execution_id"].as_str().unwrap().to_owned();
+
+    let name = "tool_approval:9:9:x";
+    let approval = json!({ "verdict": "approve" });
+    let paths = [
+        format!("/workflows/{exec}/agent-answers/approval/{name}"),
+        format!("/workflows/{exec}/agent-answers/authorization/{name}"),
+        format!("/workflows/by-id/wf/w-1/agent-answers/approval/{name}"),
+        format!("/workflows/by-id/wf/w-1/agent-answers/authorization/{name}"),
+    ];
+    for path in &paths {
+        let (status, body) = send(
+            &app,
+            PREFIX,
+            Call::new("POST", path)
+                .body(approval.clone())
+                .bearer(&mutate),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+    }
+    let (status, body) = send(
+        &app,
+        PREFIX,
+        Call::new("POST", &format!("/workflows/{exec}/signal/{name}"))
+            .body(approval.clone())
+            .bearer(&mutate),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error_code"], "reserved_signal_namespace", "{body}");
+
+    for path in [&paths[0], &paths[2]] {
+        let (status, body) = send(
+            &app,
+            PREFIX,
+            Call::new("POST", path)
+                .body(approval.clone())
+                .bearer(&seeded),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{path}: {body}");
+    }
+    let actors = audit_actors(&app, PREFIX, "workflow.agent_answer").await;
+    assert_eq!(actors.len(), 2, "{actors:?}");
 }
 
 /// A rate limit applies on SQLite as on Postgres.

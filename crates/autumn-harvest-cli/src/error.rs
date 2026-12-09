@@ -82,6 +82,16 @@ pub enum CliError {
         body: String,
     },
 
+    /// The generic signal route refused a reserved signal name (issue
+    /// #2972). The name answers an agent wait, so it goes to an answer route.
+    #[error("{message}\n{hint}")]
+    ReservedSignalName {
+        /// The message of the server. It names the answer route.
+        message: String,
+        /// The `harvest agents answer` command of the kind.
+        hint: String,
+    },
+
     /// API response JSON could not be parsed.
     #[error("failed to parse response JSON: {0}")]
     ParseResponse(serde_json::Error),

@@ -6,6 +6,7 @@ use super::errors::map_error;
 use super::list_filters::KNOWN_WORKFLOW_STATES;
 use super::list_query::resolve_expected_shard_pools;
 use super::parsing::{check_signal_payload_cap, parse_uuid};
+use super::reserved_names::{AnswerRouteForm, RefusalAudit, refuse_reserved_signal};
 use super::schedule_pause_delete::batch_submit_audit_failed;
 use super::state::HarvestApiState;
 use crate::shard_fanout::UnavailableShard;
@@ -355,6 +356,34 @@ pub(super) async fn submit_batch_operation(
             unavailable_shards: folded.unavailable_shards,
         };
         return Ok((axum::http::StatusCode::OK, Json(preview)).into_response());
+    }
+
+    // A reserved signal name targets one call of one run, so a batch never needs one (issue
+    // #2972). Refuse it at submit, before the job row exists. A dry run writes nothing and skips
+    // this check, as it skips the other signal checks.
+    if action == BatchAction::Signal
+        && let Some(signal_name) = request.signal_name.as_deref()
+    {
+        let refusal = RefusalAudit {
+            actor: &actor,
+            operation: OP_BATCH_SUBMIT,
+            target_type: TARGET_BATCH,
+            target_id: None,
+            route,
+            request_id: request_id.as_deref(),
+            idempotency_key: idempotency_key.as_deref(),
+            source: &source,
+        };
+        if let Some(response) = refuse_reserved_signal(
+            &api_state,
+            signal_name,
+            AnswerRouteForm::Execution,
+            &refusal,
+        )
+        .await
+        {
+            return Ok(response);
+        }
     }
 
     // Enforce the signal payload cap at submission. An oversized payload is

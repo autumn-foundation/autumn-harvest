@@ -137,3 +137,159 @@ async fn options_preflight_passes_without_a_role() {
 async fn a_mount_without_roles_is_unchanged() {
     role_contract::a_mount_without_roles_is_unchanged(&Standalone).await;
 }
+
+#[tokio::test]
+async fn the_operator_is_denied_the_vantage_answer_form() {
+    role_contract::the_operator_is_denied_the_vantage_answer_form(&Standalone).await;
+}
+
+// ── The agent answer routes (issue #2972) ────────────────────────────────────
+
+/// A run id that parses, so an admitted answer reaches the store lookup.
+const RUN: &str = "00000000-0000-4000-8000-000000000001";
+
+/// A role that relays approvals only, and one that sends ordinary signals.
+fn answer_roles() -> autumn_harvest_plugin::roles::HarvestRoles {
+    use autumn_harvest_plugin::roles::{HarvestRole, HarvestRoles};
+    HarvestRoles::builder()
+        .builtin_roles()
+        .role(
+            HarvestRole::new("agent-approver")
+                .allow_route("POST /workflows/{id}/agent-answers/approval/{signal_name}")
+                .allow_route(
+                    "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+                ),
+        )
+        .role(
+            HarvestRole::new("signaller")
+                .allow_route("POST /workflows/{id}/signal/{signal_name}")
+                .allow_route(
+                    "POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}",
+                ),
+        )
+        .build()
+        .expect("valid roles")
+}
+
+/// The API behind the answer roles, with `role` in the session.
+fn answer_app(role: &'static str) -> axum::Router {
+    let api_state = HarvestApiState::new();
+    let mounted = StandaloneAdminAuth::new()
+        .with_deployment_profile("prod")
+        .with_roles(answer_roles())
+        .mount(harvest_api_router(api_state.clone()), &api_state)
+        .layer(axum::middleware::from_fn(
+            move |mut request: Request, next: Next| async move {
+                give_roles(&mut request, Source::Session(role));
+                next.run(request).await
+            },
+        ));
+    axum::Router::new().nest(MOUNT, mounted)
+}
+
+/// Post `body` to `path` under the API mount.
+async fn post_json(
+    app: axum::Router,
+    path: &str,
+    body: &serde_json::Value,
+) -> (axum::http::StatusCode, String) {
+    use tower::ServiceExt as _;
+    let request = axum::http::Request::builder()
+        .method(axum::http::Method::POST)
+        .uri(format!("{MOUNT}{path}"))
+        .header("host", role_contract::HOST)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .expect("request");
+    let response = app.oneshot(request).await.expect("served");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The four answer routes, as concrete paths for `name`.
+fn answer_paths(kind: &str, name: &str) -> [String; 2] {
+    [
+        format!("/workflows/{RUN}/agent-answers/{kind}/{name}"),
+        format!("/workflows/by-id/wf/biz-1/agent-answers/{kind}/{name}"),
+    ]
+}
+
+/// A role that names only the approval routes answers an approval there.
+/// It gets the role `403` on each authorization route.
+#[tokio::test]
+async fn a_role_naming_the_approval_routes_answers_only_approvals() {
+    let approve = serde_json::json!({"verdict": "approve"});
+    for path in answer_paths("approval", "tool_approval:0:0:c1") {
+        let out = post_json(answer_app("agent-approver"), &path, &approve).await;
+        assert!(role_contract::admitted(&out), "{path}: {out:?}");
+        // The id form fails at the delivery and the by-id form at the
+        // business id lookup. Each names the missing storage pool.
+        assert!(
+            out.1.contains("storage pool"),
+            "the answer passed its checks: {out:?}"
+        );
+    }
+    let connected = serde_json::json!({"outcome": "connected"});
+    for name in ["tool_authorization:0:0:0:c1", "undo_authorization:0:c1"] {
+        for path in answer_paths("authorization", name) {
+            let out = post_json(answer_app("agent-approver"), &path, &connected).await;
+            assert!(role_contract::role_denied(&out), "{path}: {out:?}");
+        }
+    }
+}
+
+/// `harvest-operator` has the `mutate` scope and names no answer route. So
+/// the role layer refuses it on each answer route.
+#[tokio::test]
+async fn the_operator_role_never_reaches_an_answer_route() {
+    use autumn_harvest_plugin::roles::ROLE_OPERATOR;
+    let cases = [
+        (
+            "approval",
+            "tool_approval:0:0:c1",
+            serde_json::json!({"verdict": "approve"}),
+        ),
+        (
+            "authorization",
+            "tool_authorization:0:0:0:c1",
+            serde_json::json!({"outcome": "connected"}),
+        ),
+    ];
+    for (kind, name, payload) in cases {
+        for path in answer_paths(kind, name) {
+            let out = post_json(answer_app(ROLE_OPERATOR), &path, &payload).await;
+            assert!(role_contract::role_denied(&out), "{path}: {out:?}");
+        }
+    }
+}
+
+/// A role that names the generic signal routes reaches them. A reserved
+/// name there still gets `403`, from the handler, not from the role layer.
+#[tokio::test]
+async fn a_role_naming_the_signal_route_cannot_send_a_reserved_name() {
+    use autumn_harvest_plugin::api::RESERVED_SIGNAL_NAMESPACE;
+    use autumn_harvest_plugin::roles::ROLE_OPERATOR;
+    let approve = serde_json::json!({"verdict": "approve"});
+    for role in ["signaller", ROLE_OPERATOR] {
+        for path in [
+            format!("/workflows/{RUN}/signal/tool_approval:0:0:c1"),
+            "/workflows/by-id/wf/biz-1/signal/tool_approval:0:0:c1".to_string(),
+        ] {
+            let out = post_json(answer_app(role), &path, &approve).await;
+            assert_eq!(
+                out.0,
+                axum::http::StatusCode::FORBIDDEN,
+                "{role} {path}: {out:?}"
+            );
+            assert!(!role_contract::role_denied(&out), "{role} {path}: {out:?}");
+            assert!(out.1.contains(RESERVED_SIGNAL_NAMESPACE), "{out:?}");
+        }
+        // An ordinary name on the same route reaches the delivery.
+        let path = format!("/workflows/{RUN}/signal/order_event");
+        let out = post_json(answer_app(role), &path, &approve).await;
+        assert!(role_contract::admitted(&out), "{role}: {out:?}");
+    }
+}

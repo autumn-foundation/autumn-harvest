@@ -1,10 +1,11 @@
 //! Signal and query routes, and the handler list route.
 
 use super::audit_list::audit_context;
-use super::db_access::{acquire_conn, db_conn_for_execution_with_shard};
+use super::db_access::{PoolConn, acquire_conn, db_conn_for_execution_with_shard};
 use super::decode::undecodable_stored_payload;
 use super::errors::map_error;
 use super::parsing::{check_signal_payload_cap, parse_execution_id};
+use super::reserved_names::{AnswerRouteForm, RefusalAudit, refuse_reserved_signal};
 use super::start_support::reject_reserved_idempotency_key;
 use super::state::HarvestApiState;
 use super::workflow_bodies::{SignalAck, SignalQuery, routed_execution_id};
@@ -32,7 +33,42 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-#[allow(clippy::too_many_lines)]
+/// The route template of the generic signal route.
+const SIGNAL_ROUTE: &str = "POST /workflows/{id}/signal/{signal_name}";
+
+/// The caller key of a signal request, as the request carries it.
+///
+/// A present `Idempotency-Key` header wins outright. An empty or non-UTF-8
+/// header value is an error, never a silent fall back to at-least-once. The
+/// `?idempotency_key=` query parameter counts only when the header is
+/// absent, and an empty parameter counts as omitted. No key at all gives
+/// at-least-once delivery.
+pub(super) fn signal_request_key(
+    headers: &axum::http::HeaderMap,
+    query_key: Option<String>,
+) -> Result<Option<String>, AutumnError> {
+    let Some(raw) = headers.get(HEADER_IDEMPOTENCY_KEY) else {
+        return Ok(query_key.filter(|s| !s.is_empty()));
+    };
+    let Ok(key) = raw.to_str() else {
+        return Err(AutumnError::bad_request_msg(
+            "Idempotency-Key header is not valid UTF-8",
+        ));
+    };
+    if key.is_empty() {
+        return Err(AutumnError::bad_request_msg(
+            "Idempotency-Key header is empty",
+        ));
+    }
+    Ok(Some(key.to_string()))
+}
+
+/// `POST /workflows/{id}/signal/{signal_name}`: the generic signal route.
+///
+/// It refuses a reserved signal name first, before any key check, replay
+/// probe, id lookup or delivery (issue #2972). Only an answer route
+/// delivers a reserved name, through `deliver_signal`. This handler has
+/// no flag that skips the check.
 pub async fn signal_workflow(
     Extension(api_state): Extension<HarvestApiState>,
     Path((id, signal_name)): Path<(String, String)>,
@@ -43,36 +79,44 @@ pub async fn signal_workflow(
     use axum::response::IntoResponse as _;
 
     let (actor, source, request_id) = audit_context(&headers, &api_state);
-    let route = "POST /workflows/{id}/signal/{signal_name}";
+    let key = signal_request_key(&headers, query.idempotency_key);
 
-    // Exactly-once delivery key. A present `Idempotency-Key` header wins
-    // outright. An empty or non-UTF-8 value gets 400, not a silent fall back to
-    // at-least-once. The `?idempotency_key=` query param counts only when the
-    // header is absent, and an empty param counts as omitted. No key at all
-    // gives at-least-once delivery.
-    let idempotency_key: Option<String> = if let Some(raw) = headers.get(HEADER_IDEMPOTENCY_KEY) {
-        let Ok(key) = raw.to_str() else {
-            return AutumnError::bad_request_msg("Idempotency-Key header is not valid UTF-8")
-                .into_response();
-        };
-        if key.is_empty() {
-            return AutumnError::bad_request_msg("Idempotency-Key header is empty").into_response();
-        }
-        Some(key.to_string())
-    } else {
-        query.idempotency_key.filter(|s| !s.is_empty())
+    // The name is the decoded path segment, so a percent-encoded reserved
+    // name is refused too. The check runs before the key is validated, so a
+    // forge never learns more than the refusal.
+    let refusal = RefusalAudit {
+        request_id: request_id.as_deref(),
+        idempotency_key: key.as_ref().ok().and_then(Option::as_deref),
+        ..RefusalAudit::workflow(&actor, OP_WORKFLOW_SIGNAL, Some(&id), SIGNAL_ROUTE, &source)
+    };
+    if let Some(response) = refuse_reserved_signal(
+        &api_state,
+        &signal_name,
+        AnswerRouteForm::Execution,
+        &refusal,
+    )
+    .await
+    {
+        return response;
+    }
+
+    let idempotency_key = match key {
+        Ok(key) => key,
+        Err(e) => return e.into_response(),
     };
 
     // A connector's `SignalsWithStart` binding derives its key into this same `(workflow_exec_id,
-    // idempotency_key)` scope on `harvest_signals`. So a caller must not be able to claim one.
+    // idempotency_key)` scope on `harvest_signals`. So a caller must not be able to claim one. An
+    // answer route stores its keys in this scope too, under `agent_answer:`.
     if let Some(key) = idempotency_key.as_deref()
         && let Some(resp) = reject_reserved_idempotency_key(key)
     {
         return resp;
     }
 
-    // Apply the promise settlement rules before the keyed dedupe probe below. A mismatched key can
-    // match an unrelated row. The probe then reports success, and the promise stays unsettled.
+    // Apply the promise settlement rules before the keyed dedupe probe in `deliver_signal`. A
+    // mismatched key can match an unrelated row. The probe then reports success, and the promise
+    // stays unsettled.
     let idempotency_key = match autumn_harvest::durable_promise::settlement_idempotency_key(
         &signal_name,
         &payload,
@@ -82,35 +126,141 @@ pub async fn signal_workflow(
         Err(e) => return map_error(e).into_response(),
     };
 
-    let exec_id = match parse_execution_id(&id) {
+    deliver_signal(
+        &api_state,
+        SignalDelivery {
+            id: &id,
+            signal_name: &signal_name,
+            payload,
+            idempotency_key: idempotency_key.as_deref(),
+            audit: DeliveryAudit {
+                actor: &actor,
+                source: &source,
+                request_id: request_id.as_deref(),
+                operation: OP_WORKFLOW_SIGNAL,
+                route: SIGNAL_ROUTE,
+                idempotency_key: idempotency_key.as_deref(),
+            },
+        },
+    )
+    .await
+}
+
+/// The audit fields of one signal delivery.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct DeliveryAudit<'a> {
+    /// The caller.
+    pub(super) actor: &'a str,
+    /// The source of the request, such as `api` or `cli`.
+    pub(super) source: &'a str,
+    /// The request id, if any.
+    pub(super) request_id: Option<&'a str>,
+    /// The operation of each audit row, such as `workflow.signal`.
+    pub(super) operation: &'a str,
+    /// The route template of each audit row.
+    pub(super) route: &'a str,
+    /// The key of each audit row.
+    ///
+    /// The generic route records the stored key. An answer route records
+    /// the caller key, so a search by the key of a relay finds each row.
+    pub(super) idempotency_key: Option<&'a str>,
+}
+
+/// One signal that an ingress has checked and now delivers.
+#[derive(Debug)]
+pub(super) struct SignalDelivery<'a> {
+    /// The execution id as the caller sent it. A malformed id gets `400`.
+    pub(super) id: &'a str,
+    /// The decoded signal name.
+    pub(super) signal_name: &'a str,
+    /// The payload. The caller has decoded it, if its route has a type.
+    pub(super) payload: Value,
+    /// The key to store, after each rule of the ingress applied.
+    ///
+    /// The delivery does not check the key again. An answer route passes a
+    /// key under `agent_answer:` here, which the generic route refuses.
+    pub(super) idempotency_key: Option<&'a str>,
+    /// The audit fields of each row that the delivery writes.
+    pub(super) audit: DeliveryAudit<'a>,
+}
+
+/// Deliver one signal to the live attempt of a run.
+///
+/// It holds the delivery path of the generic signal route. That path is
+/// live-attempt routing, the keyed replay probe, the schema gate and the
+/// payload cap. Then come the delivery and its audit rows. It runs no name
+/// or key check. So only a
+/// route that has checked both may call it: the generic route, and the
+/// answer routes of issue #2972.
+///
+/// A delivery answers `202` with a [`SignalAck`]. A keyed retry of a stored
+/// key answers `202` with `signal_delivered: false`.
+#[allow(clippy::too_many_lines)]
+pub(super) async fn deliver_signal(
+    api_state: &HarvestApiState,
+    delivery: SignalDelivery<'_>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
+    let delivery_audit = delivery.audit;
+    let SignalDelivery {
+        id,
+        signal_name,
+        payload,
+        idempotency_key,
+        audit:
+            DeliveryAudit {
+                actor,
+                source,
+                request_id,
+                operation,
+                route,
+                idempotency_key: audit_key,
+            },
+    } = delivery;
+    // Each exit that stops before the send writes one failed row. An answer
+    // route promises one row per request (issue #2972).
+    let failed = |target_id: &str, error: String| FailedDelivery {
+        audit: delivery_audit,
+        idempotency_key: audit_key,
+        target_id: target_id.to_owned(),
+        error,
+    };
+
+    let exec_id = match parse_execution_id(id) {
         Ok(eid) => eid,
         Err(e) => {
             if let Ok(pool) = api_state.storage_pool()
                 && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
             {
                 let ar = NewAuditRecord {
-                    actor: &actor,
-                    operation: OP_WORKFLOW_SIGNAL,
+                    actor,
+                    operation,
                     target_type: TARGET_WORKFLOW,
-                    target_id: Some(id.as_str()),
+                    target_id: Some(id),
                     route_or_command: route,
-                    request_id: request_id.as_deref(),
-                    idempotency_key: idempotency_key.as_deref(),
+                    request_id,
+                    idempotency_key: audit_key,
                     status: STATUS_FAILED,
                     error_summary: Some("malformed execution id"),
                     shard_id: None,
-                    source: &source,
+                    source,
                 };
                 let _ = audit::insert_audit(&mut conn, &ar).await;
             }
             return e.into_response();
         }
     };
-    let (mut conn, shard) = match db_conn_for_execution_with_shard(&api_state, exec_id).await {
-        Ok(c) => c,
-        Err(e) => return e.into_response(),
-    };
     let exec_id_str = exec_id.to_string();
+    let (mut conn, shard) = match db_conn_for_execution_with_shard(api_state, exec_id).await {
+        Ok(c) => c,
+        Err(e) => {
+            failed(&exec_id_str, e.to_string())
+                .write(api_state, None)
+                .await;
+            return e.into_response();
+        }
+    };
 
     // A signal names the LOGICAL run, so it is routed to the live attempt of the workflow-level
     // retry chain. Unrouted, a signal sent after attempt 1 sealed `FAILED` would reach the sealed
@@ -121,7 +271,12 @@ pub async fn signal_workflow(
     // is re-resolved at this hop too, rather than trusting `conn` to already own the whole chain.
     let pool = match api_state.storage_pool() {
         Ok(pool) => pool,
-        Err(e) => return map_error(e).into_response(),
+        Err(e) => {
+            failed(&exec_id_str, e.to_string())
+                .write(api_state, Some(&mut conn))
+                .await;
+            return map_error(e).into_response();
+        }
     };
     let (execution, target_shard) = match autumn_harvest::execution::resolve_live_attempt(
         &mut conn,
@@ -135,17 +290,17 @@ pub async fn signal_workflow(
         Err(e) => {
             let err_str = e.to_string();
             let ar = NewAuditRecord {
-                actor: &actor,
-                operation: OP_WORKFLOW_SIGNAL,
+                actor,
+                operation,
                 target_type: TARGET_WORKFLOW,
                 target_id: Some(exec_id_str.as_str()),
                 route_or_command: route,
-                request_id: request_id.as_deref(),
-                idempotency_key: idempotency_key.as_deref(),
+                request_id,
+                idempotency_key: audit_key,
                 status: STATUS_FAILED,
                 error_summary: Some(err_str.as_str()),
                 shard_id: None,
-                source: &source,
+                source,
             };
             let _ = audit::insert_audit(&mut conn, &ar).await;
             return map_error(e).into_response();
@@ -166,7 +321,7 @@ pub async fn signal_workflow(
     // read-only probe is a fast path for committed rows. A concurrent first-delivery race, where
     // neither request sees a row, still goes to validation and the `ON CONFLICT` insert. With no
     // key, a delivery is fully validated before enqueue.
-    if let Some(key) = idempotency_key.as_deref() {
+    if let Some(key) = idempotency_key {
         // `target` can live on a different shard than `conn`. `conn` is still resolved for the
         // ORIGINAL `exec_id`, and the retry chain can hop shards mid-walk. Bind to `target`'s own
         // shard before probing it, rather than reading whatever row happens to be on `conn`'s
@@ -181,7 +336,12 @@ pub async fn signal_workflow(
             .await
             {
                 Ok(b) => b,
-                Err(e) => return map_error(e).into_response(),
+                Err(e) => {
+                    failed(&exec_id_str, e.to_string())
+                        .write(api_state, Some(&mut conn))
+                        .await;
+                    return map_error(e).into_response();
+                }
             };
             signal::signal_idempotency_key_exists(bound.as_mut(), target, key).await
         };
@@ -192,17 +352,17 @@ pub async fn signal_workflow(
                 // landed on.
                 let target_id_str = target.to_string();
                 let ar = NewAuditRecord {
-                    actor: &actor,
-                    operation: OP_WORKFLOW_SIGNAL,
+                    actor,
+                    operation,
                     target_type: TARGET_WORKFLOW,
                     target_id: Some(target_id_str.as_str()),
                     route_or_command: route,
-                    request_id: request_id.as_deref(),
-                    idempotency_key: idempotency_key.as_deref(),
+                    request_id,
+                    idempotency_key: audit_key,
                     status: STATUS_SUCCEEDED,
                     error_summary: None,
                     shard_id: None,
-                    source: &source,
+                    source,
                 };
                 if let Err(e) = audit::insert_audit(&mut conn, &ar).await {
                     return map_error(e).into_response();
@@ -221,17 +381,17 @@ pub async fn signal_workflow(
             Err(e) => {
                 let err_str = e.to_string();
                 let ar = NewAuditRecord {
-                    actor: &actor,
-                    operation: OP_WORKFLOW_SIGNAL,
+                    actor,
+                    operation,
                     target_type: TARGET_WORKFLOW,
                     target_id: Some(exec_id_str.as_str()),
                     route_or_command: route,
-                    request_id: request_id.as_deref(),
-                    idempotency_key: idempotency_key.as_deref(),
+                    request_id,
+                    idempotency_key: audit_key,
                     status: STATUS_FAILED,
                     error_summary: Some(err_str.as_str()),
                     shard_id: None,
-                    source: &source,
+                    source,
                 };
                 let _ = audit::insert_audit(&mut conn, &ar).await;
                 return map_error(e).into_response();
@@ -247,7 +407,12 @@ pub async fn signal_workflow(
     // have the same rule.
     let runtime = match api_state.runtime() {
         Ok(r) => r,
-        Err(e) => return map_error(e).into_response(),
+        Err(e) => {
+            failed(&exec_id_str, e.to_string())
+                .write(api_state, Some(&mut conn))
+                .await;
+            return map_error(e).into_response();
+        }
     };
 
     // Structural schema validation of the signal payload against the signal handler's published
@@ -263,9 +428,16 @@ pub async fn signal_workflow(
         .find(|h| h.workflow == execution.workflow_name && h.name == signal_name)
         && let Err(violations) = handler.validate_arg(&payload)
     {
-        return schema_validation_response("signal payload validation failed", violations);
+        const SCHEMA_FAILED: &str = "signal payload validation failed";
+        failed(&exec_id_str, SCHEMA_FAILED.to_owned())
+            .write(api_state, Some(&mut conn))
+            .await;
+        return schema_validation_response(SCHEMA_FAILED, violations);
     }
     if let Err(e) = check_signal_payload_cap(&payload, runtime.registry.max_signal_payload_bytes) {
+        failed(&exec_id_str, e.to_string())
+            .write(api_state, Some(&mut conn))
+            .await;
         return e.into_response();
     }
 
@@ -286,15 +458,20 @@ pub async fn signal_workflow(
         .await
         {
             Ok(b) => b,
-            Err(e) => return map_error(e).into_response(),
+            Err(e) => {
+                failed(&exec_id_str, e.to_string())
+                    .write(api_state, Some(&mut conn))
+                    .await;
+                return map_error(e).into_response();
+            }
         };
         signal::send_signal_from_resolved_with_codecs(
             bound.as_mut(),
             exec_id,
             target,
-            &signal_name,
+            signal_name,
             payload,
-            idempotency_key.as_deref(),
+            idempotency_key,
             &api_state.payload_codecs(),
         )
         .await
@@ -305,17 +482,17 @@ pub async fn signal_workflow(
         Err(e) => {
             let err_str = e.to_string();
             let ar = NewAuditRecord {
-                actor: &actor,
-                operation: OP_WORKFLOW_SIGNAL,
+                actor,
+                operation,
                 target_type: TARGET_WORKFLOW,
                 target_id: Some(exec_id_str.as_str()),
                 route_or_command: route,
-                request_id: request_id.as_deref(),
-                idempotency_key: idempotency_key.as_deref(),
+                request_id,
+                idempotency_key: audit_key,
                 status: STATUS_FAILED,
                 error_summary: Some(err_str.as_str()),
                 shard_id: None,
-                source: &source,
+                source,
             };
             let _ = audit::insert_audit(&mut conn, &ar).await;
             return map_error(e).into_response();
@@ -324,17 +501,17 @@ pub async fn signal_workflow(
     // Audit the routed attempt the signal was queued for.
     let delivered_to_str = delivered_to.to_string();
     let ar = NewAuditRecord {
-        actor: &actor,
-        operation: OP_WORKFLOW_SIGNAL,
+        actor,
+        operation,
         target_type: TARGET_WORKFLOW,
         target_id: Some(delivered_to_str.as_str()),
         route_or_command: route,
-        request_id: request_id.as_deref(),
-        idempotency_key: idempotency_key.as_deref(),
+        request_id,
+        idempotency_key: audit_key,
         status: STATUS_SUCCEEDED,
         error_summary: None,
         shard_id: None,
-        source: &source,
+        source,
     };
     if let Err(e) = audit::insert_audit(&mut conn, &ar).await {
         return map_error(e).into_response();
@@ -348,6 +525,49 @@ pub async fn signal_workflow(
         }),
     )
         .into_response()
+}
+
+/// The failed audit row of a delivery that stopped before the send.
+struct FailedDelivery<'a> {
+    /// The audit fields of the delivery.
+    audit: DeliveryAudit<'a>,
+    /// The key that the audit row records, if any.
+    idempotency_key: Option<&'a str>,
+    /// The execution id as the delivery resolved it.
+    target_id: String,
+    /// The error summary of the row.
+    error: String,
+}
+
+impl FailedDelivery<'_> {
+    /// Write the row on `conn`, else on a connection to the default shard.
+    ///
+    /// A write error is dropped. The caller already returns the delivery
+    /// error, and an audit failure must not replace it.
+    async fn write(self, api_state: &HarvestApiState, conn: Option<&mut PoolConn>) {
+        let ar = NewAuditRecord {
+            actor: self.audit.actor,
+            operation: self.audit.operation,
+            target_type: TARGET_WORKFLOW,
+            target_id: Some(self.target_id.as_str()),
+            route_or_command: self.audit.route,
+            request_id: self.audit.request_id,
+            idempotency_key: self.idempotency_key,
+            status: STATUS_FAILED,
+            error_summary: Some(self.error.as_str()),
+            shard_id: None,
+            source: self.audit.source,
+        };
+        if let Some(conn) = conn {
+            let _ = audit::insert_audit(conn, &ar).await;
+            return;
+        }
+        if let Ok(pool) = api_state.storage_pool()
+            && let Ok(mut conn) = acquire_conn(pool.default_pool()).await
+        {
+            let _ = audit::insert_audit(&mut conn, &ar).await;
+        }
+    }
 }
 
 /// Hydrate a workflow context by replaying its history into the workflow

@@ -9,6 +9,7 @@
 mod activity_ops;
 mod activity_pause;
 mod admin_status;
+mod agent_answers;
 mod audit_export;
 mod audit_list;
 mod auth;
@@ -53,6 +54,7 @@ mod progress_stream;
 mod queue_pause;
 mod quotas;
 mod rate_limits;
+mod reserved_names;
 mod reset_fork;
 mod retention_replay;
 mod router;
@@ -88,13 +90,19 @@ mod workflow_detail;
 mod workflow_list;
 mod workflow_read;
 
+pub use agent_answers::{ANSWER_KIND_MISMATCH, UNDECODABLE_ANSWER};
+pub(crate) use agent_answers::{AnswerCaller, ExecutionAnswer, answer_execution};
+#[cfg(feature = "sqlite")]
+pub(crate) use agent_answers::{
+    INVALID_IDEMPOTENCY_KEY, audited_route, bad_answer, decode_answer_payload, refuse_answer_kind,
+};
 pub(crate) use audit_list::audit_context;
 pub use audit_list::run_batch_executor_once;
 pub(crate) use auth::{
     AdminAuthLayers, RouteMatchers, apply_admin_auth_layers, build_route_matchers,
-    classified_route, classify_route, execution_id_in_path, has_harvest_admin_access, match_route,
-    read_only_forbidden_response, require_harvest_admin, require_mutation_auth_by_method,
-    requires_admin_scope,
+    classified_route, classify_route, execution_id_in_path, has_answer_form_access,
+    has_harvest_admin_access, match_route, read_only_forbidden_response, require_harvest_admin,
+    require_mutation_auth_by_method, requires_admin_scope,
 };
 pub use auth::{StandaloneAdminAuth, enforce_read_only_class, enforce_read_only_mcp_mutation};
 #[cfg(feature = "sqlite")]
@@ -163,6 +171,13 @@ pub(crate) use parsing::{
     parse_reuse_policy, parse_workflow_result_wait_query, truncate_operator_reason,
 };
 pub(crate) use progress_stream::PROGRESS_STREAM_KEEPALIVE;
+pub use reserved_names::{
+    AGENT_ANSWER_KEY_PREFIX, AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, RESERVED_WORKFLOW_TYPE,
+    RefusalAudit, ReservedSignal, ReservedWorkflowType, agent_answer_idempotency_key,
+    agent_answer_key_message, answer_route, audit_refusal, is_agent_answer_key,
+    refuse_reserved_signal, refuse_reserved_workflow_type, reject_agent_answer_key,
+    reserved_binding_signal,
+};
 pub use router::harvest_api_router;
 #[cfg(feature = "sqlite")]
 pub(crate) use run_chain::MAX_LEGACY_CANDIDATES;

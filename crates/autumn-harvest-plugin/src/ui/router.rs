@@ -25,6 +25,7 @@ use super::schedule_drilldown::schedule_preview_ui;
 use super::schedule_drilldown::schedule_runs_ui;
 use super::timeline::workflow_timeline_ui;
 use super::workers::list_workers_ui;
+use super::workflow_actions::answer_workflow_ui;
 use super::workflow_actions::cancel_workflow_ui;
 use super::workflow_actions::pause_workflow_ui;
 use super::workflow_actions::reset_workflow_ui;
@@ -84,6 +85,12 @@ pub fn harvest_ui_router(api_state: HarvestApiState) -> Router<()> {
         .route("/workflows/{id}/pause", post(pause_workflow_ui))
         .route("/workflows/{id}/resume", post(resume_workflow_ui))
         .route("/workflows/{id}/signal", post(signal_workflow_ui))
+        // Issue #2972: the answer form of an agent wait. Admin only, as the
+        // API answer routes are.
+        .route(
+            "/workflows/{id}/agent-answers/{kind}",
+            post(answer_workflow_ui).route_layer(require_admin.clone()),
+        )
         .route("/workflows/{id}/reset", post(reset_workflow_ui))
         .route("/workflows/{id}/trigger-update", post(trigger_update_ui))
         .route("/workers", get(list_workers_ui))

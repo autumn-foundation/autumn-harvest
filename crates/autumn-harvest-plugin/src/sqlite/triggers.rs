@@ -15,17 +15,24 @@ use serde_json::Value;
 
 use super::api::{signal_with_start_reply, start_reply};
 use super::{HarvestSqlite, SignalWithStartParams};
+use crate::api::{AnswerRouteForm, ReservedSignal, ReservedWorkflowType};
 
 /// Start `workflow_name` with an optional business id, under the Postgres
 /// default reuse policy, `allow_duplicate`. It answers the Postgres
 /// `POST /workflows/{name}/start` response: `201` for a new run, `200` for
 /// an attach.
+///
+/// A reserved workflow type gets the `403` of the start route (issue
+/// #2972). On Postgres the trigger calls that route, which refuses it.
 pub async fn start(
     handle: &HarvestSqlite,
     workflow_name: &str,
     workflow_id: Option<String>,
     input: Value,
 ) -> Response {
+    if let Some(refusal) = ReservedWorkflowType::check(workflow_name) {
+        return refusal.response();
+    }
     let mut options = StartOptions::new().reuse_policy(WorkflowIdReusePolicy::AllowDuplicate);
     options.workflow_id = workflow_id;
     start_reply(handle, workflow_name, input, options).await
@@ -37,6 +44,10 @@ pub async fn start(
 ///
 /// `idempotency_key` dedupes the signal across the run chain. A connector
 /// key keeps its reserved `conn:` prefix: only the HTTP route refuses one.
+///
+/// A reserved signal name or workflow type gets the `403` of the
+/// signal-with-start route (issue #2972). On Postgres the trigger calls
+/// that route, which refuses both.
 pub async fn signal_with_start(
     handle: &HarvestSqlite,
     workflow_name: &str,
@@ -45,6 +56,12 @@ pub async fn signal_with_start(
     payload: Value,
     idempotency_key: Option<String>,
 ) -> Response {
+    if let Some(refusal) = ReservedSignal::check(&signal_name, AnswerRouteForm::BusinessId) {
+        return refusal.response();
+    }
+    if let Some(refusal) = ReservedWorkflowType::check(workflow_name) {
+        return refusal.response();
+    }
     let request = SignalWithStartParams {
         workflow_name: workflow_name.to_owned(),
         workflow_id,

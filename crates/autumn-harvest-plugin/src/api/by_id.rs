@@ -5,8 +5,9 @@ use super::children::list_workflow_children;
 use super::db_access::acquire_conn;
 use super::errors::map_error;
 use super::lifecycle::{cancel_workflow, pause_workflow, resume_workflow};
+use super::reserved_names::{AnswerRouteForm, RefusalAudit, refuse_reserved_signal};
 use super::signal_query::{
-    QueryWorkflowResponse, query_workflow, query_workflow_post, signal_workflow,
+    QueryWorkflowResponse, query_workflow, query_workflow_post, signal_request_key, signal_workflow,
 };
 use super::stack::get_workflow_stack;
 use super::state::HarvestApiState;
@@ -159,13 +160,14 @@ pub async fn resolve_workflow_by_business_id(
 /// Best-effort: a failed audit write never fails the request. The audit
 /// `target_id` is the unresolved business id (`"{workflow_name}/{workflow_id}"`).
 /// `route_or_command` is the by-id route, so the provenance is accurate.
-async fn audit_by_id_resolution_failure(
+pub(super) async fn audit_by_id_resolution_failure(
     api_state: &HarvestApiState,
     headers: &axum::http::HeaderMap,
     operation: &str,
     route: &str,
     workflow_name: &str,
     workflow_id: &str,
+    idempotency_key: Option<&str>,
 ) {
     let (actor, source, request_id) = audit_context(headers, api_state);
     let target_id = format!("{workflow_name}/{workflow_id}");
@@ -179,7 +181,7 @@ async fn audit_by_id_resolution_failure(
             target_id: Some(target_id.as_str()),
             route_or_command: route,
             request_id: request_id.as_deref(),
-            idempotency_key: None,
+            idempotency_key,
             status: STATUS_FAILED,
             error_summary: Some("business-id resolution failed"),
             shard_id: None,
@@ -317,6 +319,10 @@ pub(super) async fn list_workflow_children_by_id(
     finalize_by_id(out, exec_id)
 }
 
+/// The route template of the by-id signal route.
+const SIGNAL_BY_ID_ROUTE: &str =
+    "POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}";
+
 /// `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` — signal by business
 /// id. The `SignalAck` body is re-wrapped to include the resolved `execution_id`.
 pub(super) async fn signal_workflow_by_id(
@@ -326,6 +332,32 @@ pub(super) async fn signal_workflow_by_id(
     headers: axum::http::HeaderMap,
     Json(payload): Json<Value>,
 ) -> axum::response::Response {
+    // Refuse a reserved name first, before the business id resolves. A forge
+    // against an unknown id then gets `403`, not `404` (issue #2972).
+    let (actor, source, request_id) = audit_context(&headers, &api_state);
+    let target_id = format!("{workflow_name}/{workflow_id}");
+    let key = signal_request_key(&headers, query.idempotency_key.clone());
+    let refusal = RefusalAudit {
+        request_id: request_id.as_deref(),
+        idempotency_key: key.as_ref().ok().and_then(Option::as_deref),
+        ..RefusalAudit::workflow(
+            &actor,
+            OP_WORKFLOW_SIGNAL,
+            Some(&target_id),
+            SIGNAL_BY_ID_ROUTE,
+            &source,
+        )
+    };
+    if let Some(response) = refuse_reserved_signal(
+        &api_state,
+        &signal_name,
+        AnswerRouteForm::BusinessId,
+        &refusal,
+    )
+    .await
+    {
+        return response;
+    }
     let exec_id =
         match resolve_workflow_by_business_id(&api_state, &workflow_name, &workflow_id).await {
             Ok(id) => id,
@@ -334,9 +366,10 @@ pub(super) async fn signal_workflow_by_id(
                     &api_state,
                     &headers,
                     OP_WORKFLOW_SIGNAL,
-                    "POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}",
+                    SIGNAL_BY_ID_ROUTE,
                     &workflow_name,
                     &workflow_id,
+                    key.as_ref().ok().and_then(Option::as_deref),
                 )
                 .await;
                 return error.into_response();
@@ -350,7 +383,18 @@ pub(super) async fn signal_workflow_by_id(
         Json(payload),
     )
     .await;
-    // `signal_workflow` returns an opaque `Response`, so it can emit the field-level
+    rewrap_by_id_signal_ack(result, exec_id).await
+}
+
+/// Re-wrap the response of a signal delivery for a by-id caller.
+///
+/// The by-id signal route and the by-id answer routes share it. Each stamps
+/// the resolved execution id header on the response.
+pub(super) async fn rewrap_by_id_signal_ack(
+    result: axum::response::Response,
+    exec_id: ExecutionId,
+) -> axum::response::Response {
+    // The delivery returns an opaque `Response`, so it can emit the field-level
     // schema-validation 400 body. On the 202 success path re-wrap the `{ok, signal_delivered}` ack
     // body with `execution_id`. Forward any error or validation response verbatim. Either way stamp
     // the resolved execution id header.
@@ -482,6 +526,7 @@ pub(super) async fn cancel_workflow_by_id(
                     "POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel",
                     &workflow_name,
                     &workflow_id,
+                    None,
                 )
                 .await;
                 return error.into_response();
@@ -516,6 +561,7 @@ pub(super) async fn pause_workflow_by_id(
                     "POST /workflows/by-id/{workflow_name}/{workflow_id}/pause",
                     &workflow_name,
                     &workflow_id,
+                    None,
                 )
                 .await;
                 return error.into_response();
@@ -549,6 +595,7 @@ pub(super) async fn resume_workflow_by_id(
                     "POST /workflows/by-id/{workflow_name}/{workflow_id}/resume",
                     &workflow_name,
                     &workflow_id,
+                    None,
                 )
                 .await;
                 return error.into_response();

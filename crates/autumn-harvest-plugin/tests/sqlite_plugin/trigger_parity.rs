@@ -52,6 +52,17 @@ async fn approval_flow(ctx: &WorkflowContext, request: Value) -> Result<String, 
     ))
 }
 
+/// The name of the agent approval wait of `reserved_wait_flow`.
+const RESERVED_WAIT: &str = "tool_approval:0:0:c1";
+
+/// Parks on a wait in a reserved signal namespace, as a gated agent call
+/// does (issue #2972).
+#[workflow(mcp)]
+async fn reserved_wait_flow(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx.wait_for_signal(RESERVED_WAIT).await;
+    Ok(input)
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Bump {
     by: i64,
@@ -106,7 +117,7 @@ fn hook_config(dir: &Path) -> autumn_web::config::AutumnConfig {
 
 fn base() -> HarvestPlugin {
     HarvestPlugin::new()
-        .workflows(workflows![order_flow, approval_flow])
+        .workflows(workflows![order_flow, approval_flow, reserved_wait_flow])
         .updates(updates![bump])
         .api("/harvest")
 }
@@ -582,4 +593,228 @@ async fn an_mcp_task_asks_for_input_and_completes_on_sqlite() {
     )
     .await;
     task_until(&client, &second_id, |task| task["status"] == "cancelled").await;
+}
+
+// ── Reserved signal namespaces (issue #2972) ─────────────────────────────────
+
+/// The failed `workflow.signal` rows of the refusals on `route`, read from
+/// the Harvest file.
+fn refusal_rows(dir: &Path, route: &str) -> usize {
+    autumn_harvest_sqlite::SqliteAuthStore::open(dir.join("app.harvest.db"))
+        .unwrap()
+        .list_audit(&autumn_harvest_sqlite::AuditFilter {
+            operation: Some("workflow.signal".into()),
+            status: Some("failed".into()),
+            limit: 500,
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .filter(|row| {
+            row.route_or_command == route
+                && row.error_summary.as_deref() == Some("reserved_signal_namespace")
+        })
+        .count()
+}
+
+/// Start `reserved_wait_flow` through its tool and wait until it runs.
+async fn start_reserved_wait(client: &TestClient) -> String {
+    let started = client
+        .post(&format!("{TOOLS}/reserved_wait_flow/start"))
+        .json(&json!("r-1"))
+        .send()
+        .await;
+    started.assert_status(201);
+    let exec = started.json::<Value>()["execution_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    eventually(
+        client,
+        &format!("{TOOLS}/reserved_wait_flow/{exec}/status"),
+        |body| body["state"] == "RUNNING",
+    )
+    .await;
+    exec
+}
+
+/// The history of `exec`: its event count and whether a signal landed.
+async fn history_of(client: &TestClient, exec: &str) -> (i64, bool) {
+    let history: Value = client
+        .get(&format!("/harvest/workflows/{exec}/history"))
+        .send()
+        .await
+        .json();
+    let total = history["total_events"].as_i64().expect("total_events");
+    (total, history.to_string().contains("SignalReceived"))
+}
+
+/// The MCP tool `signal_{wf}` and the SQLite signal route refuse each
+/// reserved prefix with `403`, also when percent-encoded. The tool refuses
+/// for an unknown handle too. Nothing lands, and each refusal writes one
+/// failed audit row to the Harvest file.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_signal_tool_and_route_refuse_a_reserved_name_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = mcp_app(dir.path());
+    let exec = start_reserved_wait(&client).await;
+    let unknown = uuid::Uuid::new_v4().to_string();
+
+    let mut tool_refusals = 0;
+    let mut route_refusals = 0;
+    for prefix in autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES {
+        let name = format!("{prefix}0:0:c1");
+        for target in [&exec, &unknown] {
+            let response = client
+                .post(&format!(
+                    "{TOOLS}/reserved_wait_flow/{target}/signal/{name}"
+                ))
+                .json(&json!({ "verdict": "approve" }))
+                .send()
+                .await;
+            response.assert_status(403);
+            let body = response.json::<Value>();
+            assert_eq!(body["error_code"], "reserved_signal_namespace", "{body}");
+            assert_eq!(body["reserved_prefix"], prefix, "{body}");
+            tool_refusals += 1;
+        }
+        let response = client
+            .post(&format!("/harvest/workflows/{exec}/signal/{name}"))
+            .json(&json!({ "verdict": "approve" }))
+            .send()
+            .await;
+        response.assert_status(403);
+        assert_eq!(
+            response.json::<Value>()["error_code"],
+            "reserved_signal_namespace"
+        );
+        route_refusals += 1;
+    }
+    let encoded = "tool_approval%3A0%3A0%3Ac1";
+    client
+        .post(&format!(
+            "{TOOLS}/reserved_wait_flow/{exec}/signal/{encoded}"
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(403);
+    tool_refusals += 1;
+    client
+        .post(&format!("/harvest/workflows/{exec}/signal/{encoded}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(403);
+    route_refusals += 1;
+
+    // SQLite appends a staged signal at the next decision cycle. A probe
+    // sent last lands after each forge, so its arrival settles the read.
+    client
+        .post(&format!("/harvest/workflows/{exec}/signal/settle_probe"))
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(202);
+    let history = eventually(
+        &client,
+        &format!("/harvest/workflows/{exec}/history"),
+        |body| body.to_string().contains("settle_probe"),
+    )
+    .await;
+    assert_eq!(
+        history.to_string().matches("SignalReceived").count(),
+        1,
+        "no forge may land, only the probe: {history}"
+    );
+    assert_eq!(
+        refusal_rows(
+            dir.path(),
+            autumn_harvest_plugin::mcp_tools::SIGNAL_TOOL_ROUTE
+        ),
+        tool_refusals
+    );
+    assert_eq!(
+        refusal_rows(dir.path(), "POST /workflows/{id}/signal/{signal_name}"),
+        route_refusals
+    );
+}
+
+/// MCP Tasks shows a parked approval as text, not as an elicitation.
+/// `tasks/update` refuses an answer to it, and the call stays parked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_task_never_takes_an_answer_to_a_reserved_wait_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = mcp_app(dir.path());
+
+    let created = rpc(
+        &client,
+        "tools/call",
+        json!({
+            "name": "start_reserved_wait_flow",
+            "arguments": { "body": "r-2" },
+            "_meta": declared(),
+        }),
+    )
+    .await;
+    let task_id = created["taskId"].as_str().unwrap().to_owned();
+    let parked = task_until(&client, &task_id, |task| {
+        task["statusMessage"]
+            .as_str()
+            .is_some_and(|message| message.contains(RESERVED_WAIT))
+    })
+    .await;
+    assert_eq!(parked["status"], "working", "{parked}");
+    assert!(parked.get("inputRequests").is_none(), "{parked}");
+    assert!(
+        parked["statusMessage"]
+            .as_str()
+            .is_some_and(|message| message.contains("/agent-answers/approval/")),
+        "{parked}"
+    );
+
+    // The client answers with the key that an elicitation would carry.
+    let (total, _) = history_of(&client, &task_id).await;
+    let key = autumn_harvest_plugin::mcp_tasks::input_request_key(
+        uuid::Uuid::parse_str(&task_id).unwrap(),
+        RESERVED_WAIT,
+        i32::try_from(total - 1).unwrap(),
+    );
+    let answer = json!({ PAYLOAD_FIELD: json!({ "verdict": "approve" }).to_string() });
+    let body = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tasks/update",
+        "params": {
+            "taskId": task_id,
+            "inputResponses": { key: { "action": "accept", "content": answer } },
+            "_meta": declared(),
+        },
+    });
+    let out: Value = client
+        .post(TASKS)
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", "tasks/update")
+        .header("mcp-name", task_id.as_str())
+        .json(&body)
+        .send()
+        .await
+        .json();
+    let error = out.get("error").unwrap_or_else(|| panic!("refused: {out}"));
+    assert_eq!(error["code"], -32602, "{out}");
+    assert_eq!(
+        error["data"]["error_code"], "reserved_signal_namespace",
+        "{out}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, signalled) = history_of(&client, &task_id).await;
+    assert!(!signalled, "the answer must not land");
+    let still = get_task(&client, &task_id).await;
+    assert_eq!(still["status"], "working", "{still}");
+    assert_eq!(
+        refusal_rows(
+            dir.path(),
+            autumn_harvest_plugin::mcp_tasks::TASKS_UPDATE_ROUTE
+        ),
+        1
+    );
 }

@@ -43,6 +43,10 @@ New route families added in **0.5.0** (all in the contract; each has a CLI verb)
 - `GET /agents/{kind}/profile`, `.../versions`, `.../versions/{version}`, `.../diff` and `POST .../activate`, `.../rollback` — agent profile overlays (#2374).
 - `GET` and `PUT /agents/{kind}/profile/policy`, `POST .../policy/reset` and `GET .../policy/changes` — the refine policy of an agent kind (#2394).
 - `GET /dags/{dag_name}/runs/{run_exec_id}` — DAG run graph view (#690).
+- `POST /workflows/{id}/agent-answers/approval/{signal_name}` and
+  `.../authorization/{signal_name}`, plus their by-id forms — the answer of
+  an agent wait. They need the answer grant. See
+  [Agent answers](#agent-answers-issue-2972) (#2972).
 
 ## Authorization: token scopes and the authorizer hook
 
@@ -53,6 +57,8 @@ for the full model.
 - **Token scopes** (issue #942, #1803). A `read` token gets `403` on every
   mutation. A `mutate` token gets `403` on `POST /admin/tokens` and
   `DELETE /admin/tokens/{id}`. Only an `admin` token mints or revokes tokens.
+  A `mutate` token also gets `403` on the four
+  [agent answer routes](#agent-answers-issue-2972) (issue #2972).
 - **Authorizer hook** (issue #1803). An embedder policy that sees the
   principal, route class, tenant key and shard of each request. It can only
   deny. A deny answers `403` with
@@ -349,6 +355,8 @@ All routes are prefixed `P = /workflows/by-id/{workflow_name}/{workflow_id}`:
 | `GET`  | `P/stack` | `GET /workflows/{id}/stack` | read-only |
 | `GET`  | `P/children` | `GET /workflows/{id}/children` | read-only |
 | `POST` | `P/signal/{signal_name}` | `POST /workflows/{id}/signal/{signal_name}` | audited |
+| `POST` | `P/agent-answers/approval/{signal_name}` | `POST /workflows/{id}/agent-answers/approval/{signal_name}` | **answer grant** |
+| `POST` | `P/agent-answers/authorization/{signal_name}` | `POST /workflows/{id}/agent-answers/authorization/{signal_name}` | **answer grant** |
 | `GET`  | `P/query/{query_name}` | `GET /workflows/{id}/query/{query_name}` | read-only |
 | `POST` | `P/query/{query_name}` | `POST /workflows/{id}/query/{query_name}` | read-only |
 | `POST` | `P/cancel` | `POST /workflows/{id}/cancel` | **admin** |
@@ -977,6 +985,39 @@ Delivers a named signal to a running workflow execution. The request body is
 the signal payload itself (free-form JSON) — nothing else is ever smuggled
 into it.
 
+### Reserved signal names (issue #2972)
+
+A name under a reserved prefix answers an agent wait. This route, the by-id
+signal route, signal-with-start and a batch `Signal` action refuse it with
+`403`. The check runs on the decoded name, before any key check, replay
+probe, business id lookup or start. So a percent-encoded name is refused
+too, and a by-id forge against an unknown id gets `403`, not `404`.
+
+The prefixes are `tool_approval:`, `tool_authorization:`,
+`tool_reconcile:`, `tool_undo:`, `undo_authorization:` and `undo_request:`.
+The match is exact: case-sensitive, colon included, no trim. So
+`tool_approvals` and `Tool_Approval:x` are ordinary names.
+
+```
+403 Forbidden
+{
+  "error": "signal names under the reserved prefix 'tool_approval:' answer an agent wait, ...; send the answer to POST /workflows/{id}/agent-answers/approval/{signal_name} with the answer grant",
+  "error_code": "reserved_signal_namespace",
+  "reserved_prefix": "tool_approval:",
+  "answer_kind": "approval",
+  "answer_route": "POST /workflows/{id}/agent-answers/approval/{signal_name}"
+}
+```
+
+`answer_route` names the route in the form of the request, by id or by
+business id. It is `null` for a prefix that no route accepts yet. Each
+refusal writes one failed audit row under the operation of the route, with
+the `error_summary` `reserved_signal_namespace` and the actor. Send the
+answer to the [answer route](#agent-answers-issue-2972) of its kind.
+
+A key that starts with `agent_answer:` gets `400`, as a `conn:` key does.
+The answer routes keep that prefix for their own keys.
+
 ### Idempotent delivery (issues #521 / #753)
 
 Webhook and event sources deliver at-least-once. To make duplicate deliveries
@@ -1049,6 +1090,64 @@ for the full walkthrough and the
 [idempotency chapter](getting-started/06-idempotency.md#idempotent-signal-delivery)
 for the surrounding idempotency story (including `signal-with-start` for the
 first-delivery case).
+
+## Agent answers (issue #2972)
+
+A person answers an agent wait with a signal under a reserved name. The
+generic signal routes refuse such a name, so these routes deliver it. Each
+kind has two routes, and the kind is a literal path segment:
+
+| Kind | Routes | Names it accepts | Body |
+|---|---|---|---|
+| `approval` | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}` | `tool_approval:` | `Approval`: `{"verdict":"approve"}`, `{"verdict":"edit","arguments":{..}}` or `{"verdict":"reject","reason":".."}` |
+| `authorization` | `POST /workflows/{id}/agent-answers/authorization/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}` | `tool_authorization:`, `undo_authorization:` | `AuthorizationAnswer`: `{"outcome":"connected"}` or `{"outcome":"declined","reason":".."}` |
+
+**The grant.** Each route is `Mutating`, is in `audit::ADMIN_SCOPE_ROUTES`
+and takes `require_admin` as a route layer. The answer grant is the `admin`
+scope, or a custom role that names the route of the kind. A `mutate` token
+and the `harvest-operator` role get `403`. An API token has a scope only, so
+a token relay needs an `admin` token.
+[The upgrade note](upgrading/agent-answer-routes.md#3-the-answer-grant)
+shows the roles `agent-approver` and `agent-connect-relay`.
+
+**The checks, in order.**
+
+1. The name must start with a prefix of the kind. Any other name, also a
+   reserved name of the other kind, gets `400` with the error code
+   `answer_kind_mismatch`.
+2. A bad `Idempotency-Key` header gets `400`.
+3. The body must decode as the type of the kind. Otherwise it gets `400`
+   with `undecodable_answer`, and no signal goes in.
+4. The by-id form resolves the business id. An unknown id gets `404`.
+
+Each `400` body is `{error, error_code, answer_kind, accepted_prefixes}`.
+
+**The delivery.** The route delivers the decoded answer, encoded again, so
+an unknown field is dropped and a default is filled in. It uses the
+delivery path of the signal route: retry-chain routing, the payload cap and
+the `202` response above. The by-id form also returns the resolved
+`execution_id` and the `X-Harvest-Execution-Id` header.
+
+**The key.** The `Idempotency-Key` header or the `?idempotency_key=`
+parameter makes the answer exactly-once. The route stores a key `K` as
+`agent_answer:{len}:{signal_name}:K`, where `len` is the byte length of the
+name. Two answers with one key never collide, and no generic route can
+claim the key first.
+
+**The audit row.** Each request writes one `workflow.agent_answer` row with
+the actor, also a refusal and an unknown by-id target. The row's route
+holds the decoded signal name in place of `{signal_name}`. One case writes
+no row: on Postgres, a body that is not JSON fails in the request
+extractor, before the handler runs. On SQLite it gets `400`
+`undecodable_answer` and a row.
+
+```bash
+harvest agents answer <exec-id> approval tool_approval:0:1:write_1 \
+  --payload-json '{"verdict":"approve"}'
+```
+
+`harvest workflow signal` with a reserved name prints the `403` and names
+this command. The SQLite API serves the same four routes.
 
 ## Schedule herd forecast
 

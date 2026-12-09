@@ -257,7 +257,9 @@ async fn save_a_note(pool: DbPool) -> Result<RunState, Box<dyn std::error::Error
 
 To start a run without the module, start the name `agent_loop` with an
 `AgentTask` as input. To decide on a gated call, send a signal to the run,
-with a serialised `Approval` as the payload. Read the signal name from the wait: the
+with a serialised `Approval` as the payload. In app code, `postgres::decide`
+sends it. Over the management API, post it to the `approval` answer route
+(section 5). The generic signal route refuses the name. Read the signal name from the wait: the
 deadline timer of the wait is `__signal_timeout:<seq>:<signal name>`. On
 SQLite, `RunState::WaitingSignal` holds the name. For a run with no
 delegation, `approval::approval_signal(round, position, call_id)` also builds
@@ -490,6 +492,42 @@ run.
 | No decision before the deadline | The call does not run. The model reads that no approval arrived. |
 | A payload that is not an `Approval` | The call does not run. The model reads that the decision was not readable. The run goes on. |
 
+### Send a decision (issue #2972)
+
+The name is under the reserved prefix `tool_approval:`. Only these paths
+send a decision:
+
+| From | How |
+|---|---|
+| App code | `sqlite::decide` or `postgres::decide`. Each sends the signal through the engine, with no route check. |
+| The management API | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, or the by-id form `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}`. The body is the `Approval`, such as `{"verdict":"approve"}`. |
+| The CLI | `harvest agents answer <exec> approval <signal_name> --payload-json '{"verdict":"approve"}'` |
+| Vantage | The "Answer agent wait" form on the workflow detail page, for an admin session |
+
+Each generic signal ingress refuses a reserved name with `403` and the
+error code `reserved_signal_namespace`. That covers the signal route, the
+by-id signal route, signal-with-start, a batch `Signal` action, the Vantage
+signal form, the MCP tool `signal_{wf}` and MCP Tasks, on both backends.
+The refusal names the answer route, and writes one failed audit row.
+
+- The answer route needs the answer grant: the `admin` scope, or a custom
+  role that names the route. A `mutate` token gets `403`. An API token has
+  only a scope, so a relay that uses a token needs an `admin` token. A relay
+  that needs a narrow grant signs in through the role layer, for example
+  with a session. [The upgrade note](upgrading/agent-answer-routes.md)
+  shows a role.
+- The route accepts a `tool_approval:` name only. Any other name gets `400`
+  `answer_kind_mismatch`. A body that does not decode as an `Approval` gets
+  `400` `undecodable_answer`, and no signal goes in.
+- The route delivers the decoded `Approval`. Each request writes one
+  `workflow.agent_answer` audit row with the actor and the signal name.
+- An `Idempotency-Key` makes the answer exactly-once. The route stores it as
+  `agent_answer:{len}:{signal_name}:{key}`, so no generic route can claim
+  the key first.
+
+An MCP Tasks client sees an approval wait as text, never as an elicitation.
+The task reads `working`, and its status message names the answer route.
+
 ### The approval notice
 
 Before the wait, the call sends one notice to the harness delivery:
@@ -555,8 +593,11 @@ a strict replay check can report it.
 
 A signal payload is capped at 256 KiB, so keep edited arguments under that
 size. The policy does not check edited arguments again. Whoever can send a
-signal to the run can therefore run a gated tool with any arguments. Guard
-the signal endpoint as you guard the tool.
+decision to the run can therefore run a gated tool with any arguments. Over
+the management API, that is a caller with the answer grant. Give it only to
+the callers that may run the tool. App code that calls `decide`, and a
+workflow that signals the run, are not checked. Guard them as you guard the
+tool.
 
 ### Act for an end user (issue #2954)
 
@@ -613,7 +654,14 @@ run id, the execution id, the agent id, the session id, the principal, the
 signal, the tool, the request and the timeout. Show
 `notice.wait.request.connect_url` to the end user of
 `notice.wait.principal` only. After the user connects the account, send the
-answer with `sqlite::authorize` or `postgres::authorize`. The notice follows
+answer with `sqlite::authorize` or `postgres::authorize`. Over the
+management API, post it to
+`POST /workflows/{id}/agent-answers/authorization/{signal_name}`, or to its
+by-id form, with a body such as `{"outcome":"connected"}`. The CLI command
+is `harvest agents answer <exec> authorization <signal_name>`. The name is
+under the reserved prefix `tool_authorization:`, so each generic signal
+ingress refuses it with `403`. The rules of
+[Send a decision](#send-a-decision-issue-2972) apply. The notice follows
 the rules of the approval notice: dedupe on `AuthorizationNotice::key`, and
 a failed notice never ends the wait. The default only logs the names.
 
@@ -2049,6 +2097,18 @@ so a list of the agents due to wake reads only those agents.
 | `harvest agents profile approve <run>` | `POST /workflows/{run}/signal/refine_approval:{run}` |
 | `harvest agents profile reject <run> [--reason text]` | the same route, with `reject` |
 | `harvest agents profile edit <run> --file overlay.json` | the same route, with `edit` |
+| `harvest agents answer <exec> <kind> <signal_name> --payload-json <answer>` | `POST /workflows/{id}/agent-answers/{kind}/{signal_name}` |
+| `harvest agents answer --by-id <workflow_name> <workflow_id> <kind> <signal_name> --payload-file <path> [--idempotency-key <key>]` | `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/{kind}/{signal_name}` |
+
+**Answers (issue #2972).** `harvest agents answer` answers a wait under a
+reserved signal name. The kind `approval` takes an `Approval`, such as
+`{"verdict":"approve"}`. The kind `authorization` takes an
+`AuthorizationAnswer`, such as `{"outcome":"connected"}`. The route needs
+the `admin` scope, or a role that names it. The `--idempotency-key` value
+goes to the `?idempotency_key=` parameter. `harvest workflow signal` keeps
+the generic route. For a reserved name it prints the `403` and names
+`harvest agents answer`. On the workflow detail page of Vantage, an admin
+answers a wait with the "Answer agent wait" form.
 
 **Profile overlays (issue #2374).** The `profile` commands use the routes
 of the overlay store. Install the store with

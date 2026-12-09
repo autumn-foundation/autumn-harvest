@@ -10,6 +10,9 @@ use super::admin_status::{
     admin_canary, admin_status, codec_rotation_status, effective_config, preflight, queue_coverage,
     shards_health, version_gate_retirement_check, version_usage, workflow_types_reachability,
 };
+use super::agent_answers::{
+    answer_approval, answer_approval_by_id, answer_authorization, answer_authorization_by_id,
+};
 use super::audit_export::{
     audit_export_decommission_handler, audit_export_reactivate_handler,
     audit_export_redrive_handler, audit_export_status_handler,
@@ -245,6 +248,14 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
             post(signal_workflow_by_id),
         )
         .route(
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}",
+            post(answer_approval_by_id).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
+            post(answer_authorization_by_id).route_layer(require_admin.clone()),
+        )
+        .route(
             "/workflows/by-id/{workflow_name}/{workflow_id}/query/{query_name}",
             get(query_workflow_by_id).post(query_workflow_post_by_id),
         )
@@ -388,6 +399,15 @@ pub fn harvest_api_router(api_state: HarvestApiState) -> Router<()> {
         .route(
             "/workflows/{id}/signal/{signal_name}",
             post(signal_workflow),
+        )
+        // The agent answer routes (issue #2972). Each needs the answer grant.
+        .route(
+            "/workflows/{id}/agent-answers/approval/{signal_name}",
+            post(answer_approval).route_layer(require_admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/agent-answers/authorization/{signal_name}",
+            post(answer_authorization).route_layer(require_admin.clone()),
         )
         .route(
             "/workflows/{id}/query/{query_name}",

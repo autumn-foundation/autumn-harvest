@@ -355,6 +355,17 @@ fn collect_descriptors_by(
             );
             continue;
         }
+        // A reserved type starts only through its own route (issue #2972). A
+        // start tool of it would be a generic start ingress, so no tool of
+        // the type is exposed.
+        if autumn_harvest_agent::is_reserved_workflow_type(info.name) {
+            tracing::warn!(
+                workflow = info.name,
+                "workflow type is reserved for the agent runtime; excluding it from \
+                 mcp_tools() exposure, since no generic ingress may start it"
+            );
+            continue;
+        }
         let is_dag = dag_names.contains(info.name);
         // Unified DAGs have no update handlers.
         let mut wf_updates: Vec<McpUpdateDescriptor> = if is_dag {
@@ -1222,8 +1233,44 @@ pub(crate) async fn resolve_if_chained(
         .map_err(autumn_web::prelude::IntoResponse::into_response)
 }
 
+/// The audit route of a `signal_{wf}` refusal.
+pub const SIGNAL_TOOL_ROUTE: &str = "MCP tool: signal_{wf}";
+
+/// Refuse a reserved signal name on `signal_{wf}` (issue #2972).
+///
+/// The tool checks first, before the ownership check and the chain walk. So
+/// a forge gets `403` for any handle, as on the by-id signal route. The row
+/// takes the operation `workflow.signal`, as the generic signal route does.
+async fn refuse_reserved_signal_tool(
+    api_state: &crate::api::HarvestApiState,
+    handle: &str,
+    signal_name: &str,
+    headers: &axum::http::HeaderMap,
+) -> Option<axum::response::Response> {
+    let (actor, source, request_id) = crate::api::audit_context(headers, api_state);
+    let audit = crate::api::RefusalAudit {
+        request_id: request_id.as_deref(),
+        ..crate::api::RefusalAudit::workflow(
+            &actor,
+            autumn_harvest::audit::OP_WORKFLOW_SIGNAL,
+            Some(handle),
+            SIGNAL_TOOL_ROUTE,
+            &source,
+        )
+    };
+    crate::api::refuse_reserved_signal(
+        api_state,
+        signal_name,
+        crate::api::AnswerRouteForm::Execution,
+        &audit,
+    )
+    .await
+}
+
 /// `signal_{wf}` — ownership check, then delegate to the standalone signal
 /// handler (inherits Idempotency-Key header support).
+///
+/// A reserved signal name gets `403` on both backends, before any read.
 async fn signal_tool(
     api_state: crate::api::HarvestApiState,
     workflow: &'static str,
@@ -1234,6 +1281,11 @@ async fn signal_tool(
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
 
+    if let Some(response) =
+        refuse_reserved_signal_tool(&api_state, &handle, &signal_name, &headers).await
+    {
+        return response;
+    }
     #[cfg(feature = "sqlite")]
     if let Some(sqlite) = api_state.sqlite_handle() {
         return match sqlite {
@@ -1674,6 +1726,23 @@ mod tests {
             descriptors[0].updates,
             [] as [crate::mcp_tools::McpUpdateDescriptor; 0]
         );
+    }
+
+    /// A reserved workflow type gets no MCP tool, on either the tool route or
+    /// the task route (issue #2972). A start tool of it would be a generic
+    /// start ingress.
+    #[test]
+    fn collect_descriptors_excludes_each_reserved_workflow_type() {
+        for reserved in autumn_harvest_agent::RESERVED_WORKFLOW_TYPES {
+            let workflows = [wf(reserved, true), wf("plain_flow", true)];
+            for descriptors in [
+                collect_descriptors(&workflows, &[], &[]),
+                collect_task_descriptors(&workflows, &[], &[]),
+            ] {
+                let names: Vec<&str> = descriptors.iter().map(|d| d.name.as_str()).collect();
+                assert_eq!(names, vec!["plain_flow"], "{reserved} must get no tool");
+            }
+        }
     }
 
     /// Regression test (issue #597, PR #908). A debounced or batched start

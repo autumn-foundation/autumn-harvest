@@ -4,6 +4,7 @@ use super::audit_list::audit_context;
 use super::db_access::{acquire_conn, db_conn_for_execution, db_conn_for_execution_exact};
 use super::errors::map_error;
 use super::parsing::parse_execution_id;
+use super::reserved_names::{RESERVED_WORKFLOW_TYPE, ReservedWorkflowType};
 use super::state::HarvestApiState;
 use super::workflow_bodies::{ResetErrorResponse, ResetWorkflowQuery, ResetWorkflowResponse};
 use autumn_harvest::audit::{
@@ -213,6 +214,9 @@ pub(super) async fn fork_workflow(
             return e.into_response();
         }
     };
+    if let Some(response) = reject_reserved_fork_source(&mut conn, &context, exec_id).await {
+        return response;
+    }
     if request.effects == ForkEffects::Live
         && let Some(response) =
             reject_inadmissible_fork_callbacks(&api_state, &mut conn, &context, exec_id).await
@@ -240,6 +244,42 @@ pub(super) async fn fork_workflow(
             fork_error_response(error)
         }
     }
+}
+
+/// Refuse a fork of a run of a reserved workflow type (issue #2972).
+///
+/// A fork starts a new run of the source type, and the caller can override
+/// its input. Only an engine call starts a reserved type. So the route
+/// refuses it with `403` and one failed `workflow.fork` audit row.
+///
+/// Returns the refusal response, or `None` when the fork can go on. A
+/// missing source is left to the fork, which refuses it with `404`.
+async fn reject_reserved_fork_source(
+    conn: &mut AsyncPgConnection,
+    context: &(String, String, Option<String>),
+    exec_id: ExecutionId,
+) -> Option<axum::response::Response> {
+    use axum::response::IntoResponse as _;
+
+    let exec_id_str = exec_id.to_string();
+    let workflow_name: Option<String> = match harvest_workflow_executions::table
+        .find(exec_id.as_uuid())
+        .select(harvest_workflow_executions::workflow_name)
+        .first(conn)
+        .await
+        .optional()
+    {
+        Ok(workflow_name) => workflow_name,
+        Err(e) => {
+            let error = autumn_harvest::error::database_error(e);
+            let failure = error.to_string();
+            let _ = audit_fork(conn, context, &exec_id_str, Some(&failure)).await;
+            return Some(map_error(error).into_response());
+        }
+    };
+    let refusal = ReservedWorkflowType::check(&workflow_name?)?;
+    let _ = audit_fork(conn, context, &exec_id_str, Some(RESERVED_WORKFLOW_TYPE)).await;
+    Some(refusal.response())
 }
 
 /// Refuse a live fork whose inherited callback targets fail the SSRF policy.
