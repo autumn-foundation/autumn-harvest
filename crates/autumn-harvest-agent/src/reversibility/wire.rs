@@ -64,6 +64,7 @@ impl RevMode {
 /// `serde(default)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RevCall {
     /// The class of the call at decision time: `CallClass.class`.
     pub bound: Reversibility,
@@ -136,6 +137,7 @@ pub enum OutcomeKind {
 /// Phase 2 of issue #2972 first produces it. Each field is required, because
 /// no old payload holds the type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UnknownOutcome {
     /// Why the effect is unknown.
     pub cause: UnknownCause,
@@ -169,6 +171,7 @@ pub enum UnknownCause {
 /// old activity then fails the decode and does not run the turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RevTurn {
     /// The effective mode of the run.
     pub mode: RevMode,
@@ -257,6 +260,7 @@ impl From<Phase> for SeedPhase {
 /// it. A missing seed reads as `Committed`. A seed with no phase reads as
 /// `Breached`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UnitSeed {
     /// The sequence number of the unit.
     #[serde(default)]
@@ -274,6 +278,7 @@ pub struct UnitSeed {
 /// takes a default, so an older reader that drops one keeps the demotion.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[non_exhaustive]
 pub struct Demotion {
     /// The violations of the tool. The count saturates.
     pub violations: u32,

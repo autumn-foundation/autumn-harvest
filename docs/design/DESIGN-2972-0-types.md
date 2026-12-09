@@ -135,6 +135,13 @@ is internally tagged with a catch-all unit variant.
   (#2983).
 - `Waiver` ships both variants, `native` and `mcp`, and its catch-all
   (#2981).
+- `CallClass`, `RevCall`, `RevTurn`, `UnknownOutcome`, `UnitSeed` and
+  `Demotion` are `#[non_exhaustive]`, because a later phase adds fields to
+  them. A field added later then breaks no struct literal outside the
+  crate. `CallClass::new` builds a class, and `Demotion` has a `Default`.
+- `reversibility::native_key` and `reversibility::mcp_key` build the tool
+  key of a waiver and of an `AgentState.demoted` entry. The hub
+  wire-shape section fixes the key text.
 
 #2988 ships the call and outcome types, with `RevMode` because `RevCall`
 holds it, and the fields of `ModelTurn`, `ToolCallRequest` and
@@ -167,7 +174,7 @@ declaration changes by mode or by phase has one row per case.
 | sandbox, network allowed | External | Irreversible | CapabilityDerived | no | no | P |
 | `swarm_post` | Write | Irreversible | Declared | yes | no | P |
 | `swarm_claim` | Write | Residue; `Irreversible` until phase 3 | Declared | no | no | P |
-| `swarm_renew` | Write | Irreversible | Declared | yes | yes | Local |
+| `swarm_renew` | Write | Irreversible | Declared | yes | yes | P; Local once question 30 closes |
 | `swarm_release` | Write | Irreversible | Declared | yes | yes | R |
 | `swarm_submit` | Write | Irreversible | Declared | yes | no | P |
 
@@ -211,7 +218,9 @@ and [units section](DESIGN-2972.md#15-units-and-the-pivot-rule) name come from t
   So its recorded class alone gives P, and the table test pins both.
 
 `reversibility::declared_class` derives the `CallClass` of each row
-(#2990). A list entry needs the sealed `Builtin` marker and the name. Each
+(#2990). It gives the declaration before the clamp. The phase 1 recorder
+clamps `class` and sets `declared` when the clamp changes it. A list entry
+needs the sealed `Builtin` marker and the name. Each
 marker names the concrete type of the tool that built it, and a `Builtin`
 marker also names its entry. So a wrapper that forwards the marker of a
 built-in gains no trust, and neither does a renamed sandbox. `Tool` has
@@ -266,10 +275,31 @@ regeneration and indexes every target.
 |---|---|---|
 | V1 | The product order is a lattice. `<=` is antisymmetric and not total. | 0 |
 | V2 | The gate is monotone in `(scope, class, basis, unwaived, unattended)`. A waiver lowers only its own cell from Ask to Allow. Attended lowers only Ask to Allow in the `Clean` and `Residue` rows. No modifier lowers Deny. | 0 |
-| V3 | A `ReadOnly` scope above `Clean` gates as `Internal`. An unknown tool and an `Unknown` value gate as top. | 0 |
+| V3 | A `ReadOnly` scope above `Clean` gates as `Internal`. An unknown tool and an `Unknown` class gate as top. An unknown basis is not top: the clamp reads it as `Declared`, so a waiver on the clamped cell matches it. | 0 |
 | V4 | `final = max(cell, app layers, speculative, pivot, pending)` is never laxer than any term. | 0 |
-| V5 | With approval as the only boundary, the shared roles of every unit match `C* ((P \| R) R*)?`, which equals `C* P? R*`. An app `retriable()` on an `Irreversible` call is P. A waived `External` call after a pivot still asks. | 0 |
-| V6 | A violation only raises the phase. `Breached` forces Ask on each shared step until a boundary. A demotion and the cumulative violation count cross units, ops and continue-as-new. | 0 |
+| V5 | With approval as the only boundary, after a step of a unit lands as P or R, or breaks its bound, each later shared step of that unit has bound R. A later step that lands as P breaks its bound. So a unit reads as `C* ((P \| R) R*)?`, which equals `C* P? R*`, at its outcome roles until it commits, and at its bound roles after. An app `retriable()` on an `Irreversible` call is P. A waived `External` call that is not trusted R still asks after a pivot. | 0 |
+| V6 | A violation only raises the phase. `Breached` forces Ask on each shared step until a boundary. The cumulative violation count crosses units, ops and continue-as-new. A demotion crosses them too. Phase 1 first stores a demotion, so its demotion test covers that clause. | 0, 1 |
+
+Notes on V3, V5 and V6:
+
+- V3. An unknown basis is less trusted than every known one. The clamp
+  already reads its class as `Irreversible`, and the scope is known. So
+  the gated cell bounds the call, and a waiver on that cell may lower it.
+  An unknown tool and an `Unknown` class have no such bound, so they gate
+  as top.
+- V5. The gate reads the bound role, but the phase moves on the outcome
+  role of the [hub units section](DESIGN-2972.md#15-units-and-the-pivot-rule).
+  An outcome role can sit below the bound. A bound P that lands as C with a
+  token keeps the unit `Open`, so a second bound P runs. So neither the
+  bound roles alone nor the outcome roles alone match `C* P? R*`. The
+  proof composes `outcome_role`, `violated` and `settle`. It passes the
+  outcome role to `violated` as the actual role, and phase 1 does the same.
+- V5. A trusted R `External` call after a pivot runs. No `External`
+  built-in is on the trusted R list. An operator-pinned R entry of phase 4
+  would be such a call, so phase 4 revisits this point.
+- V6. Phase 0 stores no demotion, so a phase 0 proof of the demotion clause
+  would hold by construction. The phase 1 test of a tool that declares
+  `Residue` and returns no token covers it.
 
 ## 8. Acceptance criteria
 

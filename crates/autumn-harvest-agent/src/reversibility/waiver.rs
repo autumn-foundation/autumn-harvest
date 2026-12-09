@@ -70,6 +70,49 @@ pub enum Waiver {
     Unknown,
 }
 
+impl Waiver {
+    /// The tool key of the waiver, or `None` for [`Waiver::Unknown`].
+    ///
+    /// An `AgentState.demoted` entry uses the same key, so a waiver and a
+    /// demotion of one tool name the same entry.
+    #[must_use]
+    pub fn tool_key(&self) -> Option<String> {
+        match self {
+            Self::Native { tool, .. } => Some(native_key(tool)),
+            Self::Mcp {
+                server,
+                tool,
+                entry_digest,
+                ..
+            } => Some(mcp_key(server, tool, entry_digest)),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// The tool key of a native tool: `native:` and the name of the tool.
+///
+/// The prefix keeps it apart from each [`mcp_key`]. The name is the rest of
+/// the key, so no two names share a key.
+#[must_use]
+pub fn native_key(tool: &str) -> String {
+    format!("native:{tool}")
+}
+
+/// The tool key of one entry of an imported tool: `mcp:` and the JSON
+/// array `[server, tool, entry_digest]`.
+///
+/// A server name can hold `:`, so a plain join would let two tools share
+/// a key. The JSON array quotes each part, so each key names one entry. A
+/// new digest gives a new key.
+#[must_use]
+pub fn mcp_key(server: &str, tool: &str, entry_digest: &str) -> String {
+    format!(
+        "mcp:{}",
+        serde_json::Value::from([server, tool, entry_digest].as_slice())
+    )
+}
+
 /// The source of a segment that a [`Waiver`] applies to.
 ///
 /// The known names equal the names of
@@ -103,7 +146,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{Waiver, WaiverSource};
+    use super::{Waiver, WaiverSource, mcp_key, native_key};
     use crate::delivery::ReportSource;
     use crate::reversibility::Reversibility;
     use crate::tool::ToolEffect;
@@ -266,5 +309,30 @@ mod tests {
                 serde_json::from_value(json!(name)).expect("the name decodes");
             assert_ne!(source, WaiverSource::Unknown, "{name}");
         }
+    }
+
+    #[test]
+    fn each_tool_key_names_one_tool() {
+        assert_eq!(native_key("swarm_post"), "native:swarm_post");
+        let digest = "sha256:00ff";
+        assert_eq!(
+            mcp_key("mail", "send", digest),
+            r#"mcp:["mail","send","sha256:00ff"]"#
+        );
+        // A plain join would give both tools the key `a:b:c`.
+        assert_ne!(mcp_key("a:b", "c", digest), mcp_key("a", "b:c", digest));
+        assert_ne!(
+            mcp_key("a", "b", digest),
+            native_key(r#"mcp:["a","b","sha256:00ff"]"#)
+        );
+        assert_ne!(
+            mcp_key("m", "t", "sha256:01"),
+            mcp_key("m", "t", "sha256:02")
+        );
+        let waiver = decode(native()).expect("a native waiver decodes");
+        assert_eq!(waiver.tool_key(), Some(native_key("swarm_post")));
+        let waiver = decode(mcp()).expect("an mcp waiver decodes");
+        assert_eq!(waiver.tool_key(), Some(mcp_key("mail", "send", digest)));
+        assert_eq!(Waiver::Unknown.tool_key(), None);
     }
 }

@@ -25,13 +25,18 @@
 //! 2. [`pivot_gate`] answers the call from the phase of its unit. A person's
 //!    approval of the Ask opens the next unit at [`opened`].
 //! 3. [`outcome_role`] reads the role of the merged outcome, and
-//!    [`violated`] tells whether the call broke its bound.
+//!    [`violated`] tells whether the call broke its bound. The caller
+//!    passes the outcome role as the actual role.
 //! 4. [`settle`] moves the phase on the outcome, then on the violation.
 //!    [`record`] and [`open_unit`] move a [`Ledger`] that carries the
 //!    cumulative violation count across units.
 //!
-//! So the shared roles of every unit match `C* P? R*`, and a violation only
-//! raises the phase.
+//! The gate reads the bound role, but the phase moves on the outcome role.
+//! That role can sit below the bound, so the bound roles of a unit need not
+//! match `C* P? R*`. V5 holds in this form. A step of a unit can land as P
+//! or R, or break its bound. After it, each later shared step of that unit
+//! has bound R. So at most one step of a unit lands as P with no violation.
+//! A violation only raises the phase.
 //!
 //! Each function is `const` and does no I/O. A Verus copy of each function
 //! that reads no [`Basis`] must equal its body, so edit both together.
@@ -197,6 +202,10 @@ pub const fn gated(
 }
 
 /// The gated cell of a recorded call class. `None` is an unknown tool.
+///
+/// An unknown basis is not top. The clamp reads it as `Declared` reads, and
+/// the scope is known. So the gated cell bounds the call, and a waiver on
+/// that cell matches it.
 #[must_use]
 pub const fn gated_class(class: Option<&CallClass>) -> Gated {
     match class {
@@ -518,8 +527,9 @@ pub const fn outcome_role(
 /// - the actual class is below `Irreversible` with no `undo`;
 /// - the call ran without a needed approval: `unapproved`.
 ///
-/// `undo` is true when the call returned a token or its basis is
-/// `HarnessVerified`.
+/// `actual` is the answer of [`outcome_role`]. V5 needs that role, because
+/// a later P then breaks its bound in a committed unit. `undo` is true when
+/// the call returned a token or its basis is `HarnessVerified`.
 /// `formal/verus/src/agent_reversibility.rs` proves the function.
 #[must_use]
 pub const fn violated(
@@ -973,6 +983,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unknown_basis_gates_as_declared() {
+        for scope in ToolEffect::ALL {
+            for class in CLASSES {
+                let unknown = CallClass::new(scope, class, Basis::Unknown);
+                let declared = CallClass::new(scope, class, Basis::Declared);
+                let gated = gated_class(Some(&unknown));
+                assert_eq!(gated, gated_class(Some(&declared)), "{scope} {class}");
+                let known = class != Reversibility::Unknown;
+                assert_eq!(matches!(gated, Gated::Known(_)), known, "{scope} {class}");
+                for unattended in BOOLS {
+                    for denied in BOOLS {
+                        // A live waiver lowers the clamped cell of a known class.
+                        let waived = cell_gate(gated, false, unattended, denied);
+                        let want = if denied {
+                            Gate::Deny
+                        } else if known {
+                            Gate::Allow
+                        } else {
+                            Gate::Ask
+                        };
+                        assert_eq!(waived, want, "{scope} {class}");
+                    }
+                }
+            }
+        }
+    }
+
     const ROLES: [Role; 4] = [Role::Local, Role::C, Role::R, Role::P];
 
     const PHASES: [Phase; 3] = [Phase::Open, Phase::Committed, Phase::Breached];
@@ -1068,18 +1106,85 @@ mod tests {
         rest.all(|r| *r == Role::R)
     }
 
-    /// One step of a unit: the role the gate reads, whether it took effect,
-    /// and whether it broke its bound.
-    #[derive(Debug, Clone, Copy)]
+    /// One step of a unit as the kernel composes it. The gate reads
+    /// `bound`. The phase moves on `role`, the answer of [`outcome_role`],
+    /// and on `violation`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct Step {
-        role: Role,
-        landed: bool,
+        bound: Role,
+        role: Option<Role>,
         violation: bool,
     }
 
+    impl Step {
+        /// A step that lands at its bound role and breaks nothing.
+        const fn honest(bound: Role) -> Self {
+            Self {
+                bound,
+                role: Some(bound),
+                violation: false,
+            }
+        }
+
+        /// True when the step lands as P or R, or breaks its bound. Either
+        /// one moves an `Open` unit past `Open`.
+        fn commits(self) -> bool {
+            self.violation || matches!(self.role, Some(Role::P | Role::R))
+        }
+    }
+
+    /// Every distinct step that [`outcome_role`] and [`violated`] give.
+    ///
+    /// A violation takes the outcome role as the actual role, and a token
+    /// or a verified basis as the undo. A step with no effect breaks its
+    /// bound only when it ran without a needed approval. `flagged` adds
+    /// any other violation that a caller finds.
+    fn composed_steps() -> Vec<Step> {
+        let mut out: Vec<Step> = Vec::new();
+        for bound in ROLES {
+            for landed in LANDINGS {
+                for exec in ROLES {
+                    for token in BOOLS {
+                        for verified in BOOLS {
+                            let role = outcome_role(landed, bound, exec, token, verified);
+                            for (bound_class, class) in
+                                CLASSES.into_iter().flat_map(|b| CLASSES.map(|c| (b, c)))
+                            {
+                                for (unapproved, flagged) in
+                                    [(false, false), (false, true), (true, false), (true, true)]
+                                {
+                                    let broke = role.map_or(unapproved, |actual| {
+                                        let undo = token || verified;
+                                        violated(
+                                            bound,
+                                            actual,
+                                            bound_class,
+                                            class,
+                                            undo,
+                                            unapproved,
+                                        )
+                                    });
+                                    let step = Step {
+                                        bound,
+                                        role,
+                                        violation: broke || flagged,
+                                    };
+                                    if !out.contains(&step) {
+                                        out.push(step);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The units that a run of steps makes, with approval as the only
-    /// boundary. Each unit lists the roles of its steps that took effect.
-    fn units(steps: &[Step]) -> Vec<Vec<Role>> {
+    /// boundary. Each unit lists its steps.
+    fn units(steps: &[Step]) -> Vec<Vec<Step>> {
         let mut ledger = Ledger {
             seq: 0,
             phase: Phase::Open,
@@ -1087,17 +1192,47 @@ mod tests {
         };
         let mut units = vec![Vec::new()];
         for step in steps {
-            if pivot_gate(ledger.phase, step.role) != Gate::Allow {
-                ledger = open_unit(ledger, opened(step.role));
+            if pivot_gate(ledger.phase, step.bound) != Gate::Allow {
+                ledger = open_unit(ledger, opened(step.bound));
                 units.push(Vec::new());
             }
-            if step.landed {
-                units.last_mut().expect("a unit is open").push(step.role);
-            }
-            ledger = record(ledger, step.landed.then_some(step.role), step.violation);
+            units.last_mut().expect("a unit is open").push(*step);
+            ledger = record(ledger, step.role, step.violation);
         }
         assert_eq!(units.len(), ledger.seq as usize + 1);
         units
+    }
+
+    /// V5 over the composed steps of one unit. After a step that lands as P
+    /// or R, or breaks its bound, each later shared step has bound R. Each
+    /// later step that lands as P breaks its bound.
+    fn keeps_the_shape(unit: &[Step]) -> bool {
+        let mut committed = false;
+        for step in unit {
+            if committed && !matches!(step.bound, Role::Local | Role::R) {
+                return false;
+            }
+            if committed && step.role == Some(Role::P) && !step.violation {
+                return false;
+            }
+            committed |= step.commits();
+        }
+        true
+    }
+
+    /// The roles of the steps of a unit that took effect. Each one reads
+    /// at its outcome role until the unit commits, and at its bound role
+    /// after it.
+    fn word(unit: &[Step]) -> Vec<Role> {
+        let mut committed = false;
+        let mut out = Vec::new();
+        for step in unit {
+            if let Some(role) = step.role {
+                out.push(if committed { step.bound } else { role });
+            }
+            committed |= step.commits();
+        }
+        out
     }
 
     /// Every sequence of `len` items drawn from `alphabet`.
@@ -1221,19 +1356,13 @@ mod tests {
 
     #[test]
     fn every_admitted_unit_matches_c_star_p_opt_r_star() {
-        let honest: Vec<Step> = ROLES
-            .iter()
-            .map(|&role| Step {
-                role,
-                landed: true,
-                violation: false,
-            })
-            .collect();
+        let honest = ROLES.map(Step::honest);
         for len in 0..=7 {
             for steps in sequences(&honest, len) {
                 let units = units(&steps);
                 for unit in &units {
-                    assert!(shape(unit), "{steps:?} {units:?}");
+                    let bound: Vec<Role> = unit.iter().map(|s| s.bound).collect();
+                    assert!(shape(&bound), "{steps:?} {units:?}");
                 }
                 // With honest steps, each boundary is needed: the step that
                 // opens a unit does not fit the unit before it.
@@ -1241,36 +1370,75 @@ mod tests {
                 let mut current: Vec<Role> = Vec::new();
                 for step in &steps {
                     let mut grown = current.clone();
-                    grown.push(step.role);
-                    let asks = pivot_gate(ledger_phase, step.role) != Gate::Allow;
+                    grown.push(step.bound);
+                    let asks = pivot_gate(ledger_phase, step.bound) != Gate::Allow;
                     assert_eq!(asks, !shape(&grown), "{steps:?}");
                     if asks {
-                        ledger_phase = opened(step.role);
+                        ledger_phase = opened(step.bound);
                         current.clear();
                     }
-                    current.push(step.role);
-                    ledger_phase = settle(ledger_phase, Some(step.role), false);
+                    current.push(step.bound);
+                    ledger_phase = settle(ledger_phase, step.role, false);
                 }
             }
         }
-        let every: Vec<Step> = ROLES
-            .iter()
-            .flat_map(|&role| {
-                [(false, false), (false, true), (true, false), (true, true)].map(
-                    |(landed, violation)| Step {
-                        role,
-                        landed,
-                        violation,
-                    },
-                )
-            })
-            .collect();
-        for len in 0..=4 {
+        // The phase moves on the outcome role, which can sit below the
+        // bound. So the composed steps keep the shape only as V5 reads it.
+        let every = composed_steps();
+        for len in 0..=3 {
             for steps in sequences(&every, len) {
-                let units = units(&steps);
-                for unit in &units {
-                    assert!(shape(unit), "{steps:?} {units:?}");
+                for unit in units(&steps) {
+                    assert!(keeps_the_shape(&unit), "{steps:?}");
+                    assert!(shape(&word(&unit)), "{steps:?}");
+                    let pivots = unit
+                        .iter()
+                        .filter(|s| s.role == Some(Role::P) && !s.violation)
+                        .count();
+                    assert!(pivots <= 1, "{steps:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_that_lands_below_its_bound_moves_the_phase_on_its_outcome() {
+        // A bound P that lands as C with a token keeps the unit open, so a
+        // second bound P runs. Only one of the two lands as P.
+        let soft = outcome_role(Landed::Effect, Role::P, Role::C, true, false);
+        assert_eq!(soft, Some(Role::C));
+        let broke = violated(
+            Role::P,
+            Role::C,
+            Reversibility::Irreversible,
+            Reversibility::Clean,
+            true,
+            false,
+        );
+        assert!(!broke);
+        let open = settle(Phase::Open, soft, broke);
+        assert_eq!(open, Phase::Open);
+        assert_eq!(pivot_gate(open, Role::P), Gate::Allow);
+        let unit = [
+            Step {
+                bound: Role::P,
+                role: soft,
+                violation: broke,
+            },
+            Step::honest(Role::P),
+        ];
+        assert!(keeps_the_shape(&unit));
+        assert_eq!(word(&unit), [Role::C, Role::P]);
+        // A bound R after a pivot that lands as C with a token is no
+        // violation. The unit stays `Committed`.
+        let late = outcome_role(Landed::Effect, Role::R, Role::C, true, false);
+        assert_eq!(late, Some(Role::C));
+        assert_eq!(settle(Phase::Committed, late, false), Phase::Committed);
+        // A step that lands above its bound breaks it.
+        for bound in ROLES {
+            for actual in ROLES {
+                let above = role_rank(actual) > role_rank(bound);
+                let class = Reversibility::Irreversible;
+                assert_eq!(violated(bound, actual, class, class, false, false), above);
             }
         }
     }
@@ -1396,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn the_count_and_the_demotion_cross_every_boundary() {
+    fn the_count_crosses_every_boundary() {
         #[derive(Debug, Clone, Copy)]
         enum Event {
             Step(Option<Role>, bool),
@@ -1414,14 +1582,12 @@ mod tests {
                     phase: Phase::Open,
                     violations: start,
                 };
-                let mut demotion = 0;
                 let mut strikes = 0_u64;
                 for event in &events {
                     let before = ledger;
                     match *event {
                         Event::Step(role, violation) => {
                             ledger = record(ledger, role, violation);
-                            demotion = strike(demotion, violation);
                             strikes += u64::from(violation);
                             assert_eq!(ledger.seq, before.seq);
                         }
@@ -1435,7 +1601,6 @@ mod tests {
                 }
                 let want = (u64::from(start) + strikes).min(u64::from(u32::MAX));
                 assert_eq!(u64::from(ledger.violations), want, "{events:?}");
-                assert_eq!(u64::from(demotion), strikes, "{events:?}");
             }
         }
     }

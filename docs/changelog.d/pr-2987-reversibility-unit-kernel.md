@@ -27,16 +27,23 @@ does no I/O:
 
 `formal/verus/src/agent_reversibility.rs` proves V5 and V6 of the phase 0
 record. Each copy carries a `// mirror:` marker, and
-`formal/verus/contracts.txt` holds the new contracts.
+`formal/verus/contracts.txt` holds the new contracts. The gate reads the
+bound role, but the phase moves on the outcome role, which can sit below
+the bound. So the V5 model composes `outcome_role`, `violated` and
+`settle`. After a step of a unit lands as P or R, or breaks its bound,
+each later shared step of that unit has bound R. A later step that lands
+as P breaks its bound. The demotion clause of V6 waits for phase 1, which
+first stores a demotion.
 
 No new `Tree` field, no `AgentStop` variant, no `WorkflowEvent` variant,
 no migration, no SQL and no patch id.
 
 Tests: the `kernel.rs` unit test
 `unit_functions_over_their_full_input_space` checks each unit function
-against the hub tables. A fold checks that every role sequence up to
+against the hub tables. A fold checks that every honest role sequence up to
 length 7 makes units that match `C* P? R*`, and that each boundary is
-needed. Other unit tests check that an app `retriable()` call is P, that a
+needed. A second fold checks V5 over every composed step sequence up to
+length 3. Other unit tests check that an app `retriable()` call is P, that a
 waived `External` call after a pivot still asks, that a violation only
 raises the phase, and that the count crosses every boundary.
 `cargo xtask check verus-proofs` and the guard suite

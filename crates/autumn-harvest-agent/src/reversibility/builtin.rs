@@ -124,7 +124,7 @@ fn ground(tool: &dyn Tool, confined: bool) -> Basis {
     }
 }
 
-/// The call class that `tool` declares (issue #2990).
+/// The call class that `tool` declares, before the clamp (issue #2990).
 ///
 /// - The scope is [`Tool::effect`], and the class is
 ///   [`Tool::reversibility`]. The kernel applies the clamp, so the class
@@ -134,8 +134,13 @@ fn ground(tool: &dyn Tool, confined: bool) -> Basis {
 ///   declares both `retriable` and `idempotent`. An app tool records
 ///   `false`.
 /// - `confined` holds only for a tool with a `Confined` value of its own.
-/// - `declared` is `None`, because the class equals the declaration. A
-///   demotion in a later phase sets it.
+/// - `declared` is `None`, because the class equals the declaration.
+///
+/// The result is not yet the bound that [`CallClass::class`] holds. The
+/// recorder of phase 1 applies [`clamp`](super::kernel::clamp) and any
+/// demotion to `class`. When that changes the class, it sets `declared` to
+/// the class here. So the recorded `declared` keeps the declaration, and
+/// `class` holds the bound that the gate reads.
 ///
 /// A workspace tool that is not confined can also reach a remote target.
 /// Its class is the maximum of `Clean` for its files and its declared class

@@ -17,16 +17,22 @@
 //! - V3. A `ReadOnly` scope above `Clean` gates as `Internal`. An unknown
 //!   tool and an `Unknown` class gate as top, and no waiver lowers them.
 //! - V4. The final rule is never laxer than any of its five terms.
-//! - V5. With approval as the only boundary, the admitted steps of every
-//!   unit match `C* P? R*`. An app `retriable()` call is P. A waived
+//! - V5. Approval is the only boundary. After a step of a unit lands as P
+//!   or R, or breaks its bound, each later shared step of that unit has
+//!   bound R. A later step that lands as P breaks its bound. So a unit
+//!   reads as `C* P? R*` at its outcome roles until it commits, and at its
+//!   bound roles after. An app `retriable()` call is P. A waived
 //!   `External` call that is not trusted R still asks after a pivot.
 //! - V6. A violation only raises the phase. `Breached` asks for each
 //!   shared step until a boundary. The cumulative count crosses every
-//!   boundary, and a strike never lowers a count.
+//!   boundary, and a strike never lowers a count. The demotion clause of
+//!   V6 moves to phase 1, which first stores a demotion.
 //!
-//! A unit is a run of `UnitStep` values with no boundary inside it. The
-//! model of a run is a sequence of `UnitEvent` values. Continue-as-new
-//! carries the ledger as it is, so it is no event.
+//! A unit is a run of `UnitStep` values with no boundary inside it. Each
+//! step holds the inputs of `outcome_role` and `violated`, so the model
+//! moves the phase as the kernel composes it. The model of a run is a
+//! sequence of `UnitEvent` values. Continue-as-new carries the ledger as
+//! it is, so it is no event.
 //!
 //! The kernel takes the basis as one bool: true for `HarnessVerified`. The
 //! engine helpers `verified` and `role_of` read a `Basis`, which holds a
@@ -1184,78 +1190,153 @@ pub fn open_unit(ledger: Ledger, phase: Phase) -> (r: Ledger)
     }
 }
 
-/// One step of a unit in the model. The gate reads `role`. `landed` is
-/// true when the step took effect in that role. `violation` is true when
-/// it broke its bound.
+/// One step of a unit in the model, with the inputs of the kernel.
+///
+/// The gate reads `bound`. `executed` is the role of the execution class.
+/// The phase moves on the outcome role that `spec_outcome_role` gives, so
+/// it can sit below `bound`. `flagged` adds any other violation that a
+/// caller finds.
 pub struct UnitStep {
-    pub role: Role,
-    pub landed: bool,
-    pub violation: bool,
+    pub bound: Role,
+    pub landed: Landed,
+    pub executed: Role,
+    pub token: bool,
+    pub verified: bool,
+    pub bound_class: Reversibility,
+    pub class: Reversibility,
+    pub unapproved: bool,
+    pub flagged: bool,
 }
 
 /// The role that a step takes on its outcome, or `None` with no effect.
-pub open spec fn spec_landed_role(step: UnitStep) -> Option<Role> {
-    if step.landed {
-        Some(step.role)
-    } else {
-        None
+pub open spec fn spec_step_role(step: UnitStep) -> Option<Role> {
+    spec_outcome_role(step.landed, step.bound, step.executed, step.token, step.verified)
+}
+
+/// True when a step breaks its bound. The actual role is the outcome
+/// role, and a token or a verified basis is the undo. A step with no
+/// effect breaks its bound only when it ran without a needed approval.
+pub open spec fn spec_step_violation(step: UnitStep) -> bool {
+    step.flagged || match spec_step_role(step) {
+        Some(actual) => spec_violated(
+            step.bound,
+            actual,
+            step.bound_class,
+            step.class,
+            step.token || step.verified,
+            step.unapproved,
+        ),
+        None => step.unapproved,
     }
 }
 
-/// The phase after one step.
+/// True when a step lands as P or R, or breaks its bound.
+pub open spec fn spec_commits(step: UnitStep) -> bool {
+    spec_step_violation(step) || match spec_step_role(step) {
+        Some(r) => spec_pivotal(r),
+        None => false,
+    }
+}
+
+/// The phase after one step: the kernel moves it on the outcome role and
+/// the violation of the step.
 pub open spec fn spec_after(phase: Phase, step: UnitStep) -> Phase {
-    spec_settle(phase, spec_landed_role(step), step.violation)
+    spec_settle(phase, spec_step_role(step), spec_step_violation(step))
 }
 
 /// The pivot rule allows each step in order, from `phase`, with no
-/// boundary between them.
+/// boundary between them. The rule reads the bound role.
 pub open spec fn spec_allows(phase: Phase, steps: Seq<UnitStep>) -> bool
     decreases steps.len(),
 {
     if steps.len() == 0 {
         true
     } else {
-        spec_pivot_gate(phase, steps[0].role) == Gate::Allow && spec_allows(
+        spec_pivot_gate(phase, steps[0].bound) == Gate::Allow && spec_allows(
             spec_after(phase, steps[0]),
             steps.drop_first(),
         )
     }
 }
 
-/// `C* P? R*` over the steps that took effect. After a step that took
-/// effect as P or R, each later shared step is R.
+/// `C* P? R*`: after a step that lands as P or R, or breaks its bound,
+/// each later shared step has bound R. So a unit reads as `C* P? R*` at
+/// the outcome roles until it commits, and at the bound roles after.
 pub open spec fn spec_unit_shape(steps: Seq<UnitStep>) -> bool {
     forall|i: int, j: int|
         #![trigger steps[i], steps[j]]
-        0 <= i < j < steps.len() && steps[i].landed && spec_pivotal(steps[i].role) && spec_shared(
-            steps[j].role,
-        ) ==> steps[j].role == Role::R
+        0 <= i < j < steps.len() && spec_commits(steps[i]) && spec_shared(steps[j].bound)
+            ==> steps[j].bound == Role::R
 }
 
-/// Each shared step is R.
+/// One pivot: after a step that lands as P or R, or breaks its bound, a
+/// later step that lands as P breaks its bound.
+pub open spec fn spec_one_pivot(steps: Seq<UnitStep>) -> bool {
+    forall|i: int, j: int|
+        #![trigger steps[i], steps[j]]
+        0 <= i < j < steps.len() && spec_commits(steps[i]) && spec_step_role(steps[j]) == Some(
+            Role::P,
+        ) ==> spec_step_violation(steps[j])
+}
+
+/// Each shared step has bound R.
 pub open spec fn spec_only_r(steps: Seq<UnitStep>) -> bool {
     forall|j: int|
         #![trigger steps[j]]
-        0 <= j < steps.len() && spec_shared(steps[j].role) ==> steps[j].role == Role::R
+        0 <= j < steps.len() && spec_shared(steps[j].bound) ==> steps[j].bound == Role::R
 }
 
-/// The settle step never returns to `Open` from another phase, and a step
-/// that took effect as P or R leaves `Open`.
-pub proof fn lemma_a_settled_phase_stays_past_open(phase: Phase, step: UnitStep)
+/// Each step that lands as P breaks its bound.
+pub open spec fn spec_p_breaks(steps: Seq<UnitStep>) -> bool {
+    forall|j: int|
+        #![trigger steps[j]]
+        0 <= j < steps.len() && spec_step_role(steps[j]) == Some(Role::P) ==> spec_step_violation(
+            steps[j],
+        )
+}
+
+/// V5. A step that lands above its bound role breaks its bound.
+pub proof fn theorem_a_step_above_its_bound_breaks_it(step: UnitStep, actual: Role)
+    requires
+        spec_step_role(step) == Some(actual),
+        spec_role_rank(actual) > spec_role_rank(step.bound),
     ensures
-        phase != Phase::Open ==> spec_after(phase, step) != Phase::Open,
-        step.landed && spec_pivotal(step.role) ==> spec_after(phase, step) != Phase::Open,
+        spec_step_violation(step),
 {
 }
 
-/// The steps that the pivot rule admits keep the shape. From a phase past
-/// `Open`, each admitted shared step is R.
+/// The settle step never returns to `Open` from another phase, and a step
+/// that commits leaves `Open`.
+pub proof fn lemma_a_settled_phase_stays_past_open(phase: Phase, step: UnitStep)
+    ensures
+        phase != Phase::Open ==> spec_after(phase, step) != Phase::Open,
+        spec_commits(step) ==> spec_after(phase, step) != Phase::Open,
+{
+}
+
+/// Past `Open`, the pivot rule admits only a Local or an R bound. So a
+/// step that it admits there and that lands as P breaks its bound.
+pub proof fn lemma_a_late_p_breaks_its_bound(phase: Phase, step: UnitStep)
+    requires
+        phase != Phase::Open,
+        spec_pivot_gate(phase, step.bound) == Gate::Allow,
+    ensures
+        step.bound == Role::Local || step.bound == Role::R,
+        spec_step_role(step) == Some(Role::P) ==> spec_step_violation(step),
+{
+}
+
+/// The steps that the pivot rule admits keep the shape and the one pivot.
+/// From a phase past `Open`, each admitted shared step has bound R, and
+/// each one that lands as P breaks its bound.
 pub proof fn lemma_allowed_steps_keep_the_shape(phase: Phase, steps: Seq<UnitStep>)
     requires
         spec_allows(phase, steps),
     ensures
         spec_unit_shape(steps),
+        spec_one_pivot(steps),
         phase != Phase::Open ==> spec_only_r(steps),
+        phase != Phase::Open ==> spec_p_breaks(steps),
     decreases steps.len(),
 {
     if steps.len() > 0 {
@@ -1264,10 +1345,24 @@ pub proof fn lemma_allowed_steps_keep_the_shape(phase: Phase, steps: Seq<UnitSte
         let next = spec_after(phase, first);
         lemma_allowed_steps_keep_the_shape(next, rest);
         lemma_a_settled_phase_stays_past_open(phase, first);
+        if phase != Phase::Open {
+            lemma_a_late_p_breaks_its_bound(phase, first);
+        }
         assert forall|i: int, j: int|
             #![trigger steps[i], steps[j]]
-            0 <= i < j < steps.len() && steps[i].landed && spec_pivotal(steps[i].role)
-                && spec_shared(steps[j].role) implies steps[j].role == Role::R by {
+            0 <= i < j < steps.len() && spec_commits(steps[i]) && spec_shared(
+                steps[j].bound,
+            ) implies steps[j].bound == Role::R by {
+            assert(steps[j] == rest[j - 1]);
+            if i > 0 {
+                assert(steps[i] == rest[i - 1]);
+            }
+        }
+        assert forall|i: int, j: int|
+            #![trigger steps[i], steps[j]]
+            0 <= i < j < steps.len() && spec_commits(steps[i]) && spec_step_role(steps[j]) == Some(
+                Role::P,
+            ) implies spec_step_violation(steps[j]) by {
             assert(steps[j] == rest[j - 1]);
             if i > 0 {
                 assert(steps[i] == rest[i - 1]);
@@ -1276,7 +1371,16 @@ pub proof fn lemma_allowed_steps_keep_the_shape(phase: Phase, steps: Seq<UnitSte
         if phase != Phase::Open {
             assert forall|j: int|
                 #![trigger steps[j]]
-                0 <= j < steps.len() && spec_shared(steps[j].role) implies steps[j].role == Role::R by {
+                0 <= j < steps.len() && spec_shared(steps[j].bound) implies steps[j].bound
+                    == Role::R by {
+                if j > 0 {
+                    assert(steps[j] == rest[j - 1]);
+                }
+            }
+            assert forall|j: int|
+                #![trigger steps[j]]
+                0 <= j < steps.len() && spec_step_role(steps[j]) == Some(Role::P) implies
+                spec_step_violation(steps[j]) by {
                 if j > 0 {
                     assert(steps[j] == rest[j - 1]);
                 }
@@ -1285,35 +1389,47 @@ pub proof fn lemma_allowed_steps_keep_the_shape(phase: Phase, steps: Seq<UnitSte
     }
 }
 
-/// V5. A unit that a fresh op opens starts `Open`. Its admitted steps
-/// match `C* P? R*`, whatever their outcomes and violations.
+/// V5. A unit that a fresh op opens starts `Open`. It keeps the shape and
+/// the one pivot, whatever the outcomes and the violations of its steps.
 pub proof fn theorem_a_fresh_unit_matches_the_shape(steps: Seq<UnitStep>)
     requires
         spec_allows(Phase::Open, steps),
     ensures
         spec_unit_shape(steps),
+        spec_one_pivot(steps),
 {
     lemma_allowed_steps_keep_the_shape(Phase::Open, steps);
 }
 
 /// V5. An approval opens a unit with the approved step first. That unit
-/// also matches `C* P? R*`, so approval is the only boundary needed.
+/// also keeps the shape and the one pivot, so approval is the only
+/// boundary needed.
 pub proof fn theorem_an_approved_unit_matches_the_shape(first: UnitStep, rest: Seq<UnitStep>)
     requires
-        spec_allows(spec_after(spec_opened(first.role), first), rest),
+        spec_allows(spec_after(spec_opened(first.bound), first), rest),
     ensures
         spec_unit_shape(seq![first] + rest),
+        spec_one_pivot(seq![first] + rest),
 {
     let steps = seq![first] + rest;
-    let next = spec_after(spec_opened(first.role), first);
+    let next = spec_after(spec_opened(first.bound), first);
     lemma_allowed_steps_keep_the_shape(next, rest);
-    lemma_a_settled_phase_stays_past_open(spec_opened(first.role), first);
+    lemma_a_settled_phase_stays_past_open(spec_opened(first.bound), first);
     assert(steps[0] == first);
     assert forall|i: int, j: int|
         #![trigger steps[i], steps[j]]
-        0 <= i < j < steps.len() && steps[i].landed && spec_pivotal(steps[i].role) && spec_shared(
-            steps[j].role,
-        ) implies steps[j].role == Role::R by {
+        0 <= i < j < steps.len() && spec_commits(steps[i]) && spec_shared(steps[j].bound)
+            implies steps[j].bound == Role::R by {
+        assert(steps[j] == rest[j - 1]);
+        if i > 0 {
+            assert(steps[i] == rest[i - 1]);
+        }
+    }
+    assert forall|i: int, j: int|
+        #![trigger steps[i], steps[j]]
+        0 <= i < j < steps.len() && spec_commits(steps[i]) && spec_step_role(steps[j]) == Some(
+            Role::P,
+        ) implies spec_step_violation(steps[j]) by {
         assert(steps[j] == rest[j - 1]);
         if i > 0 {
             assert(steps[i] == rest[i - 1]);
@@ -1438,7 +1554,7 @@ pub proof fn theorem_breached_asks_until_a_boundary(steps: Seq<UnitStep>)
     requires
         spec_allows(Phase::Breached, steps),
     ensures
-        forall|j: int| #![trigger steps[j]] 0 <= j < steps.len() ==> !spec_shared(steps[j].role),
+        forall|j: int| #![trigger steps[j]] 0 <= j < steps.len() ==> !spec_shared(steps[j].bound),
     decreases steps.len(),
 {
     if steps.len() > 0 {
@@ -1446,7 +1562,7 @@ pub proof fn theorem_breached_asks_until_a_boundary(steps: Seq<UnitStep>)
         assert(spec_after(Phase::Breached, steps[0]) == Phase::Breached);
         theorem_breached_asks_until_a_boundary(rest);
         assert forall|j: int| #![trigger steps[j]] 0 <= j < steps.len() implies !spec_shared(
-            steps[j].role,
+            steps[j].bound,
         ) by {
             if j > 0 {
                 assert(steps[j] == rest[j - 1]);

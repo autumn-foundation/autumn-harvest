@@ -166,6 +166,7 @@ impl Residue {
 /// `(External, Irreversible)`. The bound of the call is `class`. The gate
 /// and the kernel never read `declared`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct CallClass {
     /// Who can see the change.
     pub scope: ToolEffect,
@@ -185,4 +186,23 @@ pub struct CallClass {
     /// `None` means that it equals `class`. Only the counters read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declared: Option<Reversibility>,
+}
+
+impl CallClass {
+    /// A call class with no R eligibility, no confinement and no separate
+    /// declared class.
+    ///
+    /// The type is `#[non_exhaustive]`, so a later field does not break a
+    /// caller. Set a public field after the call to change it.
+    #[must_use]
+    pub const fn new(scope: ToolEffect, class: Reversibility, basis: Basis) -> Self {
+        Self {
+            scope,
+            class,
+            basis,
+            retriable: false,
+            confined: false,
+            declared: None,
+        }
+    }
 }

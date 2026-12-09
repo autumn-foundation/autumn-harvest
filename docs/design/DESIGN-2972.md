@@ -488,8 +488,8 @@ variant.
 | `ToolOutcome` | `undo: Option<Box<UndoToken>>` | workflow | 3 |
 | `AgentTask` | `attended: bool`, `reversibility: Option<RevMode>`, `waivers: Box<[Waiver]>` | workflow | 1 |
 | `AgentProfile` | `reversibility: Option<RevMode>`, `waivers: Vec<Waiver>` | profile read | 1 |
-| `AgentState` | `followup_unit: Option<UnitSeed>`, `demoted: BTreeMap<String, Demotion>`, `violations: u32`, `unresolved` (phase 2), `reversibility: Option<RevCounters>` | durable agent | 1, 2 |
-| `AgentReport` | `reversibility: Option<RevCounters>`, over the whole run tree, fan-out children included; `None` when the effective mode is `Off` | app | 1 |
+| `AgentState` | `followup_unit: Option<UnitSeed>`, `demoted: BTreeMap<String, Demotion>`, `violations: u32`, `unresolved` (phase 2), `reversibility: Option<Box<RevCounters>>` | durable agent | 1, 2 |
+| `AgentReport` | `reversibility: Option<Box<RevCounters>>`, over the whole run tree, fan-out children included; `None` when the effective mode is `Off` | app | 1 |
 
 `AgentState.reversibility` holds the cumulative counters of the current
 incarnation. It never holds the mode.
@@ -567,7 +567,7 @@ The fields on existing types take these attributes:
 #[serde(skip_serializing_if = "Option::is_none")]   pub followup_unit: Option<UnitSeed>,
 #[serde(skip_serializing_if = "BTreeMap::is_empty")] pub demoted: BTreeMap<String, Demotion>,
 #[serde(skip_serializing_if = "is_zero_u32")]       pub violations: u32,
-#[serde(skip_serializing_if = "Option::is_none")]   pub reversibility: Option<RevCounters>,
+#[serde(skip_serializing_if = "Option::is_none")]   pub reversibility: Option<Box<RevCounters>>,
 // kernel, no serde
 pub fn emit(c: Reversibility, vocab: u32) -> Reversibility;
 // wire module
@@ -631,6 +631,12 @@ reads one as bottom, because that blames the tool falsely.
 - A `demoted` key is the tool key of a waiver. A native tool carries its
   `native:` origin. An imported tool is keyed `(server, tool, entry_digest)`.
   So a new digest of an imported tool is a new key.
+- The key text of a native tool is `native:` and the tool name. The key
+  text of an imported tool is `mcp:` and the JSON array
+  `[server, tool, entry_digest]`. A server name can hold `:`, so a plain
+  join would let two tools share a key. `reversibility::native_key` and
+  `reversibility::mcp_key` build each key, and `Waiver::tool_key` uses
+  them. The demotion writer and the waiver matcher use the same functions.
 - A native demotion clears only by an operator action. An older reader that
   drops a later `Demotion` field keeps the demotion.
 - `violations` saturates. It is the V6 cumulative count.
@@ -973,7 +979,10 @@ Unit state in `Tree`, the fan-out bound and the follow-up seed are in the
 | Breached | any shared role | Ask | an approval opens a new unit |
 
 - Every unit then matches `C* P? R*`. An R in `Open` commits the unit,
-  because a step that cannot be compensated cannot be rolled back.
+  because a step that cannot be compensated cannot be rolled back. The
+  gate reads the bound role and the phase moves on the outcome role, so
+  the shape reads each step at its outcome role until the unit commits,
+  and at its bound role after. V5 in the [phase 0 record][p0] states it.
 - The approved call is the first step of unit `seq + 1`. Its phase is
   `Open` for C and `Committed` for P or R. The old registry freezes.
 - The boundary text goes in the `RequireApproval` reason that `gated_call`

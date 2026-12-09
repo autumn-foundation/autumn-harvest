@@ -243,14 +243,9 @@ fn check(tool: &dyn Tool, row: &Row) {
     );
 
     let class = declared_class(tool);
-    let expected = CallClass {
-        scope: row.scope,
-        class: row.class,
-        basis: row.basis.clone(),
-        retriable: row.flags.recorded,
-        confined: row.confined,
-        declared: None,
-    };
+    let mut expected = CallClass::new(row.scope, row.class, row.basis.clone());
+    expected.retriable = row.flags.recorded;
+    expected.confined = row.confined;
     assert_eq!(class, expected, "{name} call class");
     let verified = kernel::verified(&class.basis);
     assert_eq!(
@@ -865,14 +860,7 @@ mod workflow_run {
         let (class, basis, flag, role) = expected(tool, case);
         let label = format!("{tool:?} in {case:?}");
         let recorded = tool.class(case);
-        let want = CallClass {
-            scope: ToolEffect::Internal,
-            class,
-            basis,
-            retriable: false,
-            confined: false,
-            declared: None,
-        };
+        let want = CallClass::new(ToolEffect::Internal, class, basis);
         assert_eq!(recorded, want, "{label} call class");
         assert_eq!(tool.idempotent(), flag, "{label} idempotent");
         assert_eq!(tool.retriable(), flag, "{label} retriable");

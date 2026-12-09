@@ -315,7 +315,7 @@ allows `Enforce` (the [hub mode section](DESIGN-2972.md#21-mode)).
 | same | An app tool declares `retriable()` on an `Irreversible` `External` call, and an operator waives its cell. After a pivot, its call still asks, because it counts as P. | 1 |
 | same | A memory write after a C step commits the unit. The workflow refuses a later suffix undo of the C step with `unit_committed`. | 1 |
 | same | A parent pivot, then a child's `External` write, gives an Ask. | 1 |
-| same | A violation by an `FnTool` that declares `Residue` and returns no token moves the unit to `Committed` and demotes the tool. A second moves it to `Breached`. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. | 1, 3 |
+| same | A violation by an `FnTool` that declares `Residue` and returns no token moves the unit to `Committed` and demotes the tool. A second moves it to `Breached`. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. This case covers the demotion clause of V6 of the [phase 0 record](DESIGN-2972-0-types.md#7-verus-proof-targets). | 1, 3 |
 | same | A turn with no `classes`: `Enforce` denies with "call the tool again", `Shadow` records it as unclassified. | 1 |
 | same | A run with no opt-in replays byte-identically. An in-flight run that crosses the deploy stays `Off`. A run's vocab stays fixed. | 1 |
 | same | A history from before the patch, with an approved call and a durable fan-out, replays under `for_replay_strict`. | 1, 2 |

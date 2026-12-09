@@ -4297,7 +4297,8 @@ as an app tool.
 A row gives the scope, the class, the basis and the role of the tool.
 Trust comes from the sealed marker and a fixed list, never from a name
 alone. So an app tool named `swarm_release` records the basis `Declared`.
-`reversibility::declared_class` derives the `CallClass` of any tool.
+`reversibility::declared_class` derives the `CallClass` that any tool
+declares, before the clamp.
 `reversibility::WORKFLOW_TOOLS` gives the class of each tool that the
 workflow runs itself.
 

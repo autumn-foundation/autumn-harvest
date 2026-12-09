@@ -62,7 +62,7 @@ pub(crate) use lint::log_lint;
 pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
 pub use unit::{Phase, Role};
-pub use waiver::{Waiver, WaiverSource};
+pub use waiver::{Waiver, WaiverSource, mcp_key, native_key};
 pub use wire::{
     Demotion, IrreversibleEffect, OutcomeKind, RevCall, RevMode, RevTurn, SeedPhase, UnitSeed,
     UnknownCause, UnknownOutcome,

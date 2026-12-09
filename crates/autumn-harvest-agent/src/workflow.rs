@@ -4314,7 +4314,9 @@ mod tests {
     }
 
     /// Hub section 5, criterion 1, the task share (issue #2989). A run with
-    /// no opt-in starts each child with the bytes of a pinned input.
+    /// no opt-in starts each child with the bytes of a pinned input. The
+    /// fixture holds the bytes that `trunk-dev` at `ac29833` gives for the
+    /// first parent, before any reversibility field existed.
     #[test]
     fn child_task_input_bytes_unchanged_without_opt_in() {
         const PINNED: &str = include_str!("../tests/fixtures/child_task_input_2989.json");
