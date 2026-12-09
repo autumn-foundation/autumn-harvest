@@ -15,7 +15,9 @@
 //!   build them. [`Tool::confinement`] and [`Tool::builtin`] return them.
 //! - [`Role`] and [`Phase`] stay free of serde. The pure kernel reads them.
 //! - [`kernel`] holds the pure gate: the product order, the clamp, the
-//!   policy table, its modifiers and the final rule. Verus proves it.
+//!   policy table, its modifiers and the final rule. It also holds the unit
+//!   rules: the roles, the phase machine, the outcome step and the
+//!   violation step. Verus proves both.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
