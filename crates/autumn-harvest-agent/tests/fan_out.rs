@@ -440,6 +440,8 @@ fn sim_turn(content: Vec<ContentPart>, stop: StopReason) -> ModelTurn {
         releases: Vec::new(),
         oversized: false,
         interruptible: Vec::new(),
+        classes: Vec::new(),
+        waived: Vec::new(),
     }
 }
 
@@ -466,6 +468,7 @@ fn child_report(input: &Value) -> Value {
         resets: 0,
         answer_rejections: Vec::new(),
         parked_until_ms: None,
+        reversibility: None,
     })
 }
 

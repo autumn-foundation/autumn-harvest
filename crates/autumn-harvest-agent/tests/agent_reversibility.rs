@@ -1,0 +1,1010 @@
+//! The reversibility declarations of the native built-in tools (issue
+//! #2990) and of the workflow-run tools (issue #2991). The startup lint of
+//! issue #2992 checks the declarations of an app tool.
+//!
+//! Section 5.4 of `docs/design/DESIGN-2972-0-types.md` gives one row per
+//! built-in case. The table test checks each row: the scope, the declared
+//! class, the `Basis`, the two declared flags, the recorded retriable flag
+//! and the role. The other cases check the seal. An app tool that copies a
+//! built-in name, or that wraps a built-in, gains no built-in trust. A
+//! workflow-run tool name gains no trust without its task setting.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Arc;
+
+use autumn_harvest::payload_codec::PayloadCodecs;
+use autumn_harvest_agent::memory::{MEMORY_TOOL, MemoryTool};
+use autumn_harvest_agent::model::BoxFuture;
+use autumn_harvest_agent::reversibility::kernel::{self, Gate};
+use autumn_harvest_agent::reversibility::{
+    Basis, Builtin, CallClass, Confined, Entry, HARNESS_VERIFIED, LOCAL_BY_NAME, Reversibility,
+    Role, TRUSTED_RETRIABLE, declared_class, local_by_name,
+};
+use autumn_harvest_agent::skill::load_skill_tool;
+use autumn_harvest_agent::swarm::{
+    BOARD_TOOL, CLAIM_TOOL, Files, InMemorySwarmStore, POST_TOOL, RELEASE_TOOL, RENEW_TOOL,
+    SUBMIT_TOOL, Score, Swarm, SwarmId, SwarmJudge, SwarmTools,
+};
+use autumn_harvest_agent::{
+    AgentError, ErrorKind, FnTool, InMemoryMemoryStore, InMemoryWorkspaceBlobs, LOAD_SKILL_TOOL,
+    MemoryScope, Tool, ToolContext, ToolEffect, WorkspaceStore, declared_retriable,
+};
+use serde_json::{Value, json};
+
+/// One row of record section 5.4.
+struct Row {
+    /// The name of the tool.
+    name: &'static str,
+    /// The scope that the tool records.
+    scope: ToolEffect,
+    /// The class that the tool declares and records.
+    class: Reversibility,
+    /// The class after the clamp of phases 0 to 2.
+    clamped: Reversibility,
+    /// The ground of the class.
+    basis: Basis,
+    /// The flags of the row.
+    flags: Flags,
+    /// Whether the call class records a `Confined` value.
+    confined: bool,
+    /// The role of the recorded class.
+    role: Role,
+}
+
+/// The retriable and idempotent flags of one row.
+#[derive(Clone, Copy)]
+struct Flags {
+    /// What `Tool::idempotent` declares.
+    idempotent: bool,
+    /// What `Tool::retriable` declares.
+    retriable: bool,
+    /// What the harness records as `CallClass::retriable`.
+    recorded: bool,
+}
+
+impl Flags {
+    /// The flags `[idempotent, retriable, recorded]`.
+    const fn of(flags: [bool; 3]) -> Self {
+        Self {
+            idempotent: flags[0],
+            retriable: flags[1],
+            recorded: flags[2],
+        }
+    }
+}
+
+/// A judge that the declaration tests never call.
+#[derive(Debug)]
+struct NoJudge;
+
+impl SwarmJudge for NoJudge {
+    fn score<'a>(
+        &'a self,
+        _swarm: &'a SwarmId,
+        _files: &'a Files,
+    ) -> BoxFuture<'a, Result<Score, AgentError>> {
+        let err = AgentError::new(ErrorKind::Tool, "the declaration tests run no judge");
+        Box::pin(std::future::ready(Err(err)))
+    }
+}
+
+/// The six tools of one swarm member.
+fn swarm_tools() -> Vec<Arc<dyn Tool>> {
+    let workspaces = Arc::new(WorkspaceStore::new(
+        Arc::new(InMemoryWorkspaceBlobs::default()),
+        PayloadCodecs::default(),
+    ));
+    let swarm = Swarm::new(
+        SwarmId::new("decl").unwrap(),
+        Arc::new(InMemorySwarmStore::new()),
+        workspaces,
+        Arc::new(NoJudge),
+    );
+    SwarmTools::new(Arc::new(swarm)).tools()
+}
+
+/// The memory store tool.
+fn memory_tool() -> Arc<dyn Tool> {
+    Arc::new(MemoryTool::new(
+        Arc::new(InMemoryMemoryStore::new()),
+        MemoryScope::new("agent:decl"),
+    ))
+}
+
+/// The tool named `name` in `tools`.
+fn named(tools: &[Arc<dyn Tool>], name: &str) -> Arc<dyn Tool> {
+    tools
+        .iter()
+        .find(|tool| tool.name() == name)
+        .cloned()
+        .unwrap_or_else(|| panic!("no tool named {name}"))
+}
+
+/// The rows of every native built-in that needs no sandbox feature.
+///
+/// The record gives `swarm_renew` the role Local by name. Until hub
+/// question 30 closes, the workflow grants it only from a recorded fact. So
+/// the recorded class alone gives P.
+fn native_rows() -> Vec<(Arc<dyn Tool>, Row)> {
+    use Reversibility::{Clean, Irreversible, Residue};
+    use ToolEffect::{Internal, ReadOnly, Write};
+
+    let verified = || Basis::HarnessVerified;
+    let declared = || Basis::Declared;
+    let table = [
+        (
+            LOAD_SKILL_TOOL,
+            ReadOnly,
+            Clean,
+            Clean,
+            verified(),
+            [true, true, false],
+            Role::Local,
+        ),
+        (
+            BOARD_TOOL,
+            ReadOnly,
+            Clean,
+            Clean,
+            verified(),
+            [true, true, false],
+            Role::Local,
+        ),
+        (
+            MEMORY_TOOL,
+            Internal,
+            Residue,
+            Irreversible,
+            declared(),
+            [true, true, true],
+            Role::R,
+        ),
+        (
+            POST_TOOL,
+            Write,
+            Irreversible,
+            Irreversible,
+            declared(),
+            [true, false, false],
+            Role::P,
+        ),
+        (
+            CLAIM_TOOL,
+            Write,
+            Residue,
+            Irreversible,
+            declared(),
+            [false, false, false],
+            Role::P,
+        ),
+        (
+            RENEW_TOOL,
+            Write,
+            Irreversible,
+            Irreversible,
+            declared(),
+            [false, false, false],
+            Role::P,
+        ),
+        (
+            RELEASE_TOOL,
+            Write,
+            Irreversible,
+            Irreversible,
+            declared(),
+            [true, true, true],
+            Role::R,
+        ),
+        (
+            SUBMIT_TOOL,
+            Write,
+            Irreversible,
+            Irreversible,
+            declared(),
+            [true, false, false],
+            Role::P,
+        ),
+    ];
+    let mut tools = swarm_tools();
+    tools.push(load_skill_tool());
+    tools.push(memory_tool());
+    table
+        .into_iter()
+        .map(|(name, scope, class, clamped, basis, flags, role)| {
+            let row = Row {
+                name,
+                scope,
+                class,
+                clamped,
+                basis,
+                flags: Flags::of(flags),
+                confined: false,
+                role,
+            };
+            (named(&tools, name), row)
+        })
+        .collect()
+}
+
+/// Check that `tool` declares and records `row`.
+fn check(tool: &dyn Tool, row: &Row) {
+    let name = row.name;
+    assert_eq!(tool.name(), name);
+    assert!(tool.builtin().is_some(), "{name} carries the marker");
+    assert_eq!(tool.effect(), row.scope, "{name} scope");
+    assert_eq!(tool.reversibility(), row.class, "{name} declared class");
+    assert_eq!(tool.idempotent(), row.flags.idempotent, "{name} idempotent");
+    assert_eq!(tool.retriable(), row.flags.retriable, "{name} retriable");
+    assert_eq!(
+        declared_retriable(tool),
+        row.flags.retriable,
+        "{name} reads its retriable flag",
+    );
+
+    let class = declared_class(tool);
+    let mut expected = CallClass::new(row.scope, row.class, row.basis.clone());
+    expected.retriable = row.flags.recorded;
+    expected.confined = row.confined;
+    assert_eq!(class, expected, "{name} call class");
+    let verified = kernel::verified(&class.basis);
+    assert_eq!(
+        kernel::clamp(class.class, verified),
+        row.clamped,
+        "{name} clamped class",
+    );
+    assert_eq!(kernel::role_of(Some(&class)), row.role, "{name} role");
+}
+
+#[test]
+fn native_builtin_declarations() {
+    let rows = native_rows();
+    assert_eq!(rows.len(), 8);
+    for (tool, row) in &rows {
+        check(tool.as_ref(), row);
+    }
+
+    // The fixed lists of record section 5.4.
+    assert_eq!(
+        HARNESS_VERIFIED[..2],
+        [Entry::Builtin(LOAD_SKILL_TOOL), Entry::Builtin(BOARD_TOOL)],
+    );
+    assert_eq!(TRUSTED_RETRIABLE, [RELEASE_TOOL, MEMORY_TOOL]);
+    assert_eq!(LOCAL_BY_NAME, [RENEW_TOOL]);
+    for (tool, row) in &rows {
+        let listed = local_by_name(tool.as_ref());
+        assert_eq!(listed, row.name == RENEW_TOOL, "{} local by name", row.name);
+    }
+
+    // The two trusted reads gate as Allow even unwaived and unattended.
+    for name in [LOAD_SKILL_TOOL, BOARD_TOOL] {
+        let (tool, _) = rows.iter().find(|(_, row)| row.name == name).unwrap();
+        let class = declared_class(tool.as_ref());
+        let cell = kernel::gated_class(Some(&class));
+        assert_eq!(kernel::cell_gate(cell, true, true, false), Gate::Allow);
+    }
+}
+
+#[cfg(feature = "sandbox")]
+mod sandbox {
+    use std::sync::Arc;
+
+    use autumn_harvest::sandbox::runtime::BoxFuture;
+    use autumn_harvest::sandbox::{
+        IsolationLevel, NetworkPolicy, SandboxBackend, SandboxError, SandboxJob, SandboxOutcome,
+        SandboxPolicy, SandboxRuntime,
+    };
+    use autumn_harvest_agent::reversibility::{Basis, Reversibility, Role};
+    use autumn_harvest_agent::sandbox::SandboxTool;
+    use autumn_harvest_agent::{Tool, ToolEffect};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{Flags, Row, check};
+
+    /// A backend that the declaration tests never run.
+    struct Fixed(IsolationLevel);
+
+    impl SandboxBackend for Fixed {
+        fn isolation(&self) -> IsolationLevel {
+            self.0
+        }
+
+        fn supports_network(&self) -> bool {
+            true
+        }
+
+        fn execute(
+            &self,
+            _job: SandboxJob,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<SandboxOutcome, SandboxError>> {
+            let err = SandboxError::Unavailable("the declaration tests run no code".into());
+            Box::pin(std::future::ready(Err(err)))
+        }
+    }
+
+    /// A sandbox tool on `isolation` with `network`.
+    pub fn tool(isolation: IsolationLevel, network: NetworkPolicy) -> SandboxTool {
+        let policy = SandboxPolicy {
+            network,
+            min_isolation: IsolationLevel::Process,
+            ..SandboxPolicy::default()
+        };
+        let runtime = SandboxRuntime::new(Arc::new(Fixed(isolation)), policy).unwrap();
+        SandboxTool::new(Arc::new(runtime))
+    }
+
+    /// The three sandbox rows of record section 5.4.
+    pub fn rows() -> Vec<(SandboxTool, Row)> {
+        let row = |scope, class, basis, flag: bool, confined, role| Row {
+            name: "run_code",
+            scope,
+            class,
+            clamped: class,
+            basis,
+            flags: Flags::of([flag, flag, false]),
+            confined,
+            role,
+        };
+        vec![
+            (
+                tool(IsolationLevel::MicroVm, NetworkPolicy::Deny),
+                row(
+                    ToolEffect::Internal,
+                    Reversibility::Clean,
+                    Basis::HarnessVerified,
+                    false,
+                    true,
+                    Role::Local,
+                ),
+            ),
+            (
+                tool(IsolationLevel::Process, NetworkPolicy::Deny),
+                row(
+                    ToolEffect::Write,
+                    Reversibility::Irreversible,
+                    Basis::CapabilityDerived,
+                    false,
+                    false,
+                    Role::P,
+                ),
+            ),
+            (
+                tool(IsolationLevel::MicroVm, NetworkPolicy::Allow),
+                row(
+                    ToolEffect::External,
+                    Reversibility::Irreversible,
+                    Basis::CapabilityDerived,
+                    false,
+                    false,
+                    Role::P,
+                ),
+            ),
+            (
+                tool(IsolationLevel::Process, NetworkPolicy::Allow),
+                row(
+                    ToolEffect::External,
+                    Reversibility::Irreversible,
+                    Basis::CapabilityDerived,
+                    false,
+                    false,
+                    Role::P,
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn sandbox_builtin_declarations() {
+        for (tool, row) in rows() {
+            check(&tool, &row);
+            assert_eq!(tool.confinement().is_some(), row.confined);
+        }
+    }
+
+    #[test]
+    fn the_startup_lint_skips_each_sandbox_builtin() {
+        for (tool, _) in rows() {
+            assert_eq!(
+                autumn_harvest_agent::reversibility::lint_tool(&tool),
+                Vec::new()
+            );
+        }
+        let renamed = tool(IsolationLevel::Process, NetworkPolicy::Deny).with_name("app_code");
+        assert_eq!(
+            autumn_harvest_agent::reversibility::lint_tool(&renamed),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_renamed_sandbox_gains_no_list_entry() {
+        let tool = tool(IsolationLevel::Process, NetworkPolicy::Deny).with_name("swarm_release");
+        let class = super::declared_class(&tool);
+        assert_eq!(class.basis, Basis::CapabilityDerived);
+        assert!(!class.retriable);
+        assert!(!super::local_by_name(&tool));
+    }
+}
+
+/// A tool that wraps another and forwards each method, sealed values too.
+#[derive(Debug)]
+struct Wrapper {
+    inner: Arc<dyn Tool>,
+}
+
+impl Tool for Wrapper {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn description(&self) -> &str {
+        self.inner.description()
+    }
+
+    fn input_schema(&self) -> Value {
+        self.inner.input_schema()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        self.inner.execute(input, ctx)
+    }
+
+    fn effect(&self) -> ToolEffect {
+        self.inner.effect()
+    }
+
+    fn uses_workspace(&self) -> bool {
+        self.inner.uses_workspace()
+    }
+
+    fn reversibility(&self) -> Reversibility {
+        self.inner.reversibility()
+    }
+
+    fn idempotent(&self) -> bool {
+        self.inner.idempotent()
+    }
+
+    fn retriable(&self) -> bool {
+        self.inner.retriable()
+    }
+
+    fn confinement(&self) -> Option<Confined> {
+        self.inner.confinement()
+    }
+
+    fn builtin(&self) -> Option<Builtin> {
+        self.inner.builtin()
+    }
+}
+
+/// An app tool named `name` that declares `class`, `idempotent` and
+/// `retriable`.
+fn app_tool(name: &str, scope: ToolEffect, class: Reversibility) -> Arc<dyn Tool> {
+    FnTool::new(name, "An app tool.", json!({"type": "object"}), |_| async {
+        Ok(Value::Null)
+    })
+    .effect(scope)
+    .reversibility(class)
+    .idempotent()
+    .retriable()
+    .shared()
+}
+
+#[test]
+fn an_app_tool_named_like_a_builtin_gains_no_trust() {
+    for (tool, row) in native_rows() {
+        let copy = app_tool(row.name, row.scope, row.class);
+        assert!(copy.builtin().is_none());
+        let class = declared_class(copy.as_ref());
+        assert_eq!(class.basis, Basis::Declared, "{} copy basis", row.name);
+        assert!(!class.retriable, "{} copy records retriable", row.name);
+        assert!(!class.confined);
+        assert!(!local_by_name(copy.as_ref()), "{} copy local", row.name);
+
+        let wrapped = Wrapper { inner: tool };
+        assert!(
+            wrapped.builtin().is_some(),
+            "the wrapper forwards the marker"
+        );
+        let class = declared_class(&wrapped);
+        assert_eq!(class.basis, Basis::Declared, "{} wrapper basis", row.name);
+        assert!(!class.retriable, "{} wrapper records retriable", row.name);
+        assert!(!local_by_name(&wrapped), "{} wrapper local", row.name);
+    }
+
+    let release = app_tool(RELEASE_TOOL, ToolEffect::Write, Reversibility::Irreversible);
+    assert!(declared_retriable(release.as_ref()));
+    let class = declared_class(release.as_ref());
+    assert!(!class.retriable);
+    assert_eq!(class.basis, Basis::Declared);
+    assert_eq!(kernel::role_of(Some(&class)), Role::P);
+}
+
+#[cfg(feature = "sandbox")]
+#[test]
+fn only_a_microvm_sandbox_with_no_network_is_confined() {
+    use autumn_harvest::sandbox::{IsolationLevel, NetworkPolicy};
+
+    for isolation in [IsolationLevel::Process, IsolationLevel::MicroVm] {
+        for network in [NetworkPolicy::Deny, NetworkPolicy::Allow] {
+            let tool: Arc<dyn Tool> = Arc::new(sandbox::tool(isolation, network));
+            let expected = isolation == IsolationLevel::MicroVm && network == NetworkPolicy::Deny;
+            assert_eq!(tool.confinement().is_some(), expected);
+            assert_eq!(declared_class(tool.as_ref()).confined, expected);
+
+            // A wrapper that forwards the value is not confined.
+            let wrapped = Wrapper { inner: tool };
+            assert_eq!(wrapped.confinement().is_some(), expected);
+            let class = declared_class(&wrapped);
+            assert!(!class.confined);
+            assert_ne!(class.basis, Basis::HarnessVerified);
+        }
+    }
+}
+
+#[test]
+fn an_unconfined_clean_workspace_tool_gets_at_best_declared() {
+    let tool = FnTool::new(
+        "edit",
+        "Edits files.",
+        json!({"type": "object"}),
+        |_| async { Ok(Value::Null) },
+    )
+    .effect(ToolEffect::Internal)
+    .reversibility(Reversibility::Clean)
+    .uses_workspace()
+    .shared();
+    let class = declared_class(tool.as_ref());
+    assert_eq!(class.class, Reversibility::Clean);
+    assert_eq!(class.basis, Basis::Declared);
+    assert!(!class.confined);
+    assert_eq!(
+        kernel::clamp(class.class, kernel::verified(&class.basis)),
+        Reversibility::Irreversible,
+    );
+    assert_eq!(kernel::role_of(Some(&class)), Role::P);
+}
+
+/// The startup lint of issue #2992.
+///
+/// Each case is an app tool and the findings that the lint must list for
+/// it, in order. A forwarded marker does not skip the lint.
+mod startup_lint {
+    use std::sync::{Arc, Mutex};
+
+    use autumn_harvest_agent::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
+    use autumn_harvest_agent::reversibility::{
+        Finding, Reversibility, Severity, ToolLint, lint_tool, startup_lint,
+    };
+    use autumn_harvest_agent::skill::load_skill_tool;
+    use autumn_harvest_agent::swarm::CLAIM_TOOL;
+    use autumn_harvest_agent::{AgentError, AgentHarness, ErrorKind, FnTool, Tool, ToolEffect};
+    use serde_json::{Value, json};
+
+    use super::{Wrapper, memory_tool, named, swarm_tools};
+
+    /// An app tool named `name` with the declarations that `declare` sets.
+    fn tool(name: &str, declare: impl FnOnce(FnTool) -> FnTool) -> Arc<dyn Tool> {
+        let base = FnTool::new(name, "An app tool.", json!({"type": "object"}), |_| async {
+            Ok(Value::Null)
+        })
+        .effect(ToolEffect::Write);
+        declare(base).shared()
+    }
+
+    /// The findings `findings` of the tool `name`.
+    fn listed(name: &str, findings: &[Finding]) -> Vec<ToolLint> {
+        findings
+            .iter()
+            .map(|&finding| ToolLint {
+                tool: name.to_owned(),
+                finding,
+            })
+            .collect()
+    }
+
+    /// Each app case and its findings.
+    fn cases() -> Vec<(Arc<dyn Tool>, Vec<Finding>)> {
+        use Reversibility::{Clean, Irreversible, Residue, Unknown};
+        let clamped = |declared| Finding::Clamped { declared };
+        vec![
+            (tool("plain", |t| t), vec![Finding::Undeclared]),
+            (
+                tool("unknown", |t| t.reversibility(Unknown)),
+                vec![Finding::Undeclared],
+            ),
+            (tool("keyed", FnTool::idempotent), Vec::new()),
+            (
+                tool("final", |t| t.reversibility(Irreversible).idempotent()),
+                Vec::new(),
+            ),
+            (
+                tool("unkeyed", FnTool::retriable),
+                vec![Finding::UnsafeRetriable],
+            ),
+            (
+                tool("safe_retry", |t| t.idempotent().retriable()),
+                Vec::new(),
+            ),
+            (
+                tool("residue", |t| t.reversibility(Residue).idempotent()),
+                vec![clamped(Residue)],
+            ),
+            (
+                tool("clean_retry", |t| t.reversibility(Clean).retriable()),
+                vec![clamped(Clean), Finding::UnsafeRetriable],
+            ),
+        ]
+    }
+
+    #[test]
+    fn startup_lint_lists_undeclared_and_unsafe_retriable_tools() {
+        let mut tools = Vec::new();
+        let mut expected = Vec::new();
+        for (tool, findings) in cases() {
+            let want = listed(tool.name(), &findings);
+            assert_eq!(lint_tool(tool.as_ref()), want, "{}", tool.name());
+            tools.push(tool);
+            expected.extend(want);
+        }
+        assert_eq!(startup_lint(&tools), expected);
+
+        assert_eq!(Finding::Undeclared.severity(), Severity::Warning);
+        assert_eq!(
+            Finding::Clamped {
+                declared: Reversibility::Residue
+            }
+            .severity(),
+            Severity::Warning,
+        );
+        assert_eq!(Finding::UnsafeRetriable.severity(), Severity::Error);
+        assert_eq!(Finding::Undeclared.code(), "undeclared");
+        assert_eq!(
+            Finding::Clamped {
+                declared: Reversibility::Clean
+            }
+            .code(),
+            "clamped",
+        );
+        assert_eq!(Finding::UnsafeRetriable.code(), "unsafe_retriable");
+    }
+
+    #[test]
+    fn the_builtin_set_gives_no_finding() {
+        let mut builtins = swarm_tools();
+        builtins.push(memory_tool());
+        builtins.push(load_skill_tool());
+        assert_eq!(startup_lint(&builtins), Vec::new());
+
+        let claim = Wrapper {
+            inner: named(&builtins, CLAIM_TOOL),
+        };
+        assert!(claim.builtin().is_some(), "the wrapper forwards the marker");
+        assert_eq!(
+            lint_tool(&claim),
+            listed(
+                CLAIM_TOOL,
+                &[Finding::Clamped {
+                    declared: Reversibility::Residue
+                }]
+            ),
+        );
+    }
+
+    /// A model that the lint tests never call.
+    #[derive(Debug)]
+    struct NoModel;
+
+    impl AgentModel for NoModel {
+        fn chat<'a>(
+            &'a self,
+            _request: &'a ChatRequest,
+        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+            let err = AgentError::new(ErrorKind::Config, "the lint tests call no model");
+            Box::pin(std::future::ready(Err(err)))
+        }
+    }
+
+    /// A log sink that keeps every line.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn the_harness_logs_each_finding_and_keeps_each_tool() {
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut tools: Vec<Arc<dyn Tool>> = cases().into_iter().map(|(tool, _)| tool).collect();
+        let names: Vec<String> = tools.iter().map(|tool| tool.name().to_owned()).collect();
+        tools.push(memory_tool());
+        let harness = AgentHarness::new(Arc::new(NoModel)).tools(tools);
+        for name in &names {
+            assert!(harness.has_tool(name), "the harness keeps {name}");
+        }
+
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let line = |tool: &str, code: &str| {
+            lines
+                .iter()
+                .find(|line| line.contains(&format!("tool=\"{tool}\"")) && line.contains(code))
+                .copied()
+                .unwrap_or_else(|| panic!("no {code} line for {tool}: {text}"))
+        };
+        assert!(line("plain", "undeclared").contains("WARN"));
+        assert!(line("residue", "clamped").contains("WARN"));
+        assert!(line("unkeyed", "unsafe_retriable").contains("ERROR"));
+        assert!(line("clean_retry", "unsafe_retriable").contains("ERROR"));
+        assert!(!text.contains("tool=\"keyed\""), "{text}");
+        assert!(!text.contains("tool=\"memory\""), "{text}");
+    }
+}
+
+/// The workflow-run rows of record section 5.4 (issue #2991).
+///
+/// The table holds the record rows as data. Each case names the tool, the
+/// mode, whether the outbound mandate is read-only and the draw effects.
+mod workflow_run {
+    use std::collections::BTreeSet;
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    use autumn_harvest_agent::context_reset::ContextReset;
+    use autumn_harvest_agent::followup::Followups;
+    use autumn_harvest_agent::mesh::Mandate;
+    use autumn_harvest_agent::reversibility::kernel;
+    use autumn_harvest_agent::reversibility::{
+        Basis, CallClass, Case, Entry, HARNESS_VERIFIED, RevMode, Reversibility, Role, TaskSetting,
+        WORKFLOW_TOOLS, WorkflowRun, declared_class, workflow_run,
+    };
+    use autumn_harvest_agent::sampling::ScorerRef;
+    use autumn_harvest_agent::{AgentTask, SWEEP_TOOL, SweepTool, ToolEffect};
+
+    use super::{app_tool, memory_tool};
+
+    /// Every mode, the catch-all included.
+    const MODES: [RevMode; 4] = [
+        RevMode::Off,
+        RevMode::Shadow,
+        RevMode::Enforce,
+        RevMode::Unknown,
+    ];
+
+    /// Every draw-effect set that the cases try. `None` means that the
+    /// caller does not know the draw effects.
+    fn draw_effects() -> Vec<Option<BTreeSet<ToolEffect>>> {
+        use ToolEffect::{External, Internal, ReadOnly, Write};
+        let sets: [&[ToolEffect]; 7] = [
+            &[],
+            &[ReadOnly],
+            &[ReadOnly, Internal],
+            &[Internal],
+            &[ReadOnly, Write],
+            &[External],
+            &[ReadOnly, Internal, Write, External],
+        ];
+        let mut all: Vec<_> = sets
+            .iter()
+            .map(|set| Some(set.iter().copied().collect()))
+            .collect();
+        all.push(None);
+        all
+    }
+
+    /// The expected row of `tool` in `case`, written from the record table.
+    ///
+    /// It returns the class, the basis, the two declared flags and the role.
+    fn expected(tool: WorkflowRun, case: Case<'_>) -> (Reversibility, Basis, bool, Role) {
+        use Reversibility::{Clean, Irreversible};
+        let local = |class| (class, Basis::HarnessVerified, Role::Local);
+        let pivot = (Irreversible, Basis::Declared, Role::P);
+        let read_only_draws = case
+            .draw_effects
+            .is_some_and(|set| set.iter().all(|effect| *effect == ToolEffect::ReadOnly));
+        let ((class, basis, role), flag) = match tool {
+            WorkflowRun::Followup => (local(Clean), true),
+            WorkflowRun::SaveProgress | WorkflowRun::StateMemory | WorkflowRun::InlineDelegate => {
+                (local(Clean), false)
+            }
+            WorkflowRun::DurableDelegate => {
+                let row = if case.mode == RevMode::Enforce && case.read_only_mandate {
+                    local(Irreversible)
+                } else {
+                    pivot
+                };
+                (row, false)
+            }
+            WorkflowRun::Sweep => {
+                let row = match case.mode {
+                    RevMode::Enforce => local(Clean),
+                    RevMode::Shadow if read_only_draws => local(Clean),
+                    _ => pivot,
+                };
+                (row, false)
+            }
+        };
+        (class, basis, flag, role)
+    }
+
+    /// Check that `tool` records the row of the record table in `case`.
+    fn check_case(tool: WorkflowRun, case: Case<'_>) {
+        let (class, basis, flag, role) = expected(tool, case);
+        let label = format!("{tool:?} in {case:?}");
+        let recorded = tool.class(case);
+        let want = CallClass::new(ToolEffect::Internal, class, basis);
+        assert_eq!(recorded, want, "{label} call class");
+        assert_eq!(tool.idempotent(), flag, "{label} idempotent");
+        assert_eq!(tool.retriable(), flag, "{label} retriable");
+        assert_eq!(tool.role(case), role, "{label} role");
+        assert_eq!(kernel::role_of(Some(&recorded)), role, "{label} kernel");
+        let verified = kernel::verified(&recorded.basis);
+        assert_eq!(
+            kernel::clamp(recorded.class, verified),
+            class,
+            "{label} keeps its class through the clamp",
+        );
+    }
+
+    /// Check the named rows of the record, spelled out one by one.
+    fn check_named_rows() {
+        use RevMode::{Enforce, Off, Shadow, Unknown};
+        use WorkflowRun::{DurableDelegate, Sweep};
+
+        let read_only = BTreeSet::from([ToolEffect::ReadOnly]);
+        let internal = BTreeSet::from([ToolEffect::ReadOnly, ToolEffect::Internal]);
+        let case = |mode, read_only_mandate, draw_effects| Case {
+            mode,
+            read_only_mandate,
+            draw_effects,
+        };
+        let rows = [
+            (DurableDelegate, case(Enforce, true, None), Role::Local),
+            (DurableDelegate, case(Enforce, false, None), Role::P),
+            (DurableDelegate, case(Shadow, true, None), Role::P),
+            (Sweep, case(Enforce, false, Some(&internal)), Role::Local),
+            (Sweep, case(Shadow, false, Some(&read_only)), Role::Local),
+            (Sweep, case(Shadow, false, Some(&internal)), Role::P),
+            (Sweep, case(Shadow, false, None), Role::P),
+            (Sweep, case(Off, false, Some(&read_only)), Role::P),
+            (Sweep, case(Unknown, false, Some(&read_only)), Role::P),
+        ];
+        for (tool, case, role) in rows {
+            assert_eq!(tool.role(case), role, "{tool:?} in {case:?}");
+        }
+    }
+
+    #[test]
+    fn workflow_builtin_declarations() {
+        // The static table keys each tool by its name and its task setting.
+        assert_eq!(
+            WORKFLOW_TOOLS,
+            [
+                ("schedule_followup", TaskSetting::Followups),
+                ("save_progress", TaskSetting::ContextReset),
+                (SWEEP_TOOL, TaskSetting::Sweep),
+                ("memory", TaskSetting::MemoryInState),
+                ("delegate", TaskSetting::Mandate),
+            ],
+        );
+        assert_eq!(WorkflowRun::ALL.len(), 6);
+
+        // Each row of the record, for each mode, mandate and draw effect.
+        let mut cases = 0_u32;
+        for tool in WorkflowRun::ALL {
+            for mode in MODES {
+                for read_only_mandate in [false, true] {
+                    for effects in draw_effects() {
+                        let case = Case {
+                            mode,
+                            read_only_mandate,
+                            draw_effects: effects.as_ref(),
+                        };
+                        check_case(tool, case);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 6 * 4 * 2 * 8);
+        check_named_rows();
+
+        // The HarnessVerified rows sit on the fixed list after the two
+        // native reads.
+        let listed: Vec<Entry> = WorkflowRun::ALL.into_iter().map(Entry::Workflow).collect();
+        assert_eq!(HARNESS_VERIFIED[2..], listed[..]);
+
+        // The workflow intercepts each name only with its setting.
+        for (name, setting) in WORKFLOW_TOOLS {
+            let task = with(&[setting]);
+            assert!(setting.holds(&task));
+            for durable in [false, true] {
+                let tool = workflow_run(&task, name, durable).unwrap();
+                assert_eq!(tool.name(), name);
+                assert_eq!(tool.setting(), setting);
+                let want_durable = durable && setting == TaskSetting::Mandate;
+                assert_eq!(tool == WorkflowRun::DurableDelegate, want_durable);
+            }
+        }
+    }
+
+    /// A task that holds each setting in `settings`, and no other.
+    fn with(settings: &[TaskSetting]) -> AgentTask {
+        let mut task = AgentTask::new("x");
+        for setting in settings {
+            match setting {
+                TaskSetting::Followups => {
+                    task.followups = Some(Followups::new(Duration::from_secs(3600)));
+                }
+                TaskSetting::ContextReset => task.context_reset = Some(ContextReset::new(2, 80)),
+                TaskSetting::MemoryInState => task.memory_in_state = true,
+                TaskSetting::Mandate => task.mandate = Some(Mandate::new("caller")),
+                TaskSetting::Sweep => {
+                    let scorer = ScorerRef::deterministic("table").unwrap();
+                    let ceiling = NonZeroU32::new(1000).unwrap();
+                    task.sweep = Some(Box::new(SweepTool::new("item", ceiling, scorer)));
+                }
+            }
+        }
+        task
+    }
+
+    #[test]
+    fn a_workflow_tool_name_without_its_setting_is_not_harness_verified() {
+        let settings: Vec<TaskSetting> = WORKFLOW_TOOLS.iter().map(|(_, s)| *s).collect();
+        for (name, setting) in WORKFLOW_TOOLS {
+            // Every setting but its own, and none at all.
+            let others: Vec<TaskSetting> =
+                settings.iter().copied().filter(|s| *s != setting).collect();
+            for task in [with(&others), AgentTask::new("x")] {
+                assert!(!setting.holds(&task));
+                for durable in [false, true] {
+                    assert_eq!(workflow_run(&task, name, durable), None, "{name}");
+                }
+            }
+
+            // The call then reaches the harness as an app tool of that name.
+            // Its declared class gets no trusted basis and no Local role.
+            let copy = app_tool(name, ToolEffect::Internal, Reversibility::Clean);
+            let class = declared_class(copy.as_ref());
+            assert_eq!(class.basis, Basis::Declared, "{name} copy basis");
+            assert!(!class.retriable && !class.confined);
+            assert_eq!(kernel::role_of(Some(&class)), Role::P, "{name} copy role");
+        }
+
+        // State memory shares the name `memory` with the store tool. Its
+        // entry on the list gives the store tool no trust.
+        let store = memory_tool();
+        let class = declared_class(store.as_ref());
+        assert_eq!(class.basis, Basis::Declared);
+        assert_eq!(kernel::role_of(Some(&class)), Role::R);
+    }
+}

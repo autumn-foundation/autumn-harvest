@@ -569,7 +569,7 @@ byte-identical histories for a run with no opt-in.
 
 The [phase 0 record][p0-tests] holds the rest of the two kernel unit test
 rows. They test each kernel function over its full input space, and the
-`ClassWire` and `OutcomeKind` catch-alls. The [phase 1 record][p1-tests] holds the
+`Reversibility` and `OutcomeKind` catch-alls. The [phase 1 record][p1-tests] holds the
 violation row marked `1, 3`: an `FnTool` that declares `Residue` and returns
 no token.
 

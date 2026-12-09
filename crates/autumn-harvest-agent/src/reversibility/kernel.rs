@@ -1,0 +1,1632 @@
+//! The pure kernel of the reversibility axis: the gate (issue #2986) and the
+//! unit rules (issue #2987).
+//!
+//! Section 1.4 of `docs/design/DESIGN-2972.md` holds the policy table and
+//! its modifiers. Section 1.5 holds the roles, the phase machine and the
+//! violations. Section 7 of `docs/design/DESIGN-2972-0-types.md` states V1
+//! to V6. `formal/verus/src/agent_reversibility.rs` proves them for every
+//! input. No runtime path calls the kernel yet. Issue #2999 wires the gate
+//! into `decide_calls`.
+//!
+//! The kernel reads a call in three steps:
+//!
+//! 1. [`gated`] reads the gated cell. It clamps the class, folds a
+//!    `ReadOnly` scope above `Clean` to `Internal`, and reads an unknown
+//!    tool or an `Unknown` class as [`Gated::Top`].
+//! 2. [`cell_gate`] reads the [`table`] at that cell and applies the
+//!    modifiers. A waiver and `attended` only lower Ask to Allow. An
+//!    operator Deny is absolute.
+//! 3. [`final_gate`] takes the strictest of the cell and the other terms.
+//!
+//! The unit rules give the pivot term of the final rule:
+//!
+//! 1. [`role`] reads the role of a call from its class. [`role_of`] reads a
+//!    recorded `CallClass`, and an unknown tool is P.
+//! 2. [`pivot_gate`] answers the call from the phase of its unit. A person's
+//!    approval of the Ask opens the next unit at [`opened`].
+//! 3. [`outcome_role`] reads the role of the merged outcome, and
+//!    [`violated`] tells whether the call broke its bound. The caller
+//!    passes the outcome role as the actual role.
+//! 4. [`settle`] moves the phase on the outcome, then on the violation.
+//!    [`record`] and [`open_unit`] move a [`Ledger`] that carries the
+//!    cumulative violation count across units.
+//!
+//! The gate reads the bound role, but the phase moves on the outcome role.
+//! That role can sit below the bound, so the bound roles of a unit need not
+//! match `C* P? R*`. V5 holds in this form. A step of a unit can land as P
+//! or R, or break its bound. After it, each later shared step of that unit
+//! has bound R. So at most one step of a unit lands as P with no violation.
+//! A violation only raises the phase.
+//!
+//! Each function is `const` and does no I/O. A Verus copy of each function
+//! that reads no [`Basis`] must equal its body, so edit both together.
+
+use crate::tool::ToolEffect;
+
+use super::{Basis, CallClass, Phase, Reversibility, Role};
+
+/// The answer of a gate for one call, and the value of a table cell.
+///
+/// The order is `Allow < Ask < Deny`. [`Gate::rank`] gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Gate {
+    /// Run the call.
+    Allow,
+    /// Wait for a person to decide.
+    Ask,
+    /// Do not run the call.
+    Deny,
+}
+
+impl Gate {
+    /// Every answer, from the most lax to the most strict.
+    pub const ALL: [Self; 3] = [Self::Allow, Self::Ask, Self::Deny];
+
+    /// The place of the answer in the order. A higher rank is stricter.
+    /// `formal/verus/src/agent_reversibility.rs` proves the function.
+    #[must_use]
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Allow => 0,
+            Self::Ask => 1,
+            Self::Deny => 2,
+        }
+    }
+}
+
+/// One cell of the policy table: a point of the product order.
+///
+/// The order is the product of the scope ladder and the class chain.
+/// [`leq`] gives it, and [`join`] gives the least upper bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cell {
+    /// Who can see the change.
+    pub scope: ToolEffect,
+    /// Whether the harness can take the change back.
+    pub class: Reversibility,
+}
+
+/// The cell that gates a call, after the clamp and the `ReadOnly` fold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Gated {
+    /// A registered tool with a known class gates at this cell.
+    Known(Cell),
+    /// An unknown tool or an `Unknown` class. It gates as the top cell
+    /// `(External, Irreversible)`, and no waiver matches it.
+    Top,
+}
+
+/// The place of a scope in the ladder `ReadOnly < Internal < Write <
+/// External`. A higher rank is a wider scope.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn scope_rank(scope: ToolEffect) -> u8 {
+    match scope {
+        ToolEffect::ReadOnly => 0,
+        ToolEffect::Internal => 1,
+        ToolEffect::Write => 2,
+        ToolEffect::External => 3,
+    }
+}
+
+/// True when cell `a` is at or below cell `b` in the product order.
+///
+/// Each axis must be at or below its peer. So the order is not total:
+/// `(ReadOnly, Irreversible)` and `(External, Clean)` do not compare.
+/// `formal/verus/src/agent_reversibility.rs` proves that it is a lattice.
+#[must_use]
+pub const fn leq(a: Cell, b: Cell) -> bool {
+    scope_rank(a.scope) <= scope_rank(b.scope) && a.class.rank() <= b.class.rank()
+}
+
+/// The least upper bound of two cells: the wider scope and the more severe
+/// class. `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn join(a: Cell, b: Cell) -> Cell {
+    let scope = if scope_rank(a.scope) >= scope_rank(b.scope) {
+        a.scope
+    } else {
+        b.scope
+    };
+    let class = if a.class.rank() >= b.class.rank() {
+        a.class
+    } else {
+        b.class
+    };
+    Cell { scope, class }
+}
+
+/// True when the basis is `HarnessVerified`.
+///
+/// Only this basis escapes the clamp of [`clamp`]. Every other basis, an
+/// unknown basis included, is less trusted.
+#[must_use]
+pub const fn verified(basis: &Basis) -> bool {
+    match basis {
+        Basis::HarnessVerified => true,
+        Basis::CapabilityDerived | Basis::Probed { .. } | Basis::Declared | Basis::Unknown => false,
+    }
+}
+
+/// The class that the gate reads until phase 3.
+///
+/// A class on a basis other than `HarnessVerified` reads as
+/// `Irreversible`, because no token or compensation exists before phase 3.
+/// The clamp never lowers a class, so an `Unknown` class stays `Unknown`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn clamp(class: Reversibility, verified: bool) -> Reversibility {
+    if verified {
+        class
+    } else {
+        match class {
+            Reversibility::Unknown => Reversibility::Unknown,
+            Reversibility::Clean | Reversibility::Residue | Reversibility::Irreversible => {
+                Reversibility::Irreversible
+            }
+        }
+    }
+}
+
+/// The gated cell of a call.
+///
+/// An unregistered tool and an `Unknown` class read as [`Gated::Top`]. The
+/// class goes through [`clamp`]. A `ReadOnly` scope with a class above
+/// `Clean` is a contradiction, so it reads as `Internal`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn gated(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    registered: bool,
+) -> Gated {
+    if registered {
+        let class = clamp(class, verified);
+        match class {
+            Reversibility::Unknown => Gated::Top,
+            Reversibility::Clean => Gated::Known(Cell { scope, class }),
+            Reversibility::Residue | Reversibility::Irreversible => match scope {
+                ToolEffect::ReadOnly => Gated::Known(Cell {
+                    scope: ToolEffect::Internal,
+                    class,
+                }),
+                ToolEffect::Internal | ToolEffect::Write | ToolEffect::External => {
+                    Gated::Known(Cell { scope, class })
+                }
+            },
+        }
+    } else {
+        Gated::Top
+    }
+}
+
+/// The gated cell of a recorded call class. `None` is an unknown tool.
+///
+/// An unknown basis is not top. The clamp reads it as `Declared` reads, and
+/// the scope is known. So the gated cell bounds the call, and a waiver on
+/// that cell matches it.
+#[must_use]
+pub const fn gated_class(class: Option<&CallClass>) -> Gated {
+    match class {
+        Some(call) => gated(call.scope, call.class, verified(&call.basis), true),
+        None => Gated::Top,
+    }
+}
+
+/// The policy table of section 1.4 of `docs/design/DESIGN-2972.md`.
+///
+/// The two n/a cells of the `ReadOnly` column read as the `Internal`
+/// column. An `Unknown` class reads as the `Irreversible` row. So the
+/// table is total and monotone.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn table(cell: Cell) -> Gate {
+    match cell.class {
+        Reversibility::Clean => match cell.scope {
+            ToolEffect::ReadOnly | ToolEffect::Internal | ToolEffect::Write => Gate::Allow,
+            ToolEffect::External => Gate::Ask,
+        },
+        Reversibility::Residue => match cell.scope {
+            ToolEffect::ReadOnly | ToolEffect::Internal => Gate::Allow,
+            ToolEffect::Write | ToolEffect::External => Gate::Ask,
+        },
+        Reversibility::Irreversible | Reversibility::Unknown => Gate::Ask,
+    }
+}
+
+/// The gate of a gated cell after the modifiers: term 1 of the final rule.
+///
+/// - `denied` is an operator Deny on the cell. It is absolute.
+/// - `unwaived` is false when a live waiver matches the gated cell. The
+///   waiver lowers Ask to Allow. No waiver matches [`Gated::Top`].
+/// - `unattended` is false when a person attends the task. That lowers Ask
+///   to Allow in the `Clean` and `Residue` rows only.
+///
+/// No modifier lowers Deny.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn cell_gate(gated: Gated, unwaived: bool, unattended: bool, denied: bool) -> Gate {
+    if denied {
+        Gate::Deny
+    } else {
+        match gated {
+            Gated::Top => Gate::Ask,
+            Gated::Known(cell) => match table(cell) {
+                Gate::Allow => Gate::Allow,
+                Gate::Deny => Gate::Deny,
+                Gate::Ask => {
+                    let lowered = match cell.class {
+                        Reversibility::Clean | Reversibility::Residue => !unwaived || !unattended,
+                        Reversibility::Irreversible | Reversibility::Unknown => !unwaived,
+                    };
+                    if lowered { Gate::Allow } else { Gate::Ask }
+                }
+            },
+        }
+    }
+}
+
+/// The stricter of two answers.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn stricter(a: Gate, b: Gate) -> Gate {
+    if a.rank() >= b.rank() { a } else { b }
+}
+
+/// The final rule: the strictest of the five terms.
+///
+/// `cell` is the answer of [`cell_gate`]. `app` is the app policy with its
+/// effect, read-only and flow layers. `speculative` is the speculative
+/// rule. `pivot` is the pivot rule, and `pending` is the pending gate. The
+/// answer is never laxer than any term.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn final_gate(
+    cell: Gate,
+    app: Gate,
+    speculative: Gate,
+    pivot: Gate,
+    pending: Gate,
+) -> Gate {
+    let strict = stricter(stricter(cell, app), speculative);
+    stricter(stricter(strict, pivot), pending)
+}
+
+/// What the merged outcome of a call says about its effect.
+///
+/// The unit kernel reads only these three cases. The outcome kinds of the
+/// wire map onto them:
+///
+/// - `NoEffect` and `AwaitingAuthorization` are [`Landed::Nothing`].
+/// - `Effect` is [`Landed::Effect`].
+/// - `Unknown`, an interrupted shared call, an outcome with no kind and
+///   the catch-all kind are [`Landed::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Landed {
+    /// The call changed nothing.
+    Nothing,
+    /// The call took effect, and the harness read its execution class.
+    Effect,
+    /// The harness does not know whether the call took effect.
+    Unknown,
+}
+
+/// The pivot state that a run carries from step to step.
+///
+/// A unit boundary resets the phase only. The cumulative violation count
+/// crosses units, ops and continue-as-new, because [`open_unit`] keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ledger {
+    /// The sequence number of the current unit.
+    pub seq: u32,
+    /// The phase of the current unit.
+    pub phase: Phase,
+    /// The cumulative violation count of the run. It saturates.
+    pub violations: u32,
+}
+
+/// The place of a role in the order `Local < C < R < P`.
+///
+/// A violation compares an actual role with its bound in this order.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn role_rank(role: Role) -> u8 {
+    match role {
+        Role::Local => 0,
+        Role::C => 1,
+        Role::R => 2,
+        Role::P => 3,
+    }
+}
+
+/// The place of a phase in the order `Open < Committed < Breached`.
+///
+/// A violation only raises the phase in this order.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn phase_rank(phase: Phase) -> u8 {
+    match phase {
+        Phase::Open => 0,
+        Phase::Committed => 1,
+        Phase::Breached => 2,
+    }
+}
+
+/// The value that the harness records as `CallClass.retriable`.
+///
+/// `listed` is true only for a sealed built-in on the trusted R list.
+/// `declared` is what the tool declares, as `declared_retriable` reads it.
+/// So an app tool records false, whatever it declares.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn trusted_retriable(listed: bool, declared: bool) -> bool {
+    listed && declared
+}
+
+/// The role of a call in its unit, from the fields of its class.
+///
+/// - Local: a scope at or below `Internal` with a `Confined` value or a
+///   `HarnessVerified` basis. A `ReadOnly` scope on that basis is a
+///   trusted read.
+/// - C: any other call whose clamped class is `Clean` or `Residue`.
+/// - R: a clamped class `Irreversible` with `retriable` set. Only
+///   [`trusted_retriable`] sets it, so an app tool is never R.
+/// - P: any other call, an `Unknown` class included.
+///
+/// The class goes through [`clamp`] first, as in [`gated`]. An unknown
+/// tool is P, which [`role_of`] gives.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn role(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    confined: bool,
+    retriable: bool,
+) -> Role {
+    let local = scope_rank(scope) <= 1 && (confined || verified);
+    match clamp(class, verified) {
+        Reversibility::Unknown => Role::P,
+        Reversibility::Clean | Reversibility::Residue => {
+            if local {
+                Role::Local
+            } else {
+                Role::C
+            }
+        }
+        Reversibility::Irreversible => {
+            if local {
+                Role::Local
+            } else if retriable {
+                Role::R
+            } else {
+                Role::P
+            }
+        }
+    }
+}
+
+/// The role of a recorded call class. `None` is an unknown tool, so P.
+#[must_use]
+pub const fn role_of(class: Option<&CallClass>) -> Role {
+    match class {
+        Some(call) => role(
+            call.scope,
+            call.class,
+            verified(&call.basis),
+            call.confined,
+            call.retriable,
+        ),
+        None => Role::P,
+    }
+}
+
+/// The pivot rule: the answer of the phase machine to one call.
+///
+/// A Local call is outside the rule. An `Open` unit allows every role. A
+/// `Committed` unit allows R only. A `Breached` unit asks for every shared
+/// role. A person's approval of the Ask opens the next unit.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn pivot_gate(phase: Phase, role: Role) -> Gate {
+    match role {
+        Role::Local => Gate::Allow,
+        Role::C | Role::P => match phase {
+            Phase::Open => Gate::Allow,
+            Phase::Committed | Phase::Breached => Gate::Ask,
+        },
+        Role::R => match phase {
+            Phase::Open | Phase::Committed => Gate::Allow,
+            Phase::Breached => Gate::Ask,
+        },
+    }
+}
+
+/// The phase after a step of this role takes effect in the unit.
+///
+/// A P or an R step commits an `Open` unit, because neither step can be
+/// rolled back. A Local or a C step keeps the phase. No step lowers it.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn advance(phase: Phase, role: Role) -> Phase {
+    match role {
+        Role::Local | Role::C => phase,
+        Role::P | Role::R => match phase {
+            Phase::Open | Phase::Committed => Phase::Committed,
+            Phase::Breached => Phase::Breached,
+        },
+    }
+}
+
+/// The phase of the unit that a person's approval opens.
+///
+/// The approved call is the first step of the new unit. Its phase is
+/// `Open` for C and `Committed` for P or R.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn opened(role: Role) -> Phase {
+    match role {
+        Role::Local | Role::C => Phase::Open,
+        Role::P | Role::R => Phase::Committed,
+    }
+}
+
+/// The role that a call takes on its merged outcome, after any reconcile.
+///
+/// - [`Landed::Nothing`] changes nothing, so the answer is `None`.
+/// - [`Landed::Effect`] takes `exec`, the role of the execution class. C
+///   needs a `token` or a `verified` basis, or it reads as P.
+/// - [`Landed::Unknown`] is P. A Local call keeps its role. A `verified`
+///   C keeps its role too, because the harness captured its undo before
+///   dispatch.
+///
+/// `bound` is the role that the gate read at decision time.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn outcome_role(
+    landed: Landed,
+    bound: Role,
+    exec: Role,
+    token: bool,
+    verified: bool,
+) -> Option<Role> {
+    match landed {
+        Landed::Nothing => None,
+        Landed::Effect => match exec {
+            Role::C => {
+                if token || verified {
+                    Some(Role::C)
+                } else {
+                    Some(Role::P)
+                }
+            }
+            Role::Local | Role::R | Role::P => Some(exec),
+        },
+        Landed::Unknown => match bound {
+            Role::Local => Some(Role::Local),
+            Role::C => {
+                if verified {
+                    Some(Role::C)
+                } else {
+                    Some(Role::P)
+                }
+            }
+            Role::R | Role::P => Some(Role::P),
+        },
+    }
+}
+
+/// True when a call broke its bound: a violation of section 1.5 of
+/// `docs/design/DESIGN-2972.md`.
+///
+/// A violation is one of these:
+///
+/// - the actual role is above the bound role;
+/// - the actual class is above the bound class;
+/// - the actual class is below `Irreversible` with no `undo`;
+/// - the call ran without a needed approval: `unapproved`.
+///
+/// `actual` is the answer of [`outcome_role`]. V5 needs that role, because
+/// a later P then breaks its bound in a committed unit. `undo` is true when
+/// the call returned a token or its basis is `HarnessVerified`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn violated(
+    bound: Role,
+    actual: Role,
+    bound_class: Reversibility,
+    class: Reversibility,
+    undo: bool,
+    unapproved: bool,
+) -> bool {
+    role_rank(actual) > role_rank(bound)
+        || class.rank() > bound_class.rank()
+        || (class.rank() < 2 && !undo)
+        || unapproved
+}
+
+/// The violation step of the phase: `Open` to `Committed`, and
+/// `Committed` to `Breached`. `Breached` stays.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn violate(phase: Phase) -> Phase {
+    match phase {
+        Phase::Open => Phase::Committed,
+        Phase::Committed | Phase::Breached => Phase::Breached,
+    }
+}
+
+/// The phase after the outcome of a call: the outcome step, then the
+/// violation step.
+///
+/// `role` is the answer of [`outcome_role`]. `None` keeps the phase, but a
+/// violation still raises it. No input lowers the phase.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn settle(phase: Phase, role: Option<Role>, violation: bool) -> Phase {
+    let moved = match role {
+        Some(role) => advance(phase, role),
+        None => phase,
+    };
+    if violation { violate(moved) } else { moved }
+}
+
+/// A count plus one, or the count itself when a violation did not occur.
+///
+/// The count saturates at `u32::MAX`. It serves the cumulative count and
+/// the count of one demoted tool.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn strike(count: u32, violation: bool) -> u32 {
+    if violation && count < u32::MAX {
+        count + 1
+    } else {
+        count
+    }
+}
+
+/// The ledger after the outcome of a call in the current unit.
+///
+/// The phase moves by [`settle`], and a violation adds one to the count.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn record(ledger: Ledger, role: Option<Role>, violation: bool) -> Ledger {
+    Ledger {
+        seq: ledger.seq,
+        phase: settle(ledger.phase, role, violation),
+        violations: strike(ledger.violations, violation),
+    }
+}
+
+/// The ledger at a unit boundary.
+///
+/// An approval passes [`opened`]. A fresh op passes `Open`, and a follow-up
+/// op passes the phase of its seed. The count is kept, and the sequence
+/// number saturates.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn open_unit(ledger: Ledger, phase: Phase) -> Ledger {
+    Ledger {
+        seq: strike(ledger.seq, true),
+        phase,
+        violations: ledger.violations,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Cell, Gate, Gated, Landed, Ledger, advance, cell_gate, clamp, final_gate, gated,
+        gated_class, join, leq, open_unit, opened, outcome_role, phase_rank, pivot_gate, record,
+        role, role_of, role_rank, scope_rank, settle, stricter, strike, table, trusted_retriable,
+        verified, violate, violated,
+    };
+    use crate::reversibility::{Basis, CallClass, Phase, Reversibility, Role};
+    use crate::tool::ToolEffect;
+
+    const CLASSES: [Reversibility; 4] = [
+        Reversibility::Clean,
+        Reversibility::Residue,
+        Reversibility::Irreversible,
+        Reversibility::Unknown,
+    ];
+
+    const BOOLS: [bool; 2] = [false, true];
+
+    /// The table of section 1.4 of the hub, as data. Rows are the known
+    /// classes and columns are the scopes. `None` marks an n/a cell.
+    const HUB_TABLE: [[Option<Gate>; 4]; 3] = [
+        [
+            Some(Gate::Allow),
+            Some(Gate::Allow),
+            Some(Gate::Allow),
+            Some(Gate::Ask),
+        ],
+        [None, Some(Gate::Allow), Some(Gate::Ask), Some(Gate::Ask)],
+        [None, Some(Gate::Ask), Some(Gate::Ask), Some(Gate::Ask)],
+    ];
+
+    /// One input of the whole gate: [`gated`] and then [`cell_gate`].
+    #[allow(clippy::struct_excessive_bools)]
+    #[derive(Debug, Clone, Copy)]
+    struct Input {
+        scope: ToolEffect,
+        class: Reversibility,
+        verified: bool,
+        registered: bool,
+        unwaived: bool,
+        unattended: bool,
+        denied: bool,
+    }
+
+    impl Input {
+        fn gated(self) -> Gated {
+            gated(self.scope, self.class, self.verified, self.registered)
+        }
+
+        fn gate(self) -> Gate {
+            cell_gate(self.gated(), self.unwaived, self.unattended, self.denied)
+        }
+
+        /// True when each input of `self` is at or below its peer in
+        /// `other`. A less trusted basis, an unknown tool, a missing waiver,
+        /// an unattended task and an operator Deny each sit higher.
+        fn below(self, other: Self) -> bool {
+            self.scope <= other.scope
+                && self.class.rank() <= other.class.rank()
+                && (self.verified || !other.verified)
+                && (self.registered || !other.registered)
+                && (!self.unwaived || other.unwaived)
+                && (!self.unattended || other.unattended)
+                && (!self.denied || other.denied)
+        }
+    }
+
+    /// Every input of the gate: 512 of them.
+    fn every_input() -> Vec<Input> {
+        let mut out = Vec::new();
+        for scope in ToolEffect::ALL {
+            for class in CLASSES {
+                for verified in BOOLS {
+                    for registered in BOOLS {
+                        for unwaived in BOOLS {
+                            for unattended in BOOLS {
+                                for denied in BOOLS {
+                                    out.push(Input {
+                                        scope,
+                                        class,
+                                        verified,
+                                        registered,
+                                        unwaived,
+                                        unattended,
+                                        denied,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Every cell of the product order, `Unknown` class included.
+    fn every_cell() -> Vec<Cell> {
+        ToolEffect::ALL
+            .into_iter()
+            .flat_map(|scope| CLASSES.map(|class| Cell { scope, class }))
+            .collect()
+    }
+
+    fn column(scope: ToolEffect) -> usize {
+        ToolEffect::ALL
+            .iter()
+            .position(|s| *s == scope)
+            .expect("each scope is in ALL")
+    }
+
+    fn row(class: Reversibility) -> Option<usize> {
+        Reversibility::KNOWN.iter().position(|c| *c == class)
+    }
+
+    /// The gate of one input, read from the hub rules as plain data.
+    fn expected(input: Input) -> Gate {
+        if input.denied {
+            return Gate::Deny;
+        }
+        let Some(known) = row(input.class) else {
+            return Gate::Ask;
+        };
+        if !input.registered {
+            return Gate::Ask;
+        }
+        let row = if input.verified { known } else { 2 };
+        let column = match column(input.scope) {
+            0 if row > 0 => 1,
+            other => other,
+        };
+        let cell = HUB_TABLE[row][column].expect("the fold leaves no n/a cell");
+        let lowered = !input.unwaived || (!input.unattended && row < 2);
+        if cell == Gate::Ask && lowered {
+            Gate::Allow
+        } else {
+            cell
+        }
+    }
+
+    #[test]
+    fn gate_functions_over_their_full_input_space() {
+        for (i, scope) in ToolEffect::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(scope_rank(scope)), i, "{scope}");
+        }
+        for (i, gate) in Gate::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(gate.rank()), i, "{gate:?}");
+        }
+        for class in CLASSES {
+            assert_eq!(clamp(class, true), class);
+            let raised = if class == Reversibility::Unknown {
+                Reversibility::Unknown
+            } else {
+                Reversibility::Irreversible
+            };
+            assert_eq!(clamp(class, false), raised, "{class}");
+        }
+        for cell in every_cell() {
+            let row = row(cell.class).unwrap_or(2);
+            let column = column(cell.scope);
+            let want = HUB_TABLE[row][column]
+                .or(HUB_TABLE[row][1])
+                .expect("the Internal column has no n/a cell");
+            assert_eq!(table(cell), want, "{cell:?}");
+        }
+        let inputs = every_input();
+        assert_eq!(inputs.len(), 512);
+        for input in inputs {
+            assert_eq!(input.gate(), expected(input), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn the_product_order_is_a_lattice_and_not_total() {
+        let cells = every_cell();
+        let top = Cell {
+            scope: ToolEffect::External,
+            class: Reversibility::Irreversible,
+        };
+        for &a in &cells {
+            assert!(leq(a, a), "{a:?}");
+            if a.class != Reversibility::Unknown {
+                assert!(leq(a, top), "{a:?}");
+            }
+            for &b in &cells {
+                let both =
+                    scope_rank(a.scope) <= scope_rank(b.scope) && a.class.rank() <= b.class.rank();
+                assert_eq!(leq(a, b), both, "{a:?} {b:?}");
+                if leq(a, b) && leq(b, a) {
+                    assert_eq!(a, b);
+                }
+                let up = join(a, b);
+                assert_eq!(up, join(b, a));
+                assert!(leq(a, up) && leq(b, up), "{a:?} {b:?}");
+                for &c in &cells {
+                    if leq(a, b) && leq(b, c) {
+                        assert!(leq(a, c), "{a:?} {b:?} {c:?}");
+                    }
+                    if leq(a, c) && leq(b, c) {
+                        assert!(leq(up, c), "{a:?} {b:?} {c:?}");
+                    }
+                }
+            }
+        }
+        let narrow_irreversible = Cell {
+            scope: ToolEffect::ReadOnly,
+            class: Reversibility::Irreversible,
+        };
+        let wide_clean = Cell {
+            scope: ToolEffect::External,
+            class: Reversibility::Clean,
+        };
+        assert!(!leq(narrow_irreversible, wide_clean));
+        assert!(!leq(wide_clean, narrow_irreversible));
+    }
+
+    #[test]
+    fn the_gate_is_monotone_in_every_input() {
+        let inputs = every_input();
+        for &a in &inputs {
+            for &b in &inputs {
+                if a.below(b) {
+                    assert!(a.gate().rank() <= b.gate().rank(), "{a:?} {b:?}");
+                }
+            }
+        }
+        for cell in every_cell() {
+            for other in every_cell() {
+                if leq(cell, other) {
+                    assert!(table(cell).rank() <= table(other).rank());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_modifier_lowers_only_ask_to_allow() {
+        for input in every_input() {
+            let gate = input.gate();
+            let waived = Input {
+                unwaived: false,
+                ..input
+            }
+            .gate();
+            if waived != gate {
+                assert_eq!((gate, waived), (Gate::Ask, Gate::Allow), "{input:?}");
+                assert!(matches!(input.gated(), Gated::Known(_)), "{input:?}");
+            }
+            let attended = Input {
+                unattended: false,
+                ..input
+            }
+            .gate();
+            if attended != gate {
+                assert_eq!((gate, attended), (Gate::Ask, Gate::Allow), "{input:?}");
+                let Gated::Known(cell) = input.gated() else {
+                    panic!("attended lowered the top cell: {input:?}");
+                };
+                assert!(
+                    matches!(cell.class, Reversibility::Clean | Reversibility::Residue),
+                    "{input:?}"
+                );
+            }
+            if input.denied {
+                assert_eq!(gate, Gate::Deny, "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn read_only_above_clean_gates_as_internal_and_unknown_as_top() {
+        for input in every_input() {
+            let gated = input.gated();
+            if input.scope == ToolEffect::ReadOnly
+                && clamp(input.class, input.verified) != Reversibility::Clean
+            {
+                let internal = Input {
+                    scope: ToolEffect::Internal,
+                    ..input
+                };
+                assert_eq!(gated, internal.gated(), "{input:?}");
+            }
+            if !input.registered || input.class == Reversibility::Unknown {
+                assert_eq!(gated, Gated::Top, "{input:?}");
+                let top = Gate::Ask
+                    .rank()
+                    .max(Gate::Deny.rank() * u8::from(input.denied));
+                assert_eq!(input.gate().rank(), top, "{input:?}");
+                for other in every_input() {
+                    if other.denied == input.denied {
+                        assert!(other.gate().rank() <= input.gate().rank(), "{other:?}");
+                    }
+                }
+            }
+            if let Gated::Known(cell) = gated {
+                assert_ne!(cell.class, Reversibility::Unknown);
+                let folded =
+                    cell.scope == ToolEffect::ReadOnly && cell.class != Reversibility::Clean;
+                assert!(!folded, "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_final_rule_is_never_laxer_than_a_term() {
+        for a in Gate::ALL {
+            for b in Gate::ALL {
+                let max = stricter(a, b);
+                assert_eq!(max.rank(), a.rank().max(b.rank()));
+                for c in Gate::ALL {
+                    for d in Gate::ALL {
+                        for e in Gate::ALL {
+                            let terms = [a, b, c, d, e];
+                            let gate = final_gate(a, b, c, d, e);
+                            assert!(terms.contains(&gate));
+                            for term in terms {
+                                assert!(term.rank() <= gate.rank(), "{terms:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_harness_verified_escapes_the_clamp() {
+        let bases = [
+            Basis::HarnessVerified,
+            Basis::CapabilityDerived,
+            Basis::Probed {
+                evidence: "probe.v1".to_owned(),
+            },
+            Basis::Declared,
+            Basis::Unknown,
+        ];
+        for basis in &bases {
+            assert_eq!(verified(basis), *basis == Basis::HarnessVerified);
+            for other in &bases {
+                if basis.trust_rank() <= other.trust_rank() && verified(other) {
+                    assert!(verified(basis), "{basis:?} {other:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_recorded_class_gates_as_its_fields() {
+        assert_eq!(gated_class(None), Gated::Top);
+        for scope in ToolEffect::ALL {
+            for class in CLASSES {
+                for basis in [Basis::HarnessVerified, Basis::Declared, Basis::Unknown] {
+                    let want = gated(scope, class, verified(&basis), true);
+                    let recorded = CallClass {
+                        scope,
+                        class,
+                        basis,
+                        retriable: false,
+                        confined: false,
+                        declared: None,
+                    };
+                    assert_eq!(gated_class(Some(&recorded)), want, "{recorded:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_basis_gates_as_declared() {
+        for scope in ToolEffect::ALL {
+            for class in CLASSES {
+                let unknown = CallClass::new(scope, class, Basis::Unknown);
+                let declared = CallClass::new(scope, class, Basis::Declared);
+                let gated = gated_class(Some(&unknown));
+                assert_eq!(gated, gated_class(Some(&declared)), "{scope} {class}");
+                let known = class != Reversibility::Unknown;
+                assert_eq!(matches!(gated, Gated::Known(_)), known, "{scope} {class}");
+                for unattended in BOOLS {
+                    for denied in BOOLS {
+                        // A live waiver lowers the clamped cell of a known class.
+                        let waived = cell_gate(gated, false, unattended, denied);
+                        let want = if denied {
+                            Gate::Deny
+                        } else if known {
+                            Gate::Allow
+                        } else {
+                            Gate::Ask
+                        };
+                        assert_eq!(waived, want, "{scope} {class}");
+                    }
+                }
+            }
+        }
+    }
+
+    const ROLES: [Role; 4] = [Role::Local, Role::C, Role::R, Role::P];
+
+    const PHASES: [Phase; 3] = [Phase::Open, Phase::Committed, Phase::Breached];
+
+    const LANDINGS: [Landed; 3] = [Landed::Nothing, Landed::Effect, Landed::Unknown];
+
+    /// The phase machine of section 1.5 of the hub, as data. Rows are the
+    /// phases and columns are the roles `Local, C, R, P`. Each entry holds
+    /// the answer and the phase after the step takes effect.
+    const PHASE_TABLE: [[(Gate, Phase); 4]; 3] = [
+        [
+            (Gate::Allow, Phase::Open),
+            (Gate::Allow, Phase::Open),
+            (Gate::Allow, Phase::Committed),
+            (Gate::Allow, Phase::Committed),
+        ],
+        [
+            (Gate::Allow, Phase::Committed),
+            (Gate::Ask, Phase::Committed),
+            (Gate::Allow, Phase::Committed),
+            (Gate::Ask, Phase::Committed),
+        ],
+        [
+            (Gate::Allow, Phase::Breached),
+            (Gate::Ask, Phase::Breached),
+            (Gate::Ask, Phase::Breached),
+            (Gate::Ask, Phase::Breached),
+        ],
+    ];
+
+    fn at<T: PartialEq + std::fmt::Debug>(all: &[T], value: &T) -> usize {
+        all.iter()
+            .position(|v| v == value)
+            .expect("the value is in its list")
+    }
+
+    /// The role of a call, read from the roles table of the hub as data.
+    fn expected_role(
+        scope: ToolEffect,
+        class: Reversibility,
+        verified: bool,
+        confined: bool,
+        retriable: bool,
+    ) -> Role {
+        if class == Reversibility::Unknown {
+            return Role::P;
+        }
+        let trusted_read = scope == ToolEffect::ReadOnly && verified;
+        let internal = scope == ToolEffect::Internal && (confined || verified);
+        // A confined `ReadOnly` call is Local too, so the role stays
+        // monotone in the scope.
+        let confined_read = scope == ToolEffect::ReadOnly && confined;
+        let clamped = if verified {
+            class
+        } else {
+            Reversibility::Irreversible
+        };
+        if trusted_read || internal || confined_read {
+            Role::Local
+        } else if clamped != Reversibility::Irreversible {
+            Role::C
+        } else if retriable {
+            Role::R
+        } else {
+            Role::P
+        }
+    }
+
+    /// The role on a merged outcome, read from the hub rules as data.
+    fn expected_outcome(
+        landed: Landed,
+        bound: Role,
+        exec: Role,
+        token: bool,
+        verified: bool,
+    ) -> Option<Role> {
+        match landed {
+            Landed::Nothing => None,
+            Landed::Effect if exec == Role::C && !token && !verified => Some(Role::P),
+            Landed::Effect => Some(exec),
+            Landed::Unknown if bound == Role::Local => Some(Role::Local),
+            Landed::Unknown if bound == Role::C && verified => Some(Role::C),
+            Landed::Unknown => Some(Role::P),
+        }
+    }
+
+    /// True when the shared roles match `C* P? R*`. A Local role is outside
+    /// the rule, so the check skips it.
+    fn shape(roles: &[Role]) -> bool {
+        let mut rest = roles.iter().filter(|r| **r != Role::Local).peekable();
+        while rest.next_if(|r| **r == Role::C).is_some() {}
+        let _ = rest.next_if(|r| **r == Role::P);
+        rest.all(|r| *r == Role::R)
+    }
+
+    /// One step of a unit as the kernel composes it. The gate reads
+    /// `bound`. The phase moves on `role`, the answer of [`outcome_role`],
+    /// and on `violation`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Step {
+        bound: Role,
+        role: Option<Role>,
+        violation: bool,
+    }
+
+    impl Step {
+        /// A step that lands at its bound role and breaks nothing.
+        const fn honest(bound: Role) -> Self {
+            Self {
+                bound,
+                role: Some(bound),
+                violation: false,
+            }
+        }
+
+        /// True when the step lands as P or R, or breaks its bound. Either
+        /// one moves an `Open` unit past `Open`.
+        fn commits(self) -> bool {
+            self.violation || matches!(self.role, Some(Role::P | Role::R))
+        }
+    }
+
+    /// Every distinct step that [`outcome_role`] and [`violated`] give.
+    ///
+    /// A violation takes the outcome role as the actual role, and a token
+    /// or a verified basis as the undo. A step with no effect breaks its
+    /// bound only when it ran without a needed approval. `flagged` adds
+    /// any other violation that a caller finds.
+    fn composed_steps() -> Vec<Step> {
+        let mut out: Vec<Step> = Vec::new();
+        for bound in ROLES {
+            for landed in LANDINGS {
+                for exec in ROLES {
+                    for token in BOOLS {
+                        for verified in BOOLS {
+                            let role = outcome_role(landed, bound, exec, token, verified);
+                            for (bound_class, class) in
+                                CLASSES.into_iter().flat_map(|b| CLASSES.map(|c| (b, c)))
+                            {
+                                for (unapproved, flagged) in
+                                    [(false, false), (false, true), (true, false), (true, true)]
+                                {
+                                    let broke = role.map_or(unapproved, |actual| {
+                                        let undo = token || verified;
+                                        violated(
+                                            bound,
+                                            actual,
+                                            bound_class,
+                                            class,
+                                            undo,
+                                            unapproved,
+                                        )
+                                    });
+                                    let step = Step {
+                                        bound,
+                                        role,
+                                        violation: broke || flagged,
+                                    };
+                                    if !out.contains(&step) {
+                                        out.push(step);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The units that a run of steps makes, with approval as the only
+    /// boundary. Each unit lists its steps.
+    fn units(steps: &[Step]) -> Vec<Vec<Step>> {
+        let mut ledger = Ledger {
+            seq: 0,
+            phase: Phase::Open,
+            violations: 0,
+        };
+        let mut units = vec![Vec::new()];
+        for step in steps {
+            if pivot_gate(ledger.phase, step.bound) != Gate::Allow {
+                ledger = open_unit(ledger, opened(step.bound));
+                units.push(Vec::new());
+            }
+            units.last_mut().expect("a unit is open").push(*step);
+            ledger = record(ledger, step.role, step.violation);
+        }
+        assert_eq!(units.len(), ledger.seq as usize + 1);
+        units
+    }
+
+    /// V5 over the composed steps of one unit. After a step that lands as P
+    /// or R, or breaks its bound, each later shared step has bound R. Each
+    /// later step that lands as P breaks its bound.
+    fn keeps_the_shape(unit: &[Step]) -> bool {
+        let mut committed = false;
+        for step in unit {
+            if committed && !matches!(step.bound, Role::Local | Role::R) {
+                return false;
+            }
+            if committed && step.role == Some(Role::P) && !step.violation {
+                return false;
+            }
+            committed |= step.commits();
+        }
+        true
+    }
+
+    /// The roles of the steps of a unit that took effect. Each one reads
+    /// at its outcome role until the unit commits, and at its bound role
+    /// after it.
+    fn word(unit: &[Step]) -> Vec<Role> {
+        let mut committed = false;
+        let mut out = Vec::new();
+        for step in unit {
+            if let Some(role) = step.role {
+                out.push(if committed { step.bound } else { role });
+            }
+            committed |= step.commits();
+        }
+        out
+    }
+
+    /// Every sequence of `len` items drawn from `alphabet`.
+    fn sequences<T: Copy>(alphabet: &[T], len: usize) -> Vec<Vec<T>> {
+        let mut out = vec![Vec::new()];
+        for _ in 0..len {
+            out = out
+                .into_iter()
+                .flat_map(|prefix| {
+                    alphabet.iter().map(move |item| {
+                        let mut next = prefix.clone();
+                        next.push(*item);
+                        next
+                    })
+                })
+                .collect();
+        }
+        out
+    }
+
+    #[test]
+    fn unit_functions_over_their_full_input_space() {
+        for (i, role) in ROLES.into_iter().enumerate() {
+            assert_eq!(usize::from(role_rank(role)), i, "{role:?}");
+            let opens = if matches!(role, Role::P | Role::R) {
+                Phase::Committed
+            } else {
+                Phase::Open
+            };
+            assert_eq!(opened(role), opens, "{role:?}");
+        }
+        for (i, phase) in PHASES.into_iter().enumerate() {
+            assert_eq!(usize::from(phase_rank(phase)), i, "{phase:?}");
+            let raised = PHASES[(i + 1).min(2)];
+            assert_eq!(violate(phase), raised, "{phase:?}");
+        }
+        for listed in BOOLS {
+            for declared in BOOLS {
+                assert_eq!(trusted_retriable(listed, declared), listed && declared);
+            }
+        }
+        for scope in ToolEffect::ALL {
+            for class in CLASSES {
+                for verified in BOOLS {
+                    for confined in BOOLS {
+                        for retriable in BOOLS {
+                            let want = expected_role(scope, class, verified, confined, retriable);
+                            let got = role(scope, class, verified, confined, retriable);
+                            assert_eq!(
+                                got, want,
+                                "{scope} {class} {verified} {confined} {retriable}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for phase in PHASES {
+            for role in ROLES {
+                let (gate, next) = PHASE_TABLE[at(&PHASES, &phase)][at(&ROLES, &role)];
+                assert_eq!(pivot_gate(phase, role), gate, "{phase:?} {role:?}");
+                assert_eq!(advance(phase, role), next, "{phase:?} {role:?}");
+            }
+            for role in ROLES.map(Some).into_iter().chain([None]) {
+                for violation in BOOLS {
+                    let moved = role.map_or(phase, |r| advance(phase, r));
+                    let want = if violation { violate(moved) } else { moved };
+                    assert_eq!(settle(phase, role, violation), want);
+                }
+            }
+        }
+        for landed in LANDINGS {
+            for bound in ROLES {
+                for exec in ROLES {
+                    for token in BOOLS {
+                        for verified in BOOLS {
+                            let want = expected_outcome(landed, bound, exec, token, verified);
+                            let got = outcome_role(landed, bound, exec, token, verified);
+                            assert_eq!(
+                                got, want,
+                                "{landed:?} {bound:?} {exec:?} {token} {verified}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for bound in ROLES {
+            for actual in ROLES {
+                for bound_class in CLASSES {
+                    for class in CLASSES {
+                        for undo in BOOLS {
+                            for unapproved in BOOLS {
+                                let above = at(&ROLES, &actual) > at(&ROLES, &bound)
+                                    || at(&CLASSES, &class) > at(&CLASSES, &bound_class);
+                                let no_undo = !undo
+                                    && matches!(
+                                        class,
+                                        Reversibility::Clean | Reversibility::Residue
+                                    );
+                                let want = above || no_undo || unapproved;
+                                let got =
+                                    violated(bound, actual, bound_class, class, undo, unapproved);
+                                assert_eq!(got, want, "{bound:?} {actual:?} {bound_class} {class}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (count, violation, want) in [
+            (0, false, 0),
+            (0, true, 1),
+            (7, false, 7),
+            (u32::MAX - 1, true, u32::MAX),
+            (u32::MAX, true, u32::MAX),
+        ] {
+            assert_eq!(strike(count, violation), want);
+        }
+    }
+
+    #[test]
+    fn every_admitted_unit_matches_c_star_p_opt_r_star() {
+        let honest = ROLES.map(Step::honest);
+        for len in 0..=7 {
+            for steps in sequences(&honest, len) {
+                let units = units(&steps);
+                for unit in &units {
+                    let bound: Vec<Role> = unit.iter().map(|s| s.bound).collect();
+                    assert!(shape(&bound), "{steps:?} {units:?}");
+                }
+                // With honest steps, each boundary is needed: the step that
+                // opens a unit does not fit the unit before it.
+                let mut ledger_phase = Phase::Open;
+                let mut current: Vec<Role> = Vec::new();
+                for step in &steps {
+                    let mut grown = current.clone();
+                    grown.push(step.bound);
+                    let asks = pivot_gate(ledger_phase, step.bound) != Gate::Allow;
+                    assert_eq!(asks, !shape(&grown), "{steps:?}");
+                    if asks {
+                        ledger_phase = opened(step.bound);
+                        current.clear();
+                    }
+                    current.push(step.bound);
+                    ledger_phase = settle(ledger_phase, step.role, false);
+                }
+            }
+        }
+        // The phase moves on the outcome role, which can sit below the
+        // bound. So the composed steps keep the shape only as V5 reads it.
+        let every = composed_steps();
+        for len in 0..=3 {
+            for steps in sequences(&every, len) {
+                for unit in units(&steps) {
+                    assert!(keeps_the_shape(&unit), "{steps:?}");
+                    assert!(shape(&word(&unit)), "{steps:?}");
+                    let pivots = unit
+                        .iter()
+                        .filter(|s| s.role == Some(Role::P) && !s.violation)
+                        .count();
+                    assert!(pivots <= 1, "{steps:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_that_lands_below_its_bound_moves_the_phase_on_its_outcome() {
+        // A bound P that lands as C with a token keeps the unit open, so a
+        // second bound P runs. Only one of the two lands as P.
+        let soft = outcome_role(Landed::Effect, Role::P, Role::C, true, false);
+        assert_eq!(soft, Some(Role::C));
+        let broke = violated(
+            Role::P,
+            Role::C,
+            Reversibility::Irreversible,
+            Reversibility::Clean,
+            true,
+            false,
+        );
+        assert!(!broke);
+        let open = settle(Phase::Open, soft, broke);
+        assert_eq!(open, Phase::Open);
+        assert_eq!(pivot_gate(open, Role::P), Gate::Allow);
+        let unit = [
+            Step {
+                bound: Role::P,
+                role: soft,
+                violation: broke,
+            },
+            Step::honest(Role::P),
+        ];
+        assert!(keeps_the_shape(&unit));
+        assert_eq!(word(&unit), [Role::C, Role::P]);
+        // A bound R after a pivot that lands as C with a token is no
+        // violation. The unit stays `Committed`.
+        let late = outcome_role(Landed::Effect, Role::R, Role::C, true, false);
+        assert_eq!(late, Some(Role::C));
+        assert_eq!(settle(Phase::Committed, late, false), Phase::Committed);
+        // A step that lands above its bound breaks it.
+        for bound in ROLES {
+            for actual in ROLES {
+                let above = role_rank(actual) > role_rank(bound);
+                let class = Reversibility::Irreversible;
+                assert_eq!(violated(bound, actual, class, class, false, false), above);
+            }
+        }
+    }
+
+    #[test]
+    fn an_app_retriable_irreversible_call_is_a_pivot() {
+        use crate::tool::{FnTool, declared_retriable};
+
+        let tool = FnTool::new(
+            "send_email",
+            "Send an email.",
+            serde_json::json!({}),
+            |v| async { Ok(v) },
+        )
+        .reversibility(Reversibility::Irreversible)
+        .idempotent()
+        .retriable();
+        let declared = declared_retriable(&tool);
+        assert!(declared, "the app declares retriable and idempotent");
+        // An app tool is not on the trusted R list, has no sealed
+        // confinement and never gets a `HarnessVerified` basis.
+        let recorded = trusted_retriable(false, declared);
+        for scope in ToolEffect::ALL {
+            for class in CLASSES {
+                assert_eq!(
+                    role(scope, class, false, false, recorded),
+                    Role::P,
+                    "{scope} {class}"
+                );
+            }
+            // The same declaration on a listed built-in is R.
+            let listed = trusted_retriable(true, declared);
+            let builtin = role(scope, Reversibility::Irreversible, false, false, listed);
+            assert_eq!(builtin, Role::R, "{scope}");
+        }
+    }
+
+    #[test]
+    fn a_waived_external_call_after_a_pivot_still_asks() {
+        for class in CLASSES {
+            for verified in BOOLS {
+                for confined in BOOLS {
+                    let role = role(ToolEffect::External, class, verified, confined, false);
+                    assert_ne!(role, Role::Local, "an External call is shared");
+                    let gated = gated(ToolEffect::External, class, verified, true);
+                    for unattended in BOOLS {
+                        // A live waiver: `unwaived` is false.
+                        let cell = cell_gate(gated, false, unattended, false);
+                        for phase in [Phase::Committed, Phase::Breached] {
+                            let pivot = pivot_gate(phase, role);
+                            for app in Gate::ALL {
+                                for speculative in Gate::ALL {
+                                    for pending in Gate::ALL {
+                                        let gate =
+                                            final_gate(cell, app, speculative, pivot, pending);
+                                        assert!(
+                                            gate.rank() >= Gate::Ask.rank(),
+                                            "{class} {phase:?}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Before the pivot, the same waived call runs.
+        let gated = gated(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            false,
+            true,
+        );
+        let cell = cell_gate(gated, false, true, false);
+        let role = role(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            false,
+            false,
+            false,
+        );
+        let pivot = pivot_gate(Phase::Open, role);
+        assert_eq!(
+            final_gate(cell, Gate::Allow, Gate::Allow, pivot, Gate::Allow),
+            Gate::Allow
+        );
+    }
+
+    #[test]
+    fn a_violation_only_raises_the_phase() {
+        for phase in PHASES {
+            assert!(phase_rank(violate(phase)) >= phase_rank(phase));
+            if phase != Phase::Breached {
+                assert!(phase_rank(violate(phase)) > phase_rank(phase), "{phase:?}");
+            }
+            for role in ROLES.map(Some).into_iter().chain([None]) {
+                let still = settle(phase, role, false);
+                let broken = settle(phase, role, true);
+                assert!(phase_rank(still) >= phase_rank(phase), "{phase:?} {role:?}");
+                assert!(
+                    phase_rank(broken) >= phase_rank(violate(phase)),
+                    "{phase:?} {role:?}"
+                );
+                if phase == Phase::Breached {
+                    assert_eq!(broken, Phase::Breached);
+                    assert_eq!(still, Phase::Breached);
+                }
+            }
+            for other in PHASES {
+                if phase_rank(phase) <= phase_rank(other) {
+                    for role in ROLES {
+                        let low = pivot_gate(phase, role).rank();
+                        assert!(low <= pivot_gate(other, role).rank(), "{phase:?} {other:?}");
+                    }
+                }
+            }
+        }
+        // `Breached` asks for each shared step until a boundary.
+        for role in [Role::C, Role::R, Role::P] {
+            assert_eq!(pivot_gate(Phase::Breached, role), Gate::Ask);
+        }
+    }
+
+    #[test]
+    fn the_count_crosses_every_boundary() {
+        #[derive(Debug, Clone, Copy)]
+        enum Event {
+            Step(Option<Role>, bool),
+            Boundary(Phase),
+        }
+        let alphabet: Vec<Event> = [None, Some(Role::C), Some(Role::P)]
+            .into_iter()
+            .flat_map(|role| [Event::Step(role, false), Event::Step(role, true)])
+            .chain(PHASES.map(Event::Boundary))
+            .collect();
+        for start in [0, 3, u32::MAX - 2] {
+            for events in sequences(&alphabet, 5) {
+                let mut ledger = Ledger {
+                    seq: 0,
+                    phase: Phase::Open,
+                    violations: start,
+                };
+                let mut strikes = 0_u64;
+                for event in &events {
+                    let before = ledger;
+                    match *event {
+                        Event::Step(role, violation) => {
+                            ledger = record(ledger, role, violation);
+                            strikes += u64::from(violation);
+                            assert_eq!(ledger.seq, before.seq);
+                        }
+                        Event::Boundary(phase) => {
+                            ledger = open_unit(ledger, phase);
+                            assert_eq!(ledger.phase, phase);
+                            assert_eq!(ledger.seq, before.seq + 1);
+                        }
+                    }
+                    assert!(ledger.violations >= before.violations, "{events:?}");
+                }
+                let want = (u64::from(start) + strikes).min(u64::from(u32::MAX));
+                assert_eq!(u64::from(ledger.violations), want, "{events:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_recorded_class_takes_its_role() {
+        assert_eq!(role_of(None), Role::P);
+        for scope in ToolEffect::ALL {
+            for class in CLASSES {
+                for basis in [Basis::HarnessVerified, Basis::Declared, Basis::Unknown] {
+                    for confined in BOOLS {
+                        for retriable in BOOLS {
+                            let want = role(scope, class, verified(&basis), confined, retriable);
+                            let recorded = CallClass {
+                                scope,
+                                class,
+                                basis: basis.clone(),
+                                retriable,
+                                confined,
+                                declared: None,
+                            };
+                            assert_eq!(role_of(Some(&recorded)), want, "{recorded:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

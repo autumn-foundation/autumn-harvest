@@ -98,7 +98,7 @@ allows `Enforce`.
 | R19 | A tool declares `Residue` but returns no token. | A violation demotes the tool and raises the phase. `Breached` makes each later shared step Ask. | 1, 3 |
 | R20 | A draw with `draw_effects = {write}` runs N irreversible writes. | Under `Enforce` the activity denies them. Today `draw_task` keeps `Write` and `External` when the operator allows them (`sampling/draws.rs:279-295`). Under `Enforce`, `draw_task` will clamp `allowed_effects` to read-only, gated by the `agent_reversibility` patch and the recorded mode. | 1 |
 | R21 | An app `by_name` Allow lowers the table. | The table is its own `Strictest` layer. | 1 |
-| R22 | A waiver enters through an overlay, an op or refine. | The keys join the refused list beside `POLICY_KEYS` (`refine/policy.rs:57-65`). | 1 |
+| R22 | A waiver enters through an overlay, an op or refine. | `GATE_KEYS` (`waivers`, `attended`, `reversibility`) sits beside `POLICY_KEYS` (`refine/policy.rs:59-67`). `policy_key` checks both, so an `AgentOp` refuses each key. Overlays, `ProposeRequest` and refine decisions already refuse unknown keys. All three keys land in one release (#2981). | 1 |
 
 This record owns R11 and R13 to R22. R12 lives in the
 [phase 3 record](DESIGN-2972-3-compensation.md#4-reverse-brainstorm),
@@ -117,11 +117,13 @@ phase 1 `AgentState` fields and `AgentReport.reversibility`. The
 reader.
 
 `AgentTask` sits near the `large_futures` threshold (`types.rs:52-54`), so
-the waiver list is boxed. `child_task` names every `AgentTask` field
+the waiver list is boxed. `AgentTask.waivers` is `Box<[Waiver]>`, skipped
+when empty (#2981). `child_task` names every `AgentTask` field
 (`workflow.rs:3708-3779`), so each new field goes there.
 
 `child_task` copies `attended`, `reversibility` and `waivers` only when the
-effective mode is not `Off`. Otherwise it writes the defaults. The matcher
+effective mode is not `Off`. Otherwise it writes the defaults. It copies
+`waivers` unfiltered. The matcher
 compares the input of a fan-out child workflow
 (`crates/autumn-harvest/src/replay/tests.rs:1506-1524`). So a run with no
 opt-in keeps the old child input bytes.
@@ -145,6 +147,28 @@ Waivers come only from an operator, through `AgentProfile.waivers` or the
 app's `AgentTask`. Inline children get the parent waivers, filtered by the
 child mandate's tools. Durable peers get none.
 
+The waiver rules of #2981:
+
+- `drive` filters waivers once per segment by its source
+  (`woken ? Followup : source`, `workflow.rs:705-710`), only when the
+  effective mode is not `Off`. The result goes in `RevTurn.waivers`.
+- Inline children inherit the segment source and filter by the child
+  mandate's tools.
+- A sender never forwards a waiver to a durable peer. A receiver applies
+  its own profile waivers in a `peer` segment only when `sources` holds
+  `peer`.
+- No switch seeds a waiver. `allow_actions` (`agent/mod.rs:343`,
+  `followup.rs:49`, `heartbeat.rs:82`) and `unattended_memory_writes`
+  (`types.rs:189`) each lift a Deny layer.
+- `SetHeartbeat` reaches `allow_actions` (`agent/mod.rs:309`), so a seed
+  would be a signal path to a waiver.
+- A standalone `agent_heartbeat` tick carries no waivers.
+- `agent_loop` and `agent_heartbeat` are generic starts (`reserved.rs:75`).
+  So the model-turn activity honours a task waiver only when the harness
+  holds an equal one, from a registered profile or an app-level list.
+- That last rule is the recommended rule. If #3001 does not adopt it, a
+  decision child opens before phase 2 allows `Enforce`.
+
 ### 5.3 Unit state, the fan-out bound and the follow-up seed
 
 The [hub units section](DESIGN-2972.md#15-units-and-the-pivot-rule) defines a unit, the
@@ -155,11 +179,15 @@ phase 1 adds.
 
 ```rust
 pub struct UnitState { seq: u32, phase: Phase /* Open | Committed | Breached */,
-                       shared_steps: u32, violations: u32, shadow: RevCounters }
+                       shared_steps: u32, violations: u32 }
 ```
 
-`Tree` also gains `demoted: BTreeSet<String>` and a cumulative violation
-count. A durable agent carries both in `AgentState`. They cross units, ops
+`Tree` also gains `demoted: BTreeMap<String, Demotion>`, keyed by the tool
+key of a waiver (#2983). It also gains a cumulative violation count and
+`rev: RevCounters` (#2982). Inline children count in `rev`. Fan-out child
+reports merge through `Progress.delegated_rev`. A durable agent carries
+them in `AgentState.demoted`, `AgentState.violations` and
+`AgentState.reversibility`. They cross units, ops
 and continue-as-new. So a tool that lied about its class stays demoted
 after an approval or at the next heartbeat. Only an operator action, or a
 new tool definition digest, clears a demotion.
@@ -171,15 +199,18 @@ new tool definition digest, clears a demotion.
   `Shadow` the parent counts each sibling as one opaque step: P, unless the
   sibling mandate is read-only.
 - At a booking, `run_segment_as` writes
-  `AgentState.followup_unit = Some(UnitSeed { seq, phase })`. An op end
+  `AgentState.followup_unit = Some(UnitSeed { seq, phase: SeedPhase })`. An op end
   freezes the registry, so the seed is `Committed` after any shared step.
   `Breached` stays `Breached`.
 - A `FollowupDue` op with mode not `Off` and no seed starts `Committed`.
+- A seed phase that is unknown, outside the op's vocab or missing reads as
+  `Breached`. A missing seed reads as `Committed`. The op reads the seed
+  after the value patches (#2983).
 
 ### 5.4 Durable peers
 
 - An Ask is one opaque step. Its role is P unless the outbound mandate is
-  read-only. The receiver enforces `read_only` (`agent/mod.rs:2546-2550`,
+  read-only. The receiver enforces `read_only` (`agent/mod.rs:2550-2552`,
   `harness.rs:1639-1641`).
 - Today the receiver refuses only `effect() >= Write` under `read_only`, so
   an `Internal` tool such as the memory tool still runs
@@ -284,11 +315,14 @@ allows `Enforce` (the [hub mode section](DESIGN-2972.md#21-mode)).
 | same | An app tool declares `retriable()` on an `Irreversible` `External` call, and an operator waives its cell. After a pivot, its call still asks, because it counts as P. | 1 |
 | same | A memory write after a C step commits the unit. The workflow refuses a later suffix undo of the C step with `unit_committed`. | 1 |
 | same | A parent pivot, then a child's `External` write, gives an Ask. | 1 |
-| same | A violation by an `FnTool` that declares `Residue` and returns no token moves the unit to `Committed` and demotes the tool. A second moves it to `Breached`. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. | 1, 3 |
+| same | A violation by an `FnTool` that declares `Residue` and returns no token moves the unit to `Committed` and demotes the tool. A second moves it to `Breached`. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. This case covers the demotion clause of V6 of the [phase 0 record](DESIGN-2972-0-types.md#7-verus-proof-targets). | 1, 3 |
 | same | A turn with no `classes`: `Enforce` denies with "call the tool again", `Shadow` records it as unclassified. | 1 |
 | same | A run with no opt-in replays byte-identically. An in-flight run that crosses the deploy stays `Off`. A run's vocab stays fixed. | 1 |
 | same | A history from before the patch, with an approved call and a durable fan-out, replays under `for_replay_strict`. | 1, 2 |
 | same | Two heartbeat ticks, each sending one waived email, both pass. Without the waiver each parks with a notice. | 1 |
+| same | A waiver with `sources: [heartbeat]` lowers a tick's cell and not a run's. | 1 |
+| same | An expired waiver does not lower a cell. The clock is injected. | 1 |
+| same | A call whose class is `Unknown` asks despite a top-cell waiver. | 1 |
 | `crates/autumn-harvest-agent/tests/fan_out.rs` | Under `Enforce` two delegations run serially with no `SerialReason`, and the second pivot asks. Under `Shadow` they run as child workflows and count two opaque P. | 1 |
 | `crates/autumn-harvest-agent/tests/durable_peers.rs` | An Ask to a peer that is not read-only commits the unit at the send, also when the reply times out. Under `Enforce`, a read-only Ask stays Local, and the receiver refuses the memory tool. A post-pivot Ask parks before the send. | 1 |
 | `crates/autumn-harvest-agent/tests/durable_agent.rs` | Op A sends and books a follow-up; op B runs; the follow-up starts `Committed`. With `max_ops_per_run = 1` the seed crosses continue-as-new. A state without the seed starts the follow-up `Committed`. | 1 |
@@ -305,9 +339,14 @@ row for an opted-in run under a ceiling of `Off`.
 - Ships: unit state, the phase machine, the follow-up seed and durable-peer
   roles.
 - Ships: waivers, `attended`, the fan-out bound and the speculative rule.
-- Ships: the shadow counters and a guide section in `docs/agent-adapter.md`.
-  The counters record the declared class and the basis of each call. A
-  later phase can then recompute the approval load under its own rules.
+- Ships: the counters of the [hub wire shapes](DESIGN-2972.md#13-wire-shapes)
+  in `Tree.rev`, `AgentReport.reversibility` and `AgentState.reversibility`,
+  and a guide section in `docs/agent-adapter.md`.
+- The counters count calls per (scope, declared class, basis), with the
+  attended subset. A later phase can then recompute the table load under
+  its own rules.
+- Ships: the `harvest.agent.reversibility.*` metrics, emitted once per
+  segment tree end and gated by `durable_replay_suppresses`.
 - Allows: `Shadow` only. The harness refuses an `Enforce` ceiling.
 - Gate: V7 to V10 and the `Shadow` rows of phase 1 in
   [section 9](#9-tests).
@@ -320,7 +359,7 @@ Phase 1 also passes the audits of the
 ## 11. Open questions
 
 The hub keeps the numbers of the open questions. This record owns these
-four.
+four. Questions 20 and 21 are closed.
 
 **17.** Fan-out under `Enforce` gives up parallelism. A sealed child unit
 could restore it.
@@ -328,7 +367,24 @@ could restore it.
 **18.** A unit carried in a new `Mandate` key would let a read-write peer
 count as C.
 
-**20.** The waiver shape: one or a list, mode filters, expiry on the activity
-clock, and seeds from `allow_actions` and `unattended_memory_writes`.
+**20.** Closed by #2981. The [hub wire shapes](DESIGN-2972.md#13-wire-shapes)
+hold each field, its type, its serde rule, its catch-all and the reason:
 
-**21.** The exact shape of the shadow counters and the metric names.
+- one waiver per exact cell;
+- `kind` is `native` or `mcp`, with an inert `Unknown`;
+- `tool`, `server` and `entry_digest` are required strings;
+- `scope` is a strict `ToolEffect`;
+- `class` is a `Reversibility` whose `Unknown` is inert;
+- `sources` is a required set and needs at least one element; an unknown
+  element is inert;
+- `expires_at` is a required key, `null` means never, RFC 3339, read on the
+  activity clock;
+- the outer lists default and are skipped when empty;
+- no `RevMode` filter;
+- no seeds;
+- `GATE_KEYS`;
+- `ModelTurn.waived` feeds question 21.
+
+**21.** Closed by #2982. The [hub wire shapes](DESIGN-2972.md#13-wire-shapes)
+name each field, the per-call bound, the content of
+`AgentState.reversibility` and each metric with its labels and emit point.

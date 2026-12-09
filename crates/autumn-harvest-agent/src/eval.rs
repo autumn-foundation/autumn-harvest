@@ -2319,6 +2319,8 @@ mod tests {
             releases: Vec::new(),
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         }
     }
 
@@ -2694,6 +2696,7 @@ mod tests {
                 resets: 0,
                 answer_rejections: Vec::new(),
                 parked_until_ms: None,
+                reversibility: None,
             })
         };
         let done = report(crate::AgentStop::Completed);

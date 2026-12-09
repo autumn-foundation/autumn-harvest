@@ -66,7 +66,15 @@ pub const POLICY_KEYS: [&str; 7] = [
     "refine_policy",
 ];
 
-/// The first key of `value` that names a policy setting, or `None`.
+/// The keys of the reversibility gate of a run (issues #2981 and #2989).
+///
+/// Only an operator sets them, through the profile or the task of the app.
+/// A `ProfileOverlay`, a refine input and an `AgentOp` refuse each one, so
+/// the refine loop cannot lower its own gate.
+pub const GATE_KEYS: [&str; 3] = ["waivers", "attended", "reversibility"];
+
+/// The first key of `value` that names a policy setting or a gate key of
+/// [`GATE_KEYS`], or `None`.
 ///
 /// A decoder of a type that must never carry a policy calls it first.
 #[must_use]
@@ -74,6 +82,7 @@ pub fn policy_key(value: &Value) -> Option<&'static str> {
     let object = value.as_object()?;
     POLICY_KEYS
         .into_iter()
+        .chain(GATE_KEYS)
         .find(|key| object.contains_key(*key))
 }
 
@@ -1057,7 +1066,7 @@ mod tests {
 
     #[test]
     fn no_overlay_or_input_decodes_a_policy_key() {
-        for key in POLICY_KEYS {
+        for key in POLICY_KEYS.into_iter().chain(GATE_KEYS) {
             let overlay = json!({ "system": "Hi.", key: {} });
             assert!(
                 serde_json::from_value::<ProfileOverlay>(overlay).is_err(),
@@ -1096,8 +1105,10 @@ mod tests {
         let good = serde_json::to_value(&request).expect("encode");
         assert!(serde_json::from_value::<crate::refine::ProposeRequest>(good.clone()).is_ok());
         // `ceilings` is a field of the request: the resolved ceilings of
-        // the recorded policy read. Each other key is refused.
-        for key in POLICY_KEYS.into_iter().filter(|key| *key != "ceilings") {
+        // the recorded policy read. Each other key is refused. The profile
+        // of the request may hold a gate key, but the request may not.
+        let keys = POLICY_KEYS.into_iter().chain(GATE_KEYS);
+        for key in keys.filter(|key| *key != "ceilings") {
             let mut bad = good.clone();
             bad[key] = json!(1);
             assert!(

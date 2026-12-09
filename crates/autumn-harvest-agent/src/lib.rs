@@ -137,6 +137,7 @@ pub mod recall;
 pub mod refine;
 pub mod reserved;
 pub mod response_cache;
+pub mod reversibility;
 pub mod sampling;
 #[cfg(feature = "sandbox")]
 pub mod sandbox;
@@ -246,6 +247,11 @@ pub use reserved::{
 pub use response_cache::{
     CacheIndex, CacheKey, CacheScope, InMemoryCacheIndex, KeyTenant, ResponseCache,
 };
+pub use reversibility::{
+    Basis, Builtin, CallClass, Confined, Demotion, IrreversibleEffect, OutcomeKind, Residue,
+    RevCall, RevCounters, RevMode, RevTurn, Reversibility, SeedPhase, UnitSeed, UnknownCause,
+    UnknownOutcome, Waiver, WaiverSource,
+};
 pub use score::{
     Answered, ExactMatch, FiniteF64, JsonSchema, MAX_REJECT_REASON_BYTES, NonFinite, SampleScore,
     ScoreContext, ScoreInput, ScoreRequest, Scorer, ToolRecord, Verdict, agent_sample_score,
@@ -257,7 +263,7 @@ pub use stores::{PostgresEpisodeStore, PostgresMemoryStore, PostgresTranscriptSt
 #[cfg(feature = "sqlite")]
 pub use stores::{SqliteEpisodeStore, SqliteMemoryStore, SqliteTranscriptStore};
 pub use sweep_tool::{SWEEP_TOOL, SweepSpend, SweepTool, SweepToolResult, SweepToolRow};
-pub use tool::{FnTool, Tool, ToolContext, ToolEffect};
+pub use tool::{FnTool, Tool, ToolContext, ToolEffect, declared_retriable};
 pub use transcript::{InMemoryTranscriptStore, PrefixRef, TranscriptStore, WindowOwner};
 pub use types::{
     AgentReport, AgentStop, AgentTask, MAX_PARALLEL_CHILDREN, ModelTurn, ModelTurnRequest,

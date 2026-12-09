@@ -382,6 +382,8 @@ impl Progress {
             resets: self.reset.count,
             answer_rejections: self.rejections.clone(),
             parked_until_ms: self.parked_until,
+            // Phase 1 of issue #2972 fills it from the tree.
+            reversibility: None,
         }
     }
 
@@ -593,6 +595,8 @@ fn next_request(
         skills: !task.skills.is_empty(),
         allowed_effects: task.allowed_effects.clone(),
         draw: task.draw.as_ref().map(|draw| draw.id),
+        // Phase 1 of issue #2972 sets it for an opted-in run.
+        rev: None,
     }
 }
 
@@ -2398,6 +2402,8 @@ async fn run_tool(
         probe_effects: task.probe.map(crate::types::Probe::effects),
         principal: task.principal.clone(),
         authorization_waits: 0,
+        rev: None,
+        approval: None,
     };
     if wants_skill {
         request.skill = Some(skill::lookup(
@@ -2870,6 +2876,11 @@ async fn delegate(
         is_error: stop != AgentStop::Completed,
         workspace: None,
         authorization: None,
+        class: None,
+        residue: Vec::new(),
+        irreversible: Vec::new(),
+        kind: None,
+        unknown: None,
     })
 }
 
@@ -3314,6 +3325,11 @@ fn merge_child(
         is_error: report.stop != AgentStop::Completed,
         workspace: None,
         authorization: None,
+        class: None,
+        residue: Vec::new(),
+        irreversible: Vec::new(),
+        kind: None,
+        unknown: None,
     }
 }
 
@@ -3562,6 +3578,11 @@ fn peer_outcome(
                     is_error: reply.stop != Some(AgentStop::Completed),
                     workspace: None,
                     authorization: None,
+                    class: None,
+                    residue: Vec::new(),
+                    irreversible: Vec::new(),
+                    kind: None,
+                    unknown: None,
                 }
             }
         }
@@ -3593,6 +3614,11 @@ fn peer_outcome(
                     is_error: true,
                     workspace: None,
                     authorization: None,
+                    class: None,
+                    residue: Vec::new(),
+                    irreversible: Vec::new(),
+                    kind: None,
+                    unknown: None,
                 }
             } else {
                 ToolOutcome::error(&missing.legacy(&peer.name))
@@ -3774,6 +3800,12 @@ fn child_task(
         // A child acts for the end user of its parent (issue #2954).
         principal: task.principal.clone(),
         authorization_timeout_secs: task.authorization_timeout_secs,
+        // A child takes the defaults. Issues #2997 and #3001 copy the three
+        // values only when the mode is not `Off`. So a run with no opt-in
+        // keeps the old child input bytes.
+        attended: false,
+        reversibility: None,
+        waivers: Box::default(),
     }
 }
 
@@ -3834,6 +3866,11 @@ fn refused(refusal: Refusal, peer: &str) -> ToolOutcome {
         is_error: true,
         workspace: None,
         authorization: None,
+        class: None,
+        residue: Vec::new(),
+        irreversible: Vec::new(),
+        kind: None,
+        unknown: None,
     }
 }
 
@@ -4248,6 +4285,50 @@ mod tests {
     use proptest::prelude::*;
     use serde_json::json;
 
+    /// The parents of [`child_task_input_bytes_unchanged_without_opt_in`].
+    /// None opts in, though the second sets every reversibility field but
+    /// the mode.
+    fn parents_without_opt_in() -> [AgentTask; 2] {
+        let parent = AgentTask::new("plan the trip")
+            .session(crate::SessionId::new("support/acct-1"))
+            .tenant("acme")
+            .model("big")
+            .stream()
+            .parallel_children(4)
+            .unattended()
+            .principal(crate::Principal::end_user("u-1"))
+            .authorization_timeout(Duration::from_secs(90));
+        let waived = AgentTask {
+            attended: true,
+            reversibility: Some(crate::RevMode::Off),
+            waivers: Box::new([crate::Waiver::Native {
+                tool: "search".to_owned(),
+                scope: crate::ToolEffect::ReadOnly,
+                class: crate::Reversibility::Clean,
+                sources: BTreeSet::from([crate::WaiverSource::Run]),
+                expires_at: None,
+            }]),
+            ..parent.clone()
+        };
+        [parent, waived]
+    }
+
+    /// Hub section 5, criterion 1, the task share (issue #2989). A run with
+    /// no opt-in starts each child with the bytes of a pinned input. The
+    /// fixture holds the bytes that `trunk-dev` at `ac29833` gives for the
+    /// first parent, before any reversibility field existed.
+    #[test]
+    fn child_task_input_bytes_unchanged_without_opt_in() {
+        const PINNED: &str = include_str!("../tests/fixtures/child_task_input_2989.json");
+        let peer = Peer::new("researcher", "Finds facts.").model("small");
+        for parent in parents_without_opt_in() {
+            let mandate = Mandate::new("planner").peers(["researcher"]);
+            let child = child_task(&parent, &peer, "find it".into(), mandate, Some(500));
+            let bytes = serde_json::to_string(&child).expect("the child task encodes");
+            assert_eq!(bytes, PINNED.trim_end());
+        }
+    }
+
     #[test]
     fn a_delegated_child_acts_for_the_end_user_of_its_parent() {
         let parent = AgentTask::new("go")
@@ -4603,6 +4684,8 @@ mod tests {
             releases: vec![rule(&["x"]), rule(&["denied"]), rule(&["y"])],
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         };
         let (exercised, released) = flow_after(&tree, &turn);
         assert_eq!(

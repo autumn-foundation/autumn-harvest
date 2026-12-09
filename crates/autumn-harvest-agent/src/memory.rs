@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentError, ErrorKind};
 use crate::model::BoxFuture;
+use crate::reversibility::{Builtin, Reversibility};
 use crate::tool::{Tool, ToolContext, ToolEffect};
 
 /// The name of the built-in memory tool.
@@ -1048,6 +1049,27 @@ impl Tool for MemoryTool {
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::Internal
+    }
+
+    /// An edit persists, and later runs read it. Phase 3 of issue #2972
+    /// ships its compensation. Until then the clamp reads the class as
+    /// `Irreversible` (issue #2990).
+    fn reversibility(&self) -> Reversibility {
+        Reversibility::Residue
+    }
+
+    /// An edit names the key of its call, so a repeat lands once.
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    fn retriable(&self) -> bool {
+        true
+    }
+
+    /// The marker puts the tool on the trusted R list (issue #2990).
+    fn builtin(&self) -> Option<Builtin> {
+        Some(Builtin::entry::<Self>(MEMORY_TOOL))
     }
 
     fn execute<'a>(

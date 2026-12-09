@@ -13,6 +13,8 @@ The plan is split into one record per phase, listed in the
 shared model, the rules that span phases and the cross-cutting questions.
 
 Tracking issue: #2972. This record read the facts below at commit `6c94681`.
+[Section 29 of the agent guide](../agent-adapter.md#29-reversibility-of-agent-writes-issue-2972)
+documents what has shipped for an app author.
 
 **No new `WorkflowEvent` variant. No new writer of `harvest_events`. No
 Postgres migration in phases 0 to 4.** The change adds new activities, one
@@ -276,12 +278,12 @@ Each row names two positions that the planning weighed against each other.
 | # | Conflict | Resolution | Reason |
 |---|---|---|---|
 | M1 | One position refuses a pending-gated call at once in an unattended run. The other parks every Ask, attended or not. | One Ask rule. A pending gate parks like any Ask. A probe refuses at once. | `gated_call` sends a notice to every run except a probe (`workflow.rs:2183-2193`). So an operator can answer an unattended Ask. `can_wait` encodes ADR 0022: an end user cannot connect for an unattended run. The pending gate waits for an operator, as an approval does. Under `Enforce` a probe never makes a pending entry (the speculative runs of the [phase 1 record][p1]). |
-| M2 | One position reads `retriable()` as "a repeat under the same key changes nothing". The other adds "and a repeat fails only for a transient cause". | Two declarations. `idempotent()` gates re-execution and the default reconcile. `retriable()` implies `idempotent()`. It gates the R role only on a trusted basis ([section 1.5](#15-units-and-the-pivot-rule)). | `swarm_submit` is keyed but the gate can refuse it for good (`swarm/tools.rs:4-6`). Its re-execution is safe. Forward recovery after a pivot is not. |
+| M2 | One position reads `retriable()` as "a repeat under the same key changes nothing". The other adds "and a repeat fails only for a transient cause". | Two declarations. `idempotent()` gates re-execution and the default reconcile. `retriable()` implies `idempotent()`. It gates the R role only on a trusted basis ([section 1.5](#15-units-and-the-pivot-rule)). | `swarm_submit` is keyed but the gate can refuse it for good (`swarm/tools.rs:309-324`). Its re-execution is safe. Forward recovery after a pivot is not. |
 | M3 | Two signatures for `reconcile`, with defaults `Unknowable` and `Unknown`. | One signature with `input`, an optional capture and the `ToolContext`. The result is `Landed`, `NotLanded` or `Unknowable`. | The context gives the effect key. The capture exists only from phase 3. |
 | M4 | One position allows `NotLanded` when "the target dedupes the key". The other says that a dedupe without pre-emption is no fence. | `NotLanded` needs a strongly consistent lookup by key and a fence that the reconcile itself applied. | A delayed forward request can be the first one that the target sees. A dedupe then accepts it (K5). The harness half of the contract does not stop a zombie on another worker after a lease giveback (`claimed_task.rs:374-384`). |
 | M5 | One position reads the mode from the harness alone. The other needs a task opt-in, because a marker in every run changes every history. | Effective mode = the smaller of the task opt-in and the harness ceiling. Each phase that adds workflow commands has its own patch id. | A run with no opt-in records no marker. A run that started under an older phase never schedules the commands of a later phase on replay. |
 | M6 | One position accepts the drain precondition for a dropped `ToolCallRequest.rev`. The other calls the drain precondition insufficient and adds the activity name `agent_tool_effect`. | Both, each where it fits. A dropped `rev` fails safe enough under drain. A request with a precondition or an undo intent goes to `agent_tool_effect`. | Without `rev` the workflow gate still decided, and strict clamps still bind draws (`sampling/draws.rs:279-295`). Without a precondition, a write runs unguarded. A capability miss fails such a run past its redelivery budget (`worker/config.rs:181-186`). So drain is still the liveness precondition. |
-| M7 | One position uses `OutcomeKind::Other`. The other makes workflow-read enums strict. | Every workflow-read enum has a catch-all value. Workflow code meets it through the contained-panic path. | A strict decode error fails the run (`workflow.rs:2480-2481`). A contained panic re-dispatches the task, bounded by `workflow_panic_max_attempts` (`worker/strikes.rs:169-199`). The vocab clamp and the drain precondition keep this off the normal path. `OutcomeKind` names its catch-all `Other`, because `Unknown` is a real outcome kind. |
+| M7 | One position uses `OutcomeKind::Other`. The other makes workflow-read enums strict. | Every workflow-read enum has a catch-all value. Workflow code meets it through the contained-panic path. | A strict decode error fails the run (`workflow.rs:2480-2481`). A contained panic re-dispatches the task, bounded by `workflow_panic_max_attempts` (`worker/strikes.rs:169-199`). The vocab clamp and the drain precondition keep this off the normal path. `OutcomeKind` names its catch-all `Other`, because `Unknown` is a real outcome kind. `UnitSeed.phase` maps its catch-all to `Breached`, because `AgentState` crosses runs and a panic would stop a durable agent at each follow-up op. The vocab keeps the map the same in every binary (#2983). |
 | M8 | One position says no migration and no Ledger profile change. The other adds a SQLite column. | No Postgres migration in phases 0 to 4. One additive SQLite column. The SQLite Ledger profiles of the claim and the two reclaims change. | The first position covered the unit state only. Phase 5 needs its own Postgres migration (the storage section of the [phase 5 record][p5]). |
 | M9 | Always-on activity changes and byte-identical histories for runs with no opt-in. | The activity sets `kind` only when the request carries `rev`, and on the outcomes that the fault paths P1 to P3 make. The workflow sets `ToolCallRequest.approval`, `AgentTask.attended` and `AgentTask.waivers` only when the effective mode is not `Off`. | A run with no opt-in and no fault then records the same bytes. A strict replay compares activity inputs (`crates/autumn-harvest/src/context/workflow/new.rs:210-226`). The matcher compares the input of a child workflow (`replay/tests.rs:1506-1524`). A fault path changes the content anyway. |
 
@@ -387,8 +389,9 @@ pub struct CallClass {
     pub scope: ToolEffect,
     pub class: Reversibility,   // the bound at decision time
     pub basis: Basis,
-    pub retriable: bool,
+    pub retriable: bool,        // effective R eligibility, set by the harness
     pub confined: bool,
+    pub declared: Option<Reversibility>, // None: equals class. Only the counters read it.
 }
 ```
 
@@ -409,6 +412,17 @@ pub struct CallClass {
 - `HarnessVerified` needs `confinement().is_some()`, or a harness built-in
   on the fixed list of the built-in declarations in the
   [phase 0 record][p0]. An app tool never gets it.
+- The fixed list holds the `ReadOnly` built-ins `load_skill` and
+  `swarm_board`. So the clamp never raises them. A trusted `ReadOnly` call
+  is one whose `CallClass` records scope `ReadOnly` and basis
+  `HarnessVerified`. An app `ReadOnly` tool gets no such basis (#2980).
+- `CallClass.retriable` records the effective R eligibility. The harness
+  sets it only for a `Builtin` entry on the trusted R list whose
+  `retriable()` and `idempotent()` hold. An app tool records `false`. An
+  old payload decodes it as `false`, which reads as P (#2980).
+- The model-turn activity sets `declared` to the class that the tool
+  declared, before the clamp and any demotion. A dropped value counts at
+  the bound. The gate and the kernel never read `declared` (#2982).
 - A workspace tool that is not confined can also reach a remote target.
   Its class is the maximum of `Clean` for its files and its declared class
   for any other target. Its basis is at best `Declared`. Its remote part
@@ -443,8 +457,8 @@ Each new method is provided, so no app tool breaks.
 Phases 0, 2 and 3 add the methods. The Tool API section of each record holds
 its rows, defaults and notes:
 
-- [phase 0][p0]: `reversibility`, `idempotent`, `retriable` and
-  `confinement`;
+- [phase 0][p0]: `reversibility`, `idempotent`, `retriable`,
+  `confinement` and `builtin`;
 - [phase 2][p2]: `reconciles` and `reconcile`, `ErrorKind::Refused`, and
   `ToolContext.attempt` and `ToolContext.approval`;
 - [phase 3][p3]: `compensates`, `captures`, `classify`, `execute_effect` and
@@ -452,26 +466,33 @@ its rows, defaults and notes:
 
 ### 1.3 Wire shapes
 
-Every new field is `serde(default, skip_serializing_if)`. A new semantic is a
-new variant name, never a new field on an old variant, because serde drops an
-unknown field without error. Every enum with data is internally tagged with a
+Every new field on an existing type is `serde(default, skip_serializing_if)`.
+A new type that exists only under opt-in (`RevTurn`, `RevCall`) has required
+fields and `deny_unknown_fields`. Any other new type may also require its
+inner keys, because no old JSON holds it. A new semantic is a new variant
+name, never a new field on an old variant, because serde drops an unknown
+field without error. Every enum with data is internally tagged with a
 catch-all unit variant. An externally tagged enum fails on an unknown data
 variant.
 
 | Type | New field | Read by | Phase |
 |---|---|---|---|
-| `ModelTurnRequest` | `rev: Option<RevTurn { mode, vocab, attended, waivers, speculative }>` | model-turn activity | 1 |
+| `ModelTurnRequest` | `rev: Option<RevTurn { mode, vocab, attended, waivers, speculative }>`; `RevTurn.waivers` holds only the entries whose `sources` hold the segment source | model-turn activity | 1 |
 | `ModelTurn` | `classes: Vec<CallClass>`, parallel to `decisions` | workflow | 1 |
-| `ToolCallRequest` | `rev: Option<RevCall { bound: ClassWire, scope, retriable, speculative }>` | tool-call activity | 1 |
+| `ModelTurn` | `waived: Vec<u32>`, the indexes of `decisions` whose cell a live waiver lowered | export, counters | 1 |
+| `ToolCallRequest` | `rev: Option<RevCall { bound: Reversibility, scope, retriable, speculative, mode, vocab }>` | tool-call activity | 1 |
 | `ToolCallRequest` | `approval: Option<String>` | tool-call activity | 2 |
 | `ToolCallRequest` | `precondition: Option<Precondition>`, `undo_intent`, `entry_digest` | `agent_tool_effect` only | 3, 4 |
 | `ToolOutcome` | `kind: Option<OutcomeKind>`, `unknown: Option<UnknownOutcome>` | workflow | 2 |
-| `ToolOutcome` | `class: Option<CallClass>`, `residue`, `irreversible` | workflow | 1 |
+| `ToolOutcome` | `class: Option<CallClass>`, `residue: Vec<Residue>`, `irreversible: Vec<IrreversibleEffect>` | workflow | 1 |
 | `ToolOutcome` | `undo: Option<Box<UndoToken>>` | workflow | 3 |
-| `AgentTask` | `attended: bool`, `reversibility: Option<RevMode>`, `waivers: Option<Box<[Waiver]>>` | workflow | 1 |
-| `AgentProfile` | `reversibility`, `waivers` | profile read | 1 |
-| `AgentState` | `followup_unit: Option<UnitSeed>`, `demoted`, `violations`, `unresolved`, `reversibility` | durable agent | 1, 2 |
-| `AgentReport` | `reversibility: Option<RevCounters>` | app | 1 |
+| `AgentTask` | `attended: bool`, `reversibility: Option<RevMode>`, `waivers: Box<[Waiver]>` | workflow | 1 |
+| `AgentProfile` | `reversibility: Option<RevMode>`, `waivers: Vec<Waiver>` | profile read | 1 |
+| `AgentState` | `followup_unit: Option<UnitSeed>`, `demoted: BTreeMap<String, Demotion>`, `violations: u32`, `unresolved` (phase 2), `reversibility: Option<Box<RevCounters>>` | durable agent | 1, 2 |
+| `AgentReport` | `reversibility: Option<Box<RevCounters>>`, over the whole run tree, fan-out children included; `None` when the effective mode is `Off` | app | 1 |
+
+`AgentState.reversibility` holds the cumulative counters of the current
+incarnation. It never holds the mode.
 
 ```rust
 #[serde(rename_all = "snake_case")]
@@ -488,6 +509,341 @@ here. The [phase 1 record][p1] holds the `AgentTask` notes and the
 `child_task` rule. The [phase 2 record][p2] first produces `OutcomeKind` and
 `UnknownOutcome`.
 
+**Mode, turn, call and seed (#2983).**
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevMode { Off, Shadow, Enforce, #[serde(other)] Unknown }
+impl RevMode {
+    pub const fn rank(self) -> u8 {
+        match self { Self::Off => 0, Self::Shadow => 1, Self::Enforce => 2, Self::Unknown => 3 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevTurn { pub mode: RevMode, pub vocab: u32, pub attended: bool,
+                     pub waivers: Box<[Waiver]>, pub speculative: bool }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevCall { pub bound: Reversibility, pub scope: ToolEffect,
+                     pub retriable: bool, pub speculative: bool,
+                     pub mode: RevMode, pub vocab: u32 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedPhase { Open, Committed, Breached, #[serde(other)] Unknown }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitSeed {
+    #[serde(default)] pub seq: u32,
+    #[serde(default = "SeedPhase::unknown")] pub phase: SeedPhase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IrreversibleEffect { Delivered { code: String }, #[serde(other)] Unknown }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Demotion { pub violations: u32 }   // every later field takes a default
+```
+
+The fields on existing types take these attributes:
+
+```rust
+// ToolOutcome
+#[serde(default, skip_serializing_if = "Option::is_none")] pub class: Option<CallClass>,
+#[serde(default, skip_serializing_if = "Vec::is_empty")]   pub residue: Vec<Residue>,
+#[serde(default, skip_serializing_if = "Vec::is_empty")]   pub irreversible: Vec<IrreversibleEffect>,
+// AgentTask (the hand-written Deserialize keeps the sampling refusal first)
+#[serde(default, skip_serializing_if = "Option::is_none")] pub reversibility: Option<RevMode>,
+#[serde(default, skip_serializing_if = "is_false")]        pub attended: bool,
+// AgentProfile
+#[serde(default, skip_serializing_if = "Option::is_none")] pub reversibility: Option<RevMode>,
+// AgentState (container #[serde(default)])
+#[serde(skip_serializing_if = "Option::is_none")]   pub followup_unit: Option<UnitSeed>,
+#[serde(skip_serializing_if = "BTreeMap::is_empty")] pub demoted: BTreeMap<String, Demotion>,
+#[serde(skip_serializing_if = "is_zero_u32")]       pub violations: u32,
+#[serde(skip_serializing_if = "Option::is_none")]   pub reversibility: Option<Box<RevCounters>>,
+// kernel, no serde
+pub fn emit(c: Reversibility, vocab: u32) -> Reversibility;
+// wire module
+impl SeedPhase { pub fn to_phase(self, vocab: u32) -> Phase; }
+```
+
+- The class on the wire is `Reversibility`, a bare string. `RevCall.bound`
+  uses it. No separate class enum exists. The bound is `CallClass.class` at
+  decision time, so one concept has one encoding and one vocab table.
+- `RevTurn` and `RevCall` exist only under opt-in. Each field is required
+  and always written. A later field takes `serde(default)`. An old activity
+  then fails the decode and does not run the call, which fails closed.
+- `scope` stays the strict `ToolEffect`. A default of `External` would make
+  the scope re-check pass every call.
+- `speculative`, `attended` and `retriable` are required. A default of
+  `false` for `speculative` would be the lax reading.
+- An activity that decodes `RevTurn.mode` or `RevCall.mode` as `Unknown`
+  acts as the strictest mode that its binary implements. A phase 1 binary
+  reads it as `Shadow`.
+- Each value has a vocab index. Every phase 0 value has index 1. `Unknown`
+  and `Other` are inside no vocab. One index covers `Reversibility`,
+  `Basis`, `Residue`, `IrreversibleEffect`, `OutcomeKind`, `UnknownCause`
+  and `SeedPhase`.
+- `vocab` is 1 plus the leading run of `agent_reversibility_value_<name>`
+  patches that pass. The workflow asks them in the order that the values
+  were added.
+- `emit(c, vocab)` returns `c` when `c` is known and inside the vocab.
+  Otherwise it returns the least known value above `c` inside the vocab.
+- `Irreversible` is inside every vocab, vocab 0 included. `emit` maps
+  `Unknown` to `Irreversible`. So an activity never emits `Unknown` and
+  never lowers a class.
+- The model-turn activity clamps `ModelTurn.classes` with `RevTurn.vocab`.
+  The tool-call activity clamps `ToolOutcome.class` with `RevCall.vocab`.
+- Children and draws ask no value patch. They use vocab 1, which every
+  phase 1 reader decodes.
+
+The tool-call activity treats the bound as this table says. It never reads
+an unreadable bound as top, because a top bound never refuses. It never
+reads one as bottom, because that blames the tool falsely.
+
+| Bound | `Enforce` | `Shadow` |
+|---|---|---|
+| `clean`, `residue`, `irreversible` | Re-check the live class against the bound. | Run, and record the excess. |
+| `unknown`, or outside `RevCall.vocab` | Refuse before `execute` with a `NoEffect` refusal and the text "call the tool again". | Skip the re-check, run as today, record `ToolOutcome.class` and count the call as unclassified. |
+
+- Workflow code that reads a value outside the run's vocab takes the
+  contained-panic path of [M7](#04-conflicts-resolved-against-the-code).
+  The pure kernel still gates `Unknown` as top.
+- `SeedPhase::to_phase` maps a known value inside the reading op's vocab to
+  its own phase. It maps `Unknown`, or a value outside that vocab, to
+  `Breached`. A seed with no `phase` is malformed, so it also reads as
+  `Breached`.
+- A missing seed still starts `Committed`. The op reads the seed after
+  step 5 of [section 2.1](#21-mode) asks the value patches.
+- The writer of a seed uses an exact `From<Phase> for SeedPhase`, which
+  never writes `Unknown`. The kernel `Phase` and its Verus copy stay free of
+  serde.
+- An `irreversible` element and a `residue` element hold a fixed code, never
+  remote text. The workflow never branches on them. An activity emits an
+  element kind outside the vocab as `Delivered`, and keeps its code.
+- A `demoted` key is the tool key of a waiver. A native tool carries its
+  `native:` origin. An imported tool is keyed `(server, tool, entry_digest)`.
+  So a new digest of an imported tool is a new key.
+- The key text of a native tool is `native:` and the tool name. The key
+  text of an imported tool is `mcp:` and the JSON array
+  `[server, tool, entry_digest]`. A server name can hold `:`, so a plain
+  join would let two tools share a key. `reversibility::native_key` and
+  `reversibility::mcp_key` build each key, and `Waiver::tool_key` uses
+  them. The demotion writer and the waiver matcher use the same functions.
+- A native demotion clears only by an operator action. An older reader that
+  drops a later `Demotion` field keeps the demotion.
+- `violations` saturates. It is the V6 cumulative count.
+- The value name `unknown` is reserved in `Reversibility`, `RevMode` and
+  `SeedPhase`.
+- No wire enum derives `Default` or `Ord`. The function `rank` gives the
+  order of `RevMode`. `WaiverSource` derives `Ord` only for its set.
+- Each type that `ToolOutcome` or `AgentProfile` holds derives `Eq`. No
+  field is an `f64`.
+
+**Waivers (#2981).**
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum Waiver {
+    Native {
+        tool: String,
+        scope: ToolEffect,
+        class: Reversibility,
+        sources: BTreeSet<WaiverSource>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        expires_at: Option<Timestamp>, // autumn_harvest::time::Timestamp
+    },
+    Mcp {
+        server: String,
+        tool: String,
+        entry_digest: String, // sha256:<hex>
+        scope: ToolEffect,
+        class: Reversibility,
+        sources: BTreeSet<WaiverSource>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        expires_at: Option<Timestamp>,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WaiverSource { Run, Heartbeat, Followup, Peer, #[serde(other)] Unknown }
+
+// Carriers
+// AgentTask:    #[serde(default, skip_serializing_if = "<[_]>::is_empty")] pub waivers: Box<[Waiver]>,
+// AgentProfile: #[serde(default, skip_serializing_if = "Vec::is_empty")]   pub waivers: Vec<Waiver>,
+// ModelTurn:    #[serde(default, skip_serializing_if = "Vec::is_empty")]   pub waived: Vec<u32>,
+// RevTurn:      pub waivers: Box<[Waiver]>, required like every RevTurn field
+```
+
+| Field | Type | Serde | Catch-all | Reason |
+|---|---|---|---|---|
+| `kind` | tag | required | Another value gives `Unknown`, which matches nothing. | A later shape is a new variant, and an old reader reads it as inert. A missing tag fails, so nothing reads as `native` by default. |
+| `tool` | `String` | required | None. An unregistered name matches nothing. | An exact byte match against the registry. |
+| `server`, `entry_digest` (`mcp`) | `String` | required | None. | The #3058 key. A live digest that differs voids the waiver. |
+| `scope` | `ToolEffect` | required, strict | None. An unknown value fails the decode. | ADR 0023 keeps the recorded effect strings fixed. One name can have two scopes (`sandbox.rs:217-228`). |
+| `class` | `Reversibility` | required | `Unknown`, which matches no row. | A future class never lowers a cell. |
+| `sources` | `BTreeSet<WaiverSource>` | required; an empty set is inert, and harness build refuses it | An `Unknown` element matches no segment. | An operator limits a grant to segments. A new source inherits nothing. |
+| `expires_at` | `Option<Timestamp>`, RFC 3339 | key required, `null` means never, always written | None. A malformed value fails. | The `Ceilings` rule: a missing key must not mean no limit. The activity clock reads it. |
+| container | — | `deny_unknown_fields` on each known variant | — | The `ProbeWire` rule (`types.rs:97-103`). A typo must not become a permanent grant. |
+| outer lists | `Box` or `Vec` | `default`, skipped when empty | — | One encoding of none keeps M9 byte identity. |
+
+- One waiver covers one exact cell. A carrier holds a flat list. Each entry
+  has its own sources and its own expiry.
+- A later qualifier is a new variant, never a field on `native` or `mcp`.
+- Each new `Waiver` variant and each new `WaiverSource` value takes its own
+  `agent_reversibility_value_<name>` patch. Below that patch the workflow
+  reads it as `Unknown`. So a drop or a filter in workflow code gives the
+  same answer on replay.
+- The known names of `WaiverSource` equal the names of `ReportSource`. A
+  unit test pins that, so a fifth `ReportSource` forces a waiver decision.
+- No switch seeds a waiver. `allow_actions` and `unattended_memory_writes`
+  lift a Deny layer. A waiver lowers an Ask.
+- `ModelTurn.waived` is evidence. An old reader that drops it loses a
+  record, but no grant widens.
+- A pure helper `waiver_live(&Waiver, now)` decides liveness. The kernel
+  input stays the `unwaived` bool, so V2 does not change.
+
+**Counters (#2982).**
+
+```rust
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)] #[non_exhaustive]
+pub struct RevCounters {
+    // Each field: #[serde(default, skip_serializing_if = "<zero check>")]
+    pub calls: BasisCells,          // per (scope, declared class, basis)
+    pub attended_calls: BasisCells, // subset of calls made under `attended`
+    pub would_ask: CellCounts,      // term 1 Ask, app term Allow; gate cell
+    pub would_deny: CellCounts,     // term 1 Deny, app term below Deny; gate cell
+    pub pivot_asks: u64,            // term 4 Ask, terms 1 to 3 and app Allow
+    pub speculative_refusals: u64,
+    pub violations: u64,            // observational; the gate never reads it
+    pub unclassified_turns: u64,
+    pub unclassified_outcomes: u64,
+    pub opaque_steps: u64,
+    pub units: u64,                 // units opened, the first included
+    pub shadow_starts: u64,
+    pub enforce_starts: u64,
+    pub pending_gates: u64,         // filled by #3028
+    pub unknown: UnknownCounts,     // filled by #3028
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)] #[non_exhaustive]
+pub struct BasisCells { pub harness_verified: CellCounts, pub capability_derived: CellCounts,
+                        pub probed: CellCounts, pub declared: CellCounts }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)] #[non_exhaustive]
+pub struct CellCounts { pub read_only_clean: u64, pub internal_clean: u64,
+    pub write_clean: u64, pub external_clean: u64, pub internal_residue: u64,
+    pub write_residue: u64, pub external_residue: u64, pub internal_irreversible: u64,
+    pub write_irreversible: u64, pub external_irreversible: u64 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)] #[non_exhaustive]
+pub struct UnknownCounts { pub timeout: u64, pub tool_error: u64, pub rerun: u64,
+                           pub interrupted: u64, pub other: u64 }
+```
+
+- **Counts.** Each field is an integer count, added with `saturating_add`.
+  Each field is skipped when it is zero, so `Some(RevCounters::default())`
+  encodes as `{}`. The counts mean the same in every mode.
+- **Added load.** A gated call adds to at most one of `would_deny`,
+  `speculative_refusals`, `would_ask`, `pivot_asks` and `pending_gates`.
+  It counts only when the reversibility terms 1, 3 and 4 of
+  [section 1.4](#14-policy-table) are stricter than the app term 2. The
+  strictest added term wins, and on a tie the table cell wins:
+  - `would_deny`: term 1 is Deny, and term 2 is below Deny;
+  - `speculative_refusals`: term 3 refused, and term 1 did not deny;
+  - `would_ask`: term 1 is Ask, and term 2 is Allow;
+  - `pivot_asks`: term 4 is Ask, and terms 1 to 3 and term 2 are Allow;
+  - `pending_gates`: the phase 2 pending gate gave Ask, under the
+    condition of `pivot_asks`.
+- **Load sum.** The sum of the added-load counts is exactly the approval
+  and refusal load that the reversibility terms add over the app layers.
+- **Cells.** `calls` and `attended_calls` key on the declared class
+  (`CallClass.declared`). `would_ask` and `would_deny` key on the gate cell:
+  the bound class, with the scope after the `ReadOnly` fold. The two n/a
+  cells gate as `Internal`, so `CellCounts` has ten fields.
+- **Unknown values.** They fold as the gate folds them.
+  `Reversibility::Unknown` goes to `irreversible`. `Basis::Unknown` goes to
+  `declared`. `ReadOnly` above `Clean` goes to the `internal` row. An
+  unknown tool goes to `external_irreversible` under `declared`.
+- **Per-call bound.** The counters keep no per-call list and put no enum on
+  the wire. The type has a fixed size, under 8 KiB of JSON with every field
+  at `u64::MAX`. Per-call facts stay in `ModelTurn.classes` and
+  `ToolOutcome.class`.
+- **Recompute.** `calls` minus `attended_calls` is the exact unattended
+  count. A later phase recomputes the table load with no waivers, which
+  gives an upper bound, because a waiver only lowers.
+- **Other counts.** `units` counts every unit opened, the first one
+  included. A `FollowupDue` op opens none. `opaque_steps` counts `Shadow`
+  fan-out siblings, durable-peer Asks and sweep draws.
+- `unclassified_outcomes` counts an opted-in outcome from a worker that
+  dropped `rev`. `shadow_starts` and `enforce_starts` count the run starts
+  and durable op starts by effective mode. Phase 1 fills only
+  `shadow_starts`.
+- **`AgentReport.reversibility`.** It is `Tree.rev` plus the fan-out child
+  reports, which merge through `merge_child` into `Progress.delegated_rev`.
+  A sibling also counts as one opaque step in the parent, which is a
+  different field.
+- **`AgentState.reversibility`.** It holds the cumulative counters of one
+  incarnation, across ops and continue-as-new. It is `None` until the first
+  op whose effective mode is not `Off`.
+- `fold_segment` adds each op's total, a failed op included. A delete
+  starts a new incarnation and resets it. A memory reset or an erasure
+  keeps it, because it holds no payload.
+- It never holds the mode, unit state, a seed, the demoted map or a
+  pending map. `AgentState.violations` stays the V6 count, and a test
+  asserts that the two violation counts are equal.
+- **Gate separation.** No gate, kernel function or mode read takes a
+  `RevCounters`.
+- **Extension rule.** A new count is a new zero-skipped field or a new
+  `kind` label value. No field is renamed or redefined. This is an
+  exception to the variant rule above, because a dropped count never
+  widens a grant.
+
+Metrics are engine counters, never under `harvest.user.*`. `UserMetrics`
+forces that prefix and refuses `harvest.` (`user_metrics.rs:16`, `:109`).
+
+| Metric | Labels | Note |
+|---|---|---|
+| `harvest.agent.reversibility.calls` | `mode`, `scope`, `class`, `basis` | `class` is the declared class. |
+| `harvest.agent.reversibility.would_ask` | `mode`, `scope`, `class` | `class` is the bound class of the gate cell. |
+| `harvest.agent.reversibility.would_deny` | `mode`, `scope`, `class` | `class` is the bound class of the gate cell. |
+| `harvest.agent.reversibility.events` | `mode`, `kind` | `kind` is `start`, `unit_opened`, `pivot_ask`, `speculative_refusal`, `violation`, `unclassified_turn`, `unclassified_outcome` or `opaque_step`. #3028 adds `pending_gate`. |
+| `harvest.agent.reversibility.unknown_outcomes` | `mode`, `reason` | The name is reserved now. #3028 emits it. |
+
+- `scope`, `class`, `kind` and `reason` reuse the label constants of
+  `labels.rs`. Only `mode` (`shadow` or `enforce`) and `basis` are new.
+- No label holds a tool name, an agent kind, a tenant, a workflow id or a
+  run id (ADR-0001 section 7). Label values come from closed enums or
+  `&'static str`, so about 120 series exist at most.
+- `attended_calls` stays in reports only.
+- Workflow code emits once at the end of each segment tree. For
+  `agent_loop` that is at the `drive()` exits. For a durable op it is
+  before `fold_segment`.
+- It emits from `Tree.rev` only, which starts empty for each run and each
+  op. So each emit is a delta, and a child workflow emits its own counts.
+- It emits only non-zero values, and nothing when the mode is `Off`.
+- `durable_replay_suppresses` (`history.rs:494-505`) gates the emit. The
+  raw predicate of `ctx.metrics()` counts a waiting op signal as replay,
+  so it would drop the op-end emit of a busy durable agent.
+- One projection function destructures `RevCounters` with no `..`. So a new
+  field does not compile until it maps to a metric.
+- Metrics are at least once, the same contract as `ctx.metrics()`. The
+  reports hold the exact numbers.
+
 ### 1.4 Policy table
 
 Cells order as `Allow < Ask < Deny`. Rows are reversibility. Columns are
@@ -501,12 +857,23 @@ scope.
 
 Modifiers apply to the cell first:
 
-- a waiver lowers its own exact `(tool, scope, class)` cell from Ask to
-  Allow, and nothing else;
-- a waiver on an imported tool is keyed `(server, tool, entry_digest)`. A
-  live digest that differs voids it, so a waiver on the top cell does not
-  survive a `tools/list_changed` demotion. A native tool's waiver carries a
-  `native:` origin, so no imported name matches it;
+- a live waiver lowers its own exact gated cell from Ask to Allow, and
+  nothing else. The gated cell is the cell after the `ReadOnly` fold of
+  [section 1.1](#11-two-axes-and-the-call-class) and the basis clamp;
+- a waiver is live when its `sources` hold the segment source, and
+  `expires_at` is null or after the model-turn activity's clock. The
+  workflow never reads a clock for a waiver;
+- a `native` waiver matches a compiled-in tool only. It is the `native:`
+  origin. An `mcp` waiver is keyed `(server, tool, entry_digest)`. A live
+  digest that differs voids it, so a waiver on the top cell does not
+  survive a `tools/list_changed` demotion. Phase 0 ships both. Phase 4 adds
+  matching only;
+- an `Unknown` waiver, class or source matches nothing. A call whose class
+  is `Unknown`, or whose tool is not registered, matches no waiver;
+- waivers apply the same under `Shadow` and `Enforce`. The pivot rule and
+  the pending gate ignore them;
+- no switch seeds a waiver. `allow_actions` and `unattended_memory_writes`
+  lift a Deny layer. A waiver lowers an Ask;
 - `AgentTask.attended` lowers Ask to Allow in the `Clean` and `Residue`
   rows only;
 - an operator profile may set any cell to Deny, and that Deny is absolute;
@@ -525,6 +892,11 @@ The table runs in `decide_calls` as its own `Strictest` layer, so an app
 `by_name` Allow cannot lower it. `decide_calls` sees no workflow state, so
 the pivot rule and the pending gate run in `decide()` and `gated_call`
 (`workflow.rs:2145-2224`).
+
+The table runs in the model-turn activity, so the activity clock decides
+waiver expiry once per turn, and the decision is recorded. Replay never
+reads the clock again. The tool-call re-check does not evaluate waivers,
+because `RevCall` carries none (#2981).
 
 The sources of `attended` and of waivers are in the [phase 1 record][p1].
 
@@ -559,10 +931,17 @@ Unit state in `Tree`, the fan-out bound and the follow-up seed are in the
 
 - Only two sources give a trusted basis for R. One is a harness built-in on
   the fixed list of the built-in declarations in the [phase 0 record][p0],
-  such as `swarm_post`. The other is an operator-pinned manifest entry.
+  such as `swarm_release`. The other is an operator-pinned manifest entry.
 - An app `Tool` that declares `retriable()` on an `Irreversible` call
   counts as P. Each such call is a new irreversible effect, not the retry
   of a pivot. So an app email tool cannot escape the one-pivot rule.
+- `swarm_post` is P for the same reason. Each call with a new call id adds
+  a post that other members read. Its key covers only a re-run of one call
+  (#2980).
+- The workflow reads trust from `ModelTurn.classes`, never from a tool
+  name. R needs `CallClass.retriable`. A trusted `ReadOnly` needs basis
+  `HarnessVerified`. Question 30 asks how a Local-by-name entry gets a
+  recorded fact. Until it closes, such an entry takes the role of its class.
 - The memory tool is `Internal` but writes a store that persists across
   runs. So it is not Local. It takes a role by its class.
 
@@ -584,7 +963,8 @@ Unit state in `Tree`, the fan-out bound and the follow-up seed are in the
     `HarnessVerified`;
   - a call that ran without a needed approval.
 - A violation increments `violations` and the cumulative count in `Tree`.
-  It adds the tool to `Tree.demoted`. It moves `Open` to `Committed`, or
+  It also adds one to the observational `Tree.rev.violations`, which no
+  gate reads (#2982). It adds the tool to `Tree.demoted`. It moves `Open` to `Committed`, or
   `Committed` to `Breached`. It adds no `AgentStop` variant.
 
 **Phase machine.**
@@ -599,7 +979,10 @@ Unit state in `Tree`, the fan-out bound and the follow-up seed are in the
 | Breached | any shared role | Ask | an approval opens a new unit |
 
 - Every unit then matches `C* P? R*`. An R in `Open` commits the unit,
-  because a step that cannot be compensated cannot be rolled back.
+  because a step that cannot be compensated cannot be rolled back. The
+  gate reads the bound role and the phase moves on the outcome role, so
+  the shape reads each step at its outcome role until the unit commits,
+  and at its bound role after. V5 in the [phase 0 record][p0] states it.
 - The approved call is the first step of unit `seq + 1`. Its phase is
   `Open` for C and `Committed` for P or R. The old registry freezes.
 - The boundary text goes in the `RequireApproval` reason that `gated_call`
@@ -1053,10 +1436,12 @@ five steps:
 1. `ctx.try_wait_for_signal(REVERSIBILITY_PROBE)`, the probe of
    `notice_gate` (`workflow.rs:2229-2234`);
 2. the `agent_reversibility` patch;
-3. `ctx.side_effect("agent.reversibility.mode", ...)`, which reads the
-   harness ceiling through `ctx.state::<AgentHarness>()`;
-4. effective mode = the smaller of the task or profile opt-in and the
-   ceiling;
+3. `ctx.side_effect("agent.reversibility.mode", ...)` records the
+   effective `RevMode`. The closure reads the ceiling through
+   `ctx.state::<AgentHarness>()` and takes the lower rank of the opt-in and
+   the ceiling;
+4. the effective mode is the recorded mode. A recorded `Unknown` takes the
+   contained-panic path ([M7](#04-conflicts-resolved-against-the-code));
 5. the later phase patches of [section 2.2](#22-patch-ids), only when the
    effective mode is not `Off`.
 
@@ -1073,11 +1458,28 @@ children and draws use the mode in their parent's task.
 - Phase 1 allows `Shadow` only. The harness refuses an `Enforce` ceiling
   until phase 2 ships, because outcome kinds first exist there.
 
+The mode rules of #2983:
+
+- The rank is `Off < Shadow < Enforce < Unknown`. `RevMode::rank` gives it
+  with an exhaustive match.
+- An unknown opt-in is an opt-in. It records the marker. Its effective mode
+  is the ceiling, so it never reads as `Off`.
+- Replay never recomputes the mode from a decoded opt-in. So an old worker
+  and a new worker cannot diverge, and a later mode may take any rank.
+- The builder refuses an `Unknown` ceiling. Profile registration refuses an
+  `Unknown` opt-in. So a live recording is never `Unknown`.
+- `None` and `Some(Off)` ask nothing. A run reads the task opt-in when it
+  is set, otherwise the profile opt-in.
+- An activity reads an unknown mode as the strictest mode that it
+  implements.
+- Children and draws ask no value patch. They use vocab 1.
+
 | Mode | Behaviour |
 |---|---|
 | `Off` | Today's behaviour. Every old history replays as `Off`. |
 | `Shadow` | Computes classes, cells, pivot state and the pending set. Records would-be Ask and Deny counts, violations and unclassified outcomes. Treats a would-be Ask as approved. Changes nothing. |
 | `Enforce` | Adds the table layer, the pivot rule, the pending gate, the reconcile, the fan-out bound of 1 and the speculative rule. Denies a turn with no `classes` with "call the tool again". |
+| `Unknown` | A mode of a newer release. It is never a ceiling. A recorded `Unknown` fails the workflow task through M7. An activity reads it as its strictest mode. |
 
 ### 2.2 Patch ids
 
@@ -1116,6 +1518,10 @@ replay.
   contained-panic path ([M7](#04-conflicts-resolved-against-the-code)). The
   activity clamps any value outside `vocab` up to the next known value, so
   `Irreversible` stays reachable.
+  - A waiver is the exception. The workflow drops an `Unknown` waiver,
+    because a dropped waiver only raises a cell (#2981).
+  - The seed phase is the exception too. A reader maps a seed value that is
+    unknown or outside the op's vocab to `Breached` (#2983).
 
 The always-on activity fixes P1 to P3 are in the [phase 2 record][p2].
 
@@ -1138,7 +1544,7 @@ codec rotation, stay the only ones. No exception joins the list in
 | Ledger profiles | `docs/ledger/autumn-harvest-sqlite/queue.toml` changes for the claim `SELECT` and the two reclaim statements. No Postgres query text changes before phase 5. Phase 5 adds a profile for each new insert. The [phase 2 record][p2] changes the SQLite profiles. The [phase 5 record][p5] adds the Postgres profiles. |
 | `harvest_events` append-only | No new writer ([section 2.4](#24-no-new-event-rewriter)). |
 | Decision owner fence | No new lock. The new activities take no owner row. |
-| Agent overlays and refine policy | A waiver key joins the refused list beside `POLICY_KEYS`. No overlay or policy row changes. |
+| Agent overlays and refine policy | The keys `waivers`, `attended` and `reversibility` form `GATE_KEYS` beside `POLICY_KEYS`. `policy_key` refuses both lists. No overlay or policy row changes. |
 | Erasure | Tokens and inline before-images sit in erased payload fields. The compensation run holds refs and codes only. A remote before-image expires, and a fixed hook discards it. The export holds keyed digests whose key erasure destroys. |
 | Search attributes | `agent_unknown_outcome` and `agent_compensation_of`. |
 | Management API routes | The fix of [section 1.6](#16-reserved-signal-namespaces) adds a pair of answer routes per kind to `CLASSIFIED_ROUTES` and `ADMIN_SCOPE_ROUTES`, and one audit operation. Phases 2 and 3 add their kinds, and phase 3 adds the post-terminal route. Each generic signal ingress refuses a reserved name. Each generic start ingress refuses a reserved workflow type. |
@@ -1210,7 +1616,7 @@ Each record holds the full Ships, Gate and Risk bullets of its phase.
 
 | Phase | Record | Scope | Gate | Ships, in brief | Status |
 |---|---|---|---|---|---|
-| 0 | [Agree the types][p0] | The types, the built-in declarations and the pure kernel | V1 to V6, the wire and kernel unit tests, the declaration table test and `reversibility_docs.rs` | ADR 0023, these records, a changelog fragment, the phase 0 Tool API rows, the startup lint | not started |
+| 0 | [Agree the types][p0] | The types, the built-in declarations and the pure kernel | V1 to V6, the wire and kernel unit tests, the declaration table test and `reversibility_docs.rs` | ADR 0023, these records, a changelog fragment, the guide section, the phase 0 Tool API rows, the startup lint | landed |
 | 1 | [Shadow first][p1] | Classes, the table layer, the mode, units, waivers, `attended`, the fan-out bound and the speculative rule | V7 to V10 and the `Shadow` test rows of phase 1 | `ModelTurn.classes`, the activity re-check, the patch and vocab, unit state, the shadow counters and a guide section; `Shadow` only | not started |
 | 2 | [The unknown outcome][p2] | The four paths, `earlier_starts`, the reconcile and the pending gate | V11 to V16, the phase 2 test rows, the phase 1 rows that name `Enforce`, the conformance scenario and the tests of [section 1.6](#16-reserved-signal-namespaces) | `ErrorKind::Refused`, `OutcomeKind`, P1 to P4, the SQLite column, `agent_tool_reconcile`; allows `Enforce` | not started |
 | 3 | [Compensation][p3] | Keys, capture, fences, tokens and undo | V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase 3 test rows | `agent_tool_capture`, `agent_tool_effect`, the registry, `tool_undo`, `agent_compensation`; lifts the class clamp | not started |
@@ -1236,12 +1642,13 @@ their numbers and live in the phase records:
 
 - 1 to 7: the [phase 2 record][p2];
 - 9 to 15, 23 and 24: the [phase 3 record][p3];
-- 17, 18, 20 and 21: the [phase 1 record][p1];
-- 19 and 22: the [phase 0 record][p0];
+- 17, 18, 20 and 21: the [phase 1 record][p1]. #2981 closed 20, and
+  #2982 closed 21 in [section 1.3](#13-wire-shapes);
+- 19 and 22: the [phase 0 record][p0]. #2980 closed 22;
 - 26: the [phase 5 record][p5];
 - 27: the [phase 4 record][p4].
 
-This record keeps questions 8, 16, 25, 28 and 29.
+This record keeps questions 8, 16, 25, 28, 29 and 30.
 
 **8.** A catch-all in workflow code relies on the contained-panic path, which
 ends after `workflow_panic_max_attempts`. Does the engine need a call that
@@ -1268,6 +1675,10 @@ the scope `Read`, `Mutate` or `Admin` only
 needs an `admin` token (R37). A token that carries a role, or a list of
 routes, would let a chat approval bot hold the `approval` routes only. O32
 rejects a new rung on the scope ladder.
+
+**30.** How does the workflow read the fixed Local list from a recorded
+fact? `swarm_renew` records the same `CallClass` as an app tool of that
+name. Until this closes, it takes the role of its class (#2980).
 
 ### Questions that the split raises
 

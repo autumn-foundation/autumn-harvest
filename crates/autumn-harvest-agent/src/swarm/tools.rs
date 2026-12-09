@@ -20,6 +20,7 @@ use super::board::{ClaimOutcome, Swarm};
 use super::kernel::FenceRefusal;
 use crate::error::{AgentError, ErrorKind};
 use crate::model::BoxFuture;
+use crate::reversibility::{Builtin, Reversibility};
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use crate::workspace::Workspace;
 
@@ -336,16 +337,23 @@ impl SwarmTool {
     }
 }
 
+impl Kind {
+    /// The fixed name of the tool.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Board => BOARD_TOOL,
+            Self::Post => POST_TOOL,
+            Self::Claim => CLAIM_TOOL,
+            Self::Renew => RENEW_TOOL,
+            Self::Release => RELEASE_TOOL,
+            Self::Submit => SUBMIT_TOOL,
+        }
+    }
+}
+
 impl Tool for SwarmTool {
     fn name(&self) -> &str {
-        match self.kind {
-            Kind::Board => BOARD_TOOL,
-            Kind::Post => POST_TOOL,
-            Kind::Claim => CLAIM_TOOL,
-            Kind::Renew => RENEW_TOOL,
-            Kind::Release => RELEASE_TOOL,
-            Kind::Submit => SUBMIT_TOOL,
-        }
+        self.kind.name()
     }
 
     fn description(&self) -> &str {
@@ -447,5 +455,44 @@ impl Tool for SwarmTool {
 
     fn uses_workspace(&self) -> bool {
         matches!(self.kind, Kind::Claim | Kind::Submit)
+    }
+
+    /// The class of each op, from section 5.4 of
+    /// `docs/design/DESIGN-2972-0-types.md` (issue #2990).
+    ///
+    /// A board read changes nothing. A claim is `Residue`, because a release
+    /// at the claimed epoch takes it back. Phase 3 ships that compensation,
+    /// so until then the clamp reads it as `Irreversible`. Other members read
+    /// a post after their cursor. A renew, a release and a submit have no
+    /// inverse.
+    fn reversibility(&self) -> Reversibility {
+        match self.kind {
+            Kind::Board => Reversibility::Clean,
+            Kind::Claim => Reversibility::Residue,
+            Kind::Post | Kind::Renew | Kind::Release | Kind::Submit => Reversibility::Irreversible,
+        }
+    }
+
+    /// A post and a submit name the key of their call, so a re-run of one
+    /// call lands once. A release is fenced by the epoch. A repeat finds no
+    /// holder, so the fence refuses it. A renew does not read the key. A
+    /// repeat sets the lease end again from the clock, so a renew is not
+    /// idempotent. A claim of an item that the member holds checks out its
+    /// base again and drops the changes, so a claim is not idempotent.
+    fn idempotent(&self) -> bool {
+        !matches!(self.kind, Kind::Claim | Kind::Renew)
+    }
+
+    /// A read and a release may run again after a pivot. A post adds a
+    /// message that others read, and a submit can merge, so neither one may.
+    /// A renew is not idempotent, so it may not run again either.
+    fn retriable(&self) -> bool {
+        matches!(self.kind, Kind::Board | Kind::Release)
+    }
+
+    /// The marker binds the fixed name of each op, so the fixed lists can
+    /// name it.
+    fn builtin(&self) -> Option<Builtin> {
+        Some(Builtin::entry::<Self>(self.kind.name()))
     }
 }

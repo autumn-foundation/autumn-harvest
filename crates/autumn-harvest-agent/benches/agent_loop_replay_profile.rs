@@ -163,6 +163,8 @@ fn tool_turn(step: u32) -> ModelTurn {
         releases: Vec::new(),
         oversized: false,
         interruptible: Vec::new(),
+        classes: Vec::new(),
+        waived: Vec::new(),
     }
 }
 
@@ -181,6 +183,8 @@ fn final_turn(rounds: u32) -> ModelTurn {
         releases: Vec::new(),
         oversized: false,
         interruptible: Vec::new(),
+        classes: Vec::new(),
+        waived: Vec::new(),
     }
 }
 

@@ -224,10 +224,13 @@ impl AgentHarness {
     /// Add one tool.
     ///
     /// The harness never shows a tool named [`LOAD_SKILL_TOOL`], and logs a
-    /// warning for it.
+    /// warning for it. It also logs each finding of the reversibility lint
+    /// ([`lint_tool`](crate::reversibility::lint_tool), issue #2992). The
+    /// lint changes no behaviour.
     #[must_use]
     pub fn tool(mut self, tool: Arc<dyn Tool>) -> Self {
         warn_reserved(tool.as_ref());
+        crate::reversibility::log_lint(tool.as_ref());
         self.tools.push(tool);
         self
     }
@@ -1209,16 +1212,9 @@ impl AgentHarness {
                 .then(|| priced(client.as_ref(), &response.usage))
                 .flatten();
             let mut turn = ModelTurn {
-                cost_usd_micros,
-                content,
-                stop: response.stop_reason,
-                usage: response.usage,
-                decisions: Vec::new(),
                 cache_hit,
-                labels: Vec::new(),
-                releases: Vec::new(),
-                oversized: false,
-                interruptible: Vec::new(),
+                cost_usd_micros,
+                ..ModelTurn::reply(content, response.stop_reason, response.usage)
             };
             let info = RunInfo {
                 run_id: RunId::new(request.run_id.clone()),
@@ -2191,7 +2187,9 @@ impl CacheTenant {
 /// A tool that the workflow runs itself, such as `schedule_followup`.
 ///
 /// The policy sees it as a known tool with the `Internal` effect. The harness
-/// never runs it.
+/// never runs it. Its reversibility class comes from the static table
+/// [`WORKFLOW_TOOLS`](crate::reversibility::WORKFLOW_TOOLS), keyed by name
+/// and task setting (issue #2991). So this stand-in declares nothing more.
 #[derive(Debug)]
 struct WorkflowTool(ToolDefinition);
 
@@ -2506,6 +2504,8 @@ mod tests {
             releases: Vec::new(),
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         }
     }
 
