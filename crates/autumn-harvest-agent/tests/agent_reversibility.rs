@@ -1,11 +1,12 @@
 //! The reversibility declarations of the native built-in tools (issue
-//! #2990).
+//! #2990) and of the workflow-run tools (issue #2991).
 //!
 //! Section 5.4 of `docs/design/DESIGN-2972-0-types.md` gives one row per
 //! built-in case. The table test checks each row: the scope, the declared
 //! class, the `Basis`, the two declared flags, the recorded retriable flag
 //! and the role. The other cases check the seal. An app tool that copies a
-//! built-in name, or that wraps a built-in, gains no built-in trust.
+//! built-in name, or that wraps a built-in, gains no built-in trust. A
+//! workflow-run tool name gains no trust without its task setting.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -16,8 +17,8 @@ use autumn_harvest_agent::memory::{MEMORY_TOOL, MemoryTool};
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::reversibility::kernel::{self, Gate};
 use autumn_harvest_agent::reversibility::{
-    Basis, Builtin, CallClass, Confined, HARNESS_VERIFIED, LOCAL_BY_NAME, Reversibility, Role,
-    TRUSTED_RETRIABLE, declared_class, local_by_name,
+    Basis, Builtin, CallClass, Confined, Entry, HARNESS_VERIFIED, LOCAL_BY_NAME, Reversibility,
+    Role, TRUSTED_RETRIABLE, declared_class, local_by_name,
 };
 use autumn_harvest_agent::skill::load_skill_tool;
 use autumn_harvest_agent::swarm::{
@@ -268,7 +269,10 @@ fn native_builtin_declarations() {
     }
 
     // The fixed lists of record section 5.4.
-    assert_eq!(HARNESS_VERIFIED, [LOAD_SKILL_TOOL, BOARD_TOOL]);
+    assert_eq!(
+        HARNESS_VERIFIED[..2],
+        [Entry::Builtin(LOAD_SKILL_TOOL), Entry::Builtin(BOARD_TOOL)],
+    );
     assert_eq!(TRUSTED_RETRIABLE, [RELEASE_TOOL, MEMORY_TOOL]);
     assert_eq!(LOCAL_BY_NAME, [RENEW_TOOL]);
     for (tool, row) in &rows {
@@ -554,4 +558,251 @@ fn an_unconfined_clean_workspace_tool_gets_at_best_declared() {
         Reversibility::Irreversible,
     );
     assert_eq!(kernel::role_of(Some(&class)), Role::P);
+}
+
+/// The workflow-run rows of record section 5.4 (issue #2991).
+///
+/// The table holds the record rows as data. Each case names the tool, the
+/// mode, whether the outbound mandate is read-only and the draw effects.
+mod workflow_run {
+    use std::collections::BTreeSet;
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    use autumn_harvest_agent::context_reset::ContextReset;
+    use autumn_harvest_agent::followup::Followups;
+    use autumn_harvest_agent::mesh::Mandate;
+    use autumn_harvest_agent::reversibility::kernel;
+    use autumn_harvest_agent::reversibility::{
+        Basis, CallClass, Case, Entry, HARNESS_VERIFIED, RevMode, Reversibility, Role, TaskSetting,
+        WORKFLOW_TOOLS, WorkflowRun, declared_class, workflow_run,
+    };
+    use autumn_harvest_agent::sampling::ScorerRef;
+    use autumn_harvest_agent::{AgentTask, SWEEP_TOOL, SweepTool, ToolEffect};
+
+    use super::{app_tool, memory_tool};
+
+    /// Every mode, the catch-all included.
+    const MODES: [RevMode; 4] = [
+        RevMode::Off,
+        RevMode::Shadow,
+        RevMode::Enforce,
+        RevMode::Unknown,
+    ];
+
+    /// Every draw-effect set that the cases try. `None` means that the
+    /// caller does not know the draw effects.
+    fn draw_effects() -> Vec<Option<BTreeSet<ToolEffect>>> {
+        use ToolEffect::{External, Internal, ReadOnly, Write};
+        let sets: [&[ToolEffect]; 7] = [
+            &[],
+            &[ReadOnly],
+            &[ReadOnly, Internal],
+            &[Internal],
+            &[ReadOnly, Write],
+            &[External],
+            &[ReadOnly, Internal, Write, External],
+        ];
+        let mut all: Vec<_> = sets
+            .iter()
+            .map(|set| Some(set.iter().copied().collect()))
+            .collect();
+        all.push(None);
+        all
+    }
+
+    /// The expected row of `tool` in `case`, written from the record table.
+    ///
+    /// It returns the class, the basis, the two declared flags and the role.
+    fn expected(tool: WorkflowRun, case: Case<'_>) -> (Reversibility, Basis, bool, Role) {
+        use Reversibility::{Clean, Irreversible};
+        let local = |class| (class, Basis::HarnessVerified, Role::Local);
+        let pivot = (Irreversible, Basis::Declared, Role::P);
+        let read_only_draws = case
+            .draw_effects
+            .is_some_and(|set| set.iter().all(|effect| *effect == ToolEffect::ReadOnly));
+        let ((class, basis, role), flag) = match tool {
+            WorkflowRun::Followup
+            | WorkflowRun::SaveProgress
+            | WorkflowRun::StateMemory
+            | WorkflowRun::InlineDelegate => (local(Clean), true),
+            WorkflowRun::DurableDelegate => {
+                let row = if case.mode == RevMode::Enforce && case.read_only_mandate {
+                    local(Irreversible)
+                } else {
+                    pivot
+                };
+                (row, false)
+            }
+            WorkflowRun::Sweep => {
+                let row = match case.mode {
+                    RevMode::Enforce => local(Clean),
+                    RevMode::Shadow if read_only_draws => local(Clean),
+                    _ => pivot,
+                };
+                (row, false)
+            }
+        };
+        (class, basis, flag, role)
+    }
+
+    /// Check that `tool` records the row of the record table in `case`.
+    fn check_case(tool: WorkflowRun, case: Case<'_>) {
+        let (class, basis, flag, role) = expected(tool, case);
+        let label = format!("{tool:?} in {case:?}");
+        let recorded = tool.class(case);
+        let want = CallClass {
+            scope: ToolEffect::Internal,
+            class,
+            basis,
+            retriable: false,
+            confined: false,
+            declared: None,
+        };
+        assert_eq!(recorded, want, "{label} call class");
+        assert_eq!(tool.idempotent(), flag, "{label} idempotent");
+        assert_eq!(tool.retriable(), flag, "{label} retriable");
+        assert_eq!(tool.role(case), role, "{label} role");
+        assert_eq!(kernel::role_of(Some(&recorded)), role, "{label} kernel");
+        let verified = kernel::verified(&recorded.basis);
+        assert_eq!(
+            kernel::clamp(recorded.class, verified),
+            class,
+            "{label} keeps its class through the clamp",
+        );
+    }
+
+    /// Check the named rows of the record, spelled out one by one.
+    fn check_named_rows() {
+        use RevMode::{Enforce, Off, Shadow, Unknown};
+        use WorkflowRun::{DurableDelegate, Sweep};
+
+        let read_only = BTreeSet::from([ToolEffect::ReadOnly]);
+        let internal = BTreeSet::from([ToolEffect::ReadOnly, ToolEffect::Internal]);
+        let case = |mode, read_only_mandate, draw_effects| Case {
+            mode,
+            read_only_mandate,
+            draw_effects,
+        };
+        let rows = [
+            (DurableDelegate, case(Enforce, true, None), Role::Local),
+            (DurableDelegate, case(Enforce, false, None), Role::P),
+            (DurableDelegate, case(Shadow, true, None), Role::P),
+            (Sweep, case(Enforce, false, Some(&internal)), Role::Local),
+            (Sweep, case(Shadow, false, Some(&read_only)), Role::Local),
+            (Sweep, case(Shadow, false, Some(&internal)), Role::P),
+            (Sweep, case(Shadow, false, None), Role::P),
+            (Sweep, case(Off, false, Some(&read_only)), Role::P),
+            (Sweep, case(Unknown, false, Some(&read_only)), Role::P),
+        ];
+        for (tool, case, role) in rows {
+            assert_eq!(tool.role(case), role, "{tool:?} in {case:?}");
+        }
+    }
+
+    #[test]
+    fn workflow_builtin_declarations() {
+        // The static table keys each tool by its name and its task setting.
+        assert_eq!(
+            WORKFLOW_TOOLS,
+            [
+                ("schedule_followup", TaskSetting::Followups),
+                ("save_progress", TaskSetting::ContextReset),
+                (SWEEP_TOOL, TaskSetting::Sweep),
+                ("memory", TaskSetting::MemoryInState),
+                ("delegate", TaskSetting::Mandate),
+            ],
+        );
+        assert_eq!(WorkflowRun::ALL.len(), 6);
+
+        // Each row of the record, for each mode, mandate and draw effect.
+        let mut cases = 0_u32;
+        for tool in WorkflowRun::ALL {
+            for mode in MODES {
+                for read_only_mandate in [false, true] {
+                    for effects in draw_effects() {
+                        let case = Case {
+                            mode,
+                            read_only_mandate,
+                            draw_effects: effects.as_ref(),
+                        };
+                        check_case(tool, case);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 6 * 4 * 2 * 8);
+        check_named_rows();
+
+        // The HarnessVerified rows sit on the fixed list after the two
+        // native reads.
+        let listed: Vec<Entry> = WorkflowRun::ALL.into_iter().map(Entry::Workflow).collect();
+        assert_eq!(HARNESS_VERIFIED[2..], listed[..]);
+
+        // The workflow intercepts each name only with its setting.
+        for (name, setting) in WORKFLOW_TOOLS {
+            let task = with(&[setting]);
+            assert!(setting.holds(&task));
+            for durable in [false, true] {
+                let tool = workflow_run(&task, name, durable).unwrap();
+                assert_eq!(tool.name(), name);
+                assert_eq!(tool.setting(), setting);
+                let want_durable = durable && setting == TaskSetting::Mandate;
+                assert_eq!(tool == WorkflowRun::DurableDelegate, want_durable);
+            }
+        }
+    }
+
+    /// A task that holds each setting in `settings`, and no other.
+    fn with(settings: &[TaskSetting]) -> AgentTask {
+        let mut task = AgentTask::new("x");
+        for setting in settings {
+            match setting {
+                TaskSetting::Followups => {
+                    task.followups = Some(Followups::new(Duration::from_secs(3600)));
+                }
+                TaskSetting::ContextReset => task.context_reset = Some(ContextReset::new(2, 80)),
+                TaskSetting::MemoryInState => task.memory_in_state = true,
+                TaskSetting::Mandate => task.mandate = Some(Mandate::new("caller")),
+                TaskSetting::Sweep => {
+                    let scorer = ScorerRef::deterministic("table").unwrap();
+                    let ceiling = NonZeroU32::new(1000).unwrap();
+                    task.sweep = Some(Box::new(SweepTool::new("item", ceiling, scorer)));
+                }
+            }
+        }
+        task
+    }
+
+    #[test]
+    fn a_workflow_tool_name_without_its_setting_is_not_harness_verified() {
+        let settings: Vec<TaskSetting> = WORKFLOW_TOOLS.iter().map(|(_, s)| *s).collect();
+        for (name, setting) in WORKFLOW_TOOLS {
+            // Every setting but its own, and none at all.
+            let others: Vec<TaskSetting> =
+                settings.iter().copied().filter(|s| *s != setting).collect();
+            for task in [with(&others), AgentTask::new("x")] {
+                assert!(!setting.holds(&task));
+                for durable in [false, true] {
+                    assert_eq!(workflow_run(&task, name, durable), None, "{name}");
+                }
+            }
+
+            // The call then reaches the harness as an app tool of that name.
+            // Its declared class gets no trusted basis and no Local role.
+            let copy = app_tool(name, ToolEffect::Internal, Reversibility::Clean);
+            let class = declared_class(copy.as_ref());
+            assert_eq!(class.basis, Basis::Declared, "{name} copy basis");
+            assert!(!class.retriable && !class.confined);
+            assert_eq!(kernel::role_of(Some(&class)), Role::P, "{name} copy role");
+        }
+
+        // State memory shares the name `memory` with the store tool. Its
+        // entry on the list gives the store tool no trust.
+        let store = memory_tool();
+        let class = declared_class(store.as_ref());
+        assert_eq!(class.basis, Basis::Declared);
+        assert_eq!(kernel::role_of(Some(&class)), Role::R);
+    }
 }

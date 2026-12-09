@@ -17,6 +17,10 @@
 //!   fixed lists [`HARNESS_VERIFIED`], [`TRUSTED_RETRIABLE`] and
 //!   [`LOCAL_BY_NAME`] name trusted built-ins. An entry needs the sealed
 //!   marker and the name.
+//! - [`WORKFLOW_TOOLS`] keys each tool that the workflow runs itself by its
+//!   name and its [`TaskSetting`]. [`WorkflowRun::class`] gives its class
+//!   from a static table, because the harness sees it only through a
+//!   generic stand-in.
 //! - [`Role`] and [`Phase`] stay free of serde. The pure kernel reads them.
 //! - [`kernel`] holds the pure gate: the product order, the clamp, the
 //!   policy table, its modifiers and the final rule. It also holds the unit
@@ -43,9 +47,10 @@ mod marker;
 mod unit;
 mod waiver;
 mod wire;
+mod workflow_run;
 
 pub use builtin::{
-    HARNESS_VERIFIED, LOCAL_BY_NAME, TRUSTED_RETRIABLE, declared_class, local_by_name,
+    Entry, HARNESS_VERIFIED, LOCAL_BY_NAME, TRUSTED_RETRIABLE, declared_class, local_by_name,
 };
 pub use class::{Basis, CallClass, Residue, Reversibility};
 pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
@@ -56,6 +61,7 @@ pub use wire::{
     Demotion, IrreversibleEffect, OutcomeKind, RevCall, RevMode, RevTurn, SeedPhase, UnitSeed,
     UnknownCause, UnknownOutcome,
 };
+pub use workflow_run::{Case, TaskSetting, WORKFLOW_TOOLS, WorkflowRun, workflow_run};
 
 #[cfg(test)]
 mod tests {

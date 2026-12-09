@@ -209,6 +209,25 @@ Workflow-run tools take their class from a static table in workflow code,
 because `WorkflowTool` is a generic `Internal` stand-in
 (`harness.rs:2191-2230`).
 
+`reversibility::WORKFLOW_TOOLS` is that table (#2991). It keys each tool by
+its name and its task setting, in the order that `run_tool` tests them. A
+name without its setting is no workflow-run tool. The call then reaches the
+harness as an app tool and gets `Declared`. `reversibility::workflow_run`
+looks a call up. A `delegate` call is inline or durable by its peer.
+`WorkflowRun::class` takes the mode, whether the outbound mandate is
+read-only and the draw effects. Phase 1 passes them.
+
+- `HARNESS_VERIFIED` holds typed entries. A workflow entry names its
+  `WorkflowRun`, never a bare name. So state memory gives the memory store
+  tool no trust, although both are named `memory`.
+- A durable `delegate` and a `sweep` get `HarnessVerified` only in their
+  Local rows. Every other case records `(Internal, Irreversible, Declared)`.
+- `Off` and an `Unknown` mode take the "any other" rows. Draw effects that
+  the caller does not know are not `ReadOnly` only. An empty draw-effect
+  set allows no tool, so it counts as `ReadOnly` only.
+- No workflow-run tool is on the trusted R list, so each records
+  `retriable == false`.
+
 The memory compensation and the legacy keys of the memory store and the
 swarm board ship in phase 3. The
 [phase 3 record](DESIGN-2972-3-compensation.md) holds them.

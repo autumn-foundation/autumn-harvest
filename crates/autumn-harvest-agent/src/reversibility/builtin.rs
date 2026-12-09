@@ -9,22 +9,49 @@
 //! renamed built-in gains no entry.
 //!
 //! Issue #2991 adds the rows of the workflow-run tools to
-//! [`HARNESS_VERIFIED`].
+//! [`HARNESS_VERIFIED`]. A workflow-run tool has no marker, so its entry
+//! names the tool by its [`WorkflowRun`] value, which also holds its task
+//! setting.
 
 use super::class::{Basis, CallClass, Reversibility};
 use super::kernel::trusted_retriable;
 use super::marker::Grant;
+use super::workflow_run::WorkflowRun;
 use crate::memory::MEMORY_TOOL;
 use crate::skill::LOAD_SKILL_TOOL;
 use crate::swarm::{BOARD_TOOL, RELEASE_TOOL, RENEW_TOOL};
 use crate::tool::{Tool, declared_retriable};
 
+/// One entry of [`HARNESS_VERIFIED`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Entry {
+    /// A native built-in, by the name that its sealed marker binds.
+    Builtin(&'static str),
+    /// A tool that the workflow runs itself under its task setting.
+    Workflow(WorkflowRun),
+}
+
 /// The built-ins whose class has the basis `HarnessVerified`.
 ///
-/// They are the two trusted reads. Their `HarnessVerified` basis keeps the
-/// clamp from raising their `Clean` class, so the gate reads each call as
-/// `(ReadOnly, Clean)`.
-pub const HARNESS_VERIFIED: [&str; 2] = [LOAD_SKILL_TOOL, BOARD_TOOL];
+/// The first two entries are the trusted reads. Their `HarnessVerified`
+/// basis keeps the clamp from raising their `Clean` class, so the gate reads
+/// each call as `(ReadOnly, Clean)`.
+///
+/// The other entries are the workflow-run tools (issue #2991). The class of
+/// a durable `delegate` and of a `sweep` depends on its case. Such an entry
+/// gives `HarnessVerified` only in its Local cases, as
+/// [`WorkflowRun::class`] decides. A native marker never matches a workflow
+/// entry, so the memory store tool gains nothing from state memory.
+pub const HARNESS_VERIFIED: [Entry; 8] = [
+    Entry::Builtin(LOAD_SKILL_TOOL),
+    Entry::Builtin(BOARD_TOOL),
+    Entry::Workflow(WorkflowRun::Followup),
+    Entry::Workflow(WorkflowRun::SaveProgress),
+    Entry::Workflow(WorkflowRun::StateMemory),
+    Entry::Workflow(WorkflowRun::InlineDelegate),
+    Entry::Workflow(WorkflowRun::DurableDelegate),
+    Entry::Workflow(WorkflowRun::Sweep),
+];
 
 /// The built-ins on the trusted R list.
 ///
@@ -82,7 +109,8 @@ fn confined(tool: &dyn Tool) -> bool {
 /// `HarnessVerified`. A built-in whose class derives from the capability of
 /// its runtime gets `CapabilityDerived`. Every other tool gets `Declared`.
 fn ground(tool: &dyn Tool, confined: bool) -> Basis {
-    if confined || listed(tool, &HARNESS_VERIFIED) {
+    let verified = entry(tool).is_some_and(|name| HARNESS_VERIFIED.contains(&Entry::Builtin(name)));
+    if confined || verified {
         return Basis::HarnessVerified;
     }
     let capability = tool
@@ -143,7 +171,7 @@ mod tests {
 
     use serde_json::Value;
 
-    use super::{HARNESS_VERIFIED, declared_class};
+    use super::{Entry, HARNESS_VERIFIED, declared_class};
     use crate::error::AgentError;
     use crate::model::BoxFuture;
     use crate::reversibility::{Basis, Builtin, Reversibility};
@@ -196,7 +224,7 @@ mod tests {
 
     #[test]
     fn an_unconfined_workspace_builtin_gets_at_best_declared() {
-        assert!(HARNESS_VERIFIED.contains(&LOAD_SKILL_TOOL));
+        assert!(HARNESS_VERIFIED.contains(&Entry::Builtin(LOAD_SKILL_TOOL)));
         for class in [Reversibility::Clean, Reversibility::Residue] {
             let tool = WorkspaceBuiltin { class };
             let call = declared_class(&tool);

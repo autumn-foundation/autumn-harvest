@@ -2184,7 +2184,9 @@ impl CacheTenant {
 /// A tool that the workflow runs itself, such as `schedule_followup`.
 ///
 /// The policy sees it as a known tool with the `Internal` effect. The harness
-/// never runs it.
+/// never runs it. Its reversibility class comes from the static table
+/// [`WORKFLOW_TOOLS`](crate::reversibility::WORKFLOW_TOOLS), keyed by name
+/// and task setting (issue #2991). So this stand-in declares nothing more.
 #[derive(Debug)]
 struct WorkflowTool(ToolDefinition);
 
