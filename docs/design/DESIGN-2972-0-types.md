@@ -92,6 +92,22 @@ sealed ones. The free function `declared_retriable` is the one reader of
 the effective flag: it holds only when `retriable()` and `idempotent()`
 both hold (#2985).
 
+The startup lint reads these methods (#2992). `AgentHarness::tool` runs it
+on each app tool and logs each finding with `tracing`. Startup never fails,
+and the lint changes no behaviour.
+
+- `undeclared` (warning): the class is `Unknown`, or the tool returns each
+  default value. A tool that declares `idempotent()` or `retriable()` is
+  declared.
+- `clamped` (warning): a class below `Irreversible` on a basis other than
+  `HarnessVerified`. The clamp raises it.
+- `unsafe_retriable` (error): `retriable()` without `idempotent()`.
+
+A tool whose own `Builtin` marker binds is skipped, because the table test
+pins each built-in. A wrapper that forwards the marker of another tool is
+linted. The pure functions are `reversibility::lint_tool` and
+`reversibility::startup_lint`.
+
 The [phase 2 record](DESIGN-2972-2-unknown-outcome.md) adds
 `reconciles()` and `reconcile()`. The
 [phase 3 record](DESIGN-2972-3-compensation.md) adds

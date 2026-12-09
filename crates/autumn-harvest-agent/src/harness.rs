@@ -224,10 +224,13 @@ impl AgentHarness {
     /// Add one tool.
     ///
     /// The harness never shows a tool named [`LOAD_SKILL_TOOL`], and logs a
-    /// warning for it.
+    /// warning for it. It also logs each finding of the reversibility lint
+    /// ([`lint_tool`](crate::reversibility::lint_tool), issue #2992). The
+    /// lint changes no behaviour.
     #[must_use]
     pub fn tool(mut self, tool: Arc<dyn Tool>) -> Self {
         warn_reserved(tool.as_ref());
+        crate::reversibility::log_lint(tool.as_ref());
         self.tools.push(tool);
         self
     }

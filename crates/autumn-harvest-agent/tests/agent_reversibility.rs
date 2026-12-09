@@ -1,5 +1,6 @@
 //! The reversibility declarations of the native built-in tools (issue
-//! #2990) and of the workflow-run tools (issue #2991).
+//! #2990) and of the workflow-run tools (issue #2991). The startup lint of
+//! issue #2992 checks the declarations of an app tool.
 //!
 //! Section 5.4 of `docs/design/DESIGN-2972-0-types.md` gives one row per
 //! built-in case. The table test checks each row: the scope, the declared
@@ -407,6 +408,21 @@ mod sandbox {
     }
 
     #[test]
+    fn the_startup_lint_skips_each_sandbox_builtin() {
+        for (tool, _) in rows() {
+            assert_eq!(
+                autumn_harvest_agent::reversibility::lint_tool(&tool),
+                Vec::new()
+            );
+        }
+        let renamed = tool(IsolationLevel::Process, NetworkPolicy::Deny).with_name("app_code");
+        assert_eq!(
+            autumn_harvest_agent::reversibility::lint_tool(&renamed),
+            Vec::new()
+        );
+    }
+
+    #[test]
     fn a_renamed_sandbox_gains_no_list_entry() {
         let tool = tool(IsolationLevel::Process, NetworkPolicy::Deny).with_name("swarm_release");
         let class = super::declared_class(&tool);
@@ -558,6 +574,204 @@ fn an_unconfined_clean_workspace_tool_gets_at_best_declared() {
         Reversibility::Irreversible,
     );
     assert_eq!(kernel::role_of(Some(&class)), Role::P);
+}
+
+/// The startup lint of issue #2992.
+///
+/// Each case is an app tool and the findings that the lint must list for
+/// it, in order. A forwarded marker does not skip the lint.
+mod startup_lint {
+    use std::sync::{Arc, Mutex};
+
+    use autumn_harvest_agent::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
+    use autumn_harvest_agent::reversibility::{
+        Finding, Reversibility, Severity, ToolLint, lint_tool, startup_lint,
+    };
+    use autumn_harvest_agent::skill::load_skill_tool;
+    use autumn_harvest_agent::swarm::CLAIM_TOOL;
+    use autumn_harvest_agent::{AgentError, AgentHarness, ErrorKind, FnTool, Tool, ToolEffect};
+    use serde_json::{Value, json};
+
+    use super::{Wrapper, memory_tool, named, swarm_tools};
+
+    /// An app tool named `name` with the declarations that `declare` sets.
+    fn tool(name: &str, declare: impl FnOnce(FnTool) -> FnTool) -> Arc<dyn Tool> {
+        let base = FnTool::new(name, "An app tool.", json!({"type": "object"}), |_| async {
+            Ok(Value::Null)
+        })
+        .effect(ToolEffect::Write);
+        declare(base).shared()
+    }
+
+    /// The findings `findings` of the tool `name`.
+    fn listed(name: &str, findings: &[Finding]) -> Vec<ToolLint> {
+        findings
+            .iter()
+            .map(|&finding| ToolLint {
+                tool: name.to_owned(),
+                finding,
+            })
+            .collect()
+    }
+
+    /// Each app case and its findings.
+    fn cases() -> Vec<(Arc<dyn Tool>, Vec<Finding>)> {
+        use Reversibility::{Clean, Irreversible, Residue, Unknown};
+        let clamped = |declared| Finding::Clamped { declared };
+        vec![
+            (tool("plain", |t| t), vec![Finding::Undeclared]),
+            (
+                tool("unknown", |t| t.reversibility(Unknown)),
+                vec![Finding::Undeclared],
+            ),
+            (tool("keyed", FnTool::idempotent), Vec::new()),
+            (
+                tool("final", |t| t.reversibility(Irreversible).idempotent()),
+                Vec::new(),
+            ),
+            (
+                tool("unkeyed", FnTool::retriable),
+                vec![Finding::UnsafeRetriable],
+            ),
+            (
+                tool("safe_retry", |t| t.idempotent().retriable()),
+                Vec::new(),
+            ),
+            (
+                tool("residue", |t| t.reversibility(Residue).idempotent()),
+                vec![clamped(Residue)],
+            ),
+            (
+                tool("clean_retry", |t| t.reversibility(Clean).retriable()),
+                vec![clamped(Clean), Finding::UnsafeRetriable],
+            ),
+        ]
+    }
+
+    #[test]
+    fn startup_lint_lists_undeclared_and_unsafe_retriable_tools() {
+        let mut tools = Vec::new();
+        let mut expected = Vec::new();
+        for (tool, findings) in cases() {
+            let want = listed(tool.name(), &findings);
+            assert_eq!(lint_tool(tool.as_ref()), want, "{}", tool.name());
+            tools.push(tool);
+            expected.extend(want);
+        }
+        assert_eq!(startup_lint(&tools), expected);
+
+        assert_eq!(Finding::Undeclared.severity(), Severity::Warning);
+        assert_eq!(
+            Finding::Clamped {
+                declared: Reversibility::Residue
+            }
+            .severity(),
+            Severity::Warning,
+        );
+        assert_eq!(Finding::UnsafeRetriable.severity(), Severity::Error);
+        assert_eq!(Finding::Undeclared.code(), "undeclared");
+        assert_eq!(
+            Finding::Clamped {
+                declared: Reversibility::Clean
+            }
+            .code(),
+            "clamped",
+        );
+        assert_eq!(Finding::UnsafeRetriable.code(), "unsafe_retriable");
+    }
+
+    #[test]
+    fn the_builtin_set_gives_no_finding() {
+        let mut builtins = swarm_tools();
+        builtins.push(memory_tool());
+        builtins.push(load_skill_tool());
+        assert_eq!(startup_lint(&builtins), Vec::new());
+
+        let claim = Wrapper {
+            inner: named(&builtins, CLAIM_TOOL),
+        };
+        assert!(claim.builtin().is_some(), "the wrapper forwards the marker");
+        assert_eq!(
+            lint_tool(&claim),
+            listed(
+                CLAIM_TOOL,
+                &[Finding::Clamped {
+                    declared: Reversibility::Residue
+                }]
+            ),
+        );
+    }
+
+    /// A model that the lint tests never call.
+    #[derive(Debug)]
+    struct NoModel;
+
+    impl AgentModel for NoModel {
+        fn chat<'a>(
+            &'a self,
+            _request: &'a ChatRequest,
+        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+            let err = AgentError::new(ErrorKind::Config, "the lint tests call no model");
+            Box::pin(std::future::ready(Err(err)))
+        }
+    }
+
+    /// A log sink that keeps every line.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[test]
+    fn the_harness_logs_each_finding_and_keeps_each_tool() {
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut tools: Vec<Arc<dyn Tool>> = cases().into_iter().map(|(tool, _)| tool).collect();
+        let names: Vec<String> = tools.iter().map(|tool| tool.name().to_owned()).collect();
+        tools.push(memory_tool());
+        let harness = AgentHarness::new(Arc::new(NoModel)).tools(tools);
+        for name in &names {
+            assert!(harness.has_tool(name), "the harness keeps {name}");
+        }
+
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let line = |tool: &str, code: &str| {
+            lines
+                .iter()
+                .find(|line| line.contains(&format!("tool=\"{tool}\"")) && line.contains(code))
+                .copied()
+                .unwrap_or_else(|| panic!("no {code} line for {tool}: {text}"))
+        };
+        assert!(line("plain", "undeclared").contains("WARN"));
+        assert!(line("residue", "clamped").contains("WARN"));
+        assert!(line("unkeyed", "unsafe_retriable").contains("ERROR"));
+        assert!(line("clean_retry", "unsafe_retriable").contains("ERROR"));
+        assert!(!text.contains("tool=\"keyed\""), "{text}");
+        assert!(!text.contains("tool=\"memory\""), "{text}");
+    }
 }
 
 /// The workflow-run rows of record section 5.4 (issue #2991).

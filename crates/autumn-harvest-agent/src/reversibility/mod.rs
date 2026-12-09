@@ -4,8 +4,8 @@
 //! [`Reversibility`] says whether the harness can take the change back. The
 //! two form a product order with top `(External, Irreversible)`.
 //!
-//! Phase 0 of issue #2972 ships these types only. No runtime path reads them
-//! yet. `docs/design/DESIGN-2972.md` holds the model, and
+//! Phase 0 of issue #2972 ships these types only. Only the startup lint
+//! reads them yet. `docs/design/DESIGN-2972.md` holds the model, and
 //! `docs/adr/0023-write-reversibility.md` records the decision.
 //!
 //! - [`Reversibility`], [`Basis`], [`CallClass`] and [`Residue`] go on the
@@ -21,6 +21,9 @@
 //!   name and its [`TaskSetting`]. [`WorkflowRun::class`] gives its class
 //!   from a static table, because the harness sees it only through a
 //!   generic stand-in.
+//! - [`lint_tool`] and [`startup_lint`] list each undeclared, clamped or
+//!   unsafe retriable app tool. The harness logs each finding when it
+//!   registers a tool, and changes no behaviour.
 //! - [`Role`] and [`Phase`] stay free of serde. The pure kernel reads them.
 //! - [`kernel`] holds the pure gate: the product order, the clamp, the
 //!   policy table, its modifiers and the final rule. It also holds the unit
@@ -43,6 +46,7 @@ mod carrier_tests;
 mod class;
 mod counters;
 pub mod kernel;
+mod lint;
 mod marker;
 mod unit;
 mod waiver;
@@ -54,6 +58,8 @@ pub use builtin::{
 };
 pub use class::{Basis, CallClass, Residue, Reversibility};
 pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
+pub(crate) use lint::log_lint;
+pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
 pub use unit::{Phase, Role};
 pub use waiver::{Waiver, WaiverSource};
