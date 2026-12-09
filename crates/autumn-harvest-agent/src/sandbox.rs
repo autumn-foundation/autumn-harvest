@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use crate::error::{AgentError, ErrorKind};
 use crate::model::BoxFuture;
+use crate::reversibility::{Builtin, Confined, Reversibility};
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use crate::workspace::{WorkspaceFile, WorkspaceHandle};
 use autumn_harvest::sandbox::{
@@ -92,6 +93,13 @@ impl SandboxTool {
     #[must_use]
     pub fn shared(self) -> Arc<dyn Tool> {
         Arc::new(self)
+    }
+
+    /// Whether every effect of a run dies with a microVM that has no
+    /// network (issue #2990).
+    fn confined(&self) -> bool {
+        self.runtime.policy().network == NetworkPolicy::Deny
+            && self.runtime.isolation() >= IsolationLevel::MicroVm
     }
 }
 
@@ -220,11 +228,41 @@ impl Tool for SandboxTool {
     fn effect(&self) -> ToolEffect {
         match self.runtime.policy().network {
             NetworkPolicy::Allow => ToolEffect::External,
-            NetworkPolicy::Deny if self.runtime.isolation() >= IsolationLevel::MicroVm => {
-                ToolEffect::Internal
-            }
+            NetworkPolicy::Deny if self.confined() => ToolEffect::Internal,
             NetworkPolicy::Deny => ToolEffect::Write,
         }
+    }
+
+    /// Code in a confined sandbox changes only the sandbox and the files it
+    /// returns to the workspace, which the harness holds. Any other code is
+    /// `Irreversible` (issue #2990).
+    fn reversibility(&self) -> Reversibility {
+        if self.confined() {
+            Reversibility::Clean
+        } else {
+            Reversibility::Irreversible
+        }
+    }
+
+    /// Each call starts clean, so a confined run lands the same files
+    /// again. Code with a network or on the host can act twice.
+    fn idempotent(&self) -> bool {
+        self.confined()
+    }
+
+    fn retriable(&self) -> bool {
+        self.confined()
+    }
+
+    /// Only a microVM with no network is confined.
+    fn confinement(&self) -> Option<Confined> {
+        self.confined().then(Confined::of::<Self>)
+    }
+
+    /// The class derives from the capability of the runtime, so the marker
+    /// names no list entry. A renamed sandbox gains none.
+    fn builtin(&self) -> Option<Builtin> {
+        Some(Builtin::capability::<Self>())
     }
 }
 

@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,7 @@ use crate::harness::{cut_bytes, max_tool_result_bytes};
 use crate::mesh::valid_name;
 use crate::message::ToolDefinition;
 use crate::model::BoxFuture;
+use crate::reversibility::{Builtin, Reversibility};
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use crate::types::SkillLookup;
 
@@ -169,6 +171,17 @@ pub(crate) fn definition() -> ToolDefinition {
     }
 }
 
+/// The built-in `load_skill` tool.
+///
+/// The harness adds it to each run with skills. An app tool of the same name
+/// never shows, so adding this one to a harness changes nothing. A caller
+/// reads its declarations, such as
+/// [`declared_class`](crate::reversibility::declared_class).
+#[must_use]
+pub fn load_skill_tool() -> Arc<dyn Tool> {
+    Arc::new(SkillTool)
+}
+
 /// The built-in `load_skill` tool, for the decision of a turn.
 ///
 /// Its effect is [`ToolEffect::ReadOnly`]. The harness answers a call from
@@ -192,6 +205,25 @@ impl Tool for SkillTool {
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+
+    /// A call reads only the skills of the run, so it changes nothing.
+    fn reversibility(&self) -> Reversibility {
+        Reversibility::Clean
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    fn retriable(&self) -> bool {
+        true
+    }
+
+    /// The marker puts the tool on the `HarnessVerified` list (issue
+    /// #2990).
+    fn builtin(&self) -> Option<Builtin> {
+        Some(Builtin::entry::<Self>(LOAD_SKILL_TOOL))
     }
 
     fn execute<'a>(

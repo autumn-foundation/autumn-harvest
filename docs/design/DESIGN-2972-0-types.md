@@ -192,6 +192,14 @@ and [units section](DESIGN-2972.md#15-units-and-the-pivot-rule) name come from t
   the member holds. The workflow records it as `Interleaving` residue.
   Until question 30 of the [hub](DESIGN-2972.md#7-open-questions) closes,
   the workflow grants it from a recorded fact, never from the name alone.
+  So its recorded class alone gives P, and the table test pins both.
+
+`reversibility::declared_class` derives the `CallClass` of each row
+(#2990). A list entry needs the sealed `Builtin` marker and the name. Each
+marker names the concrete type of the tool that built it, and a `Builtin`
+marker also names its entry. So a wrapper that forwards the marker of a
+built-in gains no trust, and neither does a renamed sandbox. `Tool` has
+`Any` as a supertrait for this check.
 
 No inverse reaches a claim that its own step did not create. So a renew
 never releases a claim that an earlier op took. `swarm_release` has no

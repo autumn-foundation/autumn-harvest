@@ -133,7 +133,11 @@ impl ToolContext {
 }
 
 /// A function the agent may call.
-pub trait Tool: Send + Sync + std::fmt::Debug {
+///
+/// A tool is `'static` through [`Any`](std::any::Any). Each sealed marker
+/// names the concrete type of the tool that built it. So a wrapper cannot
+/// pass off the marker of a tool that it holds (issue #2990).
+pub trait Tool: std::any::Any + Send + Sync + std::fmt::Debug {
     /// The name the model calls. Use `snake_case`.
     fn name(&self) -> &str;
 
@@ -259,7 +263,7 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
     /// use autumn_harvest_agent::reversibility::Builtin;
     ///
     /// fn builtin() -> Option<Builtin> {
-    ///     Some(Builtin { sealed: () })
+    ///     Some(Builtin::entry::<String>("load_skill"))
     /// }
     /// ```
     fn builtin(&self) -> Option<Builtin> {
