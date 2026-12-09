@@ -3,7 +3,8 @@
 //! Each SQLite generic ingress refuses a reserved signal name, a reserved
 //! workflow type and an `agent_answer:` key, as on Postgres. The agent
 //! answer routes deliver an answer by execution id and by business id. The
-//! route walk at the end covers each route that carries a signal name.
+//! route walk at the end covers each route that carries a signal name. It
+//! also covers each route that can start a run of a named type.
 
 // The `#[workflow]` macro reads the unused `_input` through its expansion.
 #![allow(clippy::used_underscore_binding)]
@@ -56,16 +57,19 @@ fn app(dir: &Path, profile: &str) -> TestClient {
     TestApp::new()
         .config(super::config(dir))
         .profile(profile)
-        .plugin(
-            HarvestPlugin::new()
-                .workflows(workflows![
-                    parked_approval,
-                    parked_authorization,
-                    agent_compensation
-                ])
-                .api("/harvest"),
-        )
+        .plugin(plugin())
         .build()
+}
+
+/// The plugin of [`app`].
+fn plugin() -> HarvestPlugin {
+    HarvestPlugin::new()
+        .workflows(workflows![
+            parked_approval,
+            parked_authorization,
+            agent_compensation
+        ])
+        .api("/harvest")
 }
 
 /// The audit rows of `operation` in the Harvest file, newest first.
@@ -107,14 +111,34 @@ async fn start_parked(client: &TestClient, workflow: &str, workflow_id: &str) ->
     exec
 }
 
-/// The number of signals that landed on `exec`.
+/// The name prefix of each settle probe signal.
+const PROBE: &str = "settle_probe_";
+
+/// The number of signals that landed on `exec`, probes left out.
+///
+/// SQLite appends a staged signal to history at the next decision cycle.
+/// So a read right after a request can miss a signal. This sends a probe
+/// signal last and waits until it lands. Each signal staged before it has
+/// landed by then, so the count is final.
 async fn signals_of(client: &TestClient, exec: &str) -> usize {
-    let history: Value = client
-        .get(&format!("/harvest/workflows/{exec}/history"))
-        .send()
-        .await
-        .json();
-    history.to_string().matches("SignalReceived").count()
+    static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let probe = format!("{PROBE}{n}_end");
+    let (status, body) = post(
+        client,
+        &format!("/workflows/{exec}/signal/{probe}"),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, 202, "the probe lands: {body}");
+    let history = super::wait_for(
+        client,
+        &format!("/harvest/workflows/{exec}/history"),
+        |body| body.to_string().contains(&probe),
+    )
+    .await
+    .to_string();
+    history.matches("SignalReceived").count() - history.matches(PROBE).count()
 }
 
 /// Post `body` to `path`, and return the status and the JSON body.
@@ -628,4 +652,140 @@ async fn each_sqlite_route_that_carries_a_signal_name_refuses_a_reserved_name() 
         accepted,
         "only the answer routes deliver"
     );
+}
+
+/// The request of a start `route` for a run of the reserved type, on SQLite.
+///
+/// `schedule` is the id of a stored schedule of the reserved type. Returns
+/// `None` for a route with no builder.
+fn start_request(route: &str, schedule: &str) -> Option<(&'static str, String, Value)> {
+    let input = json!({ "refs": ["run-1"] });
+    // A rerun or a fork needs a stored run of the reserved type. No SQLite
+    // path stores one, so these requests name an id that no run has.
+    let source = "00000000-0000-4000-8000-000000000001";
+    let request = match route {
+        "POST /workflows/{workflow_name}/start" => (
+            "POST",
+            "/workflows/agent_compensation/start".to_owned(),
+            json!({ "workflow_id": "walk-comp-start", "input": input }),
+        ),
+        "POST /workflows/{workflow_name}/signal-with-start" => (
+            "POST",
+            "/workflows/agent_compensation/signal-with-start".to_owned(),
+            json!({ "workflow_id": "walk-comp-sws", "signal_name": "go" }),
+        ),
+        "POST /workflows/{workflow_name}/update-with-start" => (
+            "POST",
+            "/workflows/agent_compensation/update-with-start".to_owned(),
+            json!({ "workflow_id": "walk-comp-uws", "update_name": "set_refs" }),
+        ),
+        "POST /workflows/batch_start" => (
+            "POST",
+            "/workflows/batch_start".to_owned(),
+            json!({ "items": [{ "workflow_name": "agent_compensation", "workflow_id": "b-1" }] }),
+        ),
+        "POST /admin/schedules/workflow" => (
+            "POST",
+            "/admin/schedules/workflow".to_owned(),
+            json!({ "workflow_name": "agent_compensation", "cron": "0 * * * *" }),
+        ),
+        "PATCH /admin/schedules/{id}" => (
+            "PATCH",
+            format!("/admin/schedules/{schedule}"),
+            json!({ "max_active_runs": 5 }),
+        ),
+        "POST /dags/{dag_name}/trigger" => (
+            "POST",
+            "/dags/agent_compensation/trigger".to_owned(),
+            json!({}),
+        ),
+        "POST /admin/completion-triggers" => (
+            "POST",
+            "/admin/completion-triggers".to_owned(),
+            json!({
+                "source_workflow_name": "parked_approval",
+                "target_workflow_name": "agent_compensation",
+            }),
+        ),
+        "POST /workflows/{id}/rerun" => (
+            "POST",
+            format!("/workflows/{source}/rerun"),
+            json!({ "input": input }),
+        ),
+        "POST /workflows/{id}/fork" => (
+            "POST",
+            format!("/workflows/{source}/fork"),
+            json!({ "workflow_id": "walk-comp-fork" }),
+        ),
+        _ => return None,
+    };
+    Some(request)
+}
+
+/// Send `body` to `path` with `method`, and return the status and the JSON
+/// body.
+async fn send(client: &TestClient, method: &str, path: &str, body: &Value) -> (u16, Value) {
+    let url = format!("/harvest{path}");
+    let request = match method {
+        "PATCH" => client.patch(&url),
+        _ => client.post(&url),
+    };
+    let response = request.json(body).send().await;
+    let status = response.status.as_u16();
+    let body = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+    (status, body)
+}
+
+/// The SQLite part of the start-route walk. Each route that can start a
+/// run of a named type refuses the reserved type, or has no SQLite port and
+/// answers `501` or `405`. The app declares a paused code schedule of the reserved
+/// type, so the schedule patch has a stored schedule to refuse.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_sqlite_route_that_can_start_a_run_refuses_the_reserved_type() {
+    super::start_walk::assert_each_start_route_is_classified();
+    let dir = tempfile::tempdir().unwrap();
+    let schedule = autumn_harvest::policy::WorkflowSchedule::new(
+        "agent_compensation",
+        autumn_harvest::policy::Schedule::Interval(std::time::Duration::from_hours(24)),
+    )
+    .with_paused(true);
+    let client = TestApp::new()
+        .config(super::config(dir.path()))
+        .profile("dev")
+        .plugin(plugin().workflow_schedule(schedule))
+        .build();
+    let schedules = super::wait_for(&client, "/harvest/admin/schedules", |body| {
+        body.as_array().is_some_and(|rows| !rows.is_empty())
+    })
+    .await;
+    let schedule = schedules[0]["id"]
+        .as_str()
+        .expect("a schedule id")
+        .to_owned();
+
+    let mut ported = 0;
+    for route in super::start_walk::STARTS {
+        let (method, path, body) = start_request(route, &schedule)
+            .unwrap_or_else(|| panic!("{route} has no request in the SQLite walk"));
+        let (status, body) = send(&client, method, &path, &body).await;
+        // `501` is the catch-all of a route with no port. A `405` comes
+        // from a ported route of another method on the same path, such as
+        // `GET /workflows/{id}` for `POST /workflows/batch_start`.
+        if status == 501 || status == 405 {
+            continue;
+        }
+        assert_eq!(status, 403, "{route}: {body}");
+        assert_eq!(
+            body["error_code"], RESERVED_WORKFLOW_TYPE,
+            "{route}: {body}"
+        );
+        ported += 1;
+    }
+    assert!(ported >= 5, "the SQLite walk lost a ported route: {ported}");
+    let runs: Value = client
+        .get("/harvest/workflows?workflow_name=agent_compensation")
+        .send()
+        .await
+        .json();
+    assert_eq!(runs, json!([]), "no run of the reserved type starts");
 }

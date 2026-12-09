@@ -17,8 +17,9 @@
 //!
 //! The answer routes deliver a reserved name of their own kind only, under
 //! the answer grant. Their tests live in `answers`. The route walk of
-//! `route_walk` checks each route that carries a signal name. The walk of
-//! `vantage_walk` checks each Vantage form that carries one.
+//! `route_walk` checks each route that carries a signal name, and each
+//! route that can start a run of a named type. The walk of `vantage_walk`
+//! checks each Vantage form that carries a signal name.
 //!
 //! The rows come from the test table of section 1.6 of
 //! `docs/design/DESIGN-2972.md`. Set `HARVEST_TEST_DATABASE_URL` to a migrated
@@ -69,6 +70,8 @@ use tower::ServiceExt;
 mod answers;
 #[path = "reserved_signal_namespaces/route_walk.rs"]
 mod route_walk;
+#[path = "support/start_walk.rs"]
+mod start_walk;
 #[path = "reserved_signal_namespaces/vantage_walk.rs"]
 mod vantage_walk;
 
@@ -214,6 +217,7 @@ async fn attach_admin_session(mut request: Request, next: Next) -> axum::respons
 /// One test database with the two apps and the three callers.
 struct Fixture {
     pool: DbPool,
+    state: HarvestApiState,
     token_app: axum::Router,
     session_app: axum::Router,
     ui_app: axum::Router,
@@ -238,6 +242,7 @@ impl Fixture {
             token_app: token_app(&state),
             session_app: session_app(&state),
             ui_app: ui_app(&state),
+            state,
             callers,
             _container: container,
         }
@@ -935,6 +940,8 @@ async fn each_start_route_refuses_the_reserved_type_for_each_caller() {
     let uws = format!("/workflows/{AGENT_COMPENSATION_WORKFLOW}/update-with-start");
     let target = Some(AGENT_COMPENSATION_WORKFLOW);
     let forged_input = json!({"refs": ["run-1"], "requested_by": "forger"});
+    // A shared database can hold runs of other tests, so compare counts.
+    let runs = fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await;
 
     for caller in &fixture.callers {
         let body = json!({"workflow_id": "comp-1", "input": forged_input});
@@ -980,7 +987,7 @@ async fn each_start_route_refuses_the_reserved_type_for_each_caller() {
     }
     assert_eq!(
         fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await,
-        0,
+        runs,
         "no run starts"
     );
 
@@ -1005,6 +1012,18 @@ async fn each_start_route_refuses_the_reserved_type_for_each_caller() {
 async fn each_admin_start_ingress_refuses_the_reserved_type() {
     let fixture = Fixture::new().await;
     let target = Some(AGENT_COMPENSATION_WORKFLOW);
+    // A shared database can hold rows of other tests, so compare counts.
+    let schedules_sql = format!(
+        "SELECT COUNT(*) AS n FROM harvest_schedules \
+         WHERE workflow_name = '{AGENT_COMPENSATION_WORKFLOW}'"
+    );
+    let triggers_sql = format!(
+        "SELECT COUNT(*) AS n FROM harvest_completion_triggers \
+         WHERE target_workflow_name = '{AGENT_COMPENSATION_WORKFLOW}'"
+    );
+    let schedules = fixture.count(&schedules_sql).await;
+    let triggers = fixture.count(&triggers_sql).await;
+    let runs = fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await;
 
     // The batch start route admits an admin session only. One reserved item
     // refuses the whole batch, also its ordinary item.
@@ -1078,17 +1097,19 @@ async fn each_admin_start_ingress_refuses_the_reserved_type() {
         assert_eq!(fixture.failed_rows(caller.actor()).await.len(), before);
     }
 
-    let schedules = fixture
-        .count("SELECT COUNT(*) AS n FROM harvest_schedules")
-        .await;
-    assert_eq!(schedules, 0, "no schedule is stored");
-    let triggers = fixture
-        .count("SELECT COUNT(*) AS n FROM harvest_completion_triggers")
-        .await;
-    assert_eq!(triggers, 0, "no completion trigger is stored");
+    assert_eq!(
+        fixture.count(&schedules_sql).await,
+        schedules,
+        "no schedule is stored"
+    );
+    assert_eq!(
+        fixture.count(&triggers_sql).await,
+        triggers,
+        "no completion trigger is stored"
+    );
     assert_eq!(
         fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await,
-        0,
+        runs,
         "no run starts"
     );
 }
@@ -1103,6 +1124,7 @@ async fn a_rerun_and_a_fork_refuse_a_run_of_the_reserved_type() {
         .seed_run(AGENT_COMPENSATION_WORKFLOW, "comp-seeded", "COMPLETED")
         .await;
     let exec = exec_id.to_string();
+    let runs = fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await;
 
     for caller in &fixture.callers[1..] {
         let uri = format!("/workflows/{exec}/rerun");
@@ -1125,7 +1147,7 @@ async fn a_rerun_and_a_fork_refuse_a_run_of_the_reserved_type() {
     }
     assert_eq!(
         fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await,
-        1,
+        runs,
         "only the seeded run exists"
     );
 }

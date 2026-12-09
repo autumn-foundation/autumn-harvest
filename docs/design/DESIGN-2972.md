@@ -941,9 +941,13 @@ lists:
   can now store a schedule of a reserved type.
 - MCP: the tool list leaves out each reserved type, with a warning log. So
   no `start_{wf}` or `start_{dag}` tool and no MCP Tasks tool starts one.
-- SQLite: start, signal-with-start, schedule create and the DAG trigger.
-  The webhook and connector trigger of the SQLite backend refuses the type
-  too, with no audit row, because it has no request context.
+- SQLite: start, signal-with-start, schedule create, schedule update and
+  the DAG trigger. A SQLite schedule update refuses a stored code schedule
+  of a reserved type, as the Postgres update does. The webhook and
+  connector trigger of the SQLite backend refuses the type too, with no
+  audit row, because it has no request context.
+- Reset and `batch_reset` stay open. Each one continues a run that exists,
+  from its own history and input.
 
 **The refusal of a reserved name.**
 
@@ -987,8 +991,18 @@ lists:
   the command under `signal_by_workflow_id`. It returns the resolved
   execution id, which the by-id answer carries.
 - The Vantage answer form writes its row under the API answer route, with
-  the source `ui`. Only an admin session sees the form and passes its route
-  layer. A custom role that names the API answer routes does not.
+  the source `ui`. Only an admin session sees the form. The auth layers see
+  Vantage under `/ui`, so `requires_admin_scope` also matches
+  `POST /ui/workflows/{id}/agent-answers/{kind}`. A `mutate` token and
+  `harvest-operator` get `403` there. The handler checks the grant again,
+  because `require_harvest_admin` admits each token or role principal. A
+  custom role that names the API answer routes does not pass.
+- On Postgres, each delivery exit of `deliver_signal` writes one failed
+  row, the payload cap and the schema gate included. So each request that
+  reaches an answer handler writes one row, as on SQLite. The scope and
+  role layers refuse a caller without the grant first, with no row.
+- Each answer row records the caller key, not the stored
+  `agent_answer:` key, on both backends.
 
 **The call-site audit.** `cargo xtask audit signal-send-sites` parses the
 plugin source with `syn`. Its allow list `SITES` holds 21 calls when the fix
@@ -1012,6 +1026,11 @@ code puts some of them elsewhere:
   `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs`. A
   Vantage walk reads the forms of the admin detail page, because Vantage has
   no route list.
+- The start half of the walk is `support/start_walk.rs`. It derives each
+  mutating route that names a workflow or a DAG, holds a start word, or
+  takes a type field. Each one is a start that the walk sends, or an entry
+  with the reason that it starts no run of a named type. The Postgres and
+  SQLite walks share it.
 - The MCP rows are in
   `crates/autumn-harvest-plugin/tests/mcp_tools_integration.rs` and
   `crates/autumn-harvest-plugin/tests/mcp_tasks_integration.rs`.

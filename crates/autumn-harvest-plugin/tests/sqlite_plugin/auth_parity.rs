@@ -291,6 +291,7 @@ role_checks!(
     a_custom_role_reaches_only_its_extra_route,
     a_role_admits_an_admin_gated_read,
     an_operator_passes_the_mutation_gate,
+    the_operator_is_denied_the_vantage_answer_form,
     no_roles_and_unknown_roles_are_denied,
     public_routes_need_no_role,
     a_header_never_grants_a_role,

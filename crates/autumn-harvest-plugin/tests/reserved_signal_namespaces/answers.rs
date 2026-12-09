@@ -367,6 +367,145 @@ async fn a_keyed_answer_is_never_replayed_to_a_forge() {
             },
         ]
     );
+    // Each answer row records the caller key, as the SQLite rows do. So a
+    // search by the key of a relay finds each answer.
+    let rows = fixture.rows(admin.actor(), OP_WORKFLOW_AGENT_ANSWER).await;
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row.idempotency_key.as_deref(), Some(key), "{row:?}");
+    }
+}
+
+/// An answer over the signal payload cap decodes, then fails at the cap. It
+/// still writes one failed `workflow.agent_answer` row, as on SQLite.
+#[tokio::test]
+async fn an_answer_over_the_payload_cap_writes_one_failed_row() {
+    let fixture = Fixture::new().await;
+    let exec_id = fixture
+        .seed_run(SWS_WORKFLOW, "answer-cap", "RUNNING")
+        .await;
+    let exec = exec_id.to_string();
+    let admin = &fixture.callers[1];
+    let name = "tool_approval:0:0:cap";
+    let reason = "x".repeat(300 * 1024);
+    let payload = json!({"verdict": "reject", "reason": reason});
+
+    let uri = answer_uri(&exec, "approval", name);
+    let (status, body) = fixture
+        .send(Call::new(&uri, payload, admin).key("k-cap"))
+        .await;
+    assert!(status.is_client_error(), "{status}: {body}");
+    assert_eq!(fixture.signals(exec_id).await, vec![], "nothing lands");
+
+    let rows = fixture.rows(admin.actor(), OP_WORKFLOW_AGENT_ANSWER).await;
+    assert_eq!(rows.len(), 1, "one row per request: {rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.status, STATUS_FAILED, "{row:?}");
+    assert_eq!(row.target_id.as_deref(), Some(exec.as_str()));
+    assert_eq!(row.idempotency_key.as_deref(), Some("k-cap"));
+    assert!(row.route_or_command.ends_with(name), "{row:?}");
+    assert!(row.error_summary.is_some(), "{row:?}");
+}
+
+/// A session that holds `harvest-operator`, as host auth hands it over.
+async fn attach_operator_session(mut request: Request, next: Next) -> axum::response::Response {
+    if request.headers().contains_key("x-test-operator") {
+        let mut data = HashMap::new();
+        data.insert(
+            autumn_harvest_plugin::roles::SESSION_ROLES_KEY.to_string(),
+            autumn_harvest_plugin::roles::ROLE_OPERATOR.to_string(),
+        );
+        request
+            .extensions_mut()
+            .insert(Session::new_for_test("operator".to_string(), data));
+    }
+    next.run(request).await
+}
+
+/// The Vantage answer form needs the answer grant (issue #2972).
+///
+/// The API and Vantage share the token and role layers, as in the plugin
+/// mount. A `mutate` token and a `harvest-operator` session each get `403`,
+/// and no answer lands. An `admin` token delivers through the form.
+#[tokio::test]
+async fn the_vantage_answer_form_needs_the_answer_grant() {
+    use autumn_harvest_plugin::roles::HarvestRoles;
+    let fixture = Fixture::new().await;
+    let exec_id = fixture.seed_run(SWS_WORKFLOW, "answer-ui", "RUNNING").await;
+    let exec = exec_id.to_string();
+    let state = &fixture.state;
+    let combined =
+        || harvest_api_router(state.clone()).nest("/ui", harvest_ui_router(state.clone()));
+    let token_mount = StandaloneAdminAuth::new()
+        .with_api_tokens()
+        .mount(combined(), state);
+    let role_mount = StandaloneAdminAuth::new()
+        .with_roles(HarvestRoles::builtin())
+        .mount(combined(), state)
+        .layer(axum::middleware::from_fn(attach_operator_session));
+
+    let post = |app: &axum::Router, kind: &str, name: &str, header: (&str, String)| {
+        let body = super::vantage_walk::form_body(&[
+            ("signal_name", name),
+            ("payload", r#"{"verdict":"approve","outcome":"connected"}"#),
+        ]);
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/ui/workflows/{exec}/agent-answers/{kind}"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("sec-fetch-site", "same-origin")
+            .header(header.0, header.1)
+            .body(Body::from(body))
+            .expect("request");
+        app.clone().oneshot(request)
+    };
+
+    let Caller::Token { secret: mutate, .. } = &fixture.callers[0] else {
+        panic!("the first caller holds a mutate token");
+    };
+    let Caller::Token { secret: admin, .. } = &fixture.callers[1] else {
+        panic!("the second caller holds an admin token");
+    };
+    let cases = [
+        ("approval", "tool_approval:0:0:ui1"),
+        ("authorization", "tool_authorization:0:0:0:ui1"),
+    ];
+    for (kind, name) in cases {
+        let bearer = ("authorization", format!("Bearer {mutate}"));
+        let response = post(&token_mount, kind, name, bearer)
+            .await
+            .expect("served");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "mutate token {kind}"
+        );
+
+        let operator = ("x-test-operator", "1".to_string());
+        let response = post(&role_mount, kind, name, operator)
+            .await
+            .expect("served");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "operator {kind}");
+    }
+    assert_eq!(fixture.signals(exec_id).await, vec![], "no forged answer");
+
+    let bearer = ("authorization", format!("Bearer {admin}"));
+    let response = post(&token_mount, "approval", "tool_approval:0:0:ui2", bearer)
+        .await
+        .expect("served");
+    assert!(
+        response.status().is_redirection(),
+        "an admin token delivers: {}",
+        response.status()
+    );
+    assert_eq!(
+        fixture.signals(exec_id).await,
+        vec![StoredSignal {
+            name: "tool_approval:0:0:ui2".to_string(),
+            payload: approve(),
+            key: None,
+        }]
+    );
 }
 
 /// A forger tries the stored key of an answer on a generic route and gets

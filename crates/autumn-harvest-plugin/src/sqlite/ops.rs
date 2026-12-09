@@ -618,22 +618,49 @@ async fn create_inner(
     Ok((request.workflow_name, entry))
 }
 
+/// The route of a schedule patch.
+const PATCH_ROUTE: &str = "PATCH /admin/schedules/{id}";
+
 /// `PATCH /admin/schedules/{id}`.
 async fn patch(
     State(state): State<ApiState>,
     Path(IdParams { id }): Path<IdParams>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<Value>, AutumnError> {
+) -> Result<Response, AutumnError> {
+    if let Some(response) = refuse_reserved_patch(&state, &id, &headers).await {
+        return Ok(response);
+    }
     let outcome = patch_inner(&state, &id, &headers, &body).await;
     let row = Audit {
         operation: OP_SCHEDULE_UPDATE,
         target_type: TARGET_SCHEDULE,
         target_id: Some(&id),
-        route: "PATCH /admin/schedules/{id}",
+        route: PATCH_ROUTE,
     };
     audit(&state, &headers, &row, failure(&outcome)).await;
-    outcome
+    outcome.map(IntoResponse::into_response)
+}
+
+/// The `403` of a patch of a stored schedule of a reserved type (issue #2972).
+///
+/// Only a code schedule can have such a type, because the create route
+/// refuses one. The Postgres patch refuses it too. A schedule that does not
+/// load goes on to `patch_inner`, which answers its own error.
+async fn refuse_reserved_patch(
+    state: &ApiState,
+    id: &str,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    let handle = state.handle().ok()?;
+    let stored = load_one(&handle, id).await.ok()?;
+    let caller = super::api::Caller::of(headers, state);
+    let route = super::api::audit_route(state, PATCH_ROUTE);
+    let refusal = crate::api::RefusalAudit {
+        target_type: TARGET_SCHEDULE,
+        ..caller.refusal(OP_SCHEDULE_UPDATE, Some(id), &route)
+    };
+    crate::api::refuse_reserved_workflow_type(&state.flags, &stored.workflow_name, &refusal).await
 }
 
 async fn patch_inner(

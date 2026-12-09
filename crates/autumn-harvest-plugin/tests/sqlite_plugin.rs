@@ -58,6 +58,9 @@ mod outbox;
 #[path = "sqlite_plugin/dag_parity.rs"]
 mod dag_parity;
 
+#[path = "support/start_walk.rs"]
+mod start_walk;
+
 #[path = "sqlite_plugin/reserved_parity.rs"]
 mod reserved_parity;
 

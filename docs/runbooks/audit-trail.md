@@ -15,10 +15,15 @@ workflow event history and never stores raw payloads.
 `workflow.agent_answer`.
 
 `workflow.agent_answer` (issue #2972) is the answer of an agent wait on an
-agent answer route, such as an approval. Each request writes one row with
-the actor, also a refused one. The row's `route_or_command` holds the
-decoded signal name in place of `{signal_name}`, for example
+agent answer route, such as an approval. Each request that reaches the
+route handler writes one row with the actor. That includes a refusal of the
+handler and a failed delivery. The scope layer and the role layer refuse a
+caller without the answer grant before the handler runs, so such a request
+writes no row. The row's `route_or_command` holds the decoded signal name
+in place of `{signal_name}`, for example
 `POST /workflows/{id}/agent-answers/approval/tool_approval:0:1:write_1`.
+Its `idempotency_key` is the key that the caller sent, not the stored
+`agent_answer:` key, on Postgres and on SQLite.
 
 Read-only routes (health checks, list/get/query, worker heartbeats, activity
 heartbeats) intentionally produce no audit rows.

@@ -202,6 +202,27 @@ pub async fn an_operator_passes_the_mutation_gate(backend: &impl RoleBackend) {
     assert!(admitted(&out), "{out:?}");
 }
 
+/// The Vantage answer form needs the answer grant (issue #2972).
+///
+/// `harvest-operator` has the `mutate` scope. The role layer refuses it on
+/// the form of each answer kind, as on the API answer routes.
+pub async fn the_operator_is_denied_the_vantage_answer_form(backend: &impl RoleBackend) {
+    if !backend.serves_vantage() {
+        return;
+    }
+    for kind in ["approval", "authorization"] {
+        let path = format!("/ui/workflows/abc/agent-answers/{kind}");
+        let out = call(
+            backend.app(Source::Session(ROLE_OPERATOR)),
+            Method::POST,
+            &at(&path),
+            &[],
+        )
+        .await;
+        assert!(role_denied(&out), "{path}: {out:?}");
+    }
+}
+
 pub async fn no_roles_and_unknown_roles_are_denied(backend: &impl RoleBackend) {
     for source in [
         Source::None,

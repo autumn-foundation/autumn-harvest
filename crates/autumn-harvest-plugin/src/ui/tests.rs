@@ -8045,3 +8045,39 @@ async fn live_script_asset_is_served() {
     assert!(script.contains("data-live-region"));
     assert!(script.contains("Last-Event-ID"));
 }
+
+/// The answer form checks the answer grant itself (issue #2972).
+///
+/// `require_harvest_admin` admits a request with any token principal. So
+/// a router mounted with no scope layer must still refuse a `mutate` token.
+#[tokio::test]
+async fn the_answer_form_refuses_a_mutate_token_principal_by_itself() {
+    use tower::ServiceExt as _;
+    let app = harvest_ui_router(crate::api::HarvestApiState::new());
+    for kind in ["approval", "authorization"] {
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/workflows/00000000-0000-4000-8000-000000000001/agent-answers/{kind}"
+            ))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("sec-fetch-site", "same-origin")
+            .body(axum::body::Body::from(
+                "signal_name=tool_approval%3A0%3A0%3Ac1&payload=%7B%7D",
+            ))
+            .expect("request");
+        request
+            .extensions_mut()
+            .insert(crate::api_token::TokenPrincipal {
+                id: uuid::Uuid::nil(),
+                scope: crate::api_token::TokenScope::Mutate,
+                tenant: None,
+            });
+        let response = app.clone().oneshot(request).await.expect("response");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::FORBIDDEN,
+            "{kind}"
+        );
+    }
+}

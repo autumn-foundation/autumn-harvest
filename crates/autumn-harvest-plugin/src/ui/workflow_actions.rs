@@ -12,6 +12,7 @@ use super::forms::WorkflowTriggerUpdateForm;
 use super::workflow_detail::render_workflow_detail_page;
 use crate::api::HarvestApiState;
 use crate::api::db_conn_for_execution;
+use crate::api::has_answer_form_access;
 use crate::api::parse_execution_id;
 use crate::api::{AnswerCaller, ExecutionAnswer, answer_execution, audit_context};
 use crate::api::{AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, ReservedSignal};
@@ -467,8 +468,16 @@ pub(super) async fn answer_workflow_ui(
     headers: axum::http::HeaderMap,
     Path((id, kind)): Path<(String, String)>,
     maybe_session: Option<Extension<Session>>,
+    token: Option<Extension<crate::api_token::TokenPrincipal>>,
     Form(form): Form<WorkflowAnswerForm>,
 ) -> Result<axum::response::Response, AutumnError> {
+    // The route layer admits each token or role principal. The answer grant
+    // needs the admin scope, so the handler checks it again.
+    let session = maybe_session.as_ref().map(|Extension(s)| s.clone());
+    let token_scope = token.map(|Extension(principal)| principal.scope);
+    if !has_answer_form_access(&api_state, token_scope, session).await {
+        return Ok(answer_form_forbidden());
+    }
     let Some(kind) = AnswerKind::from_route_segment(&kind) else {
         return Err(AutumnError::not_found_msg(format!(
             "no agent answer kind '{kind}'"
@@ -545,6 +554,17 @@ pub(super) async fn answer_workflow_ui(
     )
     .await?;
     Ok(markup.into_response())
+}
+
+/// The `403` for a caller without the admin grant on the answer form.
+fn answer_form_forbidden() -> axum::response::Response {
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": "an agent answer needs the admin scope"
+        })),
+    )
+        .into_response()
 }
 
 /// Parse the "Reset to event N" field (1-based, matching the timeline "#"

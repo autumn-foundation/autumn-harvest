@@ -100,8 +100,13 @@ Each kind has two routes. The kind is a literal path segment.
   form also carries the resolved `execution_id`.
 - The route delivers the decoded answer. An unknown field is dropped, and
   a default is filled in.
-- Each request writes one `workflow.agent_answer` audit row with the
-  actor. The route of the row holds the decoded signal name.
+- Each request that reaches the route handler writes one
+  `workflow.agent_answer` audit row with the actor. That includes a
+  refusal of the handler and a failed delivery, such as a payload over the
+  signal cap. The route of the row holds the decoded signal name. The key
+  of the row is the caller key, not the stored key.
+- The scope layer or the role layer refuses a caller without the answer
+  grant before the handler runs, so that refusal writes no row.
 
 The CLI and Vantage use these routes:
 
@@ -120,6 +125,9 @@ agent wait" form.
 The answer grant is the `admin` scope, or a custom role that names the
 route of the kind. The routes are in `audit::ADMIN_SCOPE_ROUTES`, so a
 `mutate` token and the built-in `harvest-operator` role get `403` there.
+The Vantage answer form `POST /ui/workflows/{id}/agent-answers/{kind}`
+needs the `admin` scope too. A `mutate` token and `harvest-operator` get
+`403` there as well.
 
 - **An API token has a scope only, never a role.** A relay that
   authenticates with a token therefore needs an `admin` token. An `admin`
@@ -160,12 +168,14 @@ cannot end a connect wait. Turn the layer on with
 `HarvestPlugin::with_roles(roles)`.
 
 A role that names only the API answer routes cannot use the Vantage form.
-That form needs an admin session. Such a role uses the API or the CLI.
+That form needs an admin session or an `admin` token. Such a role uses the
+API or the CLI.
 
 Under `api_with_auth` with no role layer, your own middleware decides who
 reaches an admin route. A [`HarvestAuthorizer`](../security-posture.md#authorizer-hook-issue-1803)
 sees the route class, the method and the path. So it can deny the answer
-routes to a caller that must not answer.
+routes to a caller that must not answer. Deny the Vantage path
+`/ui/workflows/{id}/agent-answers/{kind}` too.
 
 ## 4. Reserved workflow type — BEHAVIOR CHANGE
 
@@ -174,12 +184,18 @@ A later phase of the design adds that workflow. The name is reserved now,
 so no app adopts it first.
 
 A generic start ingress refuses the type with `403` and the error code
-`reserved_workflow_type`, and writes one failed audit row:
+`reserved_workflow_type`:
 
 - Postgres: start, signal-with-start, update-with-start, `batch_start`,
   schedule create and update, rerun, fork, the DAG trigger and the
   completion trigger create route;
-- SQLite: start, signal-with-start, schedule create and the DAG trigger.
+- SQLite: start, signal-with-start, schedule create and update, and the
+  DAG trigger. The webhook and connector triggers refuse the type too.
+
+Each refusal writes one failed audit row, with these exceptions. The
+completion trigger create route has no audit operation, so its refusal
+writes no row. The SQLite webhook and connector triggers have no request
+context, so their refusals write no row either.
 
 The MCP tool list leaves the type out, with a warning log. An app with its
 own workflow named `agent_compensation` should rename it. No management

@@ -432,6 +432,26 @@ pub async fn require_harvest_admin(
     }
 }
 
+/// Whether a caller holds the admin grant of the Vantage answer form (issue #2972).
+///
+/// `require_harvest_admin` admits each token or role principal, because it trusts
+/// the outer layers to check the scope. The answer form checks the grant again.
+/// So a router that an embedder mounts without those layers stays closed.
+///
+/// A token passes only with the `admin` scope. Any other caller passes only
+/// if [`has_harvest_admin_access`] admits it. That check refuses a role layer
+/// admission that granted no `admin` role.
+pub async fn has_answer_form_access(
+    api_state: &HarvestApiState,
+    token_scope: Option<crate::api_token::TokenScope>,
+    session: Option<Session>,
+) -> bool {
+    if let Some(scope) = token_scope {
+        return scope == crate::api_token::TokenScope::Admin;
+    }
+    has_harvest_admin_access(api_state, session).await
+}
+
 /// Refuse an unauthenticated call to a `Mutating` route.
 ///
 /// The class comes from `CLASSIFIED_ROUTES`, and an unclassified route counts
@@ -925,10 +945,20 @@ pub fn classified_route(method: &axum::http::Method, path: &str) -> Option<Route
 /// [`autumn_harvest::audit::ADMIN_SCOPE_ROUTES`].
 const ADMIN_SCOPE_PREFIXES: &[&str] = &["/admin/tokens", "/admin/modules", "/modules"];
 
+/// Vantage routes that only the admin scope can reach (issue #2972).
+///
+/// Vantage is nested at `/ui` inside the auth layers, so those layers see the
+/// `/ui` path. The API answer templates in
+/// [`autumn_harvest::audit::ADMIN_SCOPE_ROUTES`] do not match it. Without this
+/// entry, a `mutate` token or the `harvest-operator` role reaches the answer
+/// form, and `require_harvest_admin` admits each of them.
+const VANTAGE_ADMIN_SCOPE_ROUTES: &[&str] = &["POST /ui/workflows/{id}/agent-answers/{kind}"];
+
 /// Whether only an `admin`-scoped token may call this route.
 ///
-/// Backed by [`autumn_harvest::audit::ADMIN_SCOPE_ROUTES`], plus any mutation
-/// under [`ADMIN_SCOPE_PREFIXES`]. A path that matches neither is not
+/// Backed by [`autumn_harvest::audit::ADMIN_SCOPE_ROUTES`] and
+/// [`VANTAGE_ADMIN_SCOPE_ROUTES`], plus any mutation under
+/// [`ADMIN_SCOPE_PREFIXES`]. A path that matches none of them is not
 /// admin-only, but [`classify_route`] still treats it as `Mutating`.
 pub fn requires_admin_scope(method: &axum::http::Method, path: &str) -> bool {
     static MATCHERS: std::sync::OnceLock<RouteMatchers<()>> = std::sync::OnceLock::new();
@@ -948,6 +978,7 @@ pub fn requires_admin_scope(method: &axum::http::Method, path: &str) -> bool {
             "ADMIN_SCOPE_ROUTES",
             autumn_harvest::audit::ADMIN_SCOPE_ROUTES
                 .iter()
+                .chain(VANTAGE_ADMIN_SCOPE_ROUTES)
                 .map(|route| (*route, ())),
         )
     });

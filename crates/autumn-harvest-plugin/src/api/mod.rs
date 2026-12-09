@@ -100,9 +100,9 @@ pub(crate) use audit_list::audit_context;
 pub use audit_list::run_batch_executor_once;
 pub(crate) use auth::{
     AdminAuthLayers, RouteMatchers, apply_admin_auth_layers, build_route_matchers,
-    classified_route, classify_route, execution_id_in_path, has_harvest_admin_access, match_route,
-    read_only_forbidden_response, require_harvest_admin, require_mutation_auth_by_method,
-    requires_admin_scope,
+    classified_route, classify_route, execution_id_in_path, has_answer_form_access,
+    has_harvest_admin_access, match_route, read_only_forbidden_response, require_harvest_admin,
+    require_mutation_auth_by_method, requires_admin_scope,
 };
 pub use auth::{StandaloneAdminAuth, enforce_read_only_class, enforce_read_only_mcp_mutation};
 #[cfg(feature = "sqlite")]

@@ -51,7 +51,7 @@ fn signal_actions(html: &str) -> BTreeSet<String> {
 }
 
 /// A form body: each byte outside the unreserved set is percent-encoded.
-fn form_body(fields: &[(&str, &str)]) -> String {
+pub fn form_body(fields: &[(&str, &str)]) -> String {
     fields
         .iter()
         .map(|(key, value)| {

@@ -708,8 +708,25 @@ async fn the_signal_tool_and_route_refuse_a_reserved_name_on_sqlite() {
         .assert_status(403);
     route_refusals += 1;
 
-    let (_, signalled) = history_of(&client, &exec).await;
-    assert!(!signalled, "no forge may land");
+    // SQLite appends a staged signal at the next decision cycle. A probe
+    // sent last lands after each forge, so its arrival settles the read.
+    client
+        .post(&format!("/harvest/workflows/{exec}/signal/settle_probe"))
+        .json(&json!({}))
+        .send()
+        .await
+        .assert_status(202);
+    let history = eventually(
+        &client,
+        &format!("/harvest/workflows/{exec}/history"),
+        |body| body.to_string().contains("settle_probe"),
+    )
+    .await;
+    assert_eq!(
+        history.to_string().matches("SignalReceived").count(),
+        1,
+        "no forge may land, only the probe: {history}"
+    );
     assert_eq!(
         refusal_rows(
             dir.path(),

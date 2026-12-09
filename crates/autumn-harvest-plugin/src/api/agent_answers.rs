@@ -22,9 +22,10 @@
 //! signal route. It never calls the public handler, so that handler has no
 //! bypass flag. The by-id form resolves the business id first.
 //!
-//! Each request writes one audit row under `workflow.agent_answer`. The row
-//! names the actor. Its route holds the decoded signal name in place of the
-//! `{signal_name}` placeholder, so an operator can find each answer.
+//! Each request that reaches the handler writes one audit row under
+//! `workflow.agent_answer`. The row names the actor and the caller key. Its
+//! route holds the decoded signal name in place of the `{signal_name}`
+//! placeholder, so an operator can find each answer.
 
 use super::audit_list::audit_context;
 use super::by_id::{
@@ -490,6 +491,7 @@ async fn answer(
             request_id: request_id.as_deref(),
             operation: OP_WORKFLOW_AGENT_ANSWER,
             route: &route,
+            idempotency_key: caller_key.as_deref(),
         },
     };
     let result = deliver_signal(api_state, delivery).await;
