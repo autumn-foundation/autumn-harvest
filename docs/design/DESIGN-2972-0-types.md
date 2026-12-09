@@ -84,6 +84,13 @@ Each new method is provided, so no app tool breaks.
 | `fn idempotent(&self) -> bool` | `false` | 0 |
 | `fn retriable(&self) -> bool` | `false`; `true` with `idempotent() == false` is a lint error and reads as `false` | 0 |
 | `fn confinement(&self) -> Option<Confined>` | `None` | 0 |
+| `fn builtin(&self) -> Option<Builtin>` | `None` | 0 |
+
+`Confined` and `Builtin` are sealed, so an app tool can only return
+`None`. `FnTool` has setters for the three plain values and none for the
+sealed ones. The free function `declared_retriable` is the one reader of
+the effective flag: it holds only when `retriable()` and `idempotent()`
+both hold (#2985).
 
 The [phase 2 record](DESIGN-2972-2-unknown-outcome.md) adds
 `reconciles()` and `reconcile()`. The

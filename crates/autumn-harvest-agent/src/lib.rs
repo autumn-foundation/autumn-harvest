@@ -259,7 +259,7 @@ pub use stores::{PostgresEpisodeStore, PostgresMemoryStore, PostgresTranscriptSt
 #[cfg(feature = "sqlite")]
 pub use stores::{SqliteEpisodeStore, SqliteMemoryStore, SqliteTranscriptStore};
 pub use sweep_tool::{SWEEP_TOOL, SweepSpend, SweepTool, SweepToolResult, SweepToolRow};
-pub use tool::{FnTool, Tool, ToolContext, ToolEffect};
+pub use tool::{FnTool, Tool, ToolContext, ToolEffect, declared_retriable};
 pub use transcript::{InMemoryTranscriptStore, PrefixRef, TranscriptStore, WindowOwner};
 pub use types::{
     AgentReport, AgentStop, AgentTask, MAX_PARALLEL_CHILDREN, ModelTurn, ModelTurnRequest,

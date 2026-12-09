@@ -455,8 +455,8 @@ Each new method is provided, so no app tool breaks.
 Phases 0, 2 and 3 add the methods. The Tool API section of each record holds
 its rows, defaults and notes:
 
-- [phase 0][p0]: `reversibility`, `idempotent`, `retriable` and
-  `confinement`;
+- [phase 0][p0]: `reversibility`, `idempotent`, `retriable`,
+  `confinement` and `builtin`;
 - [phase 2][p2]: `reconciles` and `reconcile`, `ErrorKind::Refused`, and
   `ToolContext.attempt` and `ToolContext.approval`;
 - [phase 3][p3]: `compensates`, `captures`, `classify`, `execute_effect` and

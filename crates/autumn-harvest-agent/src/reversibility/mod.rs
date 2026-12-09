@@ -12,10 +12,12 @@
 //!   wire. Each enum has a catch-all `Unknown` variant, and `Unknown` ranks
 //!   as top.
 //! - [`Confined`] and [`Builtin`] are sealed. Code outside this crate cannot
-//!   build them.
+//!   build them. [`Tool::confinement`] and [`Tool::builtin`] return them.
 //! - [`Role`] and [`Phase`] stay free of serde. The pure kernel reads them.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
+//! [`Tool::confinement`]: crate::tool::Tool::confinement
+//! [`Tool::builtin`]: crate::tool::Tool::builtin
 
 mod class;
 mod marker;

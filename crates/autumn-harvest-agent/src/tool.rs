@@ -12,6 +12,7 @@ use crate::authorization::Principal;
 use crate::error::AgentError;
 use crate::message::{RunId, SessionId, ToolDefinition};
 use crate::model::BoxFuture;
+use crate::reversibility::{Builtin, Confined, Reversibility};
 use crate::workspace::WorkspaceHandle;
 
 /// What a tool can change. A policy uses it to gate calls.
@@ -177,6 +178,94 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether the harness can take back the effect of a call (issue
+    /// #2985). The default is [`Reversibility::Irreversible`]: a tool gets a
+    /// lower class only when it says so.
+    ///
+    /// Phase 0 records the class only. No gate reads it yet. A declared
+    /// class below `Irreversible` counts only when the harness holds the
+    /// undo. Otherwise the harness clamps it to `Irreversible`.
+    fn reversibility(&self) -> Reversibility {
+        Reversibility::Irreversible
+    }
+
+    /// Whether a repeat of one call under the same idempotency key changes
+    /// nothing more (issue #2985). The default is `false`.
+    ///
+    /// The key is the run, the step and the call id of [`ToolContext`].
+    /// Declare `true` only when the tool reads that key and lands each call
+    /// once.
+    fn idempotent(&self) -> bool {
+        false
+    }
+
+    /// Whether a failed call may run again after a pivot, as forward
+    /// recovery (issue #2985). The default is `false`.
+    ///
+    /// A retriable call must also be [`idempotent`](Self::idempotent).
+    /// `retriable` without `idempotent` reads as not retriable, and the
+    /// startup lint lists the tool. Read the flag with
+    /// [`declared_retriable`]. An app tool never gets the R role from this
+    /// flag alone, because R needs a trusted basis.
+    fn retriable(&self) -> bool {
+        false
+    }
+
+    /// The proof that every effect of the tool stays in the run's workspace
+    /// or in a microVM with no network (issue #2985). The default is
+    /// `None`.
+    ///
+    /// [`Confined`] is sealed. Only this crate can build one, so an app
+    /// tool can only return `None`.
+    fn confinement(&self) -> Option<Confined> {
+        None
+    }
+
+    /// The proof that the tool is a harness built-in (issue #2985). The
+    /// default is `None`.
+    ///
+    /// [`Builtin`] is sealed. Only this crate can build one, so an app tool
+    /// that copies the name of a built-in gains no built-in trust. An app
+    /// tool may still override the method, but it can only return `None`:
+    ///
+    /// ```
+    /// use autumn_harvest_agent::model::BoxFuture;
+    /// use autumn_harvest_agent::reversibility::Builtin;
+    /// use autumn_harvest_agent::{AgentError, Tool, ToolContext};
+    ///
+    /// #[derive(Debug)]
+    /// struct LoadSkill;
+    ///
+    /// impl Tool for LoadSkill {
+    ///     fn name(&self) -> &str { "load_skill" }
+    ///     fn description(&self) -> &str { "A copied name." }
+    ///     fn input_schema(&self) -> serde_json::Value { serde_json::json!({}) }
+    ///     fn execute<'a>(
+    ///         &'a self,
+    ///         _input: serde_json::Value,
+    ///         _ctx: &'a ToolContext,
+    ///     ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+    ///         Box::pin(async { Ok(serde_json::Value::Null) })
+    ///     }
+    ///     fn builtin(&self) -> Option<Builtin> { None }
+    /// }
+    ///
+    /// assert_eq!(LoadSkill.builtin(), None);
+    /// ```
+    ///
+    /// It cannot build a marker of its own:
+    ///
+    /// ```compile_fail
+    /// use autumn_harvest_agent::reversibility::Builtin;
+    ///
+    /// fn builtin() -> Option<Builtin> {
+    ///     Some(Builtin { sealed: () })
+    /// }
+    /// ```
+    fn builtin(&self) -> Option<Builtin> {
+        None
+    }
+
     /// The metadata the model sees.
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
@@ -185,6 +274,19 @@ pub trait Tool: Send + Sync + std::fmt::Debug {
             input_schema: self.input_schema(),
         }
     }
+}
+
+/// The effective retriable flag that a tool declares (issue #2985).
+///
+/// It holds only when the tool declares both [`Tool::retriable`] and
+/// [`Tool::idempotent`]. A retry of a call that is not idempotent can land its
+/// effect twice. So `retriable` without `idempotent` reads as `false`.
+///
+/// This flag is a declaration, not a role. The harness records the R role
+/// only for a sealed built-in on the trusted R list.
+#[must_use]
+pub fn declared_retriable<T: Tool + ?Sized>(tool: &T) -> bool {
+    tool.retriable() && tool.idempotent()
 }
 
 type ToolFn = Box<
@@ -205,7 +307,25 @@ pub struct FnTool {
     labels: Vec<String>,
     interruptible: bool,
     workspace: bool,
+    declared: Declared,
     run: ToolFn,
+}
+
+/// The plain reversibility flags that a [`FnTool`] declares.
+#[derive(Debug, Clone, Copy)]
+struct Declared {
+    reversibility: Reversibility,
+    idempotent: bool,
+    retriable: bool,
+}
+
+impl Declared {
+    /// Nothing declared: irreversible, not idempotent, not retriable.
+    const NOTHING: Self = Self {
+        reversibility: Reversibility::Irreversible,
+        idempotent: false,
+        retriable: false,
+    };
 }
 
 impl std::fmt::Debug for FnTool {
@@ -237,6 +357,7 @@ impl FnTool {
             labels: Vec::new(),
             interruptible: false,
             workspace: false,
+            declared: Declared::NOTHING,
             run: Box::new(move |input, _ctx| Box::pin(run(input))),
         }
     }
@@ -261,6 +382,7 @@ impl FnTool {
             labels: Vec::new(),
             interruptible: false,
             workspace: false,
+            declared: Declared::NOTHING,
             run: Box::new(move |input, ctx| Box::pin(run(input, ctx))),
         }
     }
@@ -292,6 +414,35 @@ impl FnTool {
     #[must_use]
     pub const fn uses_workspace(mut self) -> Self {
         self.workspace = true;
+        self
+    }
+
+    /// Say whether the harness can take back the effect of a call. The
+    /// default is [`Reversibility::Irreversible`]. See
+    /// [`Tool::reversibility`].
+    #[must_use]
+    pub const fn reversibility(mut self, reversibility: Reversibility) -> Self {
+        self.declared.reversibility = reversibility;
+        self
+    }
+
+    /// Declare that a repeat under the same idempotency key changes nothing
+    /// more. See [`Tool::idempotent`].
+    #[must_use]
+    pub const fn idempotent(mut self) -> Self {
+        self.declared.idempotent = true;
+        self
+    }
+
+    /// Declare that a failed call may run again after a pivot. It counts
+    /// only together with [`idempotent`](Self::idempotent). See
+    /// [`Tool::retriable`].
+    ///
+    /// No setter exists for [`Tool::confinement`] or [`Tool::builtin`].
+    /// Those values are sealed, so a function tool always returns `None`.
+    #[must_use]
+    pub const fn retriable(mut self) -> Self {
+        self.declared.retriable = true;
         self
     }
 
@@ -338,6 +489,18 @@ impl Tool for FnTool {
     fn uses_workspace(&self) -> bool {
         self.workspace
     }
+
+    fn reversibility(&self) -> Reversibility {
+        self.declared.reversibility
+    }
+
+    fn idempotent(&self) -> bool {
+        self.declared.idempotent
+    }
+
+    fn retriable(&self) -> bool {
+        self.declared.retriable
+    }
 }
 
 #[cfg(test)]
@@ -362,6 +525,134 @@ mod tests {
         assert_eq!(Tool::effect(&tool), ToolEffect::ReadOnly);
         assert_eq!(tool.definition().name, "key");
         assert!(format!("{tool:?}").contains("ReadOnly"));
+    }
+
+    /// A tool that implements only the required methods.
+    #[derive(Debug)]
+    struct Bare;
+
+    impl Tool for Bare {
+        fn name(&self) -> &'static str {
+            "bare"
+        }
+
+        fn description(&self) -> &'static str {
+            "Declare nothing."
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            json!({})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: serde_json::Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+            Box::pin(async { Ok(json!(null)) })
+        }
+    }
+
+    /// A tool that declares the two plain flags it is given.
+    #[derive(Debug)]
+    struct Flags {
+        idempotent: bool,
+        retriable: bool,
+    }
+
+    impl Tool for Flags {
+        fn name(&self) -> &'static str {
+            "flags"
+        }
+
+        fn description(&self) -> &'static str {
+            "Declare two flags."
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            json!({})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: serde_json::Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+            Box::pin(async { Ok(json!(null)) })
+        }
+
+        fn idempotent(&self) -> bool {
+            self.idempotent
+        }
+
+        fn retriable(&self) -> bool {
+            self.retriable
+        }
+    }
+
+    fn echo() -> FnTool {
+        FnTool::new("echo", "Echo the input.", json!({}), |input| async move {
+            Ok(input)
+        })
+    }
+
+    #[test]
+    fn a_tool_that_declares_nothing_reads_as_irreversible() {
+        let tool = Bare;
+        assert_eq!(tool.reversibility(), Reversibility::Irreversible);
+        assert!(!tool.idempotent());
+        assert!(!tool.retriable());
+        assert_eq!(tool.confinement(), None);
+        assert_eq!(tool.builtin(), None);
+        assert!(!declared_retriable(&tool));
+
+        let shared: Arc<dyn Tool> = echo().shared();
+        assert_eq!(shared.reversibility(), Reversibility::Irreversible);
+        assert!(!shared.idempotent());
+        assert!(!shared.retriable());
+        assert_eq!(shared.confinement(), None);
+        assert_eq!(shared.builtin(), None);
+        assert!(!declared_retriable(shared.as_ref()));
+    }
+
+    #[test]
+    fn retriable_without_idempotent_reads_as_not_retriable() {
+        let cases = [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ];
+        for (idempotent, retriable, expected) in cases {
+            let tool = Flags {
+                idempotent,
+                retriable,
+            };
+            assert_eq!(
+                declared_retriable(&tool),
+                expected,
+                "idempotent {idempotent}, retriable {retriable}"
+            );
+        }
+
+        let unkeyed: Arc<dyn Tool> = echo().retriable().shared();
+        assert!(unkeyed.retriable());
+        assert!(!declared_retriable(unkeyed.as_ref()));
+    }
+
+    #[test]
+    fn a_fn_tool_forwards_its_plain_flags() {
+        let tool: Arc<dyn Tool> = echo()
+            .reversibility(Reversibility::Clean)
+            .idempotent()
+            .retriable()
+            .shared();
+        assert_eq!(tool.reversibility(), Reversibility::Clean);
+        assert!(tool.idempotent());
+        assert!(tool.retriable());
+        assert!(declared_retriable(tool.as_ref()));
+        assert_eq!(tool.confinement(), None);
+        assert_eq!(tool.builtin(), None);
     }
 
     #[test]
