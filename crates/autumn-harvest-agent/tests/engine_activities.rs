@@ -180,6 +180,8 @@ async fn the_tool_handler_runs_the_named_tool_with_its_context() {
         probe_effects: None,
         principal: None,
         authorization_waits: 0,
+        rev: None,
+        approval: None,
     };
 
     let info = agent_tool_call_info();
@@ -213,6 +215,8 @@ fn tool_request(name: &str) -> ToolCallRequest {
         probe_effects: None,
         principal: None,
         authorization_waits: 0,
+        rev: None,
+        approval: None,
     }
 }
 
@@ -602,6 +606,8 @@ async fn a_huge_tool_error_still_fits_the_result_cap() {
             probe_effects: None,
             principal: None,
             authorization_waits: 0,
+            rev: None,
+            approval: None,
         })
         .await
         .unwrap();
@@ -859,6 +865,8 @@ async fn a_read_only_call_refuses_a_write_tool_at_run_time() {
             probe_effects: None,
             principal: None,
             authorization_waits: 0,
+            rev: None,
+            approval: None,
         })
         .await
         .unwrap();
@@ -996,6 +1004,8 @@ async fn a_zero_result_cap_leaves_a_big_reply_and_a_big_tool_result_alone() {
             probe_effects: None,
             principal: None,
             authorization_waits: 0,
+            rev: None,
+            approval: None,
         })
         .await
         .unwrap();

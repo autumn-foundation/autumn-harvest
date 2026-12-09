@@ -1209,16 +1209,9 @@ impl AgentHarness {
                 .then(|| priced(client.as_ref(), &response.usage))
                 .flatten();
             let mut turn = ModelTurn {
-                cost_usd_micros,
-                content,
-                stop: response.stop_reason,
-                usage: response.usage,
-                decisions: Vec::new(),
                 cache_hit,
-                labels: Vec::new(),
-                releases: Vec::new(),
-                oversized: false,
-                interruptible: Vec::new(),
+                cost_usd_micros,
+                ..ModelTurn::reply(content, response.stop_reason, response.usage)
             };
             let info = RunInfo {
                 run_id: RunId::new(request.run_id.clone()),
@@ -2506,6 +2499,8 @@ mod tests {
             releases: Vec::new(),
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         }
     }
 

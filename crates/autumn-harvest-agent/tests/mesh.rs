@@ -564,6 +564,8 @@ async fn the_tool_call_activity_checks_the_mandate_again() {
             probe_effects: None,
             principal: None,
             authorization_waits: 0,
+            rev: None,
+            approval: None,
         })
         .await
         .unwrap();
@@ -2109,6 +2111,8 @@ async fn the_tool_call_activity_refuses_a_tool_whose_labels_grew() {
         probe_effects: None,
         principal: None,
         authorization_waits: 0,
+        rev: None,
+        approval: None,
     };
     // The deciding worker saw a read-only tool.
     let grown = harness

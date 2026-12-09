@@ -697,6 +697,8 @@ fn workspace_request(name: &str, path: &str, read_only: bool) -> ToolCallRequest
         probe_effects: None,
         principal: None,
         authorization_waits: 0,
+        rev: None,
+        approval: None,
     }
 }
 

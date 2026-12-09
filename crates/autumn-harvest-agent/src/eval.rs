@@ -2319,6 +2319,8 @@ mod tests {
             releases: Vec::new(),
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         }
     }
 

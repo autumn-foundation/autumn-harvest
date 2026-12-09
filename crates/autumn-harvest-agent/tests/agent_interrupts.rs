@@ -394,6 +394,8 @@ fn tool_turn(name: &str, interruptible: bool) -> ModelTurn {
         releases: Vec::new(),
         oversized: false,
         interruptible: vec![interruptible],
+        classes: Vec::new(),
+        waived: Vec::new(),
     }
 }
 
@@ -409,6 +411,8 @@ fn final_turn() -> ModelTurn {
         releases: Vec::new(),
         oversized: false,
         interruptible: Vec::new(),
+        classes: Vec::new(),
+        waived: Vec::new(),
     }
 }
 

@@ -440,6 +440,8 @@ fn sim_turn(content: Vec<ContentPart>, stop: StopReason) -> ModelTurn {
         releases: Vec::new(),
         oversized: false,
         interruptible: Vec::new(),
+        classes: Vec::new(),
+        waived: Vec::new(),
     }
 }
 

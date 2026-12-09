@@ -529,6 +529,8 @@ async fn the_tool_call_activity_checks_the_effect_set_again() {
         probe_effects: None,
         principal: None,
         authorization_waits: 0,
+        rev: None,
+        approval: None,
     };
     // A decision recorded on a worker with other rules still cannot run it.
     let refused = harness

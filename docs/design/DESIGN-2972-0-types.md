@@ -120,6 +120,10 @@ is internally tagged with a catch-all unit variant.
 - `Waiver` ships both variants, `native` and `mcp`, and its catch-all
   (#2981).
 
+#2988 ships the call and outcome types, with `RevMode` because `RevCall`
+holds it, and the fields of `ModelTurn`, `ToolCallRequest` and
+`ToolOutcome`. #2989 ships the rest.
+
 Phase 0 defines `OutcomeKind` and `UnknownOutcome` and tests their decode.
 The [phase 2 record](DESIGN-2972-2-unknown-outcome.md) is the
 first phase that produces them. Each later phase first sets its own fields.

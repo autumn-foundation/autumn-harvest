@@ -18,6 +18,9 @@
 //!   policy table, its modifiers and the final rule. It also holds the unit
 //!   rules: the roles, the phase machine, the outcome step and the
 //!   violation step. Verus proves both.
+//! - [`RevMode`], [`RevCall`], [`IrreversibleEffect`], [`OutcomeKind`],
+//!   [`UnknownOutcome`] and [`UnknownCause`] go on the call and outcome
+//!   payloads. An unset field is omitted, so an old payload keeps its bytes.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -27,10 +30,12 @@ mod class;
 pub mod kernel;
 mod marker;
 mod unit;
+mod wire;
 
 pub use class::{Basis, CallClass, Residue, Reversibility};
 pub use marker::{Builtin, Confined};
 pub use unit::{Phase, Role};
+pub use wire::{IrreversibleEffect, OutcomeKind, RevCall, RevMode, UnknownCause, UnknownOutcome};
 
 #[cfg(test)]
 mod tests {

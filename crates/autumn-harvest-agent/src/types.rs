@@ -23,6 +23,9 @@ use crate::message::{
     ChatMessage, ChatRole, ContentPart, SessionId, StopReason, TokenUsage, ToolCall,
 };
 use crate::policy::ToolDecision;
+use crate::reversibility::{
+    CallClass, IrreversibleEffect, OutcomeKind, Residue, RevCall, UnknownOutcome,
+};
 use crate::skill::SkillText;
 use crate::sweep_tool::SweepTool;
 use crate::tool::ToolEffect;
@@ -834,9 +837,43 @@ pub struct ModelTurn {
     /// call, and a turn recorded before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd_micros: Option<u64>,
+    /// The class of each tool call of [`content`](Self::content), in
+    /// order, parallel to [`decisions`](Self::decisions) (issue #2972).
+    /// Empty when the run did not opt in. Phase 1 first sets it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub classes: Vec<CallClass>,
+    /// The indexes of [`decisions`](Self::decisions) whose cell a live
+    /// waiver lowered (issue #2981). It is evidence only, so a reader that
+    /// drops it widens no grant. Phase 1 first sets it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waived: Vec<u32>,
 }
 
 impl ModelTurn {
+    /// A turn that holds a reply and nothing else. No call is decided yet,
+    /// and every optional field is unset.
+    #[must_use]
+    pub(crate) const fn reply(
+        content: Vec<ContentPart>,
+        stop: StopReason,
+        usage: TokenUsage,
+    ) -> Self {
+        Self {
+            content,
+            stop,
+            usage,
+            decisions: Vec::new(),
+            cache_hit: false,
+            labels: Vec::new(),
+            releases: Vec::new(),
+            oversized: false,
+            interruptible: Vec::new(),
+            cost_usd_micros: None,
+            classes: Vec::new(),
+            waived: Vec::new(),
+        }
+    }
+
     /// The typed outcome for a reply that is too large to record.
     ///
     /// It keeps the usage, the stop reason and `cache_hit`, so the paid call
@@ -854,6 +891,8 @@ impl ModelTurn {
             oversized: true,
             interruptible: Vec::new(),
             cost_usd_micros: self.cost_usd_micros,
+            classes: Vec::new(),
+            waived: Vec::new(),
         }
     }
 
@@ -946,6 +985,15 @@ pub struct ToolCallRequest {
     /// The connect waits that this call already passed (issue #2954).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub authorization_waits: u32,
+    /// The bound and the mode of an opted-in call (issue #2972). The
+    /// tool-call activity re-checks the live class against the bound.
+    /// `None` when the run did not opt in. Phase 1 first sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<RevCall>,
+    /// The name of the approval signal that this call passed (issue #2972).
+    /// `None` when the call needed no approval. Phase 2 first sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<String>,
 }
 
 /// What a run holds for one `load_skill` call (issue #2373).
@@ -984,6 +1032,26 @@ pub struct ToolOutcome {
     /// is the refusal that the model reads when the call does not run again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<AuthorizationRequest>,
+    /// The live class of the tool, clamped to the vocab of the call (issue
+    /// #2972). `None` when the run did not opt in. Phase 1 first sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<CallClass>,
+    /// The residues that the call left behind. Each holds a fixed code.
+    /// Phase 1 first sets it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residue: Vec<Residue>,
+    /// The irreversible effects that the call reports. Each holds a fixed
+    /// code. Phase 1 first sets it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub irreversible: Vec<IrreversibleEffect>,
+    /// Whether the call took effect (issue #2972). `None` for an outcome
+    /// recorded before phase 2, which first sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<OutcomeKind>,
+    /// The facts of an [`OutcomeKind::Unknown`] outcome. `None` for any
+    /// other kind. Phase 2 first sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown: Option<UnknownOutcome>,
 }
 
 impl ToolOutcome {
@@ -995,6 +1063,11 @@ impl ToolOutcome {
             is_error: false,
             workspace: None,
             authorization: None,
+            class: None,
+            residue: Vec::new(),
+            irreversible: Vec::new(),
+            kind: None,
+            unknown: None,
         }
     }
 
@@ -1006,6 +1079,11 @@ impl ToolOutcome {
             is_error: true,
             workspace: None,
             authorization: None,
+            class: None,
+            residue: Vec::new(),
+            irreversible: Vec::new(),
+            kind: None,
+            unknown: None,
         }
     }
 
@@ -1021,6 +1099,11 @@ impl ToolOutcome {
             is_error: true,
             workspace: None,
             authorization: None,
+            class: None,
+            residue: Vec::new(),
+            irreversible: Vec::new(),
+            kind: None,
+            unknown: None,
         }
     }
 }
@@ -1300,6 +1383,8 @@ mod tests {
             releases: Vec::new(),
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         };
         assert_eq!(turn.text(), "ab");
         let calls = turn.calls();

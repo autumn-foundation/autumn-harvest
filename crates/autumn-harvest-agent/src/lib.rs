@@ -247,7 +247,10 @@ pub use reserved::{
 pub use response_cache::{
     CacheIndex, CacheKey, CacheScope, InMemoryCacheIndex, KeyTenant, ResponseCache,
 };
-pub use reversibility::{Basis, Builtin, CallClass, Confined, Residue, Reversibility};
+pub use reversibility::{
+    Basis, Builtin, CallClass, Confined, IrreversibleEffect, OutcomeKind, Residue, RevCall,
+    RevMode, Reversibility, UnknownCause, UnknownOutcome,
+};
 pub use score::{
     Answered, ExactMatch, FiniteF64, JsonSchema, MAX_REJECT_REASON_BYTES, NonFinite, SampleScore,
     ScoreContext, ScoreInput, ScoreRequest, Scorer, ToolRecord, Verdict, agent_sample_score,

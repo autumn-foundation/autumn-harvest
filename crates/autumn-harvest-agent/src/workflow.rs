@@ -2398,6 +2398,8 @@ async fn run_tool(
         probe_effects: task.probe.map(crate::types::Probe::effects),
         principal: task.principal.clone(),
         authorization_waits: 0,
+        rev: None,
+        approval: None,
     };
     if wants_skill {
         request.skill = Some(skill::lookup(
@@ -2870,6 +2872,11 @@ async fn delegate(
         is_error: stop != AgentStop::Completed,
         workspace: None,
         authorization: None,
+        class: None,
+        residue: Vec::new(),
+        irreversible: Vec::new(),
+        kind: None,
+        unknown: None,
     })
 }
 
@@ -3314,6 +3321,11 @@ fn merge_child(
         is_error: report.stop != AgentStop::Completed,
         workspace: None,
         authorization: None,
+        class: None,
+        residue: Vec::new(),
+        irreversible: Vec::new(),
+        kind: None,
+        unknown: None,
     }
 }
 
@@ -3562,6 +3574,11 @@ fn peer_outcome(
                     is_error: reply.stop != Some(AgentStop::Completed),
                     workspace: None,
                     authorization: None,
+                    class: None,
+                    residue: Vec::new(),
+                    irreversible: Vec::new(),
+                    kind: None,
+                    unknown: None,
                 }
             }
         }
@@ -3593,6 +3610,11 @@ fn peer_outcome(
                     is_error: true,
                     workspace: None,
                     authorization: None,
+                    class: None,
+                    residue: Vec::new(),
+                    irreversible: Vec::new(),
+                    kind: None,
+                    unknown: None,
                 }
             } else {
                 ToolOutcome::error(&missing.legacy(&peer.name))
@@ -3834,6 +3856,11 @@ fn refused(refusal: Refusal, peer: &str) -> ToolOutcome {
         is_error: true,
         workspace: None,
         authorization: None,
+        class: None,
+        residue: Vec::new(),
+        irreversible: Vec::new(),
+        kind: None,
+        unknown: None,
     }
 }
 
@@ -4603,6 +4630,8 @@ mod tests {
             releases: vec![rule(&["x"]), rule(&["denied"]), rule(&["y"])],
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         };
         let (exercised, released) = flow_after(&tree, &turn);
         assert_eq!(

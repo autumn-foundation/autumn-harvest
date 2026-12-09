@@ -137,6 +137,8 @@ fn agent_loop_history(filler: Filler) -> Vec<WorkflowEvent> {
             releases: Vec::new(),
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         };
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: model_id,
