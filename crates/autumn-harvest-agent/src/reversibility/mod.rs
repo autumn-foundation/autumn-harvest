@@ -14,12 +14,15 @@
 //! - [`Confined`] and [`Builtin`] are sealed. Code outside this crate cannot
 //!   build them. [`Tool::confinement`] and [`Tool::builtin`] return them.
 //! - [`Role`] and [`Phase`] stay free of serde. The pure kernel reads them.
+//! - [`kernel`] holds the pure gate: the product order, the clamp, the
+//!   policy table, its modifiers and the final rule. Verus proves it.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
 //! [`Tool::builtin`]: crate::tool::Tool::builtin
 
 mod class;
+pub mod kernel;
 mod marker;
 mod unit;
 

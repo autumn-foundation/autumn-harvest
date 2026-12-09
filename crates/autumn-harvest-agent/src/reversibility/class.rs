@@ -33,7 +33,8 @@ impl Reversibility {
     pub const KNOWN: [Self; 3] = [Self::Clean, Self::Residue, Self::Irreversible];
 
     /// The place of the value in the chain. A higher rank is a more severe
-    /// class. `Unknown` ranks highest, so it reads as top.
+    /// class. `Unknown` ranks highest, so it reads as top. The gate kernel
+    /// reads it, and `formal/verus/src/agent_reversibility.rs` proves it.
     #[must_use]
     pub const fn rank(self) -> u8 {
         match self {
