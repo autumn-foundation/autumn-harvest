@@ -312,12 +312,14 @@ pub fn decode_answer_payload(kind: AnswerKind, payload: Value) -> Result<Value, 
 /// The execution id to deliver to, and the resolved id of a by-id target.
 ///
 /// The by-id form resolves the business id. A failed resolution writes one
-/// failed audit row before it returns the error.
+/// failed audit row before it returns the error. That row keeps the caller
+/// key, as every other answer row does.
 async fn resolve_target(
     api_state: &HarvestApiState,
     headers: &axum::http::HeaderMap,
     target: AnswerTarget,
     route: &str,
+    caller_key: Option<&str>,
 ) -> Result<(String, Option<ExecutionId>), AutumnError> {
     match target {
         AnswerTarget::Execution(id) => Ok((id, None)),
@@ -334,6 +336,7 @@ async fn resolve_target(
                     route,
                     &workflow_name,
                     &workflow_id,
+                    caller_key,
                 )
                 .await;
                 Err(error)
@@ -476,10 +479,11 @@ async fn answer(
     let stored_key = caller_key
         .as_deref()
         .map(|key| agent_answer_idempotency_key(&signal_name, key));
-    let (id, resolved) = match resolve_target(api_state, headers, target, &route).await {
-        Ok(resolved) => resolved,
-        Err(error) => return error.into_response(),
-    };
+    let (id, resolved) =
+        match resolve_target(api_state, headers, target, &route, caller_key.as_deref()).await {
+            Ok(resolved) => resolved,
+            Err(error) => return error.into_response(),
+        };
     let delivery = SignalDelivery {
         id: &id,
         signal_name: &signal_name,

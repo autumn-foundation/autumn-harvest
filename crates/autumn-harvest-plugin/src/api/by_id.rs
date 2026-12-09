@@ -167,6 +167,7 @@ pub(super) async fn audit_by_id_resolution_failure(
     route: &str,
     workflow_name: &str,
     workflow_id: &str,
+    idempotency_key: Option<&str>,
 ) {
     let (actor, source, request_id) = audit_context(headers, api_state);
     let target_id = format!("{workflow_name}/{workflow_id}");
@@ -180,7 +181,7 @@ pub(super) async fn audit_by_id_resolution_failure(
             target_id: Some(target_id.as_str()),
             route_or_command: route,
             request_id: request_id.as_deref(),
-            idempotency_key: None,
+            idempotency_key,
             status: STATUS_FAILED,
             error_summary: Some("business-id resolution failed"),
             shard_id: None,
@@ -368,6 +369,7 @@ pub(super) async fn signal_workflow_by_id(
                     SIGNAL_BY_ID_ROUTE,
                     &workflow_name,
                     &workflow_id,
+                    key.as_ref().ok().and_then(Option::as_deref),
                 )
                 .await;
                 return error.into_response();
@@ -524,6 +526,7 @@ pub(super) async fn cancel_workflow_by_id(
                     "POST /workflows/by-id/{workflow_name}/{workflow_id}/cancel",
                     &workflow_name,
                     &workflow_id,
+                    None,
                 )
                 .await;
                 return error.into_response();
@@ -558,6 +561,7 @@ pub(super) async fn pause_workflow_by_id(
                     "POST /workflows/by-id/{workflow_name}/{workflow_id}/pause",
                     &workflow_name,
                     &workflow_id,
+                    None,
                 )
                 .await;
                 return error.into_response();
@@ -591,6 +595,7 @@ pub(super) async fn resume_workflow_by_id(
                     "POST /workflows/by-id/{workflow_name}/{workflow_id}/resume",
                     &workflow_name,
                     &workflow_id,
+                    None,
                 )
                 .await;
                 return error.into_response();

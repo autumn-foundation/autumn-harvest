@@ -279,12 +279,30 @@ async fn the_by_id_answer_route_reaches_the_current_run() {
         "approval",
         "tool_approval:0:0:c1",
     );
-    let (status, body) = fixture.send(Call::new(&uri, approve(), admin)).await;
+    let (status, body) = fixture
+        .send(Call::new(&uri, approve(), admin).key("k-unresolved"))
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     let rows = fixture.failed_rows(admin.actor()).await;
     assert_eq!(rows.len(), before + 1, "{rows:?}");
     assert_eq!(rows[0].operation, OP_WORKFLOW_AGENT_ANSWER);
     assert!(rows[0].route_or_command.ends_with("tool_approval:0:0:c1"));
+    // A failed resolution keeps the caller key, as every other answer row does.
+    assert_eq!(rows[0].idempotency_key.as_deref(), Some("k-unresolved"));
+
+    // The generic by-id signal route keeps the caller key the same way.
+    let uri = format!("/workflows/by-id/{SWS_WORKFLOW}/no-such-run/signal/order_event");
+    let (status, body) = fixture
+        .send(Call::new(&uri, approve(), admin).key("k-unresolved-signal"))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let rows = fixture.failed_rows(admin.actor()).await;
+    assert_eq!(rows.len(), before + 2, "{rows:?}");
+    assert_eq!(rows[0].operation, OP_WORKFLOW_SIGNAL);
+    assert_eq!(
+        rows[0].idempotency_key.as_deref(),
+        Some("k-unresolved-signal")
+    );
 }
 
 /// A keyed answer, then a keyed forge with the same caller key on each
