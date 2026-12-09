@@ -565,6 +565,9 @@ unknown state for the peer's effects.
 
 **6.** No notice goes out when the workflow makes an entry. Shadow data
 decides whether the design needs a `ReconcileNotice` through `Delivery`.
+Phase 0 ships `RevCounters.pending_gates` and `unknown`. #3028 fills them
+under `Shadow` and emits `harvest.agent.reversibility.unknown_outcomes`
+(#2982).
 
 **7.** The value of `SAVE_RESERVE`. The plan proposes 60 s and checks it
 against the save latency of the workspace store test.

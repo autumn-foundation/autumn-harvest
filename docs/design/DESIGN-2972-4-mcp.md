@@ -119,7 +119,9 @@ Three other records read the manifest:
 - A waiver on an imported tool is keyed `(server, tool, entry_digest)`. A
   live digest that differs voids it. The
   [hub policy table](DESIGN-2972.md#14-policy-table) holds
-  that rule.
+  that rule. The `mcp` waiver variant shipped in phase 0, so the adapter
+  adds matching only (#2981). Every waiver carries `kind`, so the #3058
+  branch that adds an origin with `serde(default)` is withdrawn.
 - An operator-pinned manifest entry is one of the two trusted bases for R.
   The [hub units section](DESIGN-2972.md#15-units-and-the-pivot-rule)
   holds that rule.
