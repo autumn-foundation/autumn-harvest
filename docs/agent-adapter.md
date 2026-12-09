@@ -4223,3 +4223,94 @@ Best-of-3 finds the answer with 3 cheap draws. The vote stops after 4 of
 
 [ADR 0017](adr/0017-inference-strategies.md) records the design choices.
 The plan is in [`DESIGN-2450.md`](design/DESIGN-2450.md).
+
+## 29. Reversibility of agent writes (issue #2972)
+
+`ToolEffect` says who can see a change. A second axis, `Reversibility`,
+says whether the harness can take the change back. A call has a class
+on each axis, and the two axes form a product order with the top cell
+`(External, Irreversible)`. [ADR 0023](adr/0023-write-reversibility.md)
+records the decision. [The design hub](design/DESIGN-2972.md) holds the
+model and the plan of each phase.
+
+Phase 0 ships the types, the built-in declarations, a startup lint and a
+pure gate kernel. It changes no runtime behaviour. No gate reads a class
+yet, and a run with no opt-in records the same bytes as before. A later
+phase adds the `Shadow` mode, which only counts what a gate would do. The
+`Enforce` mode comes after it.
+
+**Declare a tool.** `Tool` has new provided methods. A tool that
+overrides none of them keeps its behaviour and reads as `Irreversible`.
+
+- `reversibility()` returns `Clean`, `Residue` or `Irreversible`. The
+  default is `Irreversible`.
+- `idempotent()` says that a repeat under the same idempotency key changes
+  nothing more. The default is `false`.
+- `retriable()` says that a failed call may run again after a pivot. It
+  counts only together with `idempotent()`. The default is `false`.
+- `confinement()` and `builtin()` return sealed values. Only a built-in
+  tool of this crate can build one, so an app tool returns `None`.
+
+`FnTool` has a setter for each plain value. The lint below reads them:
+
+```rust
+use autumn_harvest_agent::reversibility::{Finding, lint_tool};
+use autumn_harvest_agent::{FnTool, Reversibility, ToolEffect};
+use serde_json::json;
+
+let send = FnTool::new("send_email", "Send one email.", json!({"type": "object"}), |_input| async move {
+    Ok(json!({"sent": true}))
+})
+.effect(ToolEffect::External)
+.reversibility(Reversibility::Irreversible)
+.idempotent();
+assert!(lint_tool(&send).is_empty());
+
+let edit = FnTool::new("edit_note", "Edit a note.", json!({"type": "object"}), |_input| async move {
+    Ok(json!({"saved": true}))
+})
+.reversibility(Reversibility::Clean)
+.idempotent();
+let found: Vec<Finding> = lint_tool(&edit).into_iter().map(|lint| lint.finding).collect();
+assert_eq!(found, [Finding::Clamped { declared: Reversibility::Clean }]);
+```
+
+**The startup lint.** `AgentHarness::tool` lints each app tool and logs
+each finding with `tracing`. Startup never fails.
+
+- `undeclared` (warn): the tool returns each default value, or it declares
+  `Unknown`. The lint cannot see whether a tool overrides a method. So an
+  `Irreversible` tool that is not idempotent reads as undeclared.
+- `clamped` (warn): the tool declares a class below `Irreversible`, and
+  its basis is not `HarnessVerified`. Until phase 3 the harness holds no
+  undo for the call, so it reads the class as `Irreversible`.
+- `unsafe_retriable` (error): the tool declares `retriable()` without
+  `idempotent()`. The flag then reads as `false`.
+
+`reversibility::lint_tool` and `reversibility::startup_lint` return the
+same findings and log nothing. The lint skips a built-in whose own sealed
+marker binds. A wrapper that forwards the marker of another tool is linted
+as an app tool.
+
+**Built-in tools.** Each built-in declares its row of the
+[built-in declaration table](design/DESIGN-2972-0-types.md#54-built-in-declarations).
+A row gives the scope, the class, the basis and the role of the tool.
+Trust comes from the sealed marker and a fixed list, never from a name
+alone. So an app tool named `swarm_release` records the basis `Declared`.
+`reversibility::declared_class` derives the `CallClass` of any tool.
+`reversibility::WORKFLOW_TOOLS` gives the class of each tool that the
+workflow runs itself.
+
+**Wire fields.** Phase 0 adds optional fields to the task, the profile, the
+state, the report, the model turn and the tool call payloads. Each field is
+omitted when unset, so an old payload decodes and keeps its bytes. An
+unknown value decodes to a catch-all. The
+[wire-shape section](design/DESIGN-2972.md#13-wire-shapes) of the hub
+names each field. No phase 0 code reads `AgentTask.reversibility` or
+`AgentProfile.reversibility`.
+
+**The kernel.** `reversibility::kernel` holds the pure gate and the unit
+rules of the pivot rule. Verus proves them in
+`formal/verus/src/agent_reversibility.rs`. Phase 1 wires the kernel into
+the harness. The [phase 0 record](design/DESIGN-2972-0-types.md) lists
+what this phase ships and its tests.

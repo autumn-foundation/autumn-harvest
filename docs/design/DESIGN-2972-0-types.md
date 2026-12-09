@@ -292,14 +292,25 @@ rows, such as byte-identical histories for a run with no opt-in.
 | same | `swarm_post` records `(Write, Irreversible, Declared)`, is idempotent, is not retriable, and records `retriable == false`. `swarm_release` records `retriable == true`. An app tool named `swarm_release` that declares `retriable()` records `retriable == false` and basis `Declared`. `load_skill` and `swarm_board` record `(ReadOnly, Clean, HarnessVerified)`, and their kernel cell is Allow. `swarm_claim` is not idempotent (#2980). | 0 |
 | same | The startup lint lists each waiver that is `Unknown` or has an `Unknown` class or source. It also lists a waiver with an empty source set, and one expired at startup. It lists one that names an unregistered tool, and one whose cell the tool no longer reaches (#2981). | 0 |
 
+Three cases of the rows above did not ship in phase 0. Each one lands with
+the phase 1 code that first reads it:
+
+- `emit(c, vocab)` lands with the vocab clamp of the model-turn activity
+  (#2999).
+- The fold of a class to its counter cells lands with the counters of the
+  run tree (#2998). Phase 0 ships the counter types and their serde rules.
+- The waiver rows of the startup lint land with the waivers (#3001). Phase 0
+  ships the tool findings of the lint.
+
 The [phase 3 record](DESIGN-2972-3-compensation.md) holds the
 key collision cases of the kernel tests. It also holds the catch-all cases
 of `Precondition`, `UndoToken`, `BeforeImageRef` and `Inverse`.
 
 ## 10. Gate and what it ships
 
-- Ships: ADR 0023 and its index row, the hub and phase records and a
-  changelog fragment.
+- Ships: ADR 0023 and its index row, the hub and phase records, a
+  changelog fragment and
+  [section 29 of the agent guide](../agent-adapter.md#29-reversibility-of-agent-writes-issue-2972).
 - Ships: the phase 0 rows of [section 5.2](#52-tool-api-phase-0-methods),
   and the types of the hub's [two-axes section](DESIGN-2972.md#11-two-axes-and-the-call-class)
   and [wire-shape section](DESIGN-2972.md#13-wire-shapes).

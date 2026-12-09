@@ -3108,6 +3108,10 @@ jobs:
         # The guards check guide section 28, ADR 0017, both indexes, the
         # changelog entry and the CI steps of the strategies example.
         run: "cargo test -p autumn-harvest-agent --features sqlite,eval,sandbox,postgres --test strategies_docs"
+      - name: Run reversibility docs guards (also on docs-only PRs)
+        # The guards check guide section 29, ADR 0023, its index row, the
+        # hub, each phase record and the changelog entry (issue #2993).
+        run: "cargo test -p autumn-harvest-agent --features sqlite,eval,sandbox,postgres --test reversibility_docs"
       - name: Run agent mesh docs guards (also on docs-only PRs)
         # The guards check the agent-mesh facts of issue #2485 in both agent
         # guides. The unit test checks the order of the refusal table.
