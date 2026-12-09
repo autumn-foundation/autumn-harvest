@@ -1,0 +1,251 @@
+//! Reversibility of agent writes: the second axis beside [`ToolEffect`].
+//!
+//! [`ToolEffect`](crate::tool::ToolEffect) measures who can see a change.
+//! [`Reversibility`] says whether the harness can take the change back. The
+//! two form a product order with top `(External, Irreversible)`.
+//!
+//! Phase 0 of issue #2972 ships these types only. No runtime path reads them
+//! yet. `docs/design/DESIGN-2972.md` holds the model, and
+//! `docs/adr/0023-write-reversibility.md` records the decision.
+//!
+//! - [`Reversibility`], [`Basis`], [`CallClass`] and [`Residue`] go on the
+//!   wire. Each enum has a catch-all `Unknown` variant, and `Unknown` ranks
+//!   as top.
+//! - [`Confined`] and [`Builtin`] are sealed. Code outside this crate cannot
+//!   build them.
+//! - [`Role`] and [`Phase`] stay free of serde. The pure kernel reads them.
+//!
+//! [`ToolEffect`]: crate::tool::ToolEffect
+
+mod class;
+mod marker;
+mod unit;
+
+pub use class::{Basis, CallClass, Residue, Reversibility};
+pub use marker::{Builtin, Confined};
+pub use unit::{Phase, Role};
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Basis, CallClass, Residue, Reversibility};
+    use crate::tool::ToolEffect;
+
+    fn decode<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+        serde_json::from_value(value).expect("the value decodes")
+    }
+
+    fn encode<T: serde::Serialize>(value: &T) -> serde_json::Value {
+        serde_json::to_value(value).expect("the value encodes")
+    }
+
+    fn every_basis() -> [Basis; 5] {
+        [
+            Basis::HarnessVerified,
+            Basis::CapabilityDerived,
+            Basis::Probed {
+                evidence: "probe.v1".to_owned(),
+            },
+            Basis::Declared,
+            Basis::Unknown,
+        ]
+    }
+
+    fn every_residue() -> [Residue; 6] {
+        let code = || "swarm.lease".to_owned();
+        [
+            Residue::Observation { code: code() },
+            Residue::Interleaving { code: code() },
+            Residue::Capture { code: code() },
+            Residue::Capability { code: code() },
+            Residue::SideChannel { code: code() },
+            Residue::Unknown,
+        ]
+    }
+
+    fn sample_class() -> CallClass {
+        CallClass {
+            scope: ToolEffect::Write,
+            class: Reversibility::Irreversible,
+            basis: Basis::Declared,
+            retriable: false,
+            confined: false,
+            declared: None,
+        }
+    }
+
+    #[test]
+    fn unknown_values_decode_to_their_catch_all() {
+        let class: Reversibility = decode(json!("future_x"));
+        assert_eq!(class, Reversibility::Unknown);
+
+        let basis: Basis = decode(json!({"kind": "future_kind"}));
+        assert_eq!(basis, Basis::Unknown);
+        let basis: Basis = decode(json!({"kind": "future_kind", "evidence": "x"}));
+        assert_eq!(basis, Basis::Unknown);
+
+        let residue: Residue = decode(json!({"kind": "future_kind"}));
+        assert_eq!(residue, Residue::Unknown);
+        let residue: Residue = decode(json!({"kind": "future_kind", "code": "x"}));
+        assert_eq!(residue, Residue::Unknown);
+
+        let call: CallClass = decode(json!({
+            "scope": "write",
+            "class": "future_x",
+            "basis": {"kind": "future_kind"},
+            "retriable": false,
+            "confined": false,
+            "declared": "future_y",
+        }));
+        assert_eq!(call.class, Reversibility::Unknown);
+        assert_eq!(call.basis, Basis::Unknown);
+        assert_eq!(call.declared, Some(Reversibility::Unknown));
+    }
+
+    #[test]
+    fn a_missing_kind_or_code_fails_the_decode() {
+        assert!(serde_json::from_value::<Basis>(json!({})).is_err());
+        assert!(serde_json::from_value::<Residue>(json!({"code": "x"})).is_err());
+        assert!(serde_json::from_value::<Residue>(json!({"kind": "capture"})).is_err());
+        let probed = json!({"kind": "probed"});
+        assert!(serde_json::from_value::<Basis>(probed).is_err());
+    }
+
+    #[test]
+    fn the_class_order_puts_unknown_on_top() {
+        let ranks = [
+            Reversibility::Clean,
+            Reversibility::Residue,
+            Reversibility::Irreversible,
+            Reversibility::Unknown,
+        ]
+        .map(Reversibility::rank);
+        assert_eq!(ranks, [0, 1, 2, 3]);
+        let known = Reversibility::KNOWN.map(Reversibility::rank);
+        assert!(known.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            known
+                .iter()
+                .all(|rank| *rank < Reversibility::Unknown.rank())
+        );
+    }
+
+    #[test]
+    fn the_basis_trust_order_puts_unknown_last() {
+        let ranks = every_basis().map(|basis| basis.trust_rank());
+        assert_eq!(ranks, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn known_values_round_trip_in_their_wire_shape() {
+        for (class, name) in
+            Reversibility::KNOWN
+                .into_iter()
+                .zip(["clean", "residue", "irreversible"])
+        {
+            assert_eq!(encode(&class), json!(name));
+            assert_eq!(class.as_str(), name);
+            assert_eq!(decode::<Reversibility>(json!(name)), class);
+        }
+
+        let names = [
+            "harness_verified",
+            "capability_derived",
+            "probed",
+            "declared",
+            "unknown",
+        ];
+        for (basis, name) in every_basis().into_iter().zip(names) {
+            let wire = encode(&basis);
+            assert_eq!(wire["kind"], json!(name));
+            assert_eq!(decode::<Basis>(wire), basis);
+        }
+        let probed = Basis::Probed {
+            evidence: "probe.v1".to_owned(),
+        };
+        assert_eq!(
+            encode(&probed),
+            json!({"kind": "probed", "evidence": "probe.v1"}),
+        );
+
+        let names = [
+            "observation",
+            "interleaving",
+            "capture",
+            "capability",
+            "side_channel",
+            "unknown",
+        ];
+        for (residue, name) in every_residue().into_iter().zip(names) {
+            let wire = encode(&residue);
+            assert_eq!(wire["kind"], json!(name));
+            assert_eq!(decode::<Residue>(wire), residue);
+        }
+        let side = Residue::SideChannel {
+            code: "swarm.lease".to_owned(),
+        };
+        assert_eq!(
+            encode(&side),
+            json!({"kind": "side_channel", "code": "swarm.lease"}),
+        );
+    }
+
+    #[test]
+    fn a_residue_exposes_its_fixed_code() {
+        for residue in every_residue() {
+            let expected = (residue != Residue::Unknown).then_some("swarm.lease");
+            assert_eq!(residue.code(), expected);
+        }
+    }
+
+    #[test]
+    fn a_call_class_omits_an_unset_declared_class() {
+        let class = sample_class();
+        let wire = encode(&class);
+        assert_eq!(
+            wire,
+            json!({
+                "scope": "write",
+                "class": "irreversible",
+                "basis": {"kind": "declared"},
+                "retriable": false,
+                "confined": false,
+            }),
+        );
+        assert_eq!(decode::<CallClass>(wire), class);
+
+        let declared = CallClass {
+            declared: Some(Reversibility::Clean),
+            ..sample_class()
+        };
+        let wire = encode(&declared);
+        assert_eq!(wire["declared"], json!("clean"));
+        assert_eq!(decode::<CallClass>(wire), declared);
+    }
+
+    #[test]
+    fn a_call_class_with_no_retriable_reads_as_not_retriable() {
+        let call: CallClass = decode(json!({
+            "scope": "internal",
+            "class": "clean",
+            "basis": {"kind": "harness_verified"},
+            "confined": true,
+        }));
+        assert!(!call.retriable);
+        assert_eq!(call.declared, None);
+        assert_eq!(call.scope, ToolEffect::Internal);
+    }
+
+    #[test]
+    fn a_call_class_keeps_the_strict_scope() {
+        let wire = json!({
+            "scope": "future_scope",
+            "class": "clean",
+            "basis": {"kind": "declared"},
+            "retriable": false,
+            "confined": false,
+        });
+        assert!(serde_json::from_value::<CallClass>(wire).is_err());
+    }
+}

@@ -137,6 +137,7 @@ pub mod recall;
 pub mod refine;
 pub mod reserved;
 pub mod response_cache;
+pub mod reversibility;
 pub mod sampling;
 #[cfg(feature = "sandbox")]
 pub mod sandbox;
@@ -246,6 +247,7 @@ pub use reserved::{
 pub use response_cache::{
     CacheIndex, CacheKey, CacheScope, InMemoryCacheIndex, KeyTenant, ResponseCache,
 };
+pub use reversibility::{Basis, Builtin, CallClass, Confined, Residue, Reversibility};
 pub use score::{
     Answered, ExactMatch, FiniteF64, JsonSchema, MAX_REJECT_REASON_BYTES, NonFinite, SampleScore,
     ScoreContext, ScoreInput, ScoreRequest, Scorer, ToolRecord, Verdict, agent_sample_score,
