@@ -113,3 +113,70 @@ one race sits in the same decision run, so that run is found once. The
 winner timer of one race is the same for every loser, so its state is
 checked once. With those answers indexed once per batch, a batch of K held
 losers costs O(N + K) lookups, not O(K × N) steps.
+
+## The change
+
+`settle_holds` now builds one `HoldIndex` for its batch, on the first held
+loser. A batch with no held loser never builds it. The index holds:
+
+- `ScheduledPositions`: one pass over each history. It maps each fork
+  activity id to the index, name and occurrence of its first
+  `ActivityScheduled`. It maps each source name and occurrence to its index.
+  The unavailable failure of a loser that is not held reads it too.
+- `DecisionRuns`, one for the source and one for the fork. It keeps each run
+  that `decision_siblings` found, keyed by its start. Maximal runs do not
+  overlap, so the run with the last start at or before an index holds that
+  index when its end is past it.
+- A memo of `timer_ended` by the fork index of the winner timer.
+- The existing `SourceTerminals`, `DecisionVerdicts` and `RaceOutcomes`.
+
+Each answer is the same answer that the old walk gave. Two new tests check
+that. `scheduled_positions_match_the_scans` compares the index with
+`scheduled_occurrence` and `nth_scheduled` on a history that repeats and
+interleaves names and schedules one id twice. `decision_runs_match_the_walk`
+compares the run memo with `decision_siblings` for every command of a
+history with several decisions, in two orders. The existing settle tests
+pass unchanged. `nth_scheduled` is now test-only, as the reference scan.
+
+## After
+
+Same harness, same host, same session.
+
+| Shape | K | Total Ir before | Total Ir after | Delta | `settle_holds` before | `settle_holds` after | Delta |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `hold` | 100 | 4,564,245 | 4,092,110 | -10.3% | 1,013,774 | 546,462 | -46.1% |
+| `hold` | 200 | 11,791,166 | 9,418,522 | -20.1% | 3,462,281 | 1,085,471 | -68.6% |
+| `hold` | 400 | 34,821,283 | 24,306,902 | -30.2% | 12,666,621 | 2,158,203 | -83.0% |
+| `hold` | 800 | 119,108,546 | 75,099,344 | -36.9% | 48,290,509 | 4,288,870 | -91.1% |
+| `scope` | 100 | 4,950,731 | 4,227,803 | -14.6% | 1,370,236 | 651,459 | -52.5% |
+| `scope` | 200 | 13,057,934 | 9,688,007 | -25.8% | 4,670,842 | 1,295,850 | -72.3% |
+| `scope` | 400 | 39,727,084 | 25,218,936 | -36.5% | 17,084,331 | 2,579,931 | -84.9% |
+| `scope` | 800 | 136,185,128 | 76,258,803 | -44.0% | 65,089,464 | 5,143,352 | -92.1% |
+| `serve` | 1000 | 119,648,781 | 119,633,417 | -0.01% | 770,933 | 763,992 | -0.9% |
+
+`settle_holds` now doubles for each doubling of K, so the hold path is
+linear in K. `held_for_its_winner` falls from 12,382,295 to 1,182,308 `Ir`
+for `hold` at K=400 (-90.5%), and from 47,725,938 to 2,352,121 at K=800
+(-95.1%). The `serve` control holds no loser and does not move.
+
+An intermediate build with only `ScheduledPositions` measured 27,548,076
+`Ir` for `hold` at K=400 (-20.9%). The run and timer memos give the rest.
+
+dhat, `hold`:
+
+| K | Bytes before | Bytes after | Blocks before | Blocks after | Peak before | Peak after |
+|---:|---:|---:|---:|---:|---:|---:|
+| 400 | 1,962,042 | 2,046,638 | 15,239 | 15,260 | 1,636,439 | 1,676,523 |
+| 800 | 3,917,422 | 4,086,018 | 30,440 | 30,463 | 3,270,907 | 3,350,927 |
+
+The index costs 21 blocks and about 85 KB at K=400 (+4.3% bytes). It holds
+one entry per scheduled activity of each history, and lives for one batch.
+
+## What remains
+
+At K=400 after the change, `resolve_activity` is 38.22% of `hold` by self
+cost, and most of the `memcmp` is under it. It still scans the fork for the
+terminal, the scheduled occurrence, the override indices and the marker of
+each activity. `own_override_indices` allocates a `Vec` per call (5.35%). It
+is a public entry point that the worker calls once per activity, so an index
+there needs a change to its signature.

@@ -23,7 +23,7 @@
 
 use crate::schema::harvest_workflow_executions_ext;
 use jiff_diesel::ToDiesel;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use diesel::prelude::*;
 use diesel::{ExpressionMethods, OptionalExtension, QueryDsl, SelectableHelper};
@@ -1801,34 +1801,57 @@ pub fn settle_holds(
         .map(|(id, _)| *id)
         .collect::<HashSet<_>>();
     // Only a held loser reads the index, so a batch with no hold never builds it.
-    let mut terminals = None;
-    let mut decisions = DecisionVerdicts::default();
-    let mut outcomes = RaceOutcomes::default();
+    let mut index = None;
     batch
         .into_iter()
         .map(|(id, resolution)| {
             if !matches!(resolution, ForkResolution::Hold) {
                 return (id, resolution);
             }
-            let terminals = terminals.get_or_insert_with(|| SourceTerminals::of(source_events));
-            if held_for_its_winner(
-                fork_events,
-                source_events,
-                terminals,
-                &mut decisions,
-                &mut outcomes,
-                id,
-                &served,
-            ) {
+            let index = index.get_or_insert_with(|| HoldIndex::of(fork_events, source_events));
+            if held_for_its_winner(fork_events, source_events, index, id, &served) {
                 return (id, resolution);
             }
-            let settled = scheduled_occurrence(fork_events, |own| own == id)
-                .map_or(ForkResolution::Hold, |(name, occurrence, _)| {
+            let settled = index
+                .scheduled
+                .in_fork(id)
+                .map_or(ForkResolution::Hold, |(_, name, occurrence)| {
                     ForkResolution::Serve(unavailable(id, name, occurrence))
                 });
             (id, settled)
         })
         .collect()
+}
+
+/// The indexes and memos that one [`settle_holds`] batch shares across its
+/// held losers.
+///
+/// Every held loser of a race asks the same questions about the same
+/// decision. Each answer is computed once per batch, so a batch of K losers
+/// costs O(N + K) lookups, not O(K × N) scans.
+struct HoldIndex<'a> {
+    terminals: SourceTerminals,
+    scheduled: ScheduledPositions<'a>,
+    decisions: DecisionVerdicts,
+    outcomes: RaceOutcomes,
+    source_runs: DecisionRuns,
+    fork_runs: DecisionRuns,
+    /// Whether the fork timer started at each index has ended, by that index.
+    timers_ended: HashMap<usize, bool>,
+}
+
+impl<'a> HoldIndex<'a> {
+    fn of(fork_events: &'a [WorkflowEvent], source_events: &'a [WorkflowEvent]) -> Self {
+        Self {
+            terminals: SourceTerminals::of(source_events),
+            scheduled: ScheduledPositions::of(fork_events, source_events),
+            decisions: DecisionVerdicts::default(),
+            outcomes: RaceOutcomes::default(),
+            source_runs: DecisionRuns::default(),
+            fork_runs: DecisionRuns::default(),
+            timers_ended: HashMap::new(),
+        }
+    }
 }
 
 /// Whether the fork repeats the source race that `id` lost, and its winner
@@ -1843,27 +1866,21 @@ pub fn settle_holds(
 fn held_for_its_winner(
     fork_events: &[WorkflowEvent],
     source_events: &[WorkflowEvent],
-    terminals: &SourceTerminals,
-    decisions: &mut DecisionVerdicts,
-    outcomes: &mut RaceOutcomes,
+    index: &mut HoldIndex<'_>,
     id: ActivityExecId,
     served: &HashSet<ActivityExecId>,
 ) -> bool {
-    let Some(fork_index) = fork_events.iter().position(|event| {
-        matches!(event, WorkflowEvent::ActivityScheduled { activity_id, .. } if *activity_id == id)
-    }) else {
+    let Some((fork_index, name, occurrence)) = index.scheduled.in_fork(id) else {
         return false;
     };
-    let Some(source_index) = scheduled_occurrence(fork_events, |own| own == id)
-        .and_then(|(name, occurrence, _)| nth_scheduled(source_events, name, occurrence))
-    else {
+    let Some(source_index) = index.scheduled.in_source(name, occurrence) else {
         return false;
     };
-    let source_batch = decision_siblings(source_events, source_index);
-    let fork_batch = decision_siblings(fork_events, fork_index);
+    let source_batch = index.source_runs.of(source_events, source_index);
+    let fork_batch = index.fork_runs.of(fork_events, fork_index);
     let same_decision = source_batch.len() == fork_batch.len()
         && source_index - source_batch.start == fork_index - fork_batch.start
-        && decisions.same_commands(
+        && index.decisions.same_commands(
             &source_events[source_batch.clone()],
             source_batch.start,
             &fork_events[fork_batch.clone()],
@@ -1874,8 +1891,8 @@ fn held_for_its_winner(
     }
     let Some(winner) = source_race_winner(
         source_events,
-        terminals,
-        outcomes,
+        &index.terminals,
+        &mut index.outcomes,
         source_batch.clone(),
         source_index,
     ) else {
@@ -1884,10 +1901,38 @@ fn held_for_its_winner(
     let fork_winner = fork_batch.start + (winner - source_batch.start);
     match &fork_events[fork_winner] {
         WorkflowEvent::ActivityScheduled { activity_id, .. } => served.contains(activity_id),
-        WorkflowEvent::TimerStarted { timer_id, .. } => {
-            !timer_ended(fork_events, fork_winner, timer_id)
-        }
+        WorkflowEvent::TimerStarted { timer_id, .. } => !*index
+            .timers_ended
+            .entry(fork_winner)
+            .or_insert_with(|| timer_ended(fork_events, fork_winner, timer_id)),
         _ => false,
+    }
+}
+
+/// The [`decision_siblings`] runs of one history that a batch has found.
+///
+/// Every held loser of a race sits in the same run. Without the memo, each of
+/// K losers walks its run of K commands again, so a batch costs K × K steps.
+#[derive(Default)]
+struct DecisionRuns {
+    /// The end of each run found so far, keyed by its start.
+    by_start: BTreeMap<usize, usize>,
+}
+
+impl DecisionRuns {
+    /// The run of command events that holds the command at `index`.
+    ///
+    /// Maximal runs do not overlap. So the run with the last start at or
+    /// before `index` holds `index` when its end is past `index`.
+    fn of(&mut self, events: &[WorkflowEvent], index: usize) -> std::ops::Range<usize> {
+        if let Some((&start, &end)) = self.by_start.range(..=index).next_back()
+            && index < end
+        {
+            return start..end;
+        }
+        let run = decision_siblings(events, index);
+        self.by_start.insert(run.start, run.end);
+        run
     }
 }
 
@@ -1964,6 +2009,10 @@ fn timer_ended(events: &[WorkflowEvent], started: usize, timer_id: &crate::types
 }
 
 /// The index of the `occurrence`-th `ActivityScheduled` event named `name`.
+///
+/// [`ScheduledPositions`] answers this in production. This scan is the
+/// reference that its test checks it against.
+#[cfg(test)]
 fn nth_scheduled(events: &[WorkflowEvent], name: &str, occurrence: u32) -> Option<usize> {
     let mut seen = 0_u32;
     events.iter().position(|event| {
@@ -2095,6 +2144,68 @@ fn resolved_at(
             })
             .map(|after| sibling + 1 + after),
         _ => None,
+    }
+}
+
+/// The scheduled positions of the fork and the source, found in one pass each.
+///
+/// [`held_for_its_winner`] finds the fork position, the occurrence and the
+/// source position of each held loser. A scan of both histories per loser made
+/// a batch of K losers cost O(K × N). This index answers each with one lookup.
+/// It gives the same answers as [`scheduled_occurrence`] and [`nth_scheduled`].
+struct ScheduledPositions<'a> {
+    /// The index, name and 1-based occurrence of the first `ActivityScheduled`
+    /// of each fork activity.
+    fork_by_id: HashMap<ActivityExecId, (usize, &'a str, u32)>,
+    /// The index of each source `ActivityScheduled`, by name and occurrence.
+    source_by_occurrence: HashMap<(&'a str, u32), usize>,
+}
+
+impl<'a> ScheduledPositions<'a> {
+    fn of(fork_events: &'a [WorkflowEvent], source_events: &'a [WorkflowEvent]) -> Self {
+        let mut fork_by_id = HashMap::new();
+        for (index, name, occurrence, activity_id) in Self::occurrences(fork_events) {
+            fork_by_id
+                .entry(activity_id)
+                .or_insert((index, name, occurrence));
+        }
+        let source_by_occurrence = Self::occurrences(source_events)
+            .map(|(index, name, occurrence, _)| ((name, occurrence), index))
+            .collect();
+        Self {
+            fork_by_id,
+            source_by_occurrence,
+        }
+    }
+
+    /// Each `ActivityScheduled` of `events` with its index, name, 1-based
+    /// occurrence and activity id.
+    fn occurrences(
+        events: &'a [WorkflowEvent],
+    ) -> impl Iterator<Item = (usize, &'a str, u32, ActivityExecId)> {
+        let mut seen = HashMap::<&str, u32>::new();
+        events.iter().enumerate().filter_map(move |(index, event)| {
+            let WorkflowEvent::ActivityScheduled {
+                activity_id, name, ..
+            } = event
+            else {
+                return None;
+            };
+            let count = seen.entry(name.as_str()).or_insert(0);
+            *count = count.saturating_add(1);
+            Some((index, name.as_str(), *count, *activity_id))
+        })
+    }
+
+    /// The index, name and occurrence of the first fork `ActivityScheduled`
+    /// of `id`.
+    fn in_fork(&self, id: ActivityExecId) -> Option<(usize, &'a str, u32)> {
+        self.fork_by_id.get(&id).copied()
+    }
+
+    /// The index of the source `ActivityScheduled` of `name` and `occurrence`.
+    fn in_source(&self, name: &str, occurrence: u32) -> Option<usize> {
+        self.source_by_occurrence.get(&(name, occurrence)).copied()
     }
 }
 
@@ -2598,6 +2709,94 @@ mod tests {
             ForkResolution::Serve(WorkflowEvent::ActivityFailed { error_type, non_retryable: true, .. })
                 if error_type == ERROR_TYPE_FORK_EFFECT_UNAVAILABLE
         )
+    }
+
+    /// The one-pass index gives the same answer as the per-loser scans. The
+    /// history repeats names, interleaves them, and schedules one id twice.
+    #[test]
+    fn scheduled_positions_match_the_scans() {
+        let ids: Vec<ActivityExecId> = (0..6).map(|_| ActivityExecId::new()).collect();
+        let fork = vec![
+            started(json!({})),
+            scheduled(ids[0], "charge", json!(1)),
+            scheduled(ids[1], "ship", json!(2)),
+            scheduled(ids[2], "charge", json!(3)),
+            completed(ids[0], json!("a")),
+            scheduled(ids[3], "charge", json!(4)),
+            scheduled(ids[1], "ship", json!(5)),
+            scheduled(ids[4], "ship", json!(6)),
+        ];
+        let source = vec![
+            started(json!({})),
+            scheduled(ids[5], "ship", json!(1)),
+            scheduled(ids[5], "charge", json!(2)),
+            scheduled(ids[5], "charge", json!(3)),
+            scheduled(ids[5], "ship", json!(4)),
+            scheduled(ids[5], "charge", json!(5)),
+        ];
+        let index = ScheduledPositions::of(&fork, &source);
+        for id in &ids {
+            let scanned = scheduled_occurrence(&fork, |own| own == *id).map(|(name, n, _)| {
+                let at = fork
+                    .iter()
+                    .position(|event| {
+                        matches!(event, WorkflowEvent::ActivityScheduled { activity_id, .. } if activity_id == id)
+                    })
+                    .expect("scheduled");
+                (at, name, n)
+            });
+            assert_eq!(index.in_fork(*id), scanned);
+            if let Some((_, name, occurrence)) = scanned {
+                assert_eq!(
+                    index.in_source(name, occurrence),
+                    nth_scheduled(&source, name, occurrence)
+                );
+            }
+        }
+        for occurrence in 1..=4 {
+            for name in ["charge", "ship", "refund"] {
+                assert_eq!(
+                    index.in_source(name, occurrence),
+                    nth_scheduled(&source, name, occurrence)
+                );
+            }
+        }
+    }
+
+    /// The run memo returns the run that the walk finds, for every command of
+    /// a history with several decisions, in any order of questions.
+    #[test]
+    fn decision_runs_match_the_walk() {
+        let timer = |id: &str| WorkflowEvent::TimerStarted {
+            timer_id: crate::types::TimerId::new(id),
+            duration_secs: 5,
+        };
+        let a = ActivityExecId::new();
+        let events = vec![
+            started(json!({})),
+            scheduled(a, "charge", json!(1)),
+            scheduled(a, "charge", json!(2)),
+            timer("t1"),
+            completed(a, json!("a")),
+            scheduled(a, "ship", json!(3)),
+            completed(a, json!("b")),
+            timer("t2"),
+            scheduled(a, "ship", json!(4)),
+        ];
+        let commands: Vec<usize> = (0..events.len())
+            .filter(|&index| {
+                matches!(
+                    events[index],
+                    WorkflowEvent::ActivityScheduled { .. } | WorkflowEvent::TimerStarted { .. }
+                )
+            })
+            .collect();
+        for order in [commands.clone(), commands.iter().rev().copied().collect()] {
+            let mut runs = DecisionRuns::default();
+            for &index in &order {
+                assert_eq!(runs.of(&events, index), decision_siblings(&events, index));
+            }
+        }
     }
 
     /// The open states and the closed states cover every state, with no
