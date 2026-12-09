@@ -474,18 +474,20 @@ impl Tool for SwarmTool {
     }
 
     /// A post and a submit name the key of their call, so a re-run of one
-    /// call lands once. A renew and a release are fenced by the epoch. A
-    /// claim of an item that the member holds checks out its base again and
-    /// drops the changes, so a claim is not idempotent.
+    /// call lands once. A release is fenced by the epoch. A repeat finds no
+    /// holder, so the fence refuses it. A renew does not read the key. A
+    /// repeat sets the lease end again from the clock, so a renew is not
+    /// idempotent. A claim of an item that the member holds checks out its
+    /// base again and drops the changes, so a claim is not idempotent.
     fn idempotent(&self) -> bool {
-        !matches!(self.kind, Kind::Claim)
+        !matches!(self.kind, Kind::Claim | Kind::Renew)
     }
 
-    /// A read, a renew and a release may run again after a pivot. A post
-    /// adds a message that others read, and a submit can merge, so neither
-    /// one may.
+    /// A read and a release may run again after a pivot. A post adds a
+    /// message that others read, and a submit can merge, so neither one may.
+    /// A renew is not idempotent, so it may not run again either.
     fn retriable(&self) -> bool {
-        matches!(self.kind, Kind::Board | Kind::Renew | Kind::Release)
+        matches!(self.kind, Kind::Board | Kind::Release)
     }
 
     /// The marker binds the fixed name of each op, so the fixed lists can

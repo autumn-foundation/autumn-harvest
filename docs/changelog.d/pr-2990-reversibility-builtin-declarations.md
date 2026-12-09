@@ -16,8 +16,8 @@ Each native built-in now declares its row of section 5.4 of
 - **`swarm_post`** and **`swarm_submit`**: `(Write, Irreversible)`,
   idempotent and not retriable.
 - **`swarm_claim`**: `(Write, Residue)`, neither idempotent nor retriable.
-- **`swarm_renew`**: `(Write, Irreversible)`, idempotent and retriable, on
-  the Local-by-name list. The derivation gives it no role from the name.
+- **`swarm_renew`**: `(Write, Irreversible)`, neither idempotent
+  nor retriable, on the Local-by-name list. A repeat sets the lease end again. The derivation gives it no role from the name.
 - **`swarm_release`**: `(Write, Irreversible)`, idempotent and retriable,
   on the trusted R list.
 - **`SandboxTool`**: a microVM with no network is `(Internal, Clean)`,

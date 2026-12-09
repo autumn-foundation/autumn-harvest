@@ -184,7 +184,7 @@ fn native_rows() -> Vec<(Arc<dyn Tool>, Row)> {
             Irreversible,
             Irreversible,
             declared(),
-            [true, true, false],
+            [false, false, false],
             Role::P,
         ),
         (

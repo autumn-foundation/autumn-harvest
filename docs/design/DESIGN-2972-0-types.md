@@ -174,13 +174,15 @@ declaration changes by mode or by phase has one row per case.
 | sandbox, network allowed | External | Irreversible | CapabilityDerived | no | no | P |
 | `swarm_post` | Write | Irreversible | Declared | yes | no | P |
 | `swarm_claim` | Write | Residue; `Irreversible` until phase 3 | Declared | no | no | P |
-| `swarm_renew` | Write | Irreversible | Declared | yes | yes | P; Local once question 30 closes |
+| `swarm_renew` | Write | Irreversible | Declared | no | no | P; Local once question 30 closes |
 | `swarm_release` | Write | Irreversible | Declared | yes | yes | R |
 | `swarm_submit` | Write | Irreversible | Declared | yes | no | P |
 
 - The Role column holds the role of phases 0 to 2, under the class clamp.
   Phase 3 lifts the clamp. The memory store tool is then C. `swarm_claim`
   is then C, and a release at the claimed epoch compensates it.
+- `swarm_renew` is neither idempotent nor retriable. It does not read its
+  call key, and a repeat sets the lease end again from the clock.
 - `swarm_renew` records `Interleaving` residue. `swarm_renew`,
   `swarm_release` and `swarm_submit` have no compensation.
 - A Basis cell names the ground of the class. It does not give the trust of
