@@ -1117,6 +1117,7 @@ async fn a_turn_records_labels_only_with_flow_rules() {
         prefix: None,
         remember: false,
         draw: None,
+        rev: None,
     };
     let plain = AgentHarness::new(model.clone()).tool(inbox());
     let turn = plain.model_turn(request.clone()).await.unwrap();
@@ -1398,6 +1399,7 @@ fn turn_request() -> ModelTurnRequest {
         prefix: None,
         remember: false,
         draw: None,
+        rev: None,
     }
 }
 

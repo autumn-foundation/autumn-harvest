@@ -21,21 +21,33 @@
 //! - [`RevMode`], [`RevCall`], [`IrreversibleEffect`], [`OutcomeKind`],
 //!   [`UnknownOutcome`] and [`UnknownCause`] go on the call and outcome
 //!   payloads. An unset field is omitted, so an old payload keeps its bytes.
+//! - [`RevTurn`], [`Waiver`], [`WaiverSource`], [`UnitSeed`], [`SeedPhase`],
+//!   [`Demotion`] and [`RevCounters`] go on the model-turn request, the task,
+//!   the profile, the state and the report. They follow the same rule.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
 //! [`Tool::builtin`]: crate::tool::Tool::builtin
 
+#[cfg(test)]
+mod carrier_tests;
 mod class;
+mod counters;
 pub mod kernel;
 mod marker;
 mod unit;
+mod waiver;
 mod wire;
 
 pub use class::{Basis, CallClass, Residue, Reversibility};
+pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
 pub use marker::{Builtin, Confined};
 pub use unit::{Phase, Role};
-pub use wire::{IrreversibleEffect, OutcomeKind, RevCall, RevMode, UnknownCause, UnknownOutcome};
+pub use waiver::{Waiver, WaiverSource};
+pub use wire::{
+    Demotion, IrreversibleEffect, OutcomeKind, RevCall, RevMode, RevTurn, SeedPhase, UnitSeed,
+    UnknownCause, UnknownOutcome,
+};
 
 #[cfg(test)]
 mod tests {

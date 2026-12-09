@@ -67,6 +67,7 @@ use crate::loop_guard::LoopGuard;
 use crate::memory::{EditKey, MemoryScope, READ_ONLY_SNAPSHOT_PATCH, SnapshotAccess};
 use crate::mesh::{Mandate, Refusal};
 use crate::message::{ChatMessage, ChatRole, RunId, SessionId};
+use crate::reversibility::{Demotion, RevCounters, RevMode, UnitSeed, Waiver};
 use crate::sampling::{OpSample, SampleFailure, sample_task};
 use crate::skill::SkillText;
 use crate::types::{AgentStop, AgentTask, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MAX_STEPS};
@@ -823,6 +824,15 @@ pub struct AgentProfile {
     /// [`episode`](crate::episode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episodes: Option<EpisodeSettings>,
+    /// The reversibility mode of the agents of the kind (issue #2989).
+    /// `None` is `Off`. Phase 1 of issue #2972 first reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversibility: Option<RevMode>,
+    /// The operator waivers of the agents of the kind (issue #2981). No
+    /// overlay, op or refine decision can set them. No code reads them
+    /// before the refusal of issue #3001 lands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waivers: Vec<Waiver>,
 }
 
 const fn default_max_steps() -> u32 {
@@ -874,6 +884,8 @@ impl AgentProfile {
             tool_guidance: BTreeMap::new(),
             skills: BTreeMap::new(),
             episodes: None,
+            reversibility: None,
+            waivers: Vec::new(),
         }
     }
 
@@ -1309,6 +1321,24 @@ pub struct AgentState {
     /// #2454). `ConsolidationTrigger::Every` reads it.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub appends_since_pass: u32,
+    /// The unit that the booked follow-up continues (issue #2989). Phase 1
+    /// of issue #2972 first writes it at a booking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub followup_unit: Option<UnitSeed>,
+    /// The demotion of each tool that lied about its class, by the tool
+    /// key of a waiver (issue #2989). It crosses units, ops and
+    /// continue-as-new.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub demoted: BTreeMap<String, Demotion>,
+    /// The cumulative count of violations of the agent (issue #2989). It
+    /// saturates. It crosses units, ops and continue-as-new.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub violations: u32,
+    /// The cumulative reversibility counters of this life of the agent
+    /// (issue #2989). `None` until the first op whose effective mode is not
+    /// `Off`. It never holds the mode. The box keeps the state small.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reversibility: Option<Box<RevCounters>>,
     /// Set by a good `Control::ReloadProfile`. The entity loop clears it and
     /// takes a checkpoint after the op, so no snapshot holds it.
     #[serde(skip)]

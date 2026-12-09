@@ -80,6 +80,7 @@ fn turn_request() -> ModelTurnRequest {
         remember: false,
         stream: false,
         draw: None,
+        rev: None,
     }
 }
 

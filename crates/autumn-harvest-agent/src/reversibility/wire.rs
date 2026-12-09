@@ -1,20 +1,25 @@
-//! The wire types of a call and its outcome (issues #2983 and #2988).
+//! The wire types of a call, its outcome, a turn and a seed (issues #2983,
+//! #2988 and #2989).
 //!
 //! Section 1.3 of `docs/design/DESIGN-2972.md` holds every rule. Phase 0
 //! ships these types only, and no code sets or reads them yet. Each later
 //! phase first sets its own fields.
 //!
-//! - [`RevMode`] and [`RevCall`] exist only under opt-in. [`RevCall`] requires
-//!   every field and refuses an unknown one, so an old activity fails the
-//!   decode and does not run the call.
-//! - [`IrreversibleEffect`], [`OutcomeKind`] and [`UnknownCause`] each have a
-//!   catch-all variant. A value that this binary does not know decodes to it.
+//! - [`RevMode`], [`RevTurn`] and [`RevCall`] exist only under opt-in.
+//!   [`RevTurn`] and [`RevCall`] require every field and refuse an unknown
+//!   one. So an old activity fails the decode and does not run the turn or
+//!   the call.
+//! - [`IrreversibleEffect`], [`OutcomeKind`], [`UnknownCause`] and
+//!   [`SeedPhase`] each have a catch-all variant. A value that this binary
+//!   does not know decodes to it.
+//! - [`SeedPhase::to_phase`] reads a seed phase that it cannot place as
+//!   `Breached`, so a seed never lowers the phase of a unit.
 //! - No wire enum here derives `Default` or `Ord`. [`RevMode::rank`] gives
 //!   the order of the modes.
 
 use serde::{Deserialize, Serialize};
 
-use super::Reversibility;
+use super::{Phase, Reversibility, Waiver};
 use crate::tool::ToolEffect;
 
 /// The reversibility mode of a run.
@@ -157,12 +162,132 @@ pub enum UnknownCause {
     Other,
 }
 
+/// The reversibility input of one opted-in model turn.
+///
+/// The workflow writes it on the model-turn request. Every field is
+/// required and always written, and an unknown field fails the decode. An
+/// old activity then fails the decode and does not run the turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevTurn {
+    /// The effective mode of the run.
+    pub mode: RevMode,
+    /// The vocab index of the run. The activity clamps the classes that it
+    /// records to the values of this vocab.
+    pub vocab: u32,
+    /// Whether a person watches the segment.
+    pub attended: bool,
+    /// The waivers whose sources hold the source of the segment.
+    pub waivers: Box<[Waiver]>,
+    /// Whether the run is speculative. A default of `false` would be the
+    /// lax reading, so the field is required.
+    pub speculative: bool,
+}
+
+/// The phase of a unit, as a follow-up seed records it.
+///
+/// The kernel [`Phase`] stays free of serde. [`SeedPhase::to_phase`] reads a
+/// seed phase, and `From<Phase>` writes one. A writer never writes
+/// `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedPhase {
+    /// No pivot ran yet.
+    Open,
+    /// A pivot ran.
+    Committed,
+    /// A violation broke the unit.
+    Breached,
+    /// A phase that this binary does not know. It reads as `Breached`.
+    #[serde(other)]
+    Unknown,
+}
+
+impl SeedPhase {
+    /// The phase of a seed that names none. Such a seed is malformed, so it
+    /// reads as `Breached`.
+    #[must_use]
+    pub const fn unknown() -> Self {
+        Self::Unknown
+    }
+
+    /// The vocab index of the value, or `None` for `Unknown`. Each phase 0
+    /// value has index 1.
+    #[must_use]
+    pub const fn vocab_index(self) -> Option<u32> {
+        match self {
+            Self::Open | Self::Committed | Self::Breached => Some(1),
+            Self::Unknown => None,
+        }
+    }
+
+    /// The kernel phase of the seed, as an op of vocab `vocab` reads it.
+    ///
+    /// A known value inside the vocab maps to its own phase. `Unknown`, or
+    /// a value outside the vocab, maps to `Breached`. So a seed that the op
+    /// cannot read never lowers the phase.
+    #[must_use]
+    pub const fn to_phase(self, vocab: u32) -> Phase {
+        let inside = match self.vocab_index() {
+            Some(index) => index <= vocab,
+            None => false,
+        };
+        match self {
+            Self::Open if inside => Phase::Open,
+            Self::Committed if inside => Phase::Committed,
+            Self::Open | Self::Committed | Self::Breached | Self::Unknown => Phase::Breached,
+        }
+    }
+}
+
+/// The exact seed phase of a kernel phase. It never gives `Unknown`.
+impl From<Phase> for SeedPhase {
+    fn from(phase: Phase) -> Self {
+        match phase {
+            Phase::Open => Self::Open,
+            Phase::Committed => Self::Committed,
+            Phase::Breached => Self::Breached,
+        }
+    }
+}
+
+/// The unit that a booked follow-up continues.
+///
+/// A durable agent writes it at a booking, and the `FollowupDue` op reads
+/// it. A missing seed reads as `Committed`. A seed with no phase reads as
+/// `Breached`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitSeed {
+    /// The sequence number of the unit.
+    #[serde(default)]
+    pub seq: u32,
+    /// The phase of the unit at the booking. A missing phase reads as
+    /// `Unknown`.
+    #[serde(default = "SeedPhase::unknown")]
+    pub phase: SeedPhase,
+}
+
+/// The demotion of one tool that lied about its class.
+///
+/// A durable agent keeps it across units, ops and continue-as-new. Only an
+/// operator action clears a demotion of a native tool. Every later field
+/// takes a default, so an older reader that drops one keeps the demotion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Demotion {
+    /// The violations of the tool. The count saturates.
+    pub violations: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{IrreversibleEffect, OutcomeKind, RevCall, RevMode, UnknownCause, UnknownOutcome};
-    use crate::reversibility::{Basis, CallClass, Residue, Reversibility};
+    use super::{
+        Demotion, IrreversibleEffect, OutcomeKind, RevCall, RevMode, RevTurn, SeedPhase, UnitSeed,
+        UnknownCause, UnknownOutcome,
+    };
+    use crate::reversibility::{Basis, CallClass, Phase, Residue, Reversibility, Waiver};
     use crate::tool::ToolEffect;
     use crate::types::{ModelTurn, ToolCallRequest, ToolOutcome};
 
@@ -506,5 +631,103 @@ mod tests {
             encode(&IrreversibleEffect::Unknown),
             json!({"kind": "unknown"})
         );
+    }
+
+    fn sample_turn() -> RevTurn {
+        RevTurn {
+            mode: RevMode::Shadow,
+            vocab: 1,
+            attended: false,
+            waivers: Box::new([]),
+            speculative: false,
+        }
+    }
+
+    #[test]
+    fn a_rev_turn_requires_every_field_and_refuses_an_unknown_one() {
+        let full = encode(&sample_turn());
+        assert_eq!(
+            full,
+            json!({
+                "mode": "shadow",
+                "vocab": 1,
+                "attended": false,
+                "waivers": [],
+                "speculative": false,
+            }),
+        );
+        assert_eq!(decode::<RevTurn>(full.clone()), sample_turn());
+        for key in ["mode", "vocab", "attended", "waivers", "speculative"] {
+            let mut wire = full.clone();
+            wire.as_object_mut()
+                .expect("a turn is an object")
+                .remove(key);
+            assert!(
+                serde_json::from_value::<RevTurn>(wire).is_err(),
+                "a turn with no {key} decodes",
+            );
+        }
+        let mut wire = full.clone();
+        wire["future_field"] = json!(true);
+        assert!(serde_json::from_value::<RevTurn>(wire).is_err());
+        let mut wire = full;
+        wire["mode"] = json!("future_mode");
+        wire["waivers"] = json!([{"kind": "future_kind"}]);
+        let turn: RevTurn = decode(wire);
+        assert_eq!(turn.mode, RevMode::Unknown);
+        assert_eq!(&*turn.waivers, [Waiver::Unknown]);
+    }
+
+    #[test]
+    fn a_seed_phase_reads_as_breached_unless_it_is_known_and_inside_the_vocab() {
+        let phases = [
+            (SeedPhase::Open, "open", Phase::Open),
+            (SeedPhase::Committed, "committed", Phase::Committed),
+            (SeedPhase::Breached, "breached", Phase::Breached),
+        ];
+        for (seed, name, phase) in phases {
+            assert_eq!(encode(&seed), json!(name));
+            assert_eq!(decode::<SeedPhase>(json!(name)), seed);
+            assert_eq!(SeedPhase::from(phase), seed);
+            assert_eq!(seed.vocab_index(), Some(1));
+            assert_eq!(seed.to_phase(0), Phase::Breached, "{name} outside vocab 0");
+            for vocab in [1, 2, u32::MAX] {
+                assert_eq!(seed.to_phase(vocab), phase, "{name} in vocab {vocab}");
+            }
+        }
+        assert_eq!(
+            decode::<SeedPhase>(json!("future_phase")),
+            SeedPhase::Unknown
+        );
+        assert_eq!(SeedPhase::Unknown.vocab_index(), None);
+        for vocab in [0, 1, u32::MAX] {
+            assert_eq!(SeedPhase::Unknown.to_phase(vocab), Phase::Breached);
+        }
+
+        let seed = UnitSeed {
+            seq: 4,
+            phase: SeedPhase::Committed,
+        };
+        assert_eq!(encode(&seed), json!({"seq": 4, "phase": "committed"}));
+        assert_eq!(decode::<UnitSeed>(encode(&seed)), seed);
+        let missing: UnitSeed = decode(json!({"seq": 4}));
+        assert_eq!(missing.phase, SeedPhase::Unknown);
+        assert_eq!(missing.phase.to_phase(1), Phase::Breached);
+        let later: UnitSeed = decode(json!({"phase": "future_phase", "future_field": 1}));
+        assert_eq!(
+            later,
+            UnitSeed {
+                seq: 0,
+                phase: SeedPhase::Unknown,
+            }
+        );
+    }
+
+    #[test]
+    fn a_demotion_takes_a_default_for_each_field() {
+        assert_eq!(decode::<Demotion>(json!({})), Demotion::default());
+        let later: Demotion = decode(json!({"violations": 2, "future_field": "x"}));
+        assert_eq!(later, Demotion { violations: 2 });
+        assert_eq!(encode(&later), json!({"violations": 2}));
     }
 }

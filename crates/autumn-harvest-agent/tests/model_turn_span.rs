@@ -47,6 +47,7 @@ fn turn_request() -> ModelTurnRequest {
         skills: false,
         allowed_effects: None,
         draw: None,
+        rev: None,
     }
 }
 

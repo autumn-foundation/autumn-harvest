@@ -24,7 +24,8 @@ use crate::message::{
 };
 use crate::policy::ToolDecision;
 use crate::reversibility::{
-    CallClass, IrreversibleEffect, OutcomeKind, Residue, RevCall, UnknownOutcome,
+    CallClass, IrreversibleEffect, OutcomeKind, Residue, RevCall, RevCounters, RevMode, RevTurn,
+    UnknownOutcome, Waiver,
 };
 use crate::skill::SkillText;
 use crate::sweep_tool::SweepTool;
@@ -333,6 +334,21 @@ pub struct AgentTask {
         skip_serializing_if = "is_default_authorization_timeout"
     )]
     pub authorization_timeout_secs: u64,
+    /// A person watches the run (issue #2989). It is a positive signal, so
+    /// an unset field never lowers a gate. Phase 1 of issue #2972 first
+    /// reads it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub attended: bool,
+    /// The reversibility mode that the run asks for (issue #2989). `None`
+    /// is `Off`. Phase 1 of issue #2972 first reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversibility: Option<RevMode>,
+    /// The operator waivers of the run (issue #2981). Each one lowers one
+    /// cell of the policy table from Ask to Allow. The list is boxed,
+    /// because a future that holds a task is near the `large_futures`
+    /// threshold. No code reads it before the refusal of issue #3001 lands.
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub waivers: Box<[Waiver]>,
 }
 
 /// Whether `secs` is the default of
@@ -424,6 +440,9 @@ impl AgentTask {
             beam_step: false,
             principal: None,
             authorization_timeout_secs: DEFAULT_AUTHORIZATION_TIMEOUT_SECS,
+            attended: false,
+            reversibility: None,
+            waivers: Box::default(),
         }
     }
 
@@ -792,6 +811,10 @@ pub struct ModelTurnRequest {
     /// decodes as `None`, so a run in flight replays as it ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draw: Option<DrawId>,
+    /// The reversibility input of an opted-in turn (issue #2989). `None`
+    /// is a run with no opt-in. Phase 1 of issue #2972 first sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<RevTurn>,
 }
 
 /// The recorded result of one model-turn activity.
@@ -1209,6 +1232,11 @@ pub struct AgentReport {
     /// the run, in epoch milliseconds. A durable agent parks until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_until_ms: Option<i64>,
+    /// The reversibility counters of the whole run tree, fan-out children
+    /// included (issue #2989). `None` when the effective mode is `Off`.
+    /// Phase 1 of issue #2972 first sets it. The box keeps the report small.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversibility: Option<Box<RevCounters>>,
 }
 
 pub(crate) fn without_system(messages: &[ChatMessage]) -> Vec<ChatMessage> {

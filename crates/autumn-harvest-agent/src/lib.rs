@@ -248,8 +248,9 @@ pub use response_cache::{
     CacheIndex, CacheKey, CacheScope, InMemoryCacheIndex, KeyTenant, ResponseCache,
 };
 pub use reversibility::{
-    Basis, Builtin, CallClass, Confined, IrreversibleEffect, OutcomeKind, Residue, RevCall,
-    RevMode, Reversibility, UnknownCause, UnknownOutcome,
+    Basis, Builtin, CallClass, Confined, Demotion, IrreversibleEffect, OutcomeKind, Residue,
+    RevCall, RevCounters, RevMode, RevTurn, Reversibility, SeedPhase, UnitSeed, UnknownCause,
+    UnknownOutcome, Waiver, WaiverSource,
 };
 pub use score::{
     Answered, ExactMatch, FiniteF64, JsonSchema, MAX_REJECT_REASON_BYTES, NonFinite, SampleScore,

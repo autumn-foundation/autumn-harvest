@@ -243,6 +243,7 @@ fn request(stream: bool) -> ModelTurnRequest {
         remember: false,
         model: None,
         draw: None,
+        rev: None,
     }
 }
 
