@@ -2,10 +2,10 @@
 //!
 //! A route that can start a run of a named type must refuse a reserved
 //! type. This module derives the routes that could start a run from the
-//! route catalog. Each one must be a start that the walk exercises, or an
-//! entry of [`NOT_A_START`] with the reason that it starts no run of a type
-//! that the caller names. So a new route fails the walk until someone
-//! classifies it.
+//! route catalog. Each one must be a start that the walk exercises. Or it
+//! must be an entry of [`NOT_A_START`]. That entry gives the reason that the
+//! route starts no run of a type that the caller names. So a new route fails
+//! the walk until someone classifies it.
 //!
 //! The Postgres walk lives in `reserved_signal_namespaces/route_walk.rs`.
 //! The SQLite walk lives in `sqlite_plugin/reserved_parity.rs`.
@@ -154,8 +154,9 @@ fn has_start_word(template: &str) -> bool {
 
 /// Each mutating route that could start a run of a named type.
 ///
-/// A route counts when its template names a workflow or a DAG, when a path
-/// segment holds a start word, or when its request fields name a type.
+/// A route counts when its template names a workflow or a DAG. It also counts
+/// when a path segment holds a start word, or when its request fields name a
+/// type.
 pub fn start_capable_routes() -> BTreeSet<String> {
     let mut routes: BTreeSet<String> = CLASSIFIED_ROUTES
         .iter()
