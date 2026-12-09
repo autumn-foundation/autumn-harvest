@@ -3104,6 +3104,9 @@ standalone note rather than part of the claim-path attribution table above:
   loser. It is 49.40% of the race-loser hold path at K=400. It now ranks the
   siblings once per decision. Hold at K=400: -51.4% instructions. At K=800:
   -55.4%.
+* [`docs/performance-fork-hold-index.md`](performance-fork-hold-index.md)
+  — `fork::held_for_its_winner` walked the fork and the source once per
+  held race loser. It is 35.56% of the race-loser hold path at K=400.
 * [`docs/performance-fork-validate.md`](performance-fork-validate.md)
   — the pure checks of one fork request, `reset::resolve_reset_point` then
   `fork::validate_fork` (issue #2000). The cost is linear in the history:
