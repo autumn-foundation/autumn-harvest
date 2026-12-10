@@ -44,6 +44,10 @@
 //!   state of a durable agent (issue #2998). Each recorded call class
 //!   counts at its declared cell and basis. A run that is `Off` counts
 //!   nothing and reports `None`.
+//! - Phase 1 records the class of each call of an opted-in model turn and
+//!   adds the policy table as its own `Strictest` layer (issue #2999). Under
+//!   `Shadow` no decision changes, and the workflow counts each would-be
+//!   Ask or Deny. The kernel clamp `emit` keeps each class inside the vocab.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -58,6 +62,7 @@ pub mod kernel;
 mod lint;
 mod marker;
 mod mode;
+mod turn;
 mod unit;
 mod waiver;
 mod wire;
@@ -73,6 +78,7 @@ pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
 pub use mode::{CeilingRefused, effective};
 pub(crate) use mode::{RevRun, check_ceiling, read_mode};
+pub(crate) use turn::{Modifiers, NO_DECISION, read_turn, recorded_class, with_table};
 pub use unit::{Phase, Role};
 pub use waiver::{Waiver, WaiverSource, mcp_key, native_key};
 pub use wire::{

@@ -617,6 +617,28 @@ As built (#2998):
   zero-skipped fields. Later tickets fill them.
 - A strategy op adds no draw counts. Its draws are opaque steps (#3008).
 
+As built (#2999):
+
+- The workflow sets `ModelTurnRequest.rev` only when the mode is not
+  `Off`. #3001 fills its waivers, and #3008 binds `speculative`.
+- The activity records one `CallClass` for each call, a denied call
+  included. The bound is the kernel clamp of the declared class, and
+  `declared` keeps the declaration when the clamp raises it. The kernel
+  function `emit` then clamps each class to the vocab (V7). An unknown
+  tool records `(External, Irreversible, Declared)`.
+- The table is the last layer, after the app policy and the flow rules.
+  Under `Enforce` the stricter answer wins, and a tie keeps the app
+  decision. So a recorded table reason means that the table added the
+  load. The activity skips the stand-in of a workflow-run tool.
+- `reversibility::read_turn` reads the turn once before the round. A
+  workflow-run call takes its `WorkflowRun::class`, and the workflow gates
+  it under `Enforce`. A turn with no classes counts in
+  `unclassified_turns`, and `Enforce` denies its other calls.
+- A recorded value outside the vocab of the run takes the M7 panic.
+- A durable `delegate` passes `read_only_mandate: false`, because no row
+  reads the flag after #2994. A `sweep` passes unknown draw effects, which
+  fail closed until #3008.
+
 Phase 1 also passes the audits of the
 [hub phased plan](DESIGN-2972.md#61-audits-every-phase-passes).
 

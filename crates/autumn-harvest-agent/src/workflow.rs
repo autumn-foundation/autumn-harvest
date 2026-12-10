@@ -76,7 +76,10 @@ use crate::message::{
     ChatMessage, ChatRole, ContentPart, RunId, StopReason, TokenUsage, ToolCall, ToolDefinition,
 };
 use crate::policy::ToolDecision;
-use crate::reversibility::{RevCounters, RevMode, RevRun, read_mode};
+use crate::reversibility::{
+    CallClass, Case, NO_DECISION, RevCounters, RevMode, RevRun, RevTurn, read_mode, read_turn,
+    workflow_run,
+};
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
 use crate::sweep_tool::{self, SWEEP_TOOL, SweepTool};
@@ -627,9 +630,23 @@ fn next_request(
         skills: !task.skills.is_empty(),
         allowed_effects: task.allowed_effects.clone(),
         draw: task.draw.as_ref().map(|draw| draw.id),
-        // Phase 1 of issue #2972 sets it for an opted-in run.
-        rev: None,
+        rev: rev_turn(task, tree.mode),
     }
+}
+
+/// The reversibility input of a model turn: `None` when the mode is `Off`,
+/// so a run with no opt-in keeps its request bytes (issue #2999).
+///
+/// Issue #3001 fills the waivers of the segment. A draw or a probe is
+/// speculative, and issue #3008 binds its rule.
+fn rev_turn(task: &AgentTask, mode: RevRun) -> Option<RevTurn> {
+    mode.is_on().then(|| RevTurn {
+        mode: mode.mode,
+        vocab: mode.vocab,
+        attended: task.attended,
+        waivers: Box::default(),
+        speculative: task.draw.is_some() || task.probe.is_some(),
+    })
 }
 
 /// The agent loop.
@@ -1854,9 +1871,15 @@ async fn run_round(
     calls: Vec<ToolCall>,
 ) -> Result<RoundEnd, String> {
     let task = run.task;
-    count_calls(tree, task, turn);
+    let gated = gate_turn(run, tree, turn, &calls);
+    let decisions = gated.as_deref().unwrap_or(&turn.decisions);
+    let round = Round {
+        turn,
+        decisions,
+        calls: &calls,
+    };
     let mut budget = round_budget(run, progress, tree, turn, &calls);
-    let plan = round_plan(&calls, &turn.decisions, run.agent, task.parallel_children);
+    let plan = round_plan(&calls, decisions, run.agent, task.parallel_children);
     let mut results = Vec::with_capacity(calls.len());
     let mut full = false;
     let mut looped = false;
@@ -1918,10 +1941,8 @@ async fn run_round(
                     .collect::<BTreeSet<_>>()
             });
             let before = tree.records.len();
-            let (outcome, rest) = act(
-                ctx, run, progress, tree, slot, turn, &calls, position, batch,
-            )
-            .await?;
+            let (outcome, rest) =
+                act(ctx, run, progress, tree, slot, round, position, batch).await?;
             if let Some(&Step::Alone(reason)) = plan.get(position) {
                 note_serial(ctx, tree, before, call, reason);
             }
@@ -1957,19 +1978,75 @@ async fn run_round(
     })
 }
 
-/// Count the recorded class of each call of `turn` (issue #2998).
+/// Read the reversibility record of `turn` before its round (issues #2998
+/// and #2999).
 ///
-/// A call counts at decision time, whether it runs or not, as a would-be
-/// gate counts. So a later phase can recompute the table load from
-/// `calls`. A turn with no classes counts nothing here. An `Off` run counts
-/// nothing.
-fn count_calls(tree: &mut Tree, task: &AgentTask, turn: &ModelTurn) {
+/// Each call counts at decision time, whether it runs or not, as a
+/// would-be gate counts. A call counts in `calls`, and in `would_ask` or
+/// `would_deny` when the table is stricter than the app layers. A turn
+/// with no classes counts as unclassified. An `Off` run counts nothing.
+///
+/// Returns the decisions under `Enforce`. They add the table term of each
+/// call that the workflow runs itself. They deny each call of a turn with
+/// no classes. Under `Shadow` it returns `None`, so the recorded decisions
+/// stand.
+fn gate_turn(
+    run: Run<'_>,
+    tree: &mut Tree,
+    turn: &ModelTurn,
+    calls: &[ToolCall],
+) -> Option<Vec<ToolDecision>> {
     if !tree.mode.is_on() {
-        return;
+        return None;
     }
-    for class in &turn.classes {
-        tree.rev.add_call(Some(class), task.attended);
-    }
+    let own: Vec<Option<CallClass>> = calls
+        .iter()
+        .map(|call| workflow_class(run, tree.mode.mode, call))
+        .collect();
+    read_turn(tree.mode, turn, &own, run.task.attended, &mut tree.rev)
+}
+
+/// The class of a call that the workflow runs itself, or `None` for any
+/// other call (issue #2991).
+///
+/// The activity sees such a tool only through a generic stand-in, so the
+/// workflow reads its class from [`WorkflowRun::class`]. A `delegate` call
+/// is durable when its peer names a durable agent.
+///
+/// - No class row reads the read-only flag of the outbound mandate after
+///   issue #2994, so the case passes `false`. Issue #3007 builds the
+///   durable-peer roles.
+/// - The draw effects of a `sweep` are not known before it runs. Unknown
+///   draw effects read as effects wider than `ReadOnly`, which fails
+///   closed. Issue #3008 counts each sweep.
+///
+/// [`WorkflowRun::class`]: crate::reversibility::WorkflowRun::class
+fn workflow_class(run: Run<'_>, mode: RevMode, call: &ToolCall) -> Option<CallClass> {
+    let durable = call.name == DELEGATE_TOOL
+        && run.agent.is_some_and(|agent| {
+            delegate_args(&call.arguments)
+                .and_then(|args| agent.peers.iter().find(|peer| peer.name == args.agent))
+                .is_some_and(|peer| peer.agent.is_some())
+        });
+    let tool = workflow_run(run.task, &call.name, durable)?;
+    Some(tool.class(Case {
+        mode,
+        read_only_mandate: false,
+        draw_effects: None,
+    }))
+}
+
+/// The recorded turn of a round, with the decisions that the round acts
+/// on.
+#[derive(Clone, Copy)]
+struct Round<'a> {
+    /// The recorded turn.
+    turn: &'a ModelTurn,
+    /// The decision of each call. It is the recorded list, unless
+    /// [`gate_turn`] changed it under `Enforce`.
+    decisions: &'a [ToolDecision],
+    /// The calls of the turn.
+    calls: &'a [ToolCall],
 }
 
 /// Run the call at `position`, or the fan-out `batch` that starts there.
@@ -1983,11 +2060,15 @@ async fn act(
     progress: &mut Progress,
     tree: &mut Tree,
     slot: Slot<'_>,
-    turn: &ModelTurn,
-    calls: &[ToolCall],
+    round: Round<'_>,
     position: usize,
     batch: Option<std::ops::Range<usize>>,
 ) -> Result<(ToolOutcome, VecDeque<ToolOutcome>), String> {
+    let Round {
+        turn,
+        decisions,
+        calls,
+    } = round;
     if let (Some(span), Some(agent)) = (batch, run.agent) {
         for at in span.clone() {
             Slot {
@@ -2008,12 +2089,11 @@ async fn act(
     }
     // A recorded turn always holds one decision per call. A missing one
     // denies the call rather than guess.
-    let decision = turn
-        .decisions
+    let decision = decisions
         .get(position)
         .cloned()
         .unwrap_or_else(|| ToolDecision::Deny {
-            reason: "no recorded decision".to_owned(),
+            reason: NO_DECISION.to_owned(),
         });
     let at = Slot {
         position,
@@ -4865,23 +4945,35 @@ mod tests {
         assert_eq!(report.reversibility, Some(Box::new(units(7))));
     }
 
-    /// Issue #2998. Each recorded call class counts once, keyed on its
-    /// declared class, and only when the mode is not `Off`.
+    /// Issues #2998 and #2999. Each recorded call class counts once, keyed
+    /// on its declared class, and only when the mode is not `Off`. A call
+    /// whose table cell asks while the app allows counts as a would-be Ask
+    /// at its gate cell. `attended` does not lower an `Irreversible` cell.
     #[test]
     fn each_recorded_call_class_counts_when_the_mode_is_on() {
         use crate::reversibility::{Basis, CallClass, Reversibility};
         use crate::tool::ToolEffect;
+        fn run(task: &AgentTask) -> Run<'_> {
+            Run {
+                task,
+                agent: None,
+                live: false,
+            }
+        }
+        let calls = vec![
+            ToolCall {
+                id: "c0".into(),
+                name: "read".into(),
+                arguments: json!({}),
+            },
+            ToolCall {
+                id: "c1".into(),
+                name: "send".into(),
+                arguments: json!({}),
+            },
+        ];
         let turn = ModelTurn {
-            cost_usd_micros: None,
-            content: Vec::new(),
-            stop: StopReason::ToolUse,
-            usage: TokenUsage::default(),
             decisions: vec![ToolDecision::Allow, ToolDecision::Allow],
-            cache_hit: false,
-            labels: Vec::new(),
-            releases: Vec::new(),
-            oversized: false,
-            interruptible: Vec::new(),
             classes: vec![
                 CallClass::new(
                     ToolEffect::ReadOnly,
@@ -4894,16 +4986,16 @@ mod tests {
                     Basis::Declared,
                 ),
             ],
-            waived: Vec::new(),
+            ..ModelTurn::reply(Vec::new(), StopReason::ToolUse, TokenUsage::default())
         };
         let mut task = AgentTask::new("x");
         let mut tree = bare_tree();
-        count_calls(&mut tree, &task, &turn);
+        assert_eq!(gate_turn(run(&task), &mut tree, &turn, &calls), None);
         assert!(tree.rev.is_empty(), "an Off run counts nothing");
 
         tree.mode = SHADOW;
         task.attended = true;
-        count_calls(&mut tree, &task, &turn);
+        assert_eq!(gate_turn(run(&task), &mut tree, &turn, &calls), None);
         assert_eq!(
             serde_json::to_value(tree.rev).unwrap(),
             json!({
@@ -4915,8 +5007,24 @@ mod tests {
                     "harness_verified": {"read_only_clean": 1},
                     "declared": {"external_irreversible": 1},
                 },
+                "would_ask": {"external_irreversible": 1},
             })
         );
+    }
+
+    /// Issue #2999. A request carries the reversibility input only when the
+    /// mode is not `Off`, so a run with no opt-in keeps its request bytes.
+    #[test]
+    fn a_model_turn_carries_the_mode_only_when_it_is_on() {
+        let mut task = AgentTask::new("x");
+        assert_eq!(rev_turn(&task, RevRun::OFF), None);
+        task.attended = true;
+        let rev = rev_turn(&task, SHADOW).expect("a Shadow run sends its mode");
+        assert_eq!(rev.mode, RevMode::Shadow);
+        assert_eq!(rev.vocab, 1);
+        assert!(rev.attended);
+        assert!(rev.waivers.is_empty());
+        assert!(!rev.speculative);
     }
 
     /// A tree with no labels, for a reset test.

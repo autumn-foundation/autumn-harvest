@@ -34,7 +34,9 @@ use crate::policy::{
 };
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
-use crate::reversibility::{CeilingRefused, RevMode, check_ceiling};
+use crate::reversibility::{
+    CeilingRefused, Modifiers, RevMode, RevTurn, check_ceiling, recorded_class, with_table,
+};
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
     SweepItemStore, SweepPage,
@@ -1260,6 +1262,7 @@ impl AgentHarness {
                     exercised: &request.flow_labels,
                     released: &request.flow_released,
                     allowed_effects: request.allowed_effects.as_ref(),
+                    rev: request.rev.as_ref(),
                 },
                 &mut policy_budget,
             )
@@ -1346,6 +1349,10 @@ impl AgentHarness {
 
     /// Ask the policy about each tool call of `turn`, in order.
     ///
+    /// A request that carries `rev` also records the class of each call in
+    /// `turn.classes`, and adds the reversibility table as the last layer
+    /// (issue #2999). Under `Shadow` the layer changes no decision.
+    ///
     /// One deadline bounds the whole decision phase. A per-call budget would
     /// let many stalled calls add up past `start_to_close`. The phase spends
     /// from `budget` and leaves the rest in it for a second pass. A stalled
@@ -1364,6 +1371,7 @@ impl AgentHarness {
             exercised,
             released,
             allowed_effects,
+            rev,
         } = scope;
         let started = tokio::time::Instant::now();
         let deadline = started + *budget;
@@ -1395,6 +1403,14 @@ impl AgentHarness {
             if can_release {
                 turn.releases.push(Released::new());
             }
+            // Each call records its class, a denied call included, so the
+            // list stays parallel to the decisions.
+            let class = rev.map(|rev| {
+                let tool = self.visible(builtins).find(|tool| tool.name() == call.name);
+                let class = recorded_class(tool, rev.vocab);
+                turn.classes.push(class.clone());
+                (rev, class, tool.is_some_and(stand_in))
+            });
             if !permits(builtins, allowed, &call.name) {
                 turn.decisions.push(ToolDecision::Deny {
                     reason: format!("the tool {:?} is not in this agent's mandate", call.name),
@@ -1431,6 +1447,15 @@ impl AgentHarness {
                     }
                 }
                 turn.labels.push(labels);
+            }
+            // The workflow gates a tool that it runs itself by its own
+            // class, so the table skips its stand-in.
+            if let Some((rev, class, false)) = &class {
+                let modifiers = Modifiers {
+                    waived: false,
+                    attended: rev.attended,
+                };
+                decision = with_table(rev.mode, decision, class, modifiers);
             }
             turn.decisions.push(decision);
         }
@@ -2130,6 +2155,8 @@ struct Scope<'a> {
     released: &'a Released,
     /// The tool effects that the run may run. `None` allows each effect.
     allowed_effects: Option<&'a BTreeSet<ToolEffect>>,
+    /// The reversibility input of an opted-in turn (issue #2999).
+    rev: Option<&'a RevTurn>,
 }
 
 /// The definition of `tool` that the model sees. Guidance replaces the
@@ -2179,7 +2206,7 @@ fn permits(builtins: &[Arc<dyn Tool>], allowed: Option<&BTreeSet<String>>, name:
 
 /// The stricter of two decisions: a deny, then an approval, then an allow.
 /// Two approvals keep the first reason.
-fn strictest(first: ToolDecision, second: ToolDecision) -> ToolDecision {
+pub(crate) fn strictest(first: ToolDecision, second: ToolDecision) -> ToolDecision {
     match (&first, &second) {
         (ToolDecision::Deny { .. }, _) => first,
         (_, ToolDecision::Deny { .. }) => second,
@@ -2208,6 +2235,12 @@ impl CacheTenant {
     pub(crate) fn declared(task: Option<&str>) -> Self {
         task.map_or(Self::None, |name| Self::Declared(name.to_owned()))
     }
+}
+
+/// Whether `tool` is the stand-in of a tool that the workflow runs itself.
+fn stand_in(tool: &dyn Tool) -> bool {
+    let any: &dyn std::any::Any = tool;
+    any.is::<WorkflowTool>()
 }
 
 /// A tool that the workflow runs itself, such as `schedule_followup`.

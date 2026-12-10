@@ -5,8 +5,8 @@
 //! its modifiers. Section 1.5 holds the roles, the phase machine and the
 //! violations. Section 7 of `docs/design/DESIGN-2972-0-types.md` states V1
 //! to V6. `formal/verus/src/agent_reversibility.rs` proves them for every
-//! input. No runtime path calls the kernel yet. Issue #2999 wires the gate
-//! into `decide_calls`.
+//! input. Issue #2999 wires the gate into `decide_calls`, as its own
+//! `Strictest` layer, and adds the vocab clamp [`emit`].
 //!
 //! The kernel reads a call in three steps:
 //!
@@ -291,6 +291,49 @@ pub const fn final_gate(
 ) -> Gate {
     let strict = stricter(stricter(cell, app), speculative);
     stricter(stricter(strict, pivot), pending)
+}
+
+/// Whether `class` is inside the vocab `vocab` (hub section 1.3).
+///
+/// Each phase 0 class has vocab index 1. `Irreversible` is inside every
+/// vocab, vocab 0 included, so [`emit`] always finds a value. `Unknown` is
+/// inside no vocab.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn inside(class: Reversibility, vocab: u32) -> bool {
+    match class {
+        Reversibility::Clean | Reversibility::Residue => vocab >= 1,
+        Reversibility::Irreversible => true,
+        Reversibility::Unknown => false,
+    }
+}
+
+/// The class that an activity records in a run of vocab `vocab`: the vocab
+/// clamp of hub section 1.3 (issue #2999).
+///
+/// A known class inside the vocab stays. Any other class becomes the least
+/// known class above it inside the vocab. So `Unknown` becomes
+/// `Irreversible`, and an activity never records `Unknown` or lowers a
+/// class. A new value that phase 2 adds gets its own row here.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn emit(class: Reversibility, vocab: u32) -> Reversibility {
+    if inside(class, vocab) {
+        class
+    } else {
+        match class {
+            Reversibility::Clean => {
+                if inside(Reversibility::Residue, vocab) {
+                    Reversibility::Residue
+                } else {
+                    Reversibility::Irreversible
+                }
+            }
+            Reversibility::Residue | Reversibility::Irreversible | Reversibility::Unknown => {
+                Reversibility::Irreversible
+            }
+        }
+    }
 }
 
 /// What the merged outcome of a call says about its effect.
@@ -617,10 +660,10 @@ pub const fn open_unit(ledger: Ledger, phase: Phase) -> Ledger {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cell, Gate, Gated, Landed, Ledger, advance, cell_gate, clamp, final_gate, gated,
-        gated_class, join, leq, open_unit, opened, outcome_role, phase_rank, pivot_gate, record,
-        role, role_of, role_rank, scope_rank, settle, stricter, strike, table, trusted_retriable,
-        verified, violate, violated,
+        Cell, Gate, Gated, Landed, Ledger, advance, cell_gate, clamp, emit, final_gate, gated,
+        gated_class, inside, join, leq, open_unit, opened, outcome_role, phase_rank, pivot_gate,
+        record, role, role_of, role_rank, scope_rank, settle, stricter, strike, table,
+        trusted_retriable, verified, violate, violated,
     };
     use crate::reversibility::{Basis, CallClass, Phase, Reversibility, Role};
     use crate::tool::ToolEffect;
@@ -1624,6 +1667,59 @@ mod tests {
                             };
                             assert_eq!(role_of(Some(&recorded)), want, "{recorded:?}");
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The vocabs that the emit test reads: below, at and far above the
+    /// phase 0 index.
+    const VOCABS: [u32; 4] = [0, 1, 2, u32::MAX];
+
+    /// V7. An emitted class is known and inside the vocab. It is never
+    /// below a known input class, and it equals a class that is already
+    /// inside. `Unknown` emits as `Irreversible`.
+    #[test]
+    fn an_emitted_class_is_inside_the_vocab_and_at_least_the_true_class() {
+        for vocab in VOCABS {
+            assert!(inside(Reversibility::Irreversible, vocab), "vocab {vocab}");
+            assert!(!inside(Reversibility::Unknown, vocab), "vocab {vocab}");
+            for class in [Reversibility::Clean, Reversibility::Residue] {
+                assert_eq!(inside(class, vocab), vocab >= 1, "{class:?} in {vocab}");
+            }
+            for class in CLASSES {
+                let out = emit(class, vocab);
+                assert_ne!(out, Reversibility::Unknown, "{class:?} in {vocab}");
+                assert!(inside(out, vocab), "{class:?} in {vocab}");
+                if class != Reversibility::Unknown {
+                    assert!(out.rank() >= class.rank(), "{class:?} in {vocab}");
+                }
+                if inside(class, vocab) {
+                    assert_eq!(out, class, "{class:?} in {vocab}");
+                }
+                assert_eq!(emit(out, vocab), out, "emit is idempotent");
+            }
+            assert_eq!(
+                emit(Reversibility::Unknown, vocab),
+                Reversibility::Irreversible
+            );
+        }
+        assert_eq!(emit(Reversibility::Clean, 0), Reversibility::Irreversible);
+        assert_eq!(emit(Reversibility::Residue, 0), Reversibility::Irreversible);
+    }
+
+    /// `emit` is monotone, so the clamp keeps the order of two classes.
+    #[test]
+    fn emit_is_monotone_in_the_class() {
+        for vocab in VOCABS {
+            for a in CLASSES {
+                for b in CLASSES {
+                    if a.rank() <= b.rank() {
+                        assert!(
+                            emit(a, vocab).rank() <= emit(b, vocab).rank(),
+                            "{a:?} {b:?} in {vocab}"
+                        );
                     }
                 }
             }

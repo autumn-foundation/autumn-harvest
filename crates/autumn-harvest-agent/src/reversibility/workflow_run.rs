@@ -15,7 +15,8 @@
 //! - [`WorkflowRun::class`] and [`WorkflowRun::role`] read a [`Case`]: the
 //!   mode, the outbound mandate and the draw effects. Phase 1 passes them.
 //!
-//! No runtime path reads the table yet.
+//! The workflow reads the table for each call of an opted-in turn (issue
+//! #2999). The activity skips such a call in its table layer.
 
 use std::collections::BTreeSet;
 

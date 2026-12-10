@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::kernel::{Gate, Gated};
 use super::{Basis, CallClass, Reversibility};
 use crate::tool::ToolEffect;
 
@@ -164,6 +165,25 @@ impl RevCounters {
         self.calls.cells_mut(basis).add(scope, declared);
         if attended {
             self.attended_calls.cells_mut(basis).add(scope, declared);
+        }
+    }
+
+    /// Count the added load of a table term at its gate cell (issue
+    /// #2999).
+    ///
+    /// The caller passes a term only when it is stricter than the app
+    /// layers. An Ask counts in `would_ask`, and a Deny in `would_deny`. A
+    /// call adds to at most one count, so the added-load counts stay
+    /// disjoint. [`Gated::Top`] counts at `external_irreversible`.
+    pub(crate) const fn add_load(&mut self, term: Gate, cell: Gated) {
+        let counts = match term {
+            Gate::Allow => return,
+            Gate::Ask => &mut self.would_ask,
+            Gate::Deny => &mut self.would_deny,
+        };
+        match cell {
+            Gated::Known(cell) => counts.add(cell.scope, cell.class),
+            Gated::Top => counts.add(ToolEffect::External, Reversibility::Irreversible),
         }
     }
 }

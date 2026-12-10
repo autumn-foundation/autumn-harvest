@@ -1399,21 +1399,30 @@ mod mode_read {
             .collect()
     }
 
-    /// Issue #2998. A `Shadow` run reports its counters over the whole run
-    /// tree, and each count is zero, because no slice counts yet. A run
-    /// with no opt-in reports `None` and keeps its report bytes. The state
-    /// of a durable agent follows the same rule.
+    /// Issues #2998 and #2999. A `Shadow` run reports its counters over
+    /// the whole run tree. The write counts at its declared cell, and the
+    /// two inline delegations count at the class of the workflow tool. The
+    /// write gets no would-be Ask, because the app layers already ask. Each
+    /// child answers at once, so it reports zero counts. A run with no
+    /// opt-in reports `None` and keeps its report bytes. The state of a
+    /// durable agent follows the same rule.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_shadow_run_reports_zero_counters_and_a_run_with_no_opt_in_reports_none() {
+    async fn a_shadow_run_reports_its_counters_and_a_run_with_no_opt_in_reports_none() {
         let (_dir, db) = fresh_db();
         let mut rt = runtime(&db, shadow_harness());
-        let zero = Some(Box::new(RevCounters::default()));
+        let counted = json!({
+            "calls": {
+                "declared": {"write_irreversible": 1},
+                "harness_verified": {"internal_clean": 2},
+            },
+        });
+        let counters: RevCounters = serde_json::from_value(counted.clone()).unwrap();
 
         let (exec, events) = run_loop(&mut rt, &root_task(Some(RevMode::Shadow))).await;
         let output = final_report(&events);
-        assert_eq!(output["reversibility"], json!({}), "{output}");
+        assert_eq!(output["reversibility"], counted, "{output}");
         let report: AgentReport = serde_json::from_value(output).unwrap();
-        assert_eq!(report.reversibility, zero);
+        assert_eq!(report.reversibility, Some(Box::new(counters)));
         let children = child_reports(&events);
         assert_eq!(children.len(), 2);
         for child in children {
@@ -1429,8 +1438,273 @@ mod mode_read {
         }
 
         let (_, state) = run_op(&mut rt, &agent(OPTED_KIND)).await;
-        assert_eq!(state.reversibility, zero);
+        assert_eq!(state.reversibility, Some(Box::new(counters)));
         let (_, state) = run_op(&mut rt, &agent(PLAIN_KIND)).await;
         assert_eq!(state.reversibility, None);
+    }
+}
+
+/// The table layer of issue #2999: record row 1 and R21 of
+/// `docs/design/DESIGN-2972-1-shadow.md`.
+///
+/// One turn calls an app tool of each scope. Each tool declares `Clean`, so
+/// the clamp raises each class to `Irreversible`. The app policy asks
+/// before a write, and allows `email` by name. The model helpers live in
+/// `common`, which the `sqlite` feature builds.
+#[cfg(feature = "sqlite")]
+mod table_layer {
+    use std::sync::Arc;
+
+    use autumn_harvest_agent::reversibility::{Basis, Reversibility};
+    use autumn_harvest_agent::{
+        AgentHarness, ChatMessage, ChatRole, ModelTurn, ModelTurnRequest, Rule, TokenUsage,
+        ToolDecision, ToolEffect, ToolRules,
+    };
+    use serde_json::json;
+
+    use super::app_tool;
+    use crate::common::{TryFnModel, calls};
+
+    /// The app tools of the turn, one of each scope.
+    const TOOLS: [(&str, ToolEffect); 4] = [
+        ("lookup", ToolEffect::ReadOnly),
+        ("note", ToolEffect::Internal),
+        ("save", ToolEffect::Write),
+        ("email", ToolEffect::External),
+    ];
+
+    /// A harness whose model calls each tool of [`TOOLS`] in one turn.
+    pub fn harness(model: Arc<TryFnModel>) -> AgentHarness {
+        let rules = ToolRules::ask_before_acting().tool("email", Rule::Allow);
+        TOOLS.into_iter().fold(
+            AgentHarness::new(model).policy(Arc::new(rules)),
+            |harness, (name, scope)| harness.tool(app_tool(name, scope, Reversibility::Clean)),
+        )
+    }
+
+    /// The reply that calls each tool of [`TOOLS`].
+    pub fn every_call() -> crate::common::Reply {
+        let list: Vec<(String, &str, serde_json::Value)> = TOOLS
+            .iter()
+            .enumerate()
+            .map(|(at, (name, _))| (format!("c{at}"), *name, json!({})))
+            .collect();
+        let list: Vec<(&str, &str, serde_json::Value)> = list
+            .iter()
+            .map(|(id, name, args)| (id.as_str(), *name, args.clone()))
+            .collect();
+        calls(&list, 1)
+    }
+
+    /// A model-turn request, with the reversibility input of `mode`.
+    fn request(mode: Option<&str>) -> ModelTurnRequest {
+        let mut value = json!({
+            "run_id": "run-1",
+            "steps_used": 0,
+            "max_steps": 4,
+            "usage": TokenUsage::default(),
+            "messages": [ChatMessage::text(ChatRole::User, "go")],
+            "read_only": false,
+        });
+        if let Some(mode) = mode {
+            value["rev"] = json!({
+                "mode": mode,
+                "vocab": 1,
+                "attended": false,
+                "waivers": [],
+                "speculative": false,
+            });
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    async fn turn(mode: Option<&str>) -> ModelTurn {
+        let model = TryFnModel::new(|_| every_call());
+        harness(model).model_turn(request(mode)).await.unwrap()
+    }
+
+    fn asks_for_the_table(decision: &ToolDecision) -> bool {
+        matches!(decision, ToolDecision::RequireApproval { reason } if reason.starts_with("the reversibility table"))
+    }
+
+    /// The app decisions of the turn: reads run, the write asks and the
+    /// email runs by name.
+    fn app_decisions() -> Vec<ToolDecision> {
+        vec![
+            ToolDecision::Allow,
+            ToolDecision::Allow,
+            ToolDecision::RequireApproval {
+                reason: "save needs approval before it runs".to_owned(),
+            },
+            ToolDecision::Allow,
+        ]
+    }
+
+    /// A request with no opt-in records no class, and keeps the app
+    /// decisions.
+    #[tokio::test]
+    async fn a_turn_with_no_opt_in_records_no_class() {
+        let turn = turn(None).await;
+        assert_eq!(turn.classes, []);
+        assert_eq!(turn.waived, [0_u32; 0]);
+        assert_eq!(turn.decisions, app_decisions());
+        let value = serde_json::to_value(&turn).unwrap();
+        assert!(value.get("classes").is_none(), "{value}");
+    }
+
+    /// Under `Shadow` the activity records the clamped class of each call
+    /// beside the declaration, and keeps each app decision.
+    #[tokio::test]
+    async fn a_shadow_turn_records_each_class_and_keeps_each_decision() {
+        let turn = turn(Some("shadow")).await;
+        assert_eq!(turn.decisions, app_decisions());
+        assert_eq!(turn.classes.len(), TOOLS.len());
+        for (class, (name, scope)) in turn.classes.iter().zip(TOOLS) {
+            assert_eq!(class.scope, scope, "{name}");
+            assert_eq!(class.class, Reversibility::Irreversible, "{name}");
+            assert_eq!(class.declared, Some(Reversibility::Clean), "{name}");
+            assert_eq!(class.basis, Basis::Declared, "{name}");
+        }
+        // A request mode that this binary does not know acts as `Shadow`.
+        assert_eq!(turn_decisions(Some("future_mode")).await, app_decisions());
+    }
+
+    async fn turn_decisions(mode: Option<&str>) -> Vec<ToolDecision> {
+        turn(mode).await.decisions
+    }
+
+    /// Under `Enforce` the table is its own `Strictest` layer. The app
+    /// `by_name` Allow of `email` does not lower its table Ask. The write
+    /// keeps the app Ask, because a tie keeps the app decision.
+    #[tokio::test]
+    async fn an_enforce_turn_layers_the_table_over_an_app_by_name_allow() {
+        let turn = turn(Some("enforce")).await;
+        let [lookup, note, save, email] = turn.decisions.as_slice() else {
+            panic!("four decisions: {:?}", turn.decisions);
+        };
+        assert!(asks_for_the_table(lookup), "{lookup:?}");
+        assert!(asks_for_the_table(note), "{note:?}");
+        assert_eq!(save, &app_decisions()[2]);
+        assert!(asks_for_the_table(email), "{email:?}");
+        assert_eq!(turn.classes.len(), TOOLS.len());
+    }
+
+    /// Record row 1, `Shadow` half. The reachable cells record would-be
+    /// Asks in the report, and every call runs as today. The write still
+    /// waits for its app approval.
+    mod shadow_run {
+        use autumn_harvest::ExecutionId;
+        use autumn_harvest::event::WorkflowEvent;
+        use autumn_harvest::testing::{ReplayReport, ReplayStatus, WorkflowReplayer};
+        use autumn_harvest_agent::{
+            AgentHarness, AgentTask, Approval, ContentPart, RevMode, agent_loop_info, sqlite,
+        };
+        use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+        use serde_json::{Value, json};
+
+        use super::{every_call, harness};
+        use crate::common::{TryFnModel, answer, runtime};
+
+        /// The model: the calls of the turn, then an answer.
+        fn model() -> std::sync::Arc<TryFnModel> {
+            TryFnModel::new(|request| {
+                let answered = request
+                    .messages
+                    .iter()
+                    .flat_map(|message| message.content.iter())
+                    .any(|part| matches!(part, ContentPart::ToolResult { .. }));
+                if answered {
+                    answer("done", 1)
+                } else {
+                    every_call()
+                }
+            })
+        }
+
+        fn shadow_harness() -> AgentHarness {
+            harness(model())
+                .reversibility_ceiling(RevMode::Shadow)
+                .unwrap()
+        }
+
+        /// Run the turn under `Shadow`, approve the write, and return the
+        /// run, its report and its history.
+        async fn run(rt: &mut SqliteRuntime) -> (ExecutionId, Value, Vec<WorkflowEvent>) {
+            let mut task = AgentTask::new("go");
+            task.reversibility = Some(RevMode::Shadow);
+            let exec = sqlite::start(rt, &task).unwrap();
+            let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+                panic!("the write waits on its app approval");
+            };
+            sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+            let RunState::Completed(output) = rt.run_until_blocked(exec).await.unwrap() else {
+                panic!("the run completes");
+            };
+            (exec, output, rt.load_history(exec).unwrap())
+        }
+
+        async fn replay(exec: ExecutionId, events: Vec<WorkflowEvent>) -> ReplayReport {
+            WorkflowReplayer::new()
+                .register(vec![agent_loop_info()])
+                .with_state(shadow_harness())
+                .with_execution_id(exec)
+                .replay_from_events(events)
+                .await
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn reachable_cells_record_would_be_decisions() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rt = runtime(&dir.path().join("agent.db"), shadow_harness());
+            let (exec, output, events) = run(&mut rt).await;
+            assert_eq!(
+                output["reversibility"],
+                json!({
+                    "calls": {"declared": {
+                        "read_only_clean": 1,
+                        "internal_clean": 1,
+                        "write_clean": 1,
+                        "external_clean": 1,
+                    }},
+                    "would_ask": {
+                        "internal_irreversible": 2,
+                        "external_irreversible": 1,
+                    },
+                }),
+                "{output}"
+            );
+            let report = replay(exec, events).await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+
+        /// Hub M7. A recorded class that this binary does not know fails
+        /// the workflow task. It never reads as a known class.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_recorded_unknown_class_does_not_replay() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rt = runtime(&dir.path().join("agent.db"), shadow_harness());
+            let (exec, _, mut events) = run(&mut rt).await;
+            let mut changed = 0;
+            for event in &mut events {
+                if let WorkflowEvent::ActivityCompleted { output, .. } = event
+                    && let Some(classes) = output.get_mut("classes")
+                {
+                    classes[0]["class"] = json!("future_class");
+                    changed += 1;
+                }
+            }
+            assert_eq!(changed, 1, "one turn recorded classes");
+            let report = replay(exec, events).await;
+            let text = report.to_string();
+            assert!(
+                !matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{text}"
+            );
+            assert!(text.contains("HandlerPanic"), "{text}");
+            assert!(text.contains("does not know"), "{text}");
+        }
     }
 }

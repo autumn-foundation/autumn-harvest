@@ -6,7 +6,8 @@
 //! `crates/autumn-harvest-agent/src/reversibility/kernel.rs` and the class
 //! rank in `crates/autumn-harvest-agent/src/reversibility/class.rs`. Each
 //! copy equals its spec. The theorems state V1 to V6 of section 7 of
-//! `docs/design/DESIGN-2972-0-types.md`:
+//! `docs/design/DESIGN-2972-0-types.md`, and V7 of section 7 of
+//! `docs/design/DESIGN-2972-1-shadow.md`:
 //!
 //! - V1. The product of the scope ladder and the class chain is a lattice.
 //!   Its order is antisymmetric and not total.
@@ -27,6 +28,10 @@
 //!   shared step until a boundary. The cumulative count crosses every
 //!   boundary, and a strike never lowers a count. The demotion clause of
 //!   V6 moves to phase 1, which first stores a demotion.
+//! - V7. The vocab clamp `emit` gives a known class inside the vocab. It
+//!   is the least such class at or above a known true class, so an
+//!   activity never records `Unknown` and never lowers a class
+//!   (issue #2999, section 7 of `docs/design/DESIGN-2972-1-shadow.md`).
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -716,6 +721,108 @@ pub proof fn theorem_the_final_rule_is_never_laxer_than_a_term(
 {
 }
 
+
+/// The vocab of a class. Each phase 0 class has vocab index 1.
+/// `Irreversible` is inside every vocab, and `Unknown` is inside none.
+pub open spec fn spec_inside(class: Reversibility, vocab: u32) -> bool {
+    match class {
+        Reversibility::Clean | Reversibility::Residue => vocab >= 1,
+        Reversibility::Irreversible => true,
+        Reversibility::Unknown => false,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs inside
+pub fn inside(class: Reversibility, vocab: u32) -> (r: bool)
+    ensures
+        r == spec_inside(class, vocab),
+{
+    match class {
+        Reversibility::Clean | Reversibility::Residue => vocab >= 1,
+        Reversibility::Irreversible => true,
+        Reversibility::Unknown => false,
+    }
+}
+
+/// The vocab clamp: a class inside the vocab stays, and any other class
+/// becomes the least known class above it inside the vocab.
+pub open spec fn spec_emit(class: Reversibility, vocab: u32) -> Reversibility {
+    if spec_inside(class, vocab) {
+        class
+    } else if class == Reversibility::Clean && spec_inside(Reversibility::Residue, vocab) {
+        Reversibility::Residue
+    } else {
+        Reversibility::Irreversible
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs emit
+pub fn emit(class: Reversibility, vocab: u32) -> (r: Reversibility)
+    ensures
+        r == spec_emit(class, vocab),
+{
+    if inside(class, vocab) {
+        class
+    } else {
+        match class {
+            Reversibility::Clean => {
+                if inside(Reversibility::Residue, vocab) {
+                    Reversibility::Residue
+                } else {
+                    Reversibility::Irreversible
+                }
+            }
+            Reversibility::Residue | Reversibility::Irreversible | Reversibility::Unknown => {
+                Reversibility::Irreversible
+            }
+        }
+    }
+}
+
+/// V7. An emitted class is known and inside the vocab. It is at least a
+/// known true class, and a class inside the vocab stays as it is. `Unknown`
+/// emits as `Irreversible`, and a second clamp changes nothing.
+pub proof fn theorem_an_emitted_class_is_inside_the_vocab_and_at_least_the_true_class(
+    class: Reversibility,
+    vocab: u32,
+)
+    ensures
+        spec_emit(class, vocab) != Reversibility::Unknown,
+        spec_inside(spec_emit(class, vocab), vocab),
+        class != Reversibility::Unknown ==> spec_class_rank(class) <= spec_class_rank(
+            spec_emit(class, vocab),
+        ),
+        spec_inside(class, vocab) ==> spec_emit(class, vocab) == class,
+        class == Reversibility::Unknown ==> spec_emit(class, vocab) == Reversibility::Irreversible,
+        spec_emit(spec_emit(class, vocab), vocab) == spec_emit(class, vocab),
+{
+}
+
+/// V7. The clamp gives the least known class above the true class inside
+/// the vocab. So it raises a class no further than it must.
+pub proof fn theorem_emit_raises_a_class_no_further_than_it_must(
+    class: Reversibility,
+    other: Reversibility,
+    vocab: u32,
+)
+    requires
+        class != Reversibility::Unknown,
+        other != Reversibility::Unknown,
+        spec_inside(other, vocab),
+        spec_class_rank(class) <= spec_class_rank(other),
+    ensures
+        spec_class_rank(spec_emit(class, vocab)) <= spec_class_rank(other),
+{
+}
+
+/// V7. The clamp is monotone, so it keeps the order of two classes.
+pub proof fn theorem_emit_is_monotone(a: Reversibility, b: Reversibility, vocab: u32)
+    requires
+        spec_class_rank(a) <= spec_class_rank(b),
+    ensures
+        spec_class_rank(spec_emit(a, vocab)) <= spec_class_rank(spec_emit(b, vocab)),
+{
+}
 
 /// `crate::reversibility::Role`: the role of a call in its unit.
 pub enum Role {
