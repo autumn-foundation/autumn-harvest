@@ -66,6 +66,10 @@
 //! - Under `Enforce` the workflow parks a pivot-rule Ask with the boundary
 //!   text of `pivot::boundary_text` (issue #3003). Any approval, an `Edit`
 //!   included, opens the next unit. [`kernel::boundary`] decides it.
+//! - Each durable op opens a fresh unit, but a follow-up op continues the
+//!   unit that booked it (issue #3004). A booking writes a [`UnitSeed`]
+//!   with the phase that [`kernel::frozen`] gives. A missing seed starts
+//!   the follow-up `Committed` by [`kernel::resumed`].
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement

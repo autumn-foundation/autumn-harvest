@@ -38,6 +38,9 @@
 //! - The boundary decision `boundary`: an approval ends a unit exactly
 //!   where the pivot rule asks. An `Edit` of a Local call ends none
 //!   (issue #3003).
+//! - V8. A missing or dropped follow-up seed gives `Committed`. An op end
+//!   with a shared step gives at least `Committed` (`frozen`, `resumed`,
+//!   issue #3004).
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -1391,6 +1394,76 @@ pub fn open_unit(ledger: Ledger, phase: Phase) -> (r: Ledger)
         phase,
         violations: ledger.violations,
     }
+}
+
+/// The phase of a follow-up seed at an op end. A shared step makes an
+/// open unit committed. No op end lowers the phase.
+pub open spec fn spec_frozen(phase: Phase, shared_steps: u32) -> Phase {
+    if phase == Phase::Open && shared_steps > 0 {
+        Phase::Committed
+    } else {
+        phase
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs frozen
+pub fn frozen(phase: Phase, shared_steps: u32) -> (r: Phase)
+    ensures
+        r == spec_frozen(phase, shared_steps),
+{
+    match phase {
+        Phase::Open if shared_steps > 0 => Phase::Committed,
+        Phase::Open | Phase::Committed | Phase::Breached => phase,
+    }
+}
+
+/// The phase that a follow-up op starts with. A missing seed is
+/// committed.
+pub open spec fn spec_resumed(seed: Option<Phase>) -> Phase {
+    match seed {
+        Some(phase) => phase,
+        None => Phase::Committed,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs resumed
+pub fn resumed(seed: Option<Phase>) -> (r: Phase)
+    ensures
+        r == spec_resumed(seed),
+{
+    match seed {
+        Some(phase) => phase,
+        None => Phase::Committed,
+    }
+}
+
+/// V8. A missing or dropped seed gives `Committed`. An op end with a
+/// shared step gives at least `Committed`, and no op end lowers the phase.
+/// So a follow-up after a pivot gets no fresh pivot budget. Its first C or
+/// P step asks, as the same step would ask in the unit that booked it.
+pub proof fn theorem_a_followup_after_a_pivot_starts_committed(
+    phase: Phase,
+    shared_steps: u32,
+    role: Role,
+)
+    ensures
+        spec_resumed(None) == Phase::Committed,
+        spec_resumed(Some(phase)) == phase,
+        spec_phase_rank(spec_frozen(phase, shared_steps)) >= spec_phase_rank(phase),
+        shared_steps > 0 ==> spec_phase_rank(spec_frozen(phase, shared_steps)) >= spec_phase_rank(
+            Phase::Committed,
+        ),
+        shared_steps == 0 ==> spec_frozen(phase, shared_steps) == phase,
+        spec_gate_rank(spec_pivot_gate(phase, role)) <= spec_gate_rank(
+            spec_pivot_gate(spec_resumed(Some(spec_frozen(phase, shared_steps))), role),
+        ),
+        phase != Phase::Breached ==> spec_gate_rank(spec_pivot_gate(phase, role))
+            <= spec_gate_rank(spec_pivot_gate(spec_resumed(None), role)),
+        shared_steps > 0 && spec_shared(role) && role != Role::R ==> spec_pivot_gate(
+            spec_resumed(Some(spec_frozen(phase, shared_steps))),
+            role,
+        ) == Gate::Ask,
+{
 }
 
 /// One step of a unit in the model, with the inputs of the kernel.

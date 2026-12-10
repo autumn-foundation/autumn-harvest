@@ -61,7 +61,7 @@ use crate::context_reset::{ContextReset, ProgressNotes};
 use crate::delivery::{Report, ReportSource, is_silent, report_text};
 use crate::episode::{Appended, ConsolidationTrigger, Episode, EpisodeReset, EpisodeSettings};
 use crate::flow::Released;
-use crate::followup::{Followups, WAKE_MESSAGE};
+use crate::followup::{Followups, Planned, WAKE_MESSAGE};
 use crate::heartbeat::{DEFAULT_HEARTBEAT_PROMPT, HeartbeatTask};
 use crate::loop_guard::LoopGuard;
 use crate::memory::{EditKey, MemoryScope, READ_ONLY_SNAPSHOT_PATCH, SnapshotAccess};
@@ -1086,7 +1086,7 @@ impl AgentProfile {
         let (unattended, actions) = match mode {
             Mode::Attended(_) => (false, true),
             Mode::Heartbeat(beat) => (true, beat.allow_actions),
-            Mode::Followup => (
+            Mode::Followup(_) => (
                 true,
                 self.followups
                     .is_some_and(|settings| settings.allow_actions),
@@ -1169,8 +1169,9 @@ enum Mode<'a> {
     Attended(Option<&'a Principal>),
     /// A heartbeat tick.
     Heartbeat(&'a AgentHeartbeat),
-    /// A booked follow-up.
-    Followup,
+    /// A booked follow-up, with the seed of the unit that it continues
+    /// (issue #3004). `None` is a missing seed.
+    Followup(Option<UnitSeed>),
     /// A message from another agent. No person is present.
     Peer,
 }
@@ -1180,7 +1181,7 @@ impl Mode<'_> {
         match self {
             Self::Attended(_) => ReportSource::Run,
             Self::Heartbeat(_) => ReportSource::Heartbeat,
-            Self::Followup => ReportSource::Followup,
+            Self::Followup(_) => ReportSource::Followup,
             Self::Peer => ReportSource::Peer,
         }
     }
@@ -1339,8 +1340,10 @@ pub struct AgentState {
     /// #2454). `ConsolidationTrigger::Every` reads it.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub appends_since_pass: u32,
-    /// The unit that the booked follow-up continues (issue #2989). Phase 1
-    /// of issue #2972 first writes it at a booking.
+    /// The unit that the booked follow-up continues (issue #2989). A
+    /// booking of an op that is not `Off` writes it, and the follow-up op
+    /// takes it (issue #3004). A missing seed starts the follow-up
+    /// `Committed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub followup_unit: Option<UnitSeed>,
     /// The demotion of each tool that lied about its class, by the tool
@@ -2350,7 +2353,11 @@ impl AgentRun<'_> {
                     return state;
                 }
                 state.chain = state.chain.saturating_add(1);
-                self.segment(state, WAKE_MESSAGE, Mode::Followup).await
+                // The follow-up continues the unit that booked it, so it
+                // takes the seed. An op that is `Off` reads none.
+                let seed = state.followup_unit.take();
+                self.segment(state, WAKE_MESSAGE, Mode::Followup(seed))
+                    .await
             }
             AgentOp::Control(_) | AgentOp::Unpark => state,
         }
@@ -2642,7 +2649,8 @@ impl AgentRun<'_> {
         let waiting = peer
             .as_ref()
             .map_or_else(Vec::new, |peer| peer.waiting.to_vec());
-        let mut tree = segment_tree(&mut state, id, profile, run_id.clone(), waiting, rev);
+        let op = (mode, rev);
+        let mut tree = segment_tree(&mut state, id, profile, run_id.clone(), waiting, op);
         if task.memory_in_state {
             let access = memory_access(self.ctx, task.memory_writable());
             progress.memory = Some(open_memory(&mut state, &mut task, &mut tree, access));
@@ -2656,7 +2664,7 @@ impl AgentRun<'_> {
             live: true,
         };
         let result = boxed_run_segment(self.ctx, run, &mut progress, &mut tree, input).await;
-        fold_segment(&mut state, &mut progress, tree);
+        let seed = fold_segment(&mut state, &mut progress, tree);
         let refused = refused_untouched(&state, rounds);
         if state.workspace != head {
             self.retain_workspace(&mut state).await;
@@ -2676,15 +2684,11 @@ impl AgentRun<'_> {
                 }
                 state.last_stop = Some(stop);
                 state.last_answer = Some(answer.clone());
-                // A follow-up runs only after a completed segment. Its delay
-                // counts from the segment end, so it is never due at once.
+                // A follow-up runs only after a completed segment.
                 if let Some(planned) = progress.followup.take()
                     && stop == AgentStop::Completed
                 {
-                    let delay =
-                        i64::try_from(planned.delay_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-                    let ended = self.ctx.system_now().as_millisecond();
-                    state.followup_due_ms = Some(ended.saturating_add(delay));
+                    self.book(&mut state, &planned, seed);
                 }
                 if task.deliver {
                     let sent = Sent {
@@ -2710,6 +2714,18 @@ impl AgentRun<'_> {
             state.steer.steered = steered_before;
         }
         (state, Ok(outcome))
+    }
+
+    /// Book the follow-up that a completed segment planned.
+    ///
+    /// Its delay counts from the segment end, so it is never due at once.
+    /// The follow-up continues the unit of the op, so the booking writes
+    /// `seed` over the seed of an earlier booking (issue #3004).
+    fn book(&self, state: &mut AgentState, planned: &Planned, seed: Option<UnitSeed>) {
+        let delay = i64::try_from(planned.delay_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        let ended = self.ctx.system_now().as_millisecond();
+        state.followup_due_ms = Some(ended.saturating_add(delay));
+        state.followup_unit = seed;
     }
 
     /// Run one op with a strategy, and fold the selected draw into
@@ -2988,19 +3004,25 @@ fn selected_turn(
 /// The run tree of one segment of the agent `id`. It holds the labels of
 /// the agent, its rounds, its outbound peer numbers and the mode that the
 /// op read.
+///
+/// `op` is who started the op, and the mode that the op read. A message,
+/// a peer message and a tick each open a fresh unit. A follow-up continues
+/// the unit of its seed and opens none (issue #3004).
 fn segment_tree(
     state: &mut AgentState,
     id: &AgentId,
     profile: &AgentProfile,
     run_id: String,
     waiting: Vec<String>,
-    mode: RevRun,
+    op: (Mode<'_>, RevRun),
 ) -> Tree {
-    // Each op counts from zero, and `fold_segment` adds its total. Each
-    // op opens a fresh unit. Issue #3004 makes a follow-up op continue the
-    // unit of the op that booked it.
+    // Each op counts from zero, and `fold_segment` adds its total.
+    let (source, mode) = op;
     let mut rev = RevCounters::default();
-    let unit = UnitState::first(mode, &mut rev);
+    let unit = match source {
+        Mode::Followup(seed) => UnitState::resume(mode, seed.as_ref()),
+        Mode::Attended(_) | Mode::Heartbeat(_) | Mode::Peer => UnitState::first(mode, &mut rev),
+    };
     Tree {
         root: run_id,
         rounds: state.rounds,
@@ -3031,7 +3053,11 @@ fn segment_tree(
 ///
 /// A failed op keeps what its tools and turns did to the labels, the tokens
 /// and the memory. Only the transcript stays as it was.
-fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) {
+///
+/// Returns the seed of the unit of the op, which a booking writes (issue
+/// #3004). An op that is `Off` gives no seed.
+fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> Option<UnitSeed> {
+    let seed = tree.mode.is_on().then(|| tree.unit.seed());
     // The counters of the op cross ops and continue-as-new (issue #2998).
     if let Some(total) = progress.rev_total(&tree) {
         state.reversibility.get_or_insert_default().merge(&total);
@@ -3058,6 +3084,7 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) {
     state.tokens_used = state
         .tokens_used
         .saturating_add(u64::from(progress.usage.total()));
+    seed
 }
 
 /// Keep the transcript and the notes of a segment of `task` that ended.
@@ -3417,7 +3444,8 @@ mod tests {
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
         let op = |state: &mut AgentState, mode: RevRun, units: u64, delegated: u64| {
-            let mut tree = segment_tree(state, &id, &profile, "r".into(), Vec::new(), mode);
+            let op = (Mode::Attended(None), mode);
+            let mut tree = segment_tree(state, &id, &profile, "r".into(), Vec::new(), op);
             let own_unit = RevCounters {
                 units: u64::from(mode.is_on()),
                 ..RevCounters::default()
@@ -3462,6 +3490,54 @@ mod tests {
         let mut fresh = AgentState::default();
         op(&mut fresh, shadow, 0, 0);
         assert_eq!(fresh.reversibility, Some(Box::default()));
+    }
+
+    /// Issue #3004. A follow-up op continues the unit of its seed and
+    /// counts no unit. A missing seed starts `Committed`. Each other op
+    /// opens a fresh unit. An op that is `Off` reads no seed.
+    #[test]
+    fn a_followup_op_continues_the_unit_of_its_seed() {
+        use crate::reversibility::{Phase, SeedPhase};
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: 1,
+        };
+        let id = AgentId::new("support", "acct-1").unwrap();
+        let profile = AgentProfile::new("support");
+        let beat = AgentHeartbeat::every(std::time::Duration::from_secs(60));
+        let tree = |mode: Mode<'_>, run: RevRun| {
+            let mut state = AgentState::default();
+            segment_tree(
+                &mut state,
+                &id,
+                &profile,
+                "r".into(),
+                Vec::new(),
+                (mode, run),
+            )
+        };
+        let seed = UnitSeed {
+            seq: 4,
+            phase: SeedPhase::Committed,
+        };
+        let continued = tree(Mode::Followup(Some(seed)), shadow);
+        assert_eq!(
+            (continued.unit.seq, continued.unit.phase),
+            (4, Phase::Committed)
+        );
+        assert_eq!(continued.rev.units, 0, "a follow-up opens no unit");
+        let dropped = tree(Mode::Followup(None), shadow);
+        assert_eq!(
+            (dropped.unit.seq, dropped.unit.phase),
+            (1, Phase::Committed)
+        );
+        let off = tree(Mode::Followup(Some(seed)), RevRun::OFF);
+        assert_eq!((off.unit.seq, off.unit.phase), (1, Phase::Open));
+        for fresh in [Mode::Attended(None), Mode::Heartbeat(&beat), Mode::Peer] {
+            let opened = tree(fresh, shadow);
+            assert_eq!((opened.unit.seq, opened.unit.phase), (1, Phase::Open));
+            assert_eq!(opened.rev.units, 1, "{fresh:?}");
+        }
     }
 
     #[test]

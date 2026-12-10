@@ -20,7 +20,7 @@
 //! never reads it.
 
 use super::kernel::{self, Gate};
-use super::{CallClass, Phase, RevCounters, RevMode, RevRun, Role};
+use super::{CallClass, Phase, RevCounters, RevMode, RevRun, Role, SeedPhase, UnitSeed};
 use crate::policy::ToolDecision;
 
 /// The state of the current unit of a run tree.
@@ -62,6 +62,43 @@ impl UnitState {
             shared_steps: 0,
             violations: 0,
             shadow: !matches!(run.mode, RevMode::Enforce),
+        }
+    }
+
+    /// The unit that a follow-up op continues: the unit of its seed
+    /// (issue #3004).
+    ///
+    /// The op opens no unit, so it counts none. The seed phase reads by
+    /// the vocab of the op, so a value that the op cannot read starts
+    /// `Breached`. A missing seed starts `Committed` ([`kernel::resumed`]).
+    /// The steps and the violations of the earlier op stay with it. With
+    /// the mode `Off` the op reads no seed.
+    pub const fn resume(run: RevRun, seed: Option<&UnitSeed>) -> Self {
+        let shadow = !matches!(run.mode, RevMode::Enforce);
+        let (seq, phase) = match seed {
+            _ if !run.is_on() => (1, Some(Phase::Open)),
+            Some(seed) => (seed.seq, Some(seed.phase.to_phase(run.vocab))),
+            None => (1, None),
+        };
+        // A seed with no sequence number is malformed. Its unit is unit 1.
+        let seq = if seq == 0 { 1 } else { seq };
+        Self {
+            seq,
+            phase: kernel::resumed(phase),
+            shared_steps: 0,
+            violations: 0,
+            shadow,
+        }
+    }
+
+    /// The seed that a booking writes (issue #3004).
+    ///
+    /// An op end freezes the registry, so the seed phase comes from
+    /// [`kernel::frozen`]. A writer never writes `SeedPhase::Unknown`.
+    pub fn seed(&self) -> UnitSeed {
+        UnitSeed {
+            seq: self.seq,
+            phase: SeedPhase::from(kernel::frozen(self.phase, self.shared_steps)),
         }
     }
 
@@ -181,7 +218,8 @@ mod tests {
     use crate::reversibility::kernel::Gate;
     use crate::reversibility::landing::{Reached, fold_v1};
     use crate::reversibility::{
-        Basis, CallClass, Phase, RevCounters, RevMode, RevRun, Reversibility, Role,
+        Basis, CallClass, Phase, RevCounters, RevMode, RevRun, Reversibility, Role, SeedPhase,
+        UnitSeed,
     };
     use crate::tool::ToolEffect;
     use crate::types::ToolOutcome;
@@ -490,6 +528,74 @@ mod tests {
         // A person edits an asked Local call. That approval is no boundary.
         assert!(!unit.dispatch(gate, true, &mut rev));
         assert_eq!((unit.seq, unit.phase), (1, Phase::Committed));
+    }
+
+    fn seed(seq: u32, phase: SeedPhase) -> UnitSeed {
+        UnitSeed { seq, phase }
+    }
+
+    /// Issue #3004. A booking writes the unit with its phase frozen. An op
+    /// end freezes the registry, so a shared step makes the seed at least
+    /// `Committed`. `Breached` stays.
+    #[test]
+    fn a_booking_freezes_the_phase_of_its_seed() {
+        let mut rev = RevCounters::default();
+        let mut unit = UnitState::first(SHADOW, &mut rev);
+        assert_eq!(unit.seed(), seed(1, SeedPhase::Open));
+        step(&mut unit, &compensable(), &mut rev);
+        assert_eq!(unit.phase, Phase::Open, "a C step keeps the unit open");
+        assert_eq!(unit.seed(), seed(1, SeedPhase::Committed));
+        step(&mut unit, &email(), &mut rev);
+        step(&mut unit, &email(), &mut rev);
+        assert_eq!(unit.seed(), seed(2, SeedPhase::Committed));
+        unit.settle(Some(Role::P), true, &mut rev);
+        assert_eq!(unit.seed(), seed(2, SeedPhase::Breached));
+    }
+
+    /// Issue #3004 and R15, R16. A follow-up op continues the unit of its
+    /// seed and counts no new unit. A missing seed starts `Committed`. A
+    /// seed phase that the op cannot read starts `Breached`.
+    #[test]
+    fn a_followup_continues_the_unit_of_its_seed() {
+        let mut rev = RevCounters::default();
+        let unit = UnitState::resume(SHADOW, Some(&seed(3, SeedPhase::Committed)));
+        assert_eq!(
+            (
+                unit.seq,
+                unit.phase,
+                unit.shared_steps,
+                unit.violations,
+                unit.shadow
+            ),
+            (3, Phase::Committed, 0, 0, true)
+        );
+        assert!(rev.is_empty(), "a follow-up opens no unit");
+        let missing = UnitState::resume(SHADOW, None);
+        assert_eq!((missing.seq, missing.phase), (1, Phase::Committed));
+        let unknown = UnitState::resume(SHADOW, Some(&seed(2, SeedPhase::Unknown)));
+        assert_eq!((unknown.seq, unknown.phase), (2, Phase::Breached));
+        let malformed = UnitState::resume(SHADOW, Some(&seed(0, SeedPhase::Open)));
+        assert_eq!((malformed.seq, malformed.phase), (1, Phase::Open));
+        assert!(rev.is_empty());
+        let enforce = UnitState::resume(ENFORCE, None);
+        assert!(!enforce.shadow);
+
+        // With the mode `Off` the op reads no seed.
+        let off = UnitState::resume(RevRun::OFF, Some(&seed(4, SeedPhase::Breached)));
+        assert_eq!(off, UnitState::first(RevRun::OFF, &mut rev));
+        assert!(rev.is_empty());
+    }
+
+    /// Criterion 8.2. A follow-up after a pivot gets no fresh pivot budget:
+    /// its first email asks.
+    #[test]
+    fn a_followup_after_a_pivot_asks_for_its_first_pivot() {
+        let mut rev = RevCounters::default();
+        let mut booker = UnitState::first(SHADOW, &mut rev);
+        step(&mut booker, &email(), &mut rev);
+        let mut followup = UnitState::resume(SHADOW, Some(&booker.seed()));
+        assert!(step(&mut followup, &email(), &mut rev));
+        assert_eq!((followup.seq, rev.units, rev.pivot_asks), (2, 2, 1));
     }
 
     /// The added load of the pivot rule counts only when the table and the

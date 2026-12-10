@@ -366,6 +366,27 @@ As built (#3003):
 - A fan-out plan still reads the recorded decision. Under `Enforce` #3006
   passes a fan-out bound of 1, so each delegation reaches `park`.
 
+As built (#3004):
+
+- `segment_tree` reads who started the op. A message, a peer message and
+  a tick open a fresh unit with `UnitState::first`. A follow-up continues
+  its seed with `UnitState::resume` and counts no unit.
+- A `FollowupDue` op takes `AgentState.followup_unit` before it opens.
+  An op that is `Off` reads no seed. The seed phase reads by the vocab of
+  the op, so a value that the op cannot read starts `Breached`.
+- The kernel function `frozen` gives the seed phase at an op end, and
+  `resumed` gives the start phase. A missing seed is `Committed`. Verus
+  proves V8 with `theorem_a_followup_after_a_pivot_starts_committed`.
+- `run_segment_as` takes the seed from the tree before the fold, and
+  writes it only at a booking. A booking of an op that is `Off` clears an
+  older seed, which only makes a later follow-up stricter.
+- A resumed unit starts with no shared steps and no violations. So the
+  boundary text of a parked follow-up counts only the steps of its own
+  op.
+- A steer joins the running segment, so it opens no unit. An interrupt
+  ends the op before a booking, so no follow-up continues its unit. The
+  interrupted call lands `Unknown` at #3002, which is P for a shared call.
+
 **Clearing a demotion (#2996).** A new answer kind clears one demotion. It
 is not a `Control` op and not a profile key.
 

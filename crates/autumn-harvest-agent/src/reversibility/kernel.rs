@@ -32,6 +32,9 @@
 //! 4. [`settle`] moves the phase on the outcome, then on the violation.
 //!    [`record`] and [`open_unit`] move a [`Ledger`] that carries the
 //!    cumulative violation count across units.
+//! 5. [`frozen`] gives the phase of a follow-up seed at an op end, and
+//!    [`resumed`] gives the phase that the follow-up op starts with
+//!    (issue #3004).
 //!
 //! The gate reads the bound role, but the phase moves on the outcome role.
 //! That role can sit below the bound, so the bound roles of a unit need not
@@ -691,13 +694,41 @@ pub const fn open_unit(ledger: Ledger, phase: Phase) -> Ledger {
     }
 }
 
+/// The phase that a follow-up seed records at an op end (V8, issue #3004).
+///
+/// An op end freezes the registry of the unit. So a shared step of the op
+/// can no longer be undone, and the seed is at least `Committed` after one.
+/// `Breached` stays `Breached`. With no shared step the phase stays.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn frozen(phase: Phase, shared_steps: u32) -> Phase {
+    match phase {
+        Phase::Open if shared_steps > 0 => Phase::Committed,
+        Phase::Open | Phase::Committed | Phase::Breached => phase,
+    }
+}
+
+/// The phase that a follow-up op starts with (V8, issue #3004).
+///
+/// `seed` is the phase of the seed, as the op reads it. A missing or
+/// dropped seed gives `Committed`, because an old worker can drop the seed
+/// after a pivot. A seed that the op cannot read is `Breached` already.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn resumed(seed: Option<Phase>) -> Phase {
+    match seed {
+        Some(phase) => phase,
+        None => Phase::Committed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Cell, Gate, Gated, Landed, Ledger, advance, boundary, cell_gate, clamp, emit, exceeds,
-        final_gate, gated, gated_class, inside, join, leq, open_unit, opened, outcome_role,
-        phase_rank, pivot_gate, record, role, role_of, role_rank, scope_rank, settle, stricter,
-        strike, table, trusted_retriable, verified, violate, violated,
+        final_gate, frozen, gated, gated_class, inside, join, leq, open_unit, opened, outcome_role,
+        phase_rank, pivot_gate, record, resumed, role, role_of, role_rank, scope_rank, settle,
+        stricter, strike, table, trusted_retriable, verified, violate, violated,
     };
     use crate::reversibility::{Basis, CallClass, Phase, Reversibility, Role};
     use crate::tool::ToolEffect;
@@ -1448,6 +1479,28 @@ mod tests {
                 assert!(!boundary(phase, role, false), "{phase:?} {role:?}");
             }
         }
+    }
+
+    /// V8 (issue #3004). A missing or dropped seed gives `Committed`. An op
+    /// end with a shared step gives at least `Committed`, and no op end
+    /// lowers the phase.
+    #[test]
+    fn a_seed_is_committed_after_a_shared_step_and_when_it_is_missing() {
+        assert_eq!(resumed(None), Phase::Committed);
+        for phase in PHASES {
+            assert_eq!(resumed(Some(phase)), phase, "{phase:?}");
+            assert_eq!(frozen(phase, 0), phase, "{phase:?}");
+            for steps in [1, 2, u32::MAX] {
+                let seed = frozen(phase, steps);
+                assert!(
+                    phase_rank(seed) >= phase_rank(Phase::Committed),
+                    "{phase:?}"
+                );
+                assert!(phase_rank(seed) >= phase_rank(phase), "{phase:?}");
+            }
+        }
+        assert_eq!(frozen(Phase::Open, 1), Phase::Committed);
+        assert_eq!(frozen(Phase::Breached, 3), Phase::Breached);
     }
 
     #[test]

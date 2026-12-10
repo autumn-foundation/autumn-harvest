@@ -2605,3 +2605,235 @@ mod units {
         );
     }
 }
+
+/// The units of the ops of a durable agent (issue #3004), `Shadow` half.
+///
+/// A message, a peer message and a tick each open a fresh unit. A steer
+/// joins the running op, so it opens none. An interrupt ends the op and
+/// its unit, so no follow-up continues it. The app email is P.
+#[cfg(feature = "sqlite")]
+mod op_units {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentHeartbeat, AgentId, AgentOp, AgentProfile, AgentState,
+        Control, ErrorKind, FnTool, Followups, RevMode, Tool, ToolEffect, Urgency, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::{Value, json};
+
+    use crate::common::{Reply, ScriptedModel, answer, calls, runtime};
+
+    /// An app email tool. It declares `Irreversible` at `External`.
+    fn email() -> Arc<dyn Tool> {
+        FnTool::new(
+            "email",
+            "Send an email.",
+            json!({"type": "object"}),
+            |_| async { Ok(json!("sent")) },
+        )
+        .effect(ToolEffect::External)
+        .reversibility(Reversibility::Irreversible)
+        .shared()
+    }
+
+    /// A waiver of the email cell for the ops of `source`.
+    fn waiver(source: WaiverSource) -> Waiver {
+        serde_json::from_value(json!({
+            "kind": "native",
+            "tool": "email",
+            "scope": "external",
+            "class": "irreversible",
+            "sources": [source],
+            "expires_at": null,
+        }))
+        .unwrap()
+    }
+
+    /// A `Shadow` harness with the email tool, `replies` and `profile`.
+    fn harness(replies: Vec<Reply>, mut profile: AgentProfile) -> AgentHarness {
+        profile.reversibility = Some(RevMode::Shadow);
+        AgentHarness::new(ScriptedModel::new(replies))
+            .tool(email())
+            .agent(profile)
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap()
+    }
+
+    fn send_email(id: &str) -> Reply {
+        calls(&[(id, "email", json!({}))], 1)
+    }
+
+    /// A model error that the activity retries after a backoff. The op
+    /// waits on it, so a test can send a message while the op runs.
+    fn rate_limited() -> Reply {
+        Err(AgentError::new(ErrorKind::RateLimited, "slow down"))
+    }
+
+    /// The state of `agent`. The query is boxed, so the future is `Send`.
+    fn state(
+        rt: &SqliteRuntime,
+        agent: &AgentId,
+    ) -> impl Future<Output = AgentState> + Send + 'static {
+        let query = Box::pin(sqlite::state(rt, agent));
+        async move { query.await.unwrap().expect("the agent runs") }
+    }
+
+    /// The counters of `state` on the wire.
+    fn counters(state: &AgentState) -> Value {
+        serde_json::to_value(&state.reversibility).unwrap()
+    }
+
+    /// Drive the agent at the drive clock `at`, through each checkpoint.
+    async fn drive_at(rt: &mut SqliteRuntime, agent: &AgentId, at: Timestamp) {
+        let mut exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        while let RunState::ContinuedAsNew(next) =
+            rt.run_until_blocked_as_of(exec, at).await.unwrap()
+        {
+            exec = next;
+        }
+    }
+
+    /// The counters of two calls at `(External, Irreversible)`.
+    fn two_emails() -> Value {
+        json!({"declared": {"external_irreversible": 2}})
+    }
+
+    /// Run two heartbeat ticks that each send one email. Returns the state
+    /// after the second tick.
+    async fn two_ticks(waivers: Vec<Waiver>) -> AgentState {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            send_email("t1"),
+            answer("HEARTBEAT_OK", 1),
+            send_email("t2"),
+            answer("HEARTBEAT_OK", 1),
+        ];
+        let beat = AgentHeartbeat::every(Duration::from_secs(60)).allow_actions();
+        let mut profile = AgentProfile::new("watch").heartbeat(beat);
+        profile.waivers = waivers;
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, profile));
+        let agent = AgentId::new("watch", "w-1").unwrap();
+        let start = Timestamp::now();
+        sqlite::send(&mut rt, &agent, &AgentOp::Control(Control::Resume), None).unwrap();
+        drive_at(&mut rt, &agent, start).await;
+        drive_at(&mut rt, &agent, start + SignedDuration::from_secs(90)).await;
+        drive_at(&mut rt, &agent, start + SignedDuration::from_secs(300)).await;
+        let state = state(&rt, &agent).await;
+        assert_eq!(state.ticks, 2);
+        state
+    }
+
+    /// The `Shadow` analog of record row 11. Each tick opens a fresh unit,
+    /// so each email is the first pivot of its unit and the pivot rule
+    /// never asks. With a `[heartbeat]` waiver the table allows each email.
+    /// Without it each email counts one would-be Ask of the table. #3030
+    /// owns the half where each tick parks with a notice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_ticks_each_send_one_email_in_their_own_unit() {
+        let waived = two_ticks(vec![waiver(WaiverSource::Heartbeat)]).await;
+        assert_eq!(
+            counters(&waived),
+            json!({"calls": two_emails(), "units": 2})
+        );
+        let unwaived = two_ticks(Vec::new()).await;
+        assert_eq!(
+            counters(&unwaived),
+            json!({
+                "calls": two_emails(),
+                "would_ask": {"external_irreversible": 2},
+                "units": 2,
+            })
+        );
+    }
+
+    /// A profile of messages that may book a follow-up, with a waiver of
+    /// the email cell for a run.
+    fn clerk() -> AgentProfile {
+        let mut profile = AgentProfile::new("clerk")
+            .followups(Followups::new(Duration::from_secs(3_600)).allow_actions());
+        profile.waivers = vec![waiver(WaiverSource::Run)];
+        profile
+    }
+
+    /// Drive the agent with its clock `secs` ahead, so a retry backoff
+    /// ends.
+    async fn drive_later(rt: &mut SqliteRuntime, agent: &AgentId, secs: i64) {
+        let at = Timestamp::now() + SignedDuration::from_secs(secs);
+        drive_at(rt, agent, at).await;
+    }
+
+    /// An interrupt ends the op and its unit. Op A sends an email and
+    /// books a follow-up, then waits on a model retry. The interrupt stops
+    /// it, so no follow-up continues its unit. The interrupt message runs
+    /// as op B in a fresh unit, so its email asks nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupt_ends_the_op_and_its_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let book = json!({"prompt": "check again", "delay_minutes": 1});
+        let replies = vec![
+            calls(
+                &[
+                    ("e1", "email", json!({})),
+                    ("f1", "schedule_followup", book),
+                ],
+                1,
+            ),
+            rate_limited(),
+            send_email("e2"),
+            answer("done", 1),
+        ];
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, clerk()));
+        let agent = AgentId::new("clerk", "c-1").unwrap();
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send it"), None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+
+        let stop = AgentOp::urgent("send another instead", "m-2", Urgency::Interrupt);
+        sqlite::send(&mut rt, &agent, &stop, Some("m-2")).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+
+        let state = state(&rt, &agent).await;
+        assert_eq!(state.last_answer.as_deref(), Some("done"));
+        assert_eq!(state.segments, 2);
+        assert_eq!(
+            state.followup_due_ms, None,
+            "the interrupted op booked none"
+        );
+        assert_eq!(state.followup_unit, None);
+        let counted = counters(&state);
+        assert_eq!(counted["units"], json!(2), "{counted}");
+        assert_eq!(counted["pivot_asks"], Value::Null, "{counted}");
+    }
+
+    /// A steer joins the running op, so it opens no unit. Its second email
+    /// is a second pivot of the unit of the op, and counts a would-be Ask.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_steer_joins_the_unit_of_the_running_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            send_email("e1"),
+            rate_limited(),
+            send_email("e2"),
+            answer("sent both", 1),
+        ];
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, clerk()));
+        let agent = AgentId::new("clerk", "c-2").unwrap();
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send it"), None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+
+        let steer = AgentOp::urgent("also send the invoice", "s-1", Urgency::Steer);
+        sqlite::send(&mut rt, &agent, &steer, Some("s-1")).unwrap();
+        drive_later(&mut rt, &agent, 60).await;
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+
+        let state = state(&rt, &agent).await;
+        assert_eq!(state.last_answer.as_deref(), Some("sent both"));
+        assert_eq!(state.segments, 1, "the steer ran no op of its own");
+        let counted = counters(&state);
+        assert_eq!(counted["pivot_asks"], json!(1), "{counted}");
+        assert_eq!(counted["units"], json!(2), "one op unit and one boundary");
+    }
+}
