@@ -78,7 +78,7 @@ use crate::message::{
 use crate::policy::ToolDecision;
 use crate::reversibility::{
     CallClass, Case, NO_DECISION, RevCounters, RevMode, RevRun, RevTurn, read_mode, read_turn,
-    workflow_run,
+    rev_call, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -645,8 +645,14 @@ fn rev_turn(task: &AgentTask, mode: RevRun) -> Option<RevTurn> {
         vocab: mode.vocab,
         attended: task.attended,
         waivers: Box::default(),
-        speculative: task.draw.is_some() || task.probe.is_some(),
+        speculative: speculative(task),
     })
+}
+
+/// Whether the run of `task` is speculative: a draw or a probe. Issue #3008
+/// binds its rule.
+const fn speculative(task: &AgentTask) -> bool {
+    task.draw.is_some() || task.probe.is_some()
 }
 
 /// The agent loop.
@@ -1080,14 +1086,7 @@ pub(crate) async fn run_segment(
             return Ok(AgentStop::StepsExhausted);
         }
 
-        let slot = Slot {
-            step: progress.steps,
-            round: tree.rounds,
-            position: 0,
-            labels: None,
-            releases: None,
-            interruptible: false,
-        };
+        let slot = Slot::round(progress.steps, tree.rounds);
         progress.steps = progress.steps.saturating_add(1);
         tree.rounds = tree.rounds.saturating_add(1);
         let narration = progress.last_text.clone();
@@ -1770,9 +1769,27 @@ struct Slot<'a> {
     releases: Option<&'a Released>,
     /// An interrupt may cancel the call once it started (issue #2265).
     interruptible: bool,
+    /// The class that the turn recorded for the call. `None` when the turn
+    /// recorded no classes. The tool-call request carries it as the bound
+    /// (issue #3000).
+    class: Option<&'a CallClass>,
 }
 
 impl Slot<'_> {
+    /// The slot of a round at `step` of the segment and `round` of the
+    /// tree. `act` fills the facts of each call.
+    const fn round(step: u32, round: u32) -> Self {
+        Self {
+            step,
+            round,
+            position: 0,
+            labels: None,
+            releases: None,
+            interruptible: false,
+            class: None,
+        }
+    }
+
     /// Add the recorded labels of the call to the tree. The decision lets
     /// the call run, so its labels count.
     fn exercise(self, tree: &mut Tree) {
@@ -2100,11 +2117,25 @@ async fn act(
         labels: turn.labels.get(position),
         releases: turn.releases.get(position),
         interruptible: turn.interruptible.get(position).copied().unwrap_or(false),
+        class: recorded_class_at(turn, calls.len(), position),
         ..slot
     };
     let call = calls[position].clone();
     let outcome = decide(ctx, run, progress, tree, at, call, decision).await?;
     Ok((outcome, VecDeque::new()))
+}
+
+/// The class that `turn` recorded for the call at `position`.
+///
+/// A turn records one class for each call, or none. A list of another
+/// length is unclassified, as [`gate_turn`] reads it, so no call takes a
+/// bound from it.
+fn recorded_class_at(turn: &ModelTurn, calls: usize, position: usize) -> Option<&CallClass> {
+    if turn.classes.len() == calls {
+        turn.classes.get(position)
+    } else {
+        None
+    }
 }
 
 /// The union of the recorded labels of the calls in `span`, or `None` when
@@ -2550,7 +2581,7 @@ async fn run_tool(
         probe_effects: task.probe.map(crate::types::Probe::effects),
         principal: task.principal.clone(),
         authorization_waits: 0,
-        rev: None,
+        rev: rev_call(tree.mode, slot.class, speculative(task)),
         approval: None,
     };
     if wants_skill {

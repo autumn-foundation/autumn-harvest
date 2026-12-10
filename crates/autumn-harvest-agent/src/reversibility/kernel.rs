@@ -6,7 +6,8 @@
 //! violations. Section 7 of `docs/design/DESIGN-2972-0-types.md` states V1
 //! to V6. `formal/verus/src/agent_reversibility.rs` proves them for every
 //! input. Issue #2999 wires the gate into `decide_calls`, as its own
-//! `Strictest` layer, and adds the vocab clamp [`emit`].
+//! `Strictest` layer, and adds the vocab clamp [`emit`]. Issue #3000 adds
+//! [`exceeds`], the re-check of the live class in the tool-call activity.
 //!
 //! The kernel reads a call in three steps:
 //!
@@ -336,6 +337,25 @@ pub const fn emit(class: Reversibility, vocab: u32) -> Reversibility {
     }
 }
 
+/// True when the live class of a call exceeds the bound that the gate read
+/// (issue #3000).
+///
+/// The decision and the call can run on workers with different tools. So
+/// the tool-call activity reads the class again and compares the two:
+///
+/// - The live cell must be at or below the bound cell in the product order.
+///   Each cell holds its scope before the `ReadOnly` fold, and its class
+///   after the clamp.
+/// - A bound with R eligibility needs a live call with R eligibility. A
+///   call that lost it is P, a stronger role than its bound.
+///
+/// Under `Enforce` the activity refuses a call that exceeds its bound.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn exceeds(live: Cell, live_retriable: bool, bound: Cell, bound_retriable: bool) -> bool {
+    !leq(live, bound) || (bound_retriable && !live_retriable)
+}
+
 /// What the merged outcome of a call says about its effect.
 ///
 /// The unit kernel reads only these three cases. The outcome kinds of the
@@ -660,9 +680,9 @@ pub const fn open_unit(ledger: Ledger, phase: Phase) -> Ledger {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cell, Gate, Gated, Landed, Ledger, advance, cell_gate, clamp, emit, final_gate, gated,
-        gated_class, inside, join, leq, open_unit, opened, outcome_role, phase_rank, pivot_gate,
-        record, role, role_of, role_rank, scope_rank, settle, stricter, strike, table,
+        Cell, Gate, Gated, Landed, Ledger, advance, cell_gate, clamp, emit, exceeds, final_gate,
+        gated, gated_class, inside, join, leq, open_unit, opened, outcome_role, phase_rank,
+        pivot_gate, record, role, role_of, role_rank, scope_rank, settle, stricter, strike, table,
         trusted_retriable, verified, violate, violated,
     };
     use crate::reversibility::{Basis, CallClass, Phase, Reversibility, Role};
@@ -1720,6 +1740,56 @@ mod tests {
                             emit(a, vocab).rank() <= emit(b, vocab).rank(),
                             "{a:?} {b:?} in {vocab}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every cell of the product order, `Unknown` class included.
+    fn cells() -> Vec<Cell> {
+        ToolEffect::ALL
+            .into_iter()
+            .flat_map(|scope| CLASSES.map(|class| Cell { scope, class }))
+            .collect()
+    }
+
+    /// The re-check of issue #3000. A live cell above its bound, or a live
+    /// call that lost the R eligibility of its bound, exceeds it. So the
+    /// activity refuses it under `Enforce`. A call at or below its bound
+    /// passes.
+    #[test]
+    fn a_live_class_above_its_bound_exceeds_it() {
+        let cell = |scope, class| Cell { scope, class };
+        let email = cell(ToolEffect::External, Reversibility::Irreversible);
+        let read = cell(ToolEffect::ReadOnly, Reversibility::Clean);
+        assert!(exceeds(email, false, read, false));
+        assert!(!exceeds(read, false, email, false));
+        assert!(exceeds(
+            email,
+            false,
+            cell(ToolEffect::External, Reversibility::Clean),
+            false
+        ));
+        assert!(exceeds(
+            email,
+            false,
+            cell(ToolEffect::Write, Reversibility::Irreversible),
+            false
+        ));
+        // A bound of R needs a live R call. A live R call passes any bound.
+        assert!(exceeds(email, false, email, true));
+        assert!(!exceeds(email, true, email, false));
+        for live in cells() {
+            for bound in cells() {
+                for live_retriable in BOOLS {
+                    for bound_retriable in BOOLS {
+                        let out = exceeds(live, live_retriable, bound, bound_retriable);
+                        let want = !leq(live, bound) || (bound_retriable && !live_retriable);
+                        assert_eq!(out, want, "{live:?} {bound:?}");
+                        if live == bound && live_retriable == bound_retriable {
+                            assert!(!out, "a call at its bound passes: {live:?}");
+                        }
                     }
                 }
             }

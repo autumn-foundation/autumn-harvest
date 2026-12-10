@@ -146,7 +146,7 @@ pub fn table_decision(gate: Gate, class: &CallClass) -> ToolDecision {
 /// An `Unknown` mode reads as the strictest mode that this binary
 /// implements. Phase 1 allows `Shadow` only, so it reads as `Shadow`.
 /// Issue #3031 makes it `Enforce`.
-const fn acting(mode: RevMode) -> RevMode {
+pub(super) const fn acting(mode: RevMode) -> RevMode {
     match mode {
         RevMode::Unknown => RevMode::Shadow,
         RevMode::Off | RevMode::Shadow | RevMode::Enforce => mode,

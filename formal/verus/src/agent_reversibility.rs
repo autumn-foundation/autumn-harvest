@@ -29,9 +29,12 @@
 //!   boundary, and a strike never lowers a count. The demotion clause of
 //!   V6 moves to phase 1, which first stores a demotion.
 //! - V7. The vocab clamp `emit` gives a known class inside the vocab. It
-//!   is the least such class at or above a known true class, so an
+//!   is the least such class at or above a known true class. So an
 //!   activity never records `Unknown` and never lowers a class
 //!   (issue #2999, section 7 of `docs/design/DESIGN-2972-1-shadow.md`).
+//! - The re-check `exceeds` of the tool-call activity passes a call at its
+//!   bound. A call that passes stays at or below its bound cell. A wider
+//!   live class never clears a refusal (issue #3000).
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -821,6 +824,61 @@ pub proof fn theorem_emit_is_monotone(a: Reversibility, b: Reversibility, vocab:
         spec_class_rank(a) <= spec_class_rank(b),
     ensures
         spec_class_rank(spec_emit(a, vocab)) <= spec_class_rank(spec_emit(b, vocab)),
+{
+}
+
+/// The re-check of the tool-call activity (issue #3000). The live cell
+/// must be at or below the bound cell. A bound with R eligibility needs a
+/// live call with it.
+pub open spec fn spec_exceeds(
+    live: Cell,
+    live_retriable: bool,
+    bound: Cell,
+    bound_retriable: bool,
+) -> bool {
+    !spec_leq(live, bound) || (bound_retriable && !live_retriable)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs exceeds
+pub fn exceeds(live: Cell, live_retriable: bool, bound: Cell, bound_retriable: bool) -> (r: bool)
+    ensures
+        r == spec_exceeds(live, live_retriable, bound, bound_retriable),
+{
+    !leq(live, bound) || (bound_retriable && !live_retriable)
+}
+
+/// The re-check passes a call at its bound. A call that passes runs at or
+/// below its bound cell, and keeps the R eligibility of its bound.
+pub proof fn theorem_a_call_that_passes_the_recheck_stays_within_its_bound(
+    live: Cell,
+    live_retriable: bool,
+    bound: Cell,
+    bound_retriable: bool,
+)
+    ensures
+        !spec_exceeds(live, live_retriable, live, live_retriable),
+        !spec_exceeds(live, live_retriable, bound, bound_retriable) ==> spec_leq(live, bound),
+        !spec_exceeds(live, live_retriable, bound, bound_retriable) && bound_retriable
+            ==> live_retriable,
+{
+}
+
+/// A wider live cell, or a live call that lost its R eligibility, never
+/// clears a refusal of the re-check.
+pub proof fn theorem_the_recheck_is_monotone_in_the_live_class(
+    a: Cell,
+    a_retriable: bool,
+    b: Cell,
+    b_retriable: bool,
+    bound: Cell,
+    bound_retriable: bool,
+)
+    requires
+        spec_leq(a, b),
+        b_retriable ==> a_retriable,
+        spec_exceeds(a, a_retriable, bound, bound_retriable),
+    ensures
+        spec_exceeds(b, b_retriable, bound, bound_retriable),
 {
 }
 

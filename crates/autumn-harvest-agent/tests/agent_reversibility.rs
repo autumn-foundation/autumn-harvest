@@ -1597,7 +1597,8 @@ mod table_layer {
         use autumn_harvest::event::WorkflowEvent;
         use autumn_harvest::testing::{ReplayReport, ReplayStatus, WorkflowReplayer};
         use autumn_harvest_agent::{
-            AgentHarness, AgentTask, Approval, ContentPart, RevMode, agent_loop_info, sqlite,
+            AgentHarness, AgentTask, Approval, ContentPart, RevMode, agent_loop_info,
+            agent_tool_call_info, sqlite,
         };
         use autumn_harvest_sqlite::{RunState, SqliteRuntime};
         use serde_json::{Value, json};
@@ -1680,6 +1681,86 @@ mod table_layer {
             );
         }
 
+        /// Issue #3000. Each tool call of a `Shadow` run carries the bound
+        /// that its turn recorded, and its outcome records the live class.
+        /// The replay matches each recorded input.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn each_tool_call_carries_its_bound_and_records_its_live_class() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rt = runtime(&dir.path().join("agent.db"), shadow_harness());
+            let (exec, _, events) = run(&mut rt).await;
+            let name = agent_tool_call_info().name;
+            let mut ids = std::collections::HashMap::new();
+            let mut outputs = Vec::new();
+            for event in &events {
+                match event {
+                    WorkflowEvent::ActivityScheduled {
+                        activity_id,
+                        name: scheduled,
+                        input,
+                        ..
+                    } if *scheduled == name => {
+                        ids.insert(*activity_id, input.clone());
+                    }
+                    WorkflowEvent::ActivityCompleted {
+                        activity_id,
+                        output,
+                    } => {
+                        if let Some(input) = ids.get(activity_id) {
+                            outputs.push((input.clone(), output.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(outputs.len(), 4, "each of the four calls runs");
+            for (input, output) in &outputs {
+                let tool = input["call"]["name"].as_str().unwrap();
+                let scope = TOOLS_SCOPES
+                    .iter()
+                    .find(|(name, _)| *name == tool)
+                    .map(|(_, scope)| *scope)
+                    .unwrap();
+                assert_eq!(
+                    input["rev"],
+                    json!({
+                        "bound": "irreversible",
+                        "scope": scope,
+                        "retriable": false,
+                        "speculative": false,
+                        "mode": "shadow",
+                        "vocab": 1,
+                    }),
+                    "{tool}"
+                );
+                assert_eq!(
+                    output["class"],
+                    json!({
+                        "scope": scope,
+                        "class": "irreversible",
+                        "basis": {"kind": "declared"},
+                        "retriable": false,
+                        "confined": false,
+                        "declared": "clean",
+                    }),
+                    "{tool}"
+                );
+            }
+            let report = replay(exec, events).await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+
+        /// The wire name of the scope of each tool of the turn.
+        const TOOLS_SCOPES: [(&str, &str); 4] = [
+            ("lookup", "read_only"),
+            ("note", "internal"),
+            ("save", "write"),
+            ("email", "external"),
+        ];
+
         /// Hub M7. A recorded class that this binary does not know fails
         /// the workflow task. It never reads as a known class.
         #[tokio::test(flavor = "multi_thread")]
@@ -1706,5 +1787,204 @@ mod table_layer {
             assert!(text.contains("HandlerPanic"), "{text}");
             assert!(text.contains("does not know"), "{text}");
         }
+    }
+}
+
+/// The activity re-check of the live class of a call (issue #3000).
+///
+/// Hub section 1.3 holds the bound table. Under `Shadow` a call above its
+/// bound runs, and its outcome records the live class. Under `Enforce` the
+/// activity refuses it before `execute`. A request with no `rev` records
+/// the same bytes as before.
+mod tool_call_recheck {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use autumn_harvest_agent::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
+    use autumn_harvest_agent::reversibility::{Basis, CallClass, Reversibility};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, ErrorKind, FnTool, ToolCallRequest, ToolEffect, ToolOutcome,
+    };
+    use serde_json::{Value, json};
+
+    /// A model that a tool-call activity never calls.
+    #[derive(Debug)]
+    struct NoModel;
+
+    impl AgentModel for NoModel {
+        fn chat<'a>(
+            &'a self,
+            _request: &'a ChatRequest,
+        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+            let err = AgentError::new(ErrorKind::Config, "a tool call asks no model");
+            Box::pin(std::future::ready(Err(err)))
+        }
+    }
+
+    /// The tool of each case: an app email tool that declares
+    /// `Irreversible`. Its live class is `(External, Irreversible,
+    /// Declared)`. It declares no class that the clamp raises, so it logs
+    /// no lint finding beside the log test of the startup lint.
+    const EMAIL: &str = "email";
+
+    /// A harness with the email tool, and the count of its runs.
+    fn harness() -> (AgentHarness, Arc<AtomicUsize>) {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&runs);
+        let tool = FnTool::new(
+            EMAIL,
+            "Send an email.",
+            json!({"type": "object"}),
+            move |_| {
+                let counted = Arc::clone(&counted);
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    Ok(json!("sent"))
+                }
+            },
+        )
+        .effect(ToolEffect::External)
+        .reversibility(Reversibility::Irreversible)
+        .shared();
+        (AgentHarness::new(Arc::new(NoModel)).tool(tool), runs)
+    }
+
+    /// A tool-call request for `name`, with the reversibility input `rev`.
+    fn request(name: &str, rev: Option<Value>) -> ToolCallRequest {
+        let mut value = json!({
+            "run_id": "run-1",
+            "step": 0,
+            "call": {"id": "c1", "name": name, "arguments": {}},
+        });
+        if let Some(rev) = rev {
+            value["rev"] = rev;
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// The reversibility input of a call with `bound` at `scope`.
+    fn rev(mode: &str, scope: &str, bound: &str) -> Value {
+        json!({
+            "bound": bound,
+            "scope": scope,
+            "retriable": false,
+            "speculative": false,
+            "mode": mode,
+            "vocab": 1,
+        })
+    }
+
+    /// The live class of the email tool.
+    const fn live_class() -> CallClass {
+        CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        )
+    }
+
+    async fn call(rev: Option<Value>) -> (ToolOutcome, usize) {
+        let (harness, runs) = harness();
+        let outcome = harness.tool_call(request(EMAIL, rev)).await.unwrap();
+        (outcome, runs.load(Ordering::SeqCst))
+    }
+
+    /// The failing test of the ticket. Under `Shadow` a live class above
+    /// the bound runs, and the outcome records the live class.
+    #[tokio::test]
+    async fn a_shadow_call_above_its_bound_runs_and_records_the_live_class() {
+        let (outcome, runs) = call(Some(rev("shadow", "read_only", "clean"))).await;
+        assert_eq!(runs, 1, "the call runs");
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.class, Some(live_class()));
+        assert_eq!(outcome.residue, []);
+        assert_eq!(outcome.irreversible, []);
+        assert_eq!(outcome.kind, None, "phase 1 sets no kind");
+    }
+
+    /// A request mode that this binary does not know acts as `Shadow`.
+    #[tokio::test]
+    async fn an_unknown_request_mode_acts_as_shadow() {
+        let (outcome, runs) = call(Some(rev("future_mode", "read_only", "clean"))).await;
+        assert_eq!(runs, 1);
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.class, Some(live_class()));
+    }
+
+    /// Under `Enforce` the activity refuses a live class above the bound
+    /// before `execute`. The refusal records the live class, so the
+    /// workflow can count it as a violation (#2995).
+    #[tokio::test]
+    async fn an_enforce_call_above_its_bound_is_refused_before_it_runs() {
+        for (scope, bound) in [("read_only", "irreversible"), ("external", "clean")] {
+            let (outcome, runs) = call(Some(rev("enforce", scope, bound))).await;
+            assert_eq!(runs, 0, "{scope} {bound}: the tool never runs");
+            assert!(outcome.is_error, "{outcome:?}");
+            assert!(
+                outcome.content.contains("call the tool again"),
+                "{outcome:?}"
+            );
+            assert_eq!(outcome.class, Some(live_class()));
+        }
+    }
+
+    /// Under `Enforce` a live class at its bound runs.
+    #[tokio::test]
+    async fn an_enforce_call_at_its_bound_runs() {
+        let (outcome, runs) = call(Some(rev("enforce", "external", "irreversible"))).await;
+        assert_eq!(runs, 1);
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.class, Some(live_class()));
+    }
+
+    /// A bound that the activity cannot read. `Enforce` refuses before
+    /// `execute`. `Shadow` skips the re-check and runs as today. Both record
+    /// the live class.
+    #[tokio::test]
+    async fn an_unreadable_bound_refuses_under_enforce_and_runs_under_shadow() {
+        let (outcome, runs) = call(Some(rev("enforce", "external", "future_class"))).await;
+        assert_eq!(runs, 0);
+        assert!(outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.content.contains("call the tool again"),
+            "{outcome:?}"
+        );
+        assert_eq!(outcome.class, Some(live_class()));
+        let (outcome, runs) = call(Some(rev("shadow", "read_only", "future_class"))).await;
+        assert_eq!(runs, 1);
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.class, Some(live_class()));
+    }
+
+    /// A refusal after the tool resolves records the live class. An unknown
+    /// tool never resolves, so its outcome records none.
+    #[tokio::test]
+    async fn a_refusal_records_the_class_and_an_unknown_tool_records_none() {
+        let (harness, runs) = harness();
+        let mut read_only = request(EMAIL, Some(rev("shadow", "external", "irreversible")));
+        read_only.read_only = true;
+        let outcome = harness.tool_call(read_only).await.unwrap();
+        assert!(outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.class, Some(live_class()));
+        let unknown = request("missing", Some(rev("shadow", "external", "irreversible")));
+        let outcome = harness.tool_call(unknown).await.unwrap();
+        assert!(outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.class, None);
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// A request with no `rev` records the same bytes: the request and the
+    /// outcome hold no reversibility key.
+    #[tokio::test]
+    async fn a_request_with_no_rev_records_the_same_bytes() {
+        let request = request(EMAIL, None);
+        let value = serde_json::to_value(&request).unwrap();
+        assert!(value.get("rev").is_none(), "{value}");
+        let (outcome, runs) = call(None).await;
+        assert_eq!(runs, 1);
+        assert_eq!(
+            serde_json::to_value(&outcome).unwrap(),
+            json!({"content": "\"sent\"", "is_error": false})
+        );
     }
 }

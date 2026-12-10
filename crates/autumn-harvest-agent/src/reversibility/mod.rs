@@ -48,12 +48,18 @@
 //!   adds the policy table as its own `Strictest` layer (issue #2999). Under
 //!   `Shadow` no decision changes, and the workflow counts each would-be
 //!   Ask or Deny. The kernel clamp `emit` keeps each class inside the vocab.
+//! - Phase 1 sends [`RevCall`] on each tool call of an opted-in run (issue
+//!   #3000). The tool-call activity records the live class on the outcome.
+//!   Under `Enforce` it refuses a live class above the bound with
+//!   [`EXCEEDS_BOUND`]. Under `Shadow` the call runs, and the outcome shows
+//!   the excess.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
 //! [`Tool::builtin`]: crate::tool::Tool::builtin
 
 mod builtin;
+mod call;
 #[cfg(test)]
 mod carrier_tests;
 mod class;
@@ -71,6 +77,8 @@ mod workflow_run;
 pub use builtin::{
     Entry, HARNESS_VERIFIED, LOCAL_BY_NAME, TRUSTED_RETRIABLE, declared_class, local_by_name,
 };
+pub use call::{EXCEEDS_BOUND, UNREADABLE_BOUND};
+pub(crate) use call::{recheck, rev_call};
 pub use class::{Basis, CallClass, Residue, Reversibility};
 pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
 pub(crate) use lint::log_lint;

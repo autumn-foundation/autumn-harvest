@@ -35,7 +35,8 @@ use crate::policy::{
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
 use crate::reversibility::{
-    CeilingRefused, Modifiers, RevMode, RevTurn, check_ceiling, recorded_class, with_table,
+    CallClass, CeilingRefused, Modifiers, RevMode, RevTurn, check_ceiling, recheck, recorded_class,
+    with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -1649,7 +1650,6 @@ impl AgentHarness {
         cancel: CancellationToken,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ToolOutcome, String> {
-        let call = request.call;
         let mut builtins = self.builtins_labelled(
             request.memory_scope.as_ref(),
             std::iter::empty(),
@@ -1658,20 +1658,45 @@ impl AgentHarness {
         if request.skill.is_some() {
             builtins.push(Arc::new(SkillTool));
         }
+        let name = &request.call.name;
         // A second check of the mandate. The decision and the call can run on
         // workers with different tool lists.
-        if !permits(&builtins, request.allowed_tools.as_ref(), &call.name) {
-            return Ok(self.error_outcome(&format!(
-                "the tool {:?} is not in this agent's mandate",
-                call.name
-            )));
+        if !permits(&builtins, request.allowed_tools.as_ref(), name) {
+            return Ok(
+                self.error_outcome(&format!("the tool {name:?} is not in this agent's mandate"))
+            );
         }
-        let Some(tool) = self
-            .visible(&builtins)
-            .find(|tool| tool.name() == call.name)
-        else {
-            return Ok(self.error_outcome(&format!("unknown tool {:?}", call.name)));
+        let Some(tool) = self.visible(&builtins).find(|tool| tool.name() == name) else {
+            return Ok(self.error_outcome(&format!("unknown tool {name:?}")));
         };
+        // An opted-in call records the live class on each outcome once the
+        // tool resolves, a refusal and an error included (issue #3000). It
+        // uses the clamps of the model-turn activity.
+        let live = request
+            .rev
+            .as_ref()
+            .map(|rev| recorded_class(Some(tool), rev.vocab));
+        let mut outcome = self
+            .resolved_call(tool, live.as_ref(), request, cancel, deadline)
+            .await?;
+        outcome.class = live;
+        Ok(outcome)
+    }
+
+    /// Run one call whose tool resolved to `tool`. `live` is the live class
+    /// of an opted-in call.
+    ///
+    /// The second checks of the decision run first. The reversibility
+    /// re-check runs last, before `execute` (issue #3000).
+    async fn resolved_call(
+        &self,
+        tool: &dyn Tool,
+        live: Option<&CallClass>,
+        request: ToolCallRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ToolOutcome, String> {
+        let call = request.call;
         // A live probe runs only its effects (issue #2378). The check is in
         // the activity, so no policy decision can change it.
         if let Some(effects) = &request.probe_effects
@@ -1700,6 +1725,17 @@ impl AgentHarness {
         {
             return Ok(self
                 .error_outcome("the tool labels changed after the decision; call the tool again"));
+        }
+        // The decision read the bound on another worker. Under `Enforce` a
+        // live class above it does not run. Under `Shadow` the call runs,
+        // and its outcome records the excess.
+        if let Some(refusal) = request
+            .rev
+            .as_ref()
+            .zip(live)
+            .and_then(|(rev, live)| recheck(rev, live))
+        {
+            return Ok(self.error_outcome(refusal));
         }
         // A built-in wins a name clash, so this is the skill tool.
         if let Some(lookup) = request.skill.filter(|_| tool.name() == LOAD_SKILL_TOOL) {

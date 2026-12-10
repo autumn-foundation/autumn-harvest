@@ -1009,8 +1009,9 @@ pub struct ToolCallRequest {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub authorization_waits: u32,
     /// The bound and the mode of an opted-in call (issue #2972). The
-    /// tool-call activity re-checks the live class against the bound.
-    /// `None` when the run did not opt in. Phase 1 first sets it.
+    /// tool-call activity re-checks the live class against the bound. The
+    /// workflow sets it when the mode of the run is not `Off` (issue #3000),
+    /// so a run with no opt-in keeps its request bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<RevCall>,
     /// The name of the approval signal that this call passed (issue #2972).
@@ -1056,15 +1057,18 @@ pub struct ToolOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<AuthorizationRequest>,
     /// The live class of the tool, clamped to the vocab of the call (issue
-    /// #2972). `None` when the run did not opt in. Phase 1 first sets it.
+    /// #2972). The tool-call activity sets it on each outcome of an opted-in
+    /// call once the tool resolves, a refusal and an error included (issue
+    /// #3000). `None` when the run did not opt in or the tool did not
+    /// resolve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<CallClass>,
     /// The residues that the call left behind. Each holds a fixed code.
-    /// Phase 1 first sets it.
+    /// Phase 3 first sets it, so it stays empty before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub residue: Vec<Residue>,
     /// The irreversible effects that the call reports. Each holds a fixed
-    /// code. Phase 1 first sets it.
+    /// code. Phase 3 first sets it, so it stays empty before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub irreversible: Vec<IrreversibleEffect>,
     /// Whether the call took effect (issue #2972). `None` for an outcome

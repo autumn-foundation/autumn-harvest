@@ -639,6 +639,25 @@ As built (#2999):
   reads the flag after #2994. A `sweep` passes unknown draw effects, which
   fail closed until #3008.
 
+As built (#3000):
+
+- The workflow sets `ToolCallRequest.rev` only when the mode is not
+  `Off`. The bound is the recorded `CallClass.class`, with its scope and
+  its `retriable`. A call of a turn with no classes sends the bound
+  `Unknown`, so `Shadow` skips the re-check and `Enforce` refuses.
+- The activity computes the live class with the clamps of the model turn
+  and `emit` (R13). It sets `ToolOutcome.class` once the tool resolves, a
+  refusal and an error included. `residue` and `irreversible` stay empty.
+- The kernel function `exceeds` is the re-check. A live cell above the
+  bound cell exceeds it. So does a live call without R eligibility under a
+  bound with it, because that call is P.
+- Under `Enforce` the activity refuses before `execute` with a text that
+  ends "call the tool again". The refusal records the live class. Under
+  `Shadow` the call runs, and the outcome records the excess. #3005 counts
+  it as a violation.
+- No recorded history holds an opted-in tool call without `rev`, because
+  phase 1 has not shipped. So the new field needs no patch of its own.
+
 Phase 1 also passes the audits of the
 [hub phased plan](DESIGN-2972.md#61-audits-every-phase-passes).
 
