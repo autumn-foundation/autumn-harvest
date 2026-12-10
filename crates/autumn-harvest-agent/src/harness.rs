@@ -830,8 +830,11 @@ impl AgentHarness {
     /// not hold the prefix. The workflow then sends the full form.
     async fn window(&self, request: &mut ModelTurnRequest) -> Result<Vec<ChatMessage>, String> {
         let added = std::mem::take(&mut request.messages);
+        // A chain digest of the prefix and the added messages equals the
+        // digest of the whole window, so one hash pass is enough.
+        // The digest reads the added messages before the window takes them.
         let (digest, window) = match &request.prefix {
-            None => (None, added.clone()),
+            None => (request.remember.then(|| chain(None, &added)), added),
             Some(prefix) => {
                 // The digest check makes a changed window a miss, so a
                 // shared store cannot put words into a turn.
@@ -850,18 +853,15 @@ impl AgentHarness {
                             )
                             .into_error_payload()
                         })?;
+                let digest = request
+                    .remember
+                    .then(|| chain(Some(&prefix.digest), &added));
                 let mut window = held;
-                window.extend(added.iter().cloned());
-                (Some(prefix.digest.as_str()), window)
+                window.extend(added);
+                (digest, window)
             }
         };
-        if request.remember {
-            // A chain digest of the prefix and the added messages equals the
-            // digest of the whole window, so one hash pass is enough.
-            let digest = digest.map_or_else(
-                || chain(None, &window),
-                |prefix| chain(Some(prefix), &added),
-            );
+        if let Some(digest) = digest {
             let owner = WindowOwner::new(&request.run_id, request.session_id.as_ref());
             if tokio::time::timeout(
                 self.hook_timeout,

@@ -359,6 +359,7 @@ Notes on the ideas:
   `ChatRequest` types.
 - The `full` form runs for a task recorded before the delta form, and for a
   retry after `TranscriptPrefixMissing`. That idea changes no public API.
+  The move idea is done. See [performance-agent-window-move.md](performance-agent-window-move.md).
 - A new cache key format gives every stored entry one miss.
 - [DESIGN-2262](design/DESIGN-2262.md#2-transcript-delta-2264) first planned
   links `{prev, added}`, not whole windows. The build stores whole windows so

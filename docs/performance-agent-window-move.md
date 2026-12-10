@@ -83,3 +83,55 @@ prefix. Moving `added` into the window removes one deep copy of every
 message and one free of every message, per turn. The clone and the drop
 account for 63.55% of the `full` body. The window and its digest stay
 byte-identical.
+
+## Change
+
+`window` now moves the added messages into the window. When the turn sets
+`remember`, it computes the chain digest from the added messages first. With
+a prefix, it then moves the added messages onto the held window, not clones
+of them. The digest, the window and the store key stay byte-identical. No
+event, wire field or public API changes.
+
+## After
+
+Same harness, same machine, same session.
+
+| Shape, T=200 | Before `Ir` | After `Ir` | Delta |
+|---|---:|---:|---:|
+| `full`, program total | 179,170,220 | 98,613,866 | -44.96% |
+| `full`, `model_turn` body | 114,151,933 | 31,726,531 | -72.21% |
+| `delta`, program total | 2,226,993,814 | 2,224,052,415 | -0.13% |
+| `delta`, `model_turn` body | 2,164,310,425 | 2,161,721,568 | -0.12% |
+
+The `full` body by T:
+
+| T | Before `Ir` | After `Ir` | Delta |
+|---:|---:|---:|---:|
+| 50 | 8,013,087 | 2,788,743 | -65.20% |
+| 100 | 30,155,757 | 8,947,551 | -70.33% |
+| 200 | 114,151,933 | 31,726,531 | -72.21% |
+
+After the change, the body calls no `Vec<ChatMessage>::clone` and no
+`Vec<ChatMessage>::drop`. The body falls by 82,425,402 `Ir`, which is more
+than the 72,546,750 `Ir` of the clone and the drop. The rest is allocator
+work: `malloc_consolidate` falls from 12,841,672 to 6,555,400 self `Ir`,
+because the heap holds one fewer copy of the window per turn. The drop of
+the `ChatRequest` also falls, from 35,032,607 to 26,059,825 `Ir`.
+
+`dhat`, T=200:
+
+| Shape | Measure | Before | After | Delta |
+|---|---|---:|---:|---:|
+| `full` | total bytes | 79,109,130 | 40,645,730 | -48.62% |
+| `full` | total blocks | 330,070 | 169,870 | -48.54% |
+| `full` | peak bytes | 1,171,737 | 793,554 | -32.28% |
+| `delta` | total bytes | 226,702,530 | 226,332,904 | -0.16% |
+| `delta` | total blocks | 457,865 | 456,268 | -0.35% |
+
+The `delta` shape gains little. Only its turn 0 has no prefix, and its later
+turns now move two messages, not clone them. Its cost stays in the prefix
+check of [performance-agent-model-turn.md](performance-agent-model-turn.md).
+
+The `full` shape runs for a task without `transcript_delta` and for each
+retry after `TranscriptPrefixMissing`. Turn 0 of every delta run also takes
+this path.

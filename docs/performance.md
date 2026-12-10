@@ -3150,8 +3150,8 @@ standalone note rather than part of the claim-path attribution table above:
   `cache` total by 7.70%, with the same allocations.
 * [`docs/performance-agent-window-move.md`](performance-agent-window-move.md)
   — `AgentHarness::window` for a turn with no prefix: it cloned the whole
-  window, then dropped the original. The clone and the drop are 63.55% of the
-  `full` model turn body at T=200.
+  window, then dropped the original. A move cuts the `full` model turn body by
+  72.21% and its allocations by 48.54% at T=200.
 * [`docs/performance-agent-loop-replay.md`](performance-agent-loop-replay.md)
   — the replay of a recorded `agent_loop` run, the workflow side of the
   agent loop (issue #1973). The replay is quadratic in the tool rounds. Each
