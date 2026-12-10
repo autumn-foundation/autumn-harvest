@@ -755,7 +755,7 @@ allows `Enforce` (the [hub mode section](DESIGN-2972.md#21-mode)).
 | same | Attended `(Write, Residue)` is Allow, unattended is Ask. Attended `(Write, Irreversible)` stays Ask. An operator Deny stays Deny when attended and waived. | 1 |
 | same | Email, Slack post, email in one attended run under `Enforce`: the second email parks with a boundary reason. Approval starts unit 2. | 1 |
 | same | An app tool declares `retriable()` on an `Irreversible` `External` call, and an operator waives its cell. After a pivot, its call still asks, because it counts as P. | 1 |
-| same | A memory write after a C step commits the unit. The workflow refuses a later suffix undo of the C step with `unit_committed`. | 1 |
+| same | A memory write after a C step commits the unit. The workflow refuses a later suffix undo of the C step with `unit_committed`. || 1, 3 |
 | same | A parent pivot, then a child's `External` write, gives an Ask. | 1 |
 | same | A violation by an `FnTool` that declares `Residue` and returns no token moves the unit to `Committed` and demotes the tool. A second moves it to `Breached`. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. Only the operator clear removes it. This case covers the demotion clause of V6 of the [phase 0 record](DESIGN-2972-0-types.md#7-verus-proof-targets). | 1, 3 |
 | same | A turn with no `classes`: `Enforce` denies with "call the tool again", `Shadow` records it as unclassified. | 1 |
@@ -779,7 +779,8 @@ allows `Enforce` (the [hub mode section](DESIGN-2972.md#21-mode)).
 | `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs` | On both backends the generic signal ingresses refuse `tool_demotion:clear` with `403 reserved_signal_namespace`. The `demotion` route needs the answer grant, stamps `cleared_by` and writes one audit row. A role that holds only the `approval` routes gets `403` (#2996). | 1 |
 | `crates/autumn-harvest-cli/tests/integration/agents_cli.rs` | `harvest agents demotion clear` builds the by-id request with the count that it read (#2996). | 1 |
 
-Phase 1 owns the rows marked `1, 3` and `1, 2`. The
+Phase 1 owns the rows marked `1, 3` and `1, 2`. A row marked `1, 3` needs
+phase 3 for its second half: the suffix undo or the token. The
 [phase 2 record](DESIGN-2972-2-unknown-outcome.md) holds the
 row for an opted-in run under a ceiling of `Off`.
 
@@ -881,6 +882,15 @@ As built (#3009):
 - `SqliteRuntime::set_metrics` lets a SQLite runtime send workflow metrics.
   The tests use it to check that the series sum to the reports.
 - `pending_gates` and `unknown` map to no metric until #3028.
+
+As built (#3010):
+
+- Section 29 of [the agent adapter guide](../agent-adapter.md#29-reversibility-of-agent-writes-issue-2972)
+  tells an operator how to opt in to `Shadow`, in the order that the drain
+  precondition needs. It describes each rule of this phase.
+- `unclassified_outcomes` now counts each ran outcome with no class, as
+  [section 5.3](#53-unit-state-the-fan-out-bound-and-the-follow-up-seed)
+  says. No earlier slice counted it.
 
 Phase 1 also passes the audits of the
 [hub phased plan](DESIGN-2972.md#61-audits-every-phase-passes).

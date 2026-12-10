@@ -2706,6 +2706,11 @@ impl<'a> UnitStep<'a> {
             if matches!(reached, Reached::Sent) && role == Some(Role::P) {
                 tree.rev.opaque_steps = tree.rev.opaque_steps.saturating_add(1);
             }
+            // A ran outcome with no class comes from an old worker that
+            // dropped `rev`, a mandate refusal or an unknown tool (#2995).
+            if matches!(reached, Reached::Ran(outcome) if outcome.class.is_none()) {
+                tree.rev.unclassified_outcomes = tree.rev.unclassified_outcomes.saturating_add(1);
+            }
             tree.unit.settle(role, violation, &mut tree.rev);
             if violation {
                 tree.violations = kernel::strike(tree.violations, true);
@@ -5516,6 +5521,55 @@ mod tests {
         assert!(step.is_none());
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!(tree.unit, before);
+    }
+
+    /// Record section 5.3 (#2995). A ran outcome with no class counts in
+    /// `unclassified_outcomes`: an old worker that dropped `rev`, a mandate
+    /// refusal or an unknown tool. It lands `Unknown`, so a P bound commits
+    /// the unit. A ran outcome with a class, a call that did not run and a
+    /// run with the mode `Off` count nothing.
+    #[test]
+    fn a_ran_outcome_with_no_class_counts_as_unclassified() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let email = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = Bound {
+            class: Some(email.clone()),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        tree.unit = UnitState::first(SHADOW, &mut tree.rev);
+        let dropped = ToolOutcome::ok("sent");
+        let mut classed = ToolOutcome::ok("sent");
+        classed.class = Some(email);
+
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Asked.reached(&dropped));
+        assert_eq!(tree.rev.unclassified_outcomes, 0);
+
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&dropped));
+        assert_eq!(tree.rev.unclassified_outcomes, 1);
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
+
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&classed));
+        assert_eq!(tree.rev.unclassified_outcomes, 1);
+
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&dropped));
+        assert_eq!(tree.rev.unclassified_outcomes, 1);
     }
 
     /// Issue #3003. Under `Enforce` the workflow parks a pivot-rule Ask
