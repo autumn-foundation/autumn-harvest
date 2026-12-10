@@ -84,11 +84,11 @@
 # model error, not a warning, because an unexplained rule is how a model rots.
 #
 # The version string is printed with every verdict ("no non-determinism found,
-# under model 2026.11.18, up to boundaries ..."), so a verdict can always be
+# under model 2026.12.10, up to boundaries ..."), so a verdict can always be
 # traced to the rules that produced it. Bump the date component when rows change,
 # or when the analysis gives another structure manifest for the same MIR.
 
-version = "2026.11.18"
+version = "2026.12.10"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # AMBIENT TYPES — statics of these types are taint roots
@@ -1641,6 +1641,10 @@ path = "metrics"
 receiver = "WorkflowContext"
 reason = "context/workflow/info.rs returns a `UserMetrics` handle. `UserMetrics::{counter,gauge,histogram}` (telemetry/user_metrics.rs) are \"Suppressed during workflow replay and when telemetry is disabled\" and push no command. AC4 (#532) names this surface explicitly."
 [[non_sink]]
+path = "agent_reversibility_metrics"
+receiver = "WorkflowContext"
+reason = "context/workflow/info.rs; issue #3009. Returns an `AgentReversibilityMetrics` handle (telemetry). It sends nothing while the cycle replays, with the durable check of `publish_durable_progress`, and sends nothing with telemetry off. It pushes no command."
+[[non_sink]]
 path = "new_for_handler"
 receiver = "WorkflowContext"
 reason = "context/workflow/new.rs; a constructor used by declarative `#[update]` dispatch, not workflow-body API."
@@ -2474,6 +2478,10 @@ reason = "autumn_harvest::task_duration (`crates/autumn-harvest/src/lib.rs`), a 
 [[std_free_fn]]
 path = "from_millisecond_clamped"
 reason = "autumn_harvest::time::from_millisecond_clamped (`crates/autumn-harvest/src/time/mod.rs`, ADR 0018), a `[[trusted]]` crate's free function. It turns an `i64` of milliseconds into a `jiff::Timestamp` and clamps a value past the jiff range. rustc trims it to one segment in the `autumn-harvest-agent` wake-time closure, so no receiver at the call site names its crate. Pure arithmetic: no clock, no ambient state."
+
+[[std_free_fn]]
+path = "panic_display"
+reason = "core::panicking::panic_display, what `panic!(\"{}\", message)` lowers to for a `&str` message. Verified in the `autumn-harvest-agent` dump: `panic_display::<&str>(..)` in `reversibility::mode::contained_panic` (hub M7), printed with no crate root and no receiver. A panic ends the workflow task and emits no command. The engine contains it and dispatches the task again, so it is not a determinism hazard."
 
 [[trusted]]
 name = "core"

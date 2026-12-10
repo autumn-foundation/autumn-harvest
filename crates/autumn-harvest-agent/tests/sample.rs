@@ -743,8 +743,8 @@ async fn a_brief_run_drops_the_transcript_of_the_selected_draw() {
 // ── reversibility ───────────────────────────────────────────────────────────
 
 /// Issue #3008, R20. A client opt-in reaches the draws only through the
-/// harness ceiling. With the default ceiling `Off`, an `enforce` opt-in or
-/// a mode of a newer release changes no draw: a draw that the policy lets
+/// harness ceiling. The default ceiling is `Off`. So an `enforce` opt-in or
+/// a mode of a newer release changes no draw. A draw that the policy lets
 /// write still runs its write tool.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_raw_opt_in_does_not_clamp_the_draws_below_the_ceiling() {

@@ -218,20 +218,13 @@ const fn unknown_mode() -> ! {
 /// (hub M7). The engine dispatches the task again, so a newer worker can
 /// run it.
 ///
-/// The panic goes through `Option::expect`, a std method that
-/// `harvest-verify` trusts. A `panic!` lowers to a bare `panic_fmt` call,
-/// which the analyzer reads as an external body. With `panic!`, each
-/// workflow that reaches this function would read as `unknown`, and the
-/// strict CI gate would fail.
+/// `harvest-verify` reads the `panic_display` call of this `panic!` through its
+/// `[[std_free_fn]]` row. A panic ends the task and sends no command, so it
+/// is not a replay hazard.
 #[cold]
 #[track_caller]
-#[expect(
-    clippy::unnecessary_literal_unwrap,
-    reason = "the expect on `None` is the panic, and it keeps the workflows provable"
-)]
 pub(super) const fn contained_panic(message: &str) -> ! {
-    let none: Option<std::convert::Infallible> = None;
-    match none.expect(message) {}
+    panic!("{}", message)
 }
 
 #[cfg(test)]
