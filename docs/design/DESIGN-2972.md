@@ -248,7 +248,7 @@ not depend on this design, so it gets its own fix. That fix has landed.
 |---|---|---|---|
 | K1 | `attempt() > 1` marks a re-run. | SQLite crash recovery keeps `attempt`. A redrive makes a new row at attempt 1. | `ActivityContext::earlier_starts()` (the unknown outcome section of the [phase 2 record][p2]). |
 | K2 | A `start_to_close` timeout re-runs the call. | It fails the run through `?`. Only a redrive re-runs it. | The in-activity budget fires first. A residual timeout still fails the run. |
-| K3 | Derive `kind` from `is_error` for an outcome with no kind. | Old histories have no kind. | Derive it only under a recorded `Enforce` mode. |
+| K3 | Derive `kind` from `is_error` for an outcome with no kind. | Old histories have no kind. | Derive it only under a recorded mode other than `Off`, by the rule of #2995. Under `Shadow` it moves counters only, and no kind is written. |
 | K4 | Split the save-side workspace error types in `call_tool`. | The activity knows whether the tool is confined. | The activity decides. `call_tool` does not change. |
 | K5 | A Stripe hold is `Clean`, fenced by an idempotency key. | A key dedupe cannot pre-empt a delayed first request. | A key dedupe is no fence. The hold is `Residue`. |
 | K6 | The harness derives a stable idempotency key. | `EditKey::for_call` and the swarm `call_key` join the ids with `:` (`memory.rs:497-505`, `swarm/tools.rs:113-116`). Joined ids can collide. | A length-prefixed, purpose-tagged key for each tool that opts in to phase 3 (the keys section of the [phase 3 record][p3]). The memory store and the swarm board keep the legacy key in v1. |
@@ -297,7 +297,7 @@ Each row names two positions that the planning weighed against each other.
 | O28 | Each generic signal ingress refuses a reserved name. Dedicated routes deliver it, under the answer grant. | **Chosen** ([section 1.6](#16-reserved-signal-namespaces)). The route layers already decide per route. The grant check then lives in one place. |
 | O29 | Each generic ingress admits a reserved name for a caller that holds the grant of an answer route. | Rejected. A role allows a route, not a signal name (`roles.rs:241-249`). Each of the generic handlers would repeat the grant check, and the Vantage form and MCP Tasks would each need their own copy. |
 | O30 | The engine refuses a reserved name in `signal::send_signal` and its variants. | Rejected. The shipped relay API sends approvals and authorization answers through them. It holds `postgres::decide` and `postgres::authorize` (`crates/autumn-harvest-agent/src/postgres.rs:313-346`), the SQLite `decide` and `authorize` (`crates/autumn-harvest-agent/src/sqlite.rs:581-607`), and the plugin's `sqlite::agent::decide` (`crates/autumn-harvest-plugin/src/sqlite/agent.rs:206-224`). A test also approves through `send_signal` (`crates/autumn-harvest/tests/integration/resident_hit_rate_db_tests.rs:305`). The engine cannot tell an app relay from a forgery. |
-| O31 | One answer route pair per answer kind: approval, authorization, reconcile and undo. | **Chosen** ([section 1.6](#16-reserved-signal-namespaces)). A role names whole route templates (`roles.rs:241-249`). With one route for all kinds, a connect relay could also send an approval `Edit`. |
+| O31 | One answer route pair per answer kind: approval, authorization, reconcile, undo and, from #2996, demotion. | **Chosen** ([section 1.6](#16-reserved-signal-namespaces)). A role names whole route templates (`roles.rs:241-249`). With one route for all kinds, a connect relay could also send an approval `Edit`. |
 | O32 | A new API token scope for answers. | Rejected for the fix. `TokenScope` is an ordered ladder, `Read` < `Mutate` < `Admin` (`api_token.rs:97`). An answer scope fits no rung. [Question 29](#7-open-questions) keeps a narrow token open. |
 | O33 | A relay that authenticates with an API token holds an `admin` token. | **Chosen** for the fix, with R37. A relay that needs a narrow grant authenticates through the role layer instead. |
 
@@ -549,6 +549,21 @@ pub enum IrreversibleEffect { Delivered { code: String }, #[serde(other)] Unknow
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Demotion { pub violations: u32 }   // every later field takes a default
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DemotionClear {                    // the tool_demotion:clear payload (#2996)
+    pub target: ClearTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub cleared_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub reason: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ClearTarget {
+    Native { tool: String, violations: u32 },
+    Mcp { server: String, tool: String, entry_digest: String, violations: u32 },
+    #[serde(other)] Unknown,
+}
 ```
 
 The fields on existing types take these attributes:
@@ -601,6 +616,12 @@ impl SeedPhase { pub fn to_phase(self, vocab: u32) -> Phase; }
   never lowers a class.
 - The model-turn activity clamps `ModelTurn.classes` with `RevTurn.vocab`.
   The tool-call activity clamps `ToolOutcome.class` with `RevCall.vocab`.
+- The tool-call activity sets `ToolOutcome.class` on each outcome of a
+  request that carries `rev` once it resolves the tool, a refusal and an
+  error included (#2995).
+- Until the `agent_reversibility_unknown` patch passes, the workflow never
+  reads `ToolOutcome.kind`. A run that started under phase 1 keeps the
+  phase 1 mapping, even when a phase 2 activity serves it.
 - Children and draws ask no value patch. They use vocab 1, which every
   phase 1 reader decodes.
 
@@ -637,8 +658,15 @@ reads one as bottom, because that blames the tool falsely.
   join would let two tools share a key. `reversibility::native_key` and
   `reversibility::mcp_key` build each key, and `Waiver::tool_key` uses
   them. The demotion writer and the waiver matcher use the same functions.
-- A native demotion clears only by an operator action. An older reader that
-  drops a later `Demotion` field keeps the demotion.
+- A demotion clears only by the operator clear of the
+  [phase 1 record][p1], one exact key at a time (#2996). A native tool has
+  no definition digest. An older reader that drops a later `Demotion` field
+  keeps the demotion.
+- `DemotionClear` is one strict type on the route and in the workflow. Its
+  `target` is required. `ClearTarget` names one exact key and the
+  `violations` count that the clear expects, with no wildcard. The route
+  refuses `Unknown` or an undecodable payload with `400 undecodable_answer`.
+  The workflow then clears nothing and sets `last_error`.
 - `violations` saturates. It is the V6 cumulative count.
 - The value name `unknown` is reserved in `Reversibility`, `RevMode` and
   `SeedPhase`.
@@ -729,6 +757,7 @@ pub struct RevCounters {
     pub would_deny: CellCounts,     // term 1 Deny, app term below Deny; gate cell
     pub pivot_asks: u64,            // term 4 Ask, terms 1 to 3 and app Allow
     pub speculative_refusals: u64,
+    pub receiver_refusals: u64,     // receiver rule refused; terms 1 and 3 did not
     pub violations: u64,            // observational; the gate never reads it
     pub unclassified_turns: u64,
     pub unclassified_outcomes: u64,
@@ -736,6 +765,7 @@ pub struct RevCounters {
     pub units: u64,                 // units opened, the first included
     pub shadow_starts: u64,
     pub enforce_starts: u64,
+    pub demotions_cleared: u64,     // filled by #3005
     pub pending_gates: u64,         // filled by #3028
     pub unknown: UnknownCounts,     // filled by #3028
 }
@@ -759,12 +789,15 @@ pub struct UnknownCounts { pub timeout: u64, pub tool_error: u64, pub rerun: u64
   Each field is skipped when it is zero, so `Some(RevCounters::default())`
   encodes as `{}`. The counts mean the same in every mode.
 - **Added load.** A gated call adds to at most one of `would_deny`,
-  `speculative_refusals`, `would_ask`, `pivot_asks` and `pending_gates`.
+  `speculative_refusals`, `receiver_refusals`, `would_ask`, `pivot_asks`
+  and `pending_gates`.
   It counts only when the reversibility terms 1, 3 and 4 of
   [section 1.4](#14-policy-table) are stricter than the app term 2. The
   strictest added term wins, and on a tie the table cell wins:
   - `would_deny`: term 1 is Deny, and term 2 is below Deny;
   - `speculative_refusals`: term 3 refused, and term 1 did not deny;
+  - `receiver_refusals`: the receiver rule refused, and term 1 and the
+    speculative rule did not (#2994);
   - `would_ask`: term 1 is Ask, and term 2 is Allow;
   - `pivot_asks`: term 4 is Ask, and terms 1 to 3 and term 2 are Allow;
   - `pending_gates`: the phase 2 pending gate gave Ask, under the
@@ -789,10 +822,12 @@ pub struct UnknownCounts { pub timeout: u64, pub tool_error: u64, pub rerun: u64
 - **Other counts.** `units` counts every unit opened, the first one
   included. A `FollowupDue` op opens none. `opaque_steps` counts `Shadow`
   fan-out siblings, durable-peer Asks and sweep draws.
-- `unclassified_outcomes` counts an opted-in outcome from a worker that
-  dropped `rev`. `shadow_starts` and `enforce_starts` count the run starts
-  and durable op starts by effective mode. Phase 1 fills only
-  `shadow_starts`.
+- `unclassified_outcomes` counts each ran outcome with no class, such as
+  an opted-in outcome from a worker that dropped `rev` (#2995).
+- `demotions_cleared` counts each operator clear that removed an entry
+  (#2996). It is observational, not added load.
+- `shadow_starts` and `enforce_starts` count the run starts and durable op
+  starts by effective mode. Phase 1 fills only `shadow_starts`.
 - **`AgentReport.reversibility`.** It is `Tree.rev` plus the fan-out child
   reports, which merge through `merge_child` into `Progress.delegated_rev`.
   A sibling also counts as one opaque step in the parent, which is a
@@ -821,7 +856,7 @@ forces that prefix and refuses `harvest.` (`user_metrics.rs:16`, `:109`).
 | `harvest.agent.reversibility.calls` | `mode`, `scope`, `class`, `basis` | `class` is the declared class. |
 | `harvest.agent.reversibility.would_ask` | `mode`, `scope`, `class` | `class` is the bound class of the gate cell. |
 | `harvest.agent.reversibility.would_deny` | `mode`, `scope`, `class` | `class` is the bound class of the gate cell. |
-| `harvest.agent.reversibility.events` | `mode`, `kind` | `kind` is `start`, `unit_opened`, `pivot_ask`, `speculative_refusal`, `violation`, `unclassified_turn`, `unclassified_outcome` or `opaque_step`. #3028 adds `pending_gate`. |
+| `harvest.agent.reversibility.events` | `mode`, `kind` | `kind` is `start`, `unit_opened`, `pivot_ask`, `speculative_refusal`, `violation`, `unclassified_turn`, `unclassified_outcome`, `opaque_step`, `receiver_refusal` or `demotion_cleared`. #3028 adds `pending_gate`. |
 | `harvest.agent.reversibility.unknown_outcomes` | `mode`, `reason` | The name is reserved now. #3028 emits it. |
 
 - `scope`, `class`, `kind` and `reason` reuse the label constants of
@@ -884,7 +919,8 @@ The final rule is the maximum of four terms:
 1. the cell after modifiers;
 2. the app policy with the effect, read-only and flow layers, combined by
    `Strictest` (`policy.rs:198-231`, `harness.rs:1349-1364`);
-3. the speculative rule (the speculative runs of the [phase 1 record][p1]);
+3. the run rules: the speculative rule and the receiver rule (the
+   [phase 1 record][p1]);
 4. the pivot rule ([section 1.5](#15-units-and-the-pivot-rule)) and the
    pending gate (the pending gate of the [phase 2 record][p2]).
 
@@ -951,11 +987,14 @@ Unit state in `Tree`, the fan-out bound and the follow-up seed are in the
   - `NoEffect` and `AwaitingAuthorization` change nothing;
   - `Effect` takes the role of the execution class. C needs a token or a
     `HarnessVerified` basis;
-  - `Unknown`, an interrupted shared call, or an outcome with no kind is P.
-    A `HarnessVerified` C keeps its role, because the harness captured its
-    undo before dispatch. [Section 1.1](#11-two-axes-and-the-call-class)
-    limits `HarnessVerified` to confined tools and fixed built-ins, so a
-    remote part never keeps C this way.
+  - `Unknown`, an interrupted shared call, or an error with no kind is P.
+    So is an outcome with no kind and no class. A `HarnessVerified` C keeps
+    its role, because the harness captured its undo before dispatch.
+    [Section 1.1](#11-two-axes-and-the-call-class) limits `HarnessVerified`
+    to confined tools and fixed built-ins, so a remote part never keeps C
+    this way. Until `OutcomeKind` exists, the [phase 1 record][p1] derives
+    the landing from the path of the call, from `is_error` and from
+    `class` (#2995).
 - A **violation** is one of these:
   - an actual role above the bound role;
   - a class above the bound;
@@ -964,8 +1003,10 @@ Unit state in `Tree`, the fan-out bound and the follow-up seed are in the
   - a call that ran without a needed approval.
 - A violation increments `violations` and the cumulative count in `Tree`.
   It also adds one to the observational `Tree.rev.violations`, which no
-  gate reads (#2982). It adds the tool to `Tree.demoted`. It moves `Open` to `Committed`, or
-  `Committed` to `Breached`. It adds no `AgentStop` variant.
+  gate reads (#2982). It adds the tool to `Tree.demoted`. Only an operator
+  clear removes it (the [phase 1 record][p1], section 5.3). It moves
+  `Open` to `Committed`, or `Committed` to `Breached`. It adds no
+  `AgentStop` variant.
 
 **Phase machine.**
 
@@ -1011,7 +1052,8 @@ other powers of the `mutate` scope:
 - It can still send a `harvest.entity.op` control op to a durable agent on
   the generic route.
 - These stay operator powers, as today. The [phase 2 record][p2] requires
-  that no control op clears a pending entry.
+  that no control op clears a pending entry. No control op clears a
+  demotion either (#2996).
 
 **The namespaces.**
 
@@ -1023,9 +1065,11 @@ other powers of the `mutate` scope:
 | `tool_undo:` | the undo request | undo | the [phase 3 record][p3] |
 | `undo_authorization:` | `AuthorizationAnswer` | authorization | the [phase 3 record][p3] |
 | `undo_request:` | the post-terminal undo request | none | the [phase 3 record][p3] |
+| `tool_demotion:` | `DemotionClear` | demotion | the [phase 1 record][p1] |
 
-- The fix reserves all six prefixes at once. A reservation before use costs
-  nothing, and no app can adopt the name in the meantime.
+- The fix reserves the first six prefixes at once. A reservation before use
+  costs nothing, and no app can adopt the name in the meantime. Phase 1
+  adds the seventh, `tool_demotion:` (#2996).
 - No answer route accepts `undo_request:`. Only the post-terminal route of
   the [phase 3 record][p3] sends it, through an engine call.
 - The match is case-sensitive and includes the colon. A name such as
@@ -1052,9 +1096,9 @@ generic start of it would forge an undo.
 - A second constant, `autumn_harvest_agent::RESERVED_WORKFLOW_TYPES`, holds
   the reserved types. The fix ships it with `agent_compensation` in it.
 - **Deviation, deliberate.** The first plan put `agent_compensation` in the
-  list in phase 3. The fix reserves it now, for the reason that reserves all
-  six prefixes at once. A reservation before use costs nothing, and no app
-  can adopt the name in the meantime. The reservation also makes each
+  list in phase 3. The fix reserves it now, for the reason that reserves the
+  first six prefixes at once. A reservation before use costs nothing, and
+  no app can adopt the name in the meantime. The reservation also makes each
   refusal of a start ingress testable before phase 3.
 - Each generic ingress that can start a run of a named type refuses a
   reserved type with `403` and the error code `reserved_workflow_type`.
@@ -1136,6 +1180,7 @@ role can name only the kind that it relays ([O31](#05-options-and-decisions)).
 | `authorization` | `tool_authorization:`, `undo_authorization:` | `AuthorizationAnswer` | fix |
 | `reconcile` | `tool_reconcile:` | `ReconcileAnswer` | phase 2 |
 | `undo` | `tool_undo:` | the undo request | phase 3 |
+| `demotion` | `tool_demotion:` | `DemotionClear` | phase 1 (#2996) |
 
 - Each kind has two routes:
   `POST /workflows/{id}/agent-answers/{kind}/{signal_name}` and
@@ -1500,17 +1545,18 @@ replay.
   drain. An app sets the opt-in only after the same drain. This is the
   liveness precondition for every phase.
 - `rev` dropped by an old tool-call worker: the call runs with no re-check.
-  The outcome has no kind, and the workflow counts it as P. R11 in the
-  [phase 1 record][p1] covers this case.
+  The outcome has no class, so it lands `Unknown`: P for a shared call.
+  R11 in the [phase 1 record][p1] covers this case.
 - `precondition` and undo intents travel only to `agent_tool_effect`. An old
   worker releases the task by capability miss, so it never runs the write
   unguarded. R12 in the [phase 3 record][p3] covers this case.
 - `ModelTurnRequest.rev` dropped by an old model-turn worker: the turn has
   no `classes`. `Enforce` denies each non-workflow call. `Shadow` counts the
   turn as unclassified.
-- Under `Enforce`, an outcome with no kind maps to `Unknown`, not
-  reconcilable, when `is_error`, and to `Effect` otherwise. The outcome is
-  recorded, so the mapping is deterministic.
+- Under `Shadow` and `Enforce`, an outcome with no kind maps to `Unknown`,
+  not reconcilable, when `is_error`. Otherwise it maps to `Effect`, and to
+  `Unknown` when it holds no class. Phase 1 uses the same rule (#2995). The
+  outcome is recorded, so the mapping is deterministic.
 - A dropped `attended` or waiver list makes a run stricter. A dropped
   follow-up seed starts the follow-up `Committed`. R16 in the
   [phase 1 record][p1] covers the seed.
@@ -1547,7 +1593,7 @@ codec rotation, stay the only ones. No exception joins the list in
 | Agent overlays and refine policy | The keys `waivers`, `attended` and `reversibility` form `GATE_KEYS` beside `POLICY_KEYS`. `policy_key` refuses both lists. No overlay or policy row changes. |
 | Erasure | Tokens and inline before-images sit in erased payload fields. The compensation run holds refs and codes only. A remote before-image expires, and a fixed hook discards it. The export holds keyed digests whose key erasure destroys. |
 | Search attributes | `agent_unknown_outcome` and `agent_compensation_of`. |
-| Management API routes | The fix of [section 1.6](#16-reserved-signal-namespaces) adds a pair of answer routes per kind to `CLASSIFIED_ROUTES` and `ADMIN_SCOPE_ROUTES`, and one audit operation. Phases 2 and 3 add their kinds, and phase 3 adds the post-terminal route. Each generic signal ingress refuses a reserved name. Each generic start ingress refuses a reserved workflow type. |
+| Management API routes | The fix of [section 1.6](#16-reserved-signal-namespaces) adds a pair of answer routes per kind to `CLASSIFIED_ROUTES` and `ADMIN_SCOPE_ROUTES`, and one audit operation. Phase 1 adds the demotion kind. Phases 2 and 3 add their kinds, and phase 3 adds the post-terminal route. Each generic signal ingress refuses a reserved name. Each generic start ingress refuses a reserved workflow type. |
 | Recorded bytes | A run with no opt-in and no fault records the same bytes. |
 
 ---
@@ -1643,12 +1689,16 @@ their numbers and live in the phase records:
 - 1 to 7: the [phase 2 record][p2];
 - 9 to 15, 23 and 24: the [phase 3 record][p3];
 - 17, 18, 20 and 21: the [phase 1 record][p1]. #2981 closed 20, and
-  #2982 closed 21 in [section 1.3](#13-wire-shapes);
+  #2982 closed 21 in [section 1.3](#13-wire-shapes). #2994 narrowed 18;
 - 19 and 22: the [phase 0 record][p0]. #2980 closed 22;
 - 26: the [phase 5 record][p5];
 - 27: the [phase 4 record][p4].
 
 This record keeps questions 8, 16, 25, 28, 29 and 30.
+
+The phase 1 decisions #2994, #2995 and #2996 had no number. The
+[phase 1 record][p1] holds them in its sections 5.3 and 5.4. They leave
+question 30 open, so `swarm_renew` stays P.
 
 **8.** A catch-all in workflow code relies on the contained-panic path, which
 ends after `workflow_panic_max_attempts`. Does the engine need a call that

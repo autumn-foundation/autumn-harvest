@@ -88,13 +88,13 @@ allows `Enforce`.
 
 | # | Failure | Answer | Phase |
 |---|---|---|---|
-| R11 | An old activity worker drops `rev` under `Enforce`. | The outcome has no kind. The workflow counts the call as P. A second such call moves the unit to `Breached`. | 1 |
+| R11 | An old activity worker drops `rev` under `Enforce`. | The outcome has no class, so it lands `Unknown` ([section 5.3](#53-unit-state-the-fan-out-bound-and-the-follow-up-seed)). A shared call counts as P, a Local call stays Local, and a `HarnessVerified` C keeps C. A call with bound R breaks its bound and moves the unit to `Breached`. A call with bound P commits the unit, so the next shared step asks. | 1 |
 | R13 | A new enum value reaches an older replayer. | The activity emits only values inside the recorded vocab. A catch-all fails the workflow task. | 1 |
 | R14 | A run in flight at deploy starts tracking mid-run. | The workflow reads the mode only at run start or op start, behind a signal probe and a patch. | 1 |
 | R15 | The model books a follow-up to get a fresh pivot budget. | The follow-up inherits a seed that is `Committed` after any shared step. | 1 |
 | R16 | An old worker drops the follow-up seed. | A follow-up with no seed starts `Committed`. | 1 |
 | R17 | N parallel children each send an email. | Under `Enforce` the fan-out bound is 1. The children run inline on the shared `Tree`. | 1 |
-| R18 | A durable peer pivots, and no reply comes. | The caller counts P when the send succeeds (`workflow.rs:3406`). | 1 |
+| R18 | A durable peer pivots, and no reply comes. | The caller counts P when the send succeeds (`workflow.rs:3411-3422`). | 1 |
 | R19 | A tool declares `Residue` but returns no token. | A violation demotes the tool and raises the phase. `Breached` makes each later shared step Ask. | 1, 3 |
 | R20 | A draw with `draw_effects = {write}` runs N irreversible writes. | Under `Enforce` the activity denies them. Today `draw_task` keeps `Write` and `External` when the operator allows them (`sampling/draws.rs:279-295`). Under `Enforce`, `draw_task` will clamp `allowed_effects` to read-only, gated by the `agent_reversibility` patch and the recorded mode. | 1 |
 | R21 | An app `by_name` Allow lowers the table. | The table is its own `Strictest` layer. | 1 |
@@ -189,15 +189,20 @@ reports merge through `Progress.delegated_rev`. A durable agent carries
 them in `AgentState.demoted`, `AgentState.violations` and
 `AgentState.reversibility`. They cross units, ops
 and continue-as-new. So a tool that lied about its class stays demoted
-after an approval or at the next heartbeat. Only an operator action, or a
-new tool definition digest, clears a demotion.
+after an approval or at the next heartbeat. Only an operator clear removes
+a demotion (#2996). A native tool has no definition digest, so its key is
+its name. An imported tool's key holds its `entry_digest`. A server drift
+gives a new key with no manifest pin, so it gates at the top cell. An
+operator re-pin gives a new key, and the old entry stays inert until a
+clear names it.
 
 - Inline children share the `Tree`, so each child call is a step of the
   parent unit.
 - Under `Enforce`, `run_round` passes a fan-out bound of 1 to `round_plan`.
   Each delegation then runs inline, with no new `SerialReason`. Under
-  `Shadow` the parent counts each sibling as one opaque step: P, unless the
-  sibling mandate is read-only.
+  `Shadow` the parent counts each sibling as one opaque step: P. A
+  read-only sibling also runs app `ReadOnly` tools, which are not Local,
+  and its own mode is not `Enforce` (#2994).
 - At a booking, `run_segment_as` writes
   `AgentState.followup_unit = Some(UnitSeed { seq, phase: SeedPhase })`. An op end
   freezes the registry, so the seed is `Committed` after any shared step.
@@ -207,24 +212,239 @@ new tool definition digest, clears a demotion.
   `Breached`. A missing seed reads as `Committed`. The op reads the seed
   after the value patches (#2983).
 
+**The outcome role before `OutcomeKind` (#2995).** Phase 1 sets and reads
+no `ToolOutcome.kind`. The workflow derives the landing of a call from the
+path that the call took and from its outcome. It then folds the call as
+one step of the [V5 model](DESIGN-2972-0-types.md#7-verus-proof-targets).
+The fold needs the path, because a workflow refusal and a tool error look
+the same on the wire: `is_error` is true and `class` is `None`.
+
+| Path of the call | Landing |
+|---|---|
+| The workflow did not dispatch it: a policy Deny, a reject, an unreadable or timed-out approval, an interrupted approval wait, a round placeholder, a refused peer send | `Nothing` |
+| The call ended on an authorization ask: an outcome with `authorization`, a refused connect, an interrupted connect wait | `Nothing` |
+| An interrupt won the race against the started call | `Unknown` |
+| It ran, `is_error` is false, and `class` is set | `Effect` |
+| It ran, and `is_error` is true | `Unknown` |
+| It ran, and `class` is `None` (R11) | `Unknown` |
+
+- `bound` is the role that the gate read. `exec` is the role of
+  `outcome.class`, or `bound` when the class is `None`. `token` is false
+  until phase 3.
+- `verified` reads the basis of the latest class: `outcome.class` when set,
+  else the bound class. The class given to `violated` is that class,
+  clamped by the same `verified`. `undo` is `token || verified`.
+- `violated` takes the answer of `outcome_role` as the actual role. A
+  `Nothing` landing breaks its bound only when unapproved. So V5 and V6
+  hold with no new proof.
+- The fold lives in a crate-private module outside `kernel.rs`, so it owes
+  no Verus copy. It calls the proved kernel unchanged.
+- `Unknown` is P for a shared call. A Local bound stays Local. A
+  `HarnessVerified` C keeps C.
+- `Unknown` and not `Effect` at the role of a missing class: `Effect` means
+  that the harness read the execution class. P on `Effect` would also blame
+  a Local or verified C tool for a dropped field.
+- An error is `Unknown`. `is_error` holds for a refusal and for a failure
+  after the effect, such as a timeout or a failed workspace save. Phase 1
+  cannot tell them apart. `Nothing` would let a second pivot through. The
+  rule equals the drain rule of the
+  [hub](DESIGN-2972.md#23-drain-precondition-and-old-workers).
+- A tool asks for an authorization before it acts, so an ask changes
+  nothing. Phase 2 maps `AwaitingAuthorization` to the same `Nothing`.
+- A workflow-run tool takes its `WorkflowRun::class` as its bound and its
+  outcome class. A durable `delegate` folds once, at the send of
+  [section 5.4](#54-durable-peers). Its later reply folds as not run. A
+  fan-out sibling folds as an opaque step. An activity failure fails the
+  run, so nothing folds.
+- The tool-call activity sets `class` on each outcome after it resolves the
+  tool, a refusal and an error included. `unclassified_outcomes` counts
+  each ran outcome with no class. A mandate refusal and an unknown-tool
+  refusal come before the tool resolves, so they also count there. They
+  land `Unknown` either way, so no role changes. Phase 1 fills no
+  `UnknownCounts`.
+- Each violation still demotes the tool. Errors of a trusted R built-in can
+  therefore demote under `Shadow`. Phase 1 counts are an upper bound of the
+  phase 2 load.
+- In a phase 1 `Enforce` unit test, the activity refusal of a class above
+  the bound records the live class. So it counts as a violation. That is
+  stricter, never laxer. #3022 gives that refusal `NoEffect`.
+- The phase 1 binary never asks the `agent_reversibility_unknown` patch. A
+  run or op without its marker keeps this mapping to its end, and its mode
+  is `Shadow` or `Off`.
+- With the marker, #3022 reads the recorded kind. `NoEffect` and
+  `AwaitingAuthorization` give `Nothing`. `Effect` with a class gives
+  `Effect`, and `Effect` with no class gives `Unknown`. `Unknown` gives
+  `Unknown`. `Other` takes the M7 contained panic.
+- An outcome with no kind keeps this mapping in every mode. No recorded
+  outcome is mapped again. Unit state, the seed, `demoted` and `violations`
+  cross as stored values.
+
+```rust
+// crates/autumn-harvest-agent/src/reversibility/landing.rs, pub(crate), no serde
+pub(crate) enum Reached<'a> { NotRun, Asked, Interrupted, Ran(&'a ToolOutcome) }
+pub(crate) fn landed_v1(reached: &Reached<'_>) -> Landed;
+pub(crate) fn fold_v1(bound: Option<&CallClass>, reached: &Reached<'_>,
+                      unapproved: bool) -> (Option<Role>, bool);
+// #3022 adds Tree.kinds (the patch answer, never serialized) and a landed()
+// that matches outcome.kind when kinds is true and calls landed_v1 otherwise.
+```
+
+**Clearing a demotion (#2996).** A new answer kind clears one demotion. It
+is not a `Control` op and not a profile key.
+
+- `tool_demotion:` is a reserved prefix. `AnswerKind::Demotion` serves it
+  on the answer routes of
+  [hub section 1.6](DESIGN-2972.md#16-reserved-signal-namespaces), under the
+  answer grant. The workflow drains the one name `tool_demotion:clear`.
+- A `Control` op does not clear. Any `mutate` caller can send one on the
+  generic `harvest.entity.op` route. So can a model behind an app tool that
+  holds a `mutate` client. The phase 2 record rejects a control op for
+  `AgentState.unresolved` for the same reason.
+- A durable work op drains the name after the mode read of hub 2.1 and
+  before it builds `Tree`. So the gate of that op already sees the cleared
+  map. The drain claims recorded signals and adds no command, so it needs
+  no new patch.
+- It drains only when the effective mode is not `Off`. A clear sent under
+  `Off` waits, and continue-as-new carries it. An `agent_loop` run does not
+  drain, because its `Tree.demoted` lives only for the run.
+- A target names one exact key, built by `native_key` or `mcp_key`. There
+  is no wildcard and no clear-all target. A CLI `--all` sends one checked
+  clear for each entry that it read.
+- A clear removes its entry only when its `violations` equals the entry's
+  count. So a clear sent for an old demotion cannot erase a fresh
+  violation. The check exists from version 1, because a narrowing field
+  added later would fail open on older workers.
+- A clear never adds an entry. It keeps `AgentState.violations`, the unit
+  phase, `followup_unit`, `unresolved` and every counter except
+  `demotions_cleared`.
+- An unknown target, a missing key, a stale count or an undecodable payload
+  clears nothing. It sets `last_error` through the existing `fail` path, so
+  `describe` shows it.
+- No `Control` arm, overlay, refine decision, `PeerMessage` or model turn
+  changes `demoted`. `GATE_KEYS` already refuses `waivers`, `attended` and
+  `reversibility` in overlays and refine. A model cannot send a reserved
+  name.
+- A delete starts a new incarnation (`entity.rs:609-620`). That is a
+  `mutate` power under the scope of hub 1.6, not a clear.
+- The route stamps `cleared_by` from the audit actor and overwrites any
+  client value. It writes the `workflow.agent_answer` audit row. The signal
+  event keeps the payload.
+- `RevCounters.demotions_cleared` counts each clear, and the events metric
+  takes the `kind` value `demotion_cleared`. `durable_replay_suppresses`
+  gates the emit.
+- A clear applies at the next work op. An idle agent waits on
+  `harvest.entity.op` only, so `describe` shows the entry until then.
+- A native tool gets no definition digest. A digest of the declaration
+  cannot see the code that lied, and an edit of the description alone
+  would clear the demotion. A digest added to the key later would orphan
+  every stored entry. Native drift detection, if wanted, becomes a new
+  `Demotion` field, which an older reader drops while it keeps the entry.
+- #3005 decides whether a waiver on a demoted key lowers its cell. This
+  record recommends that it matches nothing. Otherwise a standing top-cell
+  waiver cancels the demotion without a clear.
+
+```rust
+pub const TOOL_DEMOTION_PREFIX: &str = "tool_demotion:";
+pub const SIGNAL_DEMOTION_CLEAR: &str = "tool_demotion:clear";
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DemotionClear {
+    pub target: ClearTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub cleared_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub reason: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ClearTarget {
+    Native { tool: String, violations: u32 },
+    Mcp { server: String, tool: String, entry_digest: String, violations: u32 },
+    #[serde(other)] Unknown,
+}
+impl ClearTarget { pub fn tool_key(&self) -> Option<String>; } // native_key / mcp_key
+pub fn apply_clear(demoted: &mut BTreeMap<String, Demotion>, t: &ClearTarget) -> bool;
+```
+
+The route refuses `Unknown` or an undecodable payload with
+`400 undecodable_answer`. In the workflow, either one clears nothing and
+sets `last_error`. One strict type serves both sides.
+
 ### 5.4 Durable peers
 
-- An Ask is one opaque step. Its role is P unless the outbound mandate is
-  read-only. The receiver enforces `read_only` (`agent/mod.rs:2550-2552`,
-  `harness.rs:1639-1641`).
-- Today the receiver refuses only `effect() >= Write` under `read_only`, so
-  an `Internal` tool such as the memory tool still runs
-  (`policy.rs:106-108`). Phase 1 makes a receiver under a read-only mandate
-  also refuse each `Internal` tool that is not Local by the
-  [hub roles table](DESIGN-2972.md#15-units-and-the-pivot-rule).
-- The caller counts a read-only Ask as Local only under `Enforce`. The
-  drain precondition of `Enforce` then guarantees a receiver with that
-  refusal. Otherwise the Ask is P.
+The decision of #2994 sets the roles and the receiver rule below.
+
+- An Ask is one opaque step. Its role is P in every mode, also with a
+  read-only outbound mandate. The caller cannot see the mode of the
+  receiver, because the design adds no `Mandate` key. A read-only receiver
+  also runs app `ReadOnly` tools, and those tools are not Local.
+  [Question 18](#11-open-questions) owns any recorded fact that could
+  change this.
+- The receiver signal is the `read_only` flag of `task.mandate`
+  (`agent/mod.rs:2580-2585`, `2862-2866`). `accept` keeps an inbound
+  `read_only` (`mesh.rs:724`), and child tasks carry it. `task.read_only`
+  is not the signal, because heartbeats and follow-ups also set it
+  (`agent/mod.rs:1106`).
+- The signal also matches a profile whose own mandate is read-only, in any
+  segment. That run is already read-only, so the rule is stricter there,
+  never wider. It misses a peer that is read-only only through its
+  profile. V9 does not depend on that case, because every Ask is P.
+- Today a read-only run refuses only `effect() >= Write`
+  (`harness.rs:1634-1638`, `policy.rs:107-117`). A peer segment is
+  unattended, so it gets no memory tool (`types.rs:624-626`). An app
+  `Internal` tool still runs.
+- The receiver rule follows the recorded mode of the receiver op. Under
+  `Enforce`, `decide()` denies each call whose recorded scope is
+  `Internal` and whose role is not Local by the
+  [hub roles table](DESIGN-2972.md#15-units-and-the-pivot-rule). The text
+  is "this run may only read data".
+- `decide()` checks before it acts on the recorded decision. So no waiver,
+  no `attended` and no app Allow lowers the Deny, and a `RequireApproval`
+  decision does not park the call and then run it.
+- The scope is the recorded `CallClass.scope` before the `ReadOnly` fold,
+  which would refuse every app read. A call with no recorded class has role
+  P, so `Enforce` refuses it. Under `Shadow` such a call counts in
+  `unclassified_turns`.
+- Under `Shadow` the rule counts `receiver_refusals` and changes nothing.
+  It counts only when term 1 and the speculative rule did not refuse.
+  Under `Off`, or with no opt-in, it computes nothing, so the run records
+  the same bytes. Hub section 5 therefore needs no change.
+- It applies to workflow-run tools too. Under its own `Enforce`, a
+  read-only receiver cannot forward a durable Ask, because that Ask is P.
+  Inline delegation still works.
+- The rule is not a rule of every run, and not of a ceiling above `Off`.
+  The first breaks the byte-identical criterion. The ceiling is worker
+  configuration, not a recorded fact.
+- The tool-call activity gets no new field. A call that `decide()` denies
+  is never dispatched. The scope re-check and the bound re-check catch a
+  tool that changed between the decision and the call.
+- A confined call records a `Clean` bound. An unconfined twin of the same
+  name is `Declared`, so the clamp raises its live class to `Irreversible`.
+  The bound re-check compares that clamped class.
+- A unit test pins that each `HarnessVerified` built-in declares `Clean`.
+  A verified `Irreversible` Local call would keep its bound on a worker
+  that lost the basis, so such a built-in reopens this decision.
+- `Write` and `External` stay refused in every read-only run, as today.
 - `decide()` computes the role from `delegate_args` before dispatch. After
   an `Edit` it computes the role again.
-- The P counts when the send succeeds (`workflow.rs:3406`), not when a
-  reply arrives.
+- The P counts when the send succeeds (`workflow.rs:3411-3422`), not when
+  a reply arrives.
 - The design adds no `PeerEnvelope`, `PeerReply` or `Mandate` field.
+
+The predicate is a pure kernel function with a Verus copy. `scope` is the
+recorded scope before the `ReadOnly` fold, and `role` is `role_of(class)`.
+
+```rust
+pub const fn receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> bool {
+    read_only_mandate && matches!(scope, ToolEffect::Internal) && !matches!(role, Role::Local)
+}
+// decide(), before the match on the recorded decision:
+// refused = receiver_refuses(task.mandate.as_ref().is_some_and(|m| m.read_only),
+//                            class.scope, role_of(Some(class)))
+```
+
+The durable `delegate` row of #2991 changes with this decision. Its row in
+`WorkflowRun::class` is `Irreversible` and not Local in every case, and
+`HARNESS_VERIFIED` drops its entry, from 8 entries to 7. `Case.read_only_mandate` stays for
+question 18. The phase 1 changelog fragment states the change.
 
 ### 5.5 Speculative runs
 
@@ -285,7 +505,7 @@ regeneration and indexes every target.
 |---|---|---|
 | V7 | An emitted class is inside the vocab and at least the true class. | 1 |
 | V8 | A missing or dropped seed gives `Committed`. An op end with `shared_steps > 0` gives at least `Committed`. | 1 |
-| V9 | A durable-peer Ask with a mandate that is not read-only moves `Open` to `Committed`. A read-only Ask is Local only under `Enforce`. An `Internal` call that is not confined and not `HarnessVerified` is never Local. | 1 |
+| V9 | A durable-peer Ask moves `Open` to `Committed` in every mode, also with a read-only mandate. An `Internal` call that is not confined and not `HarnessVerified` is never Local. `receiver_refuses` holds exactly when the mandate is read-only, the recorded scope is `Internal` and the role is not Local (#2994). | 1 |
 | V10 | A speculative run dispatches only trusted `ReadOnly` calls or discarded `HarnessVerified` `Clean` calls. The activity refuses an app workspace tool that declares `Clean`. | 1 |
 
 ## 8. Acceptance criteria
@@ -315,7 +535,7 @@ allows `Enforce` (the [hub mode section](DESIGN-2972.md#21-mode)).
 | same | An app tool declares `retriable()` on an `Irreversible` `External` call, and an operator waives its cell. After a pivot, its call still asks, because it counts as P. | 1 |
 | same | A memory write after a C step commits the unit. The workflow refuses a later suffix undo of the C step with `unit_committed`. | 1 |
 | same | A parent pivot, then a child's `External` write, gives an Ask. | 1 |
-| same | A violation by an `FnTool` that declares `Residue` and returns no token moves the unit to `Committed` and demotes the tool. A second moves it to `Breached`. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. This case covers the demotion clause of V6 of the [phase 0 record](DESIGN-2972-0-types.md#7-verus-proof-targets). | 1, 3 |
+| same | A violation by an `FnTool` that declares `Residue` and returns no token moves the unit to `Committed` and demotes the tool. A second moves it to `Breached`. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. Only the operator clear removes it. This case covers the demotion clause of V6 of the [phase 0 record](DESIGN-2972-0-types.md#7-verus-proof-targets). | 1, 3 |
 | same | A turn with no `classes`: `Enforce` denies with "call the tool again", `Shadow` records it as unclassified. | 1 |
 | same | A run with no opt-in replays byte-identically. An in-flight run that crosses the deploy stays `Off`. A run's vocab stays fixed. | 1 |
 | same | A history from before the patch, with an approved call and a durable fan-out, replays under `for_replay_strict`. | 1, 2 |
@@ -324,9 +544,18 @@ allows `Enforce` (the [hub mode section](DESIGN-2972.md#21-mode)).
 | same | An expired waiver does not lower a cell. The clock is injected. | 1 |
 | same | A call whose class is `Unknown` asks despite a top-cell waiver. | 1 |
 | `crates/autumn-harvest-agent/tests/fan_out.rs` | Under `Enforce` two delegations run serially with no `SerialReason`, and the second pivot asks. Under `Shadow` they run as child workflows and count two opaque P. | 1 |
-| `crates/autumn-harvest-agent/tests/durable_peers.rs` | An Ask to a peer that is not read-only commits the unit at the send, also when the reply times out. Under `Enforce`, a read-only Ask stays Local, and the receiver refuses the memory tool. A post-pivot Ask parks before the send. | 1 |
+| same | `receiver_refuses` refuses no Local call and no call without a read-only mandate. Every `HarnessVerified` built-in declares `Clean` (#2994). | 1 |
+| same | Phase 1 `Enforce` paths: the activity refusal of a class above the bound lands `Unknown` and counts as a violation. A Deny, a Reject and an authorization ask each leave the phase unchanged (#2995). | 1 |
+| same | A clear with a matching count removes the entry at the next op start. It keeps `violations`, the phase and `followup_unit`. It survives continue-as-new while the agent is idle (#2996). | 1 |
+| same | A stale count, a missing key, an `Unknown` target or an undecodable payload clears nothing and sets `last_error`. | 1 |
+| same | No `Control` variant changes `demoted`, checked by an exhaustive match, so a new variant fails to compile. A `PeerMessage`, an overlay activation with `ReloadProfile`, a refine auto-adopt and a follow-up leave `demoted` equal too. | 1 |
+| same | A run with no opt-in replays byte-identically. A clear sent under `Off` is not drained. | 1 |
+| same | `demotions_cleared` counts each clear, and the metric emit is replay-suppressed. | 1 |
+| `crates/autumn-harvest-agent/tests/durable_peers.rs` | An Ask to a durable peer, read-only or not, commits the unit at the send, also when the reply times out. A post-pivot Ask parks before the send. A receiver with a read-only mandate under `Enforce` denies an app `Internal` tool and runs a confined sandbox. Under `Shadow` it runs the tool and counts one `receiver_refusals`. With no opt-in its history is unchanged. | 1, 2 |
 | `crates/autumn-harvest-agent/tests/durable_agent.rs` | Op A sends and books a follow-up; op B runs; the follow-up starts `Committed`. With `max_ops_per_run = 1` the seed crosses continue-as-new. A state without the seed starts the follow-up `Committed`. | 1 |
 | `crates/autumn-harvest-agent/tests/draws.rs` | Under `Enforce` the activity denies a `draw_effects = {write}` draw with an irreversible tool. A default draw still reads. A probe with a microVM sandbox discards its files. The activity denies a probe with an app `Internal` tool. A probe and a draw refuse an app tool with `uses_workspace()` that declares `Clean`. | 1 |
+| `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs` | On both backends the generic signal ingresses refuse `tool_demotion:clear` with `403 reserved_signal_namespace`. The `demotion` route needs the answer grant, stamps `cleared_by` and writes one audit row. A role that holds only the `approval` routes gets `403` (#2996). | 1 |
+| `crates/autumn-harvest-cli/tests/integration/agents_cli.rs` | `harvest agents demotion clear` builds the by-id request with the count that it read (#2996). | 1 |
 
 Phase 1 owns the rows marked `1, 3` and `1, 2`. The
 [phase 2 record](DESIGN-2972-2-unknown-outcome.md) holds the
@@ -341,7 +570,14 @@ row for an opted-in run under a ceiling of `Off`.
 - Ships: waivers, `attended`, the fan-out bound and the speculative rule.
 - Ships: the counters of the [hub wire shapes](DESIGN-2972.md#13-wire-shapes)
   in `Tree.rev`, `AgentReport.reversibility` and `AgentState.reversibility`,
-  and a guide section in `docs/agent-adapter.md`.
+  and a guide section in `docs/agent-adapter.md`. They include
+  `receiver_refusals` (#2994) and `demotions_cleared` (#2996).
+- Ships: the receiver rule of [section 5.4](#54-durable-peers) and the
+  landing fold of [section 5.3](#53-unit-state-the-fan-out-bound-and-the-follow-up-seed).
+- Ships: the `demotion` answer kind, its route pair on both backends and
+  the `demotion_cleared` value of the events `kind` (#2996).
+- Ships: the CLI command
+  `harvest agents demotion clear <agent_id> (--tool <name> | --mcp <server> <tool> <digest>) [--all] [--reason]`.
 - The counters count calls per (scope, declared class, basis), with the
   attended subset. A later phase can then recompute the table load under
   its own rules.
@@ -361,11 +597,19 @@ Phase 1 also passes the audits of the
 The hub keeps the numbers of the open questions. This record owns these
 four. Questions 20 and 21 are closed.
 
+Three phase 1 decisions had no number. #2994 decided the receiver rule
+and the durable-peer roles in [section 5.4](#54-durable-peers). #2995
+decided the outcome role before `OutcomeKind`, and #2996 decided the
+demotion clear, both in
+[section 5.3](#53-unit-state-the-fan-out-bound-and-the-follow-up-seed).
+
 **17.** Fan-out under `Enforce` gives up parallelism. A sealed child unit
 could restore it.
 
 **18.** A unit carried in a new `Mandate` key would let a read-write peer
-count as C.
+count as C. A key that asks the receiver for the receiver rule would let a
+read-only peer count as Local. `Shadow` `receiver_refusals` counts at
+read-only receivers measure the need (#2994).
 
 **20.** Closed by #2981. The [hub wire shapes](DESIGN-2972.md#13-wire-shapes)
 hold each field, its type, its serde rule, its catch-all and the reason:
