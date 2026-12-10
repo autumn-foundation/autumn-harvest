@@ -1959,7 +1959,10 @@ async fn run_round(
         bounds: &bounds,
     };
     let mut budget = round_budget(run, progress, tree, turn, &calls);
-    let plan = round_plan(&calls, decisions, run.agent, task.parallel_children);
+    // Under `Enforce` each delegation runs inline, so the pivot rule sees
+    // each child call (issue #3006). The recorded mode gates it.
+    let parallel = kernel::fan_out_bound(tree.mode.mode, task.parallel_children);
+    let plan = round_plan(&calls, decisions, run.agent, parallel);
     let mut results = Vec::with_capacity(calls.len());
     let mut full = false;
     let mut looped = false;
@@ -2182,8 +2185,11 @@ async fn act(
             }
             .exercise(tree);
         }
+        // Each sibling is an opaque step of the parent unit (issue #3006).
+        // With the mode `Off` no call has a bound, so none counts.
+        let opaque = bounds.get(span.clone()).unwrap_or_default();
         let mut outcomes: VecDeque<ToolOutcome> =
-            fan_out(ctx, run, agent, progress, tree, &calls[span])
+            fan_out(ctx, run, agent, progress, tree, &calls[span], opaque)
                 .await?
                 .into();
         let first = outcomes
@@ -3532,6 +3538,11 @@ struct Sibling<'a> {
 /// A failed child fails the batch. The reports of the other children still
 /// join the parent first. The batch returns the first error in input order.
 ///
+/// `bounds` holds the bound of each call, or nothing when the mode is
+/// `Off`. With a bound, each sibling that starts counts as one opaque P
+/// step of the parent unit (issue #3006). Under `Enforce` the fan-out
+/// bound is 1, so no batch runs there.
+///
 /// Returns one outcome per call, in order.
 async fn fan_out(
     ctx: &WorkflowContext,
@@ -3540,6 +3551,7 @@ async fn fan_out(
     progress: &mut Progress,
     tree: &mut Tree,
     calls: &[ToolCall],
+    bounds: &[Bound],
 ) -> Result<Vec<ToolOutcome>, String> {
     let task = run.task;
     let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
@@ -3615,6 +3627,14 @@ async fn fan_out(
             child.waiting.push(tree.outbox.self_id.clone());
         }
         children.push((sibling.position, sibling.peer, child));
+    }
+    // Each sibling that starts is one opaque P step of the parent unit, in
+    // input order (issue #3006). A refused sibling did not run, so it is
+    // no step.
+    for (position, _, _) in &children {
+        if let Some(bound) = bounds.get(*position) {
+            tree.unit.opaque(bound.table, &mut tree.rev);
+        }
     }
     // The engine fan-out records the children in order and waits for all
     // of them, so the result order never depends on completion order.
@@ -5045,6 +5065,32 @@ mod tests {
                 .collect();
             prop_assert_eq!(plan.len(), calls.len());
             prop_assert_eq!(leads, old_batches(&calls, &decisions, agent, bound));
+        }
+
+        /// Issue #3006. Under `Enforce` the plan batches nothing and names
+        /// no `SerialReason`, so each delegation runs inline. Under `Off`
+        /// and `Shadow` the plan is the plan of the task bound.
+        #[test]
+        fn under_enforce_the_round_plan_runs_each_delegation_inline(
+            calls in prop::collection::vec(call(), 0..12),
+            decisions in prop::collection::vec(decision(), 0..12),
+            bound in 0u32..20,
+        ) {
+            let agent = Member {
+                mandate: Mandate::new("root"),
+                peers: vec![Peer::new("inline", "Inline.")],
+                sample_schema: false,
+            };
+            let enforced = kernel::fan_out_bound(RevMode::Enforce, bound);
+            let plan = round_plan(&calls, &decisions, Some(&agent), enforced);
+            prop_assert!(plan.iter().all(|step| *step == Step::Skip));
+            for mode in [RevMode::Off, RevMode::Shadow] {
+                let parallel = kernel::fan_out_bound(mode, bound);
+                prop_assert_eq!(
+                    round_plan(&calls, &decisions, Some(&agent), parallel),
+                    round_plan(&calls, &decisions, Some(&agent), bound)
+                );
+            }
         }
     }
 

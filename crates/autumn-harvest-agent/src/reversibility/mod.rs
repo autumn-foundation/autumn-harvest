@@ -74,6 +74,10 @@
 //!   #3005). It raises the phase and demotes the tool. The gate reads a
 //!   demoted tool at the top cell until a [`DemotionClear`] of the
 //!   operator removes its entry.
+//! - Under `Enforce` the fan-out bound of a round is 1, by
+//!   [`kernel::fan_out_bound`], so each delegation runs inline (issue
+//!   #3006). Under `Shadow` each sibling counts as one opaque P step of
+//!   the parent unit.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement

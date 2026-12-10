@@ -1404,9 +1404,11 @@ mod mode_read {
     /// two inline delegations count at the class of the workflow tool. The
     /// write gets no would-be Ask, because the app layers already ask. Each
     /// child answers at once, so it reports only its own unit (issue
-    /// #3002). The tree counts three units: one for the root and one for
-    /// each fan-out child. A run with no opt-in reports `None` and keeps
-    /// its report bytes. The state of a durable agent follows the same
+    /// #3002). Each fan-out sibling is one opaque P step of the root (issue
+    /// #3006). The approved write committed the first unit, so each sibling
+    /// is a would-be pivot Ask that opens a unit. The tree counts five
+    /// units: three for the root and one for each fan-out child. A run with
+    /// no opt-in reports `None` and keeps its report bytes. The state of a durable agent follows the same
     /// rule. Its message op is attended.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_shadow_run_reports_its_counters_and_a_run_with_no_opt_in_reports_none() {
@@ -1417,7 +1419,9 @@ mod mode_read {
                 "declared": {"write_irreversible": 1},
                 "harness_verified": {"internal_clean": 2},
             },
-            "units": 3,
+            "opaque_steps": 2,
+            "pivot_asks": 2,
+            "units": 5,
         });
         let counters: RevCounters = serde_json::from_value(counted.clone()).unwrap();
 

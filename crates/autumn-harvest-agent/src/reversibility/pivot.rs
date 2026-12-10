@@ -177,6 +177,32 @@ impl UnitState {
             rev.violations = rev.violations.saturating_add(1);
         }
     }
+
+    /// Count one opaque step: a fan-out sibling under `Shadow` (issue
+    /// #3006).
+    ///
+    /// A sibling runs in its own child history, so the parent cannot see
+    /// its calls. Its role is P, as for an unknown tool. A read-only
+    /// sibling is P too, because it can still run app `ReadOnly` tools,
+    /// and those are not Local (#2994). The step takes the pivot rule
+    /// like a call:
+    ///
+    /// - A pivot-rule Ask counts in `pivot_asks` when `table` allows. The
+    ///   recorded decision of a batched delegation is always Allow.
+    /// - Under `Shadow` that Ask opens the next unit.
+    /// - Under `Enforce` the fan-out bound is 1, so no sibling runs. A step
+    ///   that passed the Ask there would break its bound.
+    ///
+    /// The step lands as an effect, so it commits an open unit.
+    pub const fn opaque(&mut self, table: Gate, rev: &mut RevCounters) {
+        let gate = self.gate(None);
+        if pivot_load(gate.pivot, table, Gate::Allow) {
+            rev.pivot_asks = rev.pivot_asks.saturating_add(1);
+        }
+        let unapproved = self.dispatch(gate, false, rev);
+        self.settle(Some(Role::P), unapproved, rev);
+        rev.opaque_steps = rev.opaque_steps.saturating_add(1);
+    }
 }
 
 /// The boundary text of a parked call (hub section 1.5).
@@ -607,5 +633,47 @@ mod tests {
         assert!(!pivot_load(Gate::Ask, Gate::Ask, Gate::Allow));
         assert!(!pivot_load(Gate::Ask, Gate::Allow, Gate::Ask));
         assert!(!pivot_load(Gate::Ask, Gate::Allow, Gate::Deny));
+    }
+
+    /// Issue #3006. Under `Shadow` each fan-out sibling is one opaque P
+    /// step of the parent unit. The first sibling commits an open unit.
+    /// The second is a would-be pivot Ask, which opens unit 2. A table
+    /// term that already asks adds no pivot load.
+    #[test]
+    fn each_shadow_sibling_is_one_opaque_p_step() {
+        let mut rev = RevCounters::default();
+        let mut unit = UnitState::first(SHADOW, &mut rev);
+        unit.opaque(Gate::Allow, &mut rev);
+        assert_eq!(
+            (unit.seq, unit.phase, unit.shared_steps),
+            (1, Phase::Committed, 1)
+        );
+        unit.opaque(Gate::Allow, &mut rev);
+        assert_eq!(
+            (unit.seq, unit.phase, unit.shared_steps),
+            (2, Phase::Committed, 1)
+        );
+        assert_eq!(
+            (rev.opaque_steps, rev.pivot_asks, rev.units, rev.violations),
+            (2, 1, 2, 0)
+        );
+
+        unit.opaque(Gate::Ask, &mut rev);
+        assert_eq!(unit.seq, 3, "the Ask still opens the next unit");
+        assert_eq!((rev.opaque_steps, rev.pivot_asks, rev.units), (3, 1, 3));
+    }
+
+    /// Under `Enforce` a sibling never runs as a child run, because the
+    /// fan-out bound is 1. An opaque step that passes a pivot Ask with no
+    /// approval would break its bound, so it counts as a violation.
+    #[test]
+    fn an_enforced_opaque_step_past_a_pivot_ask_breaks_its_bound() {
+        let mut rev = RevCounters::default();
+        let mut unit = UnitState::first(ENFORCE, &mut rev);
+        unit.opaque(Gate::Allow, &mut rev);
+        assert_eq!((unit.phase, rev.violations), (Phase::Committed, 0));
+        unit.opaque(Gate::Allow, &mut rev);
+        assert_eq!((unit.seq, unit.phase), (1, Phase::Breached));
+        assert_eq!((rev.opaque_steps, rev.violations, rev.units), (2, 1, 1));
     }
 }

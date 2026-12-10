@@ -499,6 +499,28 @@ As built (#3005):
   reach the parent map. #3006 owns the fan-out bound.
 - The `demotion_cleared` value of the events metric belongs to #3009.
 
+As built (#3006):
+
+- The kernel function `fan_out_bound(mode, bound)` gives the bound that
+  `run_round` passes to `round_plan`. It is at most 1 under `Enforce` and
+  under a recorded `Unknown` mode, and the task bound under `Off` and
+  `Shadow`. It reads `Tree.mode`, which is the recorded mode, or `Off`
+  before the patch. So a run with no opt-in plans each round as before.
+- Under `Enforce` the plan gives each call `Step::Skip`. Each delegation
+  runs inline through `decide`, so `park` sees it and each child call.
+  No `SerialReason` is written.
+- Under `Shadow` the siblings still run as concurrent child runs. Before
+  the spawn, `fan_out` counts each sibling that starts with
+  `UnitState::opaque`, in input order. A refused sibling did not run, so
+  it is no step.
+- An opaque step is P, also for a read-only mandate, as #2994 decided.
+  It counts `opaque_steps`. A pivot-rule Ask counts `pivot_asks` when the
+  table term of the `delegate` call allows. Under `Shadow` that Ask opens
+  the next unit. The step then settles as P.
+- A sibling reports its own counters, which merge through
+  `Progress.delegated_rev`. Its demotions and its unit stay in its own
+  run.
+
 ### 5.4 Durable peers
 
 The decision of #2994 sets the roles and the receiver rule below.

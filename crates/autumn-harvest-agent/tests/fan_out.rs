@@ -1384,3 +1384,113 @@ async fn fan_out_and_inline_children_have_their_own_run_id_forms() {
         [started[0].clone(), started[1].clone(), format!("{root}:d3")]
     );
 }
+
+/// The fan-out under the reversibility modes (issue #3006).
+mod reversibility {
+    use super::FnModel;
+    use super::{
+        AgentHarness, AgentStop, AgentTask, DELEGATE_TOOL, ROOT_INPUT, ReplayStatus,
+        WorkflowReplayer, agent_loop_info, children_started, first_user, fresh_db, json, results,
+        run, runtime, text, tool_calls, trip_harness, trip_task,
+    };
+    use autumn_harvest_agent::reversibility::RevMode;
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    /// The root delegates to two peers in one turn. Each peer answers at
+    /// once.
+    fn two_delegations() -> Arc<FnModel> {
+        FnModel::new(|request| {
+            let input = first_user(request);
+            if input != ROOT_INPUT {
+                return text(&format!("done: {input}"), 2);
+            }
+            if results(request).is_empty() {
+                tool_calls(
+                    &[
+                        (
+                            "d1",
+                            DELEGATE_TOOL,
+                            json!({"agent": "flights", "task": "find flights"}),
+                        ),
+                        (
+                            "d2",
+                            DELEGATE_TOOL,
+                            json!({"agent": "hotels", "task": "find hotels"}),
+                        ),
+                    ],
+                    3,
+                )
+            } else {
+                text("trip planned", 3)
+            }
+        })
+    }
+
+    /// The trip harness with a `Shadow` ceiling.
+    fn shadow_harness(model: Arc<FnModel>) -> AgentHarness {
+        trip_harness(model)
+            .reversibility_ceiling(RevMode::Shadow)
+            .expect("phase 1 allows a Shadow ceiling")
+    }
+
+    /// The trip task with a bound of 2 and the opt-in `mode`.
+    fn task(mode: Option<RevMode>) -> AgentTask {
+        let mut task = trip_task(2);
+        task.reversibility = mode;
+        task
+    }
+
+    /// The `Shadow` analog of record row 12. The two delegations still run
+    /// as two child runs at the same time. The parent counts each sibling
+    /// as one opaque P step. The first sibling commits the unit, so the
+    /// second is a would-be pivot Ask that opens unit 2. Each child counts
+    /// its own unit, so the tree counts four. The delegation calls count
+    /// at the class of the workflow tool. The run replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_shadow_two_siblings_count_two_opaque_p_steps() {
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, shadow_harness(two_delegations()));
+        let (exec, report) = run(&mut rt, &task(Some(RevMode::Shadow))).await;
+
+        assert_eq!(report.stop, AgentStop::Completed);
+        assert_eq!(children_started(&rt, exec).len(), 2, "one child run each");
+        let counted = serde_json::to_value(report.reversibility.as_deref()).unwrap();
+        assert_eq!(
+            counted,
+            json!({
+                "calls": {"harness_verified": {"internal_clean": 2}},
+                "opaque_steps": 2,
+                "pivot_asks": 1,
+                "units": 4,
+            }),
+        );
+        let replay = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(shadow_harness(two_delegations()))
+            .with_execution_id(exec)
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(replay.status, ReplayStatus::ReplaySucceeded),
+            "{replay}"
+        );
+    }
+
+    /// A run with no opt-in fans out as before and counts nothing. Its
+    /// children carry no mode.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_no_opt_in_the_fan_out_counts_nothing() {
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, shadow_harness(two_delegations()));
+        let (exec, report) = run(&mut rt, &task(None)).await;
+
+        assert_eq!(report.stop, AgentStop::Completed);
+        assert!(report.reversibility.is_none());
+        let children = children_started(&rt, exec);
+        assert_eq!(children.len(), 2, "one child run each");
+        for child in children {
+            assert_eq!(child.get("reversibility"), None::<&Value>, "{child}");
+        }
+    }
+}

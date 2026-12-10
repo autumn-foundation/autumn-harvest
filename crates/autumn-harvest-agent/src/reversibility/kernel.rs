@@ -36,6 +36,10 @@
 //!    [`resumed`] gives the phase that the follow-up op starts with
 //!    (issue #3004).
 //!
+//! [`fan_out_bound`] caps the fan-out of a round at 1 under `Enforce`
+//! (issue #3006). The children then run inline, so the pivot rule sees
+//! each child call.
+//!
 //! The gate reads the bound role, but the phase moves on the outcome role.
 //! That role can sit below the bound, so the bound roles of a unit need not
 //! match `C* P? R*`. V5 holds in this form. A step of a unit can land as P
@@ -48,7 +52,7 @@
 
 use crate::tool::ToolEffect;
 
-use super::{Basis, CallClass, Phase, Reversibility, Role};
+use super::{Basis, CallClass, Phase, RevMode, Reversibility, Role};
 
 /// The answer of a gate for one call, and the value of a table cell.
 ///
@@ -722,16 +726,54 @@ pub const fn resumed(seed: Option<Phase>) -> Phase {
     }
 }
 
+/// The fan-out bound of a round under `mode` (issue #3006).
+///
+/// `bound` is the `parallel_children` bound of the task. Under `Enforce`
+/// the bound is at most 1. The fan-out plan then gives each delegation
+/// its own step, so it runs inline on the shared run tree. Each child call
+/// is then a step of the parent unit, and the pivot rule gates it. A
+/// recorded `Unknown` mode fails closed the same way. `Off` and `Shadow`
+/// keep the bound of the task, so a run with no opt-in plans each round
+/// as before.
+#[must_use]
+pub const fn fan_out_bound(mode: RevMode, bound: u32) -> u32 {
+    match mode {
+        RevMode::Off | RevMode::Shadow => bound,
+        RevMode::Enforce | RevMode::Unknown => {
+            if bound < 1 {
+                bound
+            } else {
+                1
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         Cell, Gate, Gated, Landed, Ledger, advance, boundary, cell_gate, clamp, emit, exceeds,
-        final_gate, frozen, gated, gated_class, inside, join, leq, open_unit, opened, outcome_role,
-        phase_rank, pivot_gate, record, resumed, role, role_of, role_rank, scope_rank, settle,
-        stricter, strike, table, trusted_retriable, verified, violate, violated,
+        fan_out_bound, final_gate, frozen, gated, gated_class, inside, join, leq, open_unit,
+        opened, outcome_role, phase_rank, pivot_gate, record, resumed, role, role_of, role_rank,
+        scope_rank, settle, stricter, strike, table, trusted_retriable, verified, violate,
+        violated,
     };
-    use crate::reversibility::{Basis, CallClass, Phase, Reversibility, Role};
+    use crate::reversibility::{Basis, CallClass, Phase, RevMode, Reversibility, Role};
     use crate::tool::ToolEffect;
+
+    /// Issue #3006. `Enforce` caps the fan-out bound at 1, so each
+    /// delegation runs inline on the shared tree. A recorded `Unknown` mode
+    /// fails closed the same way. `Off` and `Shadow` keep the bound of the
+    /// task, so a run with no opt-in plans the same round.
+    #[test]
+    fn the_fan_out_bound_is_one_under_enforce_and_the_task_bound_otherwise() {
+        for bound in [0, 1, 2, 3, 8, u32::MAX] {
+            assert_eq!(fan_out_bound(RevMode::Off, bound), bound);
+            assert_eq!(fan_out_bound(RevMode::Shadow, bound), bound);
+            assert_eq!(fan_out_bound(RevMode::Enforce, bound), bound.min(1));
+            assert_eq!(fan_out_bound(RevMode::Unknown, bound), bound.min(1));
+        }
+    }
 
     const CLASSES: [Reversibility; 4] = [
         Reversibility::Clean,
