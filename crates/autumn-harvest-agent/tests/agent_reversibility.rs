@@ -1027,9 +1027,9 @@ mod mode_read {
     use autumn_harvest::testing::{ReplayReport, ReplayStatus, WorkflowReplayer};
     use autumn_harvest_agent::mesh::DELEGATE_TOOL;
     use autumn_harvest_agent::{
-        AgentHarness, AgentId, AgentOp, AgentProfile, AgentTask, Approval, ChatRequest, ChatRole,
-        ContentPart, Mandate, Peer, RevMode, Rule, ToolEffect, ToolRules, agent_info,
-        agent_loop_info, sqlite,
+        AgentHarness, AgentId, AgentOp, AgentProfile, AgentReport, AgentState, AgentTask, Approval,
+        ChatRequest, ChatRole, ContentPart, Mandate, Peer, RevCounters, RevMode, Rule, ToolEffect,
+        ToolRules, agent_info, agent_loop_info, sqlite,
     };
     use autumn_harvest_sqlite::{RunState, SqliteRuntime};
     use serde_json::{Value, json};
@@ -1164,6 +1164,15 @@ mod mode_read {
         rt: &mut SqliteRuntime,
         agent: &AgentId,
     ) -> (ExecutionId, Vec<WorkflowEvent>) {
+        let (exec, _) = run_op(rt, agent).await;
+        sqlite::delete(rt, agent, None).unwrap();
+        sqlite::drive(rt, agent).await.unwrap();
+        (exec, rt.load_history(exec).unwrap())
+    }
+
+    /// Run one op of `agent` to its end. Returns the run and the state
+    /// after the op.
+    async fn run_op(rt: &mut SqliteRuntime, agent: &AgentId) -> (ExecutionId, AgentState) {
         sqlite::send(rt, agent, &AgentOp::message(ROOT_INPUT), None).unwrap();
         let signal = match sqlite::drive(rt, agent).await.unwrap() {
             Some(RunState::WaitingSignal(signal)) if signal.starts_with("tool_approval:") => signal,
@@ -1174,9 +1183,7 @@ mod mode_read {
         sqlite::drive(rt, agent).await.unwrap();
         let state = sqlite::state(rt, agent).await.unwrap().unwrap();
         assert_eq!(state.last_answer.as_deref(), Some("saved and planned"));
-        sqlite::delete(rt, agent, None).unwrap();
-        sqlite::drive(rt, agent).await.unwrap();
-        (exec, rt.load_history(exec).unwrap())
+        (exec, state)
     }
 
     /// The child inputs that `events` start.
@@ -1197,9 +1204,10 @@ mod mode_read {
     const MODE_SIDE_EFFECT: &str = "agent.reversibility.mode";
 
     /// A history that `trunk-dev` recorded at `5ee13be`, before the mode
-    /// read. It holds four runs of the script of this module: an
-    /// `agent_loop` run and an `agent` run, each with no opt-in and with a
-    /// `Shadow` opt-in. The phase 0 opt-in field existed, but nothing read it.
+    /// read. It holds four runs of the script of this module. An
+    /// `agent_loop` run and an `agent` run each run with no opt-in and with
+    /// a `Shadow` opt-in. The phase 0 opt-in field existed, but nothing read
+    /// it.
     const PRE_PATCH_HISTORY: &str = include_str!("fixtures/pre_2997_history.json");
 
     /// The harness with a `Shadow` ceiling.
@@ -1367,5 +1375,62 @@ mod mode_read {
         );
         assert!(text.contains("HandlerPanic"), "{text}");
         assert!(text.contains("does not know"), "{text}");
+    }
+
+    /// The report that ends the run of `events`.
+    fn final_report(events: &[WorkflowEvent]) -> Value {
+        events
+            .iter()
+            .find_map(|event| match event {
+                WorkflowEvent::WorkflowCompleted { output } => Some(output.clone()),
+                _ => None,
+            })
+            .expect("the run completed")
+    }
+
+    /// The reports of the fan-out children in `events`.
+    fn child_reports(events: &[WorkflowEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ChildWorkflowCompleted { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Issue #2998. A `Shadow` run reports its counters over the whole run
+    /// tree, and each count is zero, because no slice counts yet. A run
+    /// with no opt-in reports `None` and keeps its report bytes. The state
+    /// of a durable agent follows the same rule.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shadow_run_reports_zero_counters_and_a_run_with_no_opt_in_reports_none() {
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, shadow_harness());
+        let zero = Some(Box::new(RevCounters::default()));
+
+        let (exec, events) = run_loop(&mut rt, &root_task(Some(RevMode::Shadow))).await;
+        let output = final_report(&events);
+        assert_eq!(output["reversibility"], json!({}), "{output}");
+        let report: AgentReport = serde_json::from_value(output).unwrap();
+        assert_eq!(report.reversibility, zero);
+        let children = child_reports(&events);
+        assert_eq!(children.len(), 2);
+        for child in children {
+            assert_eq!(child["reversibility"], json!({}), "{child}");
+        }
+        assert_replayed(&replay(exec, None, events).await);
+
+        let (_, events) = run_loop(&mut rt, &root_task(None)).await;
+        let output = final_report(&events);
+        assert!(output.get("reversibility").is_none(), "{output}");
+        for child in child_reports(&events) {
+            assert!(child.get("reversibility").is_none(), "{child}");
+        }
+
+        let (_, state) = run_op(&mut rt, &agent(OPTED_KIND)).await;
+        assert_eq!(state.reversibility, zero);
+        let (_, state) = run_op(&mut rt, &agent(PLAIN_KIND)).await;
+        assert_eq!(state.reversibility, None);
     }
 }

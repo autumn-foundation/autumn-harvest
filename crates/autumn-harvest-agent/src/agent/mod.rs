@@ -2492,18 +2492,19 @@ impl AgentRun<'_> {
         self.boxed_run_segment_as(state, input, mode, None).await.0
     }
 
-    /// Start one op: check the run, drain the stale interrupts, read the op
-    /// profile, read the reversibility mode, and build the task of its
-    /// segment (issues #2372 and #2997).
+    /// Start one op (issues #2372 and #2997). It checks the run, drains the
+    /// stale interrupts and reads the op profile. Then it reads the
+    /// reversibility mode and builds the task of its segment.
     ///
     /// Without a store, the order is the old one. With a store, an
     /// interrupt that arrives during the read stops the op. The op profile
     /// drops on return, so the op future holds no profile across the
     /// segment.
     ///
-    /// Each op reads the mode of the profile again, so an op that starts
-    /// after the deploy tracks and an op in flight at the deploy stays
-    /// `Off`. The task carries the effective mode when it is not `Off`.
+    /// Each op reads the mode of the profile again. So an op that starts
+    /// after the deploy tracks the mode. An op in flight at the deploy
+    /// stays `Off`. The task carries the effective mode when it is not
+    /// `Off`.
     ///
     /// `Err(Some)` is a refusal of a peer message. It changes no state,
     /// though with a store the drain and the op read are in history.
@@ -2557,6 +2558,11 @@ impl AgentRun<'_> {
             Ok(rev) => rev,
             Err(err) => return Err(failed(state, &err)),
         };
+        // An op that is not `Off` sets the counters, also when it fails
+        // before its tree folds (issue #2998).
+        if rev.is_on() {
+            state.reversibility.get_or_insert_default();
+        }
         let mut task = op.segment_task(id, input, mode);
         task.reversibility = rev.task_value();
         Ok((task, rev))
@@ -2961,8 +2967,9 @@ fn selected_turn(
     })
 }
 
-/// The run tree of one segment of the agent `id`: the labels of the agent,
-/// its rounds, its outbound peer numbers and the mode that the op read.
+/// The run tree of one segment of the agent `id`. It holds the labels of
+/// the agent, its rounds, its outbound peer numbers and the mode that the
+/// op read.
 fn segment_tree(
     state: &mut AgentState,
     id: &AgentId,
@@ -2992,6 +2999,8 @@ fn segment_tree(
             mesh: profile.mesh.clone(),
         },
         mode,
+        // Each op counts from zero, and `fold_segment` adds its total.
+        rev: RevCounters::default(),
     }
 }
 
@@ -3000,6 +3009,10 @@ fn segment_tree(
 /// A failed op keeps what its tools and turns did to the labels, the tokens
 /// and the memory. Only the transcript stays as it was.
 fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) {
+    // The counters of the op cross ops and continue-as-new (issue #2998).
+    if let Some(total) = progress.rev_total(&tree) {
+        state.reversibility.get_or_insert_default().merge(&total);
+    }
     state.steer = progress.steer.take().unwrap_or_default();
     state.sent = progress.sent.take();
     // A memory edit is part of the op, so it commits with the snapshot.
@@ -3365,6 +3378,63 @@ mod tests {
         assert_eq!(wake_time(CHRONO_MAX_MS + 1), None);
         assert_eq!(wake_time(CHRONO_MIN_MS - 1), None);
         assert_eq!(wake_time(i64::MAX), None);
+    }
+
+    /// Issue #2998. `AgentState.reversibility` holds the counters of the
+    /// current life. Each op that is not `Off` adds its total, a failed op
+    /// included, and continue-as-new carries the sum. An `Off` op adds
+    /// nothing and keeps `None`.
+    #[test]
+    fn the_state_counters_cross_ops_and_continue_as_new() {
+        use crate::reversibility::RevCounters;
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: 1,
+        };
+        let id = AgentId::new("support", "acct-1").unwrap();
+        let profile = AgentProfile::new("support");
+        let op = |state: &mut AgentState, mode: RevRun, units: u64, delegated: u64| {
+            let mut tree = segment_tree(state, &id, &profile, "r".into(), Vec::new(), mode);
+            assert!(tree.rev.is_empty(), "each op starts with empty counters");
+            tree.rev.units = units;
+            let mut progress = Progress::new("r".into(), Vec::new());
+            progress.merge_rev(Some(&RevCounters {
+                units: delegated,
+                ..RevCounters::default()
+            }));
+            fold_segment(state, &mut progress, tree);
+        };
+        let counted = |units: u64| {
+            Some(Box::new(RevCounters {
+                units,
+                ..RevCounters::default()
+            }))
+        };
+
+        let mut state = AgentState::default();
+        op(&mut state, RevRun::OFF, 0, 0);
+        assert_eq!(state.reversibility, None);
+
+        op(&mut state, shadow, 1, 2);
+        assert_eq!(state.reversibility, counted(3));
+        op(&mut state, shadow, 4, 0);
+        assert_eq!(state.reversibility, counted(7));
+        // An `Off` op keeps the counts of the earlier ops.
+        op(&mut state, RevRun::OFF, 0, 0);
+        assert_eq!(state.reversibility, counted(7));
+
+        // Continue-as-new carries the state as its input.
+        let wire = serde_json::to_value(&state).unwrap();
+        assert_eq!(wire["reversibility"], serde_json::json!({"units": 7}));
+        let mut carried: AgentState = serde_json::from_value(wire).unwrap();
+        assert_eq!(carried.reversibility, counted(7));
+        op(&mut carried, shadow, 1, 0);
+        assert_eq!(carried.reversibility, counted(8));
+
+        // An op that is not `Off` and counts nothing still sets the field.
+        let mut fresh = AgentState::default();
+        op(&mut fresh, shadow, 0, 0);
+        assert_eq!(fresh.reversibility, Some(Box::default()));
     }
 
     #[test]

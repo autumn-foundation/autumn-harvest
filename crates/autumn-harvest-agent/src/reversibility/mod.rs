@@ -40,6 +40,10 @@
 //!   [`effective`] takes the lower rank of the opt-in and the harness
 //!   ceiling. The harness refuses a ceiling above `Shadow` with
 //!   [`CeilingRefused`].
+//! - Phase 1 carries [`RevCounters`] in the run tree, the report and the
+//!   state of a durable agent (issue #2998). Each recorded call class
+//!   counts at its declared cell and basis. A run that is `Off` counts
+//!   nothing and reports `None`.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement

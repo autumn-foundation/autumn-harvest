@@ -604,6 +604,19 @@ row for an opted-in run under a ceiling of `Off`.
 - Risk retired: shadow data measures the approval load before any behaviour
   change.
 
+As built (#2998):
+
+- `Tree.rev` starts empty for each run and each op. `Progress.delegated_rev`
+  holds the fan-out child reports. An inline child passes its own
+  `delegated_rev` to its parent.
+- `run_round` counts each recorded `CallClass` of a turn at decision time,
+  whether the call runs or not, as a would-be gate counts.
+- `open_op` sets `AgentState.reversibility` at the first op that is not
+  `Off`, so a failed op also sets it. `fold_segment` adds each op total.
+- `RevCounters` gains `receiver_refusals` and `demotions_cleared` as
+  zero-skipped fields. Later tickets fill them.
+- A strategy op adds no draw counts. Its draws are opaque steps (#3008).
+
 Phase 1 also passes the audits of the
 [hub phased plan](DESIGN-2972.md#61-audits-every-phase-passes).
 

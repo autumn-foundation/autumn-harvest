@@ -76,7 +76,7 @@ use crate::message::{
     ChatMessage, ChatRole, ContentPart, RunId, StopReason, TokenUsage, ToolCall, ToolDefinition,
 };
 use crate::policy::ToolDecision;
-use crate::reversibility::{RevMode, RevRun, read_mode};
+use crate::reversibility::{RevCounters, RevMode, RevRun, read_mode};
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
 use crate::sweep_tool::{self, SWEEP_TOOL, SweepTool};
@@ -203,6 +203,10 @@ pub(crate) struct Progress {
     pub(crate) delegated_steps: u32,
     /// Tool calls of every agent under this one.
     pub(crate) delegated_tool_calls: u32,
+    /// The reversibility counters of the fan-out children under this run,
+    /// from their reports (issue #2998). An inline child counts in the
+    /// shared tree, so only its own fan-out children count here.
+    pub(crate) delegated_rev: RevCounters,
     pub(crate) last_text: String,
     /// The text of the turn that ended the segment with no tool calls. It is
     /// `None` when the segment ended any other way.
@@ -318,6 +322,7 @@ impl Progress {
             tool_calls: 0,
             delegated_steps: 0,
             delegated_tool_calls: 0,
+            delegated_rev: RevCounters::default(),
             last_text: String::new(),
             answer: None,
             tracker: LoopTracker::default(),
@@ -383,8 +388,26 @@ impl Progress {
             resets: self.reset.count,
             answer_rejections: self.rejections.clone(),
             parked_until_ms: self.parked_until,
-            // Phase 1 of issue #2972 fills it from the tree.
-            reversibility: None,
+            reversibility: self.rev_total(tree).map(Box::new),
+        }
+    }
+
+    /// The reversibility counters of the run tree: the tree and the
+    /// fan-out children under this run (issue #2998). `None` when the
+    /// effective mode is `Off`.
+    pub(crate) fn rev_total(&self, tree: &Tree) -> Option<RevCounters> {
+        tree.mode.is_on().then(|| {
+            let mut total = tree.rev;
+            total.merge(&self.delegated_rev);
+            total
+        })
+    }
+
+    /// Add the reversibility counters of a child under this run. A child
+    /// with no counters ran with the mode `Off`.
+    pub(crate) const fn merge_rev(&mut self, child: Option<&RevCounters>) {
+        if let Some(child) = child {
+            self.delegated_rev.merge(child);
         }
     }
 
@@ -432,6 +455,10 @@ pub(crate) struct Tree {
     /// its start (issue #2997). Inline children share it. Each segment task
     /// carries the mode when it is not `Off`, so a child task takes it.
     pub(crate) mode: RevRun,
+    /// The reversibility counters of this tree (issue #2998). Each run and
+    /// each durable op starts them empty. Inline children count here. Each
+    /// count is rebuilt from history on replay, and none is recorded.
+    pub(crate) rev: RevCounters,
 }
 
 /// The sender side of durable peer messages (issue #2269).
@@ -798,6 +825,7 @@ fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun
             mesh: None,
         },
         mode,
+        rev: RevCounters::default(),
     }
 }
 
@@ -1826,6 +1854,7 @@ async fn run_round(
     calls: Vec<ToolCall>,
 ) -> Result<RoundEnd, String> {
     let task = run.task;
+    count_calls(tree, task, turn);
     let mut budget = round_budget(run, progress, tree, turn, &calls);
     let plan = round_plan(&calls, &turn.decisions, run.agent, task.parallel_children);
     let mut results = Vec::with_capacity(calls.len());
@@ -1926,6 +1955,21 @@ async fn run_round(
     } else {
         RoundEnd::Continue
     })
+}
+
+/// Count the recorded class of each call of `turn` (issue #2998).
+///
+/// A call counts at decision time, whether it runs or not, as a would-be
+/// gate counts. So a later phase can recompute the table load from
+/// `calls`. A turn with no classes counts nothing here. An `Off` run counts
+/// nothing.
+fn count_calls(tree: &mut Tree, task: &AgentTask, turn: &ModelTurn) {
+    if !tree.mode.is_on() {
+        return;
+    }
+    for class in &turn.classes {
+        tree.rev.add_call(Some(class), task.attended);
+    }
 }
 
 /// Run the call at `position`, or the fan-out `batch` that starts there.
@@ -2858,6 +2902,9 @@ async fn delegate(
         live: run.live,
     };
     let ended = boxed_run_segment(ctx, child_run, &mut child, tree, &child_task.input).await;
+    // The child counted its own calls in the shared tree. Its fan-out
+    // children counted in their reports, and a failed child keeps them.
+    progress.merge_rev(Some(&child.delegated_rev));
     // A failed child paid for its turns, so the parent counts them.
     if ended.is_err() {
         progress.usage = progress.usage.saturating_add(child.usage);
@@ -3312,6 +3359,7 @@ fn merge_child(
 ) -> ToolOutcome {
     progress.usage = progress.usage.saturating_add(report.usage);
     progress.add_cost(report.cost_usd_micros);
+    progress.merge_rev(report.reversibility.as_deref());
     progress.delegated_steps = progress.delegated_steps.saturating_add(report.steps_used);
     progress.delegated_tool_calls = progress
         .delegated_tool_calls
@@ -4719,6 +4767,7 @@ mod tests {
             records: Vec::new(),
             outbox: Outbox::default(),
             mode: RevRun::OFF,
+            rev: RevCounters::default(),
         };
         let ask = ToolDecision::RequireApproval {
             reason: "ask".into(),
@@ -4775,6 +4824,101 @@ mod tests {
         );
     }
 
+    /// The mode of an opted-in run under a `Shadow` ceiling.
+    const SHADOW: RevRun = RevRun {
+        mode: RevMode::Shadow,
+        vocab: 1,
+    };
+
+    /// Counters that hold only `units`.
+    fn units(units: u64) -> RevCounters {
+        RevCounters {
+            units,
+            ..RevCounters::default()
+        }
+    }
+
+    /// Issue #2998. The report holds the counters of the tree and of the
+    /// fan-out children, and only when the mode is not `Off`.
+    #[test]
+    fn the_report_holds_the_counters_of_the_whole_tree_when_the_mode_is_on() {
+        let mut progress = Progress::new("r".into(), Vec::new());
+        let mut tree = bare_tree();
+        let report = progress.report(AgentStop::Completed, &tree);
+        assert_eq!(report.reversibility, None);
+        assert!(
+            serde_json::to_value(&report)
+                .unwrap()
+                .get("reversibility")
+                .is_none()
+        );
+
+        tree.mode = SHADOW;
+        let report = progress.report(AgentStop::Completed, &tree);
+        assert_eq!(report.reversibility, Some(Box::default()));
+
+        tree.rev = units(1);
+        progress.merge_rev(Some(&units(2)));
+        progress.merge_rev(None);
+        progress.merge_rev(Some(&units(4)));
+        let report = progress.failure("boom".into(), &tree);
+        assert_eq!(report.reversibility, Some(Box::new(units(7))));
+    }
+
+    /// Issue #2998. Each recorded call class counts once, keyed on its
+    /// declared class, and only when the mode is not `Off`.
+    #[test]
+    fn each_recorded_call_class_counts_when_the_mode_is_on() {
+        use crate::reversibility::{Basis, CallClass, Reversibility};
+        use crate::tool::ToolEffect;
+        let turn = ModelTurn {
+            cost_usd_micros: None,
+            content: Vec::new(),
+            stop: StopReason::ToolUse,
+            usage: TokenUsage::default(),
+            decisions: vec![ToolDecision::Allow, ToolDecision::Allow],
+            cache_hit: false,
+            labels: Vec::new(),
+            releases: Vec::new(),
+            oversized: false,
+            interruptible: Vec::new(),
+            classes: vec![
+                CallClass::new(
+                    ToolEffect::ReadOnly,
+                    Reversibility::Clean,
+                    Basis::HarnessVerified,
+                ),
+                CallClass::new(
+                    ToolEffect::External,
+                    Reversibility::Irreversible,
+                    Basis::Declared,
+                ),
+            ],
+            waived: Vec::new(),
+        };
+        let mut task = AgentTask::new("x");
+        let mut tree = bare_tree();
+        count_calls(&mut tree, &task, &turn);
+        assert!(tree.rev.is_empty(), "an Off run counts nothing");
+
+        tree.mode = SHADOW;
+        task.attended = true;
+        count_calls(&mut tree, &task, &turn);
+        assert_eq!(
+            serde_json::to_value(tree.rev).unwrap(),
+            json!({
+                "calls": {
+                    "harness_verified": {"read_only_clean": 1},
+                    "declared": {"external_irreversible": 1},
+                },
+                "attended_calls": {
+                    "harness_verified": {"read_only_clean": 1},
+                    "declared": {"external_irreversible": 1},
+                },
+            })
+        );
+    }
+
     /// A tree with no labels, for a reset test.
     fn bare_tree() -> Tree {
         Tree {
@@ -4786,6 +4930,7 @@ mod tests {
             records: Vec::new(),
             outbox: Outbox::default(),
             mode: RevRun::OFF,
+            rev: RevCounters::default(),
         }
     }
 
