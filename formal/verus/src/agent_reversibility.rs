@@ -41,6 +41,11 @@
 //! - V8. A missing or dropped follow-up seed gives `Committed`. An op end
 //!   with a shared step gives at least `Committed` (`frozen`, `resumed`,
 //!   issue #3004).
+//! - V9. A durable-peer Ask is P and commits an `Open` unit, also with a
+//!   read-only mandate. An `Internal` call that is not confined and not
+//!   `HarnessVerified` is never Local. The receiver rule `receiver_refuses`
+//!   holds exactly for a shared `Internal` call under a read-only mandate
+//!   (issues #2994 and #3007).
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -1463,6 +1468,85 @@ pub proof fn theorem_a_followup_after_a_pivot_starts_committed(
             spec_resumed(Some(spec_frozen(phase, shared_steps))),
             role,
         ) == Gate::Ask,
+{
+}
+
+/// The receiver rule: a read-only mandate refuses each shared `Internal`
+/// call.
+pub open spec fn spec_receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> bool {
+    read_only_mandate && scope == ToolEffect::Internal && role != Role::Local
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs receiver_refuses
+pub fn receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> (r: bool)
+    ensures
+        r == spec_receiver_refuses(read_only_mandate, scope, role),
+{
+    read_only_mandate && scope_rank(scope) == 1 && role_rank(role) > 0
+}
+
+/// V9. A durable-peer Ask is the declared call `(Internal, Irreversible)`
+/// with no trusted R flag. So its role is P, also with a read-only mandate.
+/// It commits an `Open` unit whether its send lands an effect or an
+/// unknown outcome, and it breaks no bound of its own.
+pub proof fn theorem_a_durable_peer_ask_commits_its_unit(landed: Landed)
+    requires
+        landed != Landed::Nothing,
+    ensures
+        spec_role(ToolEffect::Internal, Reversibility::Irreversible, false, false, false)
+            == Role::P,
+        spec_outcome_role(landed, Role::P, Role::P, false, false) == Some(Role::P),
+        !spec_violated(
+            Role::P,
+            Role::P,
+            Reversibility::Irreversible,
+            Reversibility::Irreversible,
+            false,
+            false,
+        ),
+        spec_settle(Phase::Open, Some(Role::P), false) == Phase::Committed,
+        spec_pivot_gate(Phase::Committed, Role::P) == Gate::Ask,
+{
+}
+
+/// V9. An `Internal` call that is not confined and not `HarnessVerified` is
+/// never Local, whatever its class and its retriable flag.
+pub proof fn theorem_an_unverified_internal_call_is_never_local(
+    class: Reversibility,
+    retriable: bool,
+)
+    ensures
+        spec_role(ToolEffect::Internal, class, false, false, retriable) != Role::Local,
+{
+}
+
+/// V9. The receiver rule holds exactly when the mandate is read-only, the
+/// recorded scope is `Internal` and the role is not Local (issue #2994).
+/// So it refuses no Local call and no call of a run without a read-only
+/// mandate. It refuses each unverified `Internal` call, and a durable-peer
+/// Ask that a read-only receiver would forward.
+pub proof fn theorem_the_receiver_rule_refuses_exactly_a_shared_internal_call(
+    read_only_mandate: bool,
+    scope: ToolEffect,
+    role: Role,
+    class: Reversibility,
+    retriable: bool,
+)
+    ensures
+        spec_receiver_refuses(read_only_mandate, scope, role) == (read_only_mandate && scope
+            == ToolEffect::Internal && role != Role::Local),
+        !spec_receiver_refuses(read_only_mandate, scope, Role::Local),
+        !spec_receiver_refuses(false, scope, role),
+        spec_receiver_refuses(
+            true,
+            ToolEffect::Internal,
+            spec_role(ToolEffect::Internal, class, false, false, retriable),
+        ),
+        spec_receiver_refuses(
+            true,
+            ToolEffect::Internal,
+            spec_role(ToolEffect::Internal, Reversibility::Irreversible, false, false, false),
+        ),
 {
 }
 

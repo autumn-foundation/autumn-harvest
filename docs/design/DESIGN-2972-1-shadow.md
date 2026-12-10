@@ -599,6 +599,29 @@ The durable `delegate` row of #2991 changes with this decision. Its row in
 `HARNESS_VERIFIED` drops its entry, from 8 entries to 7. `Case.read_only_mandate` stays for
 question 18. The phase 1 changelog fragment states the change.
 
+As built (#3007):
+
+- The kernel body is `read_only_mandate && scope_rank(scope) == 1 &&
+  role_rank(role) > 0`. Verus needs a body that equals its copy, and
+  both rank helpers have copies. The Verus spec states the sketch above.
+- The rule runs where the workflow reads the turn. `gate_turn` passes
+  the flag to `read_turn` and `bounds`. Under `Enforce` `read_turn`
+  gives the call a Deny with `RECEIVER_READ_ONLY`, and `decide()` acts on
+  that Deny. So no waiver, no `attended` and no app Allow lowers it.
+- A call adds one load count at most. A table Deny wins, then the
+  receiver rule, then a table Ask. An app Deny adds no load. The speculative
+  rule of #3008 joins the receiver rule as term 3.
+- `Bound.refused` marks a refused call. Under `Shadow` the call runs, and
+  its pivot Ask then adds no `pivot_asks` count.
+- `delegate` and `durable_peer` return the path of the call. A sent Ask
+  takes `Reached::Sent`, which lands `Effect` at the bound and counts one
+  `opaque_steps`. A refusal before any child runs or any message goes out
+  takes `Reached::NotRun`, which lands `Nothing`.
+- `approved_call` reads the bound of an edited workflow-run call again,
+  with no waiver. A demoted tool keeps its demoted bound. An edited bound
+  that the rule refuses counts one refusal under `Shadow`, and is denied
+  under `Enforce`, when the bound before the `Edit` was not refused.
+
 ### 5.5 Speculative runs
 
 A run is speculative when `task.draw` or `task.probe` is set. Children

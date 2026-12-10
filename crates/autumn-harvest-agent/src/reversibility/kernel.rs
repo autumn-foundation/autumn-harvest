@@ -40,6 +40,10 @@
 //! (issue #3006). The children then run inline, so the pivot rule sees
 //! each child call.
 //!
+//! [`receiver_refuses`] is the receiver rule of a run with a read-only
+//! mandate (issue #3007). It refuses each `Internal` call that is not
+//! Local, so a read-only receiver cannot pivot through such a call.
+//!
 //! The gate reads the bound role, but the phase moves on the outcome role.
 //! That role can sit below the bound, so the bound roles of a unit need not
 //! match `C* P? R*`. V5 holds in this form. A step of a unit can land as P
@@ -726,6 +730,20 @@ pub const fn resumed(seed: Option<Phase>) -> Phase {
     }
 }
 
+/// The receiver rule of a run with a read-only mandate (V9, issues #2994
+/// and #3007).
+///
+/// `read_only_mandate` is the `read_only` flag of the mandate of the task.
+/// `scope` is the recorded scope before the `ReadOnly` fold, and `role` is
+/// the role of the recorded class. The rule refuses each `Internal` call
+/// that is not Local. Today a read-only run refuses `Write` and `External`
+/// calls already, so the rule covers the scope that it leaves open.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> bool {
+    read_only_mandate && scope_rank(scope) == 1 && role_rank(role) > 0
+}
+
 /// The fan-out bound of a round under `mode` (issue #3006).
 ///
 /// `bound` is the `parallel_children` bound of the task. Under `Enforce`
@@ -754,9 +772,9 @@ mod tests {
     use super::{
         Cell, Gate, Gated, Landed, Ledger, advance, boundary, cell_gate, clamp, emit, exceeds,
         fan_out_bound, final_gate, frozen, gated, gated_class, inside, join, leq, open_unit,
-        opened, outcome_role, phase_rank, pivot_gate, record, resumed, role, role_of, role_rank,
-        scope_rank, settle, stricter, strike, table, trusted_retriable, verified, violate,
-        violated,
+        opened, outcome_role, phase_rank, pivot_gate, receiver_refuses, record, resumed, role,
+        role_of, role_rank, scope_rank, settle, stricter, strike, table, trusted_retriable,
+        verified, violate, violated,
     };
     use crate::reversibility::{Basis, CallClass, Phase, RevMode, Reversibility, Role};
     use crate::tool::ToolEffect;
@@ -773,6 +791,46 @@ mod tests {
             assert_eq!(fan_out_bound(RevMode::Enforce, bound), bound.min(1));
             assert_eq!(fan_out_bound(RevMode::Unknown, bound), bound.min(1));
         }
+    }
+
+    /// V9 (issue #3007). The receiver rule refuses exactly a shared
+    /// `Internal` call of a run with a read-only mandate. A durable-peer
+    /// Ask is P, so it commits an `Open` unit in every mode.
+    #[test]
+    fn the_receiver_rule_refuses_exactly_a_shared_internal_call_of_a_read_only_run() {
+        let scopes = [
+            ToolEffect::ReadOnly,
+            ToolEffect::Internal,
+            ToolEffect::Write,
+            ToolEffect::External,
+        ];
+        for read_only in BOOLS {
+            for scope in scopes {
+                for role in [Role::Local, Role::C, Role::R, Role::P] {
+                    let want = read_only && scope == ToolEffect::Internal && role != Role::Local;
+                    assert_eq!(receiver_refuses(read_only, scope, role), want);
+                }
+            }
+        }
+        // An `Internal` call that is not confined and not verified is never
+        // Local, so a read-only receiver refuses it.
+        for class in CLASSES {
+            for retriable in BOOLS {
+                let role = role(ToolEffect::Internal, class, false, false, retriable);
+                assert_ne!(role, Role::Local);
+                assert!(receiver_refuses(true, ToolEffect::Internal, role));
+            }
+        }
+        // The durable-peer Ask: `(Internal, Irreversible)`, declared.
+        let ask = role(
+            ToolEffect::Internal,
+            Reversibility::Irreversible,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(ask, Role::P);
+        assert_eq!(settle(Phase::Open, Some(ask), false), Phase::Committed);
     }
 
     const CLASSES: [Reversibility; 4] = [

@@ -78,6 +78,12 @@
 //!   [`kernel::fan_out_bound`], so each delegation runs inline (issue
 //!   #3006). Under `Shadow` each sibling counts as one opaque P step of
 //!   the parent unit.
+//! - A durable-peer Ask is one opaque P step in every mode (issue #3007).
+//!   It folds once, when its message goes out, and its reply folds as not
+//!   run. A run with a read-only mandate refuses each `Internal` call that
+//!   is not Local, by [`kernel::receiver_refuses`]. Under `Enforce` the
+//!   workflow denies the call with [`RECEIVER_READ_ONLY`]. Under `Shadow`
+//!   it counts the call in `receiver_refusals`.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -119,8 +125,10 @@ pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
 pub use mode::{CeilingRefused, effective};
 pub(crate) use mode::{RevRun, check_ceiling, read_mode};
+pub use turn::RECEIVER_READ_ONLY;
 pub(crate) use turn::{
-    Bound, Modifiers, NO_DECISION, bounds, read_turn, recorded_class, waived, with_table,
+    Bound, Modifiers, NO_DECISION, bounds, read_turn, receiver, recorded_class, table_term, waived,
+    with_table,
 };
 pub use unit::{Phase, Role};
 pub use waiver::{

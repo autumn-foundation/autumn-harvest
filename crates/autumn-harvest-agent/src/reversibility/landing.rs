@@ -22,16 +22,9 @@ pub enum Reached<'a> {
     /// unreadable or timed-out approval, an interrupted approval wait, a
     /// round placeholder and a refused peer send each end here.
     ///
-    /// The fold of such a call changes nothing, because only a call that
-    /// ran can lack its approval. So the workflow skips the fold, and the
-    /// variant keeps the table of the record total.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the workflow skips the fold of a call that did not run"
-        )
-    )]
+    /// The workflow skips the fold of a call that it never started. A
+    /// started `delegate` that the workflow refuses before any child runs
+    /// or any message goes out folds here (issue #3007).
     NotRun,
     /// The call ended on an authorization ask: an outcome with
     /// `authorization`, a refused connect or an interrupted connect wait.
@@ -44,6 +37,10 @@ pub enum Reached<'a> {
     /// The workflow ran a tool of its own and returned this outcome. The
     /// class of the tool is its bound and its outcome class.
     Own(&'a ToolOutcome),
+    /// The workflow sent the message of a durable-peer Ask (issue #3007).
+    /// The send is the effect, so the call lands at its bound. Its reply,
+    /// a timeout included, folds as not run.
+    Sent,
 }
 
 /// The landing of a call from its path and its outcome (section 5.3 of
@@ -52,6 +49,8 @@ pub enum Reached<'a> {
 /// - A call that did not run or that asked for an authorization lands
 ///   [`Landed::Nothing`].
 /// - An interrupted call lands [`Landed::Unknown`].
+/// - A sent durable-peer Ask lands [`Landed::Effect`]. The receiver runs
+///   its own op, so the caller reads no outcome class.
 /// - An outcome that is not an error lands [`Landed::Effect`] when its
 ///   class is set. A workflow-run tool always has its class.
 /// - An error lands [`Landed::Unknown`]. Phase 1 cannot tell a refusal
@@ -63,6 +62,7 @@ pub const fn landed_v1(reached: &Reached<'_>) -> Landed {
     match reached {
         Reached::NotRun | Reached::Asked => Landed::Nothing,
         Reached::Interrupted => Landed::Unknown,
+        Reached::Sent => Landed::Effect,
         Reached::Ran(outcome) => {
             if !outcome.is_error && outcome.class.is_some() {
                 Landed::Effect
@@ -104,7 +104,11 @@ pub fn fold_v1(
 ) -> (Option<Role>, bool) {
     let latest = match reached {
         Reached::Ran(outcome) => outcome.class.as_ref().or(bound),
-        Reached::NotRun | Reached::Asked | Reached::Interrupted | Reached::Own(_) => bound,
+        Reached::NotRun
+        | Reached::Asked
+        | Reached::Interrupted
+        | Reached::Own(_)
+        | Reached::Sent => bound,
     };
     let verified = latest.is_some_and(|class| kernel::verified(&class.basis));
     let bound_role = kernel::role_of(bound);
@@ -230,6 +234,7 @@ mod tests {
             (Reached::Ran(&dropped), Landed::Unknown),
             (Reached::Own(&ran(None, false)), Landed::Effect),
             (Reached::Own(&ran(None, true)), Landed::Unknown),
+            (Reached::Sent, Landed::Effect),
         ];
         for (reached, landed) in cases {
             assert_eq!(landed_v1(&reached), landed, "{reached:?}");
@@ -382,5 +387,24 @@ mod tests {
             fold_v1(None, &Reached::Ran(&done), false),
             (Some(Role::P), false)
         );
+    }
+
+    /// Issue #3007. A sent durable-peer Ask lands as P at its send, with no
+    /// violation, so it commits an `Open` unit. A refused send lands
+    /// nothing and keeps the phase.
+    #[test]
+    fn a_sent_ask_commits_and_a_refused_send_lands_nothing() {
+        use crate::reversibility::{RevMode, WorkflowRun, workflow_run::Case};
+        let ask = WorkflowRun::DurableDelegate.class(Case {
+            mode: RevMode::Shadow,
+            read_only_mandate: true,
+            draw_effects: None,
+        });
+        let (role, violation) = fold_v1(Some(&ask), &Reached::Sent, false);
+        assert_eq!((role, violation), (Some(Role::P), false));
+        assert_eq!(settle(Phase::Open, role, violation), Phase::Committed);
+        let (role, violation) = fold_v1(Some(&ask), &Reached::NotRun, false);
+        assert_eq!((role, violation), (None, false));
+        assert_eq!(settle(Phase::Open, role, violation), Phase::Open);
     }
 }

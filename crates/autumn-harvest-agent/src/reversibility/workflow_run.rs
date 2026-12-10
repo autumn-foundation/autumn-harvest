@@ -100,6 +100,8 @@ pub struct Case<'a> {
     /// The effective mode of the run.
     pub mode: RevMode,
     /// Whether the outbound mandate of a durable delegation is read-only.
+    /// No row reads it after issue #2994. Question 18 of the phase 1
+    /// record keeps it for a recorded fact that could change the row.
     pub read_only_mandate: bool,
     /// The tool effects of each sweep draw. `None` means that the caller
     /// does not know them, which reads as effects wider than `ReadOnly`.
@@ -179,10 +181,10 @@ impl WorkflowRun {
     ///
     /// - The four tools that only change the run are `Clean` and Local in
     ///   every case.
-    /// - A durable `delegate` stays `Irreversible`, because the receiver
-    ///   keeps its Local effects. It is Local only under `Enforce` with a
-    ///   read-only outbound mandate. The drain precondition of `Enforce`
-    ///   guarantees a receiver that refuses each shared call then.
+    /// - A durable `delegate` is `Irreversible` and not Local in every
+    ///   case (issue #2994). The receiver keeps its effects, and the
+    ///   caller cannot see the mode of the receiver. A read-only receiver
+    ///   also runs app `ReadOnly` tools, which are not Local.
     /// - A `sweep` is Local under `Enforce`, which gates each draw. Under
     ///   `Shadow` it is Local only when each draw is read-only. An
     ///   `Internal` draw can run an unconfined app tool.
@@ -193,10 +195,7 @@ impl WorkflowRun {
             Self::Followup | Self::SaveProgress | Self::StateMemory | Self::InlineDelegate => {
                 (Reversibility::Clean, true)
             }
-            Self::DurableDelegate => {
-                let local = matches!(case.mode, RevMode::Enforce) && case.read_only_mandate;
-                (Reversibility::Irreversible, local)
-            }
+            Self::DurableDelegate => (Reversibility::Irreversible, false),
             Self::Sweep => match case.mode {
                 RevMode::Enforce => (Reversibility::Clean, true),
                 RevMode::Shadow if case.read_only_draws() => (Reversibility::Clean, true),

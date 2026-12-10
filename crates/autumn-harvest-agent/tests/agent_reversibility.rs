@@ -838,14 +838,9 @@ mod workflow_run {
             WorkflowRun::SaveProgress | WorkflowRun::StateMemory | WorkflowRun::InlineDelegate => {
                 (local(Clean), false)
             }
-            WorkflowRun::DurableDelegate => {
-                let row = if case.mode == RevMode::Enforce && case.read_only_mandate {
-                    local(Irreversible)
-                } else {
-                    pivot
-                };
-                (row, false)
-            }
+            // A durable-peer Ask is P in every case, also with a read-only
+            // mandate (issue #2994).
+            WorkflowRun::DurableDelegate => (pivot, false),
             WorkflowRun::Sweep => {
                 let row = match case.mode {
                     RevMode::Enforce => local(Clean),
@@ -890,7 +885,7 @@ mod workflow_run {
             draw_effects,
         };
         let rows = [
-            (DurableDelegate, case(Enforce, true, None), Role::Local),
+            (DurableDelegate, case(Enforce, true, None), Role::P),
             (DurableDelegate, case(Enforce, false, None), Role::P),
             (DurableDelegate, case(Shadow, true, None), Role::P),
             (Sweep, case(Enforce, false, Some(&internal)), Role::Local),
@@ -941,8 +936,13 @@ mod workflow_run {
         check_named_rows();
 
         // The HarnessVerified rows sit on the fixed list after the two
-        // native reads.
-        let listed: Vec<Entry> = WorkflowRun::ALL.into_iter().map(Entry::Workflow).collect();
+        // native reads. A durable `delegate` has no Local case, so it has no
+        // entry (issue #2994).
+        let listed: Vec<Entry> = WorkflowRun::ALL
+            .into_iter()
+            .filter(|tool| *tool != WorkflowRun::DurableDelegate)
+            .map(Entry::Workflow)
+            .collect();
         assert_eq!(HARNESS_VERIFIED[2..], listed[..]);
 
         // The workflow intercepts each name only with its setting.
@@ -1009,6 +1009,93 @@ mod workflow_run {
         let class = declared_class(store.as_ref());
         assert_eq!(class.basis, Basis::Declared);
         assert_eq!(kernel::role_of(Some(&class)), Role::R);
+    }
+
+    /// Section 5.4 of the phase 1 record (#2994). Each entry on
+    /// [`HARNESS_VERIFIED`] declares `Clean` in each case that gives it the
+    /// basis. A verified `Irreversible` Local call would keep its bound on a
+    /// worker that lost the basis, so such an entry reopens the decision.
+    #[test]
+    fn every_harness_verified_builtin_declares_clean() {
+        let rows = super::native_rows();
+        let mut checked = 0_u32;
+        for entry in HARNESS_VERIFIED {
+            match entry {
+                Entry::Builtin(name) => {
+                    let (tool, _) = rows.iter().find(|(_, row)| row.name == name).unwrap();
+                    let class = declared_class(tool.as_ref());
+                    assert_eq!(class.basis, Basis::HarnessVerified, "{name}");
+                    assert_eq!(class.class, Reversibility::Clean, "{name}");
+                    checked += 1;
+                }
+                Entry::Workflow(tool) => {
+                    for mode in MODES {
+                        for read_only_mandate in [false, true] {
+                            for effects in draw_effects() {
+                                let case = Case {
+                                    mode,
+                                    read_only_mandate,
+                                    draw_effects: effects.as_ref(),
+                                };
+                                let class = tool.class(case);
+                                if class.basis == Basis::HarnessVerified {
+                                    assert_eq!(class.class, Reversibility::Clean, "{tool:?}");
+                                    checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 2, "each workflow entry has a verified case");
+    }
+
+    /// Section 5.4 of the phase 1 record (#2994). The receiver rule refuses
+    /// no Local call and no call without a read-only mandate. It refuses an
+    /// `Internal` call that is not Local under a read-only mandate.
+    #[test]
+    fn the_receiver_rule_refuses_only_a_shared_internal_call_of_a_read_only_receiver() {
+        use ToolEffect::{External, Internal, ReadOnly, Write};
+        for scope in [ReadOnly, Internal, Write, External] {
+            for role in [Role::Local, Role::C, Role::R, Role::P] {
+                assert!(!kernel::receiver_refuses(false, scope, role));
+                let refused = kernel::receiver_refuses(true, scope, role);
+                assert_eq!(refused, scope == Internal && role != Role::Local);
+            }
+        }
+        // A durable-peer Ask is P, so a read-only receiver cannot forward it.
+        let ask = WorkflowRun::DurableDelegate.class(Case {
+            mode: RevMode::Enforce,
+            read_only_mandate: true,
+            draw_effects: None,
+        });
+        let role = kernel::role_of(Some(&ask));
+        assert!(kernel::receiver_refuses(true, ask.scope, role));
+        // An inline Ask, a confined call and a verified call are Local.
+        let inline = WorkflowRun::InlineDelegate.class(Case {
+            mode: RevMode::Enforce,
+            read_only_mandate: true,
+            draw_effects: None,
+        });
+        assert!(!kernel::receiver_refuses(
+            true,
+            inline.scope,
+            kernel::role_of(Some(&inline)),
+        ));
+        let mut confined = CallClass::new(Internal, Reversibility::Clean, Basis::Declared);
+        confined.confined = true;
+        assert_eq!(kernel::role_of(Some(&confined)), Role::Local);
+        // An app `Internal` tool that is neither confined nor verified is
+        // never Local (V9).
+        for class in [
+            Reversibility::Clean,
+            Reversibility::Residue,
+            Reversibility::Irreversible,
+        ] {
+            let app = CallClass::new(Internal, class, Basis::Declared);
+            assert_ne!(kernel::role_of(Some(&app)), Role::Local, "{class:?}");
+        }
     }
 }
 

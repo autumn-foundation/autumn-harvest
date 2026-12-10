@@ -44,6 +44,11 @@ pub const UNCLASSIFIED: &str =
 /// The reason that the workflow gives a call with no recorded decision.
 pub const NO_DECISION: &str = "no recorded decision";
 
+/// The reason of the `Enforce` denial of the receiver rule (issue #3007).
+/// A run with a read-only mandate refuses each `Internal` call that is not
+/// Local.
+pub const RECEIVER_READ_ONLY: &str = "this run may only read data";
+
 /// The modifiers of a table cell that the turn records.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers {
@@ -244,6 +249,13 @@ const fn gate_of(decision: &ToolDecision) -> Gate {
 /// - A turn with calls and no classes counts in `unclassified_turns`.
 ///   Under `Enforce` each of its calls that the workflow does not run
 ///   itself is denied with [`UNCLASSIFIED`].
+/// - `read_only_mandate` is the `read_only` flag of the task mandate. The
+///   receiver rule then refuses each `Internal` call that is not Local
+///   (issue #3007). Under `Enforce` such a call is denied with
+///   [`RECEIVER_READ_ONLY`], so no waiver, no `attended` and no app Allow
+///   lowers it. Under `Shadow` it counts in `receiver_refusals`.
+/// - A call adds to one load count at most. A table Deny wins, then the
+///   receiver rule, then a table Ask. An app Deny adds no load.
 /// - Under `Enforce` the result holds one decision for each call. Under
 ///   `Shadow` it is `None`, so the recorded decisions stand.
 ///
@@ -257,6 +269,7 @@ pub fn read_turn(
     turn: &ModelTurn,
     workflow: &[Option<CallClass>],
     attended: bool,
+    read_only_mandate: bool,
     rev: &mut RevCounters,
 ) -> Option<Vec<ToolDecision>> {
     if !run.is_on() {
@@ -298,16 +311,42 @@ pub fn read_turn(
         } else {
             term.rank() > gate_of(&recorded).rank()
         };
-        if added {
+        let refused = receiver(read_only_mandate, class);
+        let denied = gate_of(&recorded) == Gate::Deny;
+        if added && term == Gate::Deny {
+            rev.add_load(term, kernel::gated_class(Some(class)));
+        } else if refused && !denied {
+            rev.receiver_refusals = rev.receiver_refusals.saturating_add(1);
+        } else if added {
             rev.add_load(term, kernel::gated_class(Some(class)));
         }
-        decisions.push(if own.is_some() {
+        let decision = if own.is_some() {
             strictest(recorded, table_decision(term, class))
         } else {
             recorded
+        };
+        decisions.push(if refused {
+            strictest(
+                decision,
+                ToolDecision::Deny {
+                    reason: RECEIVER_READ_ONLY.to_owned(),
+                },
+            )
+        } else {
+            decision
         });
     }
     enforce.then_some(decisions)
+}
+
+/// Whether the receiver rule refuses a call of `class` in a run whose
+/// mandate is read-only when `read_only_mandate` holds (issue #3007).
+///
+/// The scope is the recorded scope before the `ReadOnly` fold, which would
+/// refuse every app read. The role is the role of the recorded class.
+#[must_use]
+pub const fn receiver(read_only_mandate: bool, class: &CallClass) -> bool {
+    kernel::receiver_refuses(read_only_mandate, class.scope, kernel::role_of(Some(class)))
 }
 
 /// The class that the gate reads for the call at `at`: the class of a
@@ -340,18 +379,23 @@ pub struct Bound {
     /// Term 1 of the final rule: the table cell after the modifiers. A
     /// call with no class reads the top cell, which asks.
     pub table: Gate,
+    /// Term 3 of the final rule refused the call: the receiver rule of a
+    /// run with a read-only mandate (issue #3007). The pivot rule then adds
+    /// no load of its own.
+    pub refused: bool,
 }
 
 /// The bound of each call of a recorded turn of an opted-in run.
 ///
-/// `workflow` and `attended` are the inputs of [`read_turn`], which reads
-/// the turn first. So each recorded class is already known to be inside
+/// `workflow`, `attended` and `read_only_mandate` are the inputs of
+/// [`read_turn`], which reads the turn first. So each recorded class is already known to be inside
 /// the vocab. An `Off` run reads nothing and gets an empty list.
 pub fn bounds(
     run: RevRun,
     turn: &ModelTurn,
     workflow: &[Option<CallClass>],
     attended: bool,
+    read_only_mandate: bool,
 ) -> Vec<Bound> {
     if !run.is_on() {
         return Vec::new();
@@ -368,6 +412,7 @@ pub fn bounds(
             Bound {
                 class: class.cloned(),
                 table,
+                refused: class.is_some_and(|class| receiver(read_only_mandate, class)),
             }
         })
         .collect()
@@ -539,7 +584,8 @@ mod tests {
                         for (run, recorded) in [(SHADOW, shadow), (ENFORCE, enforce)] {
                             let mut rev = RevCounters::default();
                             let recorded_turn = turn(vec![recorded.clone()], vec![call.clone()]);
-                            let out = read_turn(run, &recorded_turn, &[None], false, &mut rev);
+                            let out =
+                                read_turn(run, &recorded_turn, &[None], false, false, &mut rev);
                             let kept = (run.mode == RevMode::Enforce).then(|| vec![recorded]);
                             assert_eq!(out, kept, "{call:?} {gate:?} {run:?}");
                             assert_eq!(rev.would_ask, ask, "{call:?} {gate:?} {run:?}");
@@ -576,7 +622,10 @@ mod tests {
         assert_eq!(shadow, ToolDecision::Allow);
         let mut rev = RevCounters::default();
         let recorded = turn(vec![shadow], vec![call]);
-        assert_eq!(read_turn(SHADOW, &recorded, &[None], false, &mut rev), None);
+        assert_eq!(
+            read_turn(SHADOW, &recorded, &[None], false, false, &mut rev),
+            None
+        );
         assert_eq!(rev.would_ask, cells("external_irreversible"));
     }
 
@@ -604,7 +653,7 @@ mod tests {
 
         let mut rev = RevCounters::default();
         assert_eq!(
-            read_turn(SHADOW, &recorded, &workflow, false, &mut rev),
+            read_turn(SHADOW, &recorded, &workflow, false, false, &mut rev),
             None
         );
         assert_eq!(rev.would_ask, cells("internal_irreversible"));
@@ -619,7 +668,7 @@ mod tests {
         );
 
         let mut rev = RevCounters::default();
-        let out = read_turn(ENFORCE, &recorded, &workflow, false, &mut rev);
+        let out = read_turn(ENFORCE, &recorded, &workflow, false, false, &mut rev);
         assert_eq!(
             out,
             Some(vec![
@@ -634,7 +683,7 @@ mod tests {
         let mut waived = recorded;
         waived.waived = vec![0];
         let mut rev = RevCounters::default();
-        let out = read_turn(ENFORCE, &waived, &workflow, false, &mut rev);
+        let out = read_turn(ENFORCE, &waived, &workflow, false, false, &mut rev);
         assert_eq!(
             out.and_then(|decisions| decisions.into_iter().next()),
             Some(table_decision(Gate::Ask, &durable))
@@ -657,14 +706,14 @@ mod tests {
 
         let mut rev = RevCounters::default();
         assert_eq!(
-            read_turn(SHADOW, &recorded, &workflow, false, &mut rev),
+            read_turn(SHADOW, &recorded, &workflow, false, false, &mut rev),
             None
         );
         assert_eq!(rev.unclassified_turns, 1);
         assert!(rev.would_ask.is_empty());
 
         let mut rev = RevCounters::default();
-        let out = read_turn(ENFORCE, &recorded, &workflow, false, &mut rev);
+        let out = read_turn(ENFORCE, &recorded, &workflow, false, false, &mut rev);
         assert_eq!(
             out,
             Some(vec![
@@ -680,7 +729,7 @@ mod tests {
         // A turn with no calls has no classes and is not unclassified.
         let mut rev = RevCounters::default();
         let empty = turn(Vec::new(), Vec::new());
-        assert_eq!(read_turn(SHADOW, &empty, &[], false, &mut rev), None);
+        assert_eq!(read_turn(SHADOW, &empty, &[], false, false, &mut rev), None);
         assert!(rev.is_empty());
     }
 
@@ -707,30 +756,36 @@ mod tests {
         recorded.waived = vec![0, 1];
         let workflow = [None, Some(inline.clone())];
         assert_eq!(
-            bounds(SHADOW, &recorded, &workflow, false),
+            bounds(SHADOW, &recorded, &workflow, false, false),
             vec![
                 Bound {
                     class: Some(email),
                     table: Gate::Allow,
+                    refused: false,
                 },
                 Bound {
                     class: Some(inline),
                     table: Gate::Allow,
+                    refused: false,
                 },
             ]
         );
         recorded.classes.clear();
         assert_eq!(
-            bounds(SHADOW, &recorded, &[None, None], false),
+            bounds(SHADOW, &recorded, &[None, None], false, false),
             vec![
                 Bound {
                     class: None,
                     table: Gate::Ask,
+                    refused: false,
                 };
                 2
             ]
         );
-        assert_eq!(bounds(RevRun::OFF, &recorded, &[None, None], false), []);
+        assert_eq!(
+            bounds(RevRun::OFF, &recorded, &[None, None], false, false),
+            []
+        );
     }
 
     /// A run with no opt-in reads nothing and counts nothing.
@@ -739,7 +794,7 @@ mod tests {
         let mut rev = RevCounters::default();
         let recorded = turn(vec![ToolDecision::Allow], Vec::new());
         assert_eq!(
-            read_turn(RevRun::OFF, &recorded, &[None], false, &mut rev),
+            read_turn(RevRun::OFF, &recorded, &[None], false, false, &mut rev),
             None
         );
         assert!(rev.is_empty());
@@ -765,13 +820,13 @@ mod tests {
             vec![clean, wide],
         );
         let mut rev = RevCounters::default();
-        read_turn(SHADOW, &recorded, &[None, None], true, &mut rev);
+        read_turn(SHADOW, &recorded, &[None, None], true, false, &mut rev);
         assert_eq!(rev.would_ask, cells("external_irreversible"));
         assert_eq!(rev.attended_calls, rev.calls);
 
         recorded.waived = vec![1];
         let mut rev = RevCounters::default();
-        read_turn(SHADOW, &recorded, &[None, None], true, &mut rev);
+        read_turn(SHADOW, &recorded, &[None, None], true, false, &mut rev);
         assert!(rev.would_ask.is_empty(), "{rev:?}");
     }
 
@@ -969,6 +1024,7 @@ mod tests {
             &recorded,
             &[None],
             false,
+            false,
             &mut RevCounters::default(),
         );
     }
@@ -987,6 +1043,7 @@ mod tests {
             SHADOW,
             &recorded,
             &[None],
+            false,
             false,
             &mut RevCounters::default(),
         );

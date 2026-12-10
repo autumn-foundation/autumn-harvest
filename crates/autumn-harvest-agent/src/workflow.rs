@@ -80,9 +80,9 @@ use crate::reversibility::kernel::{self, Gate};
 use crate::reversibility::landing::{Reached, fold_v1};
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
-    Bound, CallClass, Case, Demotion, NO_DECISION, RevCounters, RevMode, RevRun, RevTurn, Waiver,
-    bounds, demote, demoted_class, mandate_waivers, native_key, read_mode, read_turn, rev_call,
-    segment_waivers, workflow_run,
+    Bound, CallClass, Case, Demotion, Modifiers, NO_DECISION, RECEIVER_READ_ONLY, RevCounters,
+    RevMode, RevRun, RevTurn, Waiver, bounds, demote, demoted_class, mandate_waivers, native_key,
+    read_mode, read_turn, receiver, rev_call, segment_waivers, table_term, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -2106,8 +2106,24 @@ fn gate_turn(
         })
         .collect();
     let attended = run.task.attended;
-    let decisions = read_turn(tree.mode, turn, &own, attended, &mut tree.rev);
-    (decisions, bounds(tree.mode, turn, &own, attended))
+    let read_only = read_only_mandate(run.task);
+    let decisions = read_turn(tree.mode, turn, &own, attended, read_only, &mut tree.rev);
+    (
+        decisions,
+        bounds(tree.mode, turn, &own, attended, read_only),
+    )
+}
+
+/// The signal of the receiver rule: the `read_only` flag of the task
+/// mandate (issue #3007).
+///
+/// A peer segment takes the inbound mandate, and child tasks carry it. The
+/// flag `task.read_only` is not the signal, because a heartbeat and a
+/// follow-up set it too. They still run the memory tool.
+fn read_only_mandate(task: &AgentTask) -> bool {
+    task.mandate
+        .as_ref()
+        .is_some_and(|mandate| mandate.read_only)
 }
 
 /// The class of a call that the workflow runs itself, or `None` for any
@@ -2118,8 +2134,9 @@ fn gate_turn(
 /// is durable when its peer names a durable agent.
 ///
 /// - No class row reads the read-only flag of the outbound mandate after
-///   issue #2994, so the case passes `false`. Issue #3007 builds the
-///   durable-peer roles.
+///   issue #2994, so the case passes `false`. A durable `delegate` is P in
+///   every case (issue #3007). [`decide`] reads the class of each call
+///   again after an `Edit`.
 /// - The draw effects of a `sweep` are not known before it runs. Unknown
 ///   draw effects read as effects wider than `ReadOnly`, which fails
 ///   closed. Issue #3008 counts each sweep.
@@ -2465,7 +2482,7 @@ fn park(tree: &mut Tree, slot: Slot<'_>, decision: ToolDecision) -> ToolDecision
         ToolDecision::RequireApproval { .. } => Gate::Ask,
         ToolDecision::Deny { .. } => Gate::Deny,
     };
-    if pivot_load(gate.pivot, bound.table, recorded) {
+    if !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
         tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
     }
     tree.unit.park(gate, decision)
@@ -2530,8 +2547,12 @@ async fn gated_call(
 /// Run a call that a person approved. The approval releases the flow
 /// rules that the call tripped. An approval of a pivot-rule Ask opens the
 /// next unit (issue #3002). An `Edit` is such an approval too (issue
-/// #3003). The bound stays the class of the unedited call. Issue #3007
-/// reads the bound of an edited durable `delegate` again.
+/// #3003).
+///
+/// An `Edit` can change the peer of a `delegate`, so the workflow reads the
+/// bound of the edited call again (issue #3007). The receiver rule then
+/// reads the new bound too. A harness tool keeps its bound, because its
+/// class follows the tool name, and an `Edit` cannot change the name.
 async fn approved_call(
     ctx: &WorkflowContext,
     run: Run<'_>,
@@ -2540,12 +2561,56 @@ async fn approved_call(
     slot: Slot<'_>,
     call: ToolCall,
 ) -> Result<ToolOutcome, String> {
+    let edited = slot
+        .bound
+        .and_then(|bound| edited_bound(run, tree, bound, &call));
+    let slot = edited.as_ref().map_or(slot, |bound| Slot {
+        bound: Some(bound),
+        ..slot
+    });
+    // An edited bound is refused only when the decision before the `Edit`
+    // was not, so the call counts one refusal at most.
+    if edited.as_ref().is_some_and(|bound| bound.refused) {
+        if !tree.unit.shadow {
+            return Ok(ToolOutcome::error(&format!(
+                "denied by policy: {RECEIVER_READ_ONLY}"
+            )));
+        }
+        tree.rev.receiver_refusals = tree.rev.receiver_refusals.saturating_add(1);
+    }
     slot.exercise(tree);
     slot.release(tree);
     let step = UnitStep::start(tree, slot, &call.name, true);
     let (outcome, path) = run_tool(ctx, run, progress, tree, slot, call).await?;
     UnitStep::finish(step, tree, path.reached(&outcome));
     Ok(outcome)
+}
+
+/// The bound of a workflow-run call that a person edited, or `None` when
+/// the bound stays (issue #3007).
+///
+/// Only a workflow-run tool can change its class with its arguments. A
+/// demoted tool keeps its demoted bound. An edited bound takes no waiver,
+/// because the turn matched none for a tool that the workflow runs. A new
+/// receiver refusal is set only when the old bound had none, so a call
+/// counts one refusal at most.
+fn edited_bound(run: Run<'_>, tree: &Tree, bound: &Bound, call: &ToolCall) -> Option<Bound> {
+    if tree.demoted.contains_key(&native_key(&call.name)) {
+        return None;
+    }
+    let class = workflow_class(run, tree.mode.mode, call)?;
+    if bound.class.as_ref() == Some(&class) {
+        return None;
+    }
+    let modifiers = Modifiers {
+        waived: false,
+        attended: run.task.attended,
+    };
+    Some(Bound {
+        table: table_term(&class, modifiers),
+        refused: !bound.refused && receiver(read_only_mandate(run.task), &class),
+        class: Some(class),
+    })
 }
 
 /// One call as a step of the unit of its run tree (issue #3002).
@@ -2573,7 +2638,9 @@ impl<'a> UnitStep<'a> {
         let bound = slot.bound?;
         let gate = tree.unit.gate(bound.class.as_ref());
         let recorded = if approved { Gate::Ask } else { Gate::Allow };
-        if pivot_load(gate.pivot, bound.table, recorded) {
+        // A call that the receiver rule refused counted there. Under
+        // `Shadow` it runs, but its pivot Ask adds no second load.
+        if !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
             tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
         }
         let unapproved = tree.unit.dispatch(gate, approved, &mut tree.rev);
@@ -2593,6 +2660,10 @@ impl<'a> UnitStep<'a> {
     /// that the gate read at the start of the round.
     fn finish(step: Option<Self>, tree: &mut Tree, reached: Reached<'_>) {
         if let Some(step) = step {
+            // A sent durable-peer Ask is one opaque step (issue #3007).
+            if matches!(reached, Reached::Sent) {
+                tree.rev.opaque_steps = tree.rev.opaque_steps.saturating_add(1);
+            }
             let (role, violation) = fold_v1(step.bound, &reached, step.unapproved);
             tree.unit.settle(role, violation, &mut tree.rev);
             if violation {
@@ -2616,6 +2687,12 @@ enum Path {
     Asked,
     /// An interrupt won the race against the call.
     Interrupted,
+    /// The message of a durable-peer Ask went out (issue #3007). The
+    /// reply does not change the landing.
+    Sent,
+    /// The workflow refused a tool of its own before it acted: a refused
+    /// delegation or a refused peer send.
+    NotRun,
 }
 
 impl Path {
@@ -2626,6 +2703,8 @@ impl Path {
             Self::Own => Reached::Own(outcome),
             Self::Asked => Reached::Asked,
             Self::Interrupted => Reached::Interrupted,
+            Self::Sent => Reached::Sent,
+            Self::NotRun => Reached::NotRun,
         }
     }
 }
@@ -2779,9 +2858,7 @@ async fn run_tool(
     // Under a mandate, the workflow owns the name `delegate`, even with no
     // peer to ask. Such a call gets a named refusal.
     if let Some(agent) = run.agent.filter(|_| call.name == DELEGATE_TOOL) {
-        return delegate(ctx, run, agent, progress, tree, &call)
-            .await
-            .map(own);
+        return delegate(ctx, run, agent, progress, tree, &call).await;
     }
     // The body comes from the recorded task, so the activity needs no
     // lookup (issue #2373). A run with no skills offers no such tool.
@@ -3195,6 +3272,11 @@ fn nested_units(records: &[DelegationRecord]) -> u32 {
 /// sees nothing else of the parent. Its model calls and tool calls are
 /// activities of this workflow, so replay sends none of them again. Only
 /// its final answer returns, as the tool result.
+///
+/// Returns the outcome and its path. A refusal before any child runs or any
+/// message goes out took [`Path::NotRun`]. A durable peer took
+/// [`Path::Sent`] once its message went out, and an inline peer took
+/// [`Path::Own`].
 async fn delegate(
     ctx: &WorkflowContext,
     run: Run<'_>,
@@ -3202,7 +3284,7 @@ async fn delegate(
     progress: &mut Progress,
     tree: &mut Tree,
     call: &ToolCall,
-) -> Result<ToolOutcome, String> {
+) -> Result<(ToolOutcome, Path), String> {
     let task = run.task;
     let admitted = sampled_args(ctx, &call.arguments)
         .ok_or((Refusal::InvalidArguments, String::new()))
@@ -3213,7 +3295,10 @@ async fn delegate(
         });
     let (child, child_input, sample) = match admitted {
         Ok(admitted) => admitted,
-        Err((refusal, name)) => return Ok(refuse_delegation(agent, tree, refusal, &name)),
+        Err((refusal, name)) => {
+            let refused = refuse_delegation(agent, tree, refusal, &name);
+            return Ok((refused, Path::NotRun));
+        }
     };
     let Admitted {
         mandate,
@@ -3231,7 +3316,8 @@ async fn delegate(
     // its draws.
     if sample.is_some() {
         let refusal = Refusal::StrategyNeedsDurablePeer;
-        return Ok(refuse_delegation(agent, tree, refusal, &peer.name));
+        let refused = refuse_delegation(agent, tree, refusal, &peer.name);
+        return Ok((refused, Path::NotRun));
     }
     tree.delegations = tree.delegations.saturating_add(1);
     let run_id = format!("{}:d{}", tree.root, tree.delegations);
@@ -3285,7 +3371,7 @@ async fn delegate(
     });
     AnswerRoom::of(ctx, task).put(tree, peer, &mut outcome, &child.last_text);
     let outcome = outcome.to_string();
-    Ok(ToolOutcome {
+    let outcome = ToolOutcome {
         content: outcome,
         is_error: stop != AgentStop::Completed,
         workspace: None,
@@ -3295,7 +3381,8 @@ async fn delegate(
         irreversible: Vec::new(),
         kind: None,
         unknown: None,
-    })
+    };
+    Ok((outcome, Path::Own))
 }
 
 /// Run one `sweep` call as an `agent_sweep` child (issue #2716).
@@ -3767,6 +3854,10 @@ fn merge_child(
 /// The send is recorded with the key `<from>:<seq>`, so replay does not send
 /// it again. The reply is a durable promise. The caller races it against the
 /// reply deadline, and a durable agent also races it against an interrupt.
+///
+/// The call takes [`Path::Sent`] once the message is out. The peer can then
+/// pivot in its own workflow and never reply, so the Ask counts as P at the
+/// send (issue #3007). A refusal before the send takes [`Path::NotRun`].
 async fn durable_peer(
     ctx: &WorkflowContext,
     run: Run<'_>,
@@ -3775,27 +3866,28 @@ async fn durable_peer(
     tree: &mut Tree,
     peer: &Peer,
     ask: Ask,
-) -> Result<ToolOutcome, String> {
+) -> Result<(ToolOutcome, Path), String> {
+    let not_run = |outcome: ToolOutcome| Ok((outcome, Path::NotRun));
     let target = peer.agent.as_deref().and_then(|id| AgentId::parse(id).ok());
     let Some(target) = target else {
-        return Ok(refuse(agent, tree, Refusal::PeerUnavailable, &peer.name));
+        return not_run(refuse(agent, tree, Refusal::PeerUnavailable, &peer.name));
     };
     // A durable peer runs its own op with its own effects. A mandate cannot
     // carry an effect set, so a narrowed run never asks one (issue #2439).
     // A probe never asks one for the same reason (issue #2378).
     if run.task.allowed_effects.is_some() || run.task.probe.is_some() {
-        return Ok(refuse(agent, tree, Refusal::NotPermitted, &peer.name));
+        return not_run(refuse(agent, tree, Refusal::NotPermitted, &peer.name));
     }
     let target_id = target.as_str();
     if target_id == tree.outbox.self_id || tree.outbox.waiting.iter().any(|id| id == target_id) {
-        return Ok(refuse(agent, tree, Refusal::Deadlock, &peer.name));
+        return not_run(refuse(agent, tree, Refusal::Deadlock, &peer.name));
     }
     let mut mandate = match agent
         .mandate
         .outbound(peer, tree.delegations, &tree.exercised)
     {
         Ok(mandate) => mandate,
-        Err(refusal) => return Ok(refuse(agent, tree, refusal, &peer.name)),
+        Err(refusal) => return not_run(refuse(agent, tree, refusal, &peer.name)),
     };
     // A read-only segment sends a read-only mandate, as an inline child
     // inherits it (issue #2319).
@@ -3813,7 +3905,7 @@ async fn durable_peer(
             );
             match admitted {
                 Ok(units) => units,
-                Err(refusal) => return Ok(refuse(agent, tree, refusal, &peer.name)),
+                Err(refusal) => return not_run(refuse(agent, tree, refusal, &peer.name)),
             }
         }
         None => 0,
@@ -3850,7 +3942,7 @@ async fn durable_peer(
         // runs no draw, and its record keeps no unit.
         Ok(()) => tree.delegations = tree.delegations.saturating_add(draws),
         Err(HarvestError::ExternalSignalFailed { .. }) => {
-            return Ok(refuse(agent, tree, Refusal::PeerUnavailable, &peer.name));
+            return not_run(refuse(agent, tree, Refusal::PeerUnavailable, &peer.name));
         }
         Err(other) => return Err(other.to_string()),
     }
@@ -3877,7 +3969,7 @@ async fn durable_peer(
         key,
         verdict_text,
     };
-    Ok(peer_outcome(room, tree, peer, sent, outcome))
+    Ok((peer_outcome(room, tree, peer, sent, outcome), Path::Sent))
 }
 
 /// What a `delegate` call asks a durable peer.
@@ -5323,6 +5415,7 @@ mod tests {
         let bound = Bound {
             class: Some(email.clone()),
             table: Gate::Allow,
+            refused: false,
         };
         let slot = Slot {
             bound: Some(&bound),
@@ -5381,6 +5474,7 @@ mod tests {
         let bound = Bound {
             class: Some(email.clone()),
             table: Gate::Allow,
+            refused: false,
         };
         let slot = Slot {
             bound: Some(&bound),
@@ -5451,6 +5545,7 @@ mod tests {
         let bound = Bound {
             class: Some(local.clone()),
             table: Gate::Allow,
+            refused: false,
         };
         let slot = Slot {
             bound: Some(&bound),
@@ -5490,6 +5585,7 @@ mod tests {
         let bound = Bound {
             class: Some(read),
             table: Gate::Allow,
+            refused: false,
         };
         let slot = Slot {
             bound: Some(&bound),
@@ -5597,6 +5693,162 @@ mod tests {
                 if reason.contains("external call of class irreversible")),
             "{decisions:?}"
         );
+    }
+
+    /// Issue #3007. The receiver rule reads the `read_only` flag of the
+    /// task mandate. A heartbeat tick and a read-only draw set only
+    /// `task.read_only`, so each still runs the memory tool. A run with a
+    /// read-only mandate refuses each `Internal` call that is not Local.
+    #[test]
+    fn the_receiver_rule_reads_the_mandate_and_not_the_read_only_flag() {
+        use crate::reversibility::{Basis, CallClass, Reversibility};
+        use crate::tool::ToolEffect;
+        fn run(task: &AgentTask) -> Run<'_> {
+            Run {
+                task,
+                agent: None,
+                live: false,
+            }
+        }
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: json!({}),
+        };
+        let calls = vec![call("c0", "lookup"), call("c1", MEMORY_TOOL)];
+        let lookup = CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let memory = CallClass {
+            retriable: true,
+            ..CallClass::new(
+                ToolEffect::Internal,
+                Reversibility::Residue,
+                Basis::Declared,
+            )
+        };
+        let turn = ModelTurn {
+            decisions: vec![ToolDecision::Allow, ToolDecision::Allow],
+            classes: vec![lookup, memory],
+            ..ModelTurn::reply(Vec::new(), StopReason::ToolUse, TokenUsage::default())
+        };
+        let enforce = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+        };
+        let denied = |decision: &ToolDecision| matches!(decision, ToolDecision::Deny { reason } if reason == RECEIVER_READ_ONLY);
+
+        // A heartbeat tick and a read-only draw: `task.read_only` only.
+        let tick = AgentTask::new("tick").read_only();
+        let draw = AgentTask::new("draw")
+            .read_only()
+            .mandate(Mandate::new("drawer"));
+        for task in [&tick, &draw] {
+            let mut tree = bare_tree();
+            tree.mode = enforce;
+            let (decisions, bounds) = gate_turn(run(task), &mut tree, &turn, &calls);
+            let decisions = decisions.expect("Enforce returns the decisions");
+            assert!(!decisions.iter().any(denied), "{decisions:?}");
+            assert!(bounds.iter().all(|bound| !bound.refused));
+            assert_eq!(tree.rev.receiver_refusals, 0);
+        }
+
+        // A receiver with a read-only mandate.
+        let mut mandate = Mandate::new("receiver");
+        mandate.read_only = true;
+        let receiver = AgentTask::new("ask").mandate(mandate);
+        let mut tree = bare_tree();
+        tree.mode = enforce;
+        let (decisions, _) = gate_turn(run(&receiver), &mut tree, &turn, &calls);
+        let decisions = decisions.expect("Enforce returns the decisions");
+        assert!(decisions.iter().all(denied), "{decisions:?}");
+
+        // Under `Shadow` nothing changes, and each refusal counts once. The
+        // refusal wins over the table Ask of the same call.
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        let (decisions, bounds) = gate_turn(run(&receiver), &mut tree, &turn, &calls);
+        assert_eq!(decisions, None);
+        assert!(bounds.iter().all(|bound| bound.refused));
+        assert_eq!(tree.rev.receiver_refusals, 2);
+        assert!(tree.rev.would_ask.is_empty(), "the refusal is stricter");
+
+        // An app Deny adds no load of the rule.
+        let app_denies = ModelTurn {
+            decisions: vec![
+                ToolDecision::Deny {
+                    reason: "no".into(),
+                },
+                ToolDecision::Allow,
+            ],
+            ..turn
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        gate_turn(run(&receiver), &mut tree, &app_denies, &calls);
+        assert_eq!(tree.rev.receiver_refusals, 1);
+    }
+
+    /// Issue #3007. An `Edit` that changes the peer of a `delegate` changes
+    /// its bound. An inline Ask is Local, and a durable Ask is P. A receiver
+    /// with a read-only mandate refuses the edited durable Ask.
+    #[test]
+    fn an_edit_reads_the_bound_of_a_delegate_again() {
+        use crate::reversibility::kernel::{Gate, role_of};
+        use crate::reversibility::{Role, WorkflowRun};
+        let id = crate::agent::AgentId::new("peer", "p1").unwrap();
+        let agent = Member {
+            mandate: Mandate::new("root"),
+            peers: vec![
+                Peer::new("inline", "Inline."),
+                Peer::agent("durable", "Durable.", &id),
+            ],
+            sample_schema: false,
+        };
+        let ask = |peer: &str| ToolCall {
+            id: "d".into(),
+            name: DELEGATE_TOOL.into(),
+            arguments: json!({"agent": peer, "task": "t"}),
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        for read_only in [false, true] {
+            let mut mandate = Mandate::new("root");
+            mandate.read_only = read_only;
+            let task = AgentTask::new("x").mandate(mandate);
+            let run = Run {
+                task: &task,
+                agent: Some(&agent),
+                live: false,
+            };
+            let inline = workflow_class(run, RevMode::Shadow, &ask("inline")).unwrap();
+            assert_eq!(role_of(Some(&inline)), Role::Local);
+            let before = Bound {
+                class: Some(inline),
+                table: Gate::Allow,
+                refused: false,
+            };
+            assert_eq!(edited_bound(run, &tree, &before, &ask("inline")), None);
+            let edited = edited_bound(run, &tree, &before, &ask("durable")).unwrap();
+            let durable = WorkflowRun::DurableDelegate.class(Case {
+                mode: RevMode::Shadow,
+                read_only_mandate: false,
+                draw_effects: None,
+            });
+            assert_eq!(edited.class.as_ref(), Some(&durable));
+            assert_eq!(role_of(edited.class.as_ref()), Role::P);
+            assert_eq!(edited.table, Gate::Ask);
+            assert_eq!(edited.refused, read_only, "read_only = {read_only}");
+            // A refused bound before the `Edit` counted already.
+            let refused = Bound {
+                refused: true,
+                ..before
+            };
+            let again = edited_bound(run, &tree, &refused, &ask("durable")).unwrap();
+            assert!(!again.refused);
+        }
     }
 
     /// Issue #2998. The report holds the counters of the tree and of the
