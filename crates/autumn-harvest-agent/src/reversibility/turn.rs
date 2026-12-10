@@ -372,8 +372,10 @@ pub fn read_turn(
             });
             continue;
         };
+        // `calls` keys on the class before a demotion (hub 1.3). The gate
+        // reads the demoted class.
+        rev.add_call(Some(read.base), attended);
         let class = read.gated();
-        rev.add_call(Some(class), attended);
         let term = table_term(class, modifiers_at(turn, own.gates(), at, attended));
         let added = if enforce && !own.gates() {
             term != Gate::Allow && recorded == table_decision(term, class)
@@ -920,6 +922,44 @@ mod tests {
             Some(table_decision(Gate::Ask, &durable))
         );
         assert_eq!(rev.would_ask, cells("internal_irreversible"));
+    }
+
+    /// Hub 1.3, "Cells". A demoted call gates at the top cell, but `calls`
+    /// keys on its declared class. So the counters keep its recorded scope
+    /// and basis (issue #3005).
+    #[test]
+    fn a_demoted_call_counts_at_its_recorded_class() {
+        let recorded_class = CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        let recorded = turn(vec![ToolDecision::Allow], vec![recorded_class]);
+        let demoted = [Own {
+            class: None,
+            demoted: true,
+        }];
+
+        let mut rev = RevCounters::default();
+        let _ = read_turn(
+            SHADOW,
+            &recorded,
+            &demoted,
+            false,
+            RunRules::default(),
+            &mut rev,
+        );
+        let calls: serde_json::Value = serde_json::to_value(rev.calls).unwrap_or_default();
+        assert_eq!(
+            calls,
+            json!({"harness_verified": {"internal_clean": 1}}),
+            "the call counts at its recorded scope and basis, not at the top cell"
+        );
+        assert_eq!(
+            rev.would_ask,
+            cells("external_irreversible"),
+            "the gate still reads the top cell"
+        );
     }
 
     /// Record row 8, `Shadow` half. A turn with no classes counts as
