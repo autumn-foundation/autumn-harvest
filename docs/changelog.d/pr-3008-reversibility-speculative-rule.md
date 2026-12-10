@@ -27,8 +27,11 @@ bytes as before.
   sweep reads its draw effects from `task.allowed_effects`, and a task
   with no bound fails closed to P. Only a sweep that starts its child
   counts. A strategy op of a durable agent counts one opaque step for a
-  draw batch that may write. `SweepInput` and `SampleInput` carry the mode
-  as `reversibility`, which is absent for an `Off` run.
+  draw batch that may write. `SweepInput` and `SampleInput` carry the
+  opt-in of the caller as `reversibility`, which is absent for an `Off`
+  run. `agent_sample` reads its effective mode with the harness ceiling,
+  under the patch, before its draws. So a raw `enforce` from a client
+  never clamps a draw below the ceiling.
 - `Enforce` stays refused by the harness until #3031. #3030 owns record
   row 15 and acceptance criterion 8.3. #3009 owns the metrics.
 

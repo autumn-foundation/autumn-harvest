@@ -28,7 +28,7 @@ use autumn_harvest::time::Timestamp;
 use super::kernel::{self, Gate, Gated};
 use super::{
     Basis, CallClass, RevCounters, RevMode, RevRun, Reversibility, Waiver, declared_class,
-    waiver_live,
+    demoted_class, waiver_live,
 };
 use crate::harness::strictest;
 use crate::policy::ToolDecision;
@@ -293,11 +293,9 @@ const fn gate_of(decision: &ToolDecision) -> Gate {
 /// Read the recorded turn of a run, count it into `rev`, and return the
 /// decisions under `Enforce`.
 ///
-/// `workflow` holds one entry for each call. An entry holds the class of a
-/// tool that the workflow runs itself, or of a demoted tool. It is `None`
-/// for any other call. The activity skips the table for a tool that the
-/// workflow runs, and does not know a demotion. So the workflow gates
-/// those calls.
+/// `workflow` holds one [`Own`] entry for each call. The activity skips the
+/// table for a tool that the workflow runs, and does not know a demotion.
+/// So the workflow gates those calls.
 ///
 /// - An `Off` run reads nothing and returns `None`.
 /// - Each call with a class counts in `calls`, and in `attended_calls`
@@ -311,6 +309,9 @@ const fn gate_of(decision: &ToolDecision) -> Gate {
 /// - A turn with calls and no classes counts in `unclassified_turns`.
 ///   Under `Enforce` each of its calls that the workflow does not run
 ///   itself is denied with [`UNCLASSIFIED`].
+/// - A demoted tool gates at the top cell, and no waiver lowers it (issue
+///   #3005). The run rules and the unclassified Deny read the class
+///   before the demotion, so a demotion only raises a gate.
 /// - `rules` holds the facts of the run rules. With a read-only mandate the
 ///   receiver rule refuses each `Internal` call that is not Local (issue
 ///   #3007). Under `Enforce` such a call is denied with
@@ -335,7 +336,7 @@ const fn gate_of(decision: &ToolDecision) -> Gate {
 pub fn read_turn(
     run: RevRun,
     turn: &ModelTurn,
-    workflow: &[Option<CallClass>],
+    workflow: &[Own],
     attended: bool,
     rules: RunRules,
     rev: &mut RevCounters,
@@ -365,21 +366,21 @@ pub fn read_turn(
         {
             unknown_class();
         }
-        let class = class_at(turn, own.as_ref(), classified, at);
-        let Some(class) = class else {
+        let Some(read) = Read::at(turn, own, classified, at) else {
             decisions.push(ToolDecision::Deny {
                 reason: UNCLASSIFIED.to_owned(),
             });
             continue;
         };
+        let class = read.gated();
         rev.add_call(Some(class), attended);
-        let term = table_term(class, modifiers_at(turn, own.is_some(), at, attended));
-        let added = if enforce && own.is_none() {
+        let term = table_term(class, modifiers_at(turn, own.gates(), at, attended));
+        let added = if enforce && !own.gates() {
             term != Gate::Allow && recorded == table_decision(term, class)
         } else {
             term.rank() > gate_of(&recorded).rank()
         };
-        let refusal = Refusal::of(rules, class);
+        let refusal = Refusal::of(rules, &read);
         // Under `Enforce` the activity denies a call of a speculative run
         // itself. That Deny is term 3, not an app Deny.
         let denied = gate_of(&recorded) == Gate::Deny && recorded != speculative_deny();
@@ -392,7 +393,7 @@ pub fn read_turn(
         } else if added {
             rev.add_load(term, kernel::gated_class(Some(class)));
         }
-        let decision = if own.is_some() {
+        let decision = if own.gates() {
             strictest(recorded, table_decision(term, class))
         } else {
             recorded
@@ -419,11 +420,36 @@ struct Refusal {
 }
 
 impl Refusal {
-    /// The answers of `rules` for a call of `class`.
-    const fn of(rules: RunRules, class: &CallClass) -> Self {
+    /// The answers of `rules` for the call that `read` names.
+    ///
+    /// - The speculative rule reads the gated class, so a demoted tool
+    ///   loses its `HarnessVerified` basis.
+    /// - The receiver rule reads the recorded scope before the `ReadOnly`
+    ///   fold, which would refuse every app read. It also reads the scope
+    ///   before the demotion, which would refuse nothing.
+    /// - The receiver rule reads the role of the gated class. A demoted tool
+    ///   is P, so the rule refuses it when its own scope is `Internal`.
+    fn of(rules: RunRules, read: &Read<'_>) -> Self {
+        let gated = read.gated();
         Self {
-            speculative: speculative(rules.speculative, class),
-            receiver: receiver(rules.read_only_mandate, class),
+            speculative: speculative(rules.speculative, gated),
+            receiver: kernel::receiver_refuses(
+                rules.read_only_mandate,
+                read.base.scope,
+                kernel::role_of(Some(gated)),
+            ),
+        }
+    }
+
+    /// The reason of the first rule that refused the call: the speculative
+    /// rule, then the receiver rule.
+    const fn reason(self) -> Option<&'static str> {
+        if self.speculative {
+            Some(SPECULATIVE)
+        } else if self.receiver {
+            Some(RECEIVER_READ_ONLY)
+        } else {
+            None
         }
     }
 
@@ -453,31 +479,73 @@ impl Refusal {
     }
 }
 
-/// Whether the receiver rule refuses a call of `class` in a run whose
-/// mandate is read-only when `read_only_mandate` holds (issue #3007).
+/// The reason of the first run rule that refuses a call of class `class`
+/// in a run with `rules`, or `None` (issues #3007 and #3008).
 ///
-/// The scope is the recorded scope before the `ReadOnly` fold, which would
-/// refuse every app read. The role is the role of the recorded class.
+/// `demoted` holds for a call of a demoted tool. Its rules then read as
+/// [`read_turn`] reads them.
 #[must_use]
-pub const fn receiver(read_only_mandate: bool, class: &CallClass) -> bool {
-    kernel::receiver_refuses(read_only_mandate, class.scope, kernel::role_of(Some(class)))
+pub fn run_rule(rules: RunRules, class: &CallClass, demoted: bool) -> Option<&'static str> {
+    let read = Read {
+        base: class,
+        demoted: demoted.then(|| demoted_class(Some(class))),
+    };
+    Refusal::of(rules, &read).reason()
 }
 
-/// The class that the gate reads for the call at `at`: the class of a
-/// workflow-run tool, else the recorded class of a classified turn.
-fn class_at<'a>(
-    turn: &'a ModelTurn,
-    own: Option<&'a CallClass>,
-    classified: bool,
-    at: usize,
-) -> Option<&'a CallClass> {
-    own.or_else(|| turn.classes.get(at).filter(|_| classified))
+/// What the workflow knows of one call beyond the record of the turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Own {
+    /// The class of a tool that the workflow runs itself. `None` for any
+    /// other call.
+    pub class: Option<CallClass>,
+    /// The tool is demoted (issue #3005). The gate then reads the call at
+    /// [`demoted_class`].
+    pub demoted: bool,
+}
+
+impl Own {
+    /// The workflow gates the call itself: the workflow runs the tool, or
+    /// the tool is demoted.
+    const fn gates(&self) -> bool {
+        self.class.is_some() || self.demoted
+    }
+}
+
+/// The classes that the gate reads for one call.
+struct Read<'a> {
+    /// The class before a demotion: the class of a workflow-run tool, else
+    /// the recorded class of a classified turn.
+    base: &'a CallClass,
+    /// The top cell of a demoted tool, or `None`.
+    demoted: Option<CallClass>,
+}
+
+impl<'a> Read<'a> {
+    /// The classes of the call at `at`. `None` for a call with no class
+    /// before the demotion: a call of a turn with no classes that the
+    /// workflow does not run itself.
+    fn at(turn: &'a ModelTurn, own: &'a Own, classified: bool, at: usize) -> Option<Self> {
+        let base = own
+            .class
+            .as_ref()
+            .or_else(|| turn.classes.get(at).filter(|_| classified))?;
+        Some(Self {
+            base,
+            demoted: own.demoted.then(|| demoted_class(Some(base))),
+        })
+    }
+
+    /// The class of the table term and of the bound.
+    fn gated(&self) -> &CallClass {
+        self.demoted.as_ref().unwrap_or(self.base)
+    }
 }
 
 /// The table modifiers of the call at `at`.
 ///
-/// The activity matches no waiver for a call that the workflow runs itself,
-/// so an index there lowers nothing.
+/// The activity matches no waiver for a call that the workflow gates
+/// itself, so an index there lowers nothing.
 fn modifiers_at(turn: &ModelTurn, own: bool, at: usize, attended: bool) -> Modifiers {
     let waived = !own && u32::try_from(at).is_ok_and(|index| turn.waived.contains(&index));
     Modifiers { waived, attended }
@@ -508,7 +576,7 @@ pub struct Bound {
 pub fn bounds(
     run: RevRun,
     turn: &ModelTurn,
-    workflow: &[Option<CallClass>],
+    workflow: &[Own],
     attended: bool,
     rules: RunRules,
 ) -> Vec<Bound> {
@@ -520,14 +588,16 @@ pub fn bounds(
         .iter()
         .enumerate()
         .map(|(at, own)| {
-            let class = class_at(turn, own.as_ref(), classified, at);
-            let table = class.map_or(Gate::Ask, |class| {
-                table_term(class, modifiers_at(turn, own.is_some(), at, attended))
+            let read = Read::at(turn, own, classified, at);
+            let table = read.as_ref().map_or(Gate::Ask, |read| {
+                table_term(read.gated(), modifiers_at(turn, own.gates(), at, attended))
             });
             Bound {
-                class: class.cloned(),
+                class: read.as_ref().map(|read| read.gated().clone()),
                 table,
-                refused: class.is_some_and(|class| Refusal::of(rules, class).any()),
+                refused: read
+                    .as_ref()
+                    .is_some_and(|read| Refusal::of(rules, read).any()),
             }
         })
         .collect()
@@ -536,9 +606,9 @@ pub fn bounds(
 /// Fail the workflow task on a recorded class that this binary does not
 /// know. See [`read_turn`].
 #[cold]
-fn unknown_class() -> ! {
-    panic!(
-        "history recorded a call class that this binary does not know; a newer worker must run it"
+const fn unknown_class() -> ! {
+    super::mode::contained_panic(
+        "history recorded a call class that this binary does not know; a newer worker must run it",
     )
 }
 
@@ -549,8 +619,8 @@ mod tests {
     use autumn_harvest::time::Timestamp;
 
     use super::{
-        Bound, Modifiers, RunRules, UNCLASSIFIED, bounds, emit_class, read_turn, recorded_class,
-        table_decision, table_term, waived, with_table,
+        Bound, Modifiers, Own, RunRules, UNCLASSIFIED, bounds, emit_class, read_turn,
+        recorded_class, table_decision, table_term, waived, with_table,
     };
     use crate::message::{ContentPart, StopReason, TokenUsage};
     use crate::policy::ToolDecision;
@@ -615,6 +685,18 @@ mod tests {
             ToolDecision::RequireApproval { .. } => Gate::Ask,
             ToolDecision::Deny { .. } => Gate::Deny,
         }
+    }
+
+    /// The workflow entries of calls with these workflow-run classes and no
+    /// demotion.
+    pub(super) fn own(classes: &[Option<CallClass>]) -> Vec<Own> {
+        classes
+            .iter()
+            .map(|class| Own {
+                class: class.clone(),
+                demoted: false,
+            })
+            .collect()
     }
 
     /// A turn of `n` calls with these decisions and classes.
@@ -702,7 +784,7 @@ mod tests {
                             let out = read_turn(
                                 run,
                                 &recorded_turn,
-                                &[None],
+                                &own(&[None]),
                                 false,
                                 RunRules::default(),
                                 &mut rev,
@@ -747,7 +829,7 @@ mod tests {
             read_turn(
                 SHADOW,
                 &recorded,
-                &[None],
+                &own(&[None]),
                 false,
                 RunRules::default(),
                 &mut rev
@@ -784,7 +866,7 @@ mod tests {
             read_turn(
                 SHADOW,
                 &recorded,
-                &workflow,
+                &own(&workflow),
                 false,
                 RunRules::default(),
                 &mut rev
@@ -806,7 +888,7 @@ mod tests {
         let out = read_turn(
             ENFORCE,
             &recorded,
-            &workflow,
+            &own(&workflow),
             false,
             RunRules::default(),
             &mut rev,
@@ -828,7 +910,7 @@ mod tests {
         let out = read_turn(
             ENFORCE,
             &waived,
-            &workflow,
+            &own(&workflow),
             false,
             RunRules::default(),
             &mut rev,
@@ -858,7 +940,7 @@ mod tests {
             read_turn(
                 SHADOW,
                 &recorded,
-                &workflow,
+                &own(&workflow),
                 false,
                 RunRules::default(),
                 &mut rev
@@ -872,7 +954,7 @@ mod tests {
         let out = read_turn(
             ENFORCE,
             &recorded,
-            &workflow,
+            &own(&workflow),
             false,
             RunRules::default(),
             &mut rev,
@@ -922,7 +1004,13 @@ mod tests {
         recorded.waived = vec![0, 1];
         let workflow = [None, Some(inline.clone())];
         assert_eq!(
-            bounds(SHADOW, &recorded, &workflow, false, RunRules::default()),
+            bounds(
+                SHADOW,
+                &recorded,
+                &own(&workflow),
+                false,
+                RunRules::default()
+            ),
             vec![
                 Bound {
                     class: Some(email),
@@ -938,7 +1026,13 @@ mod tests {
         );
         recorded.classes.clear();
         assert_eq!(
-            bounds(SHADOW, &recorded, &[None, None], false, RunRules::default()),
+            bounds(
+                SHADOW,
+                &recorded,
+                &own(&[None, None]),
+                false,
+                RunRules::default()
+            ),
             vec![
                 Bound {
                     class: None,
@@ -952,7 +1046,7 @@ mod tests {
             bounds(
                 RevRun::OFF,
                 &recorded,
-                &[None, None],
+                &own(&[None, None]),
                 false,
                 RunRules::default()
             ),
@@ -969,7 +1063,7 @@ mod tests {
             read_turn(
                 RevRun::OFF,
                 &recorded,
-                &[None],
+                &own(&[None]),
                 false,
                 RunRules::default(),
                 &mut rev
@@ -1002,7 +1096,7 @@ mod tests {
         read_turn(
             SHADOW,
             &recorded,
-            &[None, None],
+            &own(&[None, None]),
             true,
             RunRules::default(),
             &mut rev,
@@ -1015,7 +1109,7 @@ mod tests {
         read_turn(
             SHADOW,
             &recorded,
-            &[None, None],
+            &own(&[None, None]),
             true,
             RunRules::default(),
             &mut rev,
@@ -1215,7 +1309,7 @@ mod tests {
         read_turn(
             SHADOW,
             &recorded,
-            &[None],
+            &own(&[None]),
             false,
             RunRules::default(),
             &mut RevCounters::default(),
@@ -1235,7 +1329,7 @@ mod tests {
         read_turn(
             SHADOW,
             &recorded,
-            &[None],
+            &own(&[None]),
             false,
             RunRules::default(),
             &mut RevCounters::default(),
@@ -1294,6 +1388,7 @@ mod tests {
 mod speculative_tests {
     use serde_json::json;
 
+    use super::tests::own;
     use super::{RECEIVER_READ_ONLY, RunRules, SPECULATIVE, bounds, read_turn, with_run_rules};
     use crate::message::{ContentPart, StopReason, TokenUsage};
     use crate::policy::ToolDecision;
@@ -1413,14 +1508,14 @@ mod speculative_tests {
         ]);
         let mut rev = RevCounters::default();
         assert_eq!(
-            read_turn(SHADOW, &recorded, &workflow, false, DRAW, &mut rev),
+            read_turn(SHADOW, &recorded, &own(&workflow), false, DRAW, &mut rev),
             None
         );
         assert_eq!(rev.speculative_refusals, 3, "{rev:?}");
         assert!(rev.would_ask.is_empty(), "{rev:?}");
         assert_eq!(rev.receiver_refusals, 0);
 
-        let refused: Vec<bool> = bounds(SHADOW, &recorded, &workflow, false, DRAW)
+        let refused: Vec<bool> = bounds(SHADOW, &recorded, &own(&workflow), false, DRAW)
             .iter()
             .map(|bound| bound.refused)
             .collect();
@@ -1431,7 +1526,7 @@ mod speculative_tests {
         read_turn(
             SHADOW,
             &recorded,
-            &workflow,
+            &own(&workflow),
             false,
             RunRules::default(),
             &mut rev,
@@ -1450,11 +1545,11 @@ mod speculative_tests {
             speculative: true,
         };
         let mut rev = RevCounters::default();
-        read_turn(SHADOW, &recorded, &[None], false, both, &mut rev);
+        read_turn(SHADOW, &recorded, &own(&[None]), false, both, &mut rev);
         assert_eq!(rev.speculative_refusals, 1);
         assert_eq!(rev.receiver_refusals, 0);
 
-        let out = read_turn(ENFORCE, &recorded, &[None], false, both, &mut rev);
+        let out = read_turn(ENFORCE, &recorded, &own(&[None]), false, both, &mut rev);
         assert_eq!(out, Some(vec![deny(SPECULATIVE)]));
         assert_ne!(SPECULATIVE, RECEIVER_READ_ONLY);
     }
@@ -1480,7 +1575,7 @@ mod speculative_tests {
         assert_eq!(recorded[2], deny("the app denies"), "a tie keeps the app");
         let (recorded, workflow) = draw_turn(recorded);
         let mut rev = RevCounters::default();
-        let out = read_turn(ENFORCE, &recorded, &workflow, false, DRAW, &mut rev);
+        let out = read_turn(ENFORCE, &recorded, &own(&workflow), false, DRAW, &mut rev);
         assert_eq!(
             out,
             Some(vec![

@@ -2,8 +2,9 @@
 //! #2988 and #2989).
 //!
 //! Section 1.3 of `docs/design/DESIGN-2972.md` holds every rule. Phase 0
-//! ships these types only, and no code sets or reads them yet. Each later
-//! phase first sets its own fields.
+//! shipped these types only. Phase 1 sets and reads the mode, [`RevTurn`],
+//! [`RevCall`], the classes and waiver indexes of a turn, the follow-up
+//! seed and the counters. Each later phase first sets its own fields.
 //!
 //! - [`RevMode`], [`RevTurn`] and [`RevCall`] exist only under opt-in.
 //!   [`RevTurn`] and [`RevCall`] require every field and refuse an unknown

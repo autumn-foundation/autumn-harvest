@@ -81,10 +81,10 @@ use crate::reversibility::landing::{Reached, fold_v1};
 use crate::reversibility::metrics;
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
-    Bound, CallClass, Case, Demotion, Modifiers, NO_DECISION, RECEIVER_READ_ONLY, RevCounters,
-    RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE, Waiver, bounds, demote, demoted_class,
-    mandate_waivers, native_key, read_mode, read_turn, receiver, rev_call, segment_waivers,
-    table_term, workflow_run,
+    Bound, CallClass, Case, Demotion, Modifiers, NO_DECISION, Own, RevCounters, RevMode, RevRun,
+    RevTurn, Role, RunRules, SPECULATIVE, Waiver, WaiverSource, bounds, demote, mandate_waivers,
+    native_key, read_mode, read_turn, rev_call, run_rule, segment_waivers, table_term,
+    workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -667,7 +667,7 @@ fn rev_turn(run: Run<'_>, mode: RevRun) -> Option<RevTurn> {
         vocab: mode.vocab,
         attended: task.attended,
         waivers: mandate_waivers(
-            &task.waivers,
+            task.waivers.as_ref(),
             run.agent.and_then(|agent| agent.mandate.tools.as_ref()),
         ),
         speculative: speculative(task),
@@ -698,7 +698,7 @@ fn segment_gate(
     source: ReportSource,
 ) -> (bool, Box<[Waiver]>) {
     if mode.is_on() {
-        let waivers = segment_waivers(&task.waivers, source.into());
+        let waivers = segment_waivers(task.waivers.as_ref(), WaiverSource::from(source));
         (task.attended && !woken, waivers)
     } else {
         (false, Box::default())
@@ -2101,7 +2101,10 @@ async fn run_round(
 /// A call of a demoted tool reads at [`demoted_class`], as a call that the
 /// workflow gates itself (issue #3005). The activity did not know the
 /// demotion, so under `Enforce` the workflow adds its table term. Its
-/// recorded waiver index lowers nothing.
+/// recorded waiver index lowers nothing. The run rules still read the class
+/// before the demotion, so a demotion lowers no refusal.
+///
+/// [`demoted_class`]: crate::reversibility::demoted_class
 fn gate_turn(
     run: Run<'_>,
     tree: &mut Tree,
@@ -2111,19 +2114,11 @@ fn gate_turn(
     if !tree.mode.is_on() {
         return (None, Vec::new());
     }
-    let own: Vec<Option<CallClass>> = calls
+    let own: Vec<Own> = calls
         .iter()
-        .enumerate()
-        .map(|(at, call)| {
-            if tree.demoted.contains_key(&native_key(&call.name)) {
-                let recorded = turn
-                    .classes
-                    .get(at)
-                    .filter(|_| turn.classes.len() == calls.len());
-                Some(demoted_class(recorded))
-            } else {
-                workflow_class(run, tree.mode.mode, call)
-            }
+        .map(|call| Own {
+            class: workflow_class(run, tree.mode.mode, call),
+            demoted: tree.demoted.contains_key(&native_key(&call.name)),
         })
         .collect();
     let attended = run.task.attended;
@@ -2586,28 +2581,17 @@ async fn approved_call(
     let edited = slot
         .bound
         .and_then(|bound| edited_bound(run, tree, bound, &call));
-    let slot = edited.as_ref().map_or(slot, |bound| Slot {
+    let slot = edited.as_ref().map_or(slot, |(bound, _)| Slot {
         bound: Some(bound),
         ..slot
     });
     // An edited bound is refused only when the decision before the `Edit`
     // was not, so the call counts one refusal at most.
-    if let Some(class) = edited
-        .as_ref()
-        .filter(|bound| bound.refused)
-        .and_then(|bound| bound.class.as_ref())
-    {
-        // The speculative rule counts before the receiver rule.
-        let draw = crate::reversibility::speculative(speculative(run.task), class);
-        let reason = if draw {
-            SPECULATIVE
-        } else {
-            RECEIVER_READ_ONLY
-        };
+    if let Some(reason) = edited.as_ref().and_then(|(_, refusal)| *refusal) {
         if !tree.unit.shadow {
             return Ok(ToolOutcome::error(&format!("denied by policy: {reason}")));
         }
-        let count = if draw {
+        let count = if reason == SPECULATIVE {
             &mut tree.rev.speculative_refusals
         } else {
             &mut tree.rev.receiver_refusals
@@ -2623,33 +2607,51 @@ async fn approved_call(
 }
 
 /// The bound of a workflow-run call that a person edited, or `None` when
-/// the bound stays (issue #3007).
+/// the bound stays (issue #3007). The bound comes with the reason of a new
+/// refusal of a run rule.
 ///
-/// Only a workflow-run tool can change its class with its arguments. A
-/// demoted tool keeps its demoted bound. An edited bound takes no waiver,
-/// because the turn matched none for a tool that the workflow runs. A new
-/// refusal of a run rule is set only when the old bound had none, so a
-/// call counts one refusal at most. A draw or a probe reads the speculative
-/// rule as well as the receiver rule (issue #3008).
-fn edited_bound(run: Run<'_>, tree: &Tree, bound: &Bound, call: &ToolCall) -> Option<Bound> {
-    if tree.demoted.contains_key(&native_key(&call.name)) {
+/// - Only a workflow-run tool can change its class with its arguments.
+/// - An edited bound takes no waiver, because the turn matched none for a
+///   tool that the workflow runs.
+/// - A demoted tool keeps its demoted bound and table term. The run rules
+///   still read its edited class, so an `Edit` cannot escape the receiver
+///   rule (issue #3005).
+/// - A new refusal is set only when the old bound had none, so a call
+///   counts one refusal at most. A draw or a probe reads the speculative
+///   rule before the receiver rule (issue #3008).
+fn edited_bound(
+    run: Run<'_>,
+    tree: &Tree,
+    bound: &Bound,
+    call: &ToolCall,
+) -> Option<(Bound, Option<&'static str>)> {
+    let demoted = tree.demoted.contains_key(&native_key(&call.name));
+    let class = workflow_class(run, tree.mode.mode, call)?;
+    if !demoted && bound.class.as_ref() == Some(&class) {
         return None;
     }
-    let class = workflow_class(run, tree.mode.mode, call)?;
-    if bound.class.as_ref() == Some(&class) {
-        return None;
+    let rules = RunRules {
+        read_only_mandate: read_only_mandate(run.task),
+        speculative: speculative(run.task),
+    };
+    let refusal = run_rule(rules, &class, demoted).filter(|_| !bound.refused);
+    if demoted {
+        let refused = Bound {
+            refused: true,
+            ..bound.clone()
+        };
+        return refusal.map(|reason| (refused, Some(reason)));
     }
     let modifiers = Modifiers {
         waived: false,
         attended: run.task.attended,
     };
-    Some(Bound {
+    let edited = Bound {
         table: table_term(&class, modifiers),
-        refused: !bound.refused
-            && (receiver(read_only_mandate(run.task), &class)
-                || crate::reversibility::speculative(speculative(run.task), &class)),
+        refused: refusal.is_some(),
         class: Some(class),
-    })
+    };
+    Some((edited, refusal))
 }
 
 /// One call as a step of the unit of its run tree (issue #3002).
@@ -4881,6 +4883,7 @@ pub fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reversibility::{RECEIVER_READ_ONLY, UNCLASSIFIED};
     use proptest::prelude::*;
     use serde_json::json;
 
@@ -5741,6 +5744,47 @@ mod tests {
         assert_eq!(tree.violations, 2);
     }
 
+    /// Issue #3005, record row 7. An app tool records `Declared`, so its
+    /// bound role is P. Its first violation moves the unit from `Open`
+    /// past `Committed` to `Breached`, and demotes the tool.
+    #[test]
+    fn an_app_tool_breaches_the_unit_at_its_first_violation() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Demotion, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let bound = Bound {
+            class: Some(CallClass::new(
+                ToolEffect::Write,
+                Reversibility::Irreversible,
+                Basis::Declared,
+            )),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        tree.unit = UnitState::first(SHADOW, &mut tree.rev);
+        assert_eq!(tree.unit.phase, Phase::Open);
+        let mut outcome = ToolOutcome::ok("sent");
+        outcome.class = Some(CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        ));
+        let step = UnitStep::start(&mut tree, slot, "send", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Breached));
+        assert_eq!(
+            tree.demoted,
+            BTreeMap::from([("native:send".to_owned(), Demotion { violations: 1 })])
+        );
+        assert_eq!((tree.violations, tree.rev.violations), (1, 1));
+    }
+
     /// Issue #3005. The gate reads a demoted tool at the top cell. Its
     /// waiver matches nothing, so its call counts a would-be Ask at
     /// `(External, Irreversible)`. Under `Enforce` the workflow adds that
@@ -5812,6 +5856,85 @@ mod tests {
                 if reason.contains("external call of class irreversible")),
             "{decisions:?}"
         );
+    }
+
+    /// Issues #3005 and #3007. A demotion only raises the gate. The
+    /// receiver rule reads the recorded scope, so a demoted `Internal` tool
+    /// keeps its refusal in a read-only receiver. A demoted tool in a turn
+    /// with no classes keeps the unclassified Deny.
+    #[test]
+    fn a_demotion_keeps_the_receiver_rule_and_the_unclassified_deny() {
+        use crate::reversibility::{Basis, CallClass, Demotion, Reversibility};
+        use crate::tool::ToolEffect;
+        fn run(task: &AgentTask) -> Run<'_> {
+            Run {
+                task,
+                agent: None,
+                live: false,
+            }
+        }
+        let calls = vec![ToolCall {
+            id: "c0".into(),
+            name: "notes".into(),
+            arguments: json!({}),
+        }];
+        let notes = CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let turn = ModelTurn {
+            decisions: vec![ToolDecision::Allow],
+            classes: vec![notes],
+            ..ModelTurn::reply(Vec::new(), StopReason::ToolUse, TokenUsage::default())
+        };
+        let mut mandate = Mandate::new("receiver");
+        mandate.read_only = true;
+        let receiver = AgentTask::new("ask").mandate(mandate);
+        let enforce = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+        };
+        let demoted = |mode| {
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            tree.demoted
+                .insert("native:notes".to_owned(), Demotion::default());
+            tree
+        };
+
+        let mut tree = demoted(enforce);
+        let (decisions, bounds) = gate_turn(run(&receiver), &mut tree, &turn, &calls);
+        assert_eq!(
+            decisions,
+            Some(vec![ToolDecision::Deny {
+                reason: RECEIVER_READ_ONLY.to_owned()
+            }])
+        );
+        assert!(bounds[0].refused, "the pivot rule adds no load");
+
+        let mut tree = demoted(SHADOW);
+        let (decisions, _) = gate_turn(run(&receiver), &mut tree, &turn, &calls);
+        assert_eq!(decisions, None);
+        assert_eq!(tree.rev.receiver_refusals, 1);
+        assert!(tree.rev.would_ask.is_empty(), "the refusal is stricter");
+
+        // A turn with no classes: the demoted call is denied as each other
+        // call is, and its bound has no class.
+        let unclassified = ModelTurn {
+            classes: Vec::new(),
+            ..turn
+        };
+        let task = AgentTask::new("x");
+        let mut tree = demoted(enforce);
+        let (decisions, bounds) = gate_turn(run(&task), &mut tree, &unclassified, &calls);
+        assert_eq!(
+            decisions,
+            Some(vec![ToolDecision::Deny {
+                reason: UNCLASSIFIED.to_owned()
+            }])
+        );
+        assert_eq!(bounds[0].class, None);
     }
 
     /// Issue #3007. The receiver rule reads the `read_only` flag of the
@@ -5950,7 +6073,8 @@ mod tests {
                 refused: false,
             };
             assert_eq!(edited_bound(run, &tree, &before, &ask("inline")), None);
-            let edited = edited_bound(run, &tree, &before, &ask("durable")).unwrap();
+            let (edited, reason) = edited_bound(run, &tree, &before, &ask("durable")).unwrap();
+            assert_eq!(reason, read_only.then_some(RECEIVER_READ_ONLY));
             let durable = WorkflowRun::DurableDelegate.class(Case {
                 mode: RevMode::Shadow,
                 read_only_mandate: false,
@@ -5963,10 +6087,33 @@ mod tests {
             // A refused bound before the `Edit` counted already.
             let refused = Bound {
                 refused: true,
-                ..before
+                ..before.clone()
             };
-            let again = edited_bound(run, &tree, &refused, &ask("durable")).unwrap();
+            let (again, reason) = edited_bound(run, &tree, &refused, &ask("durable")).unwrap();
             assert!(!again.refused);
+            assert_eq!(reason, None);
+
+            // A demoted `delegate` keeps its demoted bound. An `Edit` to a
+            // durable peer still meets the receiver rule (issue #3005).
+            let mut demoted = bare_tree();
+            demoted.mode = SHADOW;
+            demoted
+                .demoted
+                .insert(native_key(DELEGATE_TOOL), Demotion::default());
+            let top = Bound {
+                class: Some(crate::reversibility::demoted_class(before.class.as_ref())),
+                table: Gate::Ask,
+                refused: false,
+            };
+            let edited = edited_bound(run, &demoted, &top, &ask("durable"));
+            let want = Bound {
+                refused: true,
+                ..top.clone()
+            };
+            assert_eq!(
+                edited,
+                read_only.then_some((want, Some(RECEIVER_READ_ONLY)))
+            );
         }
     }
 

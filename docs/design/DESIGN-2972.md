@@ -723,7 +723,7 @@ pub enum WaiverSource { Run, Heartbeat, Followup, Peer, #[serde(other)] Unknown 
 | `server`, `entry_digest` (`mcp`) | `String` | required | None. | The #3058 key. A live digest that differs voids the waiver. |
 | `scope` | `ToolEffect` | required, strict | None. An unknown value fails the decode. | ADR 0023 keeps the recorded effect strings fixed. One name can have two scopes (`sandbox.rs:217-228`). |
 | `class` | `Reversibility` | required | `Unknown`, which matches no row. | A future class never lowers a cell. |
-| `sources` | `BTreeSet<WaiverSource>` | required; an empty set is inert, and harness build refuses it | An `Unknown` element matches no segment. | An operator limits a grant to segments. A new source inherits nothing. |
+| `sources` | `BTreeSet<WaiverSource>` | required; an empty set is inert. `AgentHarness::waiver` refuses it. Profile registration cannot fail yet, so a profile waiver with an empty set stays inert. | An `Unknown` element matches no segment. | An operator limits a grant to segments. A new source inherits nothing. |
 | `expires_at` | `Option<Timestamp>`, RFC 3339 | key required, `null` means never, always written | None. A malformed value fails. | The `Ceilings` rule: a missing key must not mean no limit. The activity clock reads it. |
 | container | — | `deny_unknown_fields` on each known variant | — | The `ProbeWire` rule (`types.rs:97-103`). A typo must not become a permanent grant. |
 | outer lists | `Box` or `Vec` | `default`, skipped when empty | — | One encoding of none keeps M9 byte identity. |
@@ -839,8 +839,11 @@ pub struct UnknownCounts { pub timeout: u64, pub tool_error: u64, pub rerun: u64
   starts a new incarnation and resets it. A memory reset or an erasure
   keeps it, because it holds no payload.
 - It never holds the mode, unit state, a seed, the demoted map or a
-  pending map. `AgentState.violations` stays the V6 count, and a test
-  asserts that the two violation counts are equal.
+  pending map. `AgentState.violations` stays the V6 count of the trees of
+  the agent's own ops. `AgentState.reversibility.violations` also counts
+  the violations of fan-out children, which keep their own demotions in
+  their own runs. So a test asserts that the two violation counts are
+  equal for ops with no fan-out.
 - **Gate separation.** No gate, kernel function or mode read takes a
   `RevCounters`.
 - **Extension rule.** A new count is a new zero-skipped field or a new
@@ -1511,10 +1514,14 @@ The mode rules of #2983:
   is the ceiling, so it never reads as `Off`.
 - Replay never recomputes the mode from a decoded opt-in. So an old worker
   and a new worker cannot diverge, and a later mode may take any rank.
-- The builder refuses an `Unknown` ceiling. Profile registration refuses an
-  `Unknown` opt-in. So a live recording is never `Unknown`.
-- `None` and `Some(Off)` ask nothing. A run reads the task opt-in when it
-  is set, otherwise the profile opt-in.
+- The builder refuses an `Unknown` ceiling. Profile registration cannot
+  fail yet, so it keeps an `Unknown` opt-in. That opt-in takes the
+  ceiling, which is never `Unknown`. So a live recording is never
+  `Unknown`.
+- `None` and `Some(Off)` ask nothing. An `agent_loop` run reads the task
+  opt-in. A durable agent op reads the profile opt-in. `agent_sample` and
+  `agent_sweep` read the opt-in of their input through the ceiling.
+  `agent_draws` reads no opt-in in phase 1, so its draws run `Off`.
 - An activity reads an unknown mode as the strictest mode that it
   implements.
 - Children and draws ask no value patch. They use vocab 1.

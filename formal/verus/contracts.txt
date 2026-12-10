@@ -376,6 +376,15 @@ pub fn speculative_refuses(speculative: bool, scope: ToolEffect, class: Reversib
 pub proof fn theorem_a_speculative_run_passes_only_a_discarded_call(scope: ToolEffect, class: Reversibility, verified: bool, confined: bool, retriable: bool,) ensures ! spec_speculative_refuses(true, scope, class, verified) ==> (verified && class == Reversibility::Clean && spec_scope_rank(scope) <= 1 && spec_role(scope, class, verified, confined, retriable,) == Role::Local), ! spec_speculative_refuses(false, scope, class, verified),
 pub proof fn theorem_a_speculative_run_refuses_each_call_it_cannot_discard(scope: ToolEffect, class: Reversibility,) ensures spec_speculative_refuses(true, scope, class, false), spec_speculative_refuses(true, ToolEffect::ReadOnly, Reversibility::Clean, false), spec_speculative_refuses(true, ToolEffect::Internal, Reversibility::Clean, false), class != Reversibility::Clean ==> spec_speculative_refuses(true, ToolEffect::ReadOnly, class, true,), spec_speculative_refuses(true, ToolEffect::Write, class, true), spec_speculative_refuses(true, ToolEffect::External, class, true),
 pub proof fn theorem_the_speculative_rule_is_monotone(speculative: bool, a_scope: ToolEffect, a_class: Reversibility, a_verified: bool, b_scope: ToolEffect, b_class: Reversibility, b_verified: bool,) requires spec_speculative_refuses(speculative, a_scope, a_class, a_verified), spec_scope_rank(a_scope) <= spec_scope_rank(b_scope), spec_class_rank(a_class) <= spec_class_rank(b_class), b_verified ==> a_verified, ensures spec_speculative_refuses(speculative, b_scope, b_class, b_verified),
+pub enum RevMode { Off, Shadow, Enforce, Unknown, }
+impl Clone for RevMode {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for RevMode {
+}
+pub open spec fn spec_fan_out_bound(mode: RevMode, bound: u32) -> u32 { match mode { RevMode::Off | RevMode::Shadow => bound, RevMode::Enforce | RevMode::Unknown => if bound < 1 { bound } else { 1 }, } }
+pub fn fan_out_bound(mode: RevMode, bound: u32) -> (r: u32) ensures r == spec_fan_out_bound(mode, bound),
+pub proof fn theorem_enforce_fans_out_to_one_child_at_most(bound: u32) ensures spec_fan_out_bound(RevMode::Enforce, bound) <= 1, spec_fan_out_bound(RevMode::Unknown, bound) <= 1, spec_fan_out_bound(RevMode::Enforce, bound) <= bound, spec_fan_out_bound(RevMode::Unknown, bound) <= bound, spec_fan_out_bound(RevMode::Off, bound) == bound, spec_fan_out_bound(RevMode::Shadow, bound) == bound,
 pub struct UnitStep { pub bound: Role, pub landed: Landed, pub executed: Role, pub token: bool, pub verified: bool, pub bound_class: Reversibility, pub class: Reversibility, pub unapproved: bool, pub flagged: bool, }
 pub open spec fn spec_step_role(step: UnitStep) -> Option < Role > { spec_outcome_role(step.landed, step.bound, step.executed, step.token, step.verified) }
 pub open spec fn spec_step_violation(step: UnitStep) -> bool { step.flagged || match spec_step_role(step) { Some(actual) => spec_violated(step.bound, actual, step.bound_class, step.class, step.token || step.verified, step.unapproved,), None => step.unapproved, } }

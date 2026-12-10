@@ -70,7 +70,7 @@ use crate::message::{ChatMessage, ChatRole, RunId, SessionId};
 use crate::reversibility::metrics;
 use crate::reversibility::pivot::UnitState;
 use crate::reversibility::{
-    Demotion, RevCounters, RevMode, RevRun, SIGNAL_DEMOTION_CLEAR, UnitSeed, Waiver,
+    Demotion, RevCounters, RevMode, RevRun, SIGNAL_DEMOTION_CLEAR, UnitSeed, Waiver, WaiverSource,
     apply_clear_payload, read_mode, segment_waivers,
 };
 use crate::sampling::{OpSample, SampleFailure, sample_task};
@@ -1159,7 +1159,7 @@ impl AgentProfile {
 fn gate_task(task: &mut AgentTask, waivers: &[Waiver], mode: Mode<'_>, rev: RevRun) {
     if rev.is_on() {
         task.attended = matches!(mode, Mode::Attended(_));
-        task.waivers = segment_waivers(waivers, mode.source().into());
+        task.waivers = segment_waivers(waivers, WaiverSource::from(mode.source()));
     }
 }
 
@@ -1263,7 +1263,9 @@ pub struct AgentState {
     pub held: VecDeque<AgentOp>,
     /// Ops that failed.
     pub failures: u64,
-    /// The error of the last failed op, cut to [`MAX_ERROR_BYTES`].
+    /// The error of the last failed op, cut to [`MAX_ERROR_BYTES`]. A
+    /// refused operator clear of a demotion sets it too, with no failed op
+    /// (issue #2996).
     pub last_error: Option<String>,
     /// How the last segment ended.
     pub last_stop: Option<AgentStop>,
@@ -2609,7 +2611,7 @@ impl AgentRun<'_> {
             // The operator clears apply before the tree reads the map
             // (issue #2996). A clear sent under `Off` waits.
             apply_clears(state, &mut opened);
-            state.reversibility.get_or_insert_default().merge(&opened);
+            add_counters(&mut state.reversibility, &opened);
             metrics::emit(self.ctx, rev.mode, &opened);
         }
         let mut task = op.segment_task(id, input, mode);
@@ -2814,7 +2816,7 @@ impl AgentRun<'_> {
         let counters = rev.is_on().then_some(&mut opaque);
         let sampled = sample_task(self.ctx, id.kind(), sample, &task, true, counters).await;
         if rev.is_on() {
-            state.reversibility.get_or_insert_default().merge(&opaque);
+            add_counters(&mut state.reversibility, &opaque);
             metrics::emit(self.ctx, rev.mode, &opaque);
         }
         let report = match sampled {
@@ -3105,7 +3107,7 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> 
     let seed = tree.mode.is_on().then(|| tree.unit.seed());
     // The counters of the op cross ops and continue-as-new (issue #2998).
     if let Some(total) = progress.rev_total(&tree) {
-        state.reversibility.get_or_insert_default().merge(&total);
+        add_counters(&mut state.reversibility, &total);
     }
     // So do the demotions and the cumulative count (issue #3005). An op
     // only adds to them, so an op that is `Off` keeps them as they were.
@@ -3262,18 +3264,30 @@ fn pass_problem(report: &ConsolidationReport) -> Option<String> {
 ///
 /// An op whose mode is not `Off` calls it before it builds its tree, so
 /// the gate of the op sees the cleared map. Each clear removes one exact
-/// entry with a matching count, and counts in `demotions_cleared`. A clear
-/// that removes nothing keeps the map and sets `last_error`, so `describe`
-/// shows it. The op still runs.
+/// entry with a matching count, and counts in `demotions_cleared`.
+///
+/// A clear that removes nothing keeps the map and sets `last_error`, so
+/// `describe` shows it. It counts no failed op, because the op still runs.
+/// A peer reply reports an error only when `failures` grows, so the sender
+/// of a completed op reads no clear refusal.
 fn apply_clears(state: &mut AgentState, opened: &mut RevCounters) {
     for payload in std::mem::take(&mut state.pending_clears) {
         match apply_clear_payload(&mut state.demoted, payload) {
             Ok(()) => {
                 opened.demotions_cleared = opened.demotions_cleared.saturating_add(1);
             }
-            Err(refused) => fail(state, &refused.to_string()),
+            Err(refused) => state.last_error = Some(cut(&format!("{refused}"), MAX_ERROR_BYTES)),
         }
     }
+}
+
+/// Add `add` to the cumulative counters of an agent, which start at zero.
+///
+/// The counters live in a `Box`. A `Box` deref in this body would be a raw
+/// pointer that `harvest-verify` cannot read, so the `AsMut` call of std
+/// reaches the counters instead.
+fn add_counters(counters: &mut Option<Box<RevCounters>>, add: &RevCounters) {
+    AsMut::<RevCounters>::as_mut(counters.get_or_insert_default()).merge(add);
 }
 
 /// Count a failed op and keep its error.
@@ -3662,29 +3676,22 @@ mod tests {
         crate::reversibility::native_key(tool)
     }
 
-    /// Issue #3005. No `Control` arm writes `demoted` or `violations`. The
-    /// match is exhaustive, so a new variant fails to compile here until
-    /// it names what it writes. The integration test
-    /// `no_control_op_changes_the_demotions` sends each variant listed
-    /// here to a running agent and checks the map.
+    /// Issue #3005. The integration test `no_control_op_changes_the_demotions`
+    /// sends each `Control` variant to a running agent and checks that the
+    /// demotions stay. This test names each variant once in an exhaustive
+    /// match. So a new variant fails to compile here, and its author adds it
+    /// to the list of that test too.
     #[test]
-    fn no_control_arm_writes_the_demotions() {
-        fn writes(control: &Control) -> &'static [&'static str] {
+    fn every_control_variant_is_named_once() {
+        fn name(control: &Control) -> &'static str {
             match control {
-                Control::Pause { .. } => &["status"],
-                Control::Resume => &["status", "held"],
-                Control::ResetMemory => &[
-                    "memory",
-                    "appends_since_pass",
-                    "episode_reset",
-                    "lessons_removed",
-                    "memory_entries_erased",
-                    "transcripts_erased",
-                ],
-                Control::ClearTranscript => &["transcript", "notes", "flow_labels"],
-                Control::ResetWorkspace => &["workspace", "workspace_labels"],
-                Control::SetHeartbeat { .. } => &["heartbeat", "next_heartbeat_ms"],
-                Control::ReloadProfile => &["reload_requested"],
+                Control::Pause { .. } => "pause",
+                Control::Resume => "resume",
+                Control::ResetMemory => "reset_memory",
+                Control::ClearTranscript => "clear_transcript",
+                Control::ResetWorkspace => "reset_workspace",
+                Control::SetHeartbeat { .. } => "set_heartbeat",
+                Control::ReloadProfile => "reload_profile",
             }
         }
         let every = [
@@ -3698,11 +3705,8 @@ mod tests {
             },
             Control::ReloadProfile,
         ];
-        for control in &every {
-            let fields = writes(control);
-            assert!(!fields.contains(&"demoted"), "{control:?}");
-            assert!(!fields.contains(&"violations"), "{control:?}");
-        }
+        let names: BTreeSet<&str> = every.iter().map(name).collect();
+        assert_eq!(names.len(), every.len(), "each variant is named once");
     }
 
     #[test]

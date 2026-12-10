@@ -15,7 +15,9 @@ before.
   the tool key of a waiver. The gate reads each later call of the tool at
   the top cell `(External, Irreversible)`. A waiver of a demoted tool
   matches nothing. The map crosses ops, approvals, heartbeats and
-  continue-as-new.
+  continue-as-new. A demotion only raises a gate: the receiver rule and
+  the unclassified Deny still read the class before the demotion, also
+  after an `Edit`.
 - **The clear.** `tool_demotion:` is the seventh reserved signal prefix.
   The new answer kind `demotion` serves it on
   `POST /workflows/{id}/agent-answers/demotion/{signal_name}` and its
@@ -26,7 +28,8 @@ before.
 - **The workflow side.** Each op drains `tool_demotion:clear` into
   `AgentState.pending_clears`. An op that is not `Off` applies them at its
   start. A clear removes its entry only when the count matches. A stale
-  count, a missing entry or a bad payload sets `last_error`.
+  count, a missing entry or a bad payload sets `last_error`. It counts
+  no failed op, so a completed peer op replies with no error.
   `RevCounters.demotions_cleared` counts each clear that applied. No
   control op, overlay, refine decision or model turn writes the map.
 - **The CLI.** `harvest agents demotion clear <id> (--tool <name> | --mcp

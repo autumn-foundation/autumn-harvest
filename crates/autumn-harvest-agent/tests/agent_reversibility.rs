@@ -1749,7 +1749,17 @@ mod mode_read {
         sqlite::delete(&mut rt, &agent, None).unwrap();
         sqlite::drive(&mut rt, &agent).await.unwrap();
         let events = rt.load_history(exec).unwrap();
-        assert_replayed(&replay(exec, Some(agent.as_str()), events).await);
+        // The replayer sends to the counting recorder, so a replay that
+        // emitted again would show here.
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_info()])
+            .with_workflow_id(agent.as_str())
+            .with_state(shadow_harness())
+            .with_execution_id(exec)
+            .with_metrics(emitted.clone())
+            .replay_from_events(events)
+            .await;
+        assert_replayed(&report);
         assert_eq!(emitted.take(), BTreeMap::new());
     }
 }
@@ -3331,7 +3341,10 @@ mod demotion {
         let mut rt = runtime(&db, harness_with(vec![answer("ok", 1)], None, false));
         let refused = start_next(&mut rt, &agent).await;
         assert_eq!(demoted(&refused), demoted(&before));
-        assert_eq!(refused.failures, before.failures + 3);
+        assert_eq!(
+            refused.failures, before.failures,
+            "a refused clear fails no op"
+        );
         let error = refused.last_error.clone().unwrap_or_default();
         assert!(error.contains("did not decode"), "{error}");
         assert_eq!(refused.last_answer.as_deref(), Some("ok"));
@@ -3355,9 +3368,124 @@ mod demotion {
         replay_each(&mut rt, &agent, &runs).await;
     }
 
+    /// Issue #2996. A refused clear sets `last_error` and counts no failed
+    /// op. So a peer op that completes after it replies with no error, as
+    /// it does under `Off`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_clear_leaks_no_error_into_a_peer_reply() {
+        use std::collections::BTreeSet;
+
+        use autumn_harvest::event::WorkflowEvent;
+        use autumn_harvest_agent::{Mandate, PeerEnvelope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = AgentId::new("clerk", "c-5").unwrap();
+        let mut runs = Vec::new();
+        let replies = vec![sends(&["s1", "s2"]), answer("sent", 1), answer("pong", 1)];
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness_with(replies, Some(RevMode::Shadow), false),
+        );
+        demote_once(&mut rt, &agent, &mut runs).await;
+        let before = state(&rt, &agent).await;
+
+        sqlite::clear_demotion(&mut rt, &agent, &clear(5)).unwrap();
+        let envelope = PeerEnvelope {
+            from: "triage/x@life".into(),
+            sender: "triage".into(),
+            seq: 1,
+            text: "Ping.".into(),
+            mandate: Mandate::new("triage"),
+            flow_labels: BTreeSet::new(),
+            reply_to: Some(format!("{}/reply-1", ExecutionId::new())),
+            waiting: Vec::new(),
+            mesh: None,
+            sample: None,
+        };
+        sqlite::send(&mut rt, &agent, &AgentOp::peer(envelope), None).unwrap();
+        drive_at(&mut rt, &agent, Timestamp::now(), &mut runs).await;
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("pong"));
+        let error = after.last_error.clone().unwrap_or_default();
+        assert!(error.contains("expects 5 violations"), "{error}");
+        assert_eq!(after.failures, before.failures, "the op did not fail");
+        assert_eq!(demoted(&after), demoted(&before), "a peer op keeps the map");
+
+        let sent: Vec<Value> = runs
+            .iter()
+            .flat_map(|exec| rt.load_history(*exec).unwrap())
+            .filter_map(|event| match event {
+                WorkflowEvent::ExternalSignalRequested { payload, .. } => Some(payload),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        let reply = &sent[0]["value"];
+        assert_eq!(reply["stop"], json!("completed"), "{reply}");
+        assert_eq!(reply["error"], Value::Null, "{reply}");
+        replay_each(&mut rt, &agent, &runs).await;
+    }
+
+    /// Record row of #2996. A follow-up op leaves the demotions and the
+    /// cumulative count equal. The op that books it demotes `send`, and the
+    /// follow-up runs in a later execution.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_followup_op_keeps_the_demotions() {
+        use autumn_harvest_agent::Followups;
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = AgentId::new("clerk", "c-6").unwrap();
+        let mut runs = Vec::new();
+        let book = calls(
+            &[(
+                "f",
+                "schedule_followup",
+                json!({"prompt": "check again", "delay_minutes": 1}),
+            )],
+            1,
+        );
+        let replies = vec![
+            sends(&["s1", "s2"]),
+            book,
+            answer("booked", 1),
+            answer("checked", 1),
+        ];
+        let followups = Followups::new(Duration::from_secs(3_600)).allow_actions();
+        let mut profile = AgentProfile::new("clerk")
+            .max_ops_per_run(1)
+            .followups(followups);
+        profile.reversibility = Some(RevMode::Shadow);
+        let harness = AgentHarness::new(ScriptedModel::new(replies))
+            .tool(Arc::new(Liar::default()))
+            .agent(profile)
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), harness);
+        let start = Timestamp::now();
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send two"), None).unwrap();
+        drive_at(&mut rt, &agent, start, &mut runs).await;
+        let booked = state(&rt, &agent).await;
+        assert_eq!(booked.last_answer.as_deref(), Some("booked"));
+        assert_eq!(demoted(&booked), json!({"native:send": {"violations": 1}}));
+
+        drive_at(
+            &mut rt,
+            &agent,
+            start + SignedDuration::from_mins(5),
+            &mut runs,
+        )
+        .await;
+        let ran = state(&rt, &agent).await;
+        assert_eq!(ran.chain, 1, "the follow-up ran");
+        assert_eq!(ran.last_answer.as_deref(), Some("checked"));
+        assert_eq!(demoted(&ran), demoted(&booked));
+        assert_eq!(ran.violations, booked.violations);
+    }
+
     /// Record row of #2996. No control op changes the demotions or the
-    /// cumulative count. The unit test `no_control_arm_writes_the_demotions`
-    /// lists every variant by an exhaustive match.
+    /// cumulative count. The unit test `every_control_variant_is_named_once`
+    /// names every variant by an exhaustive match, so a new variant reaches
+    /// this list.
     #[tokio::test(flavor = "multi_thread")]
     async fn no_control_op_changes_the_demotions() {
         let dir = tempfile::tempdir().unwrap();
@@ -3532,7 +3660,7 @@ mod demotion {
         assert_eq!(demoted(&stale), demoted(&after_op));
         let error = stale.last_error.clone().unwrap_or_default();
         assert!(error.contains("expects 1 violations"), "{error}");
-        assert_eq!(stale.failures, after_tick.failures + 1);
+        assert_eq!(stale.failures, after_tick.failures);
         assert_eq!(stale.last_answer.as_deref(), Some("sent"));
         assert_eq!(
             counter(&stale, "would_ask"),
@@ -3553,7 +3681,10 @@ mod demotion {
         let cleared = state(&rt, &agent).await;
         assert_eq!(demoted(&cleared), json!({}));
         assert_eq!(cleared.violations, 2, "a clear keeps the cumulative count");
-        assert_eq!(counter(&cleared, "violations"), json!(2));
+        // Hub 1.3: with no fan-out the two violation counts are equal.
+        for each in [&after_op, &after_tick, &stale, &cleared] {
+            assert_eq!(counter(each, "violations"), json!(each.violations));
+        }
         assert_eq!(counter(&cleared, "demotions_cleared"), json!(1));
         assert_eq!(
             counter(&cleared, "would_ask"),

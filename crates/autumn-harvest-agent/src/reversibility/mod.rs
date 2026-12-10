@@ -4,8 +4,9 @@
 //! [`Reversibility`] says whether the harness can take the change back. The
 //! two form a product order with top `(External, Irreversible)`.
 //!
-//! Phase 0 of issue #2972 ships these types only. Only the startup lint
-//! reads them yet. `docs/design/DESIGN-2972.md` holds the model, and
+//! Phase 0 of issue #2972 shipped these types. Phase 1 reads them in the
+//! model turn, the tool-call activity and the run tree under `Shadow`.
+//! `docs/design/DESIGN-2972.md` holds the model, and
 //! `docs/adr/0023-write-reversibility.md` records the decision.
 //!
 //! - [`Reversibility`], [`Basis`], [`CallClass`] and [`Residue`] go on the
@@ -137,9 +138,11 @@ pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
 pub use mode::{CeilingRefused, effective};
 pub(crate) use mode::{RevRun, check_ceiling, read_mode};
+#[cfg(test)]
+pub(crate) use turn::UNCLASSIFIED;
 pub(crate) use turn::{
-    Bound, Modifiers, NO_DECISION, RunRules, bounds, read_turn, receiver, recorded_class,
-    speculative, table_term, waived, with_run_rules, with_table,
+    Bound, Modifiers, NO_DECISION, Own, RunRules, bounds, read_turn, recorded_class, run_rule,
+    table_term, waived, with_run_rules, with_table,
 };
 pub use turn::{RECEIVER_READ_ONLY, SPECULATIVE};
 pub use unit::{Phase, Role};

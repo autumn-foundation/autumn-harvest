@@ -162,8 +162,9 @@ impl WorkflowRun {
 
     /// Whether the tool declares itself idempotent.
     ///
-    /// Only `schedule_followup` is. A repeat plans the same follow-up and
-    /// replaces the planned one. The other tools do not read the call key:
+    /// Only `schedule_followup` is. A segment books one follow-up at most,
+    /// so a repeat in the same segment is refused and books no second one.
+    /// The other tools do not read the call key:
     ///
     /// - `save_progress` writes the notes again with the labels of the
     ///   moment, so the last call wins.

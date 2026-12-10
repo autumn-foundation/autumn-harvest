@@ -4496,8 +4496,10 @@ batch that may do more than read counts as one opaque step. Under
 
 `AgentReport.reversibility` holds the counters of the whole run tree, the
 fan-out children included. A durable agent adds the total of each op to
-`AgentState.reversibility`, across ops and continue-as-new. Both are
-`None` when the effective mode is `Off`. `RevCounters` counts:
+`AgentState.reversibility`, across ops and continue-as-new. The report is
+`None` when the effective mode is `Off`. The state is `None` until the
+first op whose mode is not `Off`, and an `Off` op after it adds nothing.
+`RevCounters` counts:
 
 - each call, by scope, declared class and basis, in `calls`, and its
   attended subset in `attended_calls`;

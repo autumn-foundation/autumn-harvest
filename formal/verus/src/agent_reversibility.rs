@@ -50,6 +50,9 @@
 //!   `HarnessVerified` basis, the class `Clean` and a scope at or below
 //!   `Internal`. Each admitted call is Local. The rule refuses each app
 //!   tool, and it is monotone (`speculative_refuses`, issue #3008).
+//! - The fan-out bound `fan_out_bound` is at most 1 under `Enforce` and
+//!   under an `Unknown` mode. `Off` and `Shadow` keep the bound of the
+//!   task (issue #3006).
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -1643,6 +1646,73 @@ pub proof fn theorem_the_speculative_rule_is_monotone(
         b_verified ==> a_verified,
     ensures
         spec_speculative_refuses(speculative, b_scope, b_class, b_verified),
+{
+}
+
+/// `crate::reversibility::RevMode`: the reversibility mode of a run.
+/// `Unknown` is a mode of a newer release.
+pub enum RevMode {
+    Off,
+    Shadow,
+    Enforce,
+    Unknown,
+}
+
+impl Clone for RevMode {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for RevMode {}
+
+/// The fan-out bound of a round under `mode`. `bound` is the
+/// `parallel_children` bound of the task.
+pub open spec fn spec_fan_out_bound(mode: RevMode, bound: u32) -> u32 {
+    match mode {
+        RevMode::Off | RevMode::Shadow => bound,
+        RevMode::Enforce | RevMode::Unknown => if bound < 1 {
+            bound
+        } else {
+            1
+        },
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fan_out_bound
+pub fn fan_out_bound(mode: RevMode, bound: u32) -> (r: u32)
+    ensures
+        r == spec_fan_out_bound(mode, bound),
+{
+    match mode {
+        RevMode::Off | RevMode::Shadow => bound,
+        RevMode::Enforce | RevMode::Unknown => {
+            if bound < 1 {
+                bound
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// Under `Enforce`, and under a mode of a newer release, a round fans out
+/// to one child at most. Each delegation then runs inline on the shared
+/// run tree, so the pivot rule gates each child call. The bound never
+/// rises above the bound of the task. `Off` and `Shadow` keep the bound of
+/// the task, so a run with no opt-in plans each round as before
+/// (issue #3006).
+pub proof fn theorem_enforce_fans_out_to_one_child_at_most(bound: u32)
+    ensures
+        spec_fan_out_bound(RevMode::Enforce, bound) <= 1,
+        spec_fan_out_bound(RevMode::Unknown, bound) <= 1,
+        spec_fan_out_bound(RevMode::Enforce, bound) <= bound,
+        spec_fan_out_bound(RevMode::Unknown, bound) <= bound,
+        spec_fan_out_bound(RevMode::Off, bound) == bound,
+        spec_fan_out_bound(RevMode::Shadow, bound) == bound,
 {
 }
 

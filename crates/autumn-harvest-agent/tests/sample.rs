@@ -739,3 +739,34 @@ async fn a_brief_run_drops_the_transcript_of_the_selected_draw() {
     assert_eq!(selected.text, "a", "the answer stays");
     assert!(!short.refused);
 }
+
+// ── reversibility ───────────────────────────────────────────────────────────
+
+/// Issue #3008, R20. A client opt-in reaches the draws only through the
+/// harness ceiling. With the default ceiling `Off`, an `enforce` opt-in or
+/// a mode of a newer release changes no draw: a draw that the policy lets
+/// write still runs its write tool.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_raw_opt_in_does_not_clamp_the_draws_below_the_ceiling() {
+    let mut policy = sampling(1);
+    policy.draw_effects = BTreeSet::from([ToolEffect::ReadOnly, ToolEffect::Write]);
+    for mode in [json!("enforce"), json!("a_mode_of_a_newer_release")] {
+        let (_dir, db) = fresh_db();
+        let recorder = Arc::new(Recorder::default());
+        let harness = harness(calls_publish(), Table(vec![("done", 1.0)]), &policy)
+            .tool(recorded_tool("publish", ToolEffect::Write, &recorder));
+        let mut rt = runtime(&db, harness);
+        let mut input = serde_json::to_value(SampleInput::new(
+            KIND,
+            "Post it.",
+            SampleStrategy::best_of_n(1),
+            table(),
+        ))
+        .unwrap();
+        input["reversibility"] = mode.clone();
+        let input: SampleInput = serde_json::from_value(input).unwrap();
+        let report = sample_report(drive(&mut rt, &input).await);
+        assert_eq!(recorder.runs().len(), 1, "the write runs under {mode}");
+        assert_eq!(selected_text(&report), "done");
+    }
+}

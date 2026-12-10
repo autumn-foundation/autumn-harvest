@@ -135,14 +135,27 @@ pub fn opt_in(mode: Option<RevMode>) -> Option<RevMode> {
     mode.filter(|mode| *mode != RevMode::Off)
 }
 
-/// The vocab: 1 plus the leading run of `patches` that pass.
+/// The vocab: 1 plus `passed`, the length of the leading run of value
+/// patches that pass. [`read_mode`] counts that run.
+pub fn vocab_of(passed: usize) -> u32 {
+    BASE_VOCAB.saturating_add(u32::try_from(passed).unwrap_or(u32::MAX))
+}
+
+/// The length of the leading run of [`VALUE_PATCHES`] that pass in `ctx`.
 ///
 /// It asks the patches in order, and stops at the first that fails. A
 /// binary that knows a later value knows each earlier one, so no later
-/// patch can pass after a failed one.
-pub fn vocab_of(patches: &[&str], mut passes: impl FnMut(&str) -> bool) -> u32 {
-    let run = patches.iter().take_while(|patch| passes(patch)).count();
-    BASE_VOCAB.saturating_add(u32::try_from(run).unwrap_or(u32::MAX))
+/// patch can pass after a failed one. A plain loop asks the patches, so
+/// `harvest-verify` sees each `patched` call in this body.
+fn leading_patches(ctx: &WorkflowContext) -> usize {
+    let mut passed = 0;
+    for patch in VALUE_PATCHES {
+        if !ctx.patched(patch) {
+            break;
+        }
+        passed += 1;
+    }
+    passed
 }
 
 /// Read the mode of a run or an op (hub section 2.1).
@@ -184,7 +197,7 @@ pub fn read_mode(
             let vocab = if child {
                 BASE_VOCAB
             } else {
-                vocab_of(&VALUE_PATCHES, |patch| ctx.patched(patch))
+                vocab_of(leading_patches(ctx))
             };
             Ok(RevRun { mode, vocab })
         }
@@ -195,10 +208,30 @@ pub fn read_mode(
 /// Fail the workflow task on a recorded mode that this binary does not
 /// know. See [`read_mode`].
 #[cold]
-fn unknown_mode() -> ! {
-    panic!(
-        "history recorded a reversibility mode that this binary does not know; a newer worker must run it"
+const fn unknown_mode() -> ! {
+    contained_panic(
+        "history recorded a reversibility mode that this binary does not know; a newer worker must run it",
     )
+}
+
+/// Fail the workflow task with `message` through the contained-panic path
+/// (hub M7). The engine dispatches the task again, so a newer worker can
+/// run it.
+///
+/// The panic goes through `Option::expect`, a std method that
+/// `harvest-verify` trusts. A `panic!` lowers to a bare `panic_fmt` call,
+/// which the analyzer reads as an external body. With `panic!`, each
+/// workflow that reaches this function would read as `unknown`, and the
+/// strict CI gate would fail.
+#[cold]
+#[track_caller]
+#[expect(
+    clippy::unnecessary_literal_unwrap,
+    reason = "the expect on `None` is the panic, and it keeps the workflows provable"
+)]
+pub(super) const fn contained_panic(message: &str) -> ! {
+    let none: Option<std::convert::Infallible> = None;
+    match none.expect(message) {}
 }
 
 #[cfg(test)]
@@ -259,18 +292,21 @@ mod tests {
 
     #[test]
     fn the_vocab_is_one_plus_the_leading_run_that_passes() {
-        let patches = ["a", "b", "c"];
-        assert_eq!(vocab_of(&patches, |_| true), 4);
-        assert_eq!(vocab_of(&patches, |_| false), 1);
-        let mut asked = Vec::new();
-        let vocab = vocab_of(&patches, |patch| {
-            asked.push(patch.to_owned());
-            patch == "a"
-        });
-        assert_eq!(vocab, 2);
-        // A failed patch ends the run, so a later patch is never asked.
-        assert_eq!(asked, ["a", "b"]);
-        assert_eq!(vocab_of(&VALUE_PATCHES, |_| true), BASE_VOCAB);
+        assert_eq!(vocab_of(0), BASE_VOCAB);
+        assert_eq!(vocab_of(3), 4);
+        assert_eq!(vocab_of(usize::MAX), u32::MAX, "the vocab saturates");
+        assert_eq!(vocab_of(VALUE_PATCHES.len()), BASE_VOCAB);
+    }
+
+    #[test]
+    fn a_contained_panic_carries_its_message() {
+        let caught = std::panic::catch_unwind(|| contained_panic("a newer worker must run it"));
+        let payload = caught.expect_err("the call panics");
+        let text = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied());
+        assert_eq!(text, Some("a newer worker must run it"));
     }
 
     #[test]

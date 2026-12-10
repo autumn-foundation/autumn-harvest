@@ -377,8 +377,11 @@ pub const fn exceeds(live: Cell, live_retriable: bool, bound: Cell, bound_retria
 ///
 /// - `NoEffect` and `AwaitingAuthorization` are [`Landed::Nothing`].
 /// - `Effect` is [`Landed::Effect`].
-/// - `Unknown`, an interrupted shared call, an outcome with no kind and
-///   the catch-all kind are [`Landed::Unknown`].
+/// - `Unknown`, an interrupted shared call and the catch-all kind are
+///   [`Landed::Unknown`].
+/// - Each phase 1 outcome has no kind, so `landing::landed_v1` reads the
+///   path of the call. It maps an error, or a ran outcome with no class, to
+///   [`Landed::Unknown`]. A ran outcome with a class is [`Landed::Effect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Landed {
     /// The call changed nothing.
@@ -781,6 +784,9 @@ pub const fn speculative_refuses(
 /// recorded `Unknown` mode fails closed the same way. `Off` and `Shadow`
 /// keep the bound of the task, so a run with no opt-in plans each round
 /// as before.
+///
+/// `formal/verus/src/agent_reversibility.rs` proves that the bound is at
+/// most 1 under `Enforce` and `Unknown`. Edit its copy with this body.
 #[must_use]
 pub const fn fan_out_bound(mode: RevMode, bound: u32) -> u32 {
     match mode {

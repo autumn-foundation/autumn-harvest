@@ -416,8 +416,10 @@ is not a `Control` op and not a profile key.
   phase, `followup_unit`, `unresolved` and every counter except
   `demotions_cleared`.
 - An unknown target, a missing key, a stale count or an undecodable payload
-  clears nothing. It sets `last_error` through the existing `fail` path, so
-  `describe` shows it.
+  clears nothing. It sets `last_error`, so `describe` shows it. It counts
+  no failed op, because the op still runs. A peer reply reports an error
+  only when `failures` grows, so the sender of a completed op reads no
+  clear refusal.
 - No `Control` arm, overlay, refine decision, `PeerMessage` or model turn
   changes `demoted`. `GATE_KEYS` already refuses `waivers`, `attended` and
   `reversibility` in overlays and refine. A model cannot send a reserved
@@ -479,6 +481,12 @@ As built (#3005):
   `(External, Irreversible)` with the basis `Declared`. A waiver on a
   demoted key matches nothing. A demotion applies from the next round,
   because the calls of one turn keep the bound of the round start.
+- The demotion changes only the table term. The receiver rule reads the
+  scope before the demotion, with the role P. The unclassified Deny reads
+  the recorded class, so a demoted call of a turn with no classes is
+  denied too. An `Edit` of a demoted `delegate` keeps the demoted bound,
+  and the receiver rule reads the edited class. So a demotion only raises
+  a gate.
 - An app tool is P, so its first violation goes from `Open` to
   `Breached`. A tool under a C bound goes to `Committed` first. A lib test
   covers that path.
@@ -664,9 +672,12 @@ As built (#3008):
   and refuses with `SPECULATIVE`. Both act under `Enforce` only.
 - `draw_task` takes the mode of the caller. Under `Enforce` and `Unknown`
   a draw keeps only the `ReadOnly` effect, so an old worker still refuses
-  each write. `SampleInput` and `SweepInput` carry the mode as
-  `reversibility`. The field is absent for an `Off` run, so its bytes do
-  not change.
+  each write. `SampleInput` and `SweepInput` carry the opt-in of the
+  caller as `reversibility`. The field is absent for an `Off` run, so its
+  bytes do not change. A client can start `agent_sample` with any value.
+  So the sample root reads its effective mode with `read_mode`, under the
+  patch and the harness ceiling, before it builds the draws. A raw
+  `enforce` below the ceiling then clamps no draw.
 - The `sweep` row reads the draw effects from `task.allowed_effects`. A
   task with no bound gives P, which fails closed. Only a sweep that starts
   its child folds as sent and counts one `opaque_steps`. A refusal before
@@ -755,9 +766,9 @@ allows `Enforce` (the [hub mode section](DESIGN-2972.md#21-mode)).
 | same | Attended `(Write, Residue)` is Allow, unattended is Ask. Attended `(Write, Irreversible)` stays Ask. An operator Deny stays Deny when attended and waived. | 1 |
 | same | Email, Slack post, email in one attended run under `Enforce`: the second email parks with a boundary reason. Approval starts unit 2. | 1 |
 | same | An app tool declares `retriable()` on an `Irreversible` `External` call, and an operator waives its cell. After a pivot, its call still asks, because it counts as P. | 1 |
-| same | A memory write after a C step commits the unit. The workflow refuses a later suffix undo of the C step with `unit_committed`. || 1, 3 |
+| same | A memory write after a C step commits the unit. The workflow refuses a later suffix undo of the C step with `unit_committed`. | 1, 3 |
 | same | A parent pivot, then a child's `External` write, gives an Ask. | 1 |
-| same | A violation by an `FnTool` that declares `Residue` and returns no token moves the unit to `Committed` and demotes the tool. A second moves it to `Breached`. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. Only the operator clear removes it. This case covers the demotion clause of V6 of the [phase 0 record](DESIGN-2972-0-types.md#7-verus-proof-targets). | 1, 3 |
+| same | A violation by an `FnTool` that declares `Residue` and returns no token demotes the tool. An app tool is P, so its first violation moves the unit from `Open` to `Breached`. A call under a Local or C bound moves it to `Committed` first, and a second violation moves it to `Breached`. The lib tests `a_violation_demotes_the_tool_and_raises_the_phase` and `an_app_tool_breaches_the_unit_at_its_first_violation` in `src/workflow.rs` check each phase. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. Only the operator clear removes it. This case covers the demotion clause of V6 of the [phase 0 record](DESIGN-2972-0-types.md#7-verus-proof-targets). | 1, 3 |
 | same | A turn with no `classes`: `Enforce` denies with "call the tool again", `Shadow` records it as unclassified. | 1 |
 | same | A run with no opt-in replays byte-identically. An in-flight run that crosses the deploy stays `Off`. A run's vocab stays fixed. | 1 |
 | same | A history from before the patch, with an approved call and a durable fan-out, replays under `for_replay_strict`. | 1, 2 |
@@ -766,13 +777,13 @@ allows `Enforce` (the [hub mode section](DESIGN-2972.md#21-mode)).
 | same | An expired waiver does not lower a cell. The clock is injected. | 1 |
 | same | A call whose class is `Unknown` asks despite a top-cell waiver. | 1 |
 | `crates/autumn-harvest-agent/tests/fan_out.rs` | Under `Enforce` two delegations run serially with no `SerialReason`, and the second pivot asks. Under `Shadow` they run as child workflows and count two opaque P. | 1 |
-| same | `receiver_refuses` refuses no Local call and no call without a read-only mandate. Every `HarnessVerified` built-in declares `Clean` (#2994). | 1 |
-| same | Phase 1 `Enforce` paths: the activity refusal of a class above the bound lands `Unknown` and counts as a violation. A Deny, a Reject and an authorization ask each leave the phase unchanged (#2995). | 1 |
-| same | A clear with a matching count removes the entry at the next op start. It keeps `violations`, the phase and `followup_unit`. It survives continue-as-new while the agent is idle (#2996). | 1 |
-| same | A stale count, a missing key, an `Unknown` target or an undecodable payload clears nothing and sets `last_error`. | 1 |
-| same | No `Control` variant changes `demoted`, checked by an exhaustive match, so a new variant fails to compile. A `PeerMessage`, an overlay activation with `ReloadProfile`, a refine auto-adopt and a follow-up leave `demoted` equal too. | 1 |
+| `crates/autumn-harvest-agent/src/reversibility/kernel.rs` and `tests/agent_reversibility.rs` | `receiver_refuses` refuses no Local call and no call without a read-only mandate. Every `HarnessVerified` built-in declares `Clean` (#2994). | 1 |
+| `crates/autumn-harvest-agent/tests/agent_reversibility.rs` and `src/reversibility/landing.rs` | Phase 1 `Enforce` paths: the activity refusal of a class above the bound lands `Unknown` and counts as a violation. A Deny, a Reject and an authorization ask each leave the phase unchanged (#2995). | 1 |
+| `crates/autumn-harvest-agent/tests/agent_reversibility.rs` | A clear with a matching count removes the entry at the next op start. It keeps `violations`, the phase and `followup_unit`. It survives continue-as-new while the agent is idle (#2996). | 1 |
+| same | A stale count, a missing key, an `Unknown` target or an undecodable payload clears nothing and sets `last_error`. It fails no op, so a completed peer op replies with no error. | 1 |
+| same | No `Control` variant changes `demoted`: `no_control_op_changes_the_demotions` sends each one. The lib test `every_control_variant_is_named_once` in `src/agent/mod.rs` names each variant in an exhaustive match, so a new variant fails to compile until it is listed. A `PeerMessage` and a follow-up op leave `demoted` equal too. An overlay activation and a refine auto-adopt change only the profile, and `ReloadProfile` is one of the `Control` cases. | 1 |
 | same | A run with no opt-in replays byte-identically. A clear sent under `Off` is not drained. | 1 |
-| same | `demotions_cleared` counts each clear, and the metric emit is replay-suppressed. | 1 |
+| same | `demotions_cleared` counts each clear, and the metric emit is replay-suppressed. A replayer that sends to the counting recorder emits nothing. | 1 |
 | `crates/autumn-harvest-agent/tests/durable_peers.rs` | An Ask to a durable peer, read-only or not, commits the unit at the send, also when the reply times out. A post-pivot Ask parks before the send. A receiver with a read-only mandate under `Enforce` denies an app `Internal` tool and runs a confined sandbox. Under `Shadow` it runs the tool and counts one `receiver_refusals`. With no opt-in its history is unchanged. | 1, 2 |
 | `crates/autumn-harvest-agent/tests/durable_agent.rs` | Op A sends and books a follow-up; op B runs; the follow-up starts `Committed`. With `max_ops_per_run = 1` the seed crosses continue-as-new. A state without the seed starts the follow-up `Committed`. | 1 |
 | `crates/autumn-harvest-agent/tests/draws.rs` | Under `Enforce` the activity denies a `draw_effects = {write}` draw with an irreversible tool. A default draw still reads. A probe with a microVM sandbox discards its files. The activity denies a probe with an app `Internal` tool. A probe and a draw refuse an app tool with `uses_workspace()` that declares `Clean`. | 1 |

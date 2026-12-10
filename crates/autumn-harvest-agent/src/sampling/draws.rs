@@ -237,8 +237,9 @@ pub async fn run_admitted(
 /// The recorded reversibility mode that `task` carries, or `Off`.
 ///
 /// A workflow sets the mode on a task only when it read the mode under the
-/// `agent_reversibility` patch, or took it from a recorded input. So the
-/// value is a recorded fact on replay.
+/// `agent_reversibility` patch, with the harness ceiling. `agent_sample`
+/// reads the opt-in of its input that way too. So the value is an
+/// effective mode, and a recorded fact on replay.
 pub(super) fn mode_of(task: &AgentTask) -> RevMode {
     task.reversibility.unwrap_or(RevMode::Off)
 }

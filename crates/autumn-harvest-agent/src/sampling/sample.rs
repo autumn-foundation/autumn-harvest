@@ -50,11 +50,12 @@ use crate::draw::{DrawId, run_draw_tasks};
 use crate::harness::cut_bytes;
 use crate::mesh::{Mandate, Refusal as MeshRefusal, valid_name};
 use crate::message::{ChatMessage, ChatRole, TokenUsage};
-use crate::reversibility::{RevCounters, RevMode, read_only_draws};
+use crate::reversibility::{RevCounters, RevMode, read_mode, read_only_draws};
 use crate::score::{
     FiniteF64, SampleScore, ScoreInput, ScoreRequest, Verdict, agent_sample_score_info, select,
 };
 use crate::types::{AgentReport, AgentStop, AgentTask};
+use crate::workflow::rev_ceiling;
 
 /// The workflow name of [`agent_sample`].
 pub const SAMPLE_WORKFLOW_NAME: &str = "agent_sample";
@@ -341,10 +342,11 @@ pub struct SampleInput {
     /// the effects in both this set and the policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_effects: Option<BTreeSet<crate::tool::ToolEffect>>,
-    /// The recorded reversibility mode of the caller (issue #3008). Each
-    /// draw takes it, so a draw applies the speculative rule, and under
-    /// `Enforce` each draw only reads. `None` keeps the bytes of a caller
-    /// with no opt-in.
+    /// The reversibility opt-in of the caller (issue #3008). The run reads
+    /// its effective mode with the harness ceiling, under the
+    /// `agent_reversibility` patch. Each draw takes that mode, so a draw
+    /// applies the speculative rule, and under `Enforce` each draw only
+    /// reads. `None` keeps the bytes of a caller with no opt-in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<RevMode>,
 }
@@ -656,8 +658,11 @@ pub async fn agent_sample(
     task.flow_labels.extend(input.flow_labels);
     // A draw never runs a wider effect than its caller.
     task.read_only |= input.read_only;
-    // The draws apply the speculative rule under the mode of the caller.
-    task.reversibility = input.reversibility;
+    // The draws apply the speculative rule under the effective mode. The
+    // input is a client value, so the run reads it through the harness
+    // ceiling and the patch first. A raw `enforce` never clamps a draw.
+    let rev = read_mode(ctx, input.reversibility, || rev_ceiling(ctx), true)?;
+    task.reversibility = rev.task_value();
     if let Some(caller) = input.allowed_effects {
         task.allowed_effects = Some(match task.allowed_effects.take() {
             Some(own) => own.intersection(&caller).copied().collect(),

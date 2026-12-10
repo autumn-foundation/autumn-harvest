@@ -25,8 +25,10 @@ use super::{Basis, CallClass, Demotion, Reversibility, kernel, mcp_key, native_k
 use crate::reserved::TOOL_DEMOTION_PREFIX;
 use crate::tool::ToolEffect;
 
-/// The one signal name that clears a demotion. A durable work op drains it
-/// at its start when its mode is not `Off`.
+/// The one signal name that clears a demotion.
+///
+/// Each durable op drains it into `AgentState.pending_clears`, whatever its
+/// mode. Only an op that is not `Off` applies the clears, at its start.
 pub const SIGNAL_DEMOTION_CLEAR: &str = "tool_demotion:clear";
 
 // The name stays under its reserved prefix, so no generic ingress takes it.
