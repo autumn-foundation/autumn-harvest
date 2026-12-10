@@ -227,7 +227,13 @@ fn new_task_and_state_fields_are_omitted_when_unset() {
             seq: 3,
             phase: SeedPhase::Committed,
         }),
-        demoted: BTreeMap::from([("native:swarm_post".to_owned(), Demotion { violations: 1 })]),
+        demoted: BTreeMap::from([(
+            "native:swarm_post".to_owned(),
+            Demotion {
+                violations: 1,
+                cleared: 0,
+            },
+        )]),
         violations: 1,
         reversibility: Some(Box::new(sample_counters())),
         ..AgentState::default()
@@ -326,7 +332,13 @@ fn unknown_carrier_values_decode_to_their_catch_all() {
     }));
     let seed = state.followup_unit.expect("the seed decodes");
     assert_eq!(seed.phase, SeedPhase::Unknown);
-    assert_eq!(state.demoted["native:t"], Demotion { violations: 2 });
+    assert_eq!(
+        state.demoted["native:t"],
+        Demotion {
+            violations: 2,
+            cleared: 0
+        }
+    );
 
     // `null` is not an empty list. One encoding of none keeps the bytes.
     let null = json!({

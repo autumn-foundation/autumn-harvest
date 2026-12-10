@@ -74,7 +74,7 @@
 //! - A live class above the bound of its step is a violation (issue
 //!   #3005). It raises the phase and demotes the tool. The gate reads a
 //!   demoted tool at the top cell until a [`DemotionClear`] of the
-//!   operator removes its entry.
+//!   operator clears its entry.
 //! - Under `Enforce` the fan-out bound of a round is 1, by
 //!   [`kernel::fan_out_bound`], so each delegation runs inline (issue
 //!   #3006). Under `Shadow` each sibling counts as one opaque P step of
@@ -130,7 +130,7 @@ pub use class::{Basis, CallClass, Residue, Reversibility};
 pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
 pub use demotion::{
     ClearRefused, ClearTarget, DemotionClear, SIGNAL_DEMOTION_CLEAR, apply_clear,
-    apply_clear_payload,
+    apply_clear_payload, is_demoted,
 };
 pub(crate) use demotion::{demote, demoted_class};
 pub(crate) use lint::log_lint;

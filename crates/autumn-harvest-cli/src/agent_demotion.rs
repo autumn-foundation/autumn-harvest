@@ -3,8 +3,8 @@
 //!
 //! A tool that lies about its class gets a demotion entry in the agent
 //! state. The gate then reads each call of the tool at the top cell, and a
-//! waiver of the tool matches nothing. Only an operator clear removes the
-//! entry. The command does two things:
+//! waiver of the tool matches nothing. Only an operator clear ends the
+//! demotion. The command does two things:
 //!
 //! 1. It reads the state with
 //!    `GET /workflows/by-id/agent/{id}/query/harvest.entity.state`.
@@ -12,8 +12,9 @@
 //!    `POST /workflows/by-id/agent/{id}/agent-answers/demotion/tool_demotion:clear`.
 //!
 //! Each clear carries the count of the entry that the command read. The
-//! agent removes the entry only when that count still holds. So a clear
-//! never erases a violation that came after the read. There is no clear-all
+//! agent applies the clear only when that count still holds. So a clear
+//! never erases a violation that came after the read. A cleared entry stays
+//! in the state with its count and `cleared`, and the command skips it. There is no clear-all
 //! target: `--all` sends one checked clear for each entry. The route needs
 //! the answer grant, and it records the actor of the request as
 //! `cleared_by`. The agent applies a clear at the start of its next work op.
@@ -32,8 +33,8 @@ pub enum DemotionCommand {
     /// Clear one demotion of an agent, or each demotion with `--all`.
     ///
     /// The command reads the state of the agent, then sends one checked
-    /// clear for each entry. A clear removes its entry only when the count
-    /// that the command read still holds. The agent applies it at the start
+    /// clear for each entry. A clear applies only when the count that the
+    /// command read still holds. The agent applies it at the start
     /// of its next work op. The route needs the admin scope, or a role that
     /// names it.
     Clear(ClearArgs),
@@ -97,14 +98,29 @@ fn target_of(key: &str, violations: u64) -> Option<Value> {
     }))
 }
 
-/// The demotion map of a state query answer. An absent map is empty.
+/// The demotions of a state query answer. An absent map is empty.
+///
+/// A cleared entry stays in the state with its count. It holds no
+/// violation after its clear, so it is not a demotion and is left out.
 fn demotions(answer: &Value) -> Map<String, Value> {
     let state = answer.get("result").unwrap_or(answer);
     state
         .get("demoted")
         .and_then(Value::as_object)
-        .cloned()
+        .map(|map| {
+            map.iter()
+                .filter(|(_, entry)| active(entry))
+                .map(|(key, entry)| (key.clone(), entry.clone()))
+                .collect()
+        })
         .unwrap_or_default()
+}
+
+/// The entry holds a violation after its last clear. An entry that does
+/// not parse counts as active, so the CLI reports it.
+fn active(entry: &Value) -> bool {
+    let cleared = entry.get("cleared").and_then(Value::as_u64).unwrap_or(0);
+    count_of(entry).is_none_or(|violations| violations > cleared)
 }
 
 /// The count of one demotion entry.
@@ -253,6 +269,25 @@ mod tests {
         assert_eq!(
             clear_targets(&empty, &args(None, None, true)).expect("none"),
             Vec::<Value>::new()
+        );
+    }
+
+    /// A cleared entry stays in the state with its count. It is not a
+    /// demotion, so the CLI sends no clear for it (issue #3005).
+    #[test]
+    fn a_cleared_entry_sends_nothing() {
+        let state = json!({"result": {"demoted": {
+            "native:send": {"violations": 2, "cleared": 2},
+            "native:post": {"violations": 3, "cleared": 1},
+        }}});
+        let error = clear_targets(&state, &args(Some("send"), None, false)).expect_err("none");
+        assert!(
+            error.to_string().contains("no demotion of native:send"),
+            "{error}"
+        );
+        assert_eq!(
+            clear_targets(&state, &args(None, None, true)).expect("one"),
+            vec![json!({"kind": "native", "tool": "post", "violations": 3})]
         );
     }
 

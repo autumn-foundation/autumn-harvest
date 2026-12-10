@@ -3159,7 +3159,7 @@ mod op_units {
 
 /// Issue #3005. The phase 1 half of record row 7: a tool that breaks its
 /// bound is demoted. The demotion and the cumulative count cross units,
-/// ops and continue-as-new. Only an operator clear removes it (#2996).
+/// ops and continue-as-new. Only an operator clear ends it (#2996).
 #[cfg(feature = "sqlite")]
 mod demotion {
     use std::sync::Arc;
@@ -3361,7 +3361,11 @@ mod demotion {
         assert_eq!(counter(&off, "demotions_cleared"), Value::Null);
         quiet_op(&mut rt, &agent, &mut runs).await;
         let cleared = start_next(&mut rt, &agent).await;
-        assert_eq!(demoted(&cleared), json!({}));
+        assert_eq!(
+            demoted(&cleared),
+            json!({"native:send": {"violations": 1, "cleared": 1}}),
+            "a clear keeps the entry and its count"
+        );
         assert_eq!(cleared.violations, 1);
         assert_eq!(counter(&cleared, "demotions_cleared"), json!(1));
         assert_eq!(cleared.failures, refused.failures);
@@ -3594,7 +3598,7 @@ mod demotion {
     ///   gate reads it at the top cell, and its waiver matches nothing.
     ///   So each call counts a would-be Ask at `(External, Irreversible)`.
     /// - A clear with a stale count clears nothing and sets `last_error`.
-    /// - A clear with the matching count removes the entry at the next op
+    /// - A clear with the matching count clears the entry at the next op
     ///   start. The cumulative count stays. The waiver lowers the cell
     ///   again.
     #[tokio::test(flavor = "multi_thread")]
@@ -3668,7 +3672,7 @@ mod demotion {
         );
         assert_eq!(counter(&stale, "demotions_cleared"), Value::Null);
 
-        // The matching clear removes the entry before the op builds its tree.
+        // The matching clear ends the demotion before the op builds its tree.
         sqlite::clear_demotion(&mut rt, &agent, &clear(2)).unwrap();
         sqlite::send(&mut rt, &agent, &AgentOp::message("send one"), None).unwrap();
         drive_at(
@@ -3679,7 +3683,11 @@ mod demotion {
         )
         .await;
         let cleared = state(&rt, &agent).await;
-        assert_eq!(demoted(&cleared), json!({}));
+        assert_eq!(
+            demoted(&cleared),
+            json!({"native:send": {"violations": 2, "cleared": 2}}),
+            "a clear keeps the entry and its count"
+        );
         assert_eq!(cleared.violations, 2, "a clear keeps the cumulative count");
         // Hub 1.3: with no fan-out the two violation counts are equal.
         for each in [&after_op, &after_tick, &stale, &cleared] {

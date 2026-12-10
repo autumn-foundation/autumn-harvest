@@ -214,7 +214,7 @@ reports merge through `Progress.delegated_rev`. A durable agent carries
 them in `AgentState.demoted`, `AgentState.violations` and
 `AgentState.reversibility`. They cross units, ops
 and continue-as-new. So a tool that lied about its class stays demoted
-after an approval or at the next heartbeat. Only an operator clear removes
+after an approval or at the next heartbeat. Only an operator clear ends
 a demotion (#2996). A native tool has no definition digest, so its key is
 its name. An imported tool's key holds its `entry_digest`. A server drift
 gives a new key with no manifest pin, so it gates at the top cell. An
@@ -408,10 +408,17 @@ is not a `Control` op and not a profile key.
 - A target names one exact key, built by `native_key` or `mcp_key`. There
   is no wildcard and no clear-all target. A CLI `--all` sends one checked
   clear for each entry that it read.
-- A clear removes its entry only when its `violations` equals the entry's
-  count. So a clear sent for an old demotion cannot erase a fresh
-  violation. The check exists from version 1, because a narrowing field
-  added later would fail open on older workers.
+- A clear applies only when its `violations` equals the entry's count. So
+  a clear sent for an old demotion cannot erase a fresh violation. The
+  check exists from version 1, because a narrowing field added later would
+  fail open on older workers.
+- A clear keeps the entry and sets `Demotion.cleared` to its count. The
+  tool is demoted while `violations` is above `cleared`. So the count never
+  goes back. Without this, a new violation after a clear would restart the
+  count at 1, and a second clear that read the old count would erase it. A
+  clear of a saturated count is refused, because a later violation could
+  not raise it. A worker that drops `cleared` reads the entry as demoted,
+  so it fails closed.
 - A clear never adds an entry. It keeps `AgentState.violations`, the unit
   phase, `followup_unit`, `unresolved` and every counter except
   `demotions_cleared`.
@@ -768,7 +775,7 @@ allows `Enforce` (the [hub mode section](DESIGN-2972.md#21-mode)).
 | same | An app tool declares `retriable()` on an `Irreversible` `External` call, and an operator waives its cell. After a pivot, its call still asks, because it counts as P. | 1 |
 | same | A memory write after a C step commits the unit. The workflow refuses a later suffix undo of the C step with `unit_committed`. | 1, 3 |
 | same | A parent pivot, then a child's `External` write, gives an Ask. | 1 |
-| same | A violation by an `FnTool` that declares `Residue` and returns no token demotes the tool. An app tool is P, so its first violation moves the unit from `Open` to `Breached`. A call under a Local or C bound moves it to `Committed` first, and a second violation moves it to `Breached`. The lib tests `a_violation_demotes_the_tool_and_raises_the_phase` and `an_app_tool_breaches_the_unit_at_its_first_violation` in `src/workflow.rs` check each phase. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. Only the operator clear removes it. This case covers the demotion clause of V6 of the [phase 0 record](DESIGN-2972-0-types.md#7-verus-proof-targets). | 1, 3 |
+| same | A violation by an `FnTool` that declares `Residue` and returns no token demotes the tool. An app tool is P, so its first violation moves the unit from `Open` to `Breached`. A call under a Local or C bound moves it to `Committed` first, and a second violation moves it to `Breached`. The lib tests `a_violation_demotes_the_tool_and_raises_the_phase` and `an_app_tool_breaches_the_unit_at_its_first_violation` in `src/workflow.rs` check each phase. The demotion holds after an approval, at the next heartbeat op and across continue-as-new. Only the operator clear ends it. This case covers the demotion clause of V6 of the [phase 0 record](DESIGN-2972-0-types.md#7-verus-proof-targets). | 1, 3 |
 | same | A turn with no `classes`: `Enforce` denies with "call the tool again", `Shadow` records it as unclassified. | 1 |
 | same | A run with no opt-in replays byte-identically. An in-flight run that crosses the deploy stays `Off`. A run's vocab stays fixed. | 1 |
 | same | A history from before the patch, with an approved call and a durable fan-out, replays under `for_replay_strict`. | 1, 2 |
@@ -779,7 +786,7 @@ allows `Enforce` (the [hub mode section](DESIGN-2972.md#21-mode)).
 | `crates/autumn-harvest-agent/tests/fan_out.rs` | Under `Enforce` two delegations run serially with no `SerialReason`, and the second pivot asks. Under `Shadow` they run as child workflows and count two opaque P. | 1 |
 | `crates/autumn-harvest-agent/src/reversibility/kernel.rs` and `tests/agent_reversibility.rs` | `receiver_refuses` refuses no Local call and no call without a read-only mandate. Every `HarnessVerified` built-in declares `Clean` (#2994). | 1 |
 | `crates/autumn-harvest-agent/tests/agent_reversibility.rs` and `src/reversibility/landing.rs` | Phase 1 `Enforce` paths: the activity refusal of a class above the bound lands `Unknown` and counts as a violation. A Deny, a Reject and an authorization ask each leave the phase unchanged (#2995). | 1 |
-| `crates/autumn-harvest-agent/tests/agent_reversibility.rs` | A clear with a matching count removes the entry at the next op start. It keeps `violations`, the phase and `followup_unit`. It survives continue-as-new while the agent is idle (#2996). | 1 |
+| `crates/autumn-harvest-agent/tests/agent_reversibility.rs` | A clear with a matching count clears the entry at the next op start. The entry stays with `cleared` set to its count. It keeps `violations`, the phase and `followup_unit`. The lib test `a_stale_clear_cannot_erase_a_demotion_after_a_clear` in `src/reversibility/demotion.rs` checks that a stale clear cannot erase a demotion that came after another clear. It survives continue-as-new while the agent is idle (#2996). | 1 |
 | same | A stale count, a missing key, an `Unknown` target or an undecodable payload clears nothing and sets `last_error`. It fails no op, so a completed peer op replies with no error. | 1 |
 | same | No `Control` variant changes `demoted`: `no_control_op_changes_the_demotions` sends each one. The lib test `every_control_variant_is_named_once` in `src/agent/mod.rs` names each variant in an exhaustive match, so a new variant fails to compile until it is listed. A `PeerMessage` and a follow-up op leave `demoted` equal too. An overlay activation and a refine auto-adopt change only the profile, and `ReloadProfile` is one of the `Control` cases. | 1 |
 | same | A run with no opt-in replays byte-identically. A clear sent under `Off` is not drained. | 1 |

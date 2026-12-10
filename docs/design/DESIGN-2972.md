@@ -548,7 +548,7 @@ pub enum IrreversibleEffect { Delivered { code: String }, #[serde(other)] Unknow
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Demotion { pub violations: u32 }   // every later field takes a default
+pub struct Demotion { pub violations: u32, pub cleared: u32 }  // every later field takes a default
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DemotionClear {                    // the tool_demotion:clear payload (#2996)
@@ -824,7 +824,7 @@ pub struct UnknownCounts { pub timeout: u64, pub tool_error: u64, pub rerun: u64
   fan-out siblings, durable-peer Asks and sweep draws.
 - `unclassified_outcomes` counts each ran outcome with no class, such as
   an opted-in outcome from a worker that dropped `rev` (#2995).
-- `demotions_cleared` counts each operator clear that removed an entry
+- `demotions_cleared` counts each operator clear that applied
   (#2996). It is observational, not added load.
 - `shadow_starts` and `enforce_starts` count the run starts and durable op
   starts by effective mode. Phase 1 fills only `shadow_starts`.
@@ -1007,7 +1007,7 @@ Unit state in `Tree`, the fan-out bound and the follow-up seed are in the
 - A violation increments `violations` and the cumulative count in `Tree`.
   It also adds one to the observational `Tree.rev.violations`, which no
   gate reads (#2982). It adds the tool to `Tree.demoted`. Only an operator
-  clear removes it (the [phase 1 record][p1], section 5.3). It moves
+  clear ends the demotion (the [phase 1 record][p1], section 5.3). It moves
   `Open` to `Committed`, or `Committed` to `Breached`. It adds no
   `AgentStop` variant.
 

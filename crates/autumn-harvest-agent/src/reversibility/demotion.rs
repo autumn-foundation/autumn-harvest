@@ -12,10 +12,11 @@
 //!   standing waiver cannot cancel a demotion without a clear.
 //! - A durable agent keeps the map in its state. So a demotion crosses
 //!   units, ops and continue-as-new.
-//! - Only an operator clear removes an entry. [`apply_clear`] removes one
+//! - Only an operator clear ends a demotion. [`apply_clear`] clears one
 //!   exact key, and only when the count of the clear equals the count of
-//!   the entry. So a clear sent for an old demotion cannot erase a fresh
-//!   violation.
+//!   the entry. The clear keeps the entry and records its count, so the
+//!   count never goes back. A clear sent for an old demotion then cannot
+//!   erase a fresh violation, also after another clear.
 
 use std::collections::BTreeMap;
 
@@ -58,7 +59,7 @@ const fn starts_with(text: &str, prefix: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DemotionClear {
-    /// The one exact entry that the clear removes.
+    /// The one exact entry that the clear clears.
     pub target: ClearTarget,
     /// The actor that cleared the demotion. The route sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +169,16 @@ pub enum ClearRefused {
         /// The key that the target names.
         key: String,
     },
+    /// The count of the entry saturated, so it cannot show a later
+    /// violation. The demotion stays.
+    #[error(
+        "a demotion clear names {key}, whose count is saturated, so it cleared nothing; \
+         the demotion stays"
+    )]
+    Saturated {
+        /// The key that the target names.
+        key: String,
+    },
     /// The entry holds another count than the clear expects.
     #[error(
         "a demotion clear of {key} expects {expected} violations, but the entry holds {held}; \
@@ -183,16 +194,16 @@ pub enum ClearRefused {
     },
 }
 
-/// Remove the entry that `target` names from `demoted`.
+/// Clear the demotion that `target` names in `demoted`.
 ///
-/// The clear removes the entry only when its count equals the count of the
-/// target. A clear never adds an entry. On a refusal the map stays as it
-/// was.
+/// The clear applies only to a demoted entry whose count equals the count
+/// of the target. It sets `cleared` to that count and keeps the entry. A
+/// clear never adds an entry. On a refusal the map stays as it was.
 ///
 /// # Errors
 ///
-/// Returns [`ClearRefused`] for an unknown target, a missing key or a stale
-/// count.
+/// Returns [`ClearRefused`] for an unknown target, a key that is not
+/// demoted, a stale count or a saturated count.
 pub fn apply_clear(
     demoted: &mut BTreeMap<String, Demotion>,
     target: &ClearTarget,
@@ -200,7 +211,7 @@ pub fn apply_clear(
     let (Some(key), Some(expected)) = (target.tool_key(), target.violations()) else {
         return Err(ClearRefused::UnknownTarget);
     };
-    let Some(entry) = demoted.get(&key) else {
+    let Some(entry) = demoted.get_mut(&key).filter(|entry| entry.active()) else {
         return Err(ClearRefused::Missing { key });
     };
     if entry.violations != expected {
@@ -210,7 +221,12 @@ pub fn apply_clear(
             held: entry.violations,
         });
     }
-    demoted.remove(&key);
+    // A saturated count cannot grow again, so a clear there would let a
+    // later violation go unseen.
+    if entry.violations == u32::MAX {
+        return Err(ClearRefused::Saturated { key });
+    }
+    entry.cleared = entry.violations;
     Ok(())
 }
 
@@ -227,6 +243,12 @@ pub fn apply_clear_payload(
     let clear: DemotionClear = serde_json::from_value(payload)
         .map_err(|error| ClearRefused::Undecodable(error.to_string()))?;
     apply_clear(demoted, &clear.target)
+}
+
+/// Whether the tool `key` is demoted in `demoted`.
+#[must_use]
+pub fn is_demoted(demoted: &BTreeMap<String, Demotion>, key: &str) -> bool {
+    demoted.get(key).is_some_and(Demotion::active)
 }
 
 /// Add one violation of the tool `key` to `demoted`. The count of the entry
@@ -267,7 +289,7 @@ mod tests {
 
     use super::{
         ClearRefused, ClearTarget, DemotionClear, SIGNAL_DEMOTION_CLEAR, apply_clear,
-        apply_clear_payload, demote, demoted_class,
+        apply_clear_payload, demote, demoted_class, is_demoted,
     };
     use crate::reserved::{TOOL_DEMOTION_PREFIX, reserved_signal_prefix};
     use crate::reversibility::kernel::{self, Gate, Gated};
@@ -289,6 +311,7 @@ mod tests {
             .map(|(key, violations)| {
                 let entry = Demotion {
                     violations: *violations,
+                    cleared: 0,
                 };
                 ((*key).to_owned(), entry)
             })
@@ -319,12 +342,64 @@ mod tests {
         assert_eq!(full, map(&[("native:send", u32::MAX)]));
     }
 
-    /// A clear with the matching count removes its entry and only it.
+    /// A clear with the matching count clears its entry and only it. The
+    /// entry stays with its count, and a second clear finds no demotion.
     #[test]
-    fn a_clear_with_the_matching_count_removes_the_entry() {
+    fn a_clear_with_the_matching_count_clears_the_entry() {
         let mut demoted = map(&[("native:send", 2), ("native:post", 1)]);
         assert_eq!(apply_clear(&mut demoted, &native("send", 2)), Ok(()));
-        assert_eq!(demoted, map(&[("native:post", 1)]));
+        assert!(!is_demoted(&demoted, "native:send"));
+        assert!(is_demoted(&demoted, "native:post"));
+        assert_eq!(
+            demoted["native:send"],
+            Demotion {
+                violations: 2,
+                cleared: 2,
+            }
+        );
+        assert_eq!(
+            apply_clear(&mut demoted, &native("send", 2)),
+            Err(ClearRefused::Missing {
+                key: "native:send".to_owned()
+            })
+        );
+    }
+
+    /// A saturated count cannot show a later violation, so a clear there is
+    /// refused and the demotion stays.
+    #[test]
+    fn a_clear_of_a_saturated_count_is_refused() {
+        let mut demoted = map(&[("native:send", u32::MAX)]);
+        assert_eq!(
+            apply_clear(&mut demoted, &native("send", u32::MAX)),
+            Err(ClearRefused::Saturated {
+                key: "native:send".to_owned()
+            })
+        );
+        assert!(is_demoted(&demoted, "native:send"));
+    }
+
+    /// Two operators read one demotion. The first clear applies, and the
+    /// tool violates its bound again. The second clear names the old count,
+    /// so it must not erase the fresh demotion.
+    #[test]
+    fn a_stale_clear_cannot_erase_a_demotion_after_a_clear() {
+        let mut demoted = BTreeMap::new();
+        demote(&mut demoted, native_key("send"));
+        assert_eq!(apply_clear(&mut demoted, &native("send", 1)), Ok(()));
+        demote(&mut demoted, native_key("send"));
+        assert_eq!(
+            apply_clear(&mut demoted, &native("send", 1)),
+            Err(ClearRefused::Stale {
+                key: "native:send".to_owned(),
+                expected: 1,
+                held: 2,
+            })
+        );
+        assert!(
+            is_demoted(&demoted, "native:send"),
+            "the fresh demotion stays"
+        );
     }
 
     /// A stale count, a missing key and an unknown target clear nothing.
@@ -375,9 +450,9 @@ mod tests {
             entry_digest: "d1".to_owned(),
             violations: 1,
         };
-        assert_eq!(this.tool_key(), Some(key));
+        assert_eq!(this.tool_key(), Some(key.clone()));
         assert_eq!(apply_clear(&mut demoted, &this), Ok(()));
-        assert!(demoted.is_empty());
+        assert!(!is_demoted(&demoted, &key));
     }
 
     /// The payload needs a target. An unknown kind decodes as `Unknown`. A
@@ -414,7 +489,7 @@ mod tests {
         );
         assert_eq!(demoted, before);
         assert_eq!(apply_clear_payload(&mut demoted, wire), Ok(()));
-        assert!(demoted.is_empty());
+        assert!(!is_demoted(&demoted, "native:send"));
     }
 
     /// A demoted call reads as a P call at the top known cell, and keeps

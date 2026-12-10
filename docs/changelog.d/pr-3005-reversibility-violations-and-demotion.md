@@ -27,7 +27,9 @@ before.
   row. It refuses an unknown target kind with `400 undecodable_answer`.
 - **The workflow side.** Each op drains `tool_demotion:clear` into
   `AgentState.pending_clears`. An op that is not `Off` applies them at its
-  start. A clear removes its entry only when the count matches. A stale
+  start. A clear applies only when the count matches. It keeps the entry
+  and records the cleared count, so the count never goes back and a stale
+  clear cannot erase a later demotion. A stale
   count, a missing entry or a bad payload sets `last_error`. It counts
   no failed op, so a completed peer op replies with no error.
   `RevCounters.demotions_cleared` counts each clear that applied. No
@@ -45,7 +47,7 @@ empty.
 Tests: `agent_reversibility` runs the phase 1 half of record row 7: a class
 above the bound demotes the tool, a later call asks at the top cell, the
 demotion holds across continue-as-new, a stale clear fails, and a matching
-clear removes the entry. It also checks a bad clear, a clear sent under
+clear ends the demotion and keeps the entry. It also checks a bad clear, a clear sent under
 `Off` and every control op, each with a strict replay.
 `reserved_signal_namespaces` checks the demotion route on Postgres, and
 `sqlite_plugin` checks its parity. `custom_roles` checks that a role of the

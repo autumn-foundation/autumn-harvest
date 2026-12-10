@@ -4543,6 +4543,8 @@ counts in the unit and in total, and it demotes the tool:
   decision and a model turn cannot clear one.
 - A clear names one entry and its count. The agent applies it at the start
   of its next op that is not `Off`. A stale count or a missing entry clears
-  nothing and sets `last_error`. `RevCounters.demotions_cleared` counts each
+  nothing and sets `last_error`. A clear keeps the entry with `cleared` set
+  to its count, so the count never goes back. A stale clear then cannot
+  erase a demotion that came after another clear. `RevCounters.demotions_cleared` counts each
   clear that applied.
 - An op with no opt-in neither reads nor writes the map.

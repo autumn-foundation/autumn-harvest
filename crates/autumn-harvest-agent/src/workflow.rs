@@ -82,9 +82,9 @@ use crate::reversibility::metrics;
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
     Bound, CallClass, Case, Demotion, Modifiers, NO_DECISION, Own, RevCounters, RevMode, RevRun,
-    RevTurn, Role, RunRules, SPECULATIVE, Waiver, WaiverSource, bounds, demote, mandate_waivers,
-    native_key, read_mode, read_turn, rev_call, run_rule, segment_waivers, table_term,
-    workflow_run,
+    RevTurn, Role, RunRules, SPECULATIVE, Waiver, WaiverSource, bounds, demote, is_demoted,
+    mandate_waivers, native_key, read_mode, read_turn, rev_call, run_rule, segment_waivers,
+    table_term, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -2118,7 +2118,7 @@ fn gate_turn(
         .iter()
         .map(|call| Own {
             class: workflow_class(run, tree.mode.mode, call),
-            demoted: tree.demoted.contains_key(&native_key(&call.name)),
+            demoted: is_demoted(&tree.demoted, &native_key(&call.name)),
         })
         .collect();
     let attended = run.task.attended;
@@ -2625,7 +2625,7 @@ fn edited_bound(
     bound: &Bound,
     call: &ToolCall,
 ) -> Option<(Bound, Option<&'static str>)> {
-    let demoted = tree.demoted.contains_key(&native_key(&call.name));
+    let demoted = is_demoted(&tree.demoted, &native_key(&call.name));
     let class = workflow_class(run, tree.mode.mode, call)?;
     if !demoted && bound.class.as_ref() == Some(&class) {
         return None;
@@ -5723,7 +5723,13 @@ mod tests {
             Basis::HarnessVerified,
         ));
         let entry = |violations: u32| {
-            BTreeMap::from([("native:notes".to_owned(), Demotion { violations })])
+            BTreeMap::from([(
+                "native:notes".to_owned(),
+                Demotion {
+                    violations,
+                    cleared: 0,
+                },
+            )])
         };
 
         let step = UnitStep::start(&mut tree, slot, "notes", false);
@@ -5780,7 +5786,13 @@ mod tests {
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Breached));
         assert_eq!(
             tree.demoted,
-            BTreeMap::from([("native:send".to_owned(), Demotion { violations: 1 })])
+            BTreeMap::from([(
+                "native:send".to_owned(),
+                Demotion {
+                    violations: 1,
+                    cleared: 0
+                }
+            )])
         );
         assert_eq!((tree.violations, tree.rev.violations), (1, 1));
     }
@@ -5827,8 +5839,13 @@ mod tests {
 
         let mut tree = bare_tree();
         tree.mode = SHADOW;
-        tree.demoted
-            .insert("native:send".to_owned(), Demotion::default());
+        tree.demoted.insert(
+            "native:send".to_owned(),
+            Demotion {
+                violations: 1,
+                cleared: 0,
+            },
+        );
         let (decisions, bounds) = gate_turn(run(&task), &mut tree, &turn, &calls);
         assert_eq!(decisions, None);
         assert_eq!(bounds[0].class, Some(demoted_class(Some(&write))));
@@ -5847,8 +5864,13 @@ mod tests {
             mode: RevMode::Enforce,
             vocab: 1,
         };
-        tree.demoted
-            .insert("native:send".to_owned(), Demotion::default());
+        tree.demoted.insert(
+            "native:send".to_owned(),
+            Demotion {
+                violations: 1,
+                cleared: 0,
+            },
+        );
         let (decisions, _) = gate_turn(run(&task), &mut tree, &turn, &calls);
         let decisions = decisions.expect("Enforce returns the decisions");
         assert!(
@@ -5898,8 +5920,13 @@ mod tests {
         let demoted = |mode| {
             let mut tree = bare_tree();
             tree.mode = mode;
-            tree.demoted
-                .insert("native:notes".to_owned(), Demotion::default());
+            tree.demoted.insert(
+                "native:notes".to_owned(),
+                Demotion {
+                    violations: 1,
+                    cleared: 0,
+                },
+            );
             tree
         };
 
@@ -6097,9 +6124,13 @@ mod tests {
             // durable peer still meets the receiver rule (issue #3005).
             let mut demoted = bare_tree();
             demoted.mode = SHADOW;
-            demoted
-                .demoted
-                .insert(native_key(DELEGATE_TOOL), Demotion::default());
+            demoted.demoted.insert(
+                native_key(DELEGATE_TOOL),
+                Demotion {
+                    violations: 1,
+                    cleared: 0,
+                },
+            );
             let top = Bound {
                 class: Some(crate::reversibility::demoted_class(before.class.as_ref())),
                 table: Gate::Ask,

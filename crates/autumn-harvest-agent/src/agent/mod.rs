@@ -1352,8 +1352,8 @@ pub struct AgentState {
     pub followup_unit: Option<UnitSeed>,
     /// The demotion of each tool that lied about its class, by the tool
     /// key of a waiver (issue #2989). It crosses units, ops and
-    /// continue-as-new. A violation adds an entry, and only an operator
-    /// clear removes one (issue #3005). An op that is `Off` neither reads
+    /// continue-as-new. A violation adds to an entry, and only an operator
+    /// clear ends a demotion (issue #3005). A clear keeps the entry. An op that is `Off` neither reads
     /// nor writes it.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub demoted: BTreeMap<String, Demotion>,
@@ -3263,10 +3263,10 @@ fn pass_problem(report: &ConsolidationReport) -> Option<String> {
 /// Apply each operator clear of a demotion that waits (issue #2996).
 ///
 /// An op whose mode is not `Off` calls it before it builds its tree, so
-/// the gate of the op sees the cleared map. Each clear removes one exact
+/// the gate of the op sees the cleared map. Each clear clears one exact
 /// entry with a matching count, and counts in `demotions_cleared`.
 ///
-/// A clear that removes nothing keeps the map and sets `last_error`, so
+/// A clear that clears nothing keeps the map and sets `last_error`, so
 /// `describe` shows it. It counts no failed op, because the op still runs.
 /// A peer reply reports an error only when `failures` grows, so the sender
 /// of a completed op reads no clear refusal.
