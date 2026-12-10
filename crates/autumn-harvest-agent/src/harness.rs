@@ -1727,6 +1727,7 @@ impl AgentHarness {
             .resolved_call(tool, live.as_ref(), request, cancel, deadline)
             .await?;
         outcome.class = live;
+        fit_classified(&mut outcome, self.max_result_bytes);
         Ok(outcome)
     }
 
@@ -2532,6 +2533,39 @@ fn fit_result(text: String, cap: u64) -> String {
     cut_bytes(text, max_tool_result_bytes(cap))
 }
 
+/// Fit an outcome that carries its live class under `cap` (issue #3000).
+///
+/// The share of [`max_tool_result_bytes`] reserves only the envelope of an
+/// outcome with no class. So an outcome that fits keeps its bytes.
+/// Otherwise the content is cut by the excess until the outcome fits. Without
+/// this cut the engine rejects the result, and `Shadow` changes the run.
+///
+/// A cap too small for the class drops the class. The outcome then counts as
+/// unclassified, which is the stricter reading. It fits, because its content
+/// fit before the class was added.
+fn fit_classified(outcome: &mut ToolOutcome, cap: u64) {
+    if cap == 0 || outcome.class.is_none() {
+        return;
+    }
+    loop {
+        let excess = crate::bounds::json_len(outcome).saturating_sub(cap);
+        if excess == 0 {
+            return;
+        }
+        if outcome.content.len() <= TRUNCATED.len() {
+            outcome.class = None;
+            return;
+        }
+        // Each cut byte removes at least one encoded byte, so each pass
+        // shortens the content.
+        let keep = outcome
+            .content
+            .len()
+            .saturating_sub(usize::try_from(excess).unwrap_or(usize::MAX));
+        outcome.content = cut_bytes(std::mem::take(&mut outcome.content), keep);
+    }
+}
+
 /// The error of an authorization request whose outcome passes the result
 /// cap (issue #2954).
 const AUTHORIZATION_TOO_LARGE: &str =
@@ -2627,6 +2661,7 @@ mod tests {
     use super::*;
     use crate::bounds::json_len;
     use crate::error::ErrorKind;
+    use crate::reversibility::{Basis, Reversibility};
 
     #[test]
     fn retryable_kinds_are_marked_retryable() {
@@ -2660,6 +2695,45 @@ mod tests {
         }
         assert_eq!(fit_result("short".into(), cap), "short");
         assert!(fit_result("x".repeat(100), 300).ends_with(TRUNCATED));
+    }
+
+    /// An opted-in outcome also carries its class. The class must not push
+    /// a fitted outcome over the cap, or the engine rejects the result and
+    /// `Shadow` changes the run (issue #3000).
+    #[test]
+    fn a_classified_outcome_fits_the_result_cap() {
+        let mut class = CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Irreversible,
+            Basis::HarnessVerified,
+        );
+        class.declared = Some(Reversibility::Residue);
+        for cap in [512, 4096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+            let max = max_tool_result_bytes(cap);
+            for unit in ["x", "\u{0}", "é", "\""] {
+                for len in [max - 1, max, max + 1, 2 * max] {
+                    let text: String = unit.repeat(len).chars().take(len).collect();
+                    let mut outcome = ToolOutcome::ok(fit_result(text, cap));
+                    outcome.class = Some(class.clone());
+                    fit_classified(&mut outcome, cap);
+                    assert!(json_len(&outcome) <= cap, "{cap} {unit:?} {len}");
+                    assert_eq!(outcome.class.as_ref(), Some(&class), "{cap} {unit:?}");
+                }
+            }
+        }
+        // An outcome that fits keeps its content.
+        let mut short = ToolOutcome::ok("short".to_owned());
+        short.class = Some(class.clone());
+        let before = short.clone();
+        fit_classified(&mut short, 512);
+        assert_eq!(short, before);
+        // A cap too small for the class drops it. The outcome then counts as
+        // unclassified, which is the stricter reading.
+        let mut tiny = ToolOutcome::ok("x".repeat(40));
+        tiny.class = Some(class);
+        fit_classified(&mut tiny, 96);
+        assert!(json_len(&tiny) <= 96);
+        assert_eq!(tiny.class, None);
     }
 
     #[test]

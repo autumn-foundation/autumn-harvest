@@ -40,6 +40,13 @@ and no SQL. The only new bytes are the `rev` field of an opted-in tool-call
 request and the `class` of its recorded outcome. Phase 1 has not shipped,
 so no recorded opted-in history holds a tool-call request without `rev`.
 
+The class makes an outcome larger, so the activity fits the outcome again
+after it adds the class. An outcome that fits keeps its bytes. Otherwise
+the content is cut until the outcome fits the result cap. Without the cut
+the engine rejects the result, and `Shadow` changes the run. A cap too
+small for the class drops the class, so the outcome counts as
+unclassified.
+
 Tests: kernel and `call` module unit tests check `exceeds` over its whole
 input space and the `Enforce` refusal. `tests/agent_reversibility.rs`
 checks the activity: a `Shadow` call above its bound runs and records the
