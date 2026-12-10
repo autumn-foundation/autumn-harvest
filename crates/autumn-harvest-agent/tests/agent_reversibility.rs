@@ -11,6 +11,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[cfg(feature = "sqlite")]
+mod common;
+
 use std::sync::Arc;
 
 use autumn_harvest::payload_codec::PayloadCodecs;
@@ -1006,5 +1009,363 @@ mod workflow_run {
         let class = declared_class(store.as_ref());
         assert_eq!(class.basis, Basis::Declared);
         assert_eq!(kernel::role_of(Some(&class)), Role::R);
+    }
+}
+
+/// The mode read of issue #2997: record rows 9 and 10 of
+/// `docs/design/DESIGN-2972-1-shadow.md`.
+///
+/// Each run takes one approved write and then a fan-out of two children.
+/// An `agent_loop` run and a durable `agent` op each run it.
+#[cfg(feature = "sqlite")]
+mod mode_read {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayReport, ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::mesh::DELEGATE_TOOL;
+    use autumn_harvest_agent::{
+        AgentHarness, AgentId, AgentOp, AgentProfile, AgentTask, Approval, ChatRequest, ChatRole,
+        ContentPart, Mandate, Peer, RevMode, Rule, ToolEffect, ToolRules, agent_info,
+        agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use serde_json::{Value, json};
+
+    use crate::common::{Recorder, TryFnModel, answer, calls, recorded_tool, runtime};
+
+    /// The input of the root run and of the agent op.
+    const ROOT_INPUT: &str = "save it and plan the trip";
+
+    /// The kind of the agent that does not opt in.
+    const PLAIN_KIND: &str = "plain";
+
+    /// The kind of the agent that opts in to `Shadow`.
+    const OPTED_KIND: &str = "opted";
+
+    fn fresh_db() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("agent.db");
+        (dir, path)
+    }
+
+    /// The text of the first user message of a request.
+    fn first_user(request: &ChatRequest) -> String {
+        request
+            .messages
+            .iter()
+            .find(|message| message.role == ChatRole::User)
+            .and_then(|message| match message.content.first() {
+                Some(ContentPart::Text(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// The root writes once, then delegates to two peers at once, then
+    /// answers. Each child answers at once.
+    fn model() -> Arc<TryFnModel> {
+        TryFnModel::new(|request| {
+            if first_user(request) != ROOT_INPUT {
+                return answer("found", 1);
+            }
+            match results(request) {
+                0 => calls(&[("w1", "write", json!({"n": 1}))], 1),
+                1 => calls(
+                    &[
+                        (
+                            "d1",
+                            DELEGATE_TOOL,
+                            json!({"agent": "flights", "task": "find flights"}),
+                        ),
+                        (
+                            "d2",
+                            DELEGATE_TOOL,
+                            json!({"agent": "hotels", "task": "find hotels"}),
+                        ),
+                    ],
+                    1,
+                ),
+                _ => answer("saved and planned", 1),
+            }
+        })
+    }
+
+    fn mandate() -> Mandate {
+        Mandate::new("planner").peers(["flights", "hotels"])
+    }
+
+    /// A profile of `kind` that fans out to two children.
+    fn profile(kind: &str, reversibility: Option<RevMode>) -> AgentProfile {
+        let mut profile = AgentProfile::new(kind)
+            .mandate(mandate())
+            .parallel_children(2);
+        profile.reversibility = reversibility;
+        profile
+    }
+
+    /// A harness whose `write` tool asks for an approval.
+    fn harness() -> AgentHarness {
+        let recorder = Arc::new(Recorder::default());
+        AgentHarness::new(model())
+            .tool(recorded_tool("write", ToolEffect::Write, &recorder))
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
+            ))
+            .peer(Peer::new("flights", "Finds flights."))
+            .peer(Peer::new("hotels", "Finds hotels."))
+            .agent(profile(PLAIN_KIND, None))
+            .agent(profile(OPTED_KIND, Some(RevMode::Shadow)))
+    }
+
+    /// The root task of an `agent_loop` run.
+    fn root_task(reversibility: Option<RevMode>) -> AgentTask {
+        let mut task = AgentTask::new(ROOT_INPUT)
+            .mandate(mandate())
+            .parallel_children(2);
+        task.reversibility = reversibility;
+        task
+    }
+
+    fn agent(kind: &str) -> AgentId {
+        AgentId::new(kind, "acct-1").unwrap()
+    }
+
+    /// Run `task` to its end: approve the write and let the fan-out run.
+    async fn run_loop(
+        rt: &mut SqliteRuntime,
+        task: &AgentTask,
+    ) -> (ExecutionId, Vec<WorkflowEvent>) {
+        let exec = sqlite::start(rt, task).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the run waits on its approval");
+        };
+        sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        (exec, rt.load_history(exec).unwrap())
+    }
+
+    /// Run one op of `agent` to its end, then delete the agent, so its run
+    /// ends.
+    async fn run_agent(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+    ) -> (ExecutionId, Vec<WorkflowEvent>) {
+        sqlite::send(rt, agent, &AgentOp::message(ROOT_INPUT), None).unwrap();
+        let signal = match sqlite::drive(rt, agent).await.unwrap() {
+            Some(RunState::WaitingSignal(signal)) if signal.starts_with("tool_approval:") => signal,
+            other => panic!("the op waits on its approval, got {other:?}"),
+        };
+        let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+        sqlite::drive(rt, agent).await.unwrap();
+        let state = sqlite::state(rt, agent).await.unwrap().unwrap();
+        assert_eq!(state.last_answer.as_deref(), Some("saved and planned"));
+        sqlite::delete(rt, agent, None).unwrap();
+        sqlite::drive(rt, agent).await.unwrap();
+        (exec, rt.load_history(exec).unwrap())
+    }
+
+    /// The child inputs that `events` start.
+    fn child_inputs(events: &[WorkflowEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ChildWorkflowStarted { input, .. } => Some(input.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The patch of the mode read.
+    const PATCH_MARKER: &str = "patch:agent_reversibility";
+
+    /// The side effect that records the effective mode.
+    const MODE_SIDE_EFFECT: &str = "agent.reversibility.mode";
+
+    /// A history that `trunk-dev` recorded at `5ee13be`, before the mode
+    /// read. It holds four runs of the script of this module: an
+    /// `agent_loop` run and an `agent` run, each with no opt-in and with a
+    /// `Shadow` opt-in. The phase 0 opt-in field existed, but nothing read it.
+    const PRE_PATCH_HISTORY: &str = include_str!("fixtures/pre_2997_history.json");
+
+    /// The harness with a `Shadow` ceiling.
+    fn shadow_harness() -> AgentHarness {
+        harness()
+            .reversibility_ceiling(RevMode::Shadow)
+            .expect("phase 1 allows a Shadow ceiling")
+    }
+
+    /// The values of each mode side effect in `events`.
+    fn recorded_modes(events: &[WorkflowEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::SideEffectRecorded { name, value, .. }
+                    if name.as_deref() == Some(MODE_SIDE_EFFECT) =>
+                {
+                    Some(value.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The number of `agent_reversibility` markers in `events`.
+    fn markers(events: &[WorkflowEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if name.starts_with(PATCH_MARKER))
+            })
+            .count()
+    }
+
+    /// Replay `events` strictly on a worker with a `Shadow` ceiling.
+    async fn replay(
+        exec: ExecutionId,
+        workflow_id: Option<&str>,
+        events: Vec<WorkflowEvent>,
+    ) -> ReplayReport {
+        let replayer = workflow_id.map_or_else(
+            || WorkflowReplayer::new().register(vec![agent_loop_info()]),
+            |id| {
+                WorkflowReplayer::new()
+                    .register(vec![agent_info()])
+                    .with_workflow_id(id)
+            },
+        );
+        replayer
+            .with_state(shadow_harness())
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await
+    }
+
+    fn assert_replayed(report: &ReplayReport) {
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    /// Record rows 9 and 10. A history from before the patch replays
+    /// strictly on a worker with a `Shadow` ceiling. An opted-in run of
+    /// that history stays `Off`: it records no marker and its children
+    /// keep their old input. A strict replay compares each activity and
+    /// child input, so a run with no opt-in replays byte-identically.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_history_from_before_the_patch_replays_and_stays_off() {
+        assert!(!PRE_PATCH_HISTORY.contains(PATCH_MARKER));
+        assert!(!PRE_PATCH_HISTORY.contains(MODE_SIDE_EFFECT));
+        let doc: Value = serde_json::from_str(PRE_PATCH_HISTORY).unwrap();
+        for name in ["loop_plain", "loop_opted", "agent_plain", "agent_opted"] {
+            let run = &doc[name];
+            let exec: ExecutionId = serde_json::from_value(run["execution_id"].clone()).unwrap();
+            let events: Vec<WorkflowEvent> = serde_json::from_value(run["events"].clone()).unwrap();
+            assert_eq!(child_inputs(&events).len(), 2, "{name} fans out");
+            let report = replay(exec, run["workflow_id"].as_str(), events).await;
+            assert_replayed(&report);
+        }
+    }
+
+    /// Record row 9. With no opt-in, a worker with a `Shadow` ceiling
+    /// records no marker and no mode. Each child starts with the bytes of
+    /// the pinned history.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_with_no_opt_in_records_nothing_new() {
+        let doc: Value = serde_json::from_str(PRE_PATCH_HISTORY).unwrap();
+        let pinned = |name: &str| {
+            let events: Vec<WorkflowEvent> =
+                serde_json::from_value(doc[name]["events"].clone()).unwrap();
+            child_inputs(&events)
+        };
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, shadow_harness());
+
+        let (exec, events) = run_loop(&mut rt, &root_task(None)).await;
+        assert_eq!(markers(&events), 0);
+        assert_eq!(recorded_modes(&events).len(), 0);
+        assert_eq!(child_inputs(&events), pinned("loop_plain"));
+        assert_replayed(&replay(exec, None, events).await);
+
+        // An explicit `Off` asks nothing either.
+        let (_, events) = run_loop(&mut rt, &root_task(Some(RevMode::Off))).await;
+        assert_eq!(markers(&events), 0);
+        assert_eq!(recorded_modes(&events).len(), 0);
+
+        let id = agent(PLAIN_KIND);
+        let (exec, events) = run_agent(&mut rt, &id).await;
+        assert_eq!(markers(&events), 0);
+        assert_eq!(recorded_modes(&events).len(), 0);
+        assert_eq!(child_inputs(&events), pinned("agent_plain"));
+        assert_replayed(&replay(exec, Some(id.as_str()), events).await);
+    }
+
+    /// An opted-in run under a `Shadow` ceiling reads the mode once at run
+    /// start. An agent reads it once per op. A fan-out child takes the mode
+    /// of its parent, and the history replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_run_records_the_mode_once_and_its_children_take_it() {
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, shadow_harness());
+
+        let (exec, events) = run_loop(&mut rt, &root_task(Some(RevMode::Shadow))).await;
+        assert_eq!(markers(&events), 1);
+        assert_eq!(recorded_modes(&events), [json!("shadow")]);
+        for child in child_inputs(&events) {
+            assert_eq!(child["reversibility"], json!("shadow"), "{child}");
+        }
+        assert_replayed(&replay(exec, None, events).await);
+
+        // An opt-in that this binary does not know takes the ceiling.
+        let (_, events) = run_loop(&mut rt, &root_task(Some(RevMode::Unknown))).await;
+        assert_eq!(recorded_modes(&events), [json!("shadow")]);
+
+        let id = agent(OPTED_KIND);
+        let (exec, events) = run_agent(&mut rt, &id).await;
+        assert_eq!(markers(&events), 1);
+        assert_eq!(recorded_modes(&events), [json!("shadow")]);
+        for child in child_inputs(&events) {
+            assert_eq!(child["reversibility"], json!("shadow"), "{child}");
+        }
+        assert_replayed(&replay(exec, Some(id.as_str()), events).await);
+    }
+
+    /// A recorded mode that this binary does not know fails the workflow
+    /// task. It never reads as `Off` (hub M7).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recorded_unknown_mode_does_not_replay_as_off() {
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, shadow_harness());
+        let (exec, mut events) = run_loop(&mut rt, &root_task(Some(RevMode::Shadow))).await;
+        for event in &mut events {
+            if let WorkflowEvent::SideEffectRecorded { name, value, .. } = event
+                && name.as_deref() == Some(MODE_SIDE_EFFECT)
+            {
+                *value = json!("future_mode");
+            }
+        }
+        let report = replay(exec, None, events).await;
+        let text = report.to_string();
+        assert!(
+            !matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{text}"
+        );
+        assert!(text.contains("HandlerPanic"), "{text}");
+        assert!(text.contains("does not know"), "{text}");
     }
 }

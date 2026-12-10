@@ -35,6 +35,11 @@
 //! - [`RevTurn`], [`Waiver`], [`WaiverSource`], [`UnitSeed`], [`SeedPhase`],
 //!   [`Demotion`] and [`RevCounters`] go on the model-turn request, the task,
 //!   the profile, the state and the report. They follow the same rule.
+//! - Phase 1 reads the mode once at run start and once at each durable op
+//!   start, behind the `agent_reversibility` patch (issue #2997).
+//!   [`effective`] takes the lower rank of the opt-in and the harness
+//!   ceiling. The harness refuses a ceiling above `Shadow` with
+//!   [`CeilingRefused`].
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -48,6 +53,7 @@ mod counters;
 pub mod kernel;
 mod lint;
 mod marker;
+mod mode;
 mod unit;
 mod waiver;
 mod wire;
@@ -61,6 +67,8 @@ pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
 pub(crate) use lint::log_lint;
 pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
+pub use mode::{CeilingRefused, effective};
+pub(crate) use mode::{RevRun, check_ceiling, read_mode};
 pub use unit::{Phase, Role};
 pub use waiver::{Waiver, WaiverSource, mcp_key, native_key};
 pub use wire::{

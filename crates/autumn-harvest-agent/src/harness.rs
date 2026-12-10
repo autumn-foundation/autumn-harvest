@@ -34,6 +34,7 @@ use crate::policy::{
 };
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
+use crate::reversibility::{CeilingRefused, RevMode, check_ceiling};
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
     SweepItemStore, SweepPage,
@@ -171,6 +172,9 @@ pub struct AgentHarness {
     answer_keys: BTreeMap<String, Arc<dyn AnswerKeyFn>>,
     score_timeout: Duration,
     overlays: Option<Arc<dyn ProfileOverlayStore>>,
+    /// The highest reversibility mode that a run of this worker may use
+    /// (issue #2997). It is `Off` unless the app raises it.
+    reversibility_ceiling: RevMode,
 }
 
 impl AgentHarness {
@@ -198,6 +202,7 @@ impl AgentHarness {
             answer_keys: BTreeMap::new(),
             score_timeout: DEFAULT_SCORE_TIMEOUT,
             overlays: None,
+            reversibility_ceiling: RevMode::Off,
             tools: Vec::new(),
             policy: Arc::new(AllowAll),
             temperature: None,
@@ -219,6 +224,27 @@ impl AgentHarness {
             flow: FlowRules::new(),
             profiles: Vec::new(),
         }
+    }
+
+    /// Set the reversibility ceiling of the worker (issue #2997).
+    ///
+    /// A run that opts in takes the lower rank of its opt-in and the
+    /// ceiling, at run start and at each durable op start. The default is
+    /// `Off`. Raise it only after the workers of the previous release
+    /// drain, because an opted-in run then records a new patch marker.
+    ///
+    /// # Errors
+    ///
+    /// Refuses `Enforce` until phase 2 of issue #2972 lands (issue #3031),
+    /// because outcome kinds first exist there. Refuses `Unknown` always.
+    pub fn reversibility_ceiling(mut self, mode: RevMode) -> Result<Self, CeilingRefused> {
+        self.reversibility_ceiling = check_ceiling(mode)?;
+        Ok(self)
+    }
+
+    /// The reversibility ceiling of the worker. It is never `Unknown`.
+    pub(crate) const fn rev_ceiling(&self) -> RevMode {
+        self.reversibility_ceiling
     }
 
     /// Add one tool.
@@ -2479,6 +2505,26 @@ mod tests {
         assert_eq!(max_tool_result_bytes(0), usize::MAX);
         let text = "x".repeat(10_000);
         assert_eq!(fit_result(text.clone(), 0), text);
+    }
+
+    /// Phase 1 allows a ceiling of `Off` or `Shadow` only (issue #2997).
+    #[test]
+    fn the_harness_refuses_an_enforce_ceiling() {
+        let harness = || AgentHarness::new(Arc::new(NoModel));
+        assert_eq!(harness().rev_ceiling(), RevMode::Off, "the default");
+        for allowed in [RevMode::Off, RevMode::Shadow] {
+            let set = harness().reversibility_ceiling(allowed).unwrap();
+            assert_eq!(set.rev_ceiling(), allowed);
+        }
+        let refused = harness()
+            .reversibility_ceiling(RevMode::Enforce)
+            .unwrap_err();
+        assert_eq!(refused, CeilingRefused::EnforceNotYet);
+        assert!(refused.to_string().contains("phase 2"), "{refused}");
+        let refused = harness()
+            .reversibility_ceiling(RevMode::Unknown)
+            .unwrap_err();
+        assert_eq!(refused, CeilingRefused::Unknown);
     }
 
     #[test]

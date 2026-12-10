@@ -76,6 +76,7 @@ use crate::message::{
     ChatMessage, ChatRole, ContentPart, RunId, StopReason, TokenUsage, ToolCall, ToolDefinition,
 };
 use crate::policy::ToolDecision;
+use crate::reversibility::{RevMode, RevRun, read_mode};
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
 use crate::sweep_tool::{self, SWEEP_TOOL, SweepTool};
@@ -427,6 +428,10 @@ pub(crate) struct Tree {
     pub(crate) records: Vec<DelegationRecord>,
     /// The sender side of durable peer messages (issue #2269).
     pub(crate) outbox: Outbox,
+    /// The reversibility mode and vocab that the run, or the op, read at
+    /// its start (issue #2997). Inline children share it. Each segment task
+    /// carries the mode when it is not `Off`, so a child task takes it.
+    pub(crate) mode: RevRun,
 }
 
 /// The sender side of durable peer messages (issue #2269).
@@ -641,11 +646,8 @@ pub(crate) async fn drive(
     source: ReportSource,
 ) -> Result<(AgentReport, u32), String> {
     // A draw with a root has the run id `{root}:s{n}` (issue #2440).
-    let draw_run_id = match &task.draw {
-        Some(draw) => draw.run_id()?,
-        None => None,
-    };
-    let run_id = match (draw_run_id, task.run_id_source) {
+    let draw_run_id = task.draw.as_ref().map(Draw::run_id).transpose()?;
+    let run_id = match (draw_run_id.flatten(), task.run_id_source) {
         (Some(draw), _) => draw,
         (None, RunIdSource::ExecutionId) => ctx.execution_id().to_string(),
         // A run recorded before the change keeps its recorded run id.
@@ -667,7 +669,7 @@ pub(crate) async fn drive(
     {
         tracing::warn!(error = %err, "the mesh search attribute was not set");
     }
-    let mut tree = root_tree(ctx, task, &progress.run_id);
+    let mut tree = root_tree(ctx, task, &progress.run_id, root_mode(ctx, task)?);
     let agent = root_member(ctx, task).await?;
     if let Some(failed) = Box::pin(admit_check(ctx, task, &mut progress, &tree)).await? {
         return Ok((failed, 0));
@@ -691,6 +693,7 @@ pub(crate) async fn drive(
             read_only,
             unattended: task.unattended || woken,
             history: Vec::new(),
+            reversibility: tree.mode.task_value(),
             ..task.clone()
         };
         let run = Run {
@@ -753,8 +756,28 @@ pub(crate) async fn drive(
     }
 }
 
-/// The tree of an `agent_loop` run: its root and the labels of the task.
-fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str) -> Tree {
+/// The reversibility ceiling of the harness of this worker, or `Off`
+/// without a harness. Only the mode side effect calls it, so replay never
+/// reads it.
+pub(crate) fn rev_ceiling(ctx: &WorkflowContext) -> RevMode {
+    ctx.state::<AgentHarness>()
+        .map_or(RevMode::Off, AgentHarness::rev_ceiling)
+}
+
+/// Read the reversibility mode at the start of an `agent_loop` run (issue
+/// #2997).
+///
+/// A fan-out child and a draw take the mode of their parent as the opt-in.
+/// They ask no value patch, so they use vocab 1. A root asks the value
+/// patches after the mode.
+fn root_mode(ctx: &WorkflowContext, task: &AgentTask) -> Result<RevRun, String> {
+    let child = task.draw.is_some() || task.mandate.as_ref().is_some_and(|m| m.depth() > 0);
+    read_mode(ctx, task.reversibility, || rev_ceiling(ctx), child)
+}
+
+/// The tree of an `agent_loop` run: its root, the labels of the task and
+/// the mode that the run read.
+fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun) -> Tree {
     Tree {
         root: run_id.to_owned(),
         rounds: 0,
@@ -774,6 +797,7 @@ fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str) -> Tree {
             sent: BTreeMap::new(),
             mesh: None,
         },
+        mode,
     }
 }
 
@@ -3800,11 +3824,12 @@ fn child_task(
         // A child acts for the end user of its parent (issue #2954).
         principal: task.principal.clone(),
         authorization_timeout_secs: task.authorization_timeout_secs,
-        // A child takes the defaults. Issues #2997 and #3001 copy the three
-        // values only when the mode is not `Off`. So a run with no opt-in
-        // keeps the old child input bytes.
+        // A child takes the mode of its parent only when it is not `Off`
+        // (issue #2997). The parent task holds the effective mode. So a run
+        // with no opt-in keeps the old child input bytes. Issue #3001 copies
+        // `attended` and `waivers` under the same rule.
         attended: false,
-        reversibility: None,
+        reversibility: task.reversibility.filter(|mode| *mode != RevMode::Off),
         waivers: Box::default(),
     }
 }
@@ -4329,6 +4354,33 @@ mod tests {
         }
     }
 
+    /// A child takes the mode of its parent only when it is not `Off`
+    /// (issue #2997). `attended` and `waivers` stay the defaults until
+    /// issue #3001 copies them.
+    #[test]
+    fn a_child_takes_the_mode_only_when_it_is_on() {
+        let peer = Peer::new("researcher", "Finds facts.");
+        for mode in [RevMode::Shadow, RevMode::Enforce] {
+            let parent = AgentTask {
+                reversibility: Some(mode),
+                ..AgentTask::new("go")
+            };
+            let mandate = Mandate::new("planner").peers(["researcher"]);
+            let child = child_task(&parent, &peer, "find it".into(), mandate, None);
+            assert_eq!(child.reversibility, Some(mode));
+            assert!(!child.attended && child.waivers.is_empty());
+        }
+        for off in [None, Some(RevMode::Off)] {
+            let parent = AgentTask {
+                reversibility: off,
+                ..AgentTask::new("go")
+            };
+            let mandate = Mandate::new("planner").peers(["researcher"]);
+            let child = child_task(&parent, &peer, "find it".into(), mandate, None);
+            assert_eq!(child.reversibility, None);
+        }
+    }
+
     #[test]
     fn a_delegated_child_acts_for_the_end_user_of_its_parent() {
         let parent = AgentTask::new("go")
@@ -4666,6 +4718,7 @@ mod tests {
             released: Released::new(),
             records: Vec::new(),
             outbox: Outbox::default(),
+            mode: RevRun::OFF,
         };
         let ask = ToolDecision::RequireApproval {
             reason: "ask".into(),
@@ -4732,6 +4785,7 @@ mod tests {
             released: Released::new(),
             records: Vec::new(),
             outbox: Outbox::default(),
+            mode: RevRun::OFF,
         }
     }
 

@@ -53,6 +53,7 @@ use crate::mesh_control::{MESH_ATTR, MeshPause, MeshSpend, Spend};
 use crate::model::BoxFuture;
 use crate::refine::agent_refine_propose_info;
 use crate::refine::propose::run_stage_metered;
+use crate::reversibility::RevMode;
 use crate::sampling::{
     DRAWS_WORKFLOW_NAME, DrawsInput, SAMPLE_WORKFLOW_NAME, SWEEP_WORKFLOW_NAME, SampleInput,
     SweepInput, SweepPage, VoteKeyRequest, agent_draws_info, agent_sample_info,
@@ -71,7 +72,20 @@ use crate::workflow::{
 ///
 /// Call it once per runtime, before the first drive. A runtime that reopens a
 /// database must register again before it resumes a run.
+///
+/// It also adds the harness to the shared state of the runtime, so the
+/// workflow reads the reversibility ceiling (issue #2997). Call
+/// `SqliteRuntime::set_shared_state` before it, never after, because that
+/// call replaces the whole map. A runtime whose map the app still holds
+/// keeps the ceiling `Off`, and the call logs a warning.
 pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
+    let ceiling = harness.rev_ceiling();
+    if rt.insert_shared_state((*harness).clone()).is_err() && ceiling != RevMode::Off {
+        tracing::warn!(
+            ?ceiling,
+            "the app holds the shared state of the runtime, so the reversibility ceiling stays off"
+        );
+    }
     rt.register_workflow(&agent_loop_info());
     rt.register_workflow(&agent_heartbeat_info());
     rt.register_workflow(&agent_info());

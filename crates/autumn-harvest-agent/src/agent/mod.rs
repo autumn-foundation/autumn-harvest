@@ -67,12 +67,13 @@ use crate::loop_guard::LoopGuard;
 use crate::memory::{EditKey, MemoryScope, READ_ONLY_SNAPSHOT_PATCH, SnapshotAccess};
 use crate::mesh::{Mandate, Refusal};
 use crate::message::{ChatMessage, ChatRole, RunId, SessionId};
-use crate::reversibility::{Demotion, RevCounters, RevMode, UnitSeed, Waiver};
+use crate::reversibility::{Demotion, RevCounters, RevMode, RevRun, UnitSeed, Waiver, read_mode};
 use crate::sampling::{OpSample, SampleFailure, sample_task};
 use crate::skill::SkillText;
 use crate::types::{AgentStop, AgentTask, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MAX_STEPS};
 use crate::workflow::{
     Member, Outbox, Progress, Run, SteerBook, Tree, boxed_run_segment, deliver, discover, harness,
+    rev_ceiling,
 };
 use crate::workspace::{WorkspaceMount, WorkspaceRef};
 use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES;
@@ -2492,12 +2493,17 @@ impl AgentRun<'_> {
     }
 
     /// Start one op: check the run, drain the stale interrupts, read the op
-    /// profile, and build the task of its segment (issue #2372).
+    /// profile, read the reversibility mode, and build the task of its
+    /// segment (issues #2372 and #2997).
     ///
     /// Without a store, the order is the old one. With a store, an
     /// interrupt that arrives during the read stops the op. The op profile
     /// drops on return, so the op future holds no profile across the
     /// segment.
+    ///
+    /// Each op reads the mode of the profile again, so an op that starts
+    /// after the deploy tracks and an op in flight at the deploy stays
+    /// `Off`. The task carries the effective mode when it is not `Off`.
     ///
     /// `Err(Some)` is a refusal of a peer message. It changes no state,
     /// though with a store the drain and the op read are in history.
@@ -2508,7 +2514,7 @@ impl AgentRun<'_> {
         input: &str,
         mode: Mode<'_>,
         peer: Option<&PeerSegment<'_>>,
-    ) -> Result<AgentTask, Option<Refusal>> {
+    ) -> Result<(AgentTask, RevRun), Option<Refusal>> {
         // The sender cannot see the model of this agent, so the receiver
         // checks it against the mandate that it accepts (issue #2271).
         // Without a store, the run profile names the model, so the check
@@ -2547,7 +2553,13 @@ impl AgentRun<'_> {
         }
         // Only an op that runs moves the version. A failed read keeps it.
         state.profile_version = version;
-        Ok(op.segment_task(id, input, mode))
+        let rev = match read_mode(self.ctx, op.reversibility, || rev_ceiling(self.ctx), false) {
+            Ok(rev) => rev,
+            Err(err) => return Err(failed(state, &err)),
+        };
+        let mut task = op.segment_task(id, input, mode);
+        task.reversibility = rev.task_value();
+        Ok((task, rev))
     }
 
     /// Run one segment, as [`Self::segment`] does. A peer message passes
@@ -2563,8 +2575,8 @@ impl AgentRun<'_> {
         mode: Mode<'_>,
         peer: Option<PeerSegment<'_>>,
     ) -> SegmentEnd {
-        let mut task = match self.open_op(&mut state, input, mode, peer.as_ref()).await {
-            Ok(task) => task,
+        let (mut task, rev) = match self.open_op(&mut state, input, mode, peer.as_ref()).await {
+            Ok(opened) => opened,
             Err(Some(refusal)) => return (state, Err(refusal)),
             Err(None) => return (state, Ok(None)),
         };
@@ -2606,7 +2618,7 @@ impl AgentRun<'_> {
         let waiting = peer
             .as_ref()
             .map_or_else(Vec::new, |peer| peer.waiting.to_vec());
-        let mut tree = segment_tree(&mut state, id, profile, run_id.clone(), waiting);
+        let mut tree = segment_tree(&mut state, id, profile, run_id.clone(), waiting, rev);
         if task.memory_in_state {
             let access = memory_access(self.ctx, task.memory_writable());
             progress.memory = Some(open_memory(&mut state, &mut task, &mut tree, access));
@@ -2696,8 +2708,9 @@ impl AgentRun<'_> {
         mode: Mode<'_>,
         peer: Option<PeerSegment<'_>>,
     ) -> SegmentEnd {
+        // A draw takes the mode from the task, so the op needs no tree.
         let mut task = match self.open_op(&mut state, input, mode, peer.as_ref()).await {
-            Ok(task) => task,
+            Ok((task, _)) => task,
             Err(Some(refusal)) => return (state, Err(refusal)),
             Err(None) => return (state, Ok(None)),
         };
@@ -2949,13 +2962,14 @@ fn selected_turn(
 }
 
 /// The run tree of one segment of the agent `id`: the labels of the agent,
-/// its rounds and its outbound peer numbers.
+/// its rounds, its outbound peer numbers and the mode that the op read.
 fn segment_tree(
     state: &mut AgentState,
     id: &AgentId,
     profile: &AgentProfile,
     run_id: String,
     waiting: Vec<String>,
+    mode: RevRun,
 ) -> Tree {
     Tree {
         root: run_id,
@@ -2977,6 +2991,7 @@ fn segment_tree(
             sent: std::mem::take(&mut state.outbound_seq),
             mesh: profile.mesh.clone(),
         },
+        mode,
     }
 }
 

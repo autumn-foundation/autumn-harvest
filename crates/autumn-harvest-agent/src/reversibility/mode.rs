@@ -1,0 +1,290 @@
+//! The read of the reversibility mode of a run (issue #2997).
+//!
+//! Section 2.1 of `docs/design/DESIGN-2972.md` holds the five steps. A run
+//! reads the mode once at run start, and a durable agent reads it once at
+//! each op start:
+//!
+//! 1. a signal probe, as `notice_gate` asks before its patch;
+//! 2. the [`REVERSIBILITY_PATCH`] patch;
+//! 3. one side effect that records the effective mode, the lower rank of
+//!    the opt-in and the harness ceiling;
+//! 4. the recorded mode. A recorded `Unknown` fails the workflow task
+//!    through the contained-panic path (hub M7);
+//! 5. the value patches of [`VALUE_PATCHES`], only when the mode is not
+//!    `Off`. Their leading run gives the vocab.
+//!
+//! A task with no opt-in, or with an opt-in of `Off`, asks nothing. So its
+//! history keeps the bytes of a run from before the patch. A run in flight
+//! at the deploy meets no marker where the patch asks, so it stays `Off`.
+
+use autumn_harvest::context::WorkflowContext;
+
+use super::RevMode;
+
+/// The patch that gates the mode side effect, the gate, unit state and the
+/// fan-out bound of phase 1 (hub section 2.2).
+pub const REVERSIBILITY_PATCH: &str = "agent_reversibility";
+
+/// A signal name that no client sends. A probe of it claims nothing.
+///
+/// The probe moves each signal that waits at the end of history into the
+/// signal buffer. The patch then sees the real end of history, as the
+/// approval notice probe explains.
+pub const REVERSIBILITY_PROBE: &str = "agent.reversibility.probe";
+
+/// The side effect that records the effective mode of a run or an op.
+///
+/// Replay reads the recorded mode and never recomputes it. So a worker with
+/// another ceiling, or with a newer mode, replays the same branch.
+pub const MODE_SIDE_EFFECT: &str = "agent.reversibility.mode";
+
+/// The `agent_reversibility_value_<name>` patches, one for each enum value
+/// after phase 0, in the order that the values were added (hub section 1.3).
+///
+/// Phase 1 adds no value, so the list is empty and the vocab is 1. A new
+/// value appends its patch here, never in the middle.
+pub const VALUE_PATCHES: [&str; 0] = [];
+
+/// The vocab of a run that asks no value patch: every phase 0 value.
+pub const BASE_VOCAB: u32 = 1;
+
+/// The mode and the vocab that one run, or one durable op, recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevRun {
+    /// The effective mode. It is never `Unknown`.
+    pub mode: RevMode,
+    /// The vocab index of the run. An activity clamps each class that it
+    /// records to the values of this vocab.
+    pub vocab: u32,
+}
+
+impl RevRun {
+    /// The read of a run with no opt-in, or of a run from before the patch.
+    pub const OFF: Self = Self {
+        mode: RevMode::Off,
+        vocab: BASE_VOCAB,
+    };
+
+    /// Whether the run tracks reversibility at all.
+    pub fn is_on(self) -> bool {
+        self.mode != RevMode::Off
+    }
+
+    /// The mode that a task of the run carries: the mode when it is not
+    /// `Off`, otherwise `None`. A child of a run with no opt-in then keeps
+    /// the input bytes of a child from before the field.
+    pub fn task_value(self) -> Option<RevMode> {
+        self.is_on().then_some(self.mode)
+    }
+}
+
+/// Why the harness refuses a reversibility ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CeilingRefused {
+    /// `Enforce` needs the outcome kinds of phase 2 of issue #2972. The
+    /// harness allows it once issue #3031 lands.
+    EnforceNotYet,
+    /// `Unknown` is a mode of a newer release. A ceiling is never `Unknown`,
+    /// so a live recording never holds it.
+    Unknown,
+}
+
+impl std::fmt::Display for CeilingRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EnforceNotYet => f.write_str(
+                "the reversibility ceiling cannot be enforce before phase 2 of issue #2972",
+            ),
+            Self::Unknown => f.write_str("the reversibility ceiling cannot be unknown"),
+        }
+    }
+}
+
+impl std::error::Error for CeilingRefused {}
+
+/// Check a ceiling that an app asks the harness for.
+///
+/// # Errors
+///
+/// Refuses `Enforce` until phase 2, and refuses `Unknown` always.
+pub const fn check_ceiling(mode: RevMode) -> Result<RevMode, CeilingRefused> {
+    match mode {
+        RevMode::Off | RevMode::Shadow => Ok(mode),
+        RevMode::Enforce => Err(CeilingRefused::EnforceNotYet),
+        RevMode::Unknown => Err(CeilingRefused::Unknown),
+    }
+}
+
+/// The effective mode: the lower rank of the opt-in and the ceiling.
+///
+/// An unknown opt-in ranks highest, so it takes the ceiling. It never reads
+/// as `Off` when the ceiling allows more.
+#[must_use]
+pub const fn effective(opt_in: RevMode, ceiling: RevMode) -> RevMode {
+    if opt_in.rank() <= ceiling.rank() {
+        opt_in
+    } else {
+        ceiling
+    }
+}
+
+/// The opt-in that a run asks the patch for, or `None` when it asks
+/// nothing. `None` and `Some(Off)` ask nothing.
+pub fn opt_in(mode: Option<RevMode>) -> Option<RevMode> {
+    mode.filter(|mode| *mode != RevMode::Off)
+}
+
+/// The vocab: 1 plus the leading run of `patches` that pass.
+///
+/// It asks the patches in order, and stops at the first that fails. A
+/// binary that knows a later value knows each earlier one, so no later
+/// patch can pass after a failed one.
+pub fn vocab_of(patches: &[&str], mut passes: impl FnMut(&str) -> bool) -> u32 {
+    let run = patches.iter().take_while(|patch| passes(patch)).count();
+    BASE_VOCAB.saturating_add(u32::try_from(run).unwrap_or(u32::MAX))
+}
+
+/// Read the mode of a run or an op (hub section 2.1).
+///
+/// `opt_in` is the opt-in of the task or of the profile. `ceiling` reads
+/// the ceiling of the harness, only inside the side effect, so replay never
+/// calls it. A `child` is a fan-out child or a draw. It asks no value patch
+/// and uses vocab 1 (hub section 1.3).
+///
+/// # Errors
+///
+/// Returns the error of the side effect, for example a divergence.
+///
+/// # Panics
+///
+/// Panics when history recorded a mode that this binary does not know. The
+/// engine contains the panic and dispatches the task again, so a newer
+/// worker can run it (hub M7). Reading it as `Off` would diverge later.
+pub fn read_mode(
+    ctx: &WorkflowContext,
+    opt_in: Option<RevMode>,
+    ceiling: impl FnOnce() -> RevMode,
+    child: bool,
+) -> Result<RevRun, String> {
+    let Some(asked) = self::opt_in(opt_in) else {
+        return Ok(RevRun::OFF);
+    };
+    ctx.try_wait_for_signal(REVERSIBILITY_PROBE)
+        .map_err(|err| err.to_string())?;
+    if !ctx.patched(REVERSIBILITY_PATCH) {
+        return Ok(RevRun::OFF);
+    }
+    let mode = ctx
+        .side_effect(MODE_SIDE_EFFECT, || effective(asked, ceiling()))
+        .map_err(|err| err.to_string())?;
+    match mode {
+        RevMode::Off => Ok(RevRun::OFF),
+        RevMode::Shadow | RevMode::Enforce => {
+            let vocab = if child {
+                BASE_VOCAB
+            } else {
+                vocab_of(&VALUE_PATCHES, |patch| ctx.patched(patch))
+            };
+            Ok(RevRun { mode, vocab })
+        }
+        RevMode::Unknown => unknown_mode(),
+    }
+}
+
+/// Fail the workflow task on a recorded mode that this binary does not
+/// know. See [`read_mode`].
+#[cold]
+fn unknown_mode() -> ! {
+    panic!(
+        "history recorded a reversibility mode that this binary does not know; a newer worker must run it"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODES: [RevMode; 4] = [
+        RevMode::Off,
+        RevMode::Shadow,
+        RevMode::Enforce,
+        RevMode::Unknown,
+    ];
+
+    #[test]
+    fn the_effective_mode_is_the_lower_rank() {
+        for opt_in in MODES {
+            for ceiling in MODES {
+                let mode = effective(opt_in, ceiling);
+                assert_eq!(mode.rank(), opt_in.rank().min(ceiling.rank()));
+            }
+        }
+        assert_eq!(
+            effective(RevMode::Enforce, RevMode::Shadow),
+            RevMode::Shadow
+        );
+        assert_eq!(effective(RevMode::Shadow, RevMode::Off), RevMode::Off);
+    }
+
+    #[test]
+    fn an_unknown_opt_in_takes_the_ceiling() {
+        for ceiling in [RevMode::Off, RevMode::Shadow, RevMode::Enforce] {
+            assert_eq!(effective(RevMode::Unknown, ceiling), ceiling);
+        }
+    }
+
+    #[test]
+    fn none_and_off_ask_nothing() {
+        assert_eq!(opt_in(None), None);
+        assert_eq!(opt_in(Some(RevMode::Off)), None);
+        for mode in [RevMode::Shadow, RevMode::Enforce, RevMode::Unknown] {
+            assert_eq!(opt_in(Some(mode)), Some(mode));
+        }
+    }
+
+    #[test]
+    fn the_harness_allows_off_and_shadow_only() {
+        assert_eq!(check_ceiling(RevMode::Off), Ok(RevMode::Off));
+        assert_eq!(check_ceiling(RevMode::Shadow), Ok(RevMode::Shadow));
+        assert_eq!(
+            check_ceiling(RevMode::Enforce),
+            Err(CeilingRefused::EnforceNotYet)
+        );
+        assert_eq!(
+            check_ceiling(RevMode::Unknown),
+            Err(CeilingRefused::Unknown)
+        );
+    }
+
+    #[test]
+    fn the_vocab_is_one_plus_the_leading_run_that_passes() {
+        let patches = ["a", "b", "c"];
+        assert_eq!(vocab_of(&patches, |_| true), 4);
+        assert_eq!(vocab_of(&patches, |_| false), 1);
+        let mut asked = Vec::new();
+        let vocab = vocab_of(&patches, |patch| {
+            asked.push(patch.to_owned());
+            patch == "a"
+        });
+        assert_eq!(vocab, 2);
+        // A failed patch ends the run, so a later patch is never asked.
+        assert_eq!(asked, ["a", "b"]);
+        assert_eq!(vocab_of(&VALUE_PATCHES, |_| true), BASE_VOCAB);
+    }
+
+    #[test]
+    fn a_task_carries_the_mode_only_when_it_is_on() {
+        assert_eq!(RevRun::OFF.task_value(), None);
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: BASE_VOCAB,
+        };
+        assert_eq!(shadow.task_value(), Some(RevMode::Shadow));
+        let enforce = RevRun {
+            mode: RevMode::Enforce,
+            vocab: BASE_VOCAB,
+        };
+        assert_eq!(enforce.task_value(), Some(RevMode::Enforce));
+    }
+}

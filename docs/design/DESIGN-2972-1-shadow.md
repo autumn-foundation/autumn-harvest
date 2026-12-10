@@ -488,6 +488,21 @@ phase 2 ships, because outcome kinds first exist there.
   previous release drain.
 - Raising the ceiling to `Shadow` also needs that drain.
 
+As built (#2997):
+
+- `reversibility::read_mode` runs the five steps. `drive()` calls it
+  before the root tree. `open_op` calls it after the op profile read, with
+  the opt-in of the profile.
+- `Tree.mode` holds the recorded mode and vocab. The segment task carries
+  the mode when it is not `Off`, so `child_task` copies it then.
+- A fan-out child or a draw is a task with a draw or with a mandate depth
+  above 0. It runs steps 1 to 4 with the mode of its parent and uses
+  vocab 1. So a ceiling bounds every run, and a child history stays
+  deterministic.
+- The SQLite `register` adds the harness to the shared state of the
+  runtime with `SqliteRuntime::insert_shared_state`. The side effect then
+  reads the ceiling on both backends.
+
 The [hub mode section](DESIGN-2972.md#21-mode) holds the five steps
 that read the mode, and the behaviour of each mode. The
 [hub patch ids](DESIGN-2972.md#22-patch-ids) list every patch and its

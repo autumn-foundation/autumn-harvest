@@ -316,6 +316,29 @@ impl SqliteRuntime {
         self.shared_state = state;
     }
 
+    /// Add `value` to the app state that `ctx.state::<T>()` returns (issue
+    /// #2997). It keeps every other value and replaces a value of type `T`.
+    ///
+    /// A library that registers against a runtime uses it, so it never
+    /// drops the state of the app. A later
+    /// [`set_shared_state`](Self::set_shared_state) replaces the whole map.
+    ///
+    /// # Errors
+    ///
+    /// Gives `value` back when another owner still holds the map, for
+    /// example a clone that the app kept after `set_shared_state`. The map
+    /// then cannot change.
+    pub fn insert_shared_state<T: std::any::Any + Send + Sync>(
+        &mut self,
+        value: T,
+    ) -> Result<(), T> {
+        let Some(map) = std::sync::Arc::get_mut(&mut self.shared_state) else {
+            return Err(value);
+        };
+        map.insert(std::any::TypeId::of::<T>(), Box::new(value));
+        Ok(())
+    }
+
     /// The event cap per run (issue #2023). `None` is unlimited.
     #[must_use]
     pub const fn history_event_hard_cap(&self) -> Option<u64> {
