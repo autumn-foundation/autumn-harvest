@@ -865,6 +865,23 @@ As built (#3000):
 - No recorded history holds an opted-in tool call without `rev`, because
   phase 1 has not shipped. So the new field needs no patch of its own.
 
+As built (#3009):
+
+- `reversibility::metrics::emit` sends the counters of a tree as the four
+  metrics of the [hub wire shapes](DESIGN-2972.md#13-wire-shapes). It runs
+  at each exit of `drive`, an error included, and before `fold_segment`.
+- A durable op emits its `start` and `demotion_cleared` counts when it
+  opens, because they count before its tree exists. A strategy op has no
+  tree, so it emits its opaque step after its draws. This adds two emit
+  points to the hub rule. Each emit is still a delta.
+- `RevCounters.shadow_starts` now counts each run start and op start under
+  `Shadow`. A fan-out child and a draw count their own start.
+- The core handle `WorkflowContext::agent_reversibility_metrics` holds the
+  durable replay check. With telemetry off it reads no replay position.
+- `SqliteRuntime::set_metrics` lets a SQLite runtime send workflow metrics.
+  The tests use it to check that the series sum to the reports.
+- `pending_gates` and `unknown` map to no metric until #3028.
+
 Phase 1 also passes the audits of the
 [hub phased plan](DESIGN-2972.md#61-audits-every-phase-passes).
 

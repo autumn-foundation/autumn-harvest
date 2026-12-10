@@ -1106,11 +1106,13 @@ mod workflow_run {
 /// An `agent_loop` run and a durable `agent` op each run it.
 #[cfg(feature = "sqlite")]
 mod mode_read {
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use autumn_harvest::ExecutionId;
     use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::telemetry::MetricsRecorder;
     use autumn_harvest::testing::{ReplayReport, ReplayStatus, WorkflowReplayer};
     use autumn_harvest_agent::mesh::DELEGATE_TOOL;
     use autumn_harvest_agent::{
@@ -1494,9 +1496,10 @@ mod mode_read {
     /// #3002). Each fan-out sibling is one opaque P step of the root (issue
     /// #3006). The approved write committed the first unit, so each sibling
     /// is a would-be pivot Ask that opens a unit. The tree counts five
-    /// units: three for the root and one for each fan-out child. A run with
-    /// no opt-in reports `None` and keeps its report bytes. The state of a durable agent follows the same
-    /// rule. Its message op is attended.
+    /// units: three for the root and one for each fan-out child. Each of the
+    /// three runs counts its start (issue #3009). A run with no opt-in
+    /// reports `None` and keeps its report bytes. The state of a durable
+    /// agent follows the same rule. Its message op is attended.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_shadow_run_reports_its_counters_and_a_run_with_no_opt_in_reports_none() {
         let (_dir, db) = fresh_db();
@@ -1508,6 +1511,7 @@ mod mode_read {
             },
             "opaque_steps": 2,
             "pivot_asks": 2,
+            "shadow_starts": 3,
             "units": 5,
         });
         let counters: RevCounters = serde_json::from_value(counted.clone()).unwrap();
@@ -1520,7 +1524,8 @@ mod mode_read {
         let children = child_reports(&events);
         assert_eq!(children.len(), 2);
         for child in children {
-            assert_eq!(child["reversibility"], json!({"units": 1}), "{child}");
+            let own = json!({"shadow_starts": 1, "units": 1});
+            assert_eq!(child["reversibility"], own, "{child}");
         }
         assert_replayed(&replay(exec, None, events).await);
 
@@ -1540,6 +1545,212 @@ mod mode_read {
         assert_eq!(state.reversibility, Some(Box::new(attended)));
         let (_, state) = run_op(&mut rt, &agent(PLAIN_KIND)).await;
         assert_eq!(state.reversibility, None);
+    }
+
+    /// The key of one emitted series: the metric, then its labels in order.
+    type Series = (&'static str, Vec<(&'static str, String)>);
+
+    /// A recorder that sums each reversibility series that it gets.
+    #[derive(Default)]
+    struct Emitted(Mutex<BTreeMap<Series, u64>>);
+
+    impl Emitted {
+        fn add(&self, metric: &'static str, labels: Vec<(&'static str, String)>, count: u64) {
+            assert!(count > 0, "a zero count is never emitted");
+            let mut sums = self.0.lock().unwrap();
+            *sums.entry((metric, labels)).or_default() += count;
+        }
+
+        fn take(&self) -> BTreeMap<Series, u64> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl MetricsRecorder for Emitted {
+        fn record_agent_reversibility_calls(
+            &self,
+            mode: &str,
+            scope: &str,
+            class: &str,
+            basis: &str,
+            count: u64,
+        ) {
+            let labels = vec![
+                ("mode", mode.to_owned()),
+                ("scope", scope.to_owned()),
+                ("class", class.to_owned()),
+                ("basis", basis.to_owned()),
+            ];
+            self.add("calls", labels, count);
+        }
+
+        fn record_agent_reversibility_would_ask(
+            &self,
+            mode: &str,
+            scope: &str,
+            class: &str,
+            count: u64,
+        ) {
+            let labels = vec![
+                ("mode", mode.to_owned()),
+                ("scope", scope.to_owned()),
+                ("class", class.to_owned()),
+            ];
+            self.add("would_ask", labels, count);
+        }
+
+        fn record_agent_reversibility_would_deny(
+            &self,
+            mode: &str,
+            scope: &str,
+            class: &str,
+            count: u64,
+        ) {
+            let labels = vec![
+                ("mode", mode.to_owned()),
+                ("scope", scope.to_owned()),
+                ("class", class.to_owned()),
+            ];
+            self.add("would_deny", labels, count);
+        }
+
+        fn record_agent_reversibility_event(&self, mode: &str, kind: &str, count: u64) {
+            let labels = vec![("mode", mode.to_owned()), ("kind", kind.to_owned())];
+            self.add("events", labels, count);
+        }
+    }
+
+    /// The events `kind` of each count field (hub section 1.3).
+    const KINDS: [(&str, &str); 10] = [
+        ("shadow_starts", "start"),
+        ("units", "unit_opened"),
+        ("pivot_asks", "pivot_ask"),
+        ("speculative_refusals", "speculative_refusal"),
+        ("violations", "violation"),
+        ("unclassified_turns", "unclassified_turn"),
+        ("unclassified_outcomes", "unclassified_outcome"),
+        ("opaque_steps", "opaque_step"),
+        ("receiver_refusals", "receiver_refusal"),
+        ("demotions_cleared", "demotion_cleared"),
+    ];
+
+    /// Split a cell key such as `read_only_clean` into its scope and class.
+    fn cell(key: &str) -> (String, String) {
+        let (scope, class) = key.rsplit_once('_').expect("a cell key");
+        (scope.to_owned(), class.to_owned())
+    }
+
+    /// The `Shadow` series that the counters of a run tree sum to. A test
+    /// copy of the projection, so the two can disagree. `attended_calls`
+    /// stays in the reports only.
+    fn series(counters: &Value) -> BTreeMap<Series, u64> {
+        let mut sums = BTreeMap::new();
+        let mode = || ("mode", "shadow".to_owned());
+        for (basis, cells) in counters["calls"].as_object().into_iter().flatten() {
+            for (key, count) in cells.as_object().into_iter().flatten() {
+                let (scope, class) = cell(key);
+                let labels = vec![
+                    mode(),
+                    ("scope", scope),
+                    ("class", class),
+                    ("basis", basis.clone()),
+                ];
+                sums.insert(("calls", labels), count.as_u64().unwrap());
+            }
+        }
+        for metric in ["would_ask", "would_deny"] {
+            for (key, count) in counters[metric].as_object().into_iter().flatten() {
+                let (scope, class) = cell(key);
+                let labels = vec![mode(), ("scope", scope), ("class", class)];
+                sums.insert((metric, labels), count.as_u64().unwrap());
+            }
+        }
+        for (field, kind) in KINDS {
+            if let Some(count) = counters[field].as_u64() {
+                let labels = vec![mode(), ("kind", kind.to_owned())];
+                sums.insert(("events", labels), count);
+            }
+        }
+        sums
+    }
+
+    /// A runtime with a `Shadow` ceiling that sends the workflow metrics
+    /// to `emitted`.
+    fn counted_runtime(db: &std::path::Path, emitted: &Arc<Emitted>) -> SqliteRuntime {
+        let mut rt = runtime(db, shadow_harness());
+        rt.set_metrics(emitted.clone());
+        rt
+    }
+
+    /// Issue #3009. A `Shadow` run emits its counters as metrics, one
+    /// series per non-zero count. The root and each fan-out child emit
+    /// their own trees, so the series sum to the report of the root. A run
+    /// with no opt-in emits nothing. A durable op emits the same series as
+    /// its state counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shadow_run_emits_its_metrics_and_a_run_with_no_opt_in_emits_none() {
+        let (_dir, db) = fresh_db();
+        let emitted = Arc::new(Emitted::default());
+        let mut rt = counted_runtime(&db, &emitted);
+
+        let (_, events) = run_loop(&mut rt, &root_task(Some(RevMode::Shadow))).await;
+        let counters = final_report(&events)["reversibility"].clone();
+        assert_eq!(counters["shadow_starts"], json!(3), "{counters}");
+        let sums = emitted.take();
+        assert_eq!(sums, series(&counters));
+        let calls = vec![
+            ("mode", "shadow".to_owned()),
+            ("scope", "write".to_owned()),
+            ("class", "irreversible".to_owned()),
+            ("basis", "declared".to_owned()),
+        ];
+        assert_eq!(sums.get(&("calls", calls)), Some(&1), "{sums:?}");
+        let start = vec![("mode", "shadow".to_owned()), ("kind", "start".to_owned())];
+        assert_eq!(sums.get(&("events", start)), Some(&3), "{sums:?}");
+
+        run_loop(&mut rt, &root_task(None)).await;
+        assert_eq!(emitted.take(), BTreeMap::new());
+
+        let (_, state) = run_op(&mut rt, &agent(OPTED_KIND)).await;
+        let counters = serde_json::to_value(state.reversibility).unwrap();
+        assert_eq!(emitted.take(), series(&counters), "{counters}");
+        run_op(&mut rt, &agent(PLAIN_KIND)).await;
+        assert_eq!(emitted.take(), BTreeMap::new());
+    }
+
+    /// Issue #3009. A second message reaches a busy agent while its first
+    /// op waits on an approval. So the signal waits in history while the
+    /// first op ends. Each later decision cycle replays the earlier ops,
+    /// and a strict replay runs the whole history again. The series still
+    /// sum to the state counters: no emit is lost and none counts twice.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replay_emits_no_second_metric() {
+        let (_dir, db) = fresh_db();
+        let emitted = Arc::new(Emitted::default());
+        let mut rt = counted_runtime(&db, &emitted);
+        let agent = agent(OPTED_KIND);
+        sqlite::send(&mut rt, &agent, &AgentOp::message(ROOT_INPUT), None).unwrap();
+        let signal = match sqlite::drive(&mut rt, &agent).await.unwrap() {
+            Some(RunState::WaitingSignal(signal)) if signal.starts_with("tool_approval:") => signal,
+            other => panic!("the op waits on its approval, got {other:?}"),
+        };
+        // The second op reads the results of the first in its transcript,
+        // so the model answers it at once.
+        sqlite::send(&mut rt, &agent, &AgentOp::message(ROOT_INPUT), None).unwrap();
+        let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let state = sqlite::state(&rt, &agent).await.unwrap().unwrap();
+        let counters = serde_json::to_value(&state.reversibility).unwrap();
+        assert_eq!(counters["shadow_starts"], json!(4), "{counters}");
+        assert_eq!(emitted.take(), series(&counters), "{counters}");
+
+        let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let events = rt.load_history(exec).unwrap();
+        assert_replayed(&replay(exec, Some(agent.as_str()), events).await);
+        assert_eq!(emitted.take(), BTreeMap::new());
     }
 }
 
@@ -1775,6 +1986,7 @@ mod table_layer {
                         "internal_irreversible": 2,
                         "external_irreversible": 1,
                     },
+                    "shadow_starts": 1,
                     "units": 4,
                 }),
                 "{output}"
@@ -2358,6 +2570,7 @@ mod waivers {
                 "external_irreversible": 1,
             },
             "pivot_asks": 1,
+            "shadow_starts": 1,
             "units": 3,
         })
     }
@@ -2656,10 +2869,13 @@ mod units {
         let counted = counters(&SCRIPT, false).await;
         assert_eq!(
             counted,
-            json!({"calls": calls_of(2, 1), "pivot_asks": 1, "units": 2}),
+            json!({"calls": calls_of(2, 1), "pivot_asks": 1, "shadow_starts": 1, "units": 2}),
         );
         let counted = counters(&CHILD_ONLY, false).await;
-        assert_eq!(counted, json!({"calls": calls_of(1, 1), "units": 1}));
+        assert_eq!(
+            counted,
+            json!({"calls": calls_of(1, 1), "shadow_starts": 1, "units": 1})
+        );
     }
 
     /// The `Shadow` analog of record row 3. An attended run sends an
@@ -2677,6 +2893,7 @@ mod units {
                 "calls": calls,
                 "attended_calls": calls,
                 "pivot_asks": 2,
+                "shadow_starts": 1,
                 "units": 3,
             }),
         );
@@ -2692,7 +2909,7 @@ mod units {
         let counted = counters(&SCRIPT, false).await;
         assert_eq!(
             counted,
-            json!({"calls": calls_of(2, 0), "pivot_asks": 1, "units": 2}),
+            json!({"calls": calls_of(2, 0), "pivot_asks": 1, "shadow_starts": 1, "units": 2}),
         );
     }
 }
@@ -2828,7 +3045,7 @@ mod op_units {
         let waived = two_ticks(vec![waiver(WaiverSource::Heartbeat)]).await;
         assert_eq!(
             counters(&waived),
-            json!({"calls": two_emails(), "units": 2})
+            json!({"calls": two_emails(), "shadow_starts": 2, "units": 2})
         );
         let unwaived = two_ticks(Vec::new()).await;
         assert_eq!(
@@ -2836,6 +3053,7 @@ mod op_units {
             json!({
                 "calls": two_emails(),
                 "would_ask": {"external_irreversible": 2},
+                "shadow_starts": 2,
                 "units": 2,
             })
         );

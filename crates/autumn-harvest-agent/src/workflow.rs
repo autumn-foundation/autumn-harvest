@@ -78,6 +78,7 @@ use crate::message::{
 use crate::policy::ToolDecision;
 use crate::reversibility::kernel::{self, Gate};
 use crate::reversibility::landing::{Reached, fold_v1};
+use crate::reversibility::metrics;
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
     Bound, CallClass, Case, Demotion, Modifiers, NO_DECISION, RECEIVER_READ_ONLY, RevCounters,
@@ -776,8 +777,23 @@ pub(crate) async fn drive(
         tracing::warn!(error = %err, "the mesh search attribute was not set");
     }
     let mut tree = root_tree(ctx, task, &progress.run_id, root_mode(ctx, task)?);
+    let result = Box::pin(drive_tree(ctx, task, source, &mut progress, &mut tree)).await;
+    // The tree ends at each exit, an error included (issue #3009). Each
+    // fan-out child emits its own tree.
+    metrics::emit(ctx, tree.mode.mode, &tree.rev);
+    result
+}
+
+/// Run every segment of `task` in `tree`, as [`drive`] describes.
+async fn drive_tree(
+    ctx: &WorkflowContext,
+    task: &AgentTask,
+    source: ReportSource,
+    progress: &mut Progress,
+    tree: &mut Tree,
+) -> Result<(AgentReport, u32), String> {
     let agent = root_member(ctx, task).await?;
-    if let Some(failed) = Box::pin(admit_check(ctx, task, &mut progress, &tree)).await? {
+    if let Some(failed) = Box::pin(admit_check(ctx, task, progress, tree)).await? {
         return Ok((failed, 0));
     }
     let mut input = task.input.as_str();
@@ -811,14 +827,14 @@ pub(crate) async fn drive(
             agent: agent.as_ref(),
             live: false,
         };
-        let stop = match boxed_run_segment(ctx, run, &mut progress, &mut tree, input).await {
+        let stop = match boxed_run_segment(ctx, run, progress, tree, input).await {
             Ok(stop) => stop,
             Err(error) if task.report_failure => {
-                return Ok((progress.failure(error, &tree), delivered));
+                return Ok((progress.failure(error, tree), delivered));
             }
             Err(error) => return Err(error),
         };
-        let mut report = progress.report(stop, &tree);
+        let mut report = progress.report(stop, tree);
         // A probe sends no report (issue #2378). Its answer is for the
         // operator, not for a person.
         if task.deliver && task.probe.is_none() {
@@ -886,6 +902,7 @@ fn root_mode(ctx: &WorkflowContext, task: &AgentTask) -> Result<RevRun, String> 
 fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun) -> Tree {
     // The run opens one unit at its start (hub section 1.5).
     let mut rev = RevCounters::default();
+    rev.add_start(mode.mode);
     let unit = UnitState::first(mode, &mut rev);
     Tree {
         root: run_id.to_owned(),

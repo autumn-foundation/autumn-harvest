@@ -67,6 +67,7 @@ use crate::loop_guard::LoopGuard;
 use crate::memory::{EditKey, MemoryScope, READ_ONLY_SNAPSHOT_PATCH, SnapshotAccess};
 use crate::mesh::{Mandate, Refusal};
 use crate::message::{ChatMessage, ChatRole, RunId, SessionId};
+use crate::reversibility::metrics;
 use crate::reversibility::pivot::UnitState;
 use crate::reversibility::{
     Demotion, RevCounters, RevMode, RevRun, SIGNAL_DEMOTION_CLEAR, UnitSeed, Waiver,
@@ -2601,10 +2602,15 @@ impl AgentRun<'_> {
         // An op that is not `Off` sets the counters, also when it fails
         // before its tree folds (issue #2998).
         if rev.is_on() {
-            state.reversibility.get_or_insert_default();
+            // The op start counts before its tree exists, so the op emits
+            // it here (issue #3009).
+            let mut opened = RevCounters::default();
+            opened.add_start(rev.mode);
             // The operator clears apply before the tree reads the map
             // (issue #2996). A clear sent under `Off` waits.
-            apply_clears(state);
+            apply_clears(state, &mut opened);
+            state.reversibility.get_or_insert_default().merge(&opened);
+            metrics::emit(self.ctx, rev.mode, &opened);
         }
         let mut task = op.segment_task(id, input, mode);
         task.reversibility = rev.task_value();
@@ -2683,6 +2689,8 @@ impl AgentRun<'_> {
             live: true,
         };
         let result = boxed_run_segment(self.ctx, run, &mut progress, &mut tree, input).await;
+        // The tree of the op ends here, a failed op included (issue #3009).
+        metrics::emit(self.ctx, tree.mode.mode, &tree.rev);
         let seed = fold_segment(&mut state, &mut progress, tree);
         let refused = refused_untouched(&state, rounds);
         if state.workspace != head {
@@ -2800,9 +2808,16 @@ impl AgentRun<'_> {
             return (state, Ok(None));
         }
         // Under `Shadow` the batch of draws is one opaque step of the op
-        // (issue #3008). An `Off` op counts nothing.
-        let counters = state.reversibility.as_deref_mut().filter(|_| rev.is_on());
-        let report = match sample_task(self.ctx, id.kind(), sample, &task, true, counters).await {
+        // (issue #3008). An `Off` op counts nothing. The op has no tree, so
+        // it emits the step once the draws end (issue #3009).
+        let mut opaque = RevCounters::default();
+        let counters = rev.is_on().then_some(&mut opaque);
+        let sampled = sample_task(self.ctx, id.kind(), sample, &task, true, counters).await;
+        if rev.is_on() {
+            state.reversibility.get_or_insert_default().merge(&opaque);
+            metrics::emit(self.ctx, rev.mode, &opaque);
+        }
+        let report = match sampled {
             Ok(report) => report,
             Err(SampleFailure::Refused(crate::sampling::Refusal::Mandate { mandate }))
                 if peer.is_some() =>
@@ -3250,12 +3265,11 @@ fn pass_problem(report: &ConsolidationReport) -> Option<String> {
 /// entry with a matching count, and counts in `demotions_cleared`. A clear
 /// that removes nothing keeps the map and sets `last_error`, so `describe`
 /// shows it. The op still runs.
-fn apply_clears(state: &mut AgentState) {
+fn apply_clears(state: &mut AgentState, opened: &mut RevCounters) {
     for payload in std::mem::take(&mut state.pending_clears) {
         match apply_clear_payload(&mut state.demoted, payload) {
             Ok(()) => {
-                let counters = state.reversibility.get_or_insert_default();
-                counters.demotions_cleared = counters.demotions_cleared.saturating_add(1);
+                opened.demotions_cleared = opened.demotions_cleared.saturating_add(1);
             }
             Err(refused) => fail(state, &refused.to_string()),
         }

@@ -552,3 +552,43 @@ pub const METRIC_SAGA_COMPENSATED: &str = "harvest.saga.compensated";
 /// Labeled by `workflow` (workflow name) and `queue` (task queue name).
 /// `execution.id` stays span-only per the cardinality rule (ADR-0001 §7).
 pub const METRIC_SAGA_COMPENSATION_FAILED: &str = "harvest.saga.compensation_failed";
+
+/// Counter: the calls that an agent run tree made under a reversibility
+/// mode, per cell and basis (issue #3009).
+///
+/// Labels: `mode` (`shadow` or `enforce`), `scope`, `class` and `basis`.
+/// `class` is the declared class of the call. The labels hold no tool name,
+/// agent kind, tenant or run id (ADR-0001 section 7).
+///
+/// Workflow code emits it once at the end of each run tree, gated on the
+/// durable replay check. So a replay emits no second sample. The agent
+/// reports hold the exact counts. See `docs/design/DESIGN-2972.md` section
+/// 1.3.
+pub const METRIC_AGENT_REVERSIBILITY_CALLS: &str = "harvest.agent.reversibility.calls";
+
+/// Counter: the calls whose reversibility table cell asks while the app
+/// layers allow (issue #3009).
+///
+/// Labels: `mode`, `scope` and `class`. `class` is the bound class of the
+/// gate cell. It is emitted as
+/// [`METRIC_AGENT_REVERSIBILITY_CALLS`] is.
+pub const METRIC_AGENT_REVERSIBILITY_WOULD_ASK: &str = "harvest.agent.reversibility.would_ask";
+
+/// Counter: the calls whose reversibility table cell denies while the app
+/// layers do not (issue #3009).
+///
+/// Labels: `mode`, `scope` and `class`. `class` is the bound class of the
+/// gate cell. It is emitted as
+/// [`METRIC_AGENT_REVERSIBILITY_CALLS`] is.
+pub const METRIC_AGENT_REVERSIBILITY_WOULD_DENY: &str = "harvest.agent.reversibility.would_deny";
+
+/// Counter: the other reversibility counts of an agent run tree (issue
+/// #3009).
+///
+/// Labels: `mode` and `kind`. `kind` is one of `start`, `unit_opened`,
+/// `pivot_ask`, `speculative_refusal`, `violation`, `unclassified_turn`,
+/// `unclassified_outcome`, `opaque_step`, `receiver_refusal` and
+/// `demotion_cleared`. A durable op also emits its `start` and
+/// `demotion_cleared` counts when it opens. It is emitted as
+/// [`METRIC_AGENT_REVERSIBILITY_CALLS`] is.
+pub const METRIC_AGENT_REVERSIBILITY_EVENTS: &str = "harvest.agent.reversibility.events";

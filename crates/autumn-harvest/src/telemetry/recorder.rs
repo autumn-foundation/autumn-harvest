@@ -1637,6 +1637,71 @@ pub trait MetricsRecorder: Send + Sync {
         let _ = (workflow_name, queue);
     }
 
+    // ── Agent reversibility (issue #3009) ─────────────────────────────────
+
+    /// The calls of one agent run tree in one cell and basis (issue #3009).
+    ///
+    /// Maps to the counter
+    /// [`METRIC_AGENT_REVERSIBILITY_CALLS`](super::METRIC_AGENT_REVERSIBILITY_CALLS)
+    /// with labels `mode`, `scope`, `class` and `basis`. `count` is a delta
+    /// and is never zero. Workflow code emits it once at the end of a run
+    /// tree. A replay emits nothing.
+    fn record_agent_reversibility_calls(
+        &self,
+        mode: &str,
+        scope: &str,
+        class: &str,
+        basis: &str,
+        count: u64,
+    ) {
+        let _ = (mode, scope, class, basis, count);
+    }
+
+    /// The would-be Asks of one agent run tree in one gate cell (issue
+    /// #3009).
+    ///
+    /// Maps to the counter
+    /// [`METRIC_AGENT_REVERSIBILITY_WOULD_ASK`](super::METRIC_AGENT_REVERSIBILITY_WOULD_ASK)
+    /// with labels `mode`, `scope` and `class`. It is emitted as
+    /// [`record_agent_reversibility_calls`](Self::record_agent_reversibility_calls) is.
+    fn record_agent_reversibility_would_ask(
+        &self,
+        mode: &str,
+        scope: &str,
+        class: &str,
+        count: u64,
+    ) {
+        let _ = (mode, scope, class, count);
+    }
+
+    /// The would-be Denies of one agent run tree in one gate cell (issue
+    /// #3009).
+    ///
+    /// Maps to the counter
+    /// [`METRIC_AGENT_REVERSIBILITY_WOULD_DENY`](super::METRIC_AGENT_REVERSIBILITY_WOULD_DENY)
+    /// with labels `mode`, `scope` and `class`. It is emitted as
+    /// [`record_agent_reversibility_calls`](Self::record_agent_reversibility_calls) is.
+    fn record_agent_reversibility_would_deny(
+        &self,
+        mode: &str,
+        scope: &str,
+        class: &str,
+        count: u64,
+    ) {
+        let _ = (mode, scope, class, count);
+    }
+
+    /// One other reversibility count of an agent run tree or a durable op
+    /// start (issue #3009).
+    ///
+    /// Maps to the counter
+    /// [`METRIC_AGENT_REVERSIBILITY_EVENTS`](super::METRIC_AGENT_REVERSIBILITY_EVENTS)
+    /// with labels `mode` and `kind`. It is emitted as
+    /// [`record_agent_reversibility_calls`](Self::record_agent_reversibility_calls) is.
+    fn record_agent_reversibility_event(&self, mode: &str, kind: &str, count: u64) {
+        let _ = (mode, kind, count);
+    }
+
     // ── Durable mutex (issue #691) ────────────────────────────────────────
 
     /// A workflow acquired a durable mutex; record how long it waited from

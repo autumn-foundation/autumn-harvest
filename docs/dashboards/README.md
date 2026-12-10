@@ -108,6 +108,9 @@ readiness-checks row of text panels. Later rows cover newer subsystems. The
 DB op latency, pollers per queue and the per-worker gray-failure signal. The
 **TLS key exchange** row (issue #2920) shows the outbound key exchanges of
 each class. A classical rate shows a process that still falls back.
+The **Agent reversibility** row (issue #3009) shows the calls, the would-be
+Asks and Denies, and the other reversibility counts of opted-in agent runs.
+Read it before an agent kind moves from `shadow` to `enforce`.
 
 ## Alert ↔ Panel Mapping
 

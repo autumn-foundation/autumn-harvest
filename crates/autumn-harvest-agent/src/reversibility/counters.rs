@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::kernel::{Gate, Gated};
-use super::{Basis, CallClass, Reversibility};
+use super::{Basis, CallClass, RevMode, Reversibility};
 use crate::tool::ToolEffect;
 
 /// Whether `value` is 0. A serde skip predicate.
@@ -165,6 +165,16 @@ impl RevCounters {
         self.calls.cells_mut(basis).add(scope, declared);
         if attended {
             self.attended_calls.cells_mut(basis).add(scope, declared);
+        }
+    }
+
+    /// Count one run start or durable op start under `mode` (issue #3009).
+    /// `Off` and `Unknown` count nothing.
+    pub(crate) const fn add_start(&mut self, mode: RevMode) {
+        match mode {
+            RevMode::Shadow => add(&mut self.shadow_starts, 1),
+            RevMode::Enforce => add(&mut self.enforce_starts, 1),
+            RevMode::Off | RevMode::Unknown => {}
         }
     }
 

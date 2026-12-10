@@ -14237,3 +14237,79 @@ fn workflow_execution_info_is_clone_and_eq() {
     let cloned = info.clone();
     assert_eq!(info, cloned);
 }
+
+// ── Agent reversibility counters (issue #3009) ────────────────────
+
+/// Collects each agent reversibility sample as `(kind, count)`.
+#[derive(Default)]
+struct RevSamples(std::sync::Mutex<Vec<(String, u64)>>);
+
+impl crate::telemetry::MetricsRecorder for RevSamples {
+    fn record_agent_reversibility_event(&self, _mode: &str, kind: &str, count: u64) {
+        self.0
+            .lock()
+            .expect("samples lock")
+            .push((kind.to_owned(), count));
+    }
+}
+
+impl RevSamples {
+    fn take(&self) -> Vec<(String, u64)> {
+        std::mem::take(&mut *self.0.lock().expect("samples lock"))
+    }
+}
+
+#[test]
+fn agent_reversibility_metrics_are_suppressed_during_replay() {
+    let started = WorkflowEvent::workflow_started(serde_json::json!(null), Timestamp::now());
+    let side_effect = WorkflowEvent::SideEffectRecorded {
+        kind: crate::event::SideEffectKind::Uuid,
+        name: None,
+        value: serde_json::json!("00000000-0000-7000-8000-000000000000"),
+    };
+    let samples = std::sync::Arc::new(RevSamples::default());
+    let ctx = WorkflowContext::for_replay(ExecutionId::new(), vec![started, side_effect])
+        .with_metrics(samples.clone());
+    let replayed = ctx.agent_reversibility_metrics();
+    assert!(!replayed.is_live());
+    replayed.event("shadow", "start", 1);
+    assert_eq!(samples.take(), Vec::new(), "a replay sends nothing");
+
+    let _ = ctx.new_uuid();
+    let live = ctx.agent_reversibility_metrics();
+    assert!(live.is_live());
+    live.event("shadow", "start", 1);
+    live.event("shadow", "unit_opened", 0);
+    assert_eq!(
+        samples.take(),
+        vec![("start".to_owned(), 1)],
+        "the frontier sends each non-zero count once"
+    );
+}
+
+#[test]
+fn agent_reversibility_metrics_are_live_when_a_buffered_signal_waits_at_the_cursor() {
+    // A durable agent ends an op while its next op signal waits in
+    // history. `ctx.metrics()` reads that as replay. The durable gate
+    // does not, so the op-end emit is kept.
+    let started = WorkflowEvent::workflow_started(serde_json::json!(null), Timestamp::now());
+    let signal = WorkflowEvent::SignalReceived {
+        signal_name: "harvest.entity.op".to_string(),
+        payload: serde_json::json!({}),
+    };
+    let samples = std::sync::Arc::new(RevSamples::default());
+    let ctx = WorkflowContext::for_replay(ExecutionId::new(), vec![started, signal])
+        .with_metrics(samples.clone());
+    assert!(ctx.is_replaying(), "the raw check sees the signal");
+    let before = ctx.is_replaying();
+    ctx.agent_reversibility_metrics()
+        .event("shadow", "start", 2);
+    assert_eq!(samples.take(), vec![("start".to_owned(), 2)]);
+    assert_eq!(ctx.is_replaying(), before, "the gate moves no cursor");
+}
+
+#[test]
+fn agent_reversibility_metrics_with_telemetry_off_are_not_live() {
+    let ctx = WorkflowContext::new_test();
+    assert!(!ctx.agent_reversibility_metrics().is_live());
+}

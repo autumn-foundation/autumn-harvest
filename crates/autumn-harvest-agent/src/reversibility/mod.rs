@@ -91,6 +91,10 @@
 //!   `Shadow` the workflow counts each such call in
 //!   `speculative_refusals`. A `sweep` call or a draw batch that may write
 //!   is one opaque P step.
+//! - Workflow code emits the counters as the `harvest.agent.reversibility.*`
+//!   metrics, once at the end of each run tree (issue #3009). The durable
+//!   replay check gates the emit, so a replay sends nothing. A run that is
+//!   `Off` emits nothing. The module `metrics` holds the projection.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -107,6 +111,7 @@ pub mod kernel;
 pub(crate) mod landing;
 mod lint;
 mod marker;
+pub(crate) mod metrics;
 mod mode;
 pub(crate) mod pivot;
 mod turn;

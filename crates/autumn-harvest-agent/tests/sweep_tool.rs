@@ -486,8 +486,8 @@ mod reversibility {
         (counters, exec)
     }
 
-    /// The effects of the draws are not known before the sweep runs, so
-    /// a sweep of a caller with no effect bound is one opaque P step. Each
+    /// The effects of the draws are not known before the sweep runs. So a
+    /// sweep of a caller with no effect bound is one opaque P step. Each
     /// item carries the mode to its draws.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_shadow_sweep_with_write_effects_counts_one_opaque_p_step() {

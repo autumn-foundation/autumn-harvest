@@ -1445,8 +1445,9 @@ mod reversibility {
     /// as two child runs at the same time. The parent counts each sibling
     /// as one opaque P step. The first sibling commits the unit, so the
     /// second is a would-be pivot Ask that opens unit 2. Each child counts
-    /// its own unit, so the tree counts four. The delegation calls count
-    /// at the class of the workflow tool. The run replays strictly.
+    /// its own unit, so the tree counts four. Each of the three runs counts
+    /// its start (issue #3009). The delegation calls count at the class of
+    /// the workflow tool. The run replays strictly.
     #[tokio::test(flavor = "multi_thread")]
     async fn under_shadow_two_siblings_count_two_opaque_p_steps() {
         let (_dir, db) = fresh_db();
@@ -1462,6 +1463,7 @@ mod reversibility {
                 "calls": {"harness_verified": {"internal_clean": 2}},
                 "opaque_steps": 2,
                 "pivot_asks": 1,
+                "shadow_starts": 3,
                 "units": 4,
             }),
         );
