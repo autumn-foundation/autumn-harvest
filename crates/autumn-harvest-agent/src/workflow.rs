@@ -76,12 +76,13 @@ use crate::message::{
     ChatMessage, ChatRole, ContentPart, RunId, StopReason, TokenUsage, ToolCall, ToolDefinition,
 };
 use crate::policy::ToolDecision;
-use crate::reversibility::kernel::Gate;
+use crate::reversibility::kernel::{self, Gate};
 use crate::reversibility::landing::{Reached, fold_v1};
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
-    Bound, CallClass, Case, NO_DECISION, RevCounters, RevMode, RevRun, RevTurn, Waiver, bounds,
-    mandate_waivers, read_mode, read_turn, rev_call, segment_waivers, workflow_run,
+    Bound, CallClass, Case, Demotion, NO_DECISION, RevCounters, RevMode, RevRun, RevTurn, Waiver,
+    bounds, demote, demoted_class, mandate_waivers, native_key, read_mode, read_turn, rev_call,
+    segment_waivers, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -469,6 +470,14 @@ pub(crate) struct Tree {
     /// Inline children share it, so each child call is a step of the parent
     /// unit. A run with the mode `Off` never reads it.
     pub(crate) unit: UnitState,
+    /// The demotion of each tool that broke its bound, by the tool key of a
+    /// waiver (issue #3005). The gate reads a demoted tool at the top cell.
+    /// An `agent_loop` run starts it empty. A durable op starts it from the
+    /// state, so it crosses units, ops and continue-as-new.
+    pub(crate) demoted: BTreeMap<String, Demotion>,
+    /// The cumulative violation count (issue #3005). A unit boundary keeps
+    /// it. A durable op starts it from the state. It saturates.
+    pub(crate) violations: u32,
 }
 
 /// The sender side of durable peer messages (issue #2269).
@@ -896,6 +905,8 @@ fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun
         mode,
         rev,
         unit,
+        demoted: BTreeMap::new(),
+        violations: 0,
     }
 }
 
@@ -2062,6 +2073,11 @@ async fn run_round(
 ///
 /// Also returns the bound of each call, which the pivot rule reads (issue
 /// #3002). An `Off` run gets no bound.
+///
+/// A call of a demoted tool reads at [`demoted_class`], as a call that the
+/// workflow gates itself (issue #3005). The activity did not know the
+/// demotion, so under `Enforce` the workflow adds its table term. Its
+/// recorded waiver index lowers nothing.
 fn gate_turn(
     run: Run<'_>,
     tree: &mut Tree,
@@ -2073,7 +2089,18 @@ fn gate_turn(
     }
     let own: Vec<Option<CallClass>> = calls
         .iter()
-        .map(|call| workflow_class(run, tree.mode.mode, call))
+        .enumerate()
+        .map(|(at, call)| {
+            if tree.demoted.contains_key(&native_key(&call.name)) {
+                let recorded = turn
+                    .classes
+                    .get(at)
+                    .filter(|_| turn.classes.len() == calls.len());
+                Some(demoted_class(recorded))
+            } else {
+                workflow_class(run, tree.mode.mode, call)
+            }
+        })
         .collect();
     let attended = run.task.attended;
     let decisions = read_turn(tree.mode, turn, &own, attended, &mut tree.rev);
@@ -2399,7 +2426,7 @@ async fn decide(
     match park(tree, slot, decision) {
         ToolDecision::Allow => {
             slot.exercise(tree);
-            let step = UnitStep::start(tree, slot, false);
+            let step = UnitStep::start(tree, slot, &call.name, false);
             let (outcome, path) = run_tool(ctx, run, progress, tree, slot, call).await?;
             UnitStep::finish(step, tree, path.reached(&outcome));
             Ok(outcome)
@@ -2509,7 +2536,7 @@ async fn approved_call(
 ) -> Result<ToolOutcome, String> {
     slot.exercise(tree);
     slot.release(tree);
-    let step = UnitStep::start(tree, slot, true);
+    let step = UnitStep::start(tree, slot, &call.name, true);
     let (outcome, path) = run_tool(ctx, run, progress, tree, slot, call).await?;
     UnitStep::finish(step, tree, path.reached(&outcome));
     Ok(outcome)
@@ -2519,12 +2546,13 @@ async fn approved_call(
 ///
 /// The gate reads the bound role of the call, but the phase moves on its
 /// outcome role (hub section 1.5).
-#[derive(Clone, Copy)]
 struct UnitStep<'a> {
     /// The class that the gate read.
     bound: Option<&'a CallClass>,
     /// The call ran past a pivot-rule Ask with no approval.
     unapproved: bool,
+    /// The tool key of the call. A violation demotes it (issue #3005).
+    key: String,
 }
 
 impl<'a> UnitStep<'a> {
@@ -2535,7 +2563,7 @@ impl<'a> UnitStep<'a> {
     /// that asks. A call that a person approved had an Ask before, so it
     /// adds no load here. Under `Enforce` [`park`] counted that Ask. Under
     /// `Shadow` the run treats the Ask as approved.
-    fn start(tree: &mut Tree, slot: Slot<'a>, approved: bool) -> Option<Self> {
+    fn start(tree: &mut Tree, slot: Slot<'a>, tool: &str, approved: bool) -> Option<Self> {
         let bound = slot.bound?;
         let gate = tree.unit.gate(bound.class.as_ref());
         let recorded = if approved { Gate::Ask } else { Gate::Allow };
@@ -2546,15 +2574,25 @@ impl<'a> UnitStep<'a> {
         Some(Self {
             bound: bound.class.as_ref(),
             unapproved,
+            key: native_key(tool),
         })
     }
 
     /// Fold the outcome of the call into the current unit. An inline
     /// delegation runs its child calls in between, on the same unit.
+    ///
+    /// A violation raises the phase and adds to the counts of the unit and
+    /// the tree. It also demotes the tool, so later turns gate it at the
+    /// top cell (issue #3005). Calls later in the same turn keep the bound
+    /// that the gate read at the start of the round.
     fn finish(step: Option<Self>, tree: &mut Tree, reached: Reached<'_>) {
         if let Some(step) = step {
             let (role, violation) = fold_v1(step.bound, &reached, step.unapproved);
             tree.unit.settle(role, violation, &mut tree.rev);
+            if violation {
+                tree.violations = kernel::strike(tree.violations, true);
+                demote(&mut tree.demoted, step.key);
+            }
         }
     }
 }
@@ -5149,6 +5187,8 @@ mod tests {
             mode: RevRun::OFF,
             rev: RevCounters::default(),
             unit: UnitState::first(RevRun::OFF, &mut RevCounters::default()),
+            demoted: BTreeMap::new(),
+            violations: 0,
         };
         let ask = ToolDecision::RequireApproval {
             reason: "ask".into(),
@@ -5248,27 +5288,27 @@ mod tests {
         let mut outcome = ToolOutcome::ok("sent");
         outcome.class = Some(email);
 
-        let step = UnitStep::start(&mut tree, slot, false);
+        let step = UnitStep::start(&mut tree, slot, "email", false);
         UnitStep::finish(step, &mut tree, Path::Asked.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Open));
 
-        let step = UnitStep::start(&mut tree, slot, false);
+        let step = UnitStep::start(&mut tree, slot, "email", false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
         assert_eq!(tree.rev.pivot_asks, 0);
 
-        let step = UnitStep::start(&mut tree, slot, false);
+        let step = UnitStep::start(&mut tree, slot, "email", false);
         UnitStep::finish(step, &mut tree, Path::Interrupted.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (2, Phase::Committed));
         assert_eq!((tree.rev.pivot_asks, tree.rev.units), (1, 2));
 
         // A person approved the call, so its recorded Ask was app load.
-        let step = UnitStep::start(&mut tree, slot, true);
+        let step = UnitStep::start(&mut tree, slot, "email", true);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.rev.pivot_asks, tree.rev.units), (1, 3));
 
         let before = tree.unit;
-        let step = UnitStep::start(&mut tree, Slot::round(0, 0), false);
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false);
         assert!(step.is_none());
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!(tree.unit, before);
@@ -5310,7 +5350,7 @@ mod tests {
             park(&mut tree, slot, ToolDecision::Allow),
             ToolDecision::Allow
         );
-        let step = UnitStep::start(&mut tree, slot, false);
+        let step = UnitStep::start(&mut tree, slot, "email", false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
 
@@ -5321,7 +5361,7 @@ mod tests {
         assert!(reason.starts_with("point of no return: approving ends unit 1"));
         assert_eq!(tree.rev.pivot_asks, 1);
         // `Approve` and `Edit` both run the call through `approved_call`.
-        let step = UnitStep::start(&mut tree, slot, true);
+        let step = UnitStep::start(&mut tree, slot, "email", true);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (2, Phase::Committed));
         assert_eq!(
@@ -5380,10 +5420,137 @@ mod tests {
         assert_eq!(park(&mut tree, slot, app.clone()), app);
         let mut outcome = ToolOutcome::ok("noted");
         outcome.class = Some(local);
-        let step = UnitStep::start(&mut tree, slot, true);
+        let step = UnitStep::start(&mut tree, slot, "email", true);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
         assert_eq!((tree.rev.units, tree.rev.pivot_asks), (1, 0));
+    }
+
+    /// Issue #3005. A live class above its bound breaks it. The violation
+    /// demotes the tool, adds to the cumulative count and raises the
+    /// phase. A Local call keeps its role, so the first violation commits
+    /// the unit and the second breaches it. A slot with no bound is a run
+    /// that is `Off`, and nothing moves.
+    #[test]
+    fn a_violation_demotes_the_tool_and_raises_the_phase() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Demotion, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let read = CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        let bound = Bound {
+            class: Some(read),
+            table: Gate::Allow,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        tree.unit = UnitState::first(SHADOW, &mut tree.rev);
+        let mut outcome = ToolOutcome::ok("noted");
+        outcome.class = Some(CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        ));
+        let entry = |violations: u32| {
+            BTreeMap::from([("native:notes".to_owned(), Demotion { violations })])
+        };
+
+        let step = UnitStep::start(&mut tree, slot, "notes", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
+        assert_eq!(tree.demoted, entry(1));
+        assert_eq!((tree.violations, tree.rev.violations), (1, 1));
+
+        let step = UnitStep::start(&mut tree, slot, "notes", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Breached));
+        assert_eq!(tree.demoted, entry(2));
+        assert_eq!((tree.violations, tree.rev.violations), (2, 2));
+
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "notes", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!(tree.demoted, entry(2));
+        assert_eq!(tree.violations, 2);
+    }
+
+    /// Issue #3005. The gate reads a demoted tool at the top cell. Its
+    /// waiver matches nothing, so its call counts a would-be Ask at
+    /// `(External, Irreversible)`. Under `Enforce` the workflow adds that
+    /// Ask itself, because the activity did not know the demotion.
+    #[test]
+    fn a_demoted_tool_gates_at_the_top_cell_and_loses_its_waiver() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, CallClass, Demotion, Reversibility, demoted_class};
+        use crate::tool::ToolEffect;
+        fn run(task: &AgentTask) -> Run<'_> {
+            Run {
+                task,
+                agent: None,
+                live: false,
+            }
+        }
+        let calls = vec![ToolCall {
+            id: "c0".into(),
+            name: "send".into(),
+            arguments: json!({}),
+        }];
+        let write = CallClass::new(
+            ToolEffect::Write,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let turn = ModelTurn {
+            decisions: vec![ToolDecision::Allow],
+            classes: vec![write.clone()],
+            waived: vec![0],
+            ..ModelTurn::reply(Vec::new(), StopReason::ToolUse, TokenUsage::default())
+        };
+        let task = AgentTask::new("x");
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        let (_, bounds) = gate_turn(run(&task), &mut tree, &turn, &calls);
+        assert_eq!(bounds[0].class.as_ref(), Some(&write));
+        assert_eq!(bounds[0].table, Gate::Allow, "the waiver lowers the cell");
+        assert!(tree.rev.would_ask.is_empty(), "nothing asks");
+
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        tree.demoted
+            .insert("native:send".to_owned(), Demotion::default());
+        let (decisions, bounds) = gate_turn(run(&task), &mut tree, &turn, &calls);
+        assert_eq!(decisions, None);
+        assert_eq!(bounds[0].class, Some(demoted_class(Some(&write))));
+        assert_eq!(
+            bounds[0].table,
+            Gate::Ask,
+            "a demoted key matches no waiver"
+        );
+        assert_eq!(
+            serde_json::to_value(tree.rev.would_ask).unwrap(),
+            json!({"external_irreversible": 1})
+        );
+
+        let mut tree = bare_tree();
+        tree.mode = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+        };
+        tree.demoted
+            .insert("native:send".to_owned(), Demotion::default());
+        let (decisions, _) = gate_turn(run(&task), &mut tree, &turn, &calls);
+        let decisions = decisions.expect("Enforce returns the decisions");
+        assert!(
+            matches!(&decisions[0], ToolDecision::RequireApproval { reason }
+                if reason.contains("external call of class irreversible")),
+            "{decisions:?}"
+        );
     }
 
     /// Issue #2998. The report holds the counters of the tree and of the
@@ -5521,6 +5688,8 @@ mod tests {
             mode: RevRun::OFF,
             rev: RevCounters::default(),
             unit: UnitState::first(RevRun::OFF, &mut RevCounters::default()),
+            demoted: BTreeMap::new(),
+            violations: 0,
         }
     }
 

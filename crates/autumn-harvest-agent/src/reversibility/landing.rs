@@ -10,7 +10,7 @@
 //! Issue #3022 replaces [`landed_v1`] with a read of the recorded kind
 //! behind the `agent_reversibility_unknown` patch.
 
-use super::kernel::{self, Landed};
+use super::kernel::{self, Cell, Landed};
 use super::{CallClass, Reversibility, Role};
 use crate::types::ToolOutcome;
 
@@ -94,6 +94,9 @@ pub const fn landed_v1(reached: &Reached<'_>) -> Landed {
 ///   [`kernel::outcome_role`]. The proof of V5 depends on it.
 /// - A call that did not land changes no phase. It breaks its bound only
 ///   when `unapproved` holds.
+/// - A live class above the bound breaks it, as the activity re-check
+///   reads it with [`kernel::exceeds`]. Under `Shadow` the call ran
+///   anyway (issue #3005).
 pub fn fold_v1(
     bound: Option<&CallClass>,
     reached: &Reached<'_>,
@@ -121,8 +124,38 @@ pub fn fold_v1(
     let class = latest.map_or(Reversibility::Unknown, |class| {
         kernel::clamp(class.class, verified)
     });
-    let violation = kernel::violated(bound_role, actual, bound_class, class, verified, unapproved);
+    let violation = kernel::violated(bound_role, actual, bound_class, class, verified, unapproved)
+        || excess(bound, reached);
     (role, violation)
+}
+
+/// Whether the live class of a call that ran exceeds its bound (issue
+/// #3005).
+///
+/// It is the re-check of the tool-call activity, read again from the
+/// recorded outcome. So a scope above the bound scope breaks the bound,
+/// also when the role stays. A live call without the R eligibility of its
+/// bound breaks it too. A call with no bound or no live class has nothing
+/// to compare. A workflow-run tool takes its bound as its live class.
+const fn excess(bound: Option<&CallClass>, reached: &Reached<'_>) -> bool {
+    let Reached::Ran(outcome) = reached else {
+        return false;
+    };
+    let (Some(bound), Some(live)) = (bound, outcome.class.as_ref()) else {
+        return false;
+    };
+    kernel::exceeds(
+        Cell {
+            scope: live.scope,
+            class: live.class,
+        },
+        live.retriable,
+        Cell {
+            scope: bound.scope,
+            class: bound.class,
+        },
+        bound.retriable,
+    )
 }
 
 #[cfg(test)]
@@ -271,6 +304,64 @@ mod tests {
         assert_eq!(
             fold_v1(Some(&pivot()), &Reached::Ran(&unapproved), true),
             (Some(Role::P), true)
+        );
+    }
+
+    /// A live class above its bound breaks it on each axis, also when the
+    /// role stays (issue #3005). The re-check of the activity reads the
+    /// same excess. An error and an `Enforce` refusal record the live class
+    /// too, so each counts.
+    #[test]
+    fn a_live_class_above_its_bound_breaks_it_on_each_axis() {
+        let write = CallClass::new(
+            ToolEffect::Write,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let external = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        for is_error in [false, true] {
+            let outcome = ran(Some(external.clone()), is_error);
+            assert_eq!(
+                fold_v1(Some(&write), &Reached::Ran(&outcome), false),
+                (Some(Role::P), true),
+                "a scope excess, error {is_error}"
+            );
+        }
+        let at_bound = ran(Some(write.clone()), false);
+        assert_eq!(
+            fold_v1(Some(&write), &Reached::Ran(&at_bound), false),
+            (Some(Role::P), false)
+        );
+        let below = ran(Some(write), false);
+        assert_eq!(
+            fold_v1(Some(&external), &Reached::Ran(&below), false),
+            (Some(Role::P), false),
+            "a live class below its bound breaks nothing"
+        );
+        let read = CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        let wider = ran(Some(local()), false);
+        let folded = fold_v1(Some(&read), &Reached::Ran(&wider), false);
+        assert_eq!(
+            folded,
+            (Some(Role::Local), true),
+            "a Local call stays Local"
+        );
+        assert_eq!(settle(Phase::Open, folded.0, folded.1), Phase::Committed);
+        let mut lost = retriable();
+        lost.retriable = false;
+        let lost = ran(Some(lost), false);
+        assert_eq!(
+            fold_v1(Some(&retriable()), &Reached::Ran(&lost), false),
+            (Some(Role::P), true),
+            "a call that lost its R eligibility is P"
         );
     }
 

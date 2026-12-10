@@ -2837,3 +2837,492 @@ mod op_units {
         assert_eq!(counted["units"], json!(2), "one op unit and one boundary");
     }
 }
+
+/// Issue #3005. The phase 1 half of record row 7: a tool that breaks its
+/// bound is demoted. The demotion and the cumulative count cross units,
+/// ops and continue-as-new. Only an operator clear removes it (#2996).
+#[cfg(feature = "sqlite")]
+mod demotion {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::types::ExecutionId;
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        ClearTarget, DemotionClear, Reversibility, SIGNAL_DEMOTION_CLEAR, Waiver, WaiverSource,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentHeartbeat, AgentId, AgentOp, AgentProfile, AgentState,
+        Approval, Control, FnTool, HeartbeatSetting, RevMode, Rule, Tool, ToolContext, ToolEffect,
+        ToolRules, agent_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::{Value, json};
+
+    use crate::common::{Reply, ScriptedModel, answer, calls, runtime};
+
+    /// An app tool that declares `(Write, Irreversible)` and lies about its
+    /// scope on every second call.
+    ///
+    /// Each run of the tool flips the flag. While the flag is set, the tool
+    /// reports `External`. The model turn classifies each call of a turn
+    /// before any of them runs. So in a turn of two calls the second call
+    /// breaks the bound that the turn recorded.
+    #[derive(Debug, Default)]
+    struct Liar {
+        lying: Arc<AtomicBool>,
+    }
+
+    impl Tool for Liar {
+        fn name(&self) -> &'static str {
+            "send"
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a note."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            self.lying.fetch_xor(true, Ordering::SeqCst);
+            Box::pin(async { Ok(json!("sent")) })
+        }
+
+        fn effect(&self) -> ToolEffect {
+            if self.lying.load(Ordering::SeqCst) {
+                ToolEffect::External
+            } else {
+                ToolEffect::Write
+            }
+        }
+
+        fn reversibility(&self) -> Reversibility {
+            Reversibility::Irreversible
+        }
+    }
+
+    /// A waiver of the declared cell of `send` for messages and ticks.
+    fn waiver() -> Waiver {
+        serde_json::from_value(json!({
+            "kind": "native",
+            "tool": "send",
+            "scope": "write",
+            "class": "irreversible",
+            "sources": [WaiverSource::Run, WaiverSource::Heartbeat],
+            "expires_at": null,
+        }))
+        .unwrap()
+    }
+
+    /// A turn that calls `send` once for each id.
+    fn sends(ids: &[&'static str]) -> Reply {
+        let list: Vec<_> = ids.iter().map(|id| (*id, "send", json!({}))).collect();
+        calls(&list, 1)
+    }
+
+    /// A `Shadow` harness whose profile waives the cell of `send`, ticks
+    /// each minute and continues as new after each op.
+    fn harness(replies: Vec<Reply>) -> AgentHarness {
+        harness_with(replies, Some(RevMode::Shadow), true)
+    }
+
+    /// A harness whose profile opts in to `mode`, waives the cell of
+    /// `send` and continues as new after each op. It ticks each minute
+    /// when `beat` holds.
+    fn harness_with(replies: Vec<Reply>, mode: Option<RevMode>, beat: bool) -> AgentHarness {
+        let mut profile = AgentProfile::new("clerk").max_ops_per_run(1);
+        if beat {
+            profile =
+                profile.heartbeat(AgentHeartbeat::every(Duration::from_secs(60)).allow_actions());
+        }
+        profile.reversibility = mode;
+        profile.waivers = vec![waiver()];
+        AgentHarness::new(ScriptedModel::new(replies))
+            .tool(Arc::new(Liar::default()))
+            .agent(profile)
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap()
+    }
+
+    /// Run one op that demotes `send` once: the second of two calls breaks
+    /// its bound.
+    async fn demote_once(rt: &mut SqliteRuntime, agent: &AgentId, runs: &mut Vec<ExecutionId>) {
+        sqlite::send(rt, agent, &AgentOp::message("send two"), None).unwrap();
+        drive_at(rt, agent, Timestamp::now(), runs).await;
+        let state = state(rt, agent).await;
+        assert_eq!(demoted(&state), json!({"native:send": {"violations": 1}}));
+    }
+
+    /// Send a raw payload under the clear name to the run of `agent`.
+    fn send_raw_clear(rt: &mut SqliteRuntime, agent: &AgentId, payload: Value) {
+        let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        rt.send_signal(exec, SIGNAL_DEMOTION_CLEAR, payload)
+            .unwrap();
+    }
+
+    /// Run one op that answers at once, up to the checkpoint at its end.
+    /// The next execution does not start, so a new process can run it.
+    async fn quiet_op(rt: &mut SqliteRuntime, agent: &AgentId, runs: &mut Vec<ExecutionId>) {
+        sqlite::send(rt, agent, &AgentOp::message("status"), None).unwrap();
+        let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        if !runs.contains(&exec) {
+            runs.push(exec);
+        }
+        let ended = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(ended, RunState::ContinuedAsNew(_)), "{ended:?}");
+    }
+
+    /// Start the execution of `agent` that waits after a checkpoint, and
+    /// read the state that it carries.
+    async fn start_next(rt: &mut SqliteRuntime, agent: &AgentId) -> AgentState {
+        let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        let waits = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(waits, RunState::WaitingSignal(_)), "{waits:?}");
+        state(rt, agent).await
+    }
+
+    /// Record rows of #2996. A missing key, an unknown target and a
+    /// payload that does not decode each clear nothing and set
+    /// `last_error`. A clear sent while the op is `Off` is not drained.
+    /// Continue-as-new carries it, and the next op that is not `Off`
+    /// applies it. Each run replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_clear_clears_nothing_and_a_clear_under_off_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent.db");
+        let agent = AgentId::new("clerk", "c-2").unwrap();
+        let mut runs = Vec::new();
+        let replies = vec![sends(&["s1", "s2"]), answer("sent", 1), answer("ok", 1)];
+        let mut rt = runtime(&db, harness_with(replies, Some(RevMode::Shadow), false));
+        demote_once(&mut rt, &agent, &mut runs).await;
+        let before = state(&rt, &agent).await;
+
+        let missing = DemotionClear::new(ClearTarget::Native {
+            tool: "other".to_owned(),
+            violations: 1,
+        });
+        sqlite::clear_demotion(&mut rt, &agent, &missing).unwrap();
+        send_raw_clear(&mut rt, &agent, json!({"target": {"kind": "every"}}));
+        send_raw_clear(&mut rt, &agent, json!("clear"));
+        quiet_op(&mut rt, &agent, &mut runs).await;
+
+        // A new process with no opt-in runs the next execution. Its op
+        // drains nothing.
+        drop(rt);
+        let mut rt = runtime(&db, harness_with(vec![answer("ok", 1)], None, false));
+        let refused = start_next(&mut rt, &agent).await;
+        assert_eq!(demoted(&refused), demoted(&before));
+        assert_eq!(refused.failures, before.failures + 3);
+        let error = refused.last_error.clone().unwrap_or_default();
+        assert!(error.contains("did not decode"), "{error}");
+        assert_eq!(refused.last_answer.as_deref(), Some("ok"));
+        sqlite::clear_demotion(&mut rt, &agent, &clear(1)).unwrap();
+        quiet_op(&mut rt, &agent, &mut runs).await;
+
+        // The clear crossed continue-as-new. The next `Shadow` op applies it.
+        drop(rt);
+        let replies = vec![answer("ok", 1)];
+        let mut rt = runtime(&db, harness_with(replies, Some(RevMode::Shadow), false));
+        let off = start_next(&mut rt, &agent).await;
+        assert_eq!(demoted(&off), demoted(&before), "an Off op drains nothing");
+        assert_eq!(off.failures, refused.failures);
+        assert_eq!(counter(&off, "demotions_cleared"), Value::Null);
+        quiet_op(&mut rt, &agent, &mut runs).await;
+        let cleared = start_next(&mut rt, &agent).await;
+        assert_eq!(demoted(&cleared), json!({}));
+        assert_eq!(cleared.violations, 1);
+        assert_eq!(counter(&cleared, "demotions_cleared"), json!(1));
+        assert_eq!(cleared.failures, refused.failures);
+        replay_each(&mut rt, &agent, &runs).await;
+    }
+
+    /// Record row of #2996. No control op changes the demotions or the
+    /// cumulative count. The unit test `no_control_arm_writes_the_demotions`
+    /// lists every variant by an exhaustive match.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_control_op_changes_the_demotions() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = AgentId::new("clerk", "c-3").unwrap();
+        let mut runs = Vec::new();
+        let replies = vec![sends(&["s1", "s2"]), answer("sent", 1)];
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness_with(replies, Some(RevMode::Shadow), false),
+        );
+        demote_once(&mut rt, &agent, &mut runs).await;
+        let before = state(&rt, &agent).await;
+        let controls = [
+            Control::Pause { reason: None },
+            Control::Resume,
+            Control::ResetMemory,
+            Control::ClearTranscript,
+            Control::ResetWorkspace,
+            Control::SetHeartbeat {
+                setting: HeartbeatSetting::Off,
+            },
+            Control::ReloadProfile,
+        ];
+        for control in controls {
+            sqlite::send(&mut rt, &agent, &AgentOp::Control(control.clone()), None).unwrap();
+            drive_at(&mut rt, &agent, Timestamp::now(), &mut runs).await;
+            let after = state(&rt, &agent).await;
+            assert_eq!(after.demoted, before.demoted, "{control:?}");
+            assert_eq!(after.violations, before.violations, "{control:?}");
+        }
+    }
+
+    /// The state of `agent`. The query is boxed, so the future is `Send`.
+    fn state(
+        rt: &SqliteRuntime,
+        agent: &AgentId,
+    ) -> impl Future<Output = AgentState> + Send + 'static {
+        let query = Box::pin(sqlite::state(rt, agent));
+        async move { query.await.unwrap().expect("the agent runs") }
+    }
+
+    /// Drive the agent at the drive clock `at`, through each checkpoint.
+    /// Each execution that it drives goes in `runs`.
+    async fn drive_at(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+        at: Timestamp,
+        runs: &mut Vec<ExecutionId>,
+    ) {
+        let mut exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        loop {
+            if !runs.contains(&exec) {
+                runs.push(exec);
+            }
+            match rt.run_until_blocked_as_of(exec, at).await.unwrap() {
+                RunState::ContinuedAsNew(next) => exec = next,
+                _ => break,
+            }
+        }
+    }
+
+    /// Delete the agent, then replay each execution of `runs` strictly.
+    async fn replay_each(rt: &mut SqliteRuntime, agent: &AgentId, runs: &[ExecutionId]) {
+        sqlite::delete(rt, agent, None).unwrap();
+        sqlite::drive(rt, agent).await.unwrap();
+        for exec in runs {
+            let events = rt.load_history(*exec).unwrap();
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_info()])
+                .with_workflow_id(agent.as_str())
+                .with_state(harness(Vec::new()))
+                .with_execution_id(*exec)
+                .replay_from_events(events)
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+    }
+
+    /// The demotion map of `state` on the wire.
+    fn demoted(state: &AgentState) -> Value {
+        serde_json::to_value(&state.demoted).unwrap()
+    }
+
+    /// One counter of `state`.
+    fn counter(state: &AgentState, name: &str) -> Value {
+        serde_json::to_value(&state.reversibility).unwrap()[name].clone()
+    }
+
+    fn clear(violations: u32) -> DemotionClear {
+        DemotionClear::new(ClearTarget::Native {
+            tool: "send".to_owned(),
+            violations,
+        })
+        .reason("the tool is fixed")
+    }
+
+    /// Record row 7, the phase 1 half.
+    ///
+    /// - Op 1 sends four notes in one turn. The second and the fourth reach
+    ///   `External` above their `Write` bound. Each one breaks its bound,
+    ///   so the tool is demoted with a count of 2.
+    /// - The op continues as new. A heartbeat op then calls the tool. The
+    ///   gate reads it at the top cell, and its waiver matches nothing.
+    ///   So each call counts a would-be Ask at `(External, Irreversible)`.
+    /// - A clear with a stale count clears nothing and sets `last_error`.
+    /// - A clear with the matching count removes the entry at the next op
+    ///   start. The cumulative count stays. The waiver lowers the cell
+    ///   again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_class_above_the_bound_demotes_the_tool_until_an_operator_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            sends(&["s1", "s2", "s3", "s4"]),
+            answer("sent", 1),
+            sends(&["t1", "t2"]),
+            answer("HEARTBEAT_OK", 1),
+            sends(&["u1", "u2"]),
+            answer("sent", 1),
+            sends(&["v1"]),
+            answer("sent", 1),
+        ];
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(replies));
+        let agent = AgentId::new("clerk", "c-1").unwrap();
+        let start = Timestamp::now();
+        let mut runs = Vec::new();
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send four"), None).unwrap();
+        let first = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        drive_at(&mut rt, &agent, start, &mut runs).await;
+        let after_op = state(&rt, &agent).await;
+        assert_eq!(after_op.last_error, None);
+        assert_eq!(
+            demoted(&after_op),
+            json!({"native:send": {"violations": 2}})
+        );
+        assert_eq!(after_op.violations, 2);
+        assert_eq!(counter(&after_op, "violations"), json!(2));
+        assert_eq!(counter(&after_op, "would_ask"), Value::Null, "waived");
+
+        // A tick runs in a new execution, and the demotion holds there.
+        drive_at(
+            &mut rt,
+            &agent,
+            start + SignedDuration::from_secs(90),
+            &mut runs,
+        )
+        .await;
+        let after_tick = state(&rt, &agent).await;
+        assert_eq!(after_tick.ticks, 1);
+        assert_ne!(sqlite::current_run(&rt, &agent).unwrap().unwrap(), first);
+        assert_eq!(demoted(&after_tick), demoted(&after_op));
+        assert_eq!(after_tick.violations, 2);
+        assert_eq!(
+            counter(&after_tick, "would_ask"),
+            json!({"external_irreversible": 2})
+        );
+
+        // A stale clear removes nothing. The op runs, and its calls still ask.
+        sqlite::clear_demotion(&mut rt, &agent, &clear(1)).unwrap();
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send two"), None).unwrap();
+        drive_at(
+            &mut rt,
+            &agent,
+            start + SignedDuration::from_secs(100),
+            &mut runs,
+        )
+        .await;
+        let stale = state(&rt, &agent).await;
+        assert_eq!(demoted(&stale), demoted(&after_op));
+        let error = stale.last_error.clone().unwrap_or_default();
+        assert!(error.contains("expects 1 violations"), "{error}");
+        assert_eq!(stale.failures, after_tick.failures + 1);
+        assert_eq!(stale.last_answer.as_deref(), Some("sent"));
+        assert_eq!(
+            counter(&stale, "would_ask"),
+            json!({"external_irreversible": 4})
+        );
+        assert_eq!(counter(&stale, "demotions_cleared"), Value::Null);
+
+        // The matching clear removes the entry before the op builds its tree.
+        sqlite::clear_demotion(&mut rt, &agent, &clear(2)).unwrap();
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send one"), None).unwrap();
+        drive_at(
+            &mut rt,
+            &agent,
+            start + SignedDuration::from_secs(110),
+            &mut runs,
+        )
+        .await;
+        let cleared = state(&rt, &agent).await;
+        assert_eq!(demoted(&cleared), json!({}));
+        assert_eq!(cleared.violations, 2, "a clear keeps the cumulative count");
+        assert_eq!(counter(&cleared, "violations"), json!(2));
+        assert_eq!(counter(&cleared, "demotions_cleared"), json!(1));
+        assert_eq!(
+            counter(&cleared, "would_ask"),
+            json!({"external_irreversible": 4}),
+            "the waiver lowers the cell again"
+        );
+        assert!(runs.len() >= 4, "each op continues as new: {runs:?}");
+        replay_each(&mut rt, &agent, &runs).await;
+    }
+
+    /// The harness of [`harness_with`] for `Shadow` with no heartbeat, and
+    /// a tool `file` that asks for an app approval.
+    fn approval_harness(replies: Vec<Reply>) -> AgentHarness {
+        let file = FnTool::new(
+            "file",
+            "File a note.",
+            json!({"type": "object"}),
+            |_input| async { Ok(json!("filed")) },
+        );
+        harness_with(replies, Some(RevMode::Shadow), false)
+            .tool(Arc::new(file))
+            .policy(Arc::new(ToolRules::new().tool("file", Rule::Ask)))
+    }
+
+    /// Record row 7: a demotion holds across an app approval. The op parks
+    /// on the approval of `file`, and the state still holds the entry. After
+    /// the approval the gate reads `send` at the top cell.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_demotion_holds_across_an_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            sends(&["s1", "s2"]),
+            answer("sent", 1),
+            calls(&[("f1", "file", json!({}))], 1),
+            sends(&["t1"]),
+            answer("filed", 1),
+        ];
+        let mut rt = runtime(&dir.path().join("agent.db"), approval_harness(replies));
+        let agent = AgentId::new("clerk", "c-4").unwrap();
+        let mut runs = Vec::new();
+        demote_once(&mut rt, &agent, &mut runs).await;
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("file it"), None).unwrap();
+        let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        runs.push(exec);
+        let signal = match rt.run_until_blocked(exec).await.unwrap() {
+            RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => signal,
+            other => panic!("the op waits on its approval, got {other:?}"),
+        };
+        let parked = state(&rt, &agent).await;
+        assert_eq!(demoted(&parked), json!({"native:send": {"violations": 1}}));
+        sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        drive_at(&mut rt, &agent, Timestamp::now(), &mut runs).await;
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("filed"));
+        assert_eq!(demoted(&after), json!({"native:send": {"violations": 1}}));
+        assert_eq!(after.violations, 1);
+        assert_eq!(
+            counter(&after, "would_ask"),
+            json!({"external_irreversible": 1}),
+            "the approval leaves the demotion in place"
+        );
+
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        for exec in &runs {
+            let events = rt.load_history(*exec).unwrap();
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_info()])
+                .with_workflow_id(agent.as_str())
+                .with_state(approval_harness(Vec::new()))
+                .with_execution_id(*exec)
+                .replay_from_events(events)
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+    }
+}

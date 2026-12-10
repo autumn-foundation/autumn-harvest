@@ -70,6 +70,10 @@
 //!   unit that booked it (issue #3004). A booking writes a [`UnitSeed`]
 //!   with the phase that [`kernel::frozen`] gives. A missing seed starts
 //!   the follow-up `Committed` by [`kernel::resumed`].
+//! - A live class above the bound of its step is a violation (issue
+//!   #3005). It raises the phase and demotes the tool. The gate reads a
+//!   demoted tool at the top cell until a [`DemotionClear`] of the
+//!   operator removes its entry.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -81,6 +85,7 @@ mod call;
 mod carrier_tests;
 mod class;
 mod counters;
+mod demotion;
 pub mod kernel;
 pub(crate) mod landing;
 mod lint;
@@ -100,6 +105,11 @@ pub use call::{EXCEEDS_BOUND, UNREADABLE_BOUND};
 pub(crate) use call::{recheck, rev_call};
 pub use class::{Basis, CallClass, Residue, Reversibility};
 pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
+pub use demotion::{
+    ClearRefused, ClearTarget, DemotionClear, SIGNAL_DEMOTION_CLEAR, apply_clear,
+    apply_clear_payload,
+};
+pub(crate) use demotion::{demote, demoted_class};
 pub(crate) use lint::log_lint;
 pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};

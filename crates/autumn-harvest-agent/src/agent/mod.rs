@@ -69,7 +69,8 @@ use crate::mesh::{Mandate, Refusal};
 use crate::message::{ChatMessage, ChatRole, RunId, SessionId};
 use crate::reversibility::pivot::UnitState;
 use crate::reversibility::{
-    Demotion, RevCounters, RevMode, RevRun, UnitSeed, Waiver, read_mode, segment_waivers,
+    Demotion, RevCounters, RevMode, RevRun, SIGNAL_DEMOTION_CLEAR, UnitSeed, Waiver,
+    apply_clear_payload, read_mode, segment_waivers,
 };
 use crate::sampling::{OpSample, SampleFailure, sample_task};
 use crate::skill::SkillText;
@@ -1348,13 +1349,22 @@ pub struct AgentState {
     pub followup_unit: Option<UnitSeed>,
     /// The demotion of each tool that lied about its class, by the tool
     /// key of a waiver (issue #2989). It crosses units, ops and
-    /// continue-as-new.
+    /// continue-as-new. A violation adds an entry, and only an operator
+    /// clear removes one (issue #3005). An op that is `Off` neither reads
+    /// nor writes it.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub demoted: BTreeMap<String, Demotion>,
     /// The cumulative count of violations of the agent (issue #2989). It
     /// saturates. It crosses units, ops and continue-as-new.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub violations: u32,
+    /// The operator clears of a demotion that wait for an op whose mode is
+    /// not `Off` (issue #3005). Each op drains the clear signal into this
+    /// list. A run does not pass a signal that it read to the next run at
+    /// continue-as-new, so the list carries it. Each entry is the payload
+    /// as it arrived.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_clears: Vec<serde_json::Value>,
     /// The cumulative reversibility counters of this life of the agent
     /// (issue #2989). `None` until the first op whose effective mode is not
     /// `Off`. It never holds the mode. The box keeps the state small.
@@ -1654,6 +1664,12 @@ impl AgentRun<'_> {
     async fn handle(&self, mut state: AgentState, op: AgentOp) -> Result<AgentState, String> {
         if state.incarnation.is_empty() {
             state.incarnation = self.ctx.new_uuid().to_string();
+        }
+        // An operator clear waits in the state for the next op that is not
+        // `Off`, so the checkpoint after this op keeps it (issue #3005).
+        match self.ctx.drain_signals_raw(SIGNAL_DEMOTION_CLEAR) {
+            Ok(clears) => state.pending_clears.extend(clears),
+            Err(err) => fail(&mut state, &err.to_string()),
         }
         // One recorded clock read per op. Replay reads the same time.
         let now = self.ctx.system_now().as_millisecond();
@@ -2586,6 +2602,9 @@ impl AgentRun<'_> {
         // before its tree folds (issue #2998).
         if rev.is_on() {
             state.reversibility.get_or_insert_default();
+            // The operator clears apply before the tree reads the map
+            // (issue #2996). A clear sent under `Off` waits.
+            apply_clears(state);
         }
         let mut task = op.segment_task(id, input, mode);
         task.reversibility = rev.task_value();
@@ -3046,6 +3065,14 @@ fn segment_tree(
         mode,
         rev,
         unit,
+        // The demotions and the cumulative count cross ops and
+        // continue-as-new (issue #3005). An op that is `Off` reads neither.
+        demoted: if mode.is_on() {
+            state.demoted.clone()
+        } else {
+            BTreeMap::new()
+        },
+        violations: if mode.is_on() { state.violations } else { 0 },
     }
 }
 
@@ -3061,6 +3088,12 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> 
     // The counters of the op cross ops and continue-as-new (issue #2998).
     if let Some(total) = progress.rev_total(&tree) {
         state.reversibility.get_or_insert_default().merge(&total);
+    }
+    // So do the demotions and the cumulative count (issue #3005). An op
+    // only adds to them, so an op that is `Off` keeps them as they were.
+    if tree.mode.is_on() {
+        state.demoted = tree.demoted;
+        state.violations = tree.violations;
     }
     state.steer = progress.steer.take().unwrap_or_default();
     state.sent = progress.sent.take();
@@ -3204,6 +3237,25 @@ fn pass_problem(report: &ConsolidationReport) -> Option<String> {
             report.refusals.first().map_or("", String::as_str)
         )),
         stop => Some(format!("the consolidation pass ended as {stop:?}")),
+    }
+}
+
+/// Apply each operator clear of a demotion that waits (issue #2996).
+///
+/// An op whose mode is not `Off` calls it before it builds its tree, so
+/// the gate of the op sees the cleared map. Each clear removes one exact
+/// entry with a matching count, and counts in `demotions_cleared`. A clear
+/// that removes nothing keeps the map and sets `last_error`, so `describe`
+/// shows it. The op still runs.
+fn apply_clears(state: &mut AgentState) {
+    for payload in std::mem::take(&mut state.pending_clears) {
+        match apply_clear_payload(&mut state.demoted, payload) {
+            Ok(()) => {
+                let counters = state.reversibility.get_or_insert_default();
+                counters.demotions_cleared = counters.demotions_cleared.saturating_add(1);
+            }
+            Err(refused) => fail(state, &refused.to_string()),
+        }
     }
 }
 
@@ -3537,6 +3589,102 @@ mod tests {
             let opened = tree(fresh, shadow);
             assert_eq!((opened.unit.seq, opened.unit.phase), (1, Phase::Open));
             assert_eq!(opened.rev.units, 1, "{fresh:?}");
+        }
+    }
+
+    /// Issue #3005. An op that is not `Off` starts its tree from the
+    /// demotions and the cumulative count of the state, and writes them
+    /// back. An `Off` op reads neither and keeps both. Continue-as-new
+    /// carries them as its input.
+    #[test]
+    fn the_demotions_cross_ops_and_continue_as_new() {
+        use crate::reversibility::demote;
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: 1,
+        };
+        let id = AgentId::new("support", "acct-1").unwrap();
+        let profile = AgentProfile::new("support");
+        let op = |state: &mut AgentState, mode: RevRun, violate: bool| {
+            let op = (Mode::Attended(None), mode);
+            let mut tree = segment_tree(state, &id, &profile, "r".into(), Vec::new(), op);
+            if mode.is_on() {
+                assert_eq!(tree.demoted, state.demoted, "the op reads the state");
+                assert_eq!(tree.violations, state.violations);
+            } else {
+                assert!(tree.demoted.is_empty(), "an Off op reads nothing");
+                assert_eq!(tree.violations, 0);
+            }
+            if violate {
+                demote(&mut tree.demoted, native_key_of("send"));
+                tree.violations = tree.violations.saturating_add(1);
+            }
+            let mut progress = Progress::new("r".into(), Vec::new());
+            fold_segment(state, &mut progress, tree);
+        };
+        let mut state = AgentState::default();
+        op(&mut state, shadow, true);
+        op(&mut state, shadow, true);
+        let expected = serde_json::json!({"native:send": {"violations": 2}});
+        assert_eq!(serde_json::to_value(&state.demoted).unwrap(), expected);
+        assert_eq!(state.violations, 2);
+        op(&mut state, RevRun::OFF, true);
+        assert_eq!(serde_json::to_value(&state.demoted).unwrap(), expected);
+        assert_eq!(state.violations, 2, "an Off op keeps the count");
+
+        let wire = serde_json::to_value(&state).unwrap();
+        assert_eq!(wire["demoted"], expected);
+        assert_eq!(wire["violations"], serde_json::json!(2));
+        let next: AgentState = serde_json::from_value(wire).unwrap();
+        assert_eq!(next.demoted, state.demoted);
+        assert_eq!(next.violations, 2);
+    }
+
+    /// The tool key of a native tool.
+    fn native_key_of(tool: &str) -> String {
+        crate::reversibility::native_key(tool)
+    }
+
+    /// Issue #3005. No `Control` arm writes `demoted` or `violations`. The
+    /// match is exhaustive, so a new variant fails to compile here until
+    /// it names what it writes. The integration test
+    /// `no_control_op_changes_the_demotions` sends each variant listed
+    /// here to a running agent and checks the map.
+    #[test]
+    fn no_control_arm_writes_the_demotions() {
+        fn writes(control: &Control) -> &'static [&'static str] {
+            match control {
+                Control::Pause { .. } => &["status"],
+                Control::Resume => &["status", "held"],
+                Control::ResetMemory => &[
+                    "memory",
+                    "appends_since_pass",
+                    "episode_reset",
+                    "lessons_removed",
+                    "memory_entries_erased",
+                    "transcripts_erased",
+                ],
+                Control::ClearTranscript => &["transcript", "notes", "flow_labels"],
+                Control::ResetWorkspace => &["workspace", "workspace_labels"],
+                Control::SetHeartbeat { .. } => &["heartbeat", "next_heartbeat_ms"],
+                Control::ReloadProfile => &["reload_requested"],
+            }
+        }
+        let every = [
+            Control::Pause { reason: None },
+            Control::Resume,
+            Control::ResetMemory,
+            Control::ClearTranscript,
+            Control::ResetWorkspace,
+            Control::SetHeartbeat {
+                setting: HeartbeatSetting::Off,
+            },
+            Control::ReloadProfile,
+        ];
+        for control in &every {
+            let fields = writes(control);
+            assert!(!fields.contains(&"demoted"), "{control:?}");
+            assert!(!fields.contains(&"violations"), "{control:?}");
         }
     }
 

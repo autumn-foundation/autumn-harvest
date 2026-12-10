@@ -567,6 +567,9 @@ fn answer_payload(kind: AnswerKind) -> Value {
     match kind {
         AnswerKind::Approval => json!({ "verdict": "approve" }),
         AnswerKind::Authorization => json!({ "outcome": "connected" }),
+        AnswerKind::Demotion => {
+            json!({ "target": { "kind": "native", "tool": "send", "violations": 1 } })
+        }
     }
 }
 

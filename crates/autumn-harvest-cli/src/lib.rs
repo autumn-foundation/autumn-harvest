@@ -58,6 +58,7 @@ const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'\\');
 
 mod agent_answer;
+mod agent_demotion;
 mod agent_profile;
 
 mod agents;

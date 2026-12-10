@@ -416,6 +416,17 @@ fn agents_answer_is_covered() {
             "--idempotency-key",
             "k1",
         ][..],
+        &[
+            "agents",
+            "answer",
+            "--by-id",
+            "agent",
+            "support/ada",
+            "demotion",
+            "tool_demotion:clear",
+            "--payload-json",
+            r#"{"target":{"kind":"native","tool":"send","violations":1}}"#,
+        ][..],
     ] {
         assert_covered(args);
     }

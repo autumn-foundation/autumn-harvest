@@ -4128,6 +4128,113 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/workflows/{id}/agent-answers/demotion/{signal_name}",
+      "category": "workflow",
+      "read_only": false,
+      "description": "Clear one demotion of an agent run (issue #3005). The signal name must start with tool_demotion:, and the agent drains only tool_demotion:clear. The body must decode as a DemotionClear with a known target kind. The generic signal routes refuse a reserved name with 403, so this route is the only management API route that delivers one. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded DemotionClear, not the raw body. It sets cleared_by to the audit actor and overwrites any value that the client sent. The next op of the agent with a mode other than off applies the clear. It removes the entry only when the count of the target equals the count of the entry. Each request writes one workflow.agent_answer audit row. Its route_or_command holds the decoded signal name.",
+      "idempotency": "Optional exactly-once delivery, with the Idempotency-Key header or the idempotency_key query param, as on the generic signal route. The route stores the caller key as agent_answer:{len}:{signal_name}:{key}, where len is the byte length of the signal name. So two answers that share a caller key never collide. Each generic signal ingress refuses a key under agent_answer: with 400, so no forger can claim the stored key first.",
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Execution UUID."
+        },
+        {
+          "name": "signal_name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "The signal name, tool_demotion:clear. The route takes each name under tool_demotion:. The match is case-sensitive and runs on the decoded segment."
+        },
+        {
+          "name": "Idempotency-Key",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Wins over the idempotency_key query param. A present but empty or non-UTF-8 value is rejected with 400."
+        },
+        {
+          "name": "idempotency_key",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Lower precedence than the Idempotency-Key header."
+        }
+      ],
+      "request_body": {
+        "required": true,
+        "free_form": false,
+        "description": "A DemotionClear. It names one exact demotion entry and the count that the operator read.",
+        "fields": [
+          {
+            "name": "target",
+            "required": true,
+            "description": "The entry to clear, tagged by kind. native has tool and violations. mcp has server, tool, entry_digest and violations. There is no wildcard."
+          },
+          {
+            "name": "cleared_by",
+            "required": false,
+            "description": "Ignored. The route sets it to the audit actor."
+          },
+          {
+            "name": "reason",
+            "required": false,
+            "description": "Why the operator cleared the demotion."
+          }
+        ]
+      },
+      "success_response": {
+        "status": 202,
+        "fields": [
+          {
+            "name": "ok",
+            "type": "boolean",
+            "required": true
+          },
+          {
+            "name": "signal_delivered",
+            "type": "boolean",
+            "required": true,
+            "description": "False for a deduplicated retry."
+          },
+          {
+            "name": "routed_execution_id",
+            "type": "string",
+            "description": "Present when the answer landed on another retry attempt. A UUID."
+          }
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "The signal name is not under tool_demotion: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as a DemotionClear or names an unknown target kind (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
+        },
+        {
+          "status": 401,
+          "description": "Unauthenticated request."
+        },
+        {
+          "status": 403,
+          "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial."
+        },
+        {
+          "status": 404,
+          "description": "Execution not found."
+        },
+        {
+          "status": 413,
+          "description": "The payload exceeds max_signal_payload_bytes."
+        },
+        {
+          "status": 500,
+          "description": "Database error."
+        }
+      ]
+    },
+    {
       "method": "GET",
       "path": "/workflows/{id}/query/{query_name}",
       "category": "workflow",
@@ -13489,6 +13596,119 @@
         {
           "status": 400,
           "description": "The signal name is not under tool_authorization: or undo_authorization: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as an AuthorizationAnswer (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
+        },
+        {
+          "status": 401,
+          "description": "Unauthenticated request."
+        },
+        {
+          "status": 403,
+          "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial."
+        },
+        {
+          "status": 404,
+          "description": "No run for (workflow_name, workflow_id)."
+        },
+        {
+          "status": 413,
+          "description": "The payload exceeds max_signal_payload_bytes."
+        },
+        {
+          "status": 500,
+          "description": "Database error."
+        },
+        {
+          "status": 503,
+          "description": "The business id could not be resolved: an expected shard has no pool in this process, or its connection could not be acquired."
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}",
+      "category": "workflow",
+      "read_only": false,
+      "description": "Clear one demotion of the current run of a business (workflow_name, workflow_id) (issue #3005). A durable agent keeps its demotions across continue-as-new, so an operator uses this form. The route resolves the business id, then delivers as the execution id form does. The signal name must start with tool_demotion:, and the agent drains only tool_demotion:clear. The body must decode as a DemotionClear with a known target kind. The generic signal routes refuse a reserved name with 403, so this route is the only management API route that delivers one. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded DemotionClear, not the raw body. It sets cleared_by to the audit actor and overwrites any value that the client sent. The next op of the agent with a mode other than off applies the clear. It removes the entry only when the count of the target equals the count of the entry. Each request writes one workflow.agent_answer audit row. Its route_or_command holds the decoded signal name.",
+      "idempotency": "Optional exactly-once delivery, with the Idempotency-Key header or the idempotency_key query param, as on the generic signal route. The route stores the caller key as agent_answer:{len}:{signal_name}:{key}, where len is the byte length of the signal name. So two answers that share a caller key never collide. Each generic signal ingress refuses a key under agent_answer: with 400, so no forger can claim the stored key first.",
+      "params": [
+        {
+          "name": "workflow_name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Business workflow type name (uniqueness scope is (workflow_name, workflow_id))."
+        },
+        {
+          "name": "workflow_id",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Business workflow id assigned by the embedder at start."
+        },
+        {
+          "name": "signal_name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "The signal name, tool_demotion:clear. The route takes each name under tool_demotion:. The match is case-sensitive and runs on the decoded segment."
+        },
+        {
+          "name": "Idempotency-Key",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Wins over the idempotency_key query param. A present but empty or non-UTF-8 value is rejected with 400."
+        },
+        {
+          "name": "idempotency_key",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Lower precedence than the Idempotency-Key header."
+        }
+      ],
+      "request_body": {
+        "required": true,
+        "free_form": false,
+        "description": "A DemotionClear. It names one exact demotion entry and the count that the operator read.",
+        "fields": [
+          {
+            "name": "target",
+            "required": true,
+            "description": "The entry to clear, tagged by kind. native has tool and violations. mcp has server, tool, entry_digest and violations. There is no wildcard."
+          },
+          {
+            "name": "cleared_by",
+            "required": false,
+            "description": "Ignored. The route sets it to the audit actor."
+          },
+          {
+            "name": "reason",
+            "required": false,
+            "description": "Why the operator cleared the demotion."
+          }
+        ]
+      },
+      "response_headers": [
+        {
+          "name": "X-Harvest-Execution-Id",
+          "description": "The execution id this call resolved to. Absent when resolution itself failed."
+        }
+      ],
+      "success_response": {
+        "status": 202,
+        "fields": [
+          "execution_id",
+          "ok",
+          "signal_delivered",
+          "routed_execution_id"
+        ],
+        "notes": "signal_delivered is false for a deduplicated retry. routed_execution_id is present only when the answer landed on another retry attempt."
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "The signal name is not under tool_demotion: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as a DemotionClear or names an unknown target kind (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
         },
         {
           "status": 401,

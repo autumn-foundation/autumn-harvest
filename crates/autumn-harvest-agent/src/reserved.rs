@@ -48,18 +48,28 @@ pub const UNDO_AUTHORIZATION_PREFIX: &str = "undo_authorization:";
 /// sends it, through an engine call.
 pub const UNDO_REQUEST_PREFIX: &str = "undo_request:";
 
+/// The prefix of an operator clear of a tool demotion, colon included
+/// (issue #2996).
+///
+/// A durable agent drains the one name
+/// [`SIGNAL_DEMOTION_CLEAR`](crate::reversibility::SIGNAL_DEMOTION_CLEAR)
+/// under it. The `demotion` route accepts it.
+pub const TOOL_DEMOTION_PREFIX: &str = "tool_demotion:";
+
 /// Every reserved signal name prefix.
 ///
 /// A generic signal ingress refuses a name that starts with one of them.
-/// The fix reserves all six at once. A reservation before use costs
-/// nothing, and no app can adopt a name in the meantime.
-pub const RESERVED_SIGNAL_PREFIXES: [&str; 6] = [
+/// The fix of section 1.6 of the hub reserved the first six at once. A
+/// reservation before use costs nothing, and no app can adopt a name in
+/// the meantime. Issue #2996 adds the seventh, `tool_demotion:`.
+pub const RESERVED_SIGNAL_PREFIXES: [&str; 7] = [
     TOOL_APPROVAL_PREFIX,
     TOOL_AUTHORIZATION_PREFIX,
     TOOL_RECONCILE_PREFIX,
     TOOL_UNDO_PREFIX,
     UNDO_AUTHORIZATION_PREFIX,
     UNDO_REQUEST_PREFIX,
+    TOOL_DEMOTION_PREFIX,
 ];
 
 /// The workflow type that compensates a terminal run.
@@ -99,9 +109,10 @@ pub fn is_reserved_workflow_type(workflow_name: &str) -> bool {
 /// The kind of an agent answer, and so of its answer route.
 ///
 /// Each kind has one route pair. Its kind segment is a literal, so a custom
-/// role can name the routes of one kind only. Phase 2 adds a `reconcile`
-/// kind, and phase 3 adds an `undo` kind. A match on this enum then fails
-/// to compile until each caller handles the new kind.
+/// role can name the routes of one kind only. Issue #3005 adds the
+/// `demotion` kind. Phase 2 adds a `reconcile` kind, and phase 3 adds an
+/// `undo` kind. A match on this enum then fails to compile until each
+/// caller handles the new kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnswerKind {
     /// The answer to an approval wait. Its payload is
@@ -110,11 +121,14 @@ pub enum AnswerKind {
     /// The answer to a connect wait. Its payload is
     /// [`crate::AuthorizationAnswer`].
     Authorization,
+    /// An operator clear of one tool demotion (issue #2996). Its payload is
+    /// [`crate::reversibility::DemotionClear`].
+    Demotion,
 }
 
 impl AnswerKind {
     /// Every answer kind that has a route today.
-    pub const ALL: [Self; 2] = [Self::Approval, Self::Authorization];
+    pub const ALL: [Self; 3] = [Self::Approval, Self::Authorization, Self::Demotion];
 
     /// The literal kind segment of the answer routes of this kind.
     #[must_use]
@@ -122,6 +136,7 @@ impl AnswerKind {
         match self {
             Self::Approval => "approval",
             Self::Authorization => "authorization",
+            Self::Demotion => "demotion",
         }
     }
 
@@ -131,6 +146,7 @@ impl AnswerKind {
         match self {
             Self::Approval => &[TOOL_APPROVAL_PREFIX],
             Self::Authorization => &[TOOL_AUTHORIZATION_PREFIX, UNDO_AUTHORIZATION_PREFIX],
+            Self::Demotion => &[TOOL_DEMOTION_PREFIX],
         }
     }
 
@@ -238,6 +254,7 @@ mod tests {
             (TOOL_RECONCILE_PREFIX, None),
             (TOOL_UNDO_PREFIX, None),
             (UNDO_REQUEST_PREFIX, None),
+            (TOOL_DEMOTION_PREFIX, Some(AnswerKind::Demotion)),
         ];
         assert_eq!(expected.len(), RESERVED_SIGNAL_PREFIXES.len());
         for (prefix, kind) in expected {
@@ -258,6 +275,9 @@ mod tests {
         assert!(AnswerKind::Authorization.accepts("undo_authorization:1"));
         assert!(!AnswerKind::Authorization.accepts("tool_approval:1:0:c"));
         assert!(!AnswerKind::Authorization.accepts("tool_reconcile:1"));
+        assert!(AnswerKind::Demotion.accepts("tool_demotion:clear"));
+        assert!(!AnswerKind::Demotion.accepts("tool_approval:1:0:c"));
+        assert!(!AnswerKind::Approval.accepts("tool_demotion:clear"));
     }
 
     #[test]

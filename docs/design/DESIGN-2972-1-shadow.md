@@ -466,6 +466,39 @@ The route refuses `Unknown` or an undecodable payload with
 `400 undecodable_answer`. In the workflow, either one clears nothing and
 sets `last_error`. One strict type serves both sides.
 
+As built (#3005):
+
+- `landing::fold_v1` also raises the phase when the live outcome class
+  exceeds the bound by `kernel::exceeds`. So the activity record of a
+  `Shadow` call above its bound counts as a violation.
+- `Tree` holds `demoted` and `violations`. `UnitStep::finish` counts a
+  violation once in the unit and in total, and demotes the key of the
+  tool. A segment of an op that is not `Off` reads both from
+  `AgentState` and writes them back at the fold.
+- The gate reads a demoted tool at `demoted_class`, which is
+  `(External, Irreversible)` with the basis `Declared`. A waiver on a
+  demoted key matches nothing. A demotion applies from the next round,
+  because the calls of one turn keep the bound of the round start.
+- An app tool is P, so its first violation goes from `Open` to
+  `Breached`. A tool under a C bound goes to `Committed` first. A lib test
+  covers that path.
+- The record says that continue-as-new carries a clear sent under `Off`.
+  It does not: a signal that a run has read is not passed to the next run.
+  So each op drains `tool_demotion:clear` into `AgentState.pending_clears`,
+  whatever its mode. Only an op that is not `Off` applies them, at its
+  open. The list crosses continue-as-new in the state.
+- `apply_clear` returns `Result<(), ClearRefused>`, not `bool`, so the
+  `last_error` text names the reason. `apply_clear_payload` decodes the
+  raw payload.
+- The route pair serves both backends. The plugin decode stamps
+  `cleared_by` and refuses `Unknown`. The Vantage answer form has a
+  "Clear demotion" button. `harvest agents demotion clear` reads the state
+  and sends one checked clear for each named entry. `--tool`, `--mcp` and
+  `--all` exclude each other.
+- A fan-out child starts with an empty map, and its violations do not
+  reach the parent map. #3006 owns the fan-out bound.
+- The `demotion_cleared` value of the events metric belongs to #3009.
+
 ### 5.4 Durable peers
 
 The decision of #2994 sets the roles and the receiver rule below.

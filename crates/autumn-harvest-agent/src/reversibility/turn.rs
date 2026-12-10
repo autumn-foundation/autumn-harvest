@@ -226,9 +226,11 @@ const fn gate_of(decision: &ToolDecision) -> Gate {
 /// Read the recorded turn of a run, count it into `rev`, and return the
 /// decisions under `Enforce`.
 ///
-/// `workflow` holds one entry for each call. An entry is the class of a
-/// tool that the workflow runs itself, and `None` for any other call. The
-/// activity skips the table for those tools, so the workflow gates them.
+/// `workflow` holds one entry for each call. An entry holds the class of a
+/// tool that the workflow runs itself, or of a demoted tool. It is `None`
+/// for any other call. The activity skips the table for a tool that the
+/// workflow runs, and does not know a demotion. So the workflow gates
+/// those calls.
 ///
 /// - An `Off` run reads nothing and returns `None`.
 /// - Each call with a class counts in `calls`, and in `attended_calls`
@@ -274,13 +276,15 @@ pub fn read_turn(
             .unwrap_or_else(|| ToolDecision::Deny {
                 reason: NO_DECISION.to_owned(),
             });
-        let class = class_at(turn, own.as_ref(), classified, at);
-        if own.is_none()
-            && let Some(class) = class
-            && !known(class, run.vocab)
+        // A recorded class must be known, also where the workflow reads
+        // another class, such as a demoted tool (issue #3005).
+        if classified
+            && let Some(recorded) = turn.classes.get(at)
+            && !known(recorded, run.vocab)
         {
             unknown_class();
         }
+        let class = class_at(turn, own.as_ref(), classified, at);
         let Some(class) = class else {
             decisions.push(ToolDecision::Deny {
                 reason: UNCLASSIFIED.to_owned(),

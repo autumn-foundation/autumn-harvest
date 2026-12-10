@@ -274,8 +274,10 @@ pub struct UnitSeed {
 /// The demotion of one tool that lied about its class.
 ///
 /// A durable agent keeps it across units, ops and continue-as-new. Only an
-/// operator action clears a demotion of a native tool. Every later field
-/// takes a default, so an older reader that drops one keeps the demotion.
+/// operator clear removes a demotion (issue #3005). The clear is a
+/// [`DemotionClear`](super::DemotionClear) on the `demotion` answer route,
+/// and it must name the count of the entry. Every later field takes a
+/// default, so an older reader that drops one keeps the demotion.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]

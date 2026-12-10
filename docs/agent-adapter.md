@@ -2099,6 +2099,7 @@ so a list of the agents due to wake reads only those agents.
 | `harvest agents profile edit <run> --file overlay.json` | the same route, with `edit` |
 | `harvest agents answer <exec> <kind> <signal_name> --payload-json <answer>` | `POST /workflows/{id}/agent-answers/{kind}/{signal_name}` |
 | `harvest agents answer --by-id <workflow_name> <workflow_id> <kind> <signal_name> --payload-file <path> [--idempotency-key <key>]` | `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/{kind}/{signal_name}` |
+| `harvest agents demotion clear <id> (--tool <name> \| --mcp <server> <tool> <digest> \| --all) [--reason text]` | the state query, then `POST /workflows/by-id/agent/{id}/agent-answers/demotion/tool_demotion:clear` for each entry |
 
 **Answers (issue #2972).** `harvest agents answer` answers a wait under a
 reserved signal name. The kind `approval` takes an `Approval`, such as
@@ -4315,3 +4316,22 @@ rules of the pivot rule. Verus proves them in
 `formal/verus/src/agent_reversibility.rs`. Phase 1 wires the kernel into
 the harness. The [phase 0 record](design/DESIGN-2972-0-types.md) lists
 what this phase ships and its tests.
+
+**Demotions (issue #3005).** A call whose live class is above the bound
+of its step is a violation. The tool lied about its class. Each violation
+counts in the unit and in total, and it demotes the tool:
+
+- The run tree keeps a map from the tool key to its count of violations.
+  A durable agent keeps the map in `AgentState.demoted`, and its total in
+  `AgentState.violations`. So a demotion holds across ops, approvals,
+  heartbeats and continue-as-new.
+- The gate reads each later call of a demoted tool at the top cell
+  `(External, Irreversible)`. A waiver of a demoted tool matches nothing.
+- Only an operator clears a demotion, with the `demotion` answer route or
+  `harvest agents demotion clear`. A control op, an overlay, a refine
+  decision and a model turn cannot clear one.
+- A clear names one entry and its count. The agent applies it at the start
+  of its next op that is not `Off`. A stale count or a missing entry clears
+  nothing and sets `last_error`. `RevCounters.demotions_cleared` counts each
+  clear that applied.
+- An op with no opt-in neither reads nor writes the map.

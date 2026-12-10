@@ -13,6 +13,7 @@
 //! | `erase` | the signal route, then `POST /workflows/{id}/erase-payloads` for each run |
 //! | `sampling policy <kind> show`, `set`, `reset` | `GET`, `PUT`, `DELETE /admin/agents/{kind}/sampling-policy` |
 //! | `answer <exec> <kind> <signal_name>` | `POST /workflows/{id}/agent-answers/{kind}/{signal_name}`, see [`crate::agent_answer`] |
+//! | `demotion clear <id>` | the state query, then `POST /workflows/by-id/agent/{id}/agent-answers/demotion/tool_demotion:clear`, see [`crate::agent_demotion`] |
 //!
 //! `erase` restarts an agent that ended with `POST /workflows/agent/signal-with-start`.
 //! The new run clears the memory, the episodes and the workspace of the
@@ -153,6 +154,11 @@ pub enum AgentCommand {
     /// takes an `AuthorizationAnswer`, such as `{"outcome":"connected"}`. The
     /// route needs the admin scope, or a role that names it.
     Answer(crate::agent_answer::AnswerArgs),
+    /// Clear a demotion of a tool that lied about its class (issue #3005).
+    Demotion {
+        #[command(subcommand)]
+        command: crate::agent_demotion::DemotionCommand,
+    },
     /// Read and change the operator sampling policy of an agent kind (issue
     /// #2439).
     Sampling {
@@ -273,6 +279,7 @@ pub fn agent_request(command: &AgentCommand) -> Result<ApiRequest, CliError> {
         AgentCommand::Erase { .. } => Err(CliError::AgentEraseIsMultiStep),
         AgentCommand::Profile { command } => crate::agent_profile::profile_request(command),
         AgentCommand::Answer(args) => crate::agent_answer::answer_request(args),
+        AgentCommand::Demotion { .. } => Err(CliError::AgentDemotionClearIsMultiStep),
         AgentCommand::Sampling {
             command: SamplingCommand::Policy { kind, action },
         } => policy_request(kind, action),

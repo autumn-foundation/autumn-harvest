@@ -279,3 +279,84 @@ async fn erase_also_erases_each_scheduled_pass_of_the_agent() {
         "{lines:?}"
     );
 }
+
+/// `agents demotion clear` reads the state, then sends one by-id clear with
+/// the count that it read (issue #3005). `--all` sends one checked clear
+/// for each entry.
+#[tokio::test]
+async fn demotion_clear_sends_the_count_that_it_read() {
+    let state = r#"{"execution_id":"e","result":{"demoted":{"native:send":{"violations":2},"native:post":{"violations":1}}}}"#;
+    let accepted = r#"{"ok":true,"signal_delivered":true}"#;
+    let (base_url, server) = scripted_server(vec![state.to_owned(), accepted.to_owned()]).await;
+    let cli = Cli::try_parse_from([
+        "harvest",
+        "--base-url",
+        &base_url,
+        "agents",
+        "demotion",
+        "clear",
+        "support/ada",
+        "--tool",
+        "send",
+        "--reason",
+        "fixed",
+    ])
+    .expect("CLI args should parse");
+    run_cli(cli).await.expect("the clear should succeed");
+    let requests = server.await.expect("server task should finish");
+    let lines = first_lines(&requests);
+    assert!(
+        lines[0].starts_with(&format!("GET {BY_ID}/query/harvest.entity.state ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].starts_with(&format!(
+            "POST {BY_ID}/agent-answers/demotion/tool_demotion:clear "
+        )),
+        "{lines:?}"
+    );
+    assert!(
+        requests[1].contains(r#""target":{"kind":"native","tool":"send","violations":2}"#),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[1].contains(r#""reason":"fixed""#),
+        "{}",
+        requests[1]
+    );
+
+    let script = vec![state.to_owned(), accepted.to_owned(), accepted.to_owned()];
+    let (base_url, server) = scripted_server(script).await;
+    let cli = Cli::try_parse_from([
+        "harvest",
+        "--base-url",
+        &base_url,
+        "agents",
+        "demotion",
+        "clear",
+        "support/ada",
+        "--all",
+    ])
+    .expect("CLI args should parse");
+    run_cli(cli).await.expect("the clears should succeed");
+    let requests = server.await.expect("server task should finish");
+    assert_eq!(requests.len(), 3, "one read and one clear per entry");
+    assert!(requests[1].contains(r#""tool":"post","violations":1"#));
+    assert!(requests[2].contains(r#""tool":"send","violations":2"#));
+}
+
+/// A clear names one entry. `--tool` and `--all` conflict, and a bare
+/// `clear` names none.
+#[test]
+fn demotion_clear_names_exactly_one_entry() {
+    for extra in [
+        &["--tool", "send", "--all"][..],
+        &[][..],
+        &["--tool", "send", "--mcp", "s", "t", "d"][..],
+    ] {
+        let mut argv = vec!["harvest", "agents", "demotion", "clear", "support/ada"];
+        argv.extend_from_slice(extra);
+        assert!(Cli::try_parse_from(&argv).is_err(), "{argv:?}");
+    }
+}

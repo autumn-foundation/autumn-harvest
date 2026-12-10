@@ -725,6 +725,35 @@ pub fn delete(
     signal(rt, id, Agent::delete_payload(), idempotency_key)
 }
 
+/// Send an operator clear of one tool demotion to the durable agent `id`
+/// (issue #2996).
+///
+/// The clear names one exact entry of `AgentState.demoted` and the count
+/// that the operator read. The next work op of the agent applies it, and
+/// only when its mode is not `Off`. A clear that removes nothing sets
+/// `last_error`. This helper is for an embedder that owns the runtime. The
+/// management API sends the same signal on its `demotion` answer route.
+///
+/// # Errors
+///
+/// Returns an error when the agent has no running execution, or when the
+/// runtime cannot record the signal.
+pub fn clear_demotion(
+    rt: &mut SqliteRuntime,
+    id: &AgentId,
+    clear: &crate::reversibility::DemotionClear,
+) -> SqliteResult<()> {
+    let payload = serde_json::to_value(clear)?;
+    rt.send_signal_by_workflow_id(
+        AGENT_WORKFLOW_NAME,
+        id.as_str(),
+        crate::reversibility::SIGNAL_DEMOTION_CLEAR,
+        payload,
+        None,
+    )
+    .map(|_delivery| ())
+}
+
 /// Stage one entity message for the agent `id`.
 fn signal(
     rt: &mut SqliteRuntime,
