@@ -191,6 +191,11 @@ pub struct SweepInput {
     /// to its draws.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_effects: Option<std::collections::BTreeSet<crate::tool::ToolEffect>>,
+    /// The recorded reversibility mode of the caller (issue #3008). Each
+    /// item passes it to its draws, which apply the speculative rule. `None`
+    /// keeps the bytes of a caller with no opt-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversibility: Option<crate::reversibility::RevMode>,
 }
 
 impl SweepInput {
@@ -212,6 +217,7 @@ impl SweepInput {
             flow_labels: std::collections::BTreeSet::new(),
             read_only: false,
             allowed_effects: None,
+            reversibility: None,
         }
     }
 
@@ -534,6 +540,7 @@ fn item_input(input: &SweepInput, item: &SweepItem, draws: u32) -> SampleInput {
     sample.flow_labels.clone_from(&input.flow_labels);
     sample.read_only = input.read_only;
     sample.allowed_effects.clone_from(&input.allowed_effects);
+    sample.reversibility = input.reversibility;
     sample
 }
 

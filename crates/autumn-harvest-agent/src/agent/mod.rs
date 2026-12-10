@@ -2768,8 +2768,8 @@ impl AgentRun<'_> {
         peer: Option<PeerSegment<'_>>,
     ) -> SegmentEnd {
         // A draw takes the mode from the task, so the op needs no tree.
-        let mut task = match self.open_op(&mut state, input, mode, peer.as_ref()).await {
-            Ok((task, _)) => task,
+        let (mut task, rev) = match self.open_op(&mut state, input, mode, peer.as_ref()).await {
+            Ok(opened) => opened,
             Err(Some(refusal)) => return (state, Err(refusal)),
             Err(None) => return (state, Ok(None)),
         };
@@ -2799,7 +2799,10 @@ impl AgentRun<'_> {
             fail(&mut state, &reason);
             return (state, Ok(None));
         }
-        let report = match sample_task(self.ctx, id.kind(), sample, &task, true).await {
+        // Under `Shadow` the batch of draws is one opaque step of the op
+        // (issue #3008). An `Off` op counts nothing.
+        let counters = state.reversibility.as_deref_mut().filter(|_| rev.is_on());
+        let report = match sample_task(self.ctx, id.kind(), sample, &task, true, counters).await {
             Ok(report) => report,
             Err(SampleFailure::Refused(crate::sampling::Refusal::Mandate { mandate }))
                 if peer.is_some() =>

@@ -81,12 +81,14 @@ use crate::reversibility::landing::{Reached, fold_v1};
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
     Bound, CallClass, Case, Demotion, Modifiers, NO_DECISION, RECEIVER_READ_ONLY, RevCounters,
-    RevMode, RevRun, RevTurn, Waiver, bounds, demote, demoted_class, mandate_waivers, native_key,
-    read_mode, read_turn, receiver, rev_call, segment_waivers, table_term, workflow_run,
+    RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE, Waiver, bounds, demote, demoted_class,
+    mandate_waivers, native_key, read_mode, read_turn, receiver, rev_call, segment_waivers,
+    table_term, workflow_run,
 };
-use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepReport};
+use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
 use crate::sweep_tool::{self, SWEEP_TOOL, SweepTool};
+use crate::tool::ToolEffect;
 use crate::transcript::{PREFIX_MISSING, PrefixRef, Sent, TRANSCRIPT_DELTA_PATCH};
 use crate::types::{
     AgentReport, AgentStop, AgentTask, MAX_PARALLEL_CHILDREN, ModelTurn, ModelTurnRequest,
@@ -655,7 +657,8 @@ fn next_request(
 ///
 /// The task holds the waivers of its segment source. The turn sends those
 /// that name a tool of the mandate of the run (issue #3001). A draw or a
-/// probe is speculative, and issue #3008 binds its rule.
+/// probe is speculative. Under `Enforce` the activity then refuses each
+/// call that the harness does not discard (V10, issue #3008).
 fn rev_turn(run: Run<'_>, mode: RevRun) -> Option<RevTurn> {
     let task = run.task;
     mode.is_on().then(|| RevTurn {
@@ -701,8 +704,9 @@ fn segment_gate(
     }
 }
 
-/// Whether the run of `task` is speculative: a draw or a probe. Issue #3008
-/// binds its rule.
+/// Whether the run of `task` is speculative: a draw or a probe. The
+/// speculative rule then limits it to calls that it can discard (V10,
+/// issue #3008).
 const fn speculative(task: &AgentTask) -> bool {
     task.draw.is_some() || task.probe.is_some()
 }
@@ -2106,12 +2110,12 @@ fn gate_turn(
         })
         .collect();
     let attended = run.task.attended;
-    let read_only = read_only_mandate(run.task);
-    let decisions = read_turn(tree.mode, turn, &own, attended, read_only, &mut tree.rev);
-    (
-        decisions,
-        bounds(tree.mode, turn, &own, attended, read_only),
-    )
+    let rules = RunRules {
+        read_only_mandate: read_only_mandate(run.task),
+        speculative: speculative(run.task),
+    };
+    let decisions = read_turn(tree.mode, turn, &own, attended, rules, &mut tree.rev);
+    (decisions, bounds(tree.mode, turn, &own, attended, rules))
 }
 
 /// The signal of the receiver rule: the `read_only` flag of the task
@@ -2137,9 +2141,10 @@ fn read_only_mandate(task: &AgentTask) -> bool {
 ///   issue #2994, so the case passes `false`. A durable `delegate` is P in
 ///   every case (issue #3007). [`decide`] reads the class of each call
 ///   again after an `Edit`.
-/// - The draw effects of a `sweep` are not known before it runs. Unknown
-///   draw effects read as effects wider than `ReadOnly`, which fails
-///   closed. Issue #3008 counts each sweep.
+/// - The draw effects of a `sweep` come from the policy that the child
+///   reads, met with the effects of the task. So the effects of the task
+///   bound them. A task with no effect set reads as effects wider than
+///   `ReadOnly`, which fails closed (issue #3008).
 ///
 /// [`WorkflowRun::class`]: crate::reversibility::WorkflowRun::class
 fn workflow_class(run: Run<'_>, mode: RevMode, call: &ToolCall) -> Option<CallClass> {
@@ -2153,7 +2158,7 @@ fn workflow_class(run: Run<'_>, mode: RevMode, call: &ToolCall) -> Option<CallCl
     Some(tool.class(Case {
         mode,
         read_only_mandate: false,
-        draw_effects: None,
+        draw_effects: run.task.allowed_effects.as_ref(),
     }))
 }
 
@@ -2570,13 +2575,27 @@ async fn approved_call(
     });
     // An edited bound is refused only when the decision before the `Edit`
     // was not, so the call counts one refusal at most.
-    if edited.as_ref().is_some_and(|bound| bound.refused) {
+    if let Some(class) = edited
+        .as_ref()
+        .filter(|bound| bound.refused)
+        .and_then(|bound| bound.class.as_ref())
+    {
+        // The speculative rule counts before the receiver rule.
+        let draw = crate::reversibility::speculative(speculative(run.task), class);
+        let reason = if draw {
+            SPECULATIVE
+        } else {
+            RECEIVER_READ_ONLY
+        };
         if !tree.unit.shadow {
-            return Ok(ToolOutcome::error(&format!(
-                "denied by policy: {RECEIVER_READ_ONLY}"
-            )));
+            return Ok(ToolOutcome::error(&format!("denied by policy: {reason}")));
         }
-        tree.rev.receiver_refusals = tree.rev.receiver_refusals.saturating_add(1);
+        let count = if draw {
+            &mut tree.rev.speculative_refusals
+        } else {
+            &mut tree.rev.receiver_refusals
+        };
+        *count = count.saturating_add(1);
     }
     slot.exercise(tree);
     slot.release(tree);
@@ -2592,8 +2611,9 @@ async fn approved_call(
 /// Only a workflow-run tool can change its class with its arguments. A
 /// demoted tool keeps its demoted bound. An edited bound takes no waiver,
 /// because the turn matched none for a tool that the workflow runs. A new
-/// receiver refusal is set only when the old bound had none, so a call
-/// counts one refusal at most.
+/// refusal of a run rule is set only when the old bound had none, so a
+/// call counts one refusal at most. A draw or a probe reads the speculative
+/// rule as well as the receiver rule (issue #3008).
 fn edited_bound(run: Run<'_>, tree: &Tree, bound: &Bound, call: &ToolCall) -> Option<Bound> {
     if tree.demoted.contains_key(&native_key(&call.name)) {
         return None;
@@ -2608,7 +2628,9 @@ fn edited_bound(run: Run<'_>, tree: &Tree, bound: &Bound, call: &ToolCall) -> Op
     };
     Some(Bound {
         table: table_term(&class, modifiers),
-        refused: !bound.refused && receiver(read_only_mandate(run.task), &class),
+        refused: !bound.refused
+            && (receiver(read_only_mandate(run.task), &class)
+                || crate::reversibility::speculative(speculative(run.task), &class)),
         class: Some(class),
     })
 }
@@ -2638,8 +2660,8 @@ impl<'a> UnitStep<'a> {
         let bound = slot.bound?;
         let gate = tree.unit.gate(bound.class.as_ref());
         let recorded = if approved { Gate::Ask } else { Gate::Allow };
-        // A call that the receiver rule refused counted there. Under
-        // `Shadow` it runs, but its pivot Ask adds no second load.
+        // A call that a run rule refused counted there. Under `Shadow` it
+        // runs, but its pivot Ask adds no second load.
         if !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
             tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
         }
@@ -2660,11 +2682,13 @@ impl<'a> UnitStep<'a> {
     /// that the gate read at the start of the round.
     fn finish(step: Option<Self>, tree: &mut Tree, reached: Reached<'_>) {
         if let Some(step) = step {
-            // A sent durable-peer Ask is one opaque step (issue #3007).
-            if matches!(reached, Reached::Sent) {
+            let (role, violation) = fold_v1(step.bound, &reached, step.unapproved);
+            // A sent durable-peer Ask is one opaque step (issue #3007), and so
+            // is a started sweep whose draws may do more than read (issue
+            // #3008). A Local sweep is no opaque P step.
+            if matches!(reached, Reached::Sent) && role == Some(Role::P) {
                 tree.rev.opaque_steps = tree.rev.opaque_steps.saturating_add(1);
             }
-            let (role, violation) = fold_v1(step.bound, &reached, step.unapproved);
             tree.unit.settle(role, violation, &mut tree.rev);
             if violation {
                 tree.violations = kernel::strike(tree.violations, true);
@@ -2687,8 +2711,9 @@ enum Path {
     Asked,
     /// An interrupt won the race against the call.
     Interrupted,
-    /// The message of a durable-peer Ask went out (issue #3007). The
-    /// reply does not change the landing.
+    /// The message of a durable-peer Ask went out (issue #3007), or a sweep
+    /// started its child (issue #3008). The reply does not change the
+    /// landing.
     Sent,
     /// The workflow refused a tool of its own before it acted: a refused
     /// delegation or a refused peer send.
@@ -2836,9 +2861,7 @@ async fn run_tool(
     if let Some(settings) = task.sweep.as_deref().filter(|_| call.name == SWEEP_TOOL) {
         // The sweep future holds a whole child result, so it goes on the
         // heap. Each caller of the tool round keeps its size.
-        return Box::pin(sweep(ctx, task, progress, tree, settings, &call))
-            .await
-            .map(own);
+        return Box::pin(sweep(ctx, task, progress, tree, settings, &call)).await;
     }
     // State memory is edited in the workflow, so the edit commits with the
     // op (issue #2273).
@@ -3391,6 +3414,12 @@ async fn delegate(
 /// counts the usage and the cost of the sweep tree, and takes the labels of
 /// the setting. A sweep that fails in the engine gives an error result, so
 /// the run goes on.
+///
+/// The path is [`Path::NotRun`] for a refusal, which starts no child. A
+/// sweep that started its child is one opaque step of the unit, as a sent
+/// durable-peer Ask is (issue #3008). Each item carries the mode of the run
+/// to its draws. Under `Enforce` each draw only reads, so the sweep is
+/// Local.
 async fn sweep(
     ctx: &WorkflowContext,
     task: &AgentTask,
@@ -3398,24 +3427,23 @@ async fn sweep(
     tree: &mut Tree,
     settings: &SweepTool,
     call: &ToolCall,
-) -> Result<ToolOutcome, String> {
+) -> Result<(ToolOutcome, Path), String> {
+    let refused = |reason: &str| Ok((ToolOutcome::error(reason), Path::NotRun));
     // A probe runs no child. A draw never gets the tool, so this is a second
     // fence.
     if task.probe.is_some() || task.draw.is_some() {
-        return Ok(ToolOutcome::error(
-            "sweep does not run in a probe or a draw",
-        ));
+        return refused("sweep does not run in a probe or a draw");
     }
     let mut planned = match sweep_tool::plan(&call.arguments, settings) {
         Ok(planned) => planned,
-        Err(reason) => return Ok(ToolOutcome::error(&reason)),
+        Err(reason) => return refused(&reason),
     };
     // The sweep takes at most the tokens that the parent has left, as a
     // delegated child does. A zero cap would still let an item make one
     // model call, so it starts no child.
     let ceiling = sweep_tool::ceiling(settings, task.max_total_tokens, progress.usage.total());
     if ceiling == 0 {
-        return Ok(ToolOutcome::error("the run has no token left for a sweep"));
+        return refused("the run has no token left for a sweep");
     }
     planned.input.max_total_tokens = Some(ceiling);
     // Each draw starts with the labels of the parent, as a delegated child
@@ -3428,10 +3456,9 @@ async fn sweep(
         .input
         .allowed_effects
         .clone_from(&task.allowed_effects);
+    speculative_sweep(&mut planned.input, tree.mode);
     if crate::bounds::exceeds_activity_input(&planned.input) {
-        return Ok(ToolOutcome::error(
-            "the sweep items are too large for one call; split the list",
-        ));
+        return refused("the sweep items are too large for one call; split the list");
     }
     let value = serde_json::to_value(&planned.input).map_err(|err| err.to_string())?;
     let ended = ctx
@@ -3452,7 +3479,8 @@ async fn sweep(
         Ok(report) => report,
         Err(error) => {
             let error = crate::harness::truncate(&error, MAX_SWEEP_REASON_BYTES);
-            return Ok(ToolOutcome::error(&format!("the sweep failed: {error}")));
+            let outcome = ToolOutcome::error(&format!("the sweep failed: {error}"));
+            return Ok((outcome, Path::Sent));
         }
     };
     // The labels that the items exercised join the run, as the labels of a
@@ -3464,7 +3492,27 @@ async fn sweep(
     progress.add_cost(report.totals.cost_usd_micros);
     let result = sweep_tool::result_of(&planned.labels, &report, ceiling);
     let content = serde_json::to_string(&result).map_err(|err| err.to_string())?;
-    Ok(ToolOutcome::ok(content))
+    Ok((ToolOutcome::ok(content), Path::Sent))
+}
+
+/// Give the sweep `input` the speculative rule of a run in `mode` (issue
+/// #3008).
+///
+/// - An opted-in run passes its mode, so each item gives it to its draws.
+///   An `Off` run passes none, so the child input keeps its bytes.
+/// - Under `Enforce` each draw keeps only the `ReadOnly` effect and is
+///   read-only. A worker that predates the speculative rule then still
+///   refuses each write. The `sweep` row of `Enforce` is Local on this
+///   clamp.
+fn speculative_sweep(input: &mut SweepInput, mode: RevRun) {
+    input.reversibility = mode.task_value();
+    if mode.mode == RevMode::Enforce {
+        input.read_only = true;
+        let effects = input
+            .allowed_effects
+            .get_or_insert_with(|| ToolEffect::ALL.into());
+        effects.retain(|effect| *effect == ToolEffect::ReadOnly);
+    }
 }
 
 /// The room for one delegation answer in the next request of the parent

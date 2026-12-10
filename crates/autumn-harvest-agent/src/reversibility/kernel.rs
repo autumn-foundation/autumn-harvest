@@ -8,6 +8,8 @@
 //! input. Issue #2999 wires the gate into `decide_calls`, as its own
 //! `Strictest` layer, and adds the vocab clamp [`emit`]. Issue #3000 adds
 //! [`exceeds`], the re-check of the live class in the tool-call activity.
+//! Issue #3008 adds [`speculative_refuses`], the rule of a draw or a probe,
+//! and section 7 of `docs/design/DESIGN-2972-1-shadow.md` states it as V10.
 //!
 //! The kernel reads a call in three steps:
 //!
@@ -744,6 +746,32 @@ pub const fn receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: 
     read_only_mandate && scope_rank(scope) == 1 && role_rank(role) > 0
 }
 
+/// The speculative rule of a draw or a probe (V10, issue #3008).
+///
+/// `speculative` is true for a run with a draw or a probe. Such a run may
+/// dispatch a call only when the harness discards its change. So the call
+/// needs a `HarnessVerified` basis, the class `Clean` and a scope at or
+/// below `Internal`. That covers a trusted read and a `Clean` call of the
+/// harness, such as a confined sandbox.
+///
+/// - An app tool records `Declared`, so the rule refuses it. An app read
+///   is no trusted source, and an app workspace tool that declares `Clean`
+///   is not confined.
+/// - A `ReadOnly` scope above `Clean` is a contradiction, which the gate
+///   reads as `Internal`. The rule refuses it.
+/// - `verified` is the basis of the recorded class, as in [`role`].
+///
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn speculative_refuses(
+    speculative: bool,
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+) -> bool {
+    speculative && !(verified && scope_rank(scope) <= 1 && class.rank() == 0)
+}
+
 /// The fan-out bound of a round under `mode` (issue #3006).
 ///
 /// `bound` is the `parallel_children` bound of the task. Under `Enforce`
@@ -773,8 +801,8 @@ mod tests {
         Cell, Gate, Gated, Landed, Ledger, advance, boundary, cell_gate, clamp, emit, exceeds,
         fan_out_bound, final_gate, frozen, gated, gated_class, inside, join, leq, open_unit,
         opened, outcome_role, phase_rank, pivot_gate, receiver_refuses, record, resumed, role,
-        role_of, role_rank, scope_rank, settle, stricter, strike, table, trusted_retriable,
-        verified, violate, violated,
+        role_of, role_rank, scope_rank, settle, speculative_refuses, stricter, strike, table,
+        trusted_retriable, verified, violate, violated,
     };
     use crate::reversibility::{Basis, CallClass, Phase, RevMode, Reversibility, Role};
     use crate::tool::ToolEffect;
@@ -791,6 +819,48 @@ mod tests {
             assert_eq!(fan_out_bound(RevMode::Enforce, bound), bound.min(1));
             assert_eq!(fan_out_bound(RevMode::Unknown, bound), bound.min(1));
         }
+    }
+
+    /// V10 (issue #3008). A speculative run dispatches only a `HarnessVerified`
+    /// `Clean` call at or below `Internal`. That covers a trusted read and a
+    /// discarded `Clean` call. An app tool records `Declared`, so a draw
+    /// refuses it, a workspace tool that declares `Clean` included. A run
+    /// that is not speculative refuses nothing.
+    #[test]
+    fn a_speculative_run_admits_only_a_verified_clean_call() {
+        for scope in ToolEffect::ALL {
+            for class in [Reversibility::KNOWN.as_slice(), &[Reversibility::Unknown]].concat() {
+                for verified in [false, true] {
+                    assert!(!speculative_refuses(false, scope, class, verified));
+                    let admitted = verified
+                        && matches!(scope, ToolEffect::ReadOnly | ToolEffect::Internal)
+                        && class == Reversibility::Clean;
+                    assert_eq!(
+                        speculative_refuses(true, scope, class, verified),
+                        !admitted,
+                        "{scope:?} {class:?} {verified}"
+                    );
+                    if admitted {
+                        let local = role(scope, class, verified, false, false);
+                        assert_eq!(local, Role::Local, "an admitted call is Local");
+                    }
+                }
+            }
+        }
+        let workspace = declared_class_of(ToolEffect::Internal, Basis::Declared);
+        assert!(speculative_refuses(
+            true,
+            workspace.scope,
+            workspace.class,
+            verified(&workspace.basis)
+        ));
+    }
+
+    /// The recorded class of an app tool that declares `Clean` at `scope`.
+    fn declared_class_of(scope: ToolEffect, basis: Basis) -> CallClass {
+        let mut class = CallClass::new(scope, Reversibility::Clean, basis);
+        class.class = clamp(class.class, verified(&class.basis));
+        class
     }
 
     /// V9 (issue #3007). The receiver rule refuses exactly a shared

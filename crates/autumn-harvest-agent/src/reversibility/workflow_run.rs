@@ -109,12 +109,20 @@ pub struct Case<'a> {
 }
 
 impl Case<'_> {
-    /// Whether every draw effect is `ReadOnly`. An empty set allows no tool,
-    /// so it counts. Unknown draw effects do not.
+    /// Whether every draw effect is `ReadOnly`. See [`read_only_draws`].
     fn read_only_draws(self) -> bool {
-        self.draw_effects
-            .is_some_and(|effects| effects.iter().all(|effect| *effect == ToolEffect::ReadOnly))
+        read_only_draws(self.draw_effects)
     }
+}
+
+/// Whether every effect of `draw_effects` is `ReadOnly`.
+///
+/// An empty set allows no tool, so it counts. Unknown draw effects do not.
+/// A sweep and a batch of draws with effects wider than `ReadOnly` are one
+/// opaque P step under `Shadow` (issue #3008).
+#[must_use]
+pub fn read_only_draws(draw_effects: Option<&BTreeSet<ToolEffect>>) -> bool {
+    draw_effects.is_some_and(|effects| effects.iter().all(|effect| *effect == ToolEffect::ReadOnly))
 }
 
 impl WorkflowRun {

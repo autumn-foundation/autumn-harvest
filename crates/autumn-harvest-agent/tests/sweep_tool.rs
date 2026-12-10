@@ -435,3 +435,128 @@ async fn the_labels_that_an_item_exercised_join_the_parent() {
         ended.flow_labels
     );
 }
+
+/// A sweep of an opted-in run (issue #3008, the `sweep` rows of section 5.4
+/// of `docs/design/DESIGN-2972-0-types.md`).
+///
+/// Under `Shadow` a sweep whose draws may do more than read is one opaque P
+/// step of the unit of the caller. A sweep whose draws only read is Local.
+/// A refused sweep starts no child, so it is no step.
+mod reversibility {
+    use std::collections::BTreeSet;
+
+    use autumn_harvest_agent::ToolEffect;
+    use autumn_harvest_agent::reversibility::RevMode;
+
+    use super::*;
+
+    fn shadow_harness(model: Arc<TryFnModel>) -> AgentHarness {
+        harness(model)
+            .reversibility_ceiling(RevMode::Shadow)
+            .expect("phase 1 allows a Shadow ceiling")
+    }
+
+    fn shadow_task() -> AgentTask {
+        let mut task = task(Some(setting(1_000)));
+        task.reversibility = Some(RevMode::Shadow);
+        task
+    }
+
+    /// Run `task` to its end, check that its history replays strictly, and
+    /// return its counters with the runtime and the run.
+    async fn counters(
+        model: &Arc<TryFnModel>,
+        task: &AgentTask,
+        rt: &mut autumn_harvest_sqlite::SqliteRuntime,
+    ) -> (Value, autumn_harvest_sqlite::ExecutionId) {
+        let exec = sqlite::start(rt, task).unwrap();
+        let ended = report(rt.run_until_blocked(exec).await.unwrap());
+        assert_eq!(ended.stop, AgentStop::Completed);
+        let replay = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_execution_id(exec)
+            .with_state(shadow_harness(Arc::clone(model)))
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(replay.status, ReplayStatus::ReplaySucceeded),
+            "{replay}"
+        );
+        let counters = serde_json::to_value(&ended.reversibility).unwrap();
+        (counters, exec)
+    }
+
+    /// The effects of the draws are not known before the sweep runs, so
+    /// a sweep of a caller with no effect bound is one opaque P step. Each
+    /// item carries the mode to its draws.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shadow_sweep_with_write_effects_counts_one_opaque_p_step() {
+        let model = model(three_items());
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, shadow_harness(Arc::clone(&model)));
+        let (counters, exec) = counters(&model, &shadow_task(), &mut rt).await;
+        assert_eq!(counters["opaque_steps"], json!(1), "{counters}");
+        let sweeps = child_inputs(&rt, exec, "agent_sweep");
+        let (sweep_id, input) = &sweeps[0];
+        assert_eq!(input["reversibility"], json!("shadow"));
+        for (_, item) in child_inputs(&rt, *sweep_id, "agent_sample") {
+            assert_eq!(item["reversibility"], json!("shadow"), "{item}");
+        }
+    }
+
+    /// A caller whose effects only read gives read-only draws, so its
+    /// sweep is Local and counts no opaque step.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_sweep_counts_no_opaque_step() {
+        let model = model(three_items());
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, shadow_harness(Arc::clone(&model)));
+        let mut task = shadow_task();
+        task.allowed_effects = Some(BTreeSet::from([ToolEffect::ReadOnly]));
+        let (counters, _) = counters(&model, &task, &mut rt).await;
+        assert!(counters.get("opaque_steps").is_none(), "{counters}");
+        assert_eq!(
+            counters["calls"],
+            json!({"harness_verified": {"internal_clean": 1}}),
+            "a read-only sweep is a verified Local call"
+        );
+    }
+
+    /// A sweep that the workflow refuses starts no child. It is no step,
+    /// so it neither commits the unit nor counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_sweep_is_no_step() {
+        let four = json!({
+            "instruction": "Summarize.",
+            "items": [
+                {"label": "a", "source": "1"},
+                {"label": "b", "source": "2"},
+                {"label": "c", "source": "3"},
+                {"label": "d", "source": "4"}
+            ]
+        });
+        let model = model(four);
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, shadow_harness(Arc::clone(&model)));
+        let (counters, exec) = counters(&model, &shadow_task(), &mut rt).await;
+        assert!(counters.get("opaque_steps").is_none(), "{counters}");
+        assert!(
+            child_inputs(&rt, exec, "agent_sweep").is_empty(),
+            "a refused sweep starts no child"
+        );
+    }
+
+    /// A caller with no opt-in sends no mode to its sweep, so the child
+    /// input keeps its bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sweep_with_no_opt_in_sends_no_mode() {
+        let model = model(three_items());
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, harness(Arc::clone(&model)));
+        let exec = sqlite::start(&mut rt, &task(Some(setting(1_000)))).unwrap();
+        let ended = report(rt.run_until_blocked(exec).await.unwrap());
+        assert_eq!(ended.reversibility, None);
+        let sweeps = child_inputs(&rt, exec, "agent_sweep");
+        assert!(sweeps[0].1.get("reversibility").is_none());
+    }
+}

@@ -6,7 +6,7 @@
 //! `crates/autumn-harvest-agent/src/reversibility/kernel.rs` and the class
 //! rank in `crates/autumn-harvest-agent/src/reversibility/class.rs`. Each
 //! copy equals its spec. The theorems state V1 to V6 of section 7 of
-//! `docs/design/DESIGN-2972-0-types.md`, and V7 of section 7 of
+//! `docs/design/DESIGN-2972-0-types.md`, and V7 to V10 of section 7 of
 //! `docs/design/DESIGN-2972-1-shadow.md`:
 //!
 //! - V1. The product of the scope ladder and the class chain is a lattice.
@@ -46,6 +46,10 @@
 //!   `HarnessVerified` is never Local. The receiver rule `receiver_refuses`
 //!   holds exactly for a shared `Internal` call under a read-only mandate
 //!   (issues #2994 and #3007).
+//! - V10. A draw or a probe is speculative. It admits a call only with a
+//!   `HarnessVerified` basis, the class `Clean` and a scope at or below
+//!   `Internal`. Each admitted call is Local. The rule refuses each app
+//!   tool, and it is monotone (`speculative_refuses`, issue #3008).
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -1547,6 +1551,98 @@ pub proof fn theorem_the_receiver_rule_refuses_exactly_a_shared_internal_call(
             ToolEffect::Internal,
             spec_role(ToolEffect::Internal, Reversibility::Irreversible, false, false, false),
         ),
+{
+}
+
+/// The speculative rule of a draw or a probe (V10): a speculative run
+/// refuses each call that the harness does not discard.
+pub open spec fn spec_speculative_refuses(
+    speculative: bool,
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+) -> bool {
+    speculative && !(verified && spec_scope_rank(scope) <= 1 && class == Reversibility::Clean)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs speculative_refuses
+pub fn speculative_refuses(
+    speculative: bool,
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+) -> (r: bool)
+    ensures
+        r == spec_speculative_refuses(speculative, scope, class, verified),
+{
+    speculative && !(verified && scope_rank(scope) <= 1 && class.rank() == 0)
+}
+
+/// V10. A speculative run admits a call only when its basis is
+/// `HarnessVerified`, its class is `Clean` and its scope is at or below
+/// `Internal`. Each admitted call is Local, so the harness discards it.
+/// A run that is not speculative refuses no call (issue #3008).
+pub proof fn theorem_a_speculative_run_passes_only_a_discarded_call(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    confined: bool,
+    retriable: bool,
+)
+    ensures
+        !spec_speculative_refuses(true, scope, class, verified) ==> (verified && class
+            == Reversibility::Clean && spec_scope_rank(scope) <= 1 && spec_role(
+            scope,
+            class,
+            verified,
+            confined,
+            retriable,
+        ) == Role::Local),
+        !spec_speculative_refuses(false, scope, class, verified),
+{
+}
+
+/// V10. A speculative run refuses each call that is not `HarnessVerified`.
+/// So it refuses each app tool: an app read, and an app workspace tool
+/// that declares `Clean`. It also refuses a `ReadOnly` scope above `Clean`
+/// and each scope above `Internal`, whatever the basis.
+pub proof fn theorem_a_speculative_run_refuses_each_call_it_cannot_discard(
+    scope: ToolEffect,
+    class: Reversibility,
+)
+    ensures
+        spec_speculative_refuses(true, scope, class, false),
+        spec_speculative_refuses(true, ToolEffect::ReadOnly, Reversibility::Clean, false),
+        spec_speculative_refuses(true, ToolEffect::Internal, Reversibility::Clean, false),
+        class != Reversibility::Clean ==> spec_speculative_refuses(
+            true,
+            ToolEffect::ReadOnly,
+            class,
+            true,
+        ),
+        spec_speculative_refuses(true, ToolEffect::Write, class, true),
+        spec_speculative_refuses(true, ToolEffect::External, class, true),
+{
+}
+
+/// V10. The speculative rule is monotone. A wider scope, a higher class or
+/// a basis that is not `HarnessVerified` never clears a refusal.
+pub proof fn theorem_the_speculative_rule_is_monotone(
+    speculative: bool,
+    a_scope: ToolEffect,
+    a_class: Reversibility,
+    a_verified: bool,
+    b_scope: ToolEffect,
+    b_class: Reversibility,
+    b_verified: bool,
+)
+    requires
+        spec_speculative_refuses(speculative, a_scope, a_class, a_verified),
+        spec_scope_rank(a_scope) <= spec_scope_rank(b_scope),
+        spec_class_rank(a_class) <= spec_class_rank(b_class),
+        b_verified ==> a_verified,
+    ensures
+        spec_speculative_refuses(speculative, b_scope, b_class, b_verified),
 {
 }
 

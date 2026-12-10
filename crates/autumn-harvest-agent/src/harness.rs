@@ -36,7 +36,7 @@ use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
 use crate::reversibility::{
     CallClass, CeilingRefused, Modifiers, RevMode, RevTurn, Waiver, WaiverRefused, check_ceiling,
-    check_waiver, recheck, recorded_class, waived, with_table,
+    check_waiver, recheck, recorded_class, waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -2257,7 +2257,8 @@ struct Table<'a> {
 
 impl Table<'_> {
     /// The decision of a call to `tool` of class `class` after the table
-    /// layer. The app layers decided `app`.
+    /// layer and the speculative rule (issue #3008). The app layers decided
+    /// `app`.
     ///
     /// When a live waiver lowers the cell, the index of the call joins
     /// `turn.waived`. The workflow reads that index back, so it computes
@@ -2283,7 +2284,8 @@ impl Table<'_> {
             waived: lowered,
             attended,
         };
-        with_table(self.rev.mode, app, class, modifiers)
+        let decision = with_table(self.rev.mode, app, class, modifiers);
+        with_run_rules(self.rev.mode, decision, class, self.rev.speculative)
     }
 }
 

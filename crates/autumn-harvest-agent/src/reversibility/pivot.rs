@@ -232,7 +232,8 @@ pub fn boundary_text(unit: &UnitState) -> String {
 /// It counts only when term 4 asks and the table term and the recorded
 /// decision both allow. A call adds to at most one added-load count, so a
 /// call that the table or the app layers already gate does not count.
-/// The speculative rule and the receiver rule come with later tickets.
+/// A call that a run rule refused counted there, so the caller skips it
+/// (issues #3007 and #3008).
 pub const fn pivot_load(pivot: Gate, table: Gate, recorded: Gate) -> bool {
     matches!(pivot, Gate::Ask) && matches!(table, Gate::Allow) && matches!(recorded, Gate::Allow)
 }

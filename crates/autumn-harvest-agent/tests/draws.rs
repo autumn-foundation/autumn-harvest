@@ -556,3 +556,146 @@ fn a_run_with_no_draw_records_no_draw_field() {
             .is_none()
     );
 }
+
+/// The speculative rule of a draw (issue #3008, section 5.5 of
+/// `docs/design/DESIGN-2972-1-shadow.md`).
+///
+/// A draw may dispatch only a trusted `ReadOnly` call or a `HarnessVerified`
+/// `Clean` call that the harness discards. This module holds the `Shadow`
+/// analog of the `draws.rs` row of section 9: each would-be refusal counts,
+/// and each call still runs.
+mod speculative {
+    use autumn_harvest_agent::reversibility::{RevMode, Reversibility};
+    use autumn_harvest_agent::{agent_model_turn_info, agent_tool_call_info};
+
+    use super::*;
+
+    /// The app tools of the draw. No draw can discard any of them:
+    ///
+    /// - `send` writes outside the run;
+    /// - `lookup` reads, but an app tool is no trusted source;
+    /// - `scratch` uses the workspace and declares `Clean`, but an app tool
+    ///   gets no `HarnessVerified` basis.
+    fn tools(ran: &Arc<Mutex<Vec<String>>>) -> Vec<Arc<dyn Tool>> {
+        let tool = |name: &'static str| {
+            let ran = Arc::clone(ran);
+            FnTool::new(name, "An app tool.", json!({"type": "object"}), move |_| {
+                ran.lock().unwrap().push(name.to_owned());
+                async { Ok(json!("ok")) }
+            })
+        };
+        vec![
+            tool("send")
+                .effect(ToolEffect::Write)
+                .reversibility(Reversibility::Irreversible)
+                .shared(),
+            tool("lookup")
+                .effect(ToolEffect::ReadOnly)
+                .reversibility(Reversibility::Clean)
+                .shared(),
+            tool("scratch")
+                .effect(ToolEffect::Internal)
+                .reversibility(Reversibility::Clean)
+                .uses_workspace()
+                .shared(),
+        ]
+    }
+
+    /// A model that calls each tool once, then answers.
+    fn model() -> Arc<TryFnModel> {
+        TryFnModel::new(|request| {
+            if answered(request) {
+                answer("done", 1)
+            } else {
+                calls(
+                    &[
+                        ("c1", "send", json!({})),
+                        ("c2", "lookup", json!({})),
+                        ("c3", "scratch", json!({})),
+                    ],
+                    1,
+                )
+            }
+        })
+    }
+
+    fn harness(ran: &Arc<Mutex<Vec<String>>>) -> AgentHarness {
+        tools(ran)
+            .into_iter()
+            .fold(AgentHarness::new(model()), AgentHarness::tool)
+            .reversibility_ceiling(RevMode::Shadow)
+            .expect("phase 1 allows a Shadow ceiling")
+    }
+
+    /// The `rev` input of each activity named `name` in the draw run of
+    /// `exec`.
+    fn rev_inputs(rt: &SqliteRuntime, exec: ExecutionId, name: &str) -> Vec<Value> {
+        histories(rt, exec)
+            .into_iter()
+            .skip(1)
+            .flat_map(|(_, _, events)| events)
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled {
+                    name: scheduled,
+                    input,
+                    ..
+                } if scheduled == name => Some(input.get("rev").cloned().unwrap_or(Value::Null)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Under `Shadow` a draw runs each call as today. The report counts the
+    /// three calls that `Enforce` would refuse, and no would-be Ask of the
+    /// table for them. Each request tells the activity that the run is
+    /// speculative. The parent and the draw replay strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shadow_draw_counts_its_would_be_refusals_and_runs_each_call() {
+        let (_dir, db) = fresh_db();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = runtime(&db, harness(&ran));
+        let mut task = AgentTask::new("act");
+        task.reversibility = Some(RevMode::Shadow);
+        let (exec, ended) = draw(&mut rt, &task, &[0]).await;
+        let report = reports(ended).remove(0);
+        assert_eq!(report.stop, AgentStop::Completed);
+        let mut ran = ran.lock().unwrap().clone();
+        ran.sort();
+        assert_eq!(ran, ["lookup", "scratch", "send"], "each call runs");
+        let counters = serde_json::to_value(&report.reversibility).unwrap();
+        assert_eq!(counters["speculative_refusals"], json!(3), "{counters}");
+        assert!(counters.get("would_ask").is_none(), "{counters}");
+        assert!(counters.get("receiver_refusals").is_none(), "{counters}");
+        let turns = rev_inputs(&rt, exec, agent_model_turn_info().name);
+        assert!(!turns.is_empty(), "the draw runs a model turn");
+        assert!(
+            turns.iter().all(|rev| rev["speculative"] == json!(true)),
+            "{turns:?}"
+        );
+        let tool_calls = rev_inputs(&rt, exec, agent_tool_call_info().name);
+        assert_eq!(tool_calls.len(), 3);
+        assert!(
+            tool_calls
+                .iter()
+                .all(|rev| rev["speculative"] == json!(true)),
+            "{tool_calls:?}"
+        );
+        replays(histories(&rt, exec)).await;
+    }
+
+    /// A draw with no opt-in counts nothing and sends no reversibility
+    /// input, so its history keeps its bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draw_with_no_opt_in_counts_nothing() {
+        let (_dir, db) = fresh_db();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = runtime(&db, harness(&ran));
+        let (exec, ended) = draw(&mut rt, &AgentTask::new("act"), &[0]).await;
+        let report = reports(ended).remove(0);
+        assert_eq!(report.reversibility, None);
+        assert_eq!(ran.lock().unwrap().len(), 3);
+        let turns = rev_inputs(&rt, exec, agent_model_turn_info().name);
+        assert!(turns.iter().all(Value::is_null), "{turns:?}");
+        replays(histories(&rt, exec)).await;
+    }
+}

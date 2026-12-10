@@ -49,6 +49,26 @@ pub const NO_DECISION: &str = "no recorded decision";
 /// Local.
 pub const RECEIVER_READ_ONLY: &str = "this run may only read data";
 
+/// The reason of the `Enforce` denial of the speculative rule (issue
+/// #3008). A draw or a probe may only dispatch a call whose change the
+/// harness discards.
+pub const SPECULATIVE: &str = "a draw or a probe may only run a call that it can discard";
+
+/// The run rules: term 3 of the final rule of the policy table (hub
+/// section 1.4).
+///
+/// Each rule reads a recorded fact of the run, so the workflow computes the
+/// same answer on replay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunRules {
+    /// The `read_only` flag of the task mandate. The receiver rule reads it
+    /// (issue #3007).
+    pub read_only_mandate: bool,
+    /// The run is a draw or a probe. The speculative rule reads it (issue
+    /// #3008).
+    pub speculative: bool,
+}
+
 /// The modifiers of a table cell that the turn records.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers {
@@ -219,6 +239,48 @@ pub fn with_table(
     }
 }
 
+/// The decision that the model-turn activity records after the run rules,
+/// for a call of `class` whose earlier layers decided `decision`.
+///
+/// The activity knows one run rule: the speculative rule of a draw or a
+/// probe (issue #3008). Under `Enforce` it denies each call of a
+/// speculative run that [`speculative`] refuses. A tie keeps `decision`, so
+/// a table Deny or an app Deny keeps its own reason. Under any other mode
+/// the decision stays, and the workflow counts the would-be refusal.
+pub fn with_run_rules(
+    mode: RevMode,
+    decision: ToolDecision,
+    class: &CallClass,
+    speculative_run: bool,
+) -> ToolDecision {
+    match acting(mode) {
+        RevMode::Enforce if speculative(speculative_run, class) => strictest(
+            decision,
+            ToolDecision::Deny {
+                reason: SPECULATIVE.to_owned(),
+            },
+        ),
+        RevMode::Off | RevMode::Shadow | RevMode::Enforce | RevMode::Unknown => decision,
+    }
+}
+
+/// Whether the speculative rule refuses a call of `class` in a run that is
+/// speculative when `speculative_run` holds (V10, issue #3008).
+///
+/// A draw or a probe dispatches only a `HarnessVerified` `Clean` call at or
+/// below `Internal`, whose change the harness discards. An app tool records
+/// `Declared`, so the rule refuses it, a workspace tool that declares
+/// `Clean` included.
+#[must_use]
+pub const fn speculative(speculative_run: bool, class: &CallClass) -> bool {
+    kernel::speculative_refuses(
+        speculative_run,
+        class.scope,
+        class.class,
+        kernel::verified(&class.basis),
+    )
+}
+
 /// The gate of an app decision.
 const fn gate_of(decision: &ToolDecision) -> Gate {
     match decision {
@@ -249,13 +311,19 @@ const fn gate_of(decision: &ToolDecision) -> Gate {
 /// - A turn with calls and no classes counts in `unclassified_turns`.
 ///   Under `Enforce` each of its calls that the workflow does not run
 ///   itself is denied with [`UNCLASSIFIED`].
-/// - `read_only_mandate` is the `read_only` flag of the task mandate. The
-///   receiver rule then refuses each `Internal` call that is not Local
-///   (issue #3007). Under `Enforce` such a call is denied with
+/// - `rules` holds the facts of the run rules. With a read-only mandate the
+///   receiver rule refuses each `Internal` call that is not Local (issue
+///   #3007). Under `Enforce` such a call is denied with
 ///   [`RECEIVER_READ_ONLY`], so no waiver, no `attended` and no app Allow
 ///   lowers it. Under `Shadow` it counts in `receiver_refusals`.
+/// - In a draw or a probe the speculative rule refuses each call that the
+///   harness does not discard (issue #3008). Under `Enforce` such a call is
+///   denied with [`SPECULATIVE`]. The activity denies it too, so the
+///   recorded Deny of the rule is no app Deny. Under `Shadow` it counts in
+///   `speculative_refusals`.
 /// - A call adds to one load count at most. A table Deny wins, then the
-///   receiver rule, then a table Ask. An app Deny adds no load.
+///   speculative rule, then the receiver rule, then a table Ask. An app
+///   Deny adds no load.
 /// - Under `Enforce` the result holds one decision for each call. Under
 ///   `Shadow` it is `None`, so the recorded decisions stand.
 ///
@@ -269,7 +337,7 @@ pub fn read_turn(
     turn: &ModelTurn,
     workflow: &[Option<CallClass>],
     attended: bool,
-    read_only_mandate: bool,
+    rules: RunRules,
     rev: &mut RevCounters,
 ) -> Option<Vec<ToolDecision>> {
     if !run.is_on() {
@@ -311,11 +379,15 @@ pub fn read_turn(
         } else {
             term.rank() > gate_of(&recorded).rank()
         };
-        let refused = receiver(read_only_mandate, class);
-        let denied = gate_of(&recorded) == Gate::Deny;
+        let refusal = Refusal::of(rules, class);
+        // Under `Enforce` the activity denies a call of a speculative run
+        // itself. That Deny is term 3, not an app Deny.
+        let denied = gate_of(&recorded) == Gate::Deny && recorded != speculative_deny();
         if added && term == Gate::Deny {
             rev.add_load(term, kernel::gated_class(Some(class)));
-        } else if refused && !denied {
+        } else if refusal.speculative && !denied {
+            rev.speculative_refusals = rev.speculative_refusals.saturating_add(1);
+        } else if refusal.receiver && !denied {
             rev.receiver_refusals = rev.receiver_refusals.saturating_add(1);
         } else if added {
             rev.add_load(term, kernel::gated_class(Some(class)));
@@ -325,7 +397,50 @@ pub fn read_turn(
         } else {
             recorded
         };
-        decisions.push(if refused {
+        decisions.push(refusal.apply(decision));
+    }
+    enforce.then_some(decisions)
+}
+
+/// The `Enforce` Deny of the speculative rule.
+fn speculative_deny() -> ToolDecision {
+    ToolDecision::Deny {
+        reason: SPECULATIVE.to_owned(),
+    }
+}
+
+/// The answers of the run rules for one call: term 3 of the final rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refusal {
+    /// The speculative rule refused the call (issue #3008).
+    speculative: bool,
+    /// The receiver rule refused the call (issue #3007).
+    receiver: bool,
+}
+
+impl Refusal {
+    /// The answers of `rules` for a call of `class`.
+    const fn of(rules: RunRules, class: &CallClass) -> Self {
+        Self {
+            speculative: speculative(rules.speculative, class),
+            receiver: receiver(rules.read_only_mandate, class),
+        }
+    }
+
+    /// Whether a run rule refused the call.
+    const fn any(self) -> bool {
+        self.speculative || self.receiver
+    }
+
+    /// `decision` after the `Enforce` Deny of each rule that refused the
+    /// call. A tie keeps the earlier Deny and its reason.
+    fn apply(self, decision: ToolDecision) -> ToolDecision {
+        let decision = if self.speculative {
+            strictest(decision, speculative_deny())
+        } else {
+            decision
+        };
+        if self.receiver {
             strictest(
                 decision,
                 ToolDecision::Deny {
@@ -334,9 +449,8 @@ pub fn read_turn(
             )
         } else {
             decision
-        });
+        }
     }
-    enforce.then_some(decisions)
 }
 
 /// Whether the receiver rule refuses a call of `class` in a run whose
@@ -379,23 +493,24 @@ pub struct Bound {
     /// Term 1 of the final rule: the table cell after the modifiers. A
     /// call with no class reads the top cell, which asks.
     pub table: Gate,
-    /// Term 3 of the final rule refused the call: the receiver rule of a
-    /// run with a read-only mandate (issue #3007). The pivot rule then adds
-    /// no load of its own.
+    /// Term 3 of the final rule refused the call. That term is the receiver
+    /// rule of a run with a read-only mandate (issue #3007). It is also the
+    /// speculative rule of a draw or a probe (issue #3008). The pivot rule
+    /// then adds no load of its own.
     pub refused: bool,
 }
 
 /// The bound of each call of a recorded turn of an opted-in run.
 ///
-/// `workflow`, `attended` and `read_only_mandate` are the inputs of
-/// [`read_turn`], which reads the turn first. So each recorded class is already known to be inside
-/// the vocab. An `Off` run reads nothing and gets an empty list.
+/// `workflow`, `attended` and `rules` are the inputs of [`read_turn`],
+/// which reads the turn first. So each recorded class is already known to
+/// be inside the vocab. An `Off` run reads nothing and gets an empty list.
 pub fn bounds(
     run: RevRun,
     turn: &ModelTurn,
     workflow: &[Option<CallClass>],
     attended: bool,
-    read_only_mandate: bool,
+    rules: RunRules,
 ) -> Vec<Bound> {
     if !run.is_on() {
         return Vec::new();
@@ -412,7 +527,7 @@ pub fn bounds(
             Bound {
                 class: class.cloned(),
                 table,
-                refused: class.is_some_and(|class| receiver(read_only_mandate, class)),
+                refused: class.is_some_and(|class| Refusal::of(rules, class).any()),
             }
         })
         .collect()
@@ -434,7 +549,7 @@ mod tests {
     use autumn_harvest::time::Timestamp;
 
     use super::{
-        Bound, Modifiers, UNCLASSIFIED, bounds, emit_class, read_turn, recorded_class,
+        Bound, Modifiers, RunRules, UNCLASSIFIED, bounds, emit_class, read_turn, recorded_class,
         table_decision, table_term, waived, with_table,
     };
     use crate::message::{ContentPart, StopReason, TokenUsage};
@@ -584,8 +699,14 @@ mod tests {
                         for (run, recorded) in [(SHADOW, shadow), (ENFORCE, enforce)] {
                             let mut rev = RevCounters::default();
                             let recorded_turn = turn(vec![recorded.clone()], vec![call.clone()]);
-                            let out =
-                                read_turn(run, &recorded_turn, &[None], false, false, &mut rev);
+                            let out = read_turn(
+                                run,
+                                &recorded_turn,
+                                &[None],
+                                false,
+                                RunRules::default(),
+                                &mut rev,
+                            );
                             let kept = (run.mode == RevMode::Enforce).then(|| vec![recorded]);
                             assert_eq!(out, kept, "{call:?} {gate:?} {run:?}");
                             assert_eq!(rev.would_ask, ask, "{call:?} {gate:?} {run:?}");
@@ -623,7 +744,14 @@ mod tests {
         let mut rev = RevCounters::default();
         let recorded = turn(vec![shadow], vec![call]);
         assert_eq!(
-            read_turn(SHADOW, &recorded, &[None], false, false, &mut rev),
+            read_turn(
+                SHADOW,
+                &recorded,
+                &[None],
+                false,
+                RunRules::default(),
+                &mut rev
+            ),
             None
         );
         assert_eq!(rev.would_ask, cells("external_irreversible"));
@@ -653,7 +781,14 @@ mod tests {
 
         let mut rev = RevCounters::default();
         assert_eq!(
-            read_turn(SHADOW, &recorded, &workflow, false, false, &mut rev),
+            read_turn(
+                SHADOW,
+                &recorded,
+                &workflow,
+                false,
+                RunRules::default(),
+                &mut rev
+            ),
             None
         );
         assert_eq!(rev.would_ask, cells("internal_irreversible"));
@@ -668,7 +803,14 @@ mod tests {
         );
 
         let mut rev = RevCounters::default();
-        let out = read_turn(ENFORCE, &recorded, &workflow, false, false, &mut rev);
+        let out = read_turn(
+            ENFORCE,
+            &recorded,
+            &workflow,
+            false,
+            RunRules::default(),
+            &mut rev,
+        );
         assert_eq!(
             out,
             Some(vec![
@@ -683,7 +825,14 @@ mod tests {
         let mut waived = recorded;
         waived.waived = vec![0];
         let mut rev = RevCounters::default();
-        let out = read_turn(ENFORCE, &waived, &workflow, false, false, &mut rev);
+        let out = read_turn(
+            ENFORCE,
+            &waived,
+            &workflow,
+            false,
+            RunRules::default(),
+            &mut rev,
+        );
         assert_eq!(
             out.and_then(|decisions| decisions.into_iter().next()),
             Some(table_decision(Gate::Ask, &durable))
@@ -706,14 +855,28 @@ mod tests {
 
         let mut rev = RevCounters::default();
         assert_eq!(
-            read_turn(SHADOW, &recorded, &workflow, false, false, &mut rev),
+            read_turn(
+                SHADOW,
+                &recorded,
+                &workflow,
+                false,
+                RunRules::default(),
+                &mut rev
+            ),
             None
         );
         assert_eq!(rev.unclassified_turns, 1);
         assert!(rev.would_ask.is_empty());
 
         let mut rev = RevCounters::default();
-        let out = read_turn(ENFORCE, &recorded, &workflow, false, false, &mut rev);
+        let out = read_turn(
+            ENFORCE,
+            &recorded,
+            &workflow,
+            false,
+            RunRules::default(),
+            &mut rev,
+        );
         assert_eq!(
             out,
             Some(vec![
@@ -729,7 +892,10 @@ mod tests {
         // A turn with no calls has no classes and is not unclassified.
         let mut rev = RevCounters::default();
         let empty = turn(Vec::new(), Vec::new());
-        assert_eq!(read_turn(SHADOW, &empty, &[], false, false, &mut rev), None);
+        assert_eq!(
+            read_turn(SHADOW, &empty, &[], false, RunRules::default(), &mut rev),
+            None
+        );
         assert!(rev.is_empty());
     }
 
@@ -756,7 +922,7 @@ mod tests {
         recorded.waived = vec![0, 1];
         let workflow = [None, Some(inline.clone())];
         assert_eq!(
-            bounds(SHADOW, &recorded, &workflow, false, false),
+            bounds(SHADOW, &recorded, &workflow, false, RunRules::default()),
             vec![
                 Bound {
                     class: Some(email),
@@ -772,7 +938,7 @@ mod tests {
         );
         recorded.classes.clear();
         assert_eq!(
-            bounds(SHADOW, &recorded, &[None, None], false, false),
+            bounds(SHADOW, &recorded, &[None, None], false, RunRules::default()),
             vec![
                 Bound {
                     class: None,
@@ -783,7 +949,13 @@ mod tests {
             ]
         );
         assert_eq!(
-            bounds(RevRun::OFF, &recorded, &[None, None], false, false),
+            bounds(
+                RevRun::OFF,
+                &recorded,
+                &[None, None],
+                false,
+                RunRules::default()
+            ),
             []
         );
     }
@@ -794,7 +966,14 @@ mod tests {
         let mut rev = RevCounters::default();
         let recorded = turn(vec![ToolDecision::Allow], Vec::new());
         assert_eq!(
-            read_turn(RevRun::OFF, &recorded, &[None], false, false, &mut rev),
+            read_turn(
+                RevRun::OFF,
+                &recorded,
+                &[None],
+                false,
+                RunRules::default(),
+                &mut rev
+            ),
             None
         );
         assert!(rev.is_empty());
@@ -820,13 +999,27 @@ mod tests {
             vec![clean, wide],
         );
         let mut rev = RevCounters::default();
-        read_turn(SHADOW, &recorded, &[None, None], true, false, &mut rev);
+        read_turn(
+            SHADOW,
+            &recorded,
+            &[None, None],
+            true,
+            RunRules::default(),
+            &mut rev,
+        );
         assert_eq!(rev.would_ask, cells("external_irreversible"));
         assert_eq!(rev.attended_calls, rev.calls);
 
         recorded.waived = vec![1];
         let mut rev = RevCounters::default();
-        read_turn(SHADOW, &recorded, &[None, None], true, false, &mut rev);
+        read_turn(
+            SHADOW,
+            &recorded,
+            &[None, None],
+            true,
+            RunRules::default(),
+            &mut rev,
+        );
         assert!(rev.would_ask.is_empty(), "{rev:?}");
     }
 
@@ -1024,7 +1217,7 @@ mod tests {
             &recorded,
             &[None],
             false,
-            false,
+            RunRules::default(),
             &mut RevCounters::default(),
         );
     }
@@ -1044,7 +1237,7 @@ mod tests {
             &recorded,
             &[None],
             false,
-            false,
+            RunRules::default(),
             &mut RevCounters::default(),
         );
     }
@@ -1094,5 +1287,254 @@ mod tests {
         assert_eq!(emitted.class, Reversibility::Irreversible);
         assert_eq!(emitted.basis, Basis::Declared);
         assert_eq!(emitted.declared, None);
+    }
+}
+
+#[cfg(test)]
+mod speculative_tests {
+    use serde_json::json;
+
+    use super::{RECEIVER_READ_ONLY, RunRules, SPECULATIVE, bounds, read_turn, with_run_rules};
+    use crate::message::{ContentPart, StopReason, TokenUsage};
+    use crate::policy::ToolDecision;
+    use crate::reversibility::{
+        Basis, CallClass, RevCounters, RevMode, RevRun, Reversibility, WorkflowRun,
+        workflow_run::Case,
+    };
+    use crate::tool::ToolEffect;
+    use crate::types::ModelTurn;
+
+    const SHADOW: RevRun = RevRun {
+        mode: RevMode::Shadow,
+        vocab: 1,
+    };
+
+    const ENFORCE: RevRun = RevRun {
+        mode: RevMode::Enforce,
+        vocab: 1,
+    };
+
+    const DRAW: RunRules = RunRules {
+        read_only_mandate: false,
+        speculative: true,
+    };
+
+    fn turn(decisions: Vec<ToolDecision>, classes: Vec<CallClass>) -> ModelTurn {
+        let content = (0..decisions.len())
+            .map(|at| ContentPart::ToolCall {
+                id: format!("c{at}"),
+                name: format!("tool{at}"),
+                arguments: json!({}),
+            })
+            .collect();
+        ModelTurn {
+            decisions,
+            classes,
+            ..ModelTurn::reply(content, StopReason::ToolUse, TokenUsage::default())
+        }
+    }
+
+    fn deny(reason: &str) -> ToolDecision {
+        ToolDecision::Deny {
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// The recorded class of an app tool that declares `Clean`.
+    fn app(scope: ToolEffect) -> CallClass {
+        let mut class = CallClass::new(scope, Reversibility::Irreversible, Basis::Declared);
+        class.declared = Some(Reversibility::Clean);
+        class
+    }
+
+    /// A trusted read: a built-in `ReadOnly` call on the fixed list.
+    fn trusted_read() -> CallClass {
+        CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        )
+    }
+
+    const fn case() -> Case<'static> {
+        Case {
+            mode: RevMode::Shadow,
+            read_only_mandate: false,
+            draw_effects: None,
+        }
+    }
+
+    /// The calls of one draw turn, as the activity sees them. The app write
+    /// and the app read each ask at the table. The third app call has an
+    /// app Deny. Then a trusted read, an inline delegation and a durable
+    /// delegation, which the workflow runs itself.
+    fn draw_turn(recorded: [ToolDecision; 3]) -> (ModelTurn, Vec<Option<CallClass>>) {
+        let [write, read, denied] = recorded;
+        let stand_in = app(ToolEffect::Internal);
+        let turn = turn(
+            vec![
+                write,
+                read,
+                denied,
+                ToolDecision::Allow,
+                ToolDecision::Allow,
+                ToolDecision::Allow,
+            ],
+            vec![
+                app(ToolEffect::Write),
+                app(ToolEffect::ReadOnly),
+                app(ToolEffect::Write),
+                trusted_read(),
+                stand_in.clone(),
+                stand_in,
+            ],
+        );
+        let workflow = vec![
+            None,
+            None,
+            None,
+            None,
+            Some(WorkflowRun::InlineDelegate.class(case())),
+            Some(WorkflowRun::DurableDelegate.class(case())),
+        ];
+        (turn, workflow)
+    }
+
+    /// V10 under `Shadow` (issue #3008). Each call that a draw cannot
+    /// discard counts once in `speculative_refusals`, and not again as a
+    /// would-be Ask of the table. An app Deny adds no load. A trusted read
+    /// and an inline delegation pass. The decisions stand.
+    #[test]
+    fn a_shadow_draw_counts_each_refusal_before_the_table_ask() {
+        let (recorded, workflow) = draw_turn([
+            ToolDecision::Allow,
+            ToolDecision::Allow,
+            deny("the app denies"),
+        ]);
+        let mut rev = RevCounters::default();
+        assert_eq!(
+            read_turn(SHADOW, &recorded, &workflow, false, DRAW, &mut rev),
+            None
+        );
+        assert_eq!(rev.speculative_refusals, 3, "{rev:?}");
+        assert!(rev.would_ask.is_empty(), "{rev:?}");
+        assert_eq!(rev.receiver_refusals, 0);
+
+        let refused: Vec<bool> = bounds(SHADOW, &recorded, &workflow, false, DRAW)
+            .iter()
+            .map(|bound| bound.refused)
+            .collect();
+        assert_eq!(refused, [true, true, true, false, false, true]);
+
+        // A run that is not speculative counts the same turn at the table.
+        let mut rev = RevCounters::default();
+        read_turn(
+            SHADOW,
+            &recorded,
+            &workflow,
+            false,
+            RunRules::default(),
+            &mut rev,
+        );
+        assert_eq!(rev.speculative_refusals, 0);
+        assert!(!rev.would_ask.is_empty());
+    }
+
+    /// The speculative rule wins over the receiver rule. A call adds one
+    /// load count at most.
+    #[test]
+    fn the_speculative_rule_counts_before_the_receiver_rule() {
+        let recorded = turn(vec![ToolDecision::Allow], vec![app(ToolEffect::Internal)]);
+        let both = RunRules {
+            read_only_mandate: true,
+            speculative: true,
+        };
+        let mut rev = RevCounters::default();
+        read_turn(SHADOW, &recorded, &[None], false, both, &mut rev);
+        assert_eq!(rev.speculative_refusals, 1);
+        assert_eq!(rev.receiver_refusals, 0);
+
+        let out = read_turn(ENFORCE, &recorded, &[None], false, both, &mut rev);
+        assert_eq!(out, Some(vec![deny(SPECULATIVE)]));
+        assert_ne!(SPECULATIVE, RECEIVER_READ_ONLY);
+    }
+
+    /// V10 under `Enforce`. The activity denies each app call that a draw
+    /// cannot discard, and the workflow denies such a call that it runs
+    /// itself. Each refusal counts once, and an app Deny adds no load.
+    #[test]
+    fn an_enforced_draw_denies_each_call_that_it_cannot_discard() {
+        let classes = draw_turn(std::array::from_fn(|_| ToolDecision::Allow))
+            .0
+            .classes;
+        let recorded = [0, 1, 2].map(|at| {
+            let app = if at == 2 {
+                deny("the app denies")
+            } else {
+                ToolDecision::Allow
+            };
+            with_run_rules(RevMode::Enforce, app, &classes[at], true)
+        });
+        assert_eq!(recorded[0], deny(SPECULATIVE));
+        assert_eq!(recorded[1], deny(SPECULATIVE));
+        assert_eq!(recorded[2], deny("the app denies"), "a tie keeps the app");
+        let (recorded, workflow) = draw_turn(recorded);
+        let mut rev = RevCounters::default();
+        let out = read_turn(ENFORCE, &recorded, &workflow, false, DRAW, &mut rev);
+        assert_eq!(
+            out,
+            Some(vec![
+                deny(SPECULATIVE),
+                deny(SPECULATIVE),
+                deny("the app denies"),
+                ToolDecision::Allow,
+                ToolDecision::Allow,
+                deny(SPECULATIVE),
+            ])
+        );
+        assert_eq!(rev.speculative_refusals, 3, "{rev:?}");
+        assert!(rev.would_ask.is_empty(), "{rev:?}");
+    }
+
+    /// The activity layer of the rule acts under `Enforce` only. `Shadow`,
+    /// `Off`, an `Unknown` request mode and a run that is not speculative
+    /// keep the decision. A trusted read and a confined call pass.
+    #[test]
+    fn the_activity_layer_denies_only_under_enforce() {
+        let write = app(ToolEffect::Write);
+        for mode in [RevMode::Off, RevMode::Shadow, RevMode::Unknown] {
+            assert_eq!(
+                with_run_rules(mode, ToolDecision::Allow, &write, true),
+                ToolDecision::Allow
+            );
+        }
+        assert_eq!(
+            with_run_rules(RevMode::Enforce, ToolDecision::Allow, &write, false),
+            ToolDecision::Allow
+        );
+        assert_eq!(
+            with_run_rules(RevMode::Enforce, ToolDecision::Allow, &write, true),
+            deny(SPECULATIVE)
+        );
+        let ask = ToolDecision::RequireApproval {
+            reason: "the app asks".to_owned(),
+        };
+        assert_eq!(
+            with_run_rules(RevMode::Enforce, ask, &write, true),
+            deny(SPECULATIVE)
+        );
+        let mut confined = CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        confined.confined = true;
+        for class in [trusted_read(), confined] {
+            assert_eq!(
+                with_run_rules(RevMode::Enforce, ToolDecision::Allow, &class, true),
+                ToolDecision::Allow
+            );
+        }
+        assert!(SPECULATIVE.contains("discard"));
     }
 }

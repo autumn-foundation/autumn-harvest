@@ -649,6 +649,37 @@ The rule binds in three places:
 Under `Shadow` the workflow only records the refusals. So under `Enforce` a
 speculative run never makes an `Unknown` outcome or a pending entry.
 
+As built (#3008):
+
+- The kernel body is `speculative && !(verified && scope_rank(scope) <= 1
+  && class.rank() == 0)`. A trusted read is a `HarnessVerified` `ReadOnly`
+  call. Phase 1 has no basis for a read that an operator pins, so the rule
+  refuses an app read until such a basis exists.
+- `RunRules` holds the receiver flag and the speculative flag of a run.
+  `read_turn` and `bounds` take it. A call adds one load count at most. A
+  table Deny wins, then the speculative rule, then the receiver rule, then
+  a table Ask. Under `Shadow` the call counts in `speculative_refusals`.
+- The model-turn activity adds the rule after the table layer, by
+  `with_run_rules`. The tool-call activity checks it first in its re-check
+  and refuses with `SPECULATIVE`. Both act under `Enforce` only.
+- `draw_task` takes the mode of the caller. Under `Enforce` and `Unknown`
+  a draw keeps only the `ReadOnly` effect, so an old worker still refuses
+  each write. `SampleInput` and `SweepInput` carry the mode as
+  `reversibility`. The field is absent for an `Off` run, so its bytes do
+  not change.
+- The `sweep` row reads the draw effects from `task.allowed_effects`. A
+  task with no bound gives P, which fails closed. Only a sweep that starts
+  its child folds as sent and counts one `opaque_steps`. A refusal before
+  the child folds as not run.
+- A strategy op of a durable agent counts one `opaque_steps` for a draw
+  batch that may write, under `Shadow`. The op has no run tree, so the
+  batch opens no unit.
+- An `Edit` of a workflow-run call reads the speculative rule again, as it
+  reads the receiver rule.
+- The activity tells its own speculative Deny from an app Deny by the
+  exact reason text. An app tool that denies with that text counts as a
+  speculative refusal.
+
 ## 6. Replay and upgrade
 
 Phase 1 allows `Shadow` only. The harness refuses an `Enforce` ceiling until

@@ -84,6 +84,13 @@
 //!   is not Local, by [`kernel::receiver_refuses`]. Under `Enforce` the
 //!   workflow denies the call with [`RECEIVER_READ_ONLY`]. Under `Shadow`
 //!   it counts the call in `receiver_refusals`.
+//! - A draw or a probe is speculative (issue #3008). It may dispatch only
+//!   a call that the harness discards, by [`kernel::speculative_refuses`].
+//!   Under `Enforce` the activity denies each other call with
+//!   [`SPECULATIVE`], and a draw keeps only the `ReadOnly` effect. Under
+//!   `Shadow` the workflow counts each such call in
+//!   `speculative_refusals`. A `sweep` call or a draw batch that may write
+//!   is one opaque P step.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -125,11 +132,11 @@ pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
 pub use mode::{CeilingRefused, effective};
 pub(crate) use mode::{RevRun, check_ceiling, read_mode};
-pub use turn::RECEIVER_READ_ONLY;
 pub(crate) use turn::{
-    Bound, Modifiers, NO_DECISION, bounds, read_turn, receiver, recorded_class, table_term, waived,
-    with_table,
+    Bound, Modifiers, NO_DECISION, RunRules, bounds, read_turn, receiver, recorded_class,
+    speculative, table_term, waived, with_run_rules, with_table,
 };
+pub use turn::{RECEIVER_READ_ONLY, SPECULATIVE};
 pub use unit::{Phase, Role};
 pub use waiver::{
     Waiver, WaiverRefused, WaiverSource, check_waiver, mandate_waivers, mcp_key, native_key,
@@ -139,7 +146,9 @@ pub use wire::{
     Demotion, IrreversibleEffect, OutcomeKind, RevCall, RevMode, RevTurn, SeedPhase, UnitSeed,
     UnknownCause, UnknownOutcome,
 };
-pub use workflow_run::{Case, TaskSetting, WORKFLOW_TOOLS, WorkflowRun, workflow_run};
+pub use workflow_run::{
+    Case, TaskSetting, WORKFLOW_TOOLS, WorkflowRun, read_only_draws, workflow_run,
+};
 
 #[cfg(test)]
 mod tests {

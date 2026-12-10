@@ -11,9 +11,11 @@
 //!   model-turn activity, and records it on each outcome of the call.
 //! - [`recheck`] gives the refusal under `Enforce`. Under `Shadow` the call
 //!   runs, and its outcome records any excess over the bound.
+//! - In a draw or a probe, [`recheck`] also applies the speculative rule
+//!   to the live class (issue #3008).
 
 use super::kernel::{self, Cell};
-use super::turn::acting;
+use super::turn::{SPECULATIVE, acting, speculative};
 use super::{CallClass, RevCall, RevMode, RevRun, Reversibility};
 use crate::tool::ToolEffect;
 
@@ -57,6 +59,9 @@ pub fn rev_call(run: RevRun, class: Option<&CallClass>, speculative: bool) -> Op
 /// The request mode acts as the model-turn activity reads it, so an
 /// `Unknown` mode acts as `Shadow` in phase 1. Under `Enforce`:
 ///
+/// - a call of a draw or a probe whose live class the harness does not
+///   discard gives [`SPECULATIVE`] (V10, issue #3008). A new turn does not
+///   change that answer, so it comes first;
 /// - a bound that is `Unknown` or outside the vocab gives
 ///   [`UNREADABLE_BOUND`]. A bound read as top never refuses. A bound read
 ///   as bottom blames the tool falsely;
@@ -68,6 +73,9 @@ pub fn rev_call(run: RevRun, class: Option<&CallClass>, speculative: bool) -> Op
 pub fn recheck(rev: &RevCall, live: &CallClass) -> Option<&'static str> {
     if !matches!(acting(rev.mode), RevMode::Enforce) {
         return None;
+    }
+    if speculative(rev.speculative, live) {
+        return Some(SPECULATIVE);
     }
     if !kernel::inside(rev.bound, rev.vocab) {
         return Some(UNREADABLE_BOUND);
@@ -85,7 +93,7 @@ pub fn recheck(rev: &RevCall, live: &CallClass) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXCEEDS_BOUND, UNREADABLE_BOUND, recheck, rev_call};
+    use super::{EXCEEDS_BOUND, SPECULATIVE, UNREADABLE_BOUND, recheck, rev_call};
     use crate::reversibility::{Basis, CallClass, RevCall, RevMode, RevRun, Reversibility};
     use crate::tool::ToolEffect;
 
@@ -180,5 +188,34 @@ mod tests {
             rev.bound = Reversibility::Unknown;
             assert_eq!(recheck(&rev, &live), None, "{mode:?}");
         }
+    }
+
+    /// V10 (issue #3008). Under `Enforce` the activity refuses each call of a
+    /// draw or a probe whose live class it does not discard, also at its
+    /// bound. A trusted read passes. A run that is not speculative and a
+    /// `Shadow` draw run the call.
+    #[test]
+    fn enforce_refuses_a_speculative_call_that_the_harness_cannot_discard() {
+        let read = CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        let app = class(ToolEffect::ReadOnly, Reversibility::Irreversible);
+        let speculative = |mode, bound: &CallClass| {
+            rev_call(run(mode), Some(bound), true).expect("the mode is not Off")
+        };
+        assert_eq!(
+            recheck(&speculative(RevMode::Enforce, &app), &app),
+            Some(SPECULATIVE)
+        );
+        assert_eq!(recheck(&speculative(RevMode::Enforce, &read), &read), None);
+        assert_eq!(recheck(&rev(RevMode::Enforce, &app), &app), None);
+        assert_eq!(recheck(&speculative(RevMode::Shadow, &app), &app), None);
+        // A tool that lost its basis after the decision is refused too.
+        assert_eq!(
+            recheck(&speculative(RevMode::Enforce, &read), &app),
+            Some(SPECULATIVE)
+        );
     }
 }

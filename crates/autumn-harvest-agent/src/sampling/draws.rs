@@ -34,6 +34,7 @@ use crate::agent::profile_read::{OverlayRead, ProfileRead, overlaid};
 use crate::agent::{AgentProfile, agent_profile_info, agent_profile_overlay_info};
 use crate::draw::DrawId;
 use crate::mesh::valid_name;
+use crate::reversibility::RevMode;
 use crate::tool::ToolEffect;
 use crate::types::{AgentReport, AgentTask, RunIdSource};
 use crate::workflow::harness;
@@ -219,7 +220,7 @@ pub async fn run_admitted(
     task: &AgentTask,
     admission: &Admission,
 ) -> Result<Vec<AgentReport>, String> {
-    let draw = draw_task(task, &admission.draw_effects);
+    let draw = draw_task(task, &admission.draw_effects, mode_of(task));
     let mut reports = Vec::new();
     let mut start = 0;
     while start < admission.draws {
@@ -231,6 +232,15 @@ pub async fn run_admitted(
         start = end;
     }
     Ok(reports)
+}
+
+/// The recorded reversibility mode that `task` carries, or `Off`.
+///
+/// A workflow sets the mode on a task only when it read the mode under the
+/// `agent_reversibility` patch, or took it from a recorded input. So the
+/// value is a recorded fact on replay.
+pub(super) fn mode_of(task: &AgentTask) -> RevMode {
+    task.reversibility.unwrap_or(RevMode::Off)
 }
 
 /// The task that `profile` gives for `input`, as a durable agent builds
@@ -270,17 +280,28 @@ pub(super) fn profile_task(profile: &AgentProfile, input: &str) -> AgentTask {
 /// - It saves no progress notes unless `internal` is allowed, so it has no
 ///   context reset then.
 /// - It reports a failure, so the run keeps the usage of a failed draw.
+/// - Under `Enforce` it keeps only the `ReadOnly` effect, and is read-only
+///   (R20, issue #3008). `mode` is the recorded mode of the caller. A worker
+///   that predates the speculative rule then still refuses each write. A
+///   mode that this binary does not know fails closed the same way.
 /// - It delivers nothing and books no follow-up. Only the selected answer
 ///   may reach a person.
 /// - It has no memory and no workspace, so N draws never make N writes to
 ///   one store (issue #2274).
 /// - `run_draws` gives it a draw id, so its cache key differs from the key
 ///   of each other draw (issue #2440).
-pub(super) fn draw_task(task: &AgentTask, draw_effects: &BTreeSet<ToolEffect>) -> AgentTask {
-    let allowed_effects: BTreeSet<ToolEffect> = task.allowed_effects.as_ref().map_or_else(
+pub(super) fn draw_task(
+    task: &AgentTask,
+    draw_effects: &BTreeSet<ToolEffect>,
+    mode: RevMode,
+) -> AgentTask {
+    let mut allowed_effects: BTreeSet<ToolEffect> = task.allowed_effects.as_ref().map_or_else(
         || draw_effects.clone(),
         |own| own.intersection(draw_effects).copied().collect(),
     );
+    if matches!(mode, RevMode::Enforce | RevMode::Unknown) {
+        allowed_effects.retain(|effect| *effect == ToolEffect::ReadOnly);
+    }
     let writes = allowed_effects.contains(&ToolEffect::Write)
         || allowed_effects.contains(&ToolEffect::External);
     let context_reset = task
@@ -330,11 +351,11 @@ mod tests {
     #[test]
     fn a_draw_meets_the_effects_of_its_task() {
         let draw_effects = BTreeSet::from([ToolEffect::ReadOnly, ToolEffect::Write]);
-        let open = draw_task(&AgentTask::new("x"), &draw_effects);
+        let open = draw_task(&AgentTask::new("x"), &draw_effects, RevMode::Off);
         assert_eq!(open.allowed_effects, Some(draw_effects.clone()));
         let mut narrow = AgentTask::new("x");
         narrow.allowed_effects = Some(BTreeSet::from([ToolEffect::ReadOnly]));
-        let draw = draw_task(&narrow, &draw_effects);
+        let draw = draw_task(&narrow, &draw_effects, RevMode::Off);
         assert_eq!(
             draw.allowed_effects,
             Some(BTreeSet::from([ToolEffect::ReadOnly]))
@@ -368,8 +389,38 @@ mod tests {
         let draw = draw_task(
             &AgentTask::new("x").read_only(),
             &BTreeSet::from([ToolEffect::Write]),
+            RevMode::Off,
         );
         assert!(draw.read_only);
+    }
+
+    /// R20 (issue #3008). Under `Enforce` a draw keeps only the `ReadOnly`
+    /// effect and is read-only, so a worker that predates the speculative
+    /// rule refuses each write too. A recorded `Unknown` mode fails closed
+    /// the same way. `Off` and `Shadow` keep the effects of the policy.
+    #[test]
+    fn an_enforced_draw_only_reads() {
+        let wide = BTreeSet::from([
+            ToolEffect::ReadOnly,
+            ToolEffect::Internal,
+            ToolEffect::Write,
+        ]);
+        let task = AgentTask::new("x");
+        for mode in [RevMode::Enforce, RevMode::Unknown] {
+            let draw = draw_task(&task, &wide, mode);
+            assert_eq!(
+                draw.allowed_effects,
+                Some(BTreeSet::from([ToolEffect::ReadOnly])),
+                "{mode:?}"
+            );
+            assert!(draw.read_only);
+            assert_eq!(draw.context_reset, None);
+        }
+        for mode in [RevMode::Off, RevMode::Shadow] {
+            let draw = draw_task(&task, &wide, mode);
+            assert_eq!(draw.allowed_effects, Some(wide.clone()), "{mode:?}");
+            assert!(!draw.read_only);
+        }
     }
 
     #[test]

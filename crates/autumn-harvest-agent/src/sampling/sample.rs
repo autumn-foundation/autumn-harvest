@@ -37,7 +37,7 @@ use super::admit::{
     Admission, Ask, CascadeStep, Refusal, SampleStep, admit, admit_single, admit_tiers, beam_draws,
     beam_slots, cascade_step, sample_step,
 };
-use super::draws::{draw_task, profile_task, read_policy, read_profile_versioned};
+use super::draws::{draw_task, mode_of, profile_task, read_policy, read_profile_versioned};
 use super::policy::{SamplingPolicy, ScorerRef, Strategy};
 use super::vote::{
     AnswerKey, Tally, VoteCount, VoteKeyReply, VoteKeyRequest, agent_vote_key_info, fit_key,
@@ -50,6 +50,7 @@ use crate::draw::{DrawId, run_draw_tasks};
 use crate::harness::cut_bytes;
 use crate::mesh::{Mandate, Refusal as MeshRefusal, valid_name};
 use crate::message::{ChatMessage, ChatRole, TokenUsage};
+use crate::reversibility::{RevCounters, RevMode, read_only_draws};
 use crate::score::{
     FiniteF64, SampleScore, ScoreInput, ScoreRequest, Verdict, agent_sample_score_info, select,
 };
@@ -340,6 +341,12 @@ pub struct SampleInput {
     /// the effects in both this set and the policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_effects: Option<BTreeSet<crate::tool::ToolEffect>>,
+    /// The recorded reversibility mode of the caller (issue #3008). Each
+    /// draw takes it, so a draw applies the speculative rule, and under
+    /// `Enforce` each draw only reads. `None` keeps the bytes of a caller
+    /// with no opt-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversibility: Option<RevMode>,
 }
 
 impl SampleInput {
@@ -363,6 +370,7 @@ impl SampleInput {
             flow_labels: BTreeSet::new(),
             read_only: false,
             allowed_effects: None,
+            reversibility: None,
         }
     }
 
@@ -382,6 +390,7 @@ impl SampleInput {
             flow_labels: BTreeSet::new(),
             read_only: false,
             allowed_effects: None,
+            reversibility: None,
         }
     }
 
@@ -647,6 +656,8 @@ pub async fn agent_sample(
     task.flow_labels.extend(input.flow_labels);
     // A draw never runs a wider effect than its caller.
     task.read_only |= input.read_only;
+    // The draws apply the speculative rule under the mode of the caller.
+    task.reversibility = input.reversibility;
     if let Some(caller) = input.allowed_effects {
         task.allowed_effects = Some(match task.allowed_effects.take() {
             Some(own) => own.intersection(&caller).copied().collect(),
@@ -660,7 +671,7 @@ pub async fn agent_sample(
         expected: input.expected,
     };
     let mandate_check = ctx.patched(SAMPLE_MANDATE_PATCH);
-    let mut report = sample_task(ctx, &input.kind, &sample, &task, mandate_check)
+    let mut report = sample_task(ctx, &input.kind, &sample, &task, mandate_check, None)
         .await
         .map_err(|failure| failure.text())?;
     report.overlay_version = overlay_version;
@@ -683,7 +694,9 @@ pub async fn agent_sample(
 ///
 /// A durable agent calls it for an op that carries an [`OpSample`]. That
 /// task holds the transcript, the labels and the narrowed mandate of the
-/// op.
+/// op. The op passes its counters as `rev`. Under `Shadow` a batch of draws
+/// that may do more than read counts there as one opaque step (issue
+/// #3008). The reversibility mode of each draw is the mode of `task`.
 ///
 /// # Errors
 ///
@@ -697,6 +710,7 @@ pub async fn sample_task(
     sample: &OpSample,
     task: &AgentTask,
     mandate_check: bool,
+    rev: Option<&mut RevCounters>,
 ) -> Result<SampleReport, SampleFailure> {
     let delegations = match (&task.mandate, mandate_check) {
         (Some(mandate), true) => mandate_admits(mandate, sample)?,
@@ -721,7 +735,16 @@ pub async fn sample_task(
         }
         admit_tiers(&read.policy, tiers).map_err(SampleFailure::Refused)?;
     }
-    let draw = draw_task(task, &admission.draw_effects);
+    let mode = mode_of(task);
+    let draw = draw_task(task, &admission.draw_effects, mode);
+    // Under `Shadow` a batch whose draws may do more than read is one
+    // opaque P step of the op (issue #3008). Under `Enforce` each draw only
+    // reads, so the batch is Local.
+    if let Some(rev) = rev.filter(|_| mode != RevMode::Off)
+        && !read_only_draws(draw.allowed_effects.as_ref())
+    {
+        rev.opaque_steps = rev.opaque_steps.saturating_add(1);
+    }
     let parts = Parts {
         sample,
         task: &draw,
