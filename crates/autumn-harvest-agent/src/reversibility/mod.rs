@@ -63,6 +63,9 @@
 //!   folds each call by the path that it took. Under `Shadow` the run
 //!   treats a pivot-rule Ask as approved, counts it and opens the next
 //!   unit.
+//! - Under `Enforce` the workflow parks a pivot-rule Ask with the boundary
+//!   text of `pivot::boundary_text` (issue #3003). Any approval, an `Edit`
+//!   included, opens the next unit. [`kernel::boundary`] decides it.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement

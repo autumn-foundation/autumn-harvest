@@ -24,7 +24,8 @@
 //! 1. [`role`] reads the role of a call from its class. [`role_of`] reads a
 //!    recorded `CallClass`, and an unknown tool is P.
 //! 2. [`pivot_gate`] answers the call from the phase of its unit. A person's
-//!    approval of the Ask opens the next unit at [`opened`].
+//!    approval of the Ask opens the next unit at [`opened`]. [`boundary`]
+//!    tells whether an approval ends the unit (issue #3003).
 //! 3. [`outcome_role`] reads the role of the merged outcome, and
 //!    [`violated`] tells whether the call broke its bound. The caller
 //!    passes the outcome role as the actual role.
@@ -506,6 +507,19 @@ pub const fn pivot_gate(phase: Phase, role: Role) -> Gate {
     }
 }
 
+/// Whether an approval of this call ends its unit: the boundary decision
+/// (issue #3003).
+///
+/// A person's approval is a boundary only where [`pivot_gate`] asks: a C
+/// or a P call in `Committed`, and each shared call in `Breached`. Any
+/// approval counts, an `Edit` included. A Local call is outside the rule,
+/// so its approval is never a boundary. With no approval no unit ends.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn boundary(phase: Phase, role: Role, approved: bool) -> bool {
+    approved && pivot_gate(phase, role).rank() == Gate::Ask.rank()
+}
+
 /// The phase after a step of this role takes effect in the unit.
 ///
 /// A P or an R step commits an `Open` unit, because neither step can be
@@ -680,10 +694,10 @@ pub const fn open_unit(ledger: Ledger, phase: Phase) -> Ledger {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cell, Gate, Gated, Landed, Ledger, advance, cell_gate, clamp, emit, exceeds, final_gate,
-        gated, gated_class, inside, join, leq, open_unit, opened, outcome_role, phase_rank,
-        pivot_gate, record, role, role_of, role_rank, scope_rank, settle, stricter, strike, table,
-        trusted_retriable, verified, violate, violated,
+        Cell, Gate, Gated, Landed, Ledger, advance, boundary, cell_gate, clamp, emit, exceeds,
+        final_gate, gated, gated_class, inside, join, leq, open_unit, opened, outcome_role,
+        phase_rank, pivot_gate, record, role, role_of, role_rank, scope_rank, settle, stricter,
+        strike, table, trusted_retriable, verified, violate, violated,
     };
     use crate::reversibility::{Basis, CallClass, Phase, Reversibility, Role};
     use crate::tool::ToolEffect;
@@ -1414,6 +1428,25 @@ mod tests {
             (u32::MAX, true, u32::MAX),
         ] {
             assert_eq!(strike(count, violation), want);
+        }
+    }
+
+    /// Issue #3003. An approval opens the next unit only where the pivot
+    /// rule asks. That is a C or a P call in `Committed`, and each shared
+    /// call in `Breached`. A Local call is never a boundary, also when
+    /// edited.
+    #[test]
+    fn an_approval_is_a_boundary_only_where_the_pivot_rule_asks() {
+        for phase in PHASES {
+            for role in ROLES {
+                let asks = match role {
+                    Role::Local => false,
+                    Role::C | Role::P => phase != Phase::Open,
+                    Role::R => phase == Phase::Breached,
+                };
+                assert_eq!(boundary(phase, role, true), asks, "{phase:?} {role:?}");
+                assert!(!boundary(phase, role, false), "{phase:?} {role:?}");
+            }
         }
     }
 

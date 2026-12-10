@@ -35,6 +35,9 @@
 //! - The re-check `exceeds` of the tool-call activity passes a call at its
 //!   bound. A call that passes stays at or below its bound cell. A wider
 //!   live class never clears a refusal (issue #3000).
+//! - The boundary decision `boundary`: an approval ends a unit exactly
+//!   where the pivot rule asks. An `Edit` of a Local call ends none
+//!   (issue #3003).
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -1110,6 +1113,41 @@ pub fn pivot_gate(phase: Phase, role: Role) -> (r: Gate)
             Phase::Breached => Gate::Ask,
         },
     }
+}
+
+/// An approval ends its unit only where the pivot rule asks (issue #3003).
+pub open spec fn spec_boundary(phase: Phase, role: Role, approved: bool) -> bool {
+    approved && spec_pivot_gate(phase, role) == Gate::Ask
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs boundary
+pub fn boundary(phase: Phase, role: Role, approved: bool) -> (r: bool)
+    ensures
+        r == spec_boundary(phase, role, approved),
+{
+    approved && pivot_gate(phase, role).rank() == Gate::Ask.rank()
+}
+
+/// The boundary decision. A person's approval, an `Edit` included, ends a
+/// unit for a C or a P call in `Committed` and for each shared call in
+/// `Breached`. It never ends one for a Local call or in an `Open` unit.
+/// With no approval no unit ends.
+pub proof fn theorem_an_approval_is_a_boundary_exactly_where_the_pivot_rule_asks(
+    phase: Phase,
+    role: Role,
+    approved: bool,
+)
+    ensures
+        spec_boundary(phase, role, approved) <==> (approved && spec_pivot_gate(phase, role)
+            == Gate::Ask),
+        !spec_boundary(phase, role, false),
+        !spec_boundary(phase, Role::Local, approved),
+        !spec_boundary(Phase::Open, role, approved),
+        spec_boundary(Phase::Committed, Role::C, true),
+        spec_boundary(Phase::Committed, Role::P, true),
+        !spec_boundary(Phase::Committed, Role::R, approved),
+        spec_shared(role) ==> spec_boundary(Phase::Breached, role, true),
+{
 }
 
 /// A P or an R step commits an open unit. No step lowers the phase.

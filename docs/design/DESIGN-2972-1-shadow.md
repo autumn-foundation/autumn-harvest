@@ -343,6 +343,29 @@ As built (#3002):
   `delegate` and a `sweep` fold at their workflow class until #3006,
   #3007 and #3008 refine them.
 
+As built (#3003):
+
+- `kernel::boundary(phase, role, approved)` is the boundary decision. It
+  holds exactly when a person approved and `pivot_gate` asks. Verus
+  proves it, and that a Local call or an `Open` unit has no boundary.
+- `decide()` passes each recorded decision through `park` first. Under
+  `Enforce` a pivot-rule Ask turns an Allow into `RequireApproval` with
+  the `boundary_text` of `reversibility/pivot.rs`. The text leads the
+  reason of an app Ask, so the reason cut keeps it. A Deny stays.
+- The text reads "point of no return: approving ends unit 1, and its 2
+  earlier steps can no longer be undone". In `Breached` it also says that
+  the unit broke its bound. The count is `shared_steps`.
+- `ParkedCall` gains no field. The text goes in `reason`, so an old
+  notice input decodes and keeps its bytes.
+- `park` counts the Ask in `pivot_asks` when the table and the app layers
+  allow. `approved_call` serves `Approve` and `Edit`, and opens unit
+  `seq + 1` through `UnitState::dispatch`. It adds no second count.
+- An `Edit` keeps the bound of the unedited call. For a harness tool the
+  class follows the tool name, which an `Edit` cannot change. #3007
+  reads the bound of an edited durable `delegate` again.
+- A fan-out plan still reads the recorded decision. Under `Enforce` #3006
+  passes a fan-out bound of 1, so each delegation reaches `park`.
+
 **Clearing a demotion (#2996).** A new answer kind clears one demotion. It
 is not a `Control` op and not a profile key.
 

@@ -340,6 +340,9 @@ pub open spec fn spec_shared(role: Role) -> bool { role != Role::Local }
 pub open spec fn spec_pivotal(role: Role) -> bool { role == Role::P || role == Role::R }
 pub open spec fn spec_pivot_gate(phase: Phase, role: Role) -> Gate { if ! spec_shared(role) || phase == Phase::Open { Gate::Allow } else if phase == Phase::Committed && role == Role::R { Gate::Allow } else { Gate::Ask } }
 pub fn pivot_gate(phase: Phase, role: Role) -> (r: Gate) ensures r == spec_pivot_gate(phase, role),
+pub open spec fn spec_boundary(phase: Phase, role: Role, approved: bool) -> bool { approved && spec_pivot_gate(phase, role) == Gate::Ask }
+pub fn boundary(phase: Phase, role: Role, approved: bool) -> (r: bool) ensures r == spec_boundary(phase, role, approved),
+pub proof fn theorem_an_approval_is_a_boundary_exactly_where_the_pivot_rule_asks(phase: Phase, role: Role, approved: bool,) ensures spec_boundary(phase, role, approved) <==> (approved && spec_pivot_gate(phase, role) == Gate::Ask), ! spec_boundary(phase, role, false), ! spec_boundary(phase, Role::Local, approved), ! spec_boundary(Phase::Open, role, approved), spec_boundary(Phase::Committed, Role::C, true), spec_boundary(Phase::Committed, Role::P, true), ! spec_boundary(Phase::Committed, Role::R, approved), spec_shared(role) ==> spec_boundary(Phase::Breached, role, true),
 pub open spec fn spec_advance(phase: Phase, role: Role) -> Phase { if spec_pivotal(role) && phase == Phase::Open { Phase::Committed } else { phase } }
 pub fn advance(phase: Phase, role: Role) -> (r: Phase) ensures r == spec_advance(phase, role),
 pub open spec fn spec_opened(role: Role) -> Phase { if spec_pivotal(role) { Phase::Committed } else { Phase::Open } }

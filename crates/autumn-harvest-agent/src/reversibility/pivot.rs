@@ -8,9 +8,10 @@
 //!   Inline children share the run tree, so each child call is a step of
 //!   the parent unit.
 //! - [`UnitState::gate`] reads the bound role of a call and answers it by
-//!   the phase. [`UnitState::dispatch`] opens the next unit when a person
-//!   approves a pivot-rule Ask. Under `Shadow` the run treats each such Ask
-//!   as approved.
+//!   the phase. Under `Enforce` [`UnitState::park`] turns a pivot-rule Ask
+//!   into an approval wait with the [`boundary_text`] (issue #3003).
+//!   [`UnitState::dispatch`] opens the next unit when a person approves
+//!   that Ask. Under `Shadow` the run treats each such Ask as approved.
 //! - [`UnitState::settle`] moves the phase on the outcome role and the
 //!   violation that [`fold_v1`](super::landing::fold_v1) gives.
 //!
@@ -20,6 +21,7 @@
 
 use super::kernel::{self, Gate};
 use super::{CallClass, Phase, RevCounters, RevMode, RevRun, Role};
+use crate::policy::ToolDecision;
 
 /// The state of the current unit of a run tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,24 +75,44 @@ impl UnitState {
         }
     }
 
+    /// The decision of a call under the pivot rule (issue #3003).
+    ///
+    /// Under `Enforce` a pivot-rule Ask parks the call with the
+    /// [`boundary_text`]. An Allow becomes an Ask. The text leads the
+    /// reason of an app Ask, so the reason cut keeps it. A Deny stays a
+    /// Deny. Under each other mode, and when the rule allows, the decision
+    /// stays as it is.
+    pub fn park(&self, gate: PivotGate, decision: ToolDecision) -> ToolDecision {
+        if self.shadow || !matches!(gate.pivot, Gate::Ask) {
+            return decision;
+        }
+        let text = boundary_text(self);
+        match decision {
+            ToolDecision::Allow => ToolDecision::RequireApproval { reason: text },
+            ToolDecision::RequireApproval { reason } => ToolDecision::RequireApproval {
+                reason: format!("{text}; {reason}"),
+            },
+            deny @ ToolDecision::Deny { .. } => deny,
+        }
+    }
+
     /// Start a call that the decision lets run. Returns whether the call
     /// runs without a needed approval.
     ///
-    /// A pivot-rule Ask that a person approved opens the next unit, and so
-    /// does each such Ask under `Shadow`. The approved call is the first
-    /// step of the new unit, at the phase that [`kernel::opened`] gives.
-    /// Under `Enforce` a call that passes the Ask with no approval breaks
-    /// its bound. Issue #3003 parks that call instead.
+    /// A person's approval of a pivot-rule Ask opens the next unit, an
+    /// `Edit` included. So does each such Ask under `Shadow`. The approved
+    /// call is the first step of the new unit, at the phase that
+    /// [`kernel::opened`] gives. [`kernel::boundary`] decides it. Under
+    /// `Enforce` [`UnitState::park`] parks the call first. A call that
+    /// still passes the Ask with no approval breaks its bound.
     pub const fn dispatch(
         &mut self,
         gate: PivotGate,
         approved: bool,
         rev: &mut RevCounters,
     ) -> bool {
-        if !matches!(gate.pivot, Gate::Ask) {
-            return false;
-        }
-        if approved || self.shadow {
+        let approved = approved || self.shadow;
+        if kernel::boundary(self.phase, gate.role, approved) {
             self.seq = kernel::strike(self.seq, true);
             self.phase = kernel::opened(gate.role);
             self.shared_steps = 0;
@@ -98,7 +120,7 @@ impl UnitState {
             rev.units = rev.units.saturating_add(1);
             false
         } else {
-            true
+            !approved && matches!(gate.pivot, Gate::Ask)
         }
     }
 
@@ -120,6 +142,28 @@ impl UnitState {
     }
 }
 
+/// The boundary text of a parked call (hub section 1.5).
+///
+/// It tells the person what an approval costs. The approval ends the
+/// unit, and the shared steps of the unit can no longer be undone.
+pub fn boundary_text(unit: &UnitState) -> String {
+    let steps = match unit.shared_steps {
+        1 => "1 earlier step".to_owned(),
+        n => format!("{n} earlier steps"),
+    };
+    match unit.phase {
+        Phase::Breached => format!(
+            "point of no return: unit {} broke its bound, so approving ends it, \
+             and its {steps} can no longer be undone",
+            unit.seq
+        ),
+        Phase::Open | Phase::Committed => format!(
+            "point of no return: approving ends unit {}, and its {steps} can no longer be undone",
+            unit.seq
+        ),
+    }
+}
+
 /// Whether a pivot-rule Ask is added load: `pivot_asks` (hub section 1.3).
 ///
 /// It counts only when term 4 asks and the table term and the recorded
@@ -132,7 +176,8 @@ pub const fn pivot_load(pivot: Gate, table: Gate, recorded: Gate) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{UnitState, pivot_load};
+    use super::{UnitState, boundary_text, pivot_load};
+    use crate::policy::ToolDecision;
     use crate::reversibility::kernel::Gate;
     use crate::reversibility::landing::{Reached, fold_v1};
     use crate::reversibility::{
@@ -298,7 +343,7 @@ mod tests {
     /// The `Enforce` path, unit-tested only: phase 1 refuses an `Enforce`
     /// ceiling. A pivot Ask that a person approves opens the next unit. A
     /// call that runs past the Ask without an approval breaks its bound.
-    /// #3003 parks that call instead.
+    /// The workflow parks that call first with `park` (issue #3003).
     #[test]
     fn under_enforce_only_an_approval_opens_the_next_unit() {
         let mut rev = RevCounters::default();
@@ -349,6 +394,102 @@ mod tests {
             (unit.seq, unit.phase, unit.violations),
             (2, Phase::Committed, 0)
         );
+    }
+
+    /// Issue #3003, the failing-first case. Under `Enforce` an email
+    /// commits unit 1. A second email then parks with the boundary text,
+    /// and its approval opens unit 2.
+    #[test]
+    fn under_enforce_a_second_pivot_parks_with_the_boundary_text() {
+        let mut rev = RevCounters::default();
+        let mut unit = UnitState::first(ENFORCE, &mut rev);
+        let gate = unit.gate(Some(&email()));
+        assert_eq!(unit.park(gate, ToolDecision::Allow), ToolDecision::Allow);
+        step(&mut unit, &email(), &mut rev);
+        assert_eq!((unit.seq, unit.phase), (1, Phase::Committed));
+
+        let gate = unit.gate(Some(&email()));
+        let text = "point of no return: approving ends unit 1, \
+                    and its 1 earlier step can no longer be undone";
+        assert_eq!(boundary_text(&unit), text);
+        assert_eq!(
+            unit.park(gate, ToolDecision::Allow),
+            ToolDecision::RequireApproval {
+                reason: text.to_owned()
+            }
+        );
+        assert!(!unit.dispatch(gate, true, &mut rev), "a person approved");
+        assert_eq!(
+            (unit.seq, unit.phase, unit.shared_steps),
+            (2, Phase::Committed, 0)
+        );
+        assert_eq!((rev.units, rev.violations), (2, 0));
+    }
+
+    /// The boundary text leads the reason of an app Ask, so the reason cut
+    /// keeps it. A Deny stays as it is. A `Breached` unit names its breach.
+    #[test]
+    fn the_boundary_text_leads_an_app_ask_and_leaves_a_deny() {
+        let mut rev = RevCounters::default();
+        let mut unit = UnitState::first(ENFORCE, &mut rev);
+        step(&mut unit, &compensable(), &mut rev);
+        step(&mut unit, &email(), &mut rev);
+        let gate = unit.gate(Some(&compensable()));
+        let asked = unit.park(
+            gate,
+            ToolDecision::RequireApproval {
+                reason: "the app asks".to_owned(),
+            },
+        );
+        assert_eq!(
+            asked,
+            ToolDecision::RequireApproval {
+                reason: "point of no return: approving ends unit 1, and its 2 \
+                         earlier steps can no longer be undone; the app asks"
+                    .to_owned()
+            }
+        );
+        let deny = ToolDecision::Deny {
+            reason: "no".to_owned(),
+        };
+        assert_eq!(unit.park(gate, deny.clone()), deny);
+
+        unit.settle(Some(Role::P), true, &mut rev);
+        assert_eq!(unit.phase, Phase::Breached);
+        let gate = unit.gate(Some(&memory()));
+        assert_eq!(
+            unit.park(gate, ToolDecision::Allow),
+            ToolDecision::RequireApproval {
+                reason: "point of no return: unit 1 broke its bound, so approving \
+                         ends it, and its 3 earlier steps can no longer be undone"
+                    .to_owned()
+            }
+        );
+    }
+
+    /// No call parks for the pivot rule under `Shadow`, and a Local call or
+    /// a call in an open unit never parks.
+    #[test]
+    fn only_an_enforced_pivot_ask_parks() {
+        let local = class(
+            ToolEffect::Internal,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        let mut rev = RevCounters::default();
+        let mut shadow = UnitState::first(SHADOW, &mut rev);
+        step(&mut shadow, &email(), &mut rev);
+        let gate = shadow.gate(Some(&email()));
+        assert_eq!(gate.pivot, Gate::Ask);
+        assert_eq!(shadow.park(gate, ToolDecision::Allow), ToolDecision::Allow);
+
+        let mut unit = UnitState::first(ENFORCE, &mut rev);
+        step(&mut unit, &email(), &mut rev);
+        let gate = unit.gate(Some(&local));
+        assert_eq!(unit.park(gate, ToolDecision::Allow), ToolDecision::Allow);
+        // A person edits an asked Local call. That approval is no boundary.
+        assert!(!unit.dispatch(gate, true, &mut rev));
+        assert_eq!((unit.seq, unit.phase), (1, Phase::Committed));
     }
 
     /// The added load of the pivot rule counts only when the table and the

@@ -2385,7 +2385,8 @@ const NOT_RUN_STALE: &str = "the call did not run: a delegation earlier in this 
 /// Act on one recorded policy decision.
 ///
 /// The recorded flow labels of the call join the tree labels when the
-/// decision lets the call run.
+/// decision lets the call run. Under `Enforce` the pivot rule can park
+/// the call first (issue #3003).
 async fn decide(
     ctx: &WorkflowContext,
     run: Run<'_>,
@@ -2395,7 +2396,7 @@ async fn decide(
     call: ToolCall,
     decision: ToolDecision,
 ) -> Result<ToolOutcome, String> {
-    match decision {
+    match park(tree, slot, decision) {
         ToolDecision::Allow => {
             slot.exercise(tree);
             let step = UnitStep::start(tree, slot, false);
@@ -2410,6 +2411,31 @@ async fn decide(
             gated_call(ctx, run, progress, tree, slot, call, reason).await
         }
     }
+}
+
+/// The decision of a call after the pivot rule (issue #3003).
+///
+/// Under `Enforce` a pivot-rule Ask parks the call with the boundary text
+/// of hub section 1.5. The Ask counts in `pivot_asks` here, when it is
+/// the only term that asks. The approval then adds no second count. A
+/// tree under `Shadow`, or with the mode `Off`, keeps the decision.
+fn park(tree: &mut Tree, slot: Slot<'_>, decision: ToolDecision) -> ToolDecision {
+    let Some(bound) = slot.bound else {
+        return decision;
+    };
+    if tree.unit.shadow {
+        return decision;
+    }
+    let gate = tree.unit.gate(bound.class.as_ref());
+    let recorded = match decision {
+        ToolDecision::Allow => Gate::Allow,
+        ToolDecision::RequireApproval { .. } => Gate::Ask,
+        ToolDecision::Deny { .. } => Gate::Deny,
+    };
+    if pivot_load(gate.pivot, bound.table, recorded) {
+        tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
+    }
+    tree.unit.park(gate, decision)
 }
 
 /// Wait for a decision on one gated call, then run it or refuse it.
@@ -2470,7 +2496,9 @@ async fn gated_call(
 
 /// Run a call that a person approved. The approval releases the flow
 /// rules that the call tripped. An approval of a pivot-rule Ask opens the
-/// next unit (issue #3002).
+/// next unit (issue #3002). An `Edit` is such an approval too (issue
+/// #3003). The bound stays the class of the unedited call. Issue #3007
+/// reads the bound of an edited durable `delegate` again.
 async fn approved_call(
     ctx: &WorkflowContext,
     run: Run<'_>,
@@ -2504,8 +2532,9 @@ impl<'a> UnitStep<'a> {
     /// `Off`, so nothing moves.
     ///
     /// A pivot-rule Ask counts in `pivot_asks` when it is the only term
-    /// that asks. A call that a person approved had a recorded Ask, so it
-    /// adds no load. Under `Shadow` the run treats the Ask as approved.
+    /// that asks. A call that a person approved had an Ask before, so it
+    /// adds no load here. Under `Enforce` [`park`] counted that Ask. Under
+    /// `Shadow` the run treats the Ask as approved.
     fn start(tree: &mut Tree, slot: Slot<'a>, approved: bool) -> Option<Self> {
         let bound = slot.bound?;
         let gate = tree.unit.gate(bound.class.as_ref());
@@ -5243,6 +5272,118 @@ mod tests {
         assert!(step.is_none());
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!(tree.unit, before);
+    }
+
+    /// Issue #3003. Under `Enforce` the workflow parks a pivot-rule Ask
+    /// with the boundary text and counts it once in `pivot_asks`. The
+    /// approval opens the next unit, and adds no second count. An app Ask
+    /// carries the boundary text too, but adds no pivot load.
+    #[test]
+    fn under_enforce_a_pivot_ask_parks_and_its_approval_opens_the_next_unit() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        const ENFORCE: RevRun = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+        };
+        let email = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = Bound {
+            class: Some(email.clone()),
+            table: Gate::Allow,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = ENFORCE;
+        tree.unit = UnitState::first(ENFORCE, &mut tree.rev);
+        let mut outcome = ToolOutcome::ok("sent");
+        outcome.class = Some(email);
+
+        assert_eq!(
+            park(&mut tree, slot, ToolDecision::Allow),
+            ToolDecision::Allow
+        );
+        let step = UnitStep::start(&mut tree, slot, false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
+
+        let ToolDecision::RequireApproval { reason } = park(&mut tree, slot, ToolDecision::Allow)
+        else {
+            panic!("the second pivot parks");
+        };
+        assert!(reason.starts_with("point of no return: approving ends unit 1"));
+        assert_eq!(tree.rev.pivot_asks, 1);
+        // `Approve` and `Edit` both run the call through `approved_call`.
+        let step = UnitStep::start(&mut tree, slot, true);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (2, Phase::Committed));
+        assert_eq!(
+            (tree.rev.pivot_asks, tree.rev.units, tree.rev.violations),
+            (1, 2, 0)
+        );
+
+        let app = ToolDecision::RequireApproval {
+            reason: "the app asks".to_owned(),
+        };
+        let ToolDecision::RequireApproval { reason } = park(&mut tree, slot, app) else {
+            panic!("an app Ask stays an Ask");
+        };
+        assert!(reason.starts_with("point of no return: approving ends unit 2"));
+        assert!(reason.ends_with("; the app asks"));
+        assert_eq!(tree.rev.pivot_asks, 1, "the app layer asked already");
+
+        // A slot with no bound is a run with the mode `Off`.
+        assert_eq!(
+            park(&mut tree, Slot::round(0, 0), ToolDecision::Allow),
+            ToolDecision::Allow
+        );
+    }
+
+    /// Issue #3003. A person edits a Local call that an app policy asked
+    /// for. The approval is no boundary, so the unit stays.
+    #[test]
+    fn an_edit_to_a_local_call_is_no_boundary() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        const ENFORCE: RevRun = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+        };
+        let local = CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        let bound = Bound {
+            class: Some(local.clone()),
+            table: Gate::Allow,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = ENFORCE;
+        tree.unit = UnitState::first(ENFORCE, &mut tree.rev);
+        tree.unit.phase = Phase::Committed;
+        let app = ToolDecision::RequireApproval {
+            reason: "the app asks".to_owned(),
+        };
+        assert_eq!(park(&mut tree, slot, app.clone()), app);
+        let mut outcome = ToolOutcome::ok("noted");
+        outcome.class = Some(local);
+        let step = UnitStep::start(&mut tree, slot, true);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
+        assert_eq!((tree.rev.units, tree.rev.pivot_asks), (1, 0));
     }
 
     /// Issue #2998. The report holds the counters of the tree and of the
