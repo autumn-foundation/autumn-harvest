@@ -53,6 +53,11 @@
 //!   Under `Enforce` it refuses a live class above the bound with
 //!   [`EXCEEDS_BOUND`]. Under `Shadow` the call runs, and the outcome shows
 //!   the excess.
+//! - Phase 1 applies the table modifiers `attended` and the operator
+//!   waivers (issue #3001). The workflow keeps the waivers of each segment
+//!   with [`segment_waivers`] and [`mandate_waivers`]. The model-turn
+//!   activity decides liveness with [`waiver_live`] on its own clock. It
+//!   honours only a waiver that the harness holds.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -86,9 +91,12 @@ pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
 pub use mode::{CeilingRefused, effective};
 pub(crate) use mode::{RevRun, check_ceiling, read_mode};
-pub(crate) use turn::{Modifiers, NO_DECISION, read_turn, recorded_class, with_table};
+pub(crate) use turn::{Modifiers, NO_DECISION, read_turn, recorded_class, waived, with_table};
 pub use unit::{Phase, Role};
-pub use waiver::{Waiver, WaiverSource, mcp_key, native_key};
+pub use waiver::{
+    Waiver, WaiverRefused, WaiverSource, check_waiver, mandate_waivers, mcp_key, native_key,
+    segment_waivers, waiver_live,
+};
 pub use wire::{
     Demotion, IrreversibleEffect, OutcomeKind, RevCall, RevMode, RevTurn, SeedPhase, UnitSeed,
     UnknownCause, UnknownOutcome,

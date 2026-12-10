@@ -169,6 +169,31 @@ The waiver rules of #2981:
 - That last rule is the recommended rule. If #3001 does not adopt it, a
   decision child opens before phase 2 allows `Enforce`.
 
+As built (#3001):
+
+- #3001 adopts the recommended rule. The activity keeps only the task
+  waivers that the harness holds: from `AgentHarness::waiver` or from a
+  profile of `AgentHarness::agent`. `AgentHarness::waiver` refuses a
+  waiver with no source and one of an unknown kind. A profile has no
+  fallible registration yet, so its inert waiver stays inert.
+- `drive` sets `attended` and the waivers of each segment only when the
+  mode is not `Off`. A woken segment is not attended. It keeps the waivers
+  whose sources hold `followup`.
+- `open_op` does the same for a durable op. An op from a message is
+  attended. The op takes the profile waivers of its own source.
+- A model turn sends the segment waivers for a tool of the run mandate.
+  `child_task` copies them unfiltered, so an inline child filters by its
+  own mandate at its turns.
+- A fan-out child is its own `agent_loop` run, so its `drive` filters the
+  copied waivers by `run`. That drops a parent waiver that holds only
+  `heartbeat` or `followup`, which only raises a cell.
+- The activity matches a `native` waiver on the exact tool name and gated
+  cell of a registered tool. An `mcp` waiver matches nothing before
+  phase 4. The activity records an index in `ModelTurn.waived` only when the
+  waiver changes term 1 from Ask to Allow.
+- A waiver never lowers a call that the workflow runs itself. The activity
+  skips the stand-in, and `read_turn` ignores an index there.
+
 ### 5.3 Unit state, the fan-out bound and the follow-up seed
 
 The [hub units section](DESIGN-2972.md#15-units-and-the-pivot-rule) defines a unit, the

@@ -77,8 +77,8 @@ use crate::message::{
 };
 use crate::policy::ToolDecision;
 use crate::reversibility::{
-    CallClass, Case, NO_DECISION, RevCounters, RevMode, RevRun, RevTurn, read_mode, read_turn,
-    rev_call, workflow_run,
+    CallClass, Case, NO_DECISION, RevCounters, RevMode, RevRun, RevTurn, Waiver, mandate_waivers,
+    read_mode, read_turn, rev_call, segment_waivers, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -630,23 +630,59 @@ fn next_request(
         skills: !task.skills.is_empty(),
         allowed_effects: task.allowed_effects.clone(),
         draw: task.draw.as_ref().map(|draw| draw.id),
-        rev: rev_turn(task, tree.mode),
+        rev: rev_turn(run, tree.mode),
     }
 }
 
 /// The reversibility input of a model turn: `None` when the mode is `Off`,
 /// so a run with no opt-in keeps its request bytes (issue #2999).
 ///
-/// Issue #3001 fills the waivers of the segment. A draw or a probe is
-/// speculative, and issue #3008 binds its rule.
-fn rev_turn(task: &AgentTask, mode: RevRun) -> Option<RevTurn> {
+/// The task holds the waivers of its segment source. The turn sends those
+/// that name a tool of the mandate of the run (issue #3001). A draw or a
+/// probe is speculative, and issue #3008 binds its rule.
+fn rev_turn(run: Run<'_>, mode: RevRun) -> Option<RevTurn> {
+    let task = run.task;
     mode.is_on().then(|| RevTurn {
         mode: mode.mode,
         vocab: mode.vocab,
         attended: task.attended,
-        waivers: Box::default(),
+        waivers: mandate_waivers(
+            &task.waivers,
+            run.agent.and_then(|agent| agent.mandate.tools.as_ref()),
+        ),
         speculative: speculative(task),
     })
+}
+
+/// The source of a segment: a [`ReportSource::Followup`] when a follow-up
+/// woke it, else the source of the run.
+const fn segment_source(woken: bool, source: ReportSource) -> ReportSource {
+    if woken {
+        ReportSource::Followup
+    } else {
+        source
+    }
+}
+
+/// The gate fields of one segment of `task`: `attended` and the waivers
+/// (issue #3001).
+///
+/// An `Off` run keeps the defaults, so its task bytes do not change. A
+/// follow-up segment is not attended, because no person is present when it
+/// wakes. The waivers are those whose sources hold `source`. The workflow
+/// reads no clock here. The activity decides expiry.
+fn segment_gate(
+    task: &AgentTask,
+    mode: RevRun,
+    woken: bool,
+    source: ReportSource,
+) -> (bool, Box<[Waiver]>) {
+    if mode.is_on() {
+        let waivers = segment_waivers(&task.waivers, source.into());
+        (task.attended && !woken, waivers)
+    } else {
+        (false, Box::default())
+    }
 }
 
 /// Whether the run of `task` is speculative: a draw or a probe. Issue #3008
@@ -739,11 +775,15 @@ pub(crate) async fn drive(
                 && !task
                     .followups
                     .is_some_and(|settings| settings.allow_actions));
+        let segment_source = segment_source(woken, source);
+        let (attended, waivers) = segment_gate(task, tree.mode, woken, segment_source);
         let segment = AgentTask {
             read_only,
             unattended: task.unattended || woken,
             history: Vec::new(),
             reversibility: tree.mode.task_value(),
+            attended,
+            waivers,
             ..task.clone()
         };
         let run = Run {
@@ -762,11 +802,7 @@ pub(crate) async fn drive(
         // A probe sends no report (issue #2378). Its answer is for the
         // operator, not for a person.
         if task.deliver && task.probe.is_none() {
-            let source = if woken {
-                ReportSource::Followup
-            } else {
-                source
-            };
+            let source = segment_source;
             let answer = progress.delivered_text(&report.text);
             if let Some(text) = report_text(source, stop, answer) {
                 let sent = Report {
@@ -3921,6 +3957,7 @@ fn child_task(
     mandate: Mandate,
     max_total_tokens: Option<u32>,
 ) -> AgentTask {
+    let opted = task.reversibility.is_some_and(|mode| mode != RevMode::Off);
     AgentTask {
         input,
         system: peer.system.clone(),
@@ -3985,11 +4022,17 @@ fn child_task(
         authorization_timeout_secs: task.authorization_timeout_secs,
         // A child takes the mode of its parent only when it is not `Off`
         // (issue #2997). The parent task holds the effective mode. So a run
-        // with no opt-in keeps the old child input bytes. Issue #3001 copies
-        // `attended` and `waivers` under the same rule.
-        attended: false,
-        reversibility: task.reversibility.filter(|mode| *mode != RevMode::Off),
-        waivers: Box::default(),
+        // with no opt-in keeps the old child input bytes. `attended` and
+        // the waivers follow the same rule (issue #3001). The waivers are
+        // those of the segment source. The model turn of the child keeps
+        // those for a tool of the child mandate.
+        attended: opted && task.attended,
+        reversibility: task.reversibility.filter(|_| opted),
+        waivers: if opted {
+            task.waivers.clone()
+        } else {
+            Box::default()
+        },
     }
 }
 
@@ -4513,31 +4556,105 @@ mod tests {
         }
     }
 
-    /// A child takes the mode of its parent only when it is not `Off`
-    /// (issue #2997). `attended` and `waivers` stay the defaults until
-    /// issue #3001 copies them.
+    /// A native waiver of `tool` for the sources `sources`.
+    fn waiver_of(tool: &str, sources: &[crate::WaiverSource]) -> crate::Waiver {
+        crate::Waiver::Native {
+            tool: tool.to_owned(),
+            scope: crate::ToolEffect::External,
+            class: crate::Reversibility::Irreversible,
+            sources: sources.iter().copied().collect(),
+            expires_at: None,
+        }
+    }
+
+    /// A child takes the mode, `attended` and the waivers of its parent
+    /// only when the mode is not `Off` (issues #2997 and #3001). It copies
+    /// the waivers unfiltered.
     #[test]
-    fn a_child_takes_the_mode_only_when_it_is_on() {
+    fn a_child_takes_the_gate_fields_only_when_the_mode_is_on() {
         let peer = Peer::new("researcher", "Finds facts.");
+        let waivers: Box<[crate::Waiver]> = Box::new([
+            waiver_of("email", &[crate::WaiverSource::Run]),
+            waiver_of("post", &[crate::WaiverSource::Heartbeat]),
+        ]);
         for mode in [RevMode::Shadow, RevMode::Enforce] {
             let parent = AgentTask {
                 reversibility: Some(mode),
+                attended: true,
+                waivers: waivers.clone(),
                 ..AgentTask::new("go")
             };
             let mandate = Mandate::new("planner").peers(["researcher"]);
             let child = child_task(&parent, &peer, "find it".into(), mandate, None);
             assert_eq!(child.reversibility, Some(mode));
-            assert!(!child.attended && child.waivers.is_empty());
+            assert!(child.attended);
+            assert_eq!(child.waivers, waivers);
         }
         for off in [None, Some(RevMode::Off)] {
             let parent = AgentTask {
                 reversibility: off,
+                attended: true,
+                waivers: waivers.clone(),
                 ..AgentTask::new("go")
             };
             let mandate = Mandate::new("planner").peers(["researcher"]);
             let child = child_task(&parent, &peer, "find it".into(), mandate, None);
             assert_eq!(child.reversibility, None);
+            assert!(!child.attended && child.waivers.is_empty());
         }
+    }
+
+    /// Section 5.2 of the phase 1 record (issue #3001). A segment that is
+    /// not `Off` keeps the waivers of its source. A follow-up segment is
+    /// not attended. An `Off` segment keeps the defaults.
+    #[test]
+    fn a_segment_takes_the_waivers_of_its_source() {
+        let email = waiver_of("email", &[crate::WaiverSource::Run]);
+        let post = waiver_of("post", &[crate::WaiverSource::Followup]);
+        let task = AgentTask {
+            attended: true,
+            waivers: Box::new([email.clone(), post.clone()]),
+            ..AgentTask::new("go")
+        };
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: 1,
+        };
+        let (attended, waivers) = segment_gate(&task, shadow, false, ReportSource::Run);
+        assert!(attended);
+        assert_eq!(&*waivers, [email]);
+        let (attended, waivers) = segment_gate(&task, shadow, true, ReportSource::Followup);
+        assert!(!attended, "no person is present when a follow-up wakes");
+        assert_eq!(&*waivers, [post]);
+        let (attended, waivers) = segment_gate(&task, RevRun::OFF, false, ReportSource::Run);
+        assert!(!attended && waivers.is_empty());
+    }
+
+    /// The model turn sends only the waivers for a tool of the mandate of
+    /// the run, and none when the mode is `Off` (issue #3001).
+    #[test]
+    fn a_turn_sends_the_waivers_of_its_mandate() {
+        let email = waiver_of("email", &[crate::WaiverSource::Run]);
+        let post = waiver_of("post", &[crate::WaiverSource::Run]);
+        let task = AgentTask {
+            attended: true,
+            waivers: Box::new([email.clone(), post]),
+            ..AgentTask::new("go")
+        };
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: 1,
+        };
+        let member = Member::bare(Mandate::new("clerk").tools(["email"]));
+        let run = Run {
+            task: &task,
+            agent: Some(&member),
+            live: false,
+        };
+        let rev = rev_turn(run, shadow).expect("a Shadow turn sends rev");
+        assert!(rev.attended);
+        assert_eq!(&*rev.waivers, [email]);
+        assert_eq!(rev_turn(run, RevRun::OFF), None);
     }
 
     #[test]
@@ -5047,10 +5164,17 @@ mod tests {
     /// mode is not `Off`, so a run with no opt-in keeps its request bytes.
     #[test]
     fn a_model_turn_carries_the_mode_only_when_it_is_on() {
+        fn run(task: &AgentTask) -> Run<'_> {
+            Run {
+                task,
+                agent: None,
+                live: false,
+            }
+        }
         let mut task = AgentTask::new("x");
-        assert_eq!(rev_turn(&task, RevRun::OFF), None);
+        assert_eq!(rev_turn(run(&task), RevRun::OFF), None);
         task.attended = true;
-        let rev = rev_turn(&task, SHADOW).expect("a Shadow run sends its mode");
+        let rev = rev_turn(run(&task), SHADOW).expect("a Shadow run sends its mode");
         assert_eq!(rev.mode, RevMode::Shadow);
         assert_eq!(rev.vocab, 1);
         assert!(rev.attended);

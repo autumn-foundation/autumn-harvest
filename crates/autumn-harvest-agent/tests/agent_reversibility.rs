@@ -1405,7 +1405,7 @@ mod mode_read {
     /// write gets no would-be Ask, because the app layers already ask. Each
     /// child answers at once, so it reports zero counts. A run with no
     /// opt-in reports `None` and keeps its report bytes. The state of a
-    /// durable agent follows the same rule.
+    /// durable agent follows the same rule. Its message op is attended.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_shadow_run_reports_its_counters_and_a_run_with_no_opt_in_reports_none() {
         let (_dir, db) = fresh_db();
@@ -1437,8 +1437,13 @@ mod mode_read {
             assert!(child.get("reversibility").is_none(), "{child}");
         }
 
+        // A message op comes from a person, so it is attended and counts
+        // each call in the attended subset too (issue #3001).
+        let mut attended = counted;
+        attended["attended_calls"] = attended["calls"].clone();
+        let attended: RevCounters = serde_json::from_value(attended).unwrap();
         let (_, state) = run_op(&mut rt, &agent(OPTED_KIND)).await;
-        assert_eq!(state.reversibility, Some(Box::new(counters)));
+        assert_eq!(state.reversibility, Some(Box::new(attended)));
         let (_, state) = run_op(&mut rt, &agent(PLAIN_KIND)).await;
         assert_eq!(state.reversibility, None);
     }
@@ -1985,6 +1990,380 @@ mod tool_call_recheck {
         assert_eq!(
             serde_json::to_value(&outcome).unwrap(),
             json!({"content": "\"sent\"", "is_error": false})
+        );
+    }
+}
+
+/// The `attended` modifier and the operator waivers of the policy table
+/// (issue #3001).
+///
+/// Hub section 1.4 holds the modifiers. Section 5.2 of the phase 1 record
+/// holds the sources. The model-turn activity honours a task waiver only
+/// when the harness holds an equal one, because `agent_loop` is a generic
+/// start.
+#[cfg(feature = "sqlite")]
+mod waivers {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverRefused, WaiverSource};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentId, AgentOp, AgentProfile, AgentTask, ChatMessage, ChatRole,
+        ContentPart, FnTool, ModelTurn, ModelTurnRequest, RevMode, TokenUsage, Tool, ToolDecision,
+        ToolEffect, agent_info, agent_loop_info, agent_model_turn_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use crate::common::{TryFnModel, answer, calls, runtime};
+
+    /// The app tools of the turn. Each declares `Irreversible`, so the
+    /// startup lint logs nothing for it.
+    const TOOLS: [(&str, ToolEffect); 3] = [
+        ("save", ToolEffect::Write),
+        ("email", ToolEffect::External),
+        ("post", ToolEffect::External),
+    ];
+
+    fn tool(name: &str, scope: ToolEffect) -> Arc<dyn Tool> {
+        FnTool::new(name, "An app tool.", json!({"type": "object"}), |_| async {
+            Ok(json!("done"))
+        })
+        .effect(scope)
+        .reversibility(Reversibility::Irreversible)
+        .shared()
+    }
+
+    /// A native waiver on the `Irreversible` cell of `tool` at `scope`.
+    fn waiver(
+        tool: &str,
+        scope: ToolEffect,
+        sources: &[WaiverSource],
+        expires_at: Option<&str>,
+    ) -> Waiver {
+        serde_json::from_value(json!({
+            "kind": "native",
+            "tool": tool,
+            "scope": scope,
+            "class": "irreversible",
+            "sources": sources,
+            "expires_at": expires_at,
+        }))
+        .unwrap()
+    }
+
+    /// The waiver of `email` for a run.
+    fn email_waiver() -> Waiver {
+        waiver("email", ToolEffect::External, &[WaiverSource::Run], None)
+    }
+
+    /// The waiver of `post` for a heartbeat tick only.
+    fn post_waiver() -> Waiver {
+        waiver(
+            "post",
+            ToolEffect::External,
+            &[WaiverSource::Heartbeat],
+            None,
+        )
+    }
+
+    /// The reply that calls each tool of [`TOOLS`].
+    fn every_call() -> crate::common::Reply {
+        let list: Vec<(String, &str, Value)> = TOOLS
+            .iter()
+            .enumerate()
+            .map(|(at, (name, _))| (format!("c{at}"), *name, json!({})))
+            .collect();
+        let list: Vec<(&str, &str, Value)> = list
+            .iter()
+            .map(|(id, name, args)| (id.as_str(), *name, args.clone()))
+            .collect();
+        calls(&list, 1)
+    }
+
+    /// The model: the calls of the turn, then an answer.
+    fn model() -> Arc<TryFnModel> {
+        TryFnModel::new(|request| {
+            let answered = request
+                .messages
+                .iter()
+                .flat_map(|message| message.content.iter())
+                .any(|part| matches!(part, ContentPart::ToolResult { .. }));
+            if answered {
+                answer("done", 1)
+            } else {
+                every_call()
+            }
+        })
+    }
+
+    /// A harness with each tool of [`TOOLS`] and the policy that allows
+    /// each call. It holds the waivers `held`.
+    fn harness(held: &[Waiver]) -> AgentHarness {
+        let harness = TOOLS
+            .into_iter()
+            .fold(AgentHarness::new(model()), |harness, (name, scope)| {
+                harness.tool(tool(name, scope))
+            });
+        held.iter().fold(harness, |harness, waiver| {
+            harness.waiver(waiver.clone()).unwrap()
+        })
+    }
+
+    /// A model-turn request with the reversibility input of `mode`.
+    fn request(mode: &str, attended: bool, waivers: &[Waiver]) -> ModelTurnRequest {
+        serde_json::from_value(json!({
+            "run_id": "run-1",
+            "steps_used": 0,
+            "max_steps": 4,
+            "usage": TokenUsage::default(),
+            "messages": [ChatMessage::text(ChatRole::User, "go")],
+            "read_only": false,
+            "rev": {
+                "mode": mode,
+                "vocab": 1,
+                "attended": attended,
+                "waivers": waivers,
+                "speculative": false,
+            },
+        }))
+        .unwrap()
+    }
+
+    fn asks_for_the_table(decision: &ToolDecision) -> bool {
+        matches!(decision, ToolDecision::RequireApproval { reason } if reason.starts_with("the reversibility table"))
+    }
+
+    /// The failing test of the ticket at the activity. Under `Enforce` an
+    /// attended `(Write, Irreversible)` call asks, a waived cell allows,
+    /// and the turn records the index of the waived call.
+    #[tokio::test]
+    async fn an_attended_irreversible_write_asks_and_a_waived_cell_allows() {
+        let waivers = [email_waiver(), post_waiver()];
+        let turn: ModelTurn = harness(&waivers)
+            .model_turn(request("enforce", true, &[email_waiver()]))
+            .await
+            .unwrap();
+        let [save, email, post] = turn.decisions.as_slice() else {
+            panic!("three decisions: {:?}", turn.decisions);
+        };
+        assert!(asks_for_the_table(save), "{save:?}");
+        assert_eq!(email, &ToolDecision::Allow);
+        assert!(asks_for_the_table(post), "{post:?}");
+        assert_eq!(turn.waived, [1]);
+
+        // Under `Shadow` each decision stays the app Allow, and the turn
+        // records the waived index as evidence.
+        let turn = harness(&waivers)
+            .model_turn(request("shadow", true, &[email_waiver()]))
+            .await
+            .unwrap();
+        assert_eq!(turn.decisions, vec![ToolDecision::Allow; 3]);
+        assert_eq!(turn.waived, [1]);
+    }
+
+    /// Section 5.2 of the phase 1 record. A task waiver that the harness
+    /// does not hold lowers nothing, because any client can start a
+    /// generic run. An expired waiver lowers nothing either.
+    #[tokio::test]
+    async fn a_waiver_that_the_harness_does_not_hold_or_that_expired_lowers_nothing() {
+        let turn = harness(&[])
+            .model_turn(request("enforce", false, &[email_waiver()]))
+            .await
+            .unwrap();
+        assert!(asks_for_the_table(&turn.decisions[1]), "{turn:?}");
+        assert_eq!(turn.waived, [0_u32; 0]);
+
+        let expired = waiver(
+            "email",
+            ToolEffect::External,
+            &[WaiverSource::Run],
+            Some("2020-01-01T00:00:00Z"),
+        );
+        let turn = harness(std::slice::from_ref(&expired))
+            .model_turn(request("enforce", false, &[expired]))
+            .await
+            .unwrap();
+        assert!(asks_for_the_table(&turn.decisions[1]), "{turn:?}");
+        assert_eq!(turn.waived, [0_u32; 0]);
+    }
+
+    /// The harness refuses an inert waiver: one with no source, and one of
+    /// a kind that this binary does not know.
+    #[test]
+    fn the_harness_refuses_an_inert_waiver() {
+        let mut empty = email_waiver();
+        if let Waiver::Native { sources, .. } = &mut empty {
+            *sources = BTreeSet::new();
+        }
+        assert_eq!(
+            harness(&[]).waiver(empty).err(),
+            Some(WaiverRefused::NoSource)
+        );
+        assert_eq!(
+            harness(&[]).waiver(Waiver::Unknown).err(),
+            Some(WaiverRefused::UnknownKind)
+        );
+    }
+
+    /// The model-turn requests and outputs of `events`.
+    fn turns(events: &[WorkflowEvent]) -> Vec<(Value, Value)> {
+        let name = agent_model_turn_info().name;
+        let mut ids = std::collections::HashMap::new();
+        let mut turns = Vec::new();
+        for event in events {
+            match event {
+                WorkflowEvent::ActivityScheduled {
+                    activity_id,
+                    name: scheduled,
+                    input,
+                    ..
+                } if *scheduled == name => {
+                    ids.insert(*activity_id, input.clone());
+                }
+                WorkflowEvent::ActivityCompleted {
+                    activity_id,
+                    output,
+                } => {
+                    if let Some(input) = ids.get(activity_id) {
+                        turns.push((input.clone(), output.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        turns
+    }
+
+    /// The counters that the script of this module records. The `email`
+    /// cell is waived. The `post` waiver holds only `heartbeat`, so a run
+    /// does not get it. `attended` does not lower an `Irreversible` cell.
+    fn expected_counters() -> Value {
+        let calls = json!({"declared": {
+            "write_irreversible": 1,
+            "external_irreversible": 2,
+        }});
+        json!({
+            "calls": calls,
+            "attended_calls": calls,
+            "would_ask": {
+                "write_irreversible": 1,
+                "external_irreversible": 1,
+            },
+        })
+    }
+
+    fn shadow(held: &[Waiver]) -> AgentHarness {
+        harness(held)
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap()
+    }
+
+    /// Record rows 2, 11 and 12, `Shadow` half. An attended run records a
+    /// would-be Ask for its `(Write, Irreversible)` call. Its waived cell
+    /// records Allow and no would-be Ask. The segment sends only the
+    /// waivers of its source. The history replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attended_shadow_run_counts_the_write_and_not_the_waived_cell() {
+        let held = [email_waiver(), post_waiver()];
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), shadow(&held));
+        let mut task = AgentTask::new("go").attended();
+        task.reversibility = Some(RevMode::Shadow);
+        task.waivers = held.to_vec().into_boxed_slice();
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let RunState::Completed(output) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the run completes with no approval");
+        };
+        assert_eq!(output["reversibility"], expected_counters(), "{output}");
+        let events = rt.load_history(exec).unwrap();
+        let turns = turns(&events);
+        let (input, output) = &turns[0];
+        assert_eq!(input["rev"]["attended"], json!(true));
+        assert_eq!(input["rev"]["waivers"], json!([email_waiver()]));
+        assert_eq!(output["waived"], json!([1]));
+        assert_eq!(
+            output["decisions"],
+            json!([{"decision": "allow"}, {"decision": "allow"}, {"decision": "allow"}])
+        );
+        // A follow-up turn of the same segment keeps the input.
+        assert_eq!(turns[1].0["rev"]["attended"], json!(true));
+
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(shadow(&held))
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    /// Hub M9. A run with no opt-in sends no `rev`, so it records no
+    /// waived index, also when its task holds `attended` and waivers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_with_no_opt_in_sends_no_waiver() {
+        let held = [email_waiver()];
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), shadow(&held));
+        let mut task = AgentTask::new("go").attended();
+        task.waivers = held.to_vec().into_boxed_slice();
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let RunState::Completed(output) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the run completes");
+        };
+        assert!(output.get("reversibility").is_none(), "{output}");
+        for (input, output) in turns(&rt.load_history(exec).unwrap()) {
+            assert!(input.get("rev").is_none(), "{input}");
+            assert!(output.get("waived").is_none(), "{output}");
+        }
+    }
+
+    /// A profile that opts in to `Shadow` and holds both waivers. The
+    /// harness holds them through the profile.
+    fn clerk() -> AgentProfile {
+        let mut profile = AgentProfile::new("clerk");
+        profile.reversibility = Some(RevMode::Shadow);
+        profile.waivers = vec![email_waiver(), post_waiver()];
+        profile
+    }
+
+    /// A durable op from a person is attended, and takes the profile
+    /// waivers of its source. The counters of the state match the run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_message_op_is_attended_and_takes_the_profile_waivers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), shadow(&[]).agent(clerk()));
+        let agent = AgentId::new("clerk", "acct-1").unwrap();
+        sqlite::send(&mut rt, &agent, &AgentOp::message("go"), None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let state = sqlite::state(&rt, &agent).await.unwrap().unwrap();
+        assert_eq!(state.last_answer.as_deref(), Some("done"));
+        assert_eq!(
+            serde_json::to_value(state.reversibility).unwrap(),
+            expected_counters()
+        );
+        let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let events = rt.load_history(exec).unwrap();
+        let (input, _) = &turns(&events)[0];
+        assert_eq!(input["rev"]["attended"], json!(true));
+        assert_eq!(input["rev"]["waivers"], json!([email_waiver()]));
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_info()])
+            .with_workflow_id(agent.as_str())
+            .with_state(shadow(&[]).agent(clerk()))
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
         );
     }
 }

@@ -67,7 +67,9 @@ use crate::loop_guard::LoopGuard;
 use crate::memory::{EditKey, MemoryScope, READ_ONLY_SNAPSHOT_PATCH, SnapshotAccess};
 use crate::mesh::{Mandate, Refusal};
 use crate::message::{ChatMessage, ChatRole, RunId, SessionId};
-use crate::reversibility::{Demotion, RevCounters, RevMode, RevRun, UnitSeed, Waiver, read_mode};
+use crate::reversibility::{
+    Demotion, RevCounters, RevMode, RevRun, UnitSeed, Waiver, read_mode, segment_waivers,
+};
 use crate::sampling::{OpSample, SampleFailure, sample_task};
 use crate::skill::SkillText;
 use crate::types::{AgentStop, AgentTask, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MAX_STEPS};
@@ -830,8 +832,9 @@ pub struct AgentProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<RevMode>,
     /// The operator waivers of the agents of the kind (issue #2981). No
-    /// overlay, op or refine decision can set them. No code reads them
-    /// before the refusal of issue #3001 lands.
+    /// overlay, op or refine decision can set them. An op that is not
+    /// `Off` takes the waivers of its source (issue #3001). A registered
+    /// profile also lets the harness honour them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waivers: Vec<Waiver>,
 }
@@ -1141,6 +1144,19 @@ impl AgentProfile {
             task.followups = None;
         }
         task
+    }
+}
+
+/// Set the gate fields of the segment task of an op (issue #3001).
+///
+/// Only an op that is not `Off` sets them, so an op with no opt-in keeps
+/// its task bytes. A message from a person is attended. The task takes the
+/// profile waivers whose sources hold the source of the op. So a peer
+/// segment gets a waiver only when its sources hold `peer`.
+fn gate_task(task: &mut AgentTask, waivers: &[Waiver], mode: Mode<'_>, rev: RevRun) {
+    if rev.is_on() {
+        task.attended = matches!(mode, Mode::Attended(_));
+        task.waivers = segment_waivers(waivers, mode.source().into());
     }
 }
 
@@ -2565,6 +2581,7 @@ impl AgentRun<'_> {
         }
         let mut task = op.segment_task(id, input, mode);
         task.reversibility = rev.task_value();
+        gate_task(&mut task, &op.waivers, mode, rev);
         Ok((task, rev))
     }
 

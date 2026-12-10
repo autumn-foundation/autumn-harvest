@@ -35,8 +35,8 @@ use crate::policy::{
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
 use crate::reversibility::{
-    CallClass, CeilingRefused, Modifiers, RevMode, RevTurn, check_ceiling, recheck, recorded_class,
-    with_table,
+    CallClass, CeilingRefused, Modifiers, RevMode, RevTurn, Waiver, WaiverRefused, check_ceiling,
+    check_waiver, recheck, recorded_class, waived, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -178,6 +178,9 @@ pub struct AgentHarness {
     /// The highest reversibility mode that a run of this worker may use
     /// (issue #2997). It is `Off` unless the app raises it.
     reversibility_ceiling: RevMode,
+    /// The app-level operator waivers (issue #3001). A task waiver counts
+    /// only when this list or a registered profile holds an equal one.
+    waivers: Vec<Waiver>,
 }
 
 impl AgentHarness {
@@ -206,6 +209,7 @@ impl AgentHarness {
             score_timeout: DEFAULT_SCORE_TIMEOUT,
             overlays: None,
             reversibility_ceiling: RevMode::Off,
+            waivers: Vec::new(),
             tools: Vec::new(),
             policy: Arc::new(AllowAll),
             temperature: None,
@@ -248,6 +252,43 @@ impl AgentHarness {
     /// The reversibility ceiling of the worker. It is never `Unknown`.
     pub(crate) const fn rev_ceiling(&self) -> RevMode {
         self.reversibility_ceiling
+    }
+
+    /// Add one app-level operator waiver (issue #3001).
+    ///
+    /// `agent_loop` and `agent_heartbeat` are generic starts, so any client
+    /// can put a waiver in a task. The model-turn activity honours a task
+    /// waiver only when the harness holds an equal one, from this list or
+    /// from a profile of [`agent`](Self::agent).
+    ///
+    /// # Errors
+    ///
+    /// Refuses a waiver with no source and a waiver of a kind that this
+    /// binary does not know, because neither can lower a cell.
+    pub fn waiver(mut self, waiver: Waiver) -> Result<Self, WaiverRefused> {
+        check_waiver(&waiver)?;
+        self.waivers.push(waiver);
+        Ok(self)
+    }
+
+    /// Whether the operator gave this harness `waiver`, in the app-level
+    /// list or in a registered profile.
+    fn holds_waiver(&self, waiver: &Waiver) -> bool {
+        self.waivers.contains(waiver)
+            || self
+                .profiles
+                .iter()
+                .any(|profile| profile.waivers.contains(waiver))
+    }
+
+    /// The waivers of `rev` that this harness holds. See
+    /// [`waiver`](Self::waiver).
+    fn held_waivers(&self, rev: &RevTurn) -> Vec<Waiver> {
+        rev.waivers
+            .iter()
+            .filter(|waiver| self.holds_waiver(waiver))
+            .cloned()
+            .collect()
     }
 
     /// Add one tool.
@@ -1264,6 +1305,7 @@ impl AgentHarness {
                     released: &request.flow_released,
                     allowed_effects: request.allowed_effects.as_ref(),
                     rev: request.rev.as_ref(),
+                    now,
                 },
                 &mut policy_budget,
             )
@@ -1373,7 +1415,11 @@ impl AgentHarness {
             released,
             allowed_effects,
             rev,
+            now,
         } = scope;
+        // The waivers that the operator gave this harness. A task waiver
+        // that no operator gave lowers nothing (issue #3001).
+        let held = rev.map(|rev| self.held_waivers(rev)).unwrap_or_default();
         let started = tokio::time::Instant::now();
         let deadline = started + *budget;
         // The effect rules and the read-only rules go first. Their deny ends
@@ -1410,7 +1456,7 @@ impl AgentHarness {
                 let tool = self.visible(builtins).find(|tool| tool.name() == call.name);
                 let class = recorded_class(tool, rev.vocab);
                 turn.classes.push(class.clone());
-                (rev, class, tool.is_some_and(stand_in))
+                (rev, class, tool.is_some_and(stand_in), tool.is_some())
             });
             if !permits(builtins, allowed, &call.name) {
                 turn.decisions.push(ToolDecision::Deny {
@@ -1451,12 +1497,13 @@ impl AgentHarness {
             }
             // The workflow gates a tool that it runs itself by its own
             // class, so the table skips its stand-in.
-            if let Some((rev, class, false)) = &class {
-                let modifiers = Modifiers {
-                    waived: false,
-                    attended: rev.attended,
+            if let Some((rev, class, false, registered)) = &class {
+                let table = Table {
+                    rev,
+                    waivers: &held,
+                    now,
                 };
-                decision = with_table(rev.mode, decision, class, modifiers);
+                decision = table.layer(turn, &call.name, class, *registered, decision);
             }
             turn.decisions.push(decision);
         }
@@ -2193,6 +2240,51 @@ struct Scope<'a> {
     allowed_effects: Option<&'a BTreeSet<ToolEffect>>,
     /// The reversibility input of an opted-in turn (issue #2999).
     rev: Option<&'a RevTurn>,
+    /// The clock of the activity. It decides waiver expiry once per turn
+    /// (issue #3001).
+    now: Timestamp,
+}
+
+/// The input of the table layer of one turn (issues #2999 and #3001).
+struct Table<'a> {
+    /// The reversibility input of the turn.
+    rev: &'a RevTurn,
+    /// The waivers of the turn that the harness holds.
+    waivers: &'a [Waiver],
+    /// The clock of the activity.
+    now: Timestamp,
+}
+
+impl Table<'_> {
+    /// The decision of a call to `tool` of class `class` after the table
+    /// layer. The app layers decided `app`.
+    ///
+    /// When a live waiver lowers the cell, the index of the call joins
+    /// `turn.waived`. The workflow reads that index back, so it computes
+    /// the same table term on replay.
+    fn layer(
+        &self,
+        turn: &mut ModelTurn,
+        tool: &str,
+        class: &CallClass,
+        registered: bool,
+        app: ToolDecision,
+    ) -> ToolDecision {
+        let attended = self.rev.attended;
+        let index = u32::try_from(turn.decisions.len());
+        // An index that does not fit cannot be recorded, so it lowers
+        // nothing.
+        let lowered =
+            index.is_ok() && waived(tool, class, registered, self.waivers, attended, self.now);
+        if let (true, Ok(index)) = (lowered, index) {
+            turn.waived.push(index);
+        }
+        let modifiers = Modifiers {
+            waived: lowered,
+            attended,
+        };
+        with_table(self.rev.mode, app, class, modifiers)
+    }
 }
 
 /// The definition of `tool` that the model sees. Guidance replaces the

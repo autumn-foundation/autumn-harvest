@@ -16,12 +16,20 @@
 //!   gates the calls that it runs itself, and denies each call of a turn
 //!   with no classes.
 //!
+//! The activity decides the waiver of each call with [`waived`], on its own
+//! clock, and records the index in `ModelTurn.waived` (issue #3001).
+//!
 //! The table answer depends on recorded data only: the class, the waiver
 //! indexes of the turn and `attended`. So the workflow computes the same
 //! answer as the activity, and replay gives the same counts.
 
+use autumn_harvest::time::Timestamp;
+
 use super::kernel::{self, Gate, Gated};
-use super::{Basis, CallClass, RevCounters, RevMode, RevRun, Reversibility, declared_class};
+use super::{
+    Basis, CallClass, RevCounters, RevMode, RevRun, Reversibility, Waiver, declared_class,
+    waiver_live,
+};
 use crate::harness::strictest;
 use crate::policy::ToolDecision;
 use crate::tool::{Tool, ToolEffect};
@@ -39,8 +47,8 @@ pub const NO_DECISION: &str = "no recorded decision";
 /// The modifiers of a table cell that the turn records.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Modifiers {
-    /// A live waiver matches the gated cell of the call. Issue #3001 fills
-    /// it, and records it in `ModelTurn.waived`.
+    /// A live waiver lowered the gated cell of the call. The activity
+    /// decides it with [`waived`] and records it in `ModelTurn.waived`.
     pub waived: bool,
     /// A person attends the task.
     pub attended: bool,
@@ -121,6 +129,40 @@ pub const fn table_term(class: &CallClass, modifiers: Modifiers) -> Gate {
     )
 }
 
+/// Whether a live waiver of `waivers` lowered the cell of a call to the
+/// tool `tool` of class `class` (issue #3001, hub section 1.4).
+///
+/// - `registered` is false for an unknown tool, which matches no waiver.
+/// - A waiver lowers only its own exact gated cell, after the `ReadOnly`
+///   fold and the basis clamp.
+/// - `now` is the clock of the model-turn activity. The workflow reads the
+///   recorded answer, so replay never reads a clock.
+/// - The answer is true only when the waiver changes term 1 from Ask to
+///   Allow. So `attended` that already lowers a cell leaves no index.
+pub fn waived(
+    tool: &str,
+    class: &CallClass,
+    registered: bool,
+    waivers: &[Waiver],
+    attended: bool,
+    now: Timestamp,
+) -> bool {
+    let gated = kernel::gated_class(Some(class));
+    let matched = registered
+        && waivers
+            .iter()
+            .any(|waiver| waiver_live(waiver, now) && waiver.matches(tool, gated));
+    let without = Modifiers {
+        waived: false,
+        attended,
+    };
+    let with = Modifiers {
+        waived: true,
+        attended,
+    };
+    matched && table_term(class, without) == Gate::Ask && table_term(class, with) == Gate::Allow
+}
+
 /// The decision of the table layer for `gate` at the cell of `class`.
 ///
 /// The reason names the gated cell. The workflow compares a recorded
@@ -191,6 +233,8 @@ const fn gate_of(decision: &ToolDecision) -> Gate {
 /// - An `Off` run reads nothing and returns `None`.
 /// - Each call with a class counts in `calls`, and in `attended_calls`
 ///   when `attended` holds.
+/// - A recorded waiver index lowers the cell of its call, except for a call
+///   that the workflow runs itself (issue #3001).
 /// - A call counts in `would_ask` or `would_deny` when the table term is
 ///   stricter than the app layers. Under `Shadow` the record is the app
 ///   decision. Under `Enforce` the record holds the table decision only
@@ -248,7 +292,10 @@ pub fn read_turn(
             continue;
         };
         rev.add_call(Some(class), attended);
-        let waived = u32::try_from(at).is_ok_and(|index| turn.waived.contains(&index));
+        // The activity matches no waiver for a call that the workflow runs
+        // itself, so an index there lowers nothing.
+        let waived =
+            own.is_none() && u32::try_from(at).is_ok_and(|index| turn.waived.contains(&index));
         let term = table_term(class, Modifiers { waived, attended });
         let added = if enforce && own.is_none() {
             term != Gate::Allow && recorded == table_decision(term, class)
@@ -280,9 +327,11 @@ fn unknown_class() -> ! {
 mod tests {
     use serde_json::json;
 
+    use autumn_harvest::time::Timestamp;
+
     use super::{
         Modifiers, UNCLASSIFIED, emit_class, read_turn, recorded_class, table_decision, table_term,
-        with_table,
+        waived, with_table,
     };
     use crate::message::{ContentPart, StopReason, TokenUsage};
     use crate::policy::ToolDecision;
@@ -291,6 +340,7 @@ mod tests {
         Basis, CallClass, CellCounts, RevCounters, RevMode, RevRun, Reversibility, WorkflowRun,
         workflow_run::Case,
     };
+    use crate::reversibility::{Waiver, WaiverSource};
     use crate::tool::ToolEffect;
     use crate::types::ModelTurn;
 
@@ -519,6 +569,18 @@ mod tests {
             ])
         );
         assert_eq!(rev.would_ask, cells("internal_irreversible"));
+
+        // The activity matches no waiver for a workflow-run call, so a
+        // recorded index there lowers nothing (issue #3001).
+        let mut waived = recorded;
+        waived.waived = vec![0];
+        let mut rev = RevCounters::default();
+        let out = read_turn(ENFORCE, &waived, &workflow, false, &mut rev);
+        assert_eq!(
+            out.and_then(|decisions| decisions.into_iter().next()),
+            Some(table_decision(Gate::Ask, &durable))
+        );
+        assert_eq!(rev.would_ask, cells("internal_irreversible"));
     }
 
     /// Record row 8, `Shadow` half. A turn with no classes counts as
@@ -603,6 +665,188 @@ mod tests {
         let mut rev = RevCounters::default();
         read_turn(SHADOW, &recorded, &[None, None], true, &mut rev);
         assert!(rev.would_ask.is_empty(), "{rev:?}");
+    }
+
+    /// A native waiver on `(tool, scope, class)` for each source, with no
+    /// expiry.
+    fn native(tool: &str, scope: ToolEffect, class: Reversibility) -> Waiver {
+        Waiver::Native {
+            tool: tool.to_owned(),
+            scope,
+            class,
+            sources: WaiverSource::KNOWN.into_iter().collect(),
+            expires_at: None,
+        }
+    }
+
+    fn at(text: &str) -> Timestamp {
+        text.parse().unwrap_or_default()
+    }
+
+    /// Record row 2 (issue #3001), with constructed `HarnessVerified`
+    /// classes. `attended` lowers `(Write, Residue)` and leaves
+    /// `(Write, Irreversible)` at Ask. A live waiver lowers only its own
+    /// cell. An operator Deny stays Deny when the call is attended and
+    /// waived.
+    #[test]
+    fn attended_and_a_waiver_lower_only_the_cells_of_the_hub_table() {
+        let now = at("2027-01-01T00:00:00Z");
+        let residue = CallClass::new(
+            ToolEffect::Write,
+            Reversibility::Residue,
+            Basis::HarnessVerified,
+        );
+        let irreversible = CallClass::new(
+            ToolEffect::Write,
+            Reversibility::Irreversible,
+            Basis::HarnessVerified,
+        );
+        let none: [Waiver; 0] = [];
+        let unattended = Modifiers::default();
+        let attended = Modifiers {
+            waived: false,
+            attended: true,
+        };
+
+        // Attended `(Write, Residue)` is Allow, unattended is Ask.
+        assert_eq!(table_term(&residue, unattended), Gate::Ask);
+        assert_eq!(table_term(&residue, attended), Gate::Allow);
+        assert!(!waived("save", &residue, true, &none, true, now));
+        // Attended `(Write, Irreversible)` stays Ask.
+        assert_eq!(table_term(&irreversible, attended), Gate::Ask);
+        let enforce = with_table(
+            RevMode::Enforce,
+            ToolDecision::Allow,
+            &irreversible,
+            attended,
+        );
+        assert_eq!(enforce, table_decision(Gate::Ask, &irreversible));
+
+        // A waiver on the exact gated cell lowers it, attended or not.
+        let own = [native(
+            "save",
+            ToolEffect::Write,
+            Reversibility::Irreversible,
+        )];
+        for person in [false, true] {
+            assert!(waived("save", &irreversible, true, &own, person, now));
+        }
+        let lowered = Modifiers {
+            waived: true,
+            attended: true,
+        };
+        assert_eq!(table_term(&irreversible, lowered), Gate::Allow);
+        assert_eq!(
+            with_table(
+                RevMode::Enforce,
+                ToolDecision::Allow,
+                &irreversible,
+                lowered
+            ),
+            ToolDecision::Allow
+        );
+        // Attended already lowers the `Residue` cell, so a waiver there
+        // lowers nothing more, and the turn records no index for it.
+        let residue_waiver = [native("save", ToolEffect::Write, Reversibility::Residue)];
+        assert!(!waived("save", &residue, true, &residue_waiver, true, now));
+        assert!(waived("save", &residue, true, &residue_waiver, false, now));
+
+        // A waiver on another cell, another tool or an unregistered tool
+        // lowers nothing.
+        let other = [
+            native("save", ToolEffect::Write, Reversibility::Residue),
+            native("save", ToolEffect::External, Reversibility::Irreversible),
+            native("send", ToolEffect::Write, Reversibility::Irreversible),
+        ];
+        assert!(!waived("save", &irreversible, true, &other, false, now));
+        assert!(!waived("save", &irreversible, false, &own, false, now));
+
+        // An operator Deny stays Deny when attended and waived.
+        let gated = crate::reversibility::kernel::gated_class(Some(&irreversible));
+        let denied = crate::reversibility::kernel::cell_gate(gated, false, false, true);
+        assert_eq!(denied, Gate::Deny);
+        let operator = ToolDecision::Deny {
+            reason: "the operator denies".to_owned(),
+        };
+        assert_eq!(
+            with_table(RevMode::Enforce, operator.clone(), &irreversible, lowered),
+            operator
+        );
+        assert_eq!(
+            with_table(RevMode::Shadow, operator.clone(), &irreversible, lowered),
+            operator
+        );
+    }
+
+    /// Hub 1.4. A waiver is live only before its expiry, on the clock of
+    /// the activity. A waiver on an `Unknown` class, an unknown kind and a
+    /// call whose class is `Unknown` match nothing. A top-cell waiver does
+    /// not lower an unknown tool.
+    #[test]
+    fn an_expired_or_unknown_waiver_lowers_nothing() {
+        let call = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let mut expiring = native("email", ToolEffect::External, Reversibility::Irreversible);
+        if let Waiver::Native { expires_at, .. } = &mut expiring {
+            *expires_at = Some(at("2027-01-01T00:00:00Z"));
+        }
+        let waivers = [expiring];
+        assert!(waived(
+            "email",
+            &call,
+            true,
+            &waivers,
+            false,
+            at("2026-12-31T23:59:59Z")
+        ));
+        assert!(!waived(
+            "email",
+            &call,
+            true,
+            &waivers,
+            false,
+            at("2027-01-01T00:00:00Z")
+        ));
+        assert!(!waived(
+            "email",
+            &call,
+            true,
+            &waivers,
+            false,
+            at("2027-06-01T00:00:00Z")
+        ));
+
+        let now = at("2027-01-01T00:00:00Z");
+        let unknown = [
+            native("email", ToolEffect::External, Reversibility::Unknown),
+            Waiver::Unknown,
+        ];
+        assert!(!waived("email", &call, true, &unknown, false, now));
+        let top = [native(
+            "email",
+            ToolEffect::External,
+            Reversibility::Irreversible,
+        )];
+        let mut odd = call.clone();
+        odd.class = Reversibility::Unknown;
+        assert!(!waived("email", &odd, true, &top, false, now));
+        assert!(!waived("email", &call, false, &top, false, now));
+        let mcp = [Waiver::Mcp {
+            server: "mail".to_owned(),
+            tool: "email".to_owned(),
+            entry_digest: "sha256:00".to_owned(),
+            scope: ToolEffect::External,
+            class: Reversibility::Irreversible,
+            sources: WaiverSource::KNOWN.into_iter().collect(),
+            expires_at: None,
+        }];
+        assert!(
+            !waived("email", &call, true, &mcp, false, now),
+            "no native tool matches an mcp waiver"
+        );
     }
 
     /// Hub M7. A recorded class outside the vocab of the run fails the

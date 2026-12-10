@@ -58,8 +58,8 @@ pub fn rev_call(run: RevRun, class: Option<&CallClass>, speculative: bool) -> Op
 /// `Unknown` mode acts as `Shadow` in phase 1. Under `Enforce`:
 ///
 /// - a bound that is `Unknown` or outside the vocab gives
-///   [`UNREADABLE_BOUND`], because a bound read as top never refuses and a
-///   bound read as bottom blames the tool falsely;
+///   [`UNREADABLE_BOUND`]. A bound read as top never refuses. A bound read
+///   as bottom blames the tool falsely;
 /// - a live class that [`kernel::exceeds`] the bound gives
 ///   [`EXCEEDS_BOUND`].
 ///
