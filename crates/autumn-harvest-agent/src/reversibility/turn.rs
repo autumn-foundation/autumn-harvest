@@ -274,17 +274,13 @@ pub fn read_turn(
             .unwrap_or_else(|| ToolDecision::Deny {
                 reason: NO_DECISION.to_owned(),
             });
-        let class = match own {
-            Some(class) => Some(class),
-            None if classified => {
-                let class = &turn.classes[at];
-                if !known(class, run.vocab) {
-                    unknown_class();
-                }
-                Some(class)
-            }
-            None => None,
-        };
+        let class = class_at(turn, own.as_ref(), classified, at);
+        if own.is_none()
+            && let Some(class) = class
+            && !known(class, run.vocab)
+        {
+            unknown_class();
+        }
         let Some(class) = class else {
             decisions.push(ToolDecision::Deny {
                 reason: UNCLASSIFIED.to_owned(),
@@ -292,11 +288,7 @@ pub fn read_turn(
             continue;
         };
         rev.add_call(Some(class), attended);
-        // The activity matches no waiver for a call that the workflow runs
-        // itself, so an index there lowers nothing.
-        let waived =
-            own.is_none() && u32::try_from(at).is_ok_and(|index| turn.waived.contains(&index));
-        let term = table_term(class, Modifiers { waived, attended });
+        let term = table_term(class, modifiers_at(turn, own.is_some(), at, attended));
         let added = if enforce && own.is_none() {
             term != Gate::Allow && recorded == table_decision(term, class)
         } else {
@@ -312,6 +304,69 @@ pub fn read_turn(
         });
     }
     enforce.then_some(decisions)
+}
+
+/// The class that the gate reads for the call at `at`: the class of a
+/// workflow-run tool, else the recorded class of a classified turn.
+fn class_at<'a>(
+    turn: &'a ModelTurn,
+    own: Option<&'a CallClass>,
+    classified: bool,
+    at: usize,
+) -> Option<&'a CallClass> {
+    own.or_else(|| turn.classes.get(at).filter(|_| classified))
+}
+
+/// The table modifiers of the call at `at`.
+///
+/// The activity matches no waiver for a call that the workflow runs itself,
+/// so an index there lowers nothing.
+fn modifiers_at(turn: &ModelTurn, own: bool, at: usize, attended: bool) -> Modifiers {
+    let waived = !own && u32::try_from(at).is_ok_and(|index| turn.waived.contains(&index));
+    Modifiers { waived, attended }
+}
+
+/// The bound of one call of a recorded turn: what the pivot rule reads
+/// (issue #3002).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    /// The class that the gate read. `None` for a call of a turn with no
+    /// classes, whose role is P.
+    pub class: Option<CallClass>,
+    /// Term 1 of the final rule: the table cell after the modifiers. A
+    /// call with no class reads the top cell, which asks.
+    pub table: Gate,
+}
+
+/// The bound of each call of a recorded turn of an opted-in run.
+///
+/// `workflow` and `attended` are the inputs of [`read_turn`], which reads
+/// the turn first. So each recorded class is already known to be inside
+/// the vocab. An `Off` run reads nothing and gets an empty list.
+pub fn bounds(
+    run: RevRun,
+    turn: &ModelTurn,
+    workflow: &[Option<CallClass>],
+    attended: bool,
+) -> Vec<Bound> {
+    if !run.is_on() {
+        return Vec::new();
+    }
+    let classified = turn.classes.len() == workflow.len();
+    workflow
+        .iter()
+        .enumerate()
+        .map(|(at, own)| {
+            let class = class_at(turn, own.as_ref(), classified, at);
+            let table = class.map_or(Gate::Ask, |class| {
+                table_term(class, modifiers_at(turn, own.is_some(), at, attended))
+            });
+            Bound {
+                class: class.cloned(),
+                table,
+            }
+        })
+        .collect()
 }
 
 /// Fail the workflow task on a recorded class that this binary does not
@@ -330,8 +385,8 @@ mod tests {
     use autumn_harvest::time::Timestamp;
 
     use super::{
-        Modifiers, UNCLASSIFIED, emit_class, read_turn, recorded_class, table_decision, table_term,
-        waived, with_table,
+        Bound, Modifiers, UNCLASSIFIED, bounds, emit_class, read_turn, recorded_class,
+        table_decision, table_term, waived, with_table,
     };
     use crate::message::{ContentPart, StopReason, TokenUsage};
     use crate::policy::ToolDecision;
@@ -623,6 +678,55 @@ mod tests {
         let empty = turn(Vec::new(), Vec::new());
         assert_eq!(read_turn(SHADOW, &empty, &[], false, &mut rev), None);
         assert!(rev.is_empty());
+    }
+
+    /// Issue #3002. The bound of each call is the class that the gate read
+    /// and its table term. A workflow-run call takes its own class and no
+    /// waiver. A call of a turn with no classes has no class, and its
+    /// table term asks. An `Off` run reads no bound.
+    #[test]
+    fn each_call_has_the_bound_that_the_gate_read() {
+        let email = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let inline = WorkflowRun::InlineDelegate.class(Case {
+            mode: RevMode::Shadow,
+            read_only_mandate: false,
+            draw_effects: None,
+        });
+        let mut recorded = turn(
+            vec![ToolDecision::Allow, ToolDecision::Allow],
+            vec![email.clone(), email.clone()],
+        );
+        recorded.waived = vec![0, 1];
+        let workflow = [None, Some(inline.clone())];
+        assert_eq!(
+            bounds(SHADOW, &recorded, &workflow, false),
+            vec![
+                Bound {
+                    class: Some(email),
+                    table: Gate::Allow,
+                },
+                Bound {
+                    class: Some(inline),
+                    table: Gate::Allow,
+                },
+            ]
+        );
+        recorded.classes.clear();
+        assert_eq!(
+            bounds(SHADOW, &recorded, &[None, None], false),
+            vec![
+                Bound {
+                    class: None,
+                    table: Gate::Ask,
+                };
+                2
+            ]
+        );
+        assert_eq!(bounds(RevRun::OFF, &recorded, &[None, None], false), []);
     }
 
     /// A run with no opt-in reads nothing and counts nothing.

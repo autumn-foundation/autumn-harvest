@@ -314,6 +314,35 @@ pub(crate) fn fold_v1(bound: Option<&CallClass>, reached: &Reached<'_>,
 // that matches outcome.kind when kinds is true and calls landed_v1 otherwise.
 ```
 
+As built (#3002):
+
+- `Tree.unit` holds `UnitState { seq, phase, shared_steps, violations,
+  shadow }` in `reversibility/pivot.rs`. `shadow` holds under each mode
+  but `Enforce`. Then the run treats a pivot-rule Ask as approved.
+- `drive()` and each durable op open the first unit and count it in
+  `units`. #3004 makes a `FollowupDue` op continue the unit that booked
+  it.
+- `gate_turn` returns the `Bound` of each call: the class that the gate
+  read and the table term after the modifiers. A workflow-run tool takes
+  its `WorkflowRun::class`. A call of a turn with no classes has no class,
+  so its role is P.
+- `decide()` and `gated_call` start a step when the decision lets the
+  call run. A pivot-rule Ask counts in `pivot_asks` only when the table
+  term and the recorded decision allow. An approval of the Ask opens unit
+  `seq + 1` at `opened(role)`, and so does `Shadow`.
+- `run_tool` returns the path of the call. `reversibility/landing.rs`
+  maps it with `landed_v1` and folds it with `fold_v1`. A workflow-run
+  tool takes the path `Own`, which lands `Effect` at its bound, or
+  `Unknown` on an error. The workflow skips the fold of a call that did
+  not run, because that fold changes nothing.
+- The phase moves by the kernel `settle`. A violation raises it and adds
+  to the unit count and to `Tree.rev.violations`. #3005 owns the demotion,
+  the cumulative count and `AgentState.violations`.
+- Under `Enforce` a call that runs past a pivot-rule Ask with no approval
+  breaks its bound. #3003 parks it instead. A fan-out sibling, a durable
+  `delegate` and a `sweep` fold at their workflow class until #3006,
+  #3007 and #3008 refine them.
+
 **Clearing a demotion (#2996).** A new answer kind clears one demotion. It
 is not a `Control` op and not a profile key.
 

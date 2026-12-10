@@ -66,8 +66,8 @@ impl RevRun {
     };
 
     /// Whether the run tracks reversibility at all.
-    pub fn is_on(self) -> bool {
-        self.mode != RevMode::Off
+    pub const fn is_on(self) -> bool {
+        !matches!(self.mode, RevMode::Off)
     }
 
     /// The mode that a task of the run carries: the mode when it is not

@@ -1403,9 +1403,11 @@ mod mode_read {
     /// the whole run tree. The write counts at its declared cell, and the
     /// two inline delegations count at the class of the workflow tool. The
     /// write gets no would-be Ask, because the app layers already ask. Each
-    /// child answers at once, so it reports zero counts. A run with no
-    /// opt-in reports `None` and keeps its report bytes. The state of a
-    /// durable agent follows the same rule. Its message op is attended.
+    /// child answers at once, so it reports only its own unit (issue
+    /// #3002). The tree counts three units: one for the root and one for
+    /// each fan-out child. A run with no opt-in reports `None` and keeps
+    /// its report bytes. The state of a durable agent follows the same
+    /// rule. Its message op is attended.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_shadow_run_reports_its_counters_and_a_run_with_no_opt_in_reports_none() {
         let (_dir, db) = fresh_db();
@@ -1415,6 +1417,7 @@ mod mode_read {
                 "declared": {"write_irreversible": 1},
                 "harness_verified": {"internal_clean": 2},
             },
+            "units": 3,
         });
         let counters: RevCounters = serde_json::from_value(counted.clone()).unwrap();
 
@@ -1426,7 +1429,7 @@ mod mode_read {
         let children = child_reports(&events);
         assert_eq!(children.len(), 2);
         for child in children {
-            assert_eq!(child["reversibility"], json!({}), "{child}");
+            assert_eq!(child["reversibility"], json!({"units": 1}), "{child}");
         }
         assert_replayed(&replay(exec, None, events).await);
 
@@ -1658,6 +1661,11 @@ mod table_layer {
                 .await
         }
 
+        /// Each call is P, because the clamp raises its class. The first
+        /// call commits unit 1. Each later call asks under the pivot rule,
+        /// and its assumed or real approval opens the next unit (issue
+        /// #3002). The table or the app already asks for each of them, so
+        /// none counts in `pivot_asks`.
         #[tokio::test(flavor = "multi_thread")]
         async fn reachable_cells_record_would_be_decisions() {
             let dir = tempfile::tempdir().unwrap();
@@ -1676,6 +1684,7 @@ mod table_layer {
                         "internal_irreversible": 2,
                         "external_irreversible": 1,
                     },
+                    "units": 4,
                 }),
                 "{output}"
             );
@@ -2240,6 +2249,11 @@ mod waivers {
     /// The counters that the script of this module records. The `email`
     /// cell is waived. The `post` waiver holds only `heartbeat`, so a run
     /// does not get it. `attended` does not lower an `Irreversible` cell.
+    ///
+    /// Each call is P (issue #3002). The write commits unit 1. The email
+    /// and the post each ask under the pivot rule and open the next unit.
+    /// Only the waived email has no other term that asks, so it alone
+    /// counts in `pivot_asks`.
     fn expected_counters() -> Value {
         let calls = json!({"declared": {
             "write_irreversible": 1,
@@ -2252,6 +2266,8 @@ mod waivers {
                 "write_irreversible": 1,
                 "external_irreversible": 1,
             },
+            "pivot_asks": 1,
+            "units": 3,
         })
     }
 
@@ -2364,6 +2380,228 @@ mod waivers {
         assert!(
             matches!(report.status, ReplayStatus::ReplaySucceeded),
             "{report}"
+        );
+    }
+}
+
+/// The unit state of issue #3002: record rows 3 to 6 of
+/// `docs/design/DESIGN-2972-1-shadow.md`, `Shadow` half.
+///
+/// Each app tool declares `Irreversible`, so its role is P. A waiver keeps
+/// the table at Allow for each tool, so the pivot rule is the only term
+/// that asks. Under `Shadow` the call still runs. The run counts the
+/// would-be Ask in `pivot_asks` and opens the next unit.
+#[cfg(feature = "sqlite")]
+mod units {
+    use std::sync::Arc;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::mesh::DELEGATE_TOOL;
+    use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentTask, ChatRequest, ChatRole, ContentPart, FnTool, Mandate, Peer,
+        RevMode, Tool, ToolEffect, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use crate::common::{Reply, TryFnModel, answer, calls, runtime};
+
+    /// The input of the child of the delegation.
+    const CHILD_INPUT: &str = "write it";
+
+    /// An app tool of `scope` that declares `Irreversible`. A `retriable`
+    /// tool also declares `idempotent`.
+    fn tool(name: &str, scope: ToolEffect, retriable: bool) -> Arc<dyn Tool> {
+        let tool = FnTool::new(name, "An app tool.", json!({"type": "object"}), |_| async {
+            Ok(json!("done"))
+        })
+        .effect(scope)
+        .reversibility(Reversibility::Irreversible);
+        if retriable {
+            tool.idempotent().retriable().shared()
+        } else {
+            tool.shared()
+        }
+    }
+
+    /// A native waiver of the `(External, Irreversible)` cell of `tool`
+    /// for a run, with no expiry.
+    fn waiver(tool: &str) -> Waiver {
+        serde_json::from_value(json!({
+            "kind": "native",
+            "tool": tool,
+            "scope": "external",
+            "class": "irreversible",
+            "sources": [WaiverSource::Run],
+            "expires_at": null,
+        }))
+        .unwrap()
+    }
+
+    /// The text of the first user message of a request.
+    fn first_user(request: &ChatRequest) -> String {
+        request
+            .messages
+            .iter()
+            .find(|message| message.role == ChatRole::User)
+            .and_then(|message| match message.content.first() {
+                Some(ContentPart::Text(text)) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A model that runs `script` one call per turn, then answers. The
+    /// child of a delegation calls `email` once, then answers.
+    fn model(script: &'static [(&'static str, &'static str)]) -> Arc<TryFnModel> {
+        TryFnModel::new(move |request| -> Reply {
+            if first_user(request) == CHILD_INPUT {
+                return match results(request) {
+                    0 => calls(&[("child", "email", json!({}))], 1),
+                    _ => answer("written", 1),
+                };
+            }
+            match script.get(results(request)) {
+                Some((id, name)) if *name == DELEGATE_TOOL => calls(
+                    &[(id, name, json!({"agent": "helper", "task": CHILD_INPUT}))],
+                    1,
+                ),
+                Some((id, name)) => calls(&[(id, name, json!({}))], 1),
+                None => answer("done", 1),
+            }
+        })
+    }
+
+    /// The tools of each script, with a waiver of each tool cell.
+    const TOOLS: [(&str, bool); 3] = [("email", false), ("post", false), ("notify", true)];
+
+    /// A `Shadow` harness with each app tool, the inline peer `helper` and
+    /// a waiver of each tool cell.
+    fn harness(script: &'static [(&'static str, &'static str)]) -> AgentHarness {
+        TOOLS
+            .into_iter()
+            .fold(
+                AgentHarness::new(model(script)),
+                |harness, (name, retriable)| {
+                    harness
+                        .tool(tool(name, ToolEffect::External, retriable))
+                        .waiver(waiver(name))
+                        .unwrap()
+                },
+            )
+            .peer(Peer::new("helper", "Writes."))
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap()
+    }
+
+    /// The `Shadow` task of a run with the inline peer `helper` and a
+    /// waiver of each tool cell.
+    fn task(attended: bool) -> AgentTask {
+        let mut task = AgentTask::new("go").mandate(Mandate::new("root").peers(["helper"]));
+        if attended {
+            task = task.attended();
+        }
+        task.reversibility = Some(RevMode::Shadow);
+        task.waivers = TOOLS.iter().map(|(name, _)| waiver(name)).collect();
+        task
+    }
+
+    /// Run `script` under `Shadow` to its end. Returns the counters of the
+    /// report, after a strict replay of the history.
+    async fn counters(script: &'static [(&'static str, &'static str)], attended: bool) -> Value {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(script));
+        let exec = sqlite::start(&mut rt, &task(attended)).unwrap();
+        let RunState::Completed(output) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("a Shadow run parks no call");
+        };
+        let events: Vec<WorkflowEvent> = rt.load_history(exec).unwrap();
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(script))
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+        output["reversibility"].clone()
+    }
+
+    /// The counters of `calls` app calls at `(External, Irreversible)` and
+    /// `delegations` inline delegations.
+    fn calls_of(app: u64, delegations: u64) -> Value {
+        let mut calls = json!({"declared": {"external_irreversible": app}});
+        if delegations > 0 {
+            calls["harness_verified"] = json!({"internal_clean": delegations});
+        }
+        calls
+    }
+
+    /// Record row 6, the failing test of the ticket. The parent sends an
+    /// email, which commits the unit. Its inline child then sends an
+    /// email in the same unit, so the pivot rule asks. Under `Shadow` the
+    /// child call runs, the run counts one would-be Ask, and the approval
+    /// that `Shadow` assumes opens unit 2.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parent_pivot_then_a_child_external_write_records_a_would_be_ask() {
+        static SCRIPT: [(&str, &str); 2] = [("e1", "email"), ("d1", DELEGATE_TOOL)];
+        // Without the parent pivot, the child email is the first pivot of
+        // the unit, so nothing asks.
+        static CHILD_ONLY: [(&str, &str); 1] = [("d1", DELEGATE_TOOL)];
+        let counted = counters(&SCRIPT, false).await;
+        assert_eq!(
+            counted,
+            json!({"calls": calls_of(2, 1), "pivot_asks": 1, "units": 2}),
+        );
+        let counted = counters(&CHILD_ONLY, false).await;
+        assert_eq!(counted, json!({"calls": calls_of(1, 1), "units": 1}));
+    }
+
+    /// The `Shadow` analog of record row 3. An attended run sends an
+    /// email, posts, then sends an email. The first email commits unit 1.
+    /// The post and the second email each ask under the pivot rule, and
+    /// each assumed approval opens the next unit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn email_post_email_counts_two_pivot_asks_and_three_units() {
+        static SCRIPT: [(&str, &str); 3] = [("e1", "email"), ("p1", "post"), ("e2", "email")];
+        let counted = counters(&SCRIPT, true).await;
+        let calls = calls_of(3, 0);
+        assert_eq!(
+            counted,
+            json!({
+                "calls": calls,
+                "attended_calls": calls,
+                "pivot_asks": 2,
+                "units": 3,
+            }),
+        );
+    }
+
+    /// Record row 4, `Shadow` half. An app tool declares `retriable()` on
+    /// an `Irreversible` `External` call, and its cell is waived. The
+    /// harness records no trusted R, so the call is P. After a pivot it
+    /// still asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_app_retriable_call_after_a_pivot_still_asks() {
+        static SCRIPT: [(&str, &str); 2] = [("e1", "email"), ("n1", "notify")];
+        let counted = counters(&SCRIPT, false).await;
+        assert_eq!(
+            counted,
+            json!({"calls": calls_of(2, 0), "pivot_asks": 1, "units": 2}),
         );
     }
 }

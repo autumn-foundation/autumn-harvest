@@ -58,6 +58,11 @@
 //!   with [`segment_waivers`] and [`mandate_waivers`]. The model-turn
 //!   activity decides liveness with [`waiver_live`] on its own clock. It
 //!   honours only a waiver that the harness holds.
+//! - Phase 1 keeps the unit of the pivot rule in the run tree (issue
+//!   #3002). The module `pivot` holds the unit state. The module `landing`
+//!   folds each call by the path that it took. Under `Shadow` the run
+//!   treats a pivot-rule Ask as approved, counts it and opens the next
+//!   unit.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -70,9 +75,11 @@ mod carrier_tests;
 mod class;
 mod counters;
 pub mod kernel;
+pub(crate) mod landing;
 mod lint;
 mod marker;
 mod mode;
+pub(crate) mod pivot;
 mod turn;
 mod unit;
 mod waiver;
@@ -91,7 +98,9 @@ pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
 pub use mode::{CeilingRefused, effective};
 pub(crate) use mode::{RevRun, check_ceiling, read_mode};
-pub(crate) use turn::{Modifiers, NO_DECISION, read_turn, recorded_class, waived, with_table};
+pub(crate) use turn::{
+    Bound, Modifiers, NO_DECISION, bounds, read_turn, recorded_class, waived, with_table,
+};
 pub use unit::{Phase, Role};
 pub use waiver::{
     Waiver, WaiverRefused, WaiverSource, check_waiver, mandate_waivers, mcp_key, native_key,

@@ -67,6 +67,7 @@ use crate::loop_guard::LoopGuard;
 use crate::memory::{EditKey, MemoryScope, READ_ONLY_SNAPSHOT_PATCH, SnapshotAccess};
 use crate::mesh::{Mandate, Refusal};
 use crate::message::{ChatMessage, ChatRole, RunId, SessionId};
+use crate::reversibility::pivot::UnitState;
 use crate::reversibility::{
     Demotion, RevCounters, RevMode, RevRun, UnitSeed, Waiver, read_mode, segment_waivers,
 };
@@ -2995,6 +2996,11 @@ fn segment_tree(
     waiting: Vec<String>,
     mode: RevRun,
 ) -> Tree {
+    // Each op counts from zero, and `fold_segment` adds its total. Each
+    // op opens a fresh unit. Issue #3004 makes a follow-up op continue the
+    // unit of the op that booked it.
+    let mut rev = RevCounters::default();
+    let unit = UnitState::first(mode, &mut rev);
     Tree {
         root: run_id,
         rounds: state.rounds,
@@ -3016,8 +3022,8 @@ fn segment_tree(
             mesh: profile.mesh.clone(),
         },
         mode,
-        // Each op counts from zero, and `fold_segment` adds its total.
-        rev: RevCounters::default(),
+        rev,
+        unit,
     }
 }
 
@@ -3400,7 +3406,7 @@ mod tests {
     /// Issue #2998. `AgentState.reversibility` holds the counters of the
     /// current life. Each op that is not `Off` adds its total, a failed op
     /// included, and continue-as-new carries the sum. An `Off` op adds
-    /// nothing and keeps `None`.
+    /// nothing and keeps `None`. Each op opens its own unit (issue #3002).
     #[test]
     fn the_state_counters_cross_ops_and_continue_as_new() {
         use crate::reversibility::RevCounters;
@@ -3412,7 +3418,11 @@ mod tests {
         let profile = AgentProfile::new("support");
         let op = |state: &mut AgentState, mode: RevRun, units: u64, delegated: u64| {
             let mut tree = segment_tree(state, &id, &profile, "r".into(), Vec::new(), mode);
-            assert!(tree.rev.is_empty(), "each op starts with empty counters");
+            let own_unit = RevCounters {
+                units: u64::from(mode.is_on()),
+                ..RevCounters::default()
+            };
+            assert_eq!(tree.rev, own_unit, "each op counts only its own unit");
             tree.rev.units = units;
             let mut progress = Progress::new("r".into(), Vec::new());
             progress.merge_rev(Some(&RevCounters {
