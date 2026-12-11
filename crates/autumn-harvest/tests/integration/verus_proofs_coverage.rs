@@ -318,11 +318,13 @@ fn every_verus_mirror_matches_its_engine_source() {
 ///
 /// The agent crate holds pure kernels of the durable agent (issue #2262).
 /// A proof of one names its Verus file as an engine function does. The
-/// plugin crate holds the process role kernels (issue #2477).
+/// plugin crate holds the process role kernels (issue #2477). The sandbox
+/// crate holds the bounds of a WASM run (issue #3087).
 const MIRRORED_CRATES: &[&str] = &[
     "crates/autumn-harvest/src",
     "crates/autumn-harvest-agent/src",
     "crates/autumn-harvest-plugin/src",
+    "crates/autumn-harvest-wasm/src",
 ];
 
 /// The `.rs` files under each of [`MIRRORED_CRATES`], relative to the repo
