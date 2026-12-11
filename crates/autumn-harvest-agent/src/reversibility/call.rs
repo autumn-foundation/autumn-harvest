@@ -102,7 +102,11 @@ mod tests {
     }
 
     fn run(mode: RevMode) -> RevRun {
-        RevRun { mode, vocab: 1 }
+        RevRun {
+            mode,
+            vocab: 1,
+            unknown_outcome: false,
+        }
     }
 
     fn rev(mode: RevMode, bound: &CallClass) -> RevCall {

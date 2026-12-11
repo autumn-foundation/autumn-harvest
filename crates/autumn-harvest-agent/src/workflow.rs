@@ -1855,6 +1855,10 @@ struct Slot<'a> {
     /// The bound that the pivot rule reads (issue #3002). `None` when the
     /// mode is `Off`.
     bound: Option<&'a Bound>,
+    /// The name of the approval signal that released the call (issue
+    /// #3021). `None` when no person approved it. The tool-call request
+    /// carries it only when the run passed the phase 2 patch.
+    approval: Option<&'a str>,
 }
 
 impl Slot<'_> {
@@ -1870,6 +1874,7 @@ impl Slot<'_> {
             interruptible: false,
             class: None,
             bound: None,
+            approval: None,
         }
     }
 
@@ -2540,13 +2545,19 @@ async fn gated_call(
     } else {
         await_decision::<Approval>(ctx, &name, timeout).await?
     };
+    // The tool reads the name of the signal that released it (issue
+    // #3021). `run_tool` sends it only under the phase 2 patch.
+    let approved = Slot {
+        approval: Some(&name),
+        ..slot
+    };
     match decision {
         Decision::Decided(Approval::Approve) => {
-            approved_call(ctx, run, progress, tree, slot, call).await
+            approved_call(ctx, run, progress, tree, approved, call).await
         }
         Decision::Decided(Approval::Edit { arguments }) => {
             call.arguments = arguments;
-            approved_call(ctx, run, progress, tree, slot, call).await
+            approved_call(ctx, run, progress, tree, approved, call).await
         }
         Decision::Decided(Approval::Reject { reason }) => Ok(ToolOutcome::error(&format!(
             "a reviewer rejected this call: {reason}"
@@ -2933,7 +2944,13 @@ async fn run_tool(
         principal: task.principal.clone(),
         authorization_waits: 0,
         rev: rev_call(tree.mode, slot.class, speculative(task)),
-        approval: None,
+        // A run that did not pass the phase 2 patch keeps its old request
+        // bytes. A strict replay of its history then still matches (issue
+        // #3021). The patch passes only when the mode is not `Off`.
+        approval: slot
+            .approval
+            .filter(|_| tree.mode.unknown_outcome)
+            .map(str::to_owned),
     };
     if wants_skill {
         request.skill = Some(skill::lookup(
@@ -4999,6 +5016,7 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: 1,
+            unknown_outcome: false,
         };
         let (attended, waivers) = segment_gate(&task, shadow, false, ReportSource::Run);
         assert!(attended);
@@ -5024,6 +5042,7 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: 1,
+            unknown_outcome: false,
         };
         let member = Member::bare(Mandate::new("clerk").tools(["email"]));
         let run = Run {
@@ -5465,6 +5484,7 @@ mod tests {
     const SHADOW: RevRun = RevRun {
         mode: RevMode::Shadow,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     /// Counters that hold only `units`.
@@ -5592,6 +5612,7 @@ mod tests {
         const ENFORCE: RevRun = RevRun {
             mode: RevMode::Enforce,
             vocab: 1,
+            unknown_outcome: false,
         };
         let email = CallClass::new(
             ToolEffect::External,
@@ -5663,6 +5684,7 @@ mod tests {
         const ENFORCE: RevRun = RevRun {
             mode: RevMode::Enforce,
             vocab: 1,
+            unknown_outcome: false,
         };
         let local = CallClass::new(
             ToolEffect::Internal,
@@ -5868,6 +5890,7 @@ mod tests {
         tree.mode = RevRun {
             mode: RevMode::Enforce,
             vocab: 1,
+            unknown_outcome: false,
         };
         tree.demoted.insert(
             "native:send".to_owned(),
@@ -5921,6 +5944,7 @@ mod tests {
         let enforce = RevRun {
             mode: RevMode::Enforce,
             vocab: 1,
+            unknown_outcome: false,
         };
         let demoted = |mode| {
             let mut tree = bare_tree();
@@ -6011,6 +6035,7 @@ mod tests {
         let enforce = RevRun {
             mode: RevMode::Enforce,
             vocab: 1,
+            unknown_outcome: false,
         };
         let denied = |decision: &ToolDecision| matches!(decision, ToolDecision::Deny { reason } if reason == RECEIVER_READ_ONLY);
 

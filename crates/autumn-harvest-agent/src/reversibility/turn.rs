@@ -638,11 +638,13 @@ mod tests {
     const SHADOW: RevRun = RevRun {
         mode: RevMode::Shadow,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     const ENFORCE: RevRun = RevRun {
         mode: RevMode::Enforce,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     /// The table of section 1.4 of the hub, as data. Rows are the known
@@ -1442,11 +1444,13 @@ mod speculative_tests {
     const SHADOW: RevRun = RevRun {
         mode: RevMode::Shadow,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     const ENFORCE: RevRun = RevRun {
         mode: RevMode::Enforce,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     const DRAW: RunRules = RunRules {

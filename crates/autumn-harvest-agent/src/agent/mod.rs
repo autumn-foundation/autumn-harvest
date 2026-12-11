@@ -3523,6 +3523,7 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: 1,
+            unknown_outcome: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3584,6 +3585,7 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: 1,
+            unknown_outcome: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3633,6 +3635,7 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: 1,
+            unknown_outcome: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");

@@ -10,12 +10,15 @@
 //!    the opt-in and the harness ceiling;
 //! 4. the recorded mode. A recorded `Unknown` fails the workflow task
 //!    through the contained-panic path (hub M7);
-//! 5. the value patches of [`VALUE_PATCHES`], only when the mode is not
-//!    `Off`. Their leading run gives the vocab.
+//! 5. the later patches, only when the mode is not `Off`. A root run asks
+//!    the value patches of [`VALUE_PATCHES`] first. Their leading run gives
+//!    the vocab. Each run then asks the phase patch [`UNKNOWN_PATCH`].
 //!
 //! A task with no opt-in, or with an opt-in of `Off`, asks nothing. So its
 //! history keeps the bytes of a run from before the patch. A run in flight
 //! at the deploy meets no marker where the patch asks, so it stays `Off`.
+//! In the same way, a run that read its mode before phase 2 meets no
+//! phase 2 marker, so it keeps the phase 1 behaviour to its end.
 
 use autumn_harvest::context::WorkflowContext;
 
@@ -31,6 +34,16 @@ pub const REVERSIBILITY_PATCH: &str = "agent_reversibility";
 /// signal buffer. The patch then sees the real end of history, as the
 /// approval notice probe explains.
 pub const REVERSIBILITY_PROBE: &str = "agent.reversibility.probe";
+
+/// The patch that gates the phase 2 commands of a run or an op (hub
+/// section 2.2, issue #3021): the reconcile activity, the pending gate, the
+/// outcome mapping and the approval name of a tool call.
+///
+/// A run asks it after the mode, only when the mode is not `Off`. So an
+/// opted-in run under a ceiling of `Off` records the mode marker only. A
+/// fan-out child and a draw ask it too, because each one runs tool calls
+/// under the mode of its parent.
+pub const UNKNOWN_PATCH: &str = "agent_reversibility_unknown";
 
 /// The side effect that records the effective mode of a run or an op.
 ///
@@ -56,6 +69,10 @@ pub struct RevRun {
     /// The vocab index of the run. An activity clamps each class that it
     /// records to the values of this vocab.
     pub vocab: u32,
+    /// Whether the run passed [`UNKNOWN_PATCH`]. Each phase 2 command of
+    /// the run reads it. It is `false` when the mode is `Off`, and for a
+    /// run that read its mode before phase 2.
+    pub unknown_outcome: bool,
 }
 
 impl RevRun {
@@ -63,6 +80,7 @@ impl RevRun {
     pub const OFF: Self = Self {
         mode: RevMode::Off,
         vocab: BASE_VOCAB,
+        unknown_outcome: false,
     };
 
     /// Whether the run tracks reversibility at all.
@@ -163,7 +181,7 @@ fn leading_patches(ctx: &WorkflowContext) -> usize {
 /// `opt_in` is the opt-in of the task or of the profile. `ceiling` reads
 /// the ceiling of the harness, only inside the side effect, so replay never
 /// calls it. A `child` is a fan-out child or a draw. It asks no value patch
-/// and uses vocab 1 (hub section 1.3).
+/// and uses vocab 1 (hub section 1.3). It still asks [`UNKNOWN_PATCH`].
 ///
 /// # Errors
 ///
@@ -199,7 +217,12 @@ pub fn read_mode(
             } else {
                 vocab_of(leading_patches(ctx))
             };
-            Ok(RevRun { mode, vocab })
+            let unknown_outcome = ctx.patched(UNKNOWN_PATCH);
+            Ok(RevRun {
+                mode,
+                vocab,
+                unknown_outcome,
+            })
         }
         RevMode::Unknown => unknown_mode(),
     }
@@ -308,11 +331,13 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: BASE_VOCAB,
+            unknown_outcome: false,
         };
         assert_eq!(shadow.task_value(), Some(RevMode::Shadow));
         let enforce = RevRun {
             mode: RevMode::Enforce,
             vocab: BASE_VOCAB,
+            unknown_outcome: false,
         };
         assert_eq!(enforce.task_value(), Some(RevMode::Enforce));
     }

@@ -1208,8 +1208,13 @@ mod mode_read {
     /// A harness whose `write` tool asks for an approval.
     fn harness() -> AgentHarness {
         let recorder = Arc::new(Recorder::default());
+        harness_with(recorded_tool("write", ToolEffect::Write, &recorder))
+    }
+
+    /// A harness whose tool `write` asks for an approval.
+    fn harness_with(write: Arc<dyn autumn_harvest_agent::Tool>) -> AgentHarness {
         AgentHarness::new(model())
-            .tool(recorded_tool("write", ToolEffect::Write, &recorder))
+            .tool(write)
             .policy(Arc::new(
                 ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
             ))
@@ -1321,18 +1326,46 @@ mod mode_read {
             .collect()
     }
 
-    /// The number of `agent_reversibility` markers in `events`.
+    /// The number of `agent_reversibility` markers in `events`. A phase
+    /// patch such as `agent_reversibility_unknown` does not count.
     fn markers(events: &[WorkflowEvent]) -> usize {
+        marker_count(events, PATCH_MARKER)
+    }
+
+    /// The number of markers named `marker` in `events`.
+    fn marker_count(events: &[WorkflowEvent], marker: &str) -> usize {
         events
             .iter()
-            .filter(|event| {
-                matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if name.starts_with(PATCH_MARKER))
-            })
+            .filter(|event| matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if name == marker))
             .count()
+    }
+
+    /// The names of the reversibility markers in `events`, in order: the
+    /// mode patch, a phase patch and a value patch.
+    fn rev_markers(events: &[WorkflowEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::MarkerRecorded { name, .. } if name.starts_with(PATCH_MARKER) => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Replay `events` strictly on a worker with a `Shadow` ceiling.
     async fn replay(
+        exec: ExecutionId,
+        workflow_id: Option<&str>,
+        events: Vec<WorkflowEvent>,
+    ) -> ReplayReport {
+        replay_on(shadow_harness(), exec, workflow_id, events).await
+    }
+
+    /// Replay `events` strictly on a worker that holds `harness`.
+    async fn replay_on(
+        harness: AgentHarness,
         exec: ExecutionId,
         workflow_id: Option<&str>,
         events: Vec<WorkflowEvent>,
@@ -1346,7 +1379,7 @@ mod mode_read {
             },
         );
         replayer
-            .with_state(shadow_harness())
+            .with_state(harness)
             .with_execution_id(exec)
             .replay_from_events(events)
             .await
@@ -1464,6 +1497,253 @@ mod mode_read {
         );
         assert!(text.contains("HandlerPanic"), "{text}");
         assert!(text.contains("does not know"), "{text}");
+    }
+
+    /// The marker of the phase 2 patch (hub section 2.2).
+    const UNKNOWN_MARKER: &str = "patch:agent_reversibility_unknown";
+
+    /// A history that this branch recorded at `512e329`, before the phase 2
+    /// patch. It holds four runs of the script of this module on a worker
+    /// with a `Shadow` ceiling. The two opted-in runs read `Shadow` and
+    /// record the phase 1 marker only. No tool call carries an approval.
+    const PRE_UNKNOWN_HISTORY: &str = include_str!("fixtures/pre_3021_history.json");
+
+    /// The harness with an `Enforce` ceiling, through the test hook of
+    /// issue #3021. Issue #3031 removes the hook.
+    fn enforce_harness() -> AgentHarness {
+        harness().enforce_ceiling_for_tests()
+    }
+
+    /// The child runs that `events` start.
+    fn child_ids(events: &[WorkflowEvent]) -> Vec<ExecutionId> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ChildWorkflowStarted { child_id, .. } => Some(*child_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The input of each tool-call activity in `events`.
+    fn tool_requests(events: &[WorkflowEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. }
+                    if name == "agent_tool_call" =>
+                {
+                    Some(input.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Phase 2 record section 9, first row (issue #3021). An opted-in run
+    /// under a ceiling of `Off` records the `agent_reversibility` marker and
+    /// no phase 2 or phase 3 marker. Its mode is `Off`, so it asks no later
+    /// patch (hub section 2.1, step 5).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_run_under_an_off_ceiling_records_only_the_mode_marker() {
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, harness());
+
+        let (exec, events) = run_loop(&mut rt, &root_task(Some(RevMode::Shadow))).await;
+        assert_eq!(rev_markers(&events), [PATCH_MARKER]);
+        assert_eq!(recorded_modes(&events), [json!("off")]);
+        for child in child_ids(&events) {
+            let child = rt.load_history(child).unwrap();
+            assert_eq!(rev_markers(&child), Vec::<String>::new());
+        }
+        assert_replayed(&replay(exec, None, events).await);
+
+        let id = agent(OPTED_KIND);
+        let (exec, events) = run_agent(&mut rt, &id).await;
+        assert_eq!(rev_markers(&events), [PATCH_MARKER]);
+        assert_eq!(recorded_modes(&events), [json!("off")]);
+        assert_replayed(&replay(exec, Some(id.as_str()), events).await);
+    }
+
+    /// An opted-in run whose mode is not `Off` asks the phase 2 patch right
+    /// after the mode (hub section 2.1, step 5). A durable agent asks it at
+    /// each op start. A fan-out child reads the mode of its parent, so it
+    /// asks the patch too. Each history replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_run_that_is_on_records_the_unknown_patch() {
+        let cases = [
+            (shadow_harness(), RevMode::Shadow, "shadow"),
+            (enforce_harness(), RevMode::Enforce, "enforce"),
+        ];
+        for (harness, opt_in, mode) in cases {
+            let (_dir, db) = fresh_db();
+            let mut rt = runtime(&db, harness);
+
+            let (exec, events) = run_loop(&mut rt, &root_task(Some(opt_in))).await;
+            assert_eq!(
+                rev_markers(&events),
+                [PATCH_MARKER, UNKNOWN_MARKER],
+                "{mode}"
+            );
+            assert_eq!(recorded_modes(&events), [json!(mode)]);
+            // `Enforce` bounds the fan-out to 1, so its delegations run
+            // inline on the tree of the root and start no child run.
+            let children = child_ids(&events);
+            let fan_out = if opt_in == RevMode::Shadow { 2 } else { 0 };
+            assert_eq!(children.len(), fan_out, "{mode}");
+            for child in children {
+                let child = rt.load_history(child).unwrap();
+                assert_eq!(
+                    rev_markers(&child),
+                    [PATCH_MARKER, UNKNOWN_MARKER],
+                    "{mode}"
+                );
+            }
+            assert_replayed(&replay(exec, None, events).await);
+
+            // The profile opts in to `Shadow`, so each op reads `Shadow`.
+            let id = agent(OPTED_KIND);
+            let (exec, events) = run_agent(&mut rt, &id).await;
+            assert_eq!(
+                rev_markers(&events),
+                [PATCH_MARKER, UNKNOWN_MARKER],
+                "{mode}"
+            );
+            assert_eq!(recorded_modes(&events), [json!("shadow")]);
+            assert_replayed(&replay(exec, Some(id.as_str()), events).await);
+        }
+    }
+
+    /// Hub section 5, criterion 1, phase 2 share (issue #3021). A history
+    /// from before the phase 2 patch replays strictly on a phase 2 worker,
+    /// whatever its ceiling. A strict replay compares each activity input,
+    /// so an opted-in run of that history still sends no approval name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_history_from_before_the_unknown_patch_replays_strictly() {
+        assert!(!PRE_UNKNOWN_HISTORY.contains(UNKNOWN_MARKER));
+        let doc: Value = serde_json::from_str(PRE_UNKNOWN_HISTORY).unwrap();
+        for name in ["loop_plain", "loop_opted", "agent_plain", "agent_opted"] {
+            let run = &doc[name];
+            let exec: ExecutionId = serde_json::from_value(run["execution_id"].clone()).unwrap();
+            let events: Vec<WorkflowEvent> = serde_json::from_value(run["events"].clone()).unwrap();
+            let opted = name.ends_with("opted");
+            assert_eq!(markers(&events), usize::from(opted), "{name}");
+            let requests = tool_requests(&events);
+            assert_eq!(requests.len(), 1, "{name}");
+            assert_eq!(requests[0].get("rev").is_some(), opted, "{name}");
+            assert!(requests[0].get("approval").is_none(), "{name}");
+            for harness in [shadow_harness(), enforce_harness()] {
+                let report =
+                    replay_on(harness, exec, run["workflow_id"].as_str(), events.clone()).await;
+                assert_replayed(&report);
+            }
+        }
+    }
+
+    /// A `write` tool that records the approval name of each run.
+    fn approval_tool(
+        seen: &Arc<Mutex<Vec<Option<String>>>>,
+    ) -> Arc<dyn autumn_harvest_agent::Tool> {
+        let seen = Arc::clone(seen);
+        autumn_harvest_agent::FnTool::with_context(
+            "write",
+            "A test tool.",
+            json!({"type": "object"}),
+            move |input: Value, ctx: autumn_harvest_agent::ToolContext| {
+                seen.lock().unwrap().push(ctx.approval);
+                async move { Ok(json!({"echo": input})) }
+            },
+        )
+        .effect(ToolEffect::Write)
+        .shared()
+    }
+
+    /// Run `task`, answer its approval with `answer` and let it end.
+    /// Returns the run, the approval name and the history.
+    async fn answered_loop(
+        rt: &mut SqliteRuntime,
+        task: &AgentTask,
+        decision: &Approval,
+    ) -> (ExecutionId, String, Vec<WorkflowEvent>) {
+        let exec = sqlite::start(rt, task).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the run waits on its approval");
+        };
+        sqlite::decide(rt, exec, &signal, decision).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        (exec, signal, rt.load_history(exec).unwrap())
+    }
+
+    /// Issue #3021. An approved call of an opted-in run whose mode is not
+    /// `Off` reads the name of its approval signal, after `Approve` and
+    /// after `Edit`. The request records the name, and the history replays
+    /// strictly. A run with no opt-in, or with the mode `Off`, keeps its
+    /// old request bytes, so its tool reads no name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_approved_call_reads_its_approval_name() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let take =
+            |seen: &Arc<Mutex<Vec<Option<String>>>>| std::mem::take(&mut *seen.lock().unwrap());
+        let edit = Approval::Edit {
+            arguments: json!({"n": 2}),
+        };
+        let on = [
+            (
+                harness_with(approval_tool(&seen))
+                    .reversibility_ceiling(RevMode::Shadow)
+                    .unwrap(),
+                RevMode::Shadow,
+            ),
+            (
+                harness_with(approval_tool(&seen)).enforce_ceiling_for_tests(),
+                RevMode::Enforce,
+            ),
+        ];
+        for (harness, opt_in) in on {
+            let (_dir, db) = fresh_db();
+            let mut rt = runtime(&db, harness);
+            for decision in [&Approval::Approve, &edit] {
+                let task = root_task(Some(opt_in));
+                let (exec, signal, events) = answered_loop(&mut rt, &task, decision).await;
+                assert!(signal.starts_with("tool_approval:"), "{signal}");
+                assert_eq!(
+                    take(&seen),
+                    [Some(signal.clone())],
+                    "{opt_in:?} {decision:?}"
+                );
+                let requests = tool_requests(&events);
+                assert_eq!(requests[0]["approval"], json!(signal));
+                assert_replayed(&replay(exec, None, events).await);
+            }
+        }
+
+        // The durable agent passes the name from its op too.
+        let (_dir, db) = fresh_db();
+        let shadow = harness_with(approval_tool(&seen))
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap();
+        let mut rt = runtime(&db, shadow);
+        run_op(&mut rt, &agent(OPTED_KIND)).await;
+        let names = take(&seen);
+        assert_eq!(names.len(), 1);
+        assert!(
+            names[0]
+                .as_deref()
+                .is_some_and(|name| name.starts_with("tool_approval:"))
+        );
+
+        // No opt-in, and an opt-in under an `Off` ceiling, send no name.
+        run_op(&mut rt, &agent(PLAIN_KIND)).await;
+        assert_eq!(take(&seen), [None]);
+        let off = harness_with(approval_tool(&seen));
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, off);
+        for task in [root_task(None), root_task(Some(RevMode::Shadow))] {
+            let (_, _, events) = answered_loop(&mut rt, &task, &Approval::Approve).await;
+            assert_eq!(take(&seen), [None]);
+            assert!(tool_requests(&events)[0].get("approval").is_none());
+        }
     }
 
     /// The report that ends the run of `events`.

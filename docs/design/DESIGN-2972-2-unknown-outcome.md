@@ -594,6 +594,25 @@ lists what each old worker drops. It also maps an outcome with no kind under
 [Section 5.5](#55-unknown-outcome-and-reconcile) says why that rollback is
 unsupported while any run has `agent_unknown_outcome` set.
 
+**As built (#3021).**
+
+- `UNKNOWN_PATCH` in `reversibility/mode.rs` holds the patch id. `read_mode`
+  asks it after the value patches, only when the recorded mode is `Shadow`
+  or `Enforce`. `RevRun.unknown_outcome` keeps the result, and each phase 2
+  command of the run reads it.
+- A fan-out child and a draw ask the patch too. They still ask no value
+  patch. Each one runs tool calls under the mode of its parent, so its
+  calls need the same gate.
+- `Slot.approval` carries the approval signal name from the `Approve` and
+  `Edit` arms of `gated_call`. `run_tool` sets `ToolCallRequest.approval`
+  only when `RevRun.unknown_outcome` holds. The tool-call activity copies
+  it into `ToolContext.approval`.
+- `AgentHarness::enforce_ceiling_for_tests` is a `#[doc(hidden)]` hook that
+  sets the ceiling to `Enforce` with no check. #3031 removes it.
+- `tests/fixtures/pre_3021_history.json` pins four runs from before the
+  patch. Two of them opt in to `Shadow`. Each one replays strictly on a
+  worker with a `Shadow` or an `Enforce` ceiling.
+
 ## 7. Verus proof targets
 
 The proofs go in `formal/verus/src/agent_reversibility.rs`. The kernel

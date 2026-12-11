@@ -4307,7 +4307,11 @@ overrides none of them keeps its behaviour and reads as `Irreversible`.
 
 `ToolContext` has two phase 2 fields. `attempt` is the run of the call
 under its key, from 1. `approval` names the approval signal that released
-the call, if any. `ToolContext::new` sets 1 and `None`.
+the call, if any. `ToolContext::new` sets 1 and `None`. The harness sets
+`approval` after an `Approve` or an `Edit`, only in a run that opts in with
+a mode other than `Off` (issue #3021). Such a run records the
+`agent_reversibility_unknown` patch after its mode. Any other run keeps its
+old request bytes, so its tool reads `None`.
 
 `FnTool` has a setter for each plain value. The lint below reads them:
 

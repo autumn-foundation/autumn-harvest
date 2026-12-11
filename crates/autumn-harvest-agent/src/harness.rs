@@ -286,6 +286,20 @@ impl AgentHarness {
         Ok(self)
     }
 
+    /// Raise the reversibility ceiling to `Enforce` for a test (issue
+    /// #3021).
+    ///
+    /// [`reversibility_ceiling`](Self::reversibility_ceiling) refuses
+    /// `Enforce` until the phase 2 gate closes. The phase 2 tests need the
+    /// mode before that, so this hook skips the refusal. It is not an API.
+    /// Issue #3031 lifts the refusal and removes this hook.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn enforce_ceiling_for_tests(mut self) -> Self {
+        self.reversibility_ceiling = RevMode::Enforce;
+        self
+    }
+
     /// The reversibility ceiling of the worker. It is never `Unknown`.
     pub(crate) const fn rev_ceiling(&self) -> RevMode {
         self.reversibility_ceiling
@@ -1903,6 +1917,7 @@ impl AgentHarness {
             deadline: deadline.map(|_| tokio::time::Instant::now() + budget),
             principal: request.principal,
             authorization_waits: request.authorization_waits,
+            approval: request.approval,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let ended = bounded(tool.execute(call.arguments, &ctx), budget, &call_cancel).await;
@@ -3169,6 +3184,62 @@ mod tests {
             .reversibility_ceiling(RevMode::Unknown)
             .unwrap_err();
         assert_eq!(refused, CeilingRefused::Unknown);
+    }
+
+    /// The test hook of issue #3021 raises the ceiling to `Enforce`. The
+    /// public builder still refuses `Enforce` until issue #3031.
+    #[test]
+    fn the_test_hook_raises_the_ceiling_to_enforce() {
+        let harness = || AgentHarness::new(Arc::new(NoModel));
+        assert_eq!(
+            harness().enforce_ceiling_for_tests().rev_ceiling(),
+            RevMode::Enforce
+        );
+        let lowered = harness()
+            .enforce_ceiling_for_tests()
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap();
+        assert_eq!(lowered.rev_ceiling(), RevMode::Shadow);
+        assert!(harness().reversibility_ceiling(RevMode::Enforce).is_err());
+    }
+
+    /// The tool-call activity copies the approval name of the request into
+    /// the context of the tool (issue #3021). A request with none gives
+    /// none.
+    #[tokio::test]
+    async fn the_tool_reads_the_approval_name_of_its_request() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let tool = crate::tool::FnTool::with_context(
+            "write",
+            "Writes.",
+            serde_json::json!({}),
+            move |_, ctx: ToolContext| {
+                record.lock().unwrap().push(ctx.approval);
+                async { Ok(serde_json::json!(1)) }
+            },
+        )
+        .shared();
+        let harness = AgentHarness::new(Arc::new(NoModel)).tool(tool);
+        let request = |approval: Option<&str>| {
+            let mut value = serde_json::json!({
+                "run_id": "run-1",
+                "step": 0,
+                "call": {"id": "c1", "name": "write", "arguments": {}},
+            });
+            if let Some(name) = approval {
+                value["approval"] = serde_json::json!(name);
+            }
+            serde_json::from_value::<ToolCallRequest>(value).unwrap()
+        };
+        for approval in [Some("tool_approval:0:0:c1"), None] {
+            let outcome = harness.tool_call(request(approval)).await.unwrap();
+            assert!(!outcome.is_error, "{outcome:?}");
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Some("tool_approval:0:0:c1".to_owned()), None]
+        );
     }
 
     #[test]

@@ -117,6 +117,10 @@ pub struct ToolContext {
     ///
     /// It is `None` when no approval released the call. A tool can record it
     /// beside its effect, to name the approval that allowed the effect.
+    ///
+    /// The harness sets it only for a run that opts in to reversibility
+    /// with a mode other than `Off` (issue #3021). Any other run keeps the
+    /// request bytes of an older release, so its tool reads `None`.
     pub approval: Option<String>,
 }
 

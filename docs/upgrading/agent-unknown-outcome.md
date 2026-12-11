@@ -198,3 +198,37 @@ same bytes as before.
 workspace and that must not lose a change can ask the model to call it
 again, for example in its description. The model reads the note and can
 repeat the call.
+
+## 6. The `agent_reversibility_unknown` patch and the approval name — HISTORY ADDITION
+
+**What changed.** An opted-in run whose effective mode is not `Off` now
+asks a second patch, `agent_reversibility_unknown`, right after its mode
+(issue #3021). The patch gates the phase 2 commands of the run.
+
+- An `agent_loop` run asks it once at its start. A durable agent asks it
+  at each op start. A fan-out child and a draw ask it too.
+- An opted-in run under a ceiling of `Off` records the
+  `agent_reversibility` marker only, as before.
+- A run that passed the patch sends the name of the approval signal of each
+  approved call to the tool. The tool reads it in `ToolContext.approval`,
+  after an `Approve` or an `Edit`. The tool-call request records it in
+  `approval`.
+- A run with no opt-in, or with the mode `Off`, records the same bytes as
+  before. Its tool reads `approval` as `None`.
+- A run that read its mode before this change meets no marker where the
+  patch asks. It keeps the phase 1 behaviour to its end, and its history
+  replays strictly.
+
+**Who is affected.** An app that sets the reversibility opt-in and a
+ceiling of `Shadow`. Its new runs record one more marker. A worker of an
+earlier release meets an unknown marker when it replays such a run, and
+the run diverges there.
+
+**What to do.** Keep the drain rule of the hub: deploy this release, let
+the workers of the earlier release drain, then raise the ceiling or set the
+opt-in. A tool that wants to name the approval behind its effect can read
+`ToolContext.approval`.
+
+`AgentHarness::enforce_ceiling_for_tests` is a hidden test hook. It is not
+an API. Issue #3031 removes it when the harness allows an `Enforce`
+ceiling.

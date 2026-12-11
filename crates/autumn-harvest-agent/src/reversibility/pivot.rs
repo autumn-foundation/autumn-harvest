@@ -254,11 +254,13 @@ mod tests {
     const SHADOW: RevRun = RevRun {
         mode: RevMode::Shadow,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     const ENFORCE: RevRun = RevRun {
         mode: RevMode::Enforce,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     fn class(scope: ToolEffect, class: Reversibility, basis: Basis) -> CallClass {
