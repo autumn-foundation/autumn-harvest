@@ -293,8 +293,8 @@ pub(super) fn check_batch_shape(commands: &[WorkflowCommand]) -> SqliteResult<()
     if acquires == 0 && locals == 0 {
         return Ok(());
     }
-    // Postgres accepts a timer await beside an acquire. This backend does
-    // not: the timer can fire first, and its `TimerFired` then sits where
+    // Postgres accepts an `ArmTimer` await beside an acquire. This backend
+    // does not: the timer can fire first, and its `TimerFired` then sits where
     // the positional grant matcher expects `MutexGranted`, so replay
     // diverges.
     let mut found: Vec<&'static str> = commands
