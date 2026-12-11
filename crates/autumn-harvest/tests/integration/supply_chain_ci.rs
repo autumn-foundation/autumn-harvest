@@ -998,6 +998,44 @@ fn release_builds_auditable_binaries_and_an_sbom() {
     }
 }
 
+/// The windows-2025-vs2026 image 20261207 cannot start bash from the
+/// install-action wrapper. So the Windows leg installs the release tools with
+/// `cargo install`. Both routes must install the same versions.
+#[test]
+fn release_windows_leg_installs_the_same_tools_without_install_action() {
+    let doc = parse_workflow(RELEASE_WORKFLOW);
+    let steps = job_steps(&doc, RELEASE_WORKFLOW, "binaries");
+    let install: Vec<&Value> = steps
+        .iter()
+        .filter(|s| action_of(s) == Some("taiki-e/install-action"))
+        .collect();
+    assert_eq!(install.len(), 1, "binaries: one install-action step");
+    assert_eq!(
+        text(install[0], "if"),
+        Some("runner.os != 'Windows'"),
+        "install-action must skip the Windows leg"
+    );
+    let tools = install[0]
+        .get("with")
+        .and_then(|w| text(w, "tool"))
+        .expect("install-action names its tools");
+    let windows = steps
+        .iter()
+        .find(|s| text(s, "if") == Some("runner.os == 'Windows'") && text(s, "run").is_some())
+        .and_then(|s| text(s, "run"))
+        .expect("binaries must install the release tools on Windows");
+    for tool in tools.split(',') {
+        let (name, version) = tool
+            .split_once('@')
+            .unwrap_or_else(|| panic!("`{tool}` must pin a version"));
+        let line = format!("cargo install --locked {name} --version {version}");
+        assert!(
+            windows.contains(&line),
+            "the Windows step must run `{line}`:\n{windows}"
+        );
+    }
+}
+
 /// Each CLI archive ships both license texts (issue #1990). The workspace
 /// declares `MIT OR Apache-2.0`, and both licenses require the text with a copy.
 #[test]

@@ -1,5 +1,6 @@
 //! A scenario: one workflow, its input, and a script of external inputs.
 
+use autumn_harvest::DagInfo;
 use autumn_harvest::info::{ActivityInfo, UpdateHandlerInfo, WorkflowInfo};
 use serde_json::Value;
 
@@ -80,6 +81,8 @@ pub struct Scenario {
     pub covers: &'static [CommandKind],
     /// The expected `SQLite` result.
     pub expect: Expect,
+    /// The `#[dag]` that the root workflow lowers, if any.
+    pub dag: Option<fn() -> DagInfo>,
 }
 
 impl Scenario {
@@ -101,6 +104,7 @@ impl Scenario {
             steps: Vec::new(),
             covers,
             expect: Expect::Same,
+            dag: None,
         }
     }
 
@@ -126,6 +130,11 @@ impl Scenario {
 
     pub fn step(mut self, step: Step) -> Self {
         self.steps.push(step);
+        self
+    }
+
+    pub fn dag(mut self, dag: fn() -> DagInfo) -> Self {
+        self.dag = Some(dag);
         self
     }
 
