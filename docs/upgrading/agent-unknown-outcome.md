@@ -102,3 +102,21 @@ method has a default.
   by the key found nothing, and the reconcile itself applied a fence. A
   search, or a dedupe of the target, is no fence. Return
   `Reconciled::unknowable` for those.
+
+## 3. SQLite `harvest_tasks.reclaims` — SCHEMA ADDITION
+
+**What changed.** The SQLite task table has a new column, `reclaims
+INTEGER NOT NULL DEFAULT 0` (issue #3016). The open of a runtime puts back
+each task that it finds `RUNNING`, and so does the start of a drive. Each
+of these reclaims now adds 1 to the column. The worker reports
+`ActivityContext::earlier_starts()` as the consumed attempts plus the
+reclaims. A body that runs again after a crash or a dropped drive
+therefore reads at least `1`. Its `attempt` stays the same, as before.
+
+**Who is affected.** An app that reads `earlier_starts()` on SQLite. Before
+this change, a crash re-run read `0` there. No public API changed.
+
+**What to do.** Nothing. `SqliteRuntime::open` adds the column to an older
+file, and an existing row reads `0`. The change only adds a column, so an
+older build still opens the file. An older build does not count a
+reclaim.

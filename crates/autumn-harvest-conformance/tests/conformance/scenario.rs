@@ -39,6 +39,15 @@ pub enum Step {
         error: &'static str,
         retryable: bool,
     },
+    /// Lose the claim of a started activity, and let the backend put the
+    /// task back, as a crash recovery does (issue #3016).
+    ///
+    /// The driver first waits until `hung` holds, so the body runs and waits.
+    /// Postgres then stops its worker. The drain cancels the body, the body
+    /// gives up, and the worker gives its claim back. A new worker claims the
+    /// task again. `SQLite` drops the drive while the body waits, and the next
+    /// drive reclaims the task.
+    Reclaim { hung: fn() -> bool },
     /// Request a cancel with this reason.
     Cancel(&'static str),
     /// Terminate with this reason.
@@ -80,6 +89,9 @@ pub struct Scenario {
     pub covers: &'static [CommandKind],
     /// The expected `SQLite` result.
     pub expect: Expect,
+    /// The output that each backend must complete with, if the scenario
+    /// names one. A plain comparison would pass two runs that fail alike.
+    pub output: Option<Value>,
 }
 
 impl Scenario {
@@ -101,6 +113,7 @@ impl Scenario {
             steps: Vec::new(),
             covers,
             expect: Expect::Same,
+            output: None,
         }
     }
 
@@ -126,6 +139,11 @@ impl Scenario {
 
     pub fn step(mut self, step: Step) -> Self {
         self.steps.push(step);
+        self
+    }
+
+    pub fn output(mut self, output: Value) -> Self {
+        self.output = Some(output);
         self
     }
 

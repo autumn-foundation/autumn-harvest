@@ -38,6 +38,13 @@ For a scenario that SQLite supports, the test asserts:
 5. Rule C1: the workflow code emits each command that the scenario covers.
    The replay debugger shows the commands on each backend. A kind in
    `NOT_SEEN_IN_REPLAY` needs its event instead, if it has one.
+6. Rule O1: a scenario that names an output completes with it on each
+   backend. Two runs that fail alike would pass the comparison alone.
+
+A `Step::Reclaim` loses the claim of a body that waits, as a crash does
+(issue #3016). Postgres stops its worker. The drain cancels the body, and
+the worker gives the claim back. A new worker then claims the task again.
+SQLite drops the drive instead, and the next drive reclaims the task.
 
 For a primitive that SQLite rejects, the test asserts that SQLite fails the
 run with `error_type = "UnsupportedFeature"` and the exact feature token. It

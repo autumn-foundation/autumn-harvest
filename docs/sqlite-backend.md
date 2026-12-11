@@ -144,9 +144,12 @@ async fn reserve_inventory(ctx: &ActivityContext, order: Order) -> Result<String
 >   `max_attempts()` is `1`. Postgres applies its engine default.
 > - A re-run after a crash, or after a dropped drive, keeps its `attempt`
 >   number. Postgres counts the lost attempt.
-> - `ctx.earlier_starts()` is `attempt() - 1` here, so a crash re-run reads
->   `0`. Postgres also counts the starts before a redrive (issue #3015).
->   Issue #3016 adds the count of crash re-runs to this backend.
+> - `ctx.earlier_starts()` is `attempt() - 1` plus the reclaims of the task
+>   (issue #3016). A crash re-run, or a re-run after a dropped drive, reads
+>   at least `1`, though its `attempt` stays the same. The
+>   `harvest_tasks.reclaims` column holds the count, and the open adds it
+>   to an older file. Postgres also counts the starts before a redrive
+>   (issue #3015).
 > - `ctx.state::<T>()` is always `None`, `ctx.headers()` is empty, and
 >   `ctx.metrics()` records nothing.
 > - `heartbeat_timeout` is rejected at registration. No scanner times out a

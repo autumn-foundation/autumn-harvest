@@ -67,6 +67,7 @@ corpus! {
         cancellable_timers,
         timer_reset_and_sleep_until,
         race_activity_wins,
+        earlier_starts_counts_a_reclaim,
         race_timer_wins,
         activity_fan_out,
         side_effects_and_markers,

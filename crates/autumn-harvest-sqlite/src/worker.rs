@@ -464,6 +464,10 @@ const HEARTBEAT_CHANNEL_CAPACITY: usize = 16;
 /// The values match the Postgres worker for one process. `attempt` is 1-based.
 /// `previous_failure` is set on a retry only. The returned receiver gets every
 /// heartbeat of the attempt.
+///
+/// `earlier_starts` is `task.attempt + task.reclaims` (issue #3016). Each
+/// consumed attempt ran the body. Each reclaim followed a claim whose body may
+/// have run, and it consumed no attempt.
 fn activity_context(
     exec_id: ExecutionId,
     owner: &RunOwner<'_>,
@@ -496,6 +500,7 @@ fn activity_context(
         task.schedule_to_close_at,
     ))
     .with_attempt(attempt)
+    .with_earlier_starts(task.attempt.saturating_add(task.reclaims))
     .with_max_attempts(max_attempts)
     .with_previous_failure(if attempt > 1 {
         task.last_error.clone()
@@ -1807,6 +1812,7 @@ mod tests {
             queue: "default".to_string(),
             heartbeat_details: None,
             last_error: None,
+            reclaims: 0,
         }
     }
 

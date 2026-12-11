@@ -24,6 +24,16 @@ async fn check_same(scenario: &Scenario) {
     let sqlite = sqlite::run(scenario).await;
 
     let mut problems = differences(&pg, &sqlite);
+    if let Some(expected) = &scenario.output {
+        for (backend, run) in [("postgres", &pg), ("sqlite", &sqlite)] {
+            if !matches!(&run.outcome, Outcome::Completed(v) if v == expected) {
+                problems.push(format!(
+                    "{backend} must complete with {expected}, not {:?}",
+                    run.outcome
+                ));
+            }
+        }
+    }
     problems.extend(replay_problems(scenario, &pg, &sqlite).await);
     for (backend, run) in [("postgres", &pg), ("sqlite", &sqlite)] {
         problems.extend(coverage_problems(scenario, backend, run).await);
