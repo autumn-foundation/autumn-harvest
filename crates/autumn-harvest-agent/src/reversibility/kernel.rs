@@ -53,12 +53,26 @@
 //! has bound R. So at most one step of a unit lands as P with no violation.
 //! A violation only raises the phase.
 //!
-//! Each function is `const` and does no I/O. A Verus copy of each function
-//! that reads no [`Basis`] must equal its body, so edit both together.
+//! Issue #3013 adds the unknown outcome of phase 2. Section 7 of
+//! `docs/design/DESIGN-2972-2-unknown-outcome.md` states V11 to V16:
+//!
+//! 1. [`may_execute`] is the re-run guard of a claim whose handler may
+//!    have started before.
+//! 2. [`classify_outcome`] reads the outcome kind from the [`CallPath`] of
+//!    a call. Only five bases give `NoEffect`.
+//! 3. [`merge`] reads the kind after a reconcile from its [`Verdict`].
+//! 4. [`gate`] is the pending gate. A pending tool asks, and in a probe it
+//!    refuses.
+//! 5. [`fold_pending`] moves the [`PendingTool`] state of a tool, and
+//!    [`gates`] tells whether the next call of the tool asks.
+//!
+//! Each function does no I/O. Each is `const` except [`fold_pending`],
+//! which moves a `Vec`. A Verus copy of each function that reads no
+//! [`Basis`] must equal its body, so edit both together.
 
 use crate::tool::ToolEffect;
 
-use super::{Basis, CallClass, Phase, RevMode, Reversibility, Role};
+use super::{Basis, CallClass, OutcomeKind, Phase, RevMode, Reversibility, Role};
 
 /// The answer of a gate for one call, and the value of a table cell.
 ///
@@ -799,6 +813,327 @@ pub const fn fan_out_bound(mode: RevMode, bound: u32) -> u32 {
             }
         }
     }
+}
+
+/// Whether a call may run on this claim of its activity (V11, issue
+/// #3013).
+///
+/// `earlier_starts` counts the earlier claims of the activity whose handler
+/// may have started. The first start always runs. A re-run runs only when
+/// a repeat is safe: the tool is confined, it is a trusted read, or it is
+/// idempotent. Otherwise the earlier start may have acted, and the call
+/// ends as an unknown outcome with the cause `Rerun`.
+///
+/// An authorization re-run is a new activity, so its `earlier_starts` is 0
+/// and it runs (V13).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn may_execute(
+    earlier_starts: u32,
+    confined: bool,
+    read_only_trusted: bool,
+    idempotent: bool,
+) -> bool {
+    earlier_starts == 0 || confined || read_only_trusted || idempotent
+}
+
+/// How one tool call ended, as the tool-call activity or the workflow saw
+/// it (issue #3013).
+///
+/// [`classify_outcome`] reads the outcome kind from it. Section 5.4 of
+/// `docs/design/DESIGN-2972-2-unknown-outcome.md` names the bases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallPath {
+    /// A check of the harness or the workflow refused the call before
+    /// dispatch: the mandate, an unknown tool, a probe, the read-only rule,
+    /// the effect set, the labels, the skill or a gate.
+    Refused,
+    /// The harness refused an authorization that the tool asked for. The
+    /// tool asks before it acts, by contract.
+    AuthorizationRefused,
+    /// The tool returned a result, and the harness kept it.
+    Succeeded,
+    /// The tool returned a result, but the harness then discarded its
+    /// workspace change: the read-only refusal after execute, or the save
+    /// cap. This is the post-execute discard.
+    Discarded,
+    /// The tool asked for an authorization.
+    Authorization,
+    /// The tool returned `ErrorKind::Refused`.
+    ToolRefused,
+    /// The tool returned another error.
+    ToolError,
+    /// The in-activity deadline ended the call.
+    Timeout,
+    /// The re-run guard did not run the call, because [`may_execute`] was
+    /// false.
+    Rerun,
+    /// An interrupt cancelled the call while it ran.
+    Interrupted,
+}
+
+/// The outcome kind of a call from its path (V12, issue #3013).
+///
+/// Only these bases give `NoEffect`. The fifth basis, a reconcile result
+/// of `NotLanded`, comes from [`merge`].
+///
+/// 1. A refusal before dispatch, or a refused authorization.
+/// 2. Any failure of a `confined` tool, because only a recorded result
+///    moves the head.
+/// 3. Any failure of a trusted `ReadOnly` tool: `read_only_trusted`.
+/// 4. `ErrorKind::Refused` when `refusal_trusted` holds: a compiled-in
+///    tool. An imported tool passes false.
+///
+/// A failure is each path except a refusal, a success and an
+/// authorization. Any other failure is `Unknown`. The authorization arm is
+/// `AwaitingAuthorization`, never `Unknown`. The post-execute discard is
+/// `Effect` for a tool that the harness does not hold, because the tool
+/// returned a result.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn classify_outcome(
+    path: CallPath,
+    confined: bool,
+    read_only_trusted: bool,
+    refusal_trusted: bool,
+) -> OutcomeKind {
+    let held = confined || read_only_trusted;
+    match path {
+        CallPath::Refused | CallPath::AuthorizationRefused => OutcomeKind::NoEffect,
+        CallPath::Succeeded => OutcomeKind::Effect,
+        CallPath::Authorization => OutcomeKind::AwaitingAuthorization,
+        CallPath::Discarded => {
+            if held {
+                OutcomeKind::NoEffect
+            } else {
+                OutcomeKind::Effect
+            }
+        }
+        CallPath::ToolRefused => {
+            if held || refusal_trusted {
+                OutcomeKind::NoEffect
+            } else {
+                OutcomeKind::Unknown
+            }
+        }
+        CallPath::ToolError | CallPath::Timeout | CallPath::Rerun | CallPath::Interrupted => {
+            if held {
+                OutcomeKind::NoEffect
+            } else {
+                OutcomeKind::Unknown
+            }
+        }
+    }
+}
+
+/// The result of a reconcile, as the kernel reads it (issue #3013).
+///
+/// The tool returns a richer value. The activity maps it to one of these
+/// three, so the opaque undo token never reaches the kernel. The workflow
+/// reads a missing result, an activity error or a timeout as
+/// [`Verdict::Unknowable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Verdict {
+    /// A lookup found the effect.
+    Landed,
+    /// A strongly consistent lookup by key found nothing, and the
+    /// reconcile applied a fence. The forward call cannot land later.
+    NotLanded,
+    /// The reconcile cannot tell.
+    Unknowable,
+}
+
+/// The kind of an outcome after its reconcile (V15, issue #3013).
+///
+/// Only an `Unknown` kind changes. `Landed` gives `Effect`, `NotLanded`
+/// gives `NoEffect`, and `Unknowable` keeps `Unknown`. Every other kind
+/// stays, because no reconcile runs for it.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn merge(kind: OutcomeKind, verdict: Verdict) -> OutcomeKind {
+    match kind {
+        OutcomeKind::Unknown => match verdict {
+            Verdict::Landed => OutcomeKind::Effect,
+            Verdict::NotLanded => OutcomeKind::NoEffect,
+            Verdict::Unknowable => OutcomeKind::Unknown,
+        },
+        OutcomeKind::NoEffect
+        | OutcomeKind::Effect
+        | OutcomeKind::AwaitingAuthorization
+        | OutcomeKind::Other => kind,
+    }
+}
+
+/// The pending gate of a call (V14, issue #3013).
+///
+/// `decision` is the answer of the other rules. `pending` is true when the
+/// tool of the call [`gates`]. `probe` is true in a probe run.
+///
+/// - With nothing pending, the decision stays.
+/// - A probe cannot wait for a person, so a pending tool refuses at once.
+/// - Elsewhere Deny stays Deny. Allow and Ask become Ask, so the call
+///   parks like any Ask.
+///
+/// The answer equals the stricter of `decision` and `gate(Allow, pending,
+/// probe)`, so the pending term of [`final_gate`] gives the same answer.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn gate(decision: Gate, pending: bool, probe: bool) -> Gate {
+    if pending {
+        if probe {
+            Gate::Deny
+        } else {
+            stricter(decision, Gate::Ask)
+        }
+    } else {
+        decision
+    }
+}
+
+/// The most stored entries of one tool. A further unknown outcome sets the
+/// sticky overflow flag of [`PendingTool`] instead.
+pub const MAX_PENDING: usize = 4;
+
+/// The pending state of one tool: its unresolved outcomes (issue #3013).
+///
+/// `E` is the entry of one call. It holds the signal that answers the call.
+/// [`fold_pending`] moves the state, and [`gates`] tells whether the next
+/// call of the tool asks. Section 5.5 of
+/// `docs/design/DESIGN-2972-2-unknown-outcome.md` holds the rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTool<E> {
+    /// The unresolved calls, oldest first. At most [`MAX_PENDING`].
+    pub entries: Vec<E>,
+    /// True after an unknown outcome found no free entry. Only a
+    /// `ClearAll` clears it, so the gate stays after each stored entry is
+    /// answered.
+    pub overflowed: bool,
+    /// The entry of the first call that overflowed. The workflow drains its
+    /// signal, so an operator can send a `ClearAll` there.
+    pub overflow_signal: Option<E>,
+    /// True after an answer that applied no fence. The next call of the
+    /// tool then asks once, and an approval clears it.
+    pub ask_once: bool,
+}
+
+impl<E> Default for PendingTool<E> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            overflowed: false,
+            overflow_signal: None,
+            ask_once: false,
+        }
+    }
+}
+
+/// One step of the pending fold of a tool (issue #3013).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingEvent<E> {
+    /// The merged outcome of a call of the tool under the effective mode.
+    Outcome {
+        /// The kind of the outcome after any reconcile.
+        kind: OutcomeKind,
+        /// The effective mode of the run.
+        mode: RevMode,
+        /// The entry of the call.
+        entry: E,
+    },
+    /// A reconcile result for the entry at `at`.
+    Reconciled {
+        /// The place of the entry in [`PendingTool::entries`].
+        at: usize,
+        /// The result.
+        verdict: Verdict,
+    },
+    /// A readable answer of a person for the entry at `at`.
+    Answered {
+        /// The place of the entry in [`PendingTool::entries`].
+        at: usize,
+        /// True for `Landed`, false for `NotLanded`.
+        landed: bool,
+    },
+    /// An answer that the workflow cannot read.
+    Unreadable,
+    /// An operator `ClearAll` for the tool.
+    ClearAll,
+    /// A person approved one call of the tool.
+    Approved,
+}
+
+/// True when the unknown outcome of a call adds a pending entry: the kind
+/// is `Unknown` and the effective mode is `Enforce` (V16).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn pends(kind: OutcomeKind, mode: RevMode) -> bool {
+    matches!((kind, mode), (OutcomeKind::Unknown, RevMode::Enforce))
+}
+
+/// True when the next call of the tool needs a person: an entry remains,
+/// the overflow flag is set, or an answer asks once (V14, V16).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn gates<E>(tool: &PendingTool<E>) -> bool {
+    !tool.entries.is_empty() || tool.overflowed || tool.ask_once
+}
+
+/// The pending state after one event (V16, issue #3013).
+///
+/// - An outcome adds an entry only when [`pends`] holds. With
+///   [`MAX_PENDING`] entries it sets the overflow flag instead, and keeps
+///   the entry of the first overflow.
+/// - A reconcile result of `Landed` or `NotLanded` removes its entry. A
+///   fenced readback needs no person, so it sets no `ask_once`.
+/// - A person's answer removes its entry. A `NotLanded` answer sets
+///   `ask_once`, because a person applies no fence.
+/// - `ClearAll` removes each entry and the overflow flag, and sets
+///   `ask_once` for the same reason.
+/// - An approval releases one call: it clears `ask_once` only.
+/// - An unreadable answer, an `Unknowable` result and an answer for no
+///   entry change nothing.
+///
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub fn fold_pending<E>(mut tool: PendingTool<E>, event: PendingEvent<E>) -> PendingTool<E> {
+    match event {
+        PendingEvent::Outcome { kind, mode, entry } => {
+            if pends(kind, mode) {
+                if tool.entries.len() < MAX_PENDING {
+                    tool.entries.push(entry);
+                } else if !tool.overflowed {
+                    tool.overflowed = true;
+                    tool.overflow_signal = Some(entry);
+                }
+            }
+        }
+        PendingEvent::Reconciled { at, verdict } => match verdict {
+            Verdict::Landed | Verdict::NotLanded => {
+                if at < tool.entries.len() {
+                    tool.entries.remove(at);
+                }
+            }
+            Verdict::Unknowable => {}
+        },
+        PendingEvent::Answered { at, landed } => {
+            if at < tool.entries.len() {
+                tool.entries.remove(at);
+                if !landed {
+                    tool.ask_once = true;
+                }
+            }
+        }
+        PendingEvent::ClearAll => {
+            tool.entries.clear();
+            tool.overflowed = false;
+            tool.overflow_signal = None;
+            tool.ask_once = true;
+        }
+        PendingEvent::Approved => {
+            tool.ask_once = false;
+        }
+        PendingEvent::Unreadable => {}
+    }
+    tool
 }
 
 #[cfg(test)]
@@ -2056,5 +2391,412 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// The unknown-outcome kernel of phase 2 (issue #3013). Section 7 of
+/// `docs/design/DESIGN-2972-2-unknown-outcome.md` states V11 to V16.
+#[cfg(test)]
+mod unknown_tests {
+    use super::{
+        CallPath, Gate, MAX_PENDING, PendingEvent, PendingTool, Verdict, classify_outcome,
+        fold_pending, gate, gates, may_execute, merge, stricter,
+    };
+    use crate::reversibility::{OutcomeKind, RevMode};
+
+    const BOOLS: [bool; 2] = [false, true];
+
+    /// Each path of a call, in the order of the enum.
+    const PATHS: [CallPath; 10] = [
+        CallPath::Refused,
+        CallPath::AuthorizationRefused,
+        CallPath::Succeeded,
+        CallPath::Discarded,
+        CallPath::Authorization,
+        CallPath::ToolRefused,
+        CallPath::ToolError,
+        CallPath::Timeout,
+        CallPath::Rerun,
+        CallPath::Interrupted,
+    ];
+
+    const KINDS: [OutcomeKind; 5] = [
+        OutcomeKind::NoEffect,
+        OutcomeKind::Effect,
+        OutcomeKind::Unknown,
+        OutcomeKind::AwaitingAuthorization,
+        OutcomeKind::Other,
+    ];
+
+    const VERDICTS: [Verdict; 3] = [Verdict::Landed, Verdict::NotLanded, Verdict::Unknowable];
+
+    const MODES: [RevMode; 4] = [
+        RevMode::Off,
+        RevMode::Shadow,
+        RevMode::Enforce,
+        RevMode::Unknown,
+    ];
+
+    /// The kind of a plain `Write` call: not confined, not a trusted read,
+    /// and an app tool whose refusal no manifest trusts.
+    fn plain(path: CallPath) -> OutcomeKind {
+        classify_outcome(path, false, false, false)
+    }
+
+    /// V11. A plain `Write` tool that started before does not run again,
+    /// whatever the count of earlier starts.
+    #[test]
+    fn may_execute_refuses_a_rerun_of_a_plain_write() {
+        for earlier in [1, 2, 7, u32::MAX] {
+            assert!(!may_execute(earlier, false, false, false), "{earlier}");
+        }
+    }
+
+    /// V11 and V13. A first start always runs, an authorization re-run
+    /// included. A re-run runs only for a confined tool, a trusted read or
+    /// an idempotent tool.
+    #[test]
+    fn may_execute_runs_a_first_start_and_each_safe_rerun() {
+        for confined in BOOLS {
+            for read in BOOLS {
+                for idempotent in BOOLS {
+                    assert!(may_execute(0, confined, read, idempotent));
+                    for earlier in [1, 3, u32::MAX] {
+                        assert_eq!(
+                            may_execute(earlier, confined, read, idempotent),
+                            confined || read || idempotent,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Basis 1. A refusal of the harness before dispatch changes nothing,
+    /// for every tool. So does a refused authorization: the tool asked
+    /// before it acted.
+    #[test]
+    fn no_effect_basis_1_a_harness_refusal() {
+        for confined in BOOLS {
+            for read in BOOLS {
+                for trusted in BOOLS {
+                    for path in [CallPath::Refused, CallPath::AuthorizationRefused] {
+                        assert_eq!(
+                            classify_outcome(path, confined, read, trusted),
+                            OutcomeKind::NoEffect,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Basis 2. Any failure of a confined tool changes nothing, because
+    /// only a recorded result moves the head.
+    #[test]
+    fn no_effect_basis_2_a_failure_of_a_confined_tool() {
+        for path in [
+            CallPath::Discarded,
+            CallPath::ToolRefused,
+            CallPath::ToolError,
+            CallPath::Timeout,
+            CallPath::Rerun,
+            CallPath::Interrupted,
+        ] {
+            assert_eq!(
+                classify_outcome(path, true, false, false),
+                OutcomeKind::NoEffect,
+                "{path:?}"
+            );
+            assert_ne!(plain(path), OutcomeKind::NoEffect, "{path:?}");
+        }
+    }
+
+    /// Basis 3. Any failure of a trusted `ReadOnly` tool changes nothing.
+    #[test]
+    fn no_effect_basis_3_a_failure_of_a_trusted_read() {
+        for path in [
+            CallPath::Discarded,
+            CallPath::ToolRefused,
+            CallPath::ToolError,
+            CallPath::Timeout,
+            CallPath::Rerun,
+            CallPath::Interrupted,
+        ] {
+            assert_eq!(
+                classify_outcome(path, false, true, false),
+                OutcomeKind::NoEffect,
+                "{path:?}"
+            );
+        }
+    }
+
+    /// Basis 4. `ErrorKind::Refused` from a compiled-in tool changes
+    /// nothing. The same error from an imported tool is unknown.
+    #[test]
+    fn no_effect_basis_4_a_trusted_refusal() {
+        assert_eq!(
+            classify_outcome(CallPath::ToolRefused, false, false, true),
+            OutcomeKind::NoEffect
+        );
+        assert_eq!(plain(CallPath::ToolRefused), OutcomeKind::Unknown);
+        // A trusted refusal says nothing about another error.
+        assert_eq!(
+            classify_outcome(CallPath::ToolError, false, false, true),
+            OutcomeKind::Unknown
+        );
+    }
+
+    /// Basis 5. Only a reconcile result of `NotLanded` turns an unknown
+    /// outcome into `NoEffect`.
+    #[test]
+    fn no_effect_basis_5_a_not_landed_reconcile() {
+        assert_eq!(
+            merge(OutcomeKind::Unknown, Verdict::NotLanded),
+            OutcomeKind::NoEffect
+        );
+        assert_eq!(
+            merge(OutcomeKind::Unknown, Verdict::Landed),
+            OutcomeKind::Effect
+        );
+        assert_eq!(
+            merge(OutcomeKind::Unknown, Verdict::Unknowable),
+            OutcomeKind::Unknown
+        );
+    }
+
+    /// V12 over the whole input space. `NoEffect` comes only from bases 1
+    /// to 4. The authorization arm is never unknown. A timeout or an error
+    /// that is not a trusted refusal is unknown for a plain tool. The
+    /// post-execute discard is an effect unless the harness holds every
+    /// change of the tool.
+    #[test]
+    fn classify_outcome_reads_no_effect_only_from_a_basis() {
+        for path in PATHS {
+            for confined in BOOLS {
+                for read in BOOLS {
+                    for trusted in BOOLS {
+                        let kind = classify_outcome(path, confined, read, trusted);
+                        let failure = !matches!(
+                            path,
+                            CallPath::Refused
+                                | CallPath::AuthorizationRefused
+                                | CallPath::Succeeded
+                                | CallPath::Authorization
+                        );
+                        let basis =
+                            matches!(path, CallPath::Refused | CallPath::AuthorizationRefused)
+                                || (failure && (confined || read))
+                                || (path == CallPath::ToolRefused && trusted);
+                        assert_eq!(kind == OutcomeKind::NoEffect, basis, "{path:?}");
+                        assert_eq!(
+                            kind == OutcomeKind::AwaitingAuthorization,
+                            path == CallPath::Authorization,
+                            "{path:?}"
+                        );
+                        assert_ne!(kind, OutcomeKind::Other, "{path:?}");
+                        let in_doubt = matches!(
+                            path,
+                            CallPath::ToolError
+                                | CallPath::Timeout
+                                | CallPath::Rerun
+                                | CallPath::Interrupted
+                        ) || (path == CallPath::ToolRefused && !trusted);
+                        assert_eq!(
+                            kind == OutcomeKind::Unknown,
+                            in_doubt && !confined && !read,
+                            "{path:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(plain(CallPath::Succeeded), OutcomeKind::Effect);
+        assert_eq!(plain(CallPath::Discarded), OutcomeKind::Effect);
+        assert_eq!(plain(CallPath::Timeout), OutcomeKind::Unknown);
+    }
+
+    /// V15. The merge is total. `NoEffect` comes only from `NotLanded`, and
+    /// `Effect` only from `Landed`. A kind that is not unknown stays.
+    #[test]
+    fn merge_reads_a_kind_only_from_its_verdict() {
+        for kind in KINDS {
+            for verdict in VERDICTS {
+                let merged = merge(kind, verdict);
+                if kind == OutcomeKind::Unknown {
+                    assert_eq!(
+                        merged == OutcomeKind::NoEffect,
+                        verdict == Verdict::NotLanded
+                    );
+                    assert_eq!(merged == OutcomeKind::Effect, verdict == Verdict::Landed);
+                    assert_eq!(
+                        merged == OutcomeKind::Unknown,
+                        verdict == Verdict::Unknowable
+                    );
+                } else {
+                    assert_eq!(merged, kind, "{kind:?} {verdict:?}");
+                }
+            }
+        }
+    }
+
+    /// V14. The pending gate is monotone in each input. Deny stays Deny. A
+    /// pending entry in a probe refuses, and elsewhere asks at least.
+    #[test]
+    fn the_pending_gate_is_monotone_and_never_lowers_a_decision() {
+        for decision in Gate::ALL {
+            for pending in BOOLS {
+                for probe in BOOLS {
+                    let out = gate(decision, pending, probe);
+                    assert!(out.rank() >= decision.rank());
+                    assert_eq!(out, stricter(decision, gate(Gate::Allow, pending, probe)));
+                    if !pending {
+                        assert_eq!(out, decision);
+                    } else if probe {
+                        assert_eq!(out, Gate::Deny);
+                    } else {
+                        assert_eq!(out, stricter(decision, Gate::Ask));
+                    }
+                    for higher in Gate::ALL {
+                        if higher.rank() >= decision.rank() {
+                            assert!(gate(higher, pending, probe).rank() >= out.rank());
+                        }
+                    }
+                    assert!(gate(decision, true, probe).rank() >= out.rank());
+                    assert!(gate(decision, pending, true).rank() >= out.rank());
+                }
+            }
+            assert_eq!(gate(Gate::Deny, true, false), Gate::Deny);
+        }
+    }
+
+    fn unknown(entry: u32) -> PendingEvent<u32> {
+        PendingEvent::Outcome {
+            kind: OutcomeKind::Unknown,
+            mode: RevMode::Enforce,
+            entry,
+        }
+    }
+
+    fn fold_all(events: impl IntoIterator<Item = PendingEvent<u32>>) -> PendingTool<u32> {
+        events
+            .into_iter()
+            .fold(PendingTool::default(), fold_pending)
+    }
+
+    /// V16. Only an unknown outcome under `Enforce` adds an entry.
+    #[test]
+    fn the_fold_adds_an_entry_only_for_an_unknown_outcome_under_enforce() {
+        for kind in KINDS {
+            for mode in MODES {
+                let tool = fold_pending(
+                    PendingTool::default(),
+                    PendingEvent::Outcome {
+                        kind,
+                        mode,
+                        entry: 7,
+                    },
+                );
+                let adds = kind == OutcomeKind::Unknown && mode == RevMode::Enforce;
+                assert_eq!(tool.entries.len(), usize::from(adds), "{kind:?} {mode:?}");
+                assert_eq!(gates(&tool), adds, "{kind:?} {mode:?}");
+            }
+        }
+    }
+
+    /// V16. A readable answer and a reconcile result remove the entry. An
+    /// `Unknowable` result, an unreadable answer and an approval keep it.
+    #[test]
+    fn only_an_answer_or_a_result_removes_an_entry() {
+        let one = fold_all([unknown(1)]);
+        for keep in [
+            PendingEvent::Reconciled {
+                at: 0,
+                verdict: Verdict::Unknowable,
+            },
+            PendingEvent::Unreadable,
+            PendingEvent::Approved,
+            PendingEvent::Answered {
+                at: 1,
+                landed: true,
+            },
+        ] {
+            let kept = fold_pending(one.clone(), keep.clone());
+            assert_eq!(kept.entries, vec![1], "{keep:?}");
+            assert!(gates(&kept), "{keep:?}");
+        }
+        for verdict in [Verdict::Landed, Verdict::NotLanded] {
+            let done = fold_pending(one.clone(), PendingEvent::Reconciled { at: 0, verdict });
+            assert_eq!(done, PendingTool::default(), "{verdict:?}");
+            assert!(!gates(&done));
+        }
+        let landed = fold_pending(
+            one,
+            PendingEvent::Answered {
+                at: 0,
+                landed: true,
+            },
+        );
+        assert_eq!(landed, PendingTool::default());
+    }
+
+    /// V16 and the `ask_once` rule. A person's `NotLanded` lifts the entry,
+    /// but the next call still asks once. Only an approval clears it.
+    #[test]
+    fn a_persons_not_landed_asks_once() {
+        let answered = fold_all([
+            unknown(1),
+            PendingEvent::Answered {
+                at: 0,
+                landed: false,
+            },
+        ]);
+        assert_eq!(answered.entries, Vec::<u32>::new());
+        assert!(answered.ask_once);
+        assert!(gates(&answered));
+        assert_eq!(gate(Gate::Allow, gates(&answered), false), Gate::Ask);
+        let unreadable = fold_pending(answered.clone(), PendingEvent::Unreadable);
+        assert!(unreadable.ask_once);
+        let released = fold_pending(answered, PendingEvent::Approved);
+        assert!(!released.ask_once);
+        assert!(!gates(&released));
+    }
+
+    /// V16. Five unknown outcomes, then four answers: the gate stays. The
+    /// overflow flag is sticky, and only `ClearAll` lifts it.
+    #[test]
+    fn an_overflow_keeps_the_gate_until_clear_all() {
+        let full = fold_all((1..=5).map(unknown));
+        assert_eq!(full.entries, vec![1, 2, 3, 4]);
+        assert_eq!(full.entries.len(), MAX_PENDING);
+        assert!(full.overflowed);
+        assert_eq!(full.overflow_signal, Some(5));
+        // A later overflow keeps the first signal.
+        let later = fold_pending(full.clone(), unknown(6));
+        assert_eq!(later, full);
+        let mut answered = full;
+        for _ in 0..4 {
+            answered = fold_pending(
+                answered,
+                PendingEvent::Answered {
+                    at: 0,
+                    landed: true,
+                },
+            );
+        }
+        assert_eq!(answered.entries, Vec::<u32>::new());
+        assert!(answered.overflowed);
+        assert!(gates(&answered));
+        let approved = fold_pending(answered.clone(), PendingEvent::Approved);
+        assert!(approved.overflowed);
+        assert!(gates(&approved));
+        let cleared = fold_pending(answered, PendingEvent::ClearAll);
+        assert_eq!(cleared.entries, Vec::<u32>::new());
+        assert!(!cleared.overflowed);
+        assert_eq!(cleared.overflow_signal, None);
+        // A person applies no fence, so the next call still asks once.
+        assert!(cleared.ask_once);
+        let released = fold_pending(cleared, PendingEvent::Approved);
+        assert!(!gates(&released));
     }
 }

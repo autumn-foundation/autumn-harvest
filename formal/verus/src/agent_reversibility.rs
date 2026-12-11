@@ -54,6 +54,30 @@
 //!   under an `Unknown` mode. `Off` and `Shadow` keep the bound of the
 //!   task (issue #3006).
 //!
+//! The unknown outcome of phase 2 adds V11 to V16 of section 7 of
+//! `docs/design/DESIGN-2972-2-unknown-outcome.md` (issue #3013):
+//!
+//! - V11. The re-run guard `may_execute` never runs a tool again after an
+//!   earlier start when the tool is not confined, not a trusted read and
+//!   not idempotent. A first start always runs.
+//! - V12. `classify_outcome` gives `NoEffect` exactly from bases 1 to 4.
+//!   The authorization arm is never `Unknown`. A call in doubt of a tool
+//!   that the harness does not hold is `Unknown`. The post-execute discard
+//!   is never `Unknown`.
+//! - V13. The authorization theorems of `agent_authorization.rs` still
+//!   hold. An authorization re-run has no earlier start, so it runs, and it
+//!   is never `Unknown`.
+//! - V14. The pending gate `gate` is monotone and never lowers a decision.
+//!   Deny stays Deny. A pending tool refuses in a probe and asks elsewhere.
+//! - V15. `merge` is total. After it, `NoEffect` comes only from
+//!   `NotLanded` and `Effect` only from `Landed`. With V12, a merged
+//!   `NoEffect` comes only from bases 1 to 5.
+//! - V16. The fold `fold_pending` adds an entry only for `Unknown` under
+//!   `Enforce`. Only a readable answer or a reconcile result removes one,
+//!   and an approval never does. The overflow flag is sticky until
+//!   `ClearAll`. A person's `NotLanded` sets `ask_once`, which only an
+//!   approval clears. The fold keeps at most four entries.
+//!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
 //! moves the phase as the kernel composes it. The model of a run is a
@@ -2183,6 +2207,765 @@ pub proof fn theorem_the_count_crosses_every_boundary(ledger: Ledger, events: Se
     if events.len() > 0 {
         let next = spec_apply(ledger, events[0]);
         theorem_the_count_crosses_every_boundary(next, events.drop_first());
+    }
+}
+
+
+/// `crate::reversibility::OutcomeKind`: whether a call took effect.
+/// `Other` is the catch-all of the wire.
+pub enum OutcomeKind {
+    NoEffect,
+    Effect,
+    Unknown,
+    AwaitingAuthorization,
+    Other,
+}
+
+impl Clone for OutcomeKind {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for OutcomeKind {}
+
+/// The re-run guard of a claim (V11, issue #3013).
+pub open spec fn spec_may_execute(
+    earlier_starts: u32,
+    confined: bool,
+    read_only_trusted: bool,
+    idempotent: bool,
+) -> bool {
+    earlier_starts == 0 || confined || read_only_trusted || idempotent
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs may_execute
+pub fn may_execute(
+    earlier_starts: u32,
+    confined: bool,
+    read_only_trusted: bool,
+    idempotent: bool,
+) -> (r: bool)
+    ensures
+        r == spec_may_execute(earlier_starts, confined, read_only_trusted, idempotent),
+{
+    earlier_starts == 0 || confined || read_only_trusted || idempotent
+}
+
+/// V11. A tool that is not confined, not a trusted read and not idempotent
+/// never runs again after an earlier start. A first start always runs.
+pub proof fn theorem_a_plain_write_never_runs_again(
+    earlier_starts: u32,
+    confined: bool,
+    read_only_trusted: bool,
+    idempotent: bool,
+)
+    ensures
+        earlier_starts > 0 ==> !spec_may_execute(earlier_starts, false, false, false),
+        spec_may_execute(0, confined, read_only_trusted, idempotent),
+        spec_may_execute(earlier_starts, confined, read_only_trusted, idempotent) ==> (
+        earlier_starts == 0 || confined || read_only_trusted || idempotent),
+{
+}
+
+/// `crate::reversibility::kernel::CallPath`: how one tool call ended.
+pub enum CallPath {
+    Refused,
+    AuthorizationRefused,
+    Succeeded,
+    Discarded,
+    Authorization,
+    ToolRefused,
+    ToolError,
+    Timeout,
+    Rerun,
+    Interrupted,
+}
+
+impl Clone for CallPath {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for CallPath {}
+
+/// The outcome kind of a call from its path (V12).
+pub open spec fn spec_classify_outcome(
+    path: CallPath,
+    confined: bool,
+    read_only_trusted: bool,
+    refusal_trusted: bool,
+) -> OutcomeKind {
+    let held = confined || read_only_trusted;
+    match path {
+        CallPath::Refused | CallPath::AuthorizationRefused => OutcomeKind::NoEffect,
+        CallPath::Succeeded => OutcomeKind::Effect,
+        CallPath::Authorization => OutcomeKind::AwaitingAuthorization,
+        CallPath::Discarded => if held {
+            OutcomeKind::NoEffect
+        } else {
+            OutcomeKind::Effect
+        },
+        CallPath::ToolRefused => if held || refusal_trusted {
+            OutcomeKind::NoEffect
+        } else {
+            OutcomeKind::Unknown
+        },
+        CallPath::ToolError | CallPath::Timeout | CallPath::Rerun | CallPath::Interrupted => if held {
+            OutcomeKind::NoEffect
+        } else {
+            OutcomeKind::Unknown
+        },
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs classify_outcome
+pub fn classify_outcome(
+    path: CallPath,
+    confined: bool,
+    read_only_trusted: bool,
+    refusal_trusted: bool,
+) -> (r: OutcomeKind)
+    ensures
+        r == spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted),
+{
+    let held = confined || read_only_trusted;
+    match path {
+        CallPath::Refused | CallPath::AuthorizationRefused => OutcomeKind::NoEffect,
+        CallPath::Succeeded => OutcomeKind::Effect,
+        CallPath::Authorization => OutcomeKind::AwaitingAuthorization,
+        CallPath::Discarded => {
+            if held {
+                OutcomeKind::NoEffect
+            } else {
+                OutcomeKind::Effect
+            }
+        }
+        CallPath::ToolRefused => {
+            if held || refusal_trusted {
+                OutcomeKind::NoEffect
+            } else {
+                OutcomeKind::Unknown
+            }
+        }
+        CallPath::ToolError | CallPath::Timeout | CallPath::Rerun | CallPath::Interrupted => {
+            if held {
+                OutcomeKind::NoEffect
+            } else {
+                OutcomeKind::Unknown
+            }
+        }
+    }
+}
+
+/// A failure: each path except a refusal, a success and an authorization.
+pub open spec fn spec_failure(path: CallPath) -> bool {
+    !(path is Refused || path is AuthorizationRefused || path is Succeeded
+        || path is Authorization)
+}
+
+/// Bases 1 to 4 of section 5.4 of the phase 2 record. Basis 5 is a
+/// reconcile result, which `spec_merge` reads.
+pub open spec fn spec_basis(
+    path: CallPath,
+    confined: bool,
+    read_only_trusted: bool,
+    refusal_trusted: bool,
+) -> bool {
+    path is Refused || path is AuthorizationRefused || (spec_failure(path) && confined) || (
+    spec_failure(path) && read_only_trusted) || (path is ToolRefused && refusal_trusted)
+}
+
+/// A call in doubt: a timeout, a re-run, an interrupt, or an error that is
+/// not a trusted refusal.
+pub open spec fn spec_in_doubt(path: CallPath, refusal_trusted: bool) -> bool {
+    path is ToolError || path is Timeout || path is Rerun || path is Interrupted || (
+    path is ToolRefused && !refusal_trusted)
+}
+
+/// V12. `NoEffect` comes exactly from bases 1 to 4. The fifth basis comes
+/// from the merge of a reconcile.
+pub proof fn theorem_no_effect_comes_only_from_a_basis(
+    path: CallPath,
+    confined: bool,
+    read_only_trusted: bool,
+    refusal_trusted: bool,
+)
+    ensures
+        (spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted)
+            == OutcomeKind::NoEffect) <==> spec_basis(
+            path,
+            confined,
+            read_only_trusted,
+            refusal_trusted,
+        ),
+{
+}
+
+/// V12. The authorization arm is `AwaitingAuthorization` and never
+/// `Unknown`. No other path gives it, and no path gives the catch-all.
+pub proof fn theorem_the_authorization_arm_is_never_unknown(
+    path: CallPath,
+    confined: bool,
+    read_only_trusted: bool,
+    refusal_trusted: bool,
+)
+    ensures
+        spec_classify_outcome(CallPath::Authorization, confined, read_only_trusted, refusal_trusted)
+            == OutcomeKind::AwaitingAuthorization,
+        (spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted)
+            == OutcomeKind::AwaitingAuthorization) <==> (path is Authorization),
+        spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted)
+            != OutcomeKind::Other,
+{
+}
+
+/// V12. A timeout, a re-run, an interrupt, or an error that is not a
+/// trusted refusal is `Unknown` for a tool that is not confined and not a
+/// trusted read. No other call is `Unknown`. A success and the
+/// post-execute discard never are.
+pub proof fn theorem_a_call_in_doubt_is_unknown(
+    path: CallPath,
+    confined: bool,
+    read_only_trusted: bool,
+    refusal_trusted: bool,
+)
+    ensures
+        (spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted)
+            == OutcomeKind::Unknown) <==> (spec_in_doubt(path, refusal_trusted) && !confined
+            && !read_only_trusted),
+        spec_classify_outcome(CallPath::Timeout, false, false, refusal_trusted)
+            == OutcomeKind::Unknown,
+        spec_classify_outcome(CallPath::ToolError, false, false, refusal_trusted)
+            == OutcomeKind::Unknown,
+{
+}
+
+/// V12. The post-execute discard is `NoEffect` when the harness holds each
+/// change of the tool, and `Effect` otherwise, because the tool returned a
+/// result.
+pub proof fn theorem_the_post_execute_discard_is_never_unknown(
+    confined: bool,
+    read_only_trusted: bool,
+    refusal_trusted: bool,
+)
+    ensures
+        spec_classify_outcome(CallPath::Discarded, confined, read_only_trusted, refusal_trusted)
+            == (if confined || read_only_trusted {
+            OutcomeKind::NoEffect
+        } else {
+            OutcomeKind::Effect
+        }),
+{
+}
+
+/// V13. The authorization theorems still hold: a call runs at most
+/// `MAX_AUTHORIZATION_WAITS` + 1 times. Each authorization re-run is a new
+/// activity, so it has no earlier start, and the re-run guard runs it. Its
+/// outcome is never `Unknown`, and a refused authorization is `NoEffect`.
+pub proof fn theorem_an_authorization_rerun_runs_and_is_never_unknown(
+    can_wait: bool,
+    ends: Seq<crate::agent_authorization::WaitEnd>,
+    confined: bool,
+    read_only_trusted: bool,
+    idempotent: bool,
+    refusal_trusted: bool,
+)
+    ensures
+        1 <= crate::agent_authorization::runs(0, can_wait, ends)
+            <= crate::agent_authorization::MAX_AUTHORIZATION_WAITS as int + 1,
+        spec_may_execute(0, confined, read_only_trusted, idempotent),
+        spec_classify_outcome(CallPath::Authorization, confined, read_only_trusted, refusal_trusted)
+            != OutcomeKind::Unknown,
+        spec_classify_outcome(
+            CallPath::AuthorizationRefused,
+            confined,
+            read_only_trusted,
+            refusal_trusted,
+        ) == OutcomeKind::NoEffect,
+{
+    crate::agent_authorization::theorem_a_call_runs_a_bounded_number_of_times(can_wait, ends);
+}
+
+/// `crate::reversibility::kernel::Verdict`: the result of a reconcile.
+pub enum Verdict {
+    Landed,
+    NotLanded,
+    Unknowable,
+}
+
+impl Clone for Verdict {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Verdict {}
+
+/// The kind of an outcome after its reconcile (V15).
+pub open spec fn spec_merge(kind: OutcomeKind, verdict: Verdict) -> OutcomeKind {
+    match kind {
+        OutcomeKind::Unknown => match verdict {
+            Verdict::Landed => OutcomeKind::Effect,
+            Verdict::NotLanded => OutcomeKind::NoEffect,
+            Verdict::Unknowable => OutcomeKind::Unknown,
+        },
+        _ => kind,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs merge
+pub fn merge(kind: OutcomeKind, verdict: Verdict) -> (r: OutcomeKind)
+    ensures
+        r == spec_merge(kind, verdict),
+{
+    match kind {
+        OutcomeKind::Unknown => match verdict {
+            Verdict::Landed => OutcomeKind::Effect,
+            Verdict::NotLanded => OutcomeKind::NoEffect,
+            Verdict::Unknowable => OutcomeKind::Unknown,
+        },
+        OutcomeKind::NoEffect
+        | OutcomeKind::Effect
+        | OutcomeKind::AwaitingAuthorization
+        | OutcomeKind::Other => kind,
+    }
+}
+
+/// V15. The merge of an unknown outcome is total. `NoEffect` comes only
+/// from `NotLanded`, `Effect` only from `Landed`, and `Unknown` stays only
+/// on `Unknowable`. Every other kind stays as it is.
+pub proof fn theorem_the_merge_reads_a_kind_only_from_its_verdict(
+    kind: OutcomeKind,
+    verdict: Verdict,
+)
+    ensures
+        (spec_merge(OutcomeKind::Unknown, verdict) == OutcomeKind::NoEffect) <==> (verdict
+            == Verdict::NotLanded),
+        (spec_merge(OutcomeKind::Unknown, verdict) == OutcomeKind::Effect) <==> (verdict
+            == Verdict::Landed),
+        (spec_merge(OutcomeKind::Unknown, verdict) == OutcomeKind::Unknown) <==> (verdict
+            == Verdict::Unknowable),
+        kind != OutcomeKind::Unknown ==> spec_merge(kind, verdict) == kind,
+{
+}
+
+/// V12 and V15. After any reconcile, `NoEffect` comes only from bases 1
+/// to 5: a basis of the call, or a `NotLanded` result of an unknown one.
+pub proof fn theorem_a_merged_no_effect_comes_only_from_a_basis(
+    path: CallPath,
+    confined: bool,
+    read_only_trusted: bool,
+    refusal_trusted: bool,
+    verdict: Verdict,
+)
+    ensures
+        spec_merge(
+            spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted),
+            verdict,
+        ) == OutcomeKind::NoEffect ==> (spec_basis(
+            path,
+            confined,
+            read_only_trusted,
+            refusal_trusted,
+        ) || (spec_classify_outcome(path, confined, read_only_trusted, refusal_trusted)
+            == OutcomeKind::Unknown && verdict == Verdict::NotLanded)),
+{
+}
+
+/// The pending gate of a call (V14).
+pub open spec fn spec_pending_gate(decision: Gate, pending: bool, probe: bool) -> Gate {
+    if pending {
+        if probe {
+            Gate::Deny
+        } else {
+            spec_stricter(decision, Gate::Ask)
+        }
+    } else {
+        decision
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs gate
+pub fn gate(decision: Gate, pending: bool, probe: bool) -> (r: Gate)
+    ensures
+        r == spec_pending_gate(decision, pending, probe),
+{
+    if pending {
+        if probe {
+            Gate::Deny
+        } else {
+            stricter(decision, Gate::Ask)
+        }
+    } else {
+        decision
+    }
+}
+
+/// V14. The pending gate is monotone in the decision, in `pending` and in
+/// `probe`, and it never lowers the decision.
+pub proof fn theorem_the_pending_gate_is_monotone(
+    a: Gate,
+    b: Gate,
+    a_pending: bool,
+    b_pending: bool,
+    a_probe: bool,
+    b_probe: bool,
+)
+    requires
+        spec_gate_rank(a) <= spec_gate_rank(b),
+        a_pending ==> b_pending,
+        a_probe ==> b_probe,
+    ensures
+        spec_gate_rank(spec_pending_gate(a, a_pending, a_probe)) <= spec_gate_rank(
+            spec_pending_gate(b, b_pending, b_probe),
+        ),
+        spec_gate_rank(a) <= spec_gate_rank(spec_pending_gate(a, a_pending, a_probe)),
+{
+}
+
+/// V14. Deny stays Deny. A pending tool in a probe refuses at once, and
+/// elsewhere it asks at least. With nothing pending the decision stays.
+pub proof fn theorem_a_pending_tool_asks_and_a_probe_refuses(
+    decision: Gate,
+    pending: bool,
+    probe: bool,
+)
+    ensures
+        spec_pending_gate(Gate::Deny, pending, probe) == Gate::Deny,
+        spec_pending_gate(decision, true, true) == Gate::Deny,
+        spec_gate_rank(spec_pending_gate(decision, true, false)) >= 1,
+        decision != Gate::Deny ==> spec_pending_gate(decision, true, false) == Gate::Ask,
+        spec_pending_gate(decision, false, probe) == decision,
+{
+}
+
+/// V14 and V4. The pending gate is the stricter of the decision and its
+/// own answer for `Allow`. So the pending term of the final rule gives the
+/// same answer, and V4 bounds it.
+pub proof fn theorem_the_pending_gate_is_the_pending_term_of_the_final_rule(
+    decision: Gate,
+    pending: bool,
+    probe: bool,
+)
+    ensures
+        spec_pending_gate(decision, pending, probe) == spec_stricter(
+            decision,
+            spec_pending_gate(Gate::Allow, pending, probe),
+        ),
+{
+}
+
+/// The most stored entries of one tool.
+pub const MAX_PENDING: usize = 4;
+
+/// `crate::reversibility::kernel::PendingTool`: the pending state of one
+/// tool.
+pub struct PendingTool<E> {
+    pub entries: Vec<E>,
+    pub overflowed: bool,
+    pub overflow_signal: Option<E>,
+    pub ask_once: bool,
+}
+
+/// `crate::reversibility::kernel::PendingEvent`: one step of the fold.
+pub enum PendingEvent<E> {
+    Outcome { kind: OutcomeKind, mode: RevMode, entry: E },
+    Reconciled { at: usize, verdict: Verdict },
+    Answered { at: usize, landed: bool },
+    Unreadable,
+    ClearAll,
+    Approved,
+}
+
+/// The pending state as a value: its entries are a sequence.
+pub struct PendingView<E> {
+    pub entries: Seq<E>,
+    pub overflowed: bool,
+    pub overflow_signal: Option<E>,
+    pub ask_once: bool,
+}
+
+/// The view of a pending state.
+pub open spec fn spec_pending_view<E>(tool: PendingTool<E>) -> PendingView<E> {
+    PendingView {
+        entries: tool.entries@,
+        overflowed: tool.overflowed,
+        overflow_signal: tool.overflow_signal,
+        ask_once: tool.ask_once,
+    }
+}
+
+/// An outcome adds an entry: an unknown kind under `Enforce` (V16).
+pub open spec fn spec_pends(kind: OutcomeKind, mode: RevMode) -> bool {
+    kind == OutcomeKind::Unknown && mode == RevMode::Enforce
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs pends
+pub fn pends(kind: OutcomeKind, mode: RevMode) -> (r: bool)
+    ensures
+        r == spec_pends(kind, mode),
+{
+    matches!((kind, mode), (OutcomeKind::Unknown, RevMode::Enforce))
+}
+
+/// The next call of the tool needs a person.
+pub open spec fn spec_gates<E>(tool: PendingView<E>) -> bool {
+    tool.entries.len() > 0 || tool.overflowed || tool.ask_once
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs gates
+pub fn gates<E>(tool: &PendingTool<E>) -> (r: bool)
+    ensures
+        r == spec_gates(spec_pending_view(*tool)),
+{
+    !tool.entries.is_empty() || tool.overflowed || tool.ask_once
+}
+
+/// The pending state after one event (V16).
+pub open spec fn spec_fold<E>(tool: PendingView<E>, event: PendingEvent<E>) -> PendingView<E> {
+    match event {
+        PendingEvent::Outcome { kind, mode, entry } => if spec_pends(kind, mode) {
+            if tool.entries.len() < MAX_PENDING {
+                PendingView { entries: tool.entries.push(entry), ..tool }
+            } else if !tool.overflowed {
+                PendingView { overflowed: true, overflow_signal: Some(entry), ..tool }
+            } else {
+                tool
+            }
+        } else {
+            tool
+        },
+        PendingEvent::Reconciled { at, verdict } => if verdict != Verdict::Unknowable && at
+            < tool.entries.len() {
+            PendingView { entries: tool.entries.remove(at as int), ..tool }
+        } else {
+            tool
+        },
+        PendingEvent::Answered { at, landed } => if at < tool.entries.len() {
+            PendingView {
+                entries: tool.entries.remove(at as int),
+                ask_once: tool.ask_once || !landed,
+                ..tool
+            }
+        } else {
+            tool
+        },
+        PendingEvent::ClearAll => PendingView {
+            entries: Seq::empty(),
+            overflowed: false,
+            overflow_signal: None,
+            ask_once: true,
+        },
+        PendingEvent::Approved => PendingView { ask_once: false, ..tool },
+        PendingEvent::Unreadable => tool,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fold_pending
+pub fn fold_pending<E>(mut tool: PendingTool<E>, event: PendingEvent<E>) -> (r: PendingTool<E>)
+    ensures
+        spec_pending_view(r) == spec_fold(spec_pending_view(tool), event),
+{
+    match event {
+        PendingEvent::Outcome { kind, mode, entry } => {
+            if pends(kind, mode) {
+                if tool.entries.len() < MAX_PENDING {
+                    tool.entries.push(entry);
+                } else if !tool.overflowed {
+                    tool.overflowed = true;
+                    tool.overflow_signal = Some(entry);
+                }
+            }
+        }
+        PendingEvent::Reconciled { at, verdict } => match verdict {
+            Verdict::Landed | Verdict::NotLanded => {
+                if at < tool.entries.len() {
+                    tool.entries.remove(at);
+                }
+            }
+            Verdict::Unknowable => {}
+        },
+        PendingEvent::Answered { at, landed } => {
+            if at < tool.entries.len() {
+                tool.entries.remove(at);
+                if !landed {
+                    tool.ask_once = true;
+                }
+            }
+        }
+        PendingEvent::ClearAll => {
+            tool.entries.clear();
+            tool.overflowed = false;
+            tool.overflow_signal = None;
+            tool.ask_once = true;
+        }
+        PendingEvent::Approved => {
+            tool.ask_once = false;
+        }
+        PendingEvent::Unreadable => {}
+    }
+    tool
+}
+
+/// An event that resolves an entry: a readable answer, or a reconcile
+/// result of `Landed` or `NotLanded`.
+pub open spec fn spec_resolves<E>(event: PendingEvent<E>) -> bool {
+    match event {
+        PendingEvent::Reconciled { verdict, .. } => verdict != Verdict::Unknowable,
+        PendingEvent::Answered { .. } => true,
+        PendingEvent::ClearAll => true,
+        _ => false,
+    }
+}
+
+/// An outcome event that adds an entry.
+pub open spec fn spec_adds<E>(event: PendingEvent<E>) -> bool {
+    match event {
+        PendingEvent::Outcome { kind, mode, .. } => spec_pends(kind, mode),
+        _ => false,
+    }
+}
+
+/// V16. Only an unknown outcome under `Enforce` adds an entry or sets the
+/// overflow flag. Such an outcome always gates the tool.
+pub proof fn theorem_the_fold_adds_only_for_an_unknown_outcome_under_enforce<E>(
+    tool: PendingView<E>,
+    event: PendingEvent<E>,
+    entry: E,
+)
+    ensures
+        (spec_fold(tool, event).entries.len() > tool.entries.len() || (spec_fold(
+            tool,
+            event,
+        ).overflowed && !tool.overflowed)) ==> spec_adds(event),
+        spec_gates(
+            spec_fold(
+                tool,
+                PendingEvent::Outcome {
+                    kind: OutcomeKind::Unknown,
+                    mode: RevMode::Enforce,
+                    entry,
+                },
+            ),
+        ),
+{
+}
+
+/// V16. An entry leaves only on a readable answer or a reconcile result.
+/// Any other event keeps each stored entry in its place.
+pub proof fn theorem_only_an_answer_or_a_result_removes_an_entry<E>(
+    tool: PendingView<E>,
+    event: PendingEvent<E>,
+)
+    ensures
+        !spec_resolves(event) ==> (spec_fold(tool, event).entries.len() >= tool.entries.len()
+            && forall|i: int|
+            0 <= i < tool.entries.len() ==> #[trigger] spec_fold(tool, event).entries[i]
+                == tool.entries[i]),
+{
+}
+
+/// V16. An approval never removes an entry or the overflow flag. It only
+/// clears `ask_once`. An unreadable answer changes nothing.
+pub proof fn theorem_an_approval_never_removes_an_entry<E>(tool: PendingView<E>)
+    ensures
+        spec_fold(tool, PendingEvent::Approved).entries == tool.entries,
+        spec_fold(tool, PendingEvent::Approved).overflowed == tool.overflowed,
+        spec_fold(tool, PendingEvent::Approved).overflow_signal == tool.overflow_signal,
+        !spec_fold(tool, PendingEvent::Approved).ask_once,
+        spec_fold(tool, PendingEvent::Unreadable) == tool,
+{
+}
+
+/// V16. A person's `NotLanded` lifts its entry but sets `ask_once`, so the
+/// next call still asks. Only an approval clears `ask_once`.
+pub proof fn theorem_a_persons_not_landed_asks_once<E>(
+    tool: PendingView<E>,
+    event: PendingEvent<E>,
+    at: usize,
+)
+    ensures
+        at < tool.entries.len() ==> spec_fold(
+            tool,
+            PendingEvent::Answered { at, landed: false },
+        ).ask_once,
+        at < tool.entries.len() ==> spec_pending_gate(
+            Gate::Allow,
+            spec_gates(spec_fold(tool, PendingEvent::Answered { at, landed: false })),
+            false,
+        ) == Gate::Ask,
+        (tool.ask_once && !(event is Approved)) ==> spec_fold(tool, event).ask_once,
+{
+}
+
+/// V16. The overflow flag is sticky. Only `ClearAll` clears it.
+pub proof fn theorem_only_clear_all_clears_the_overflow_flag<E>(
+    tool: PendingView<E>,
+    event: PendingEvent<E>,
+)
+    ensures
+        (tool.overflowed && !(event is ClearAll)) ==> spec_fold(tool, event).overflowed,
+        !spec_fold(tool, PendingEvent::ClearAll).overflowed,
+        spec_fold(tool, PendingEvent::ClearAll).entries.len() == 0,
+{
+}
+
+/// V16. Each event keeps at most `MAX_PENDING` entries.
+pub proof fn theorem_the_fold_keeps_at_most_four_entries<E>(
+    tool: PendingView<E>,
+    event: PendingEvent<E>,
+)
+    requires
+        tool.entries.len() <= MAX_PENDING,
+    ensures
+        spec_fold(tool, event).entries.len() <= MAX_PENDING,
+{
+}
+
+/// The pending state after a run of events.
+pub open spec fn spec_fold_all<E>(tool: PendingView<E>, events: Seq<PendingEvent<E>>) -> PendingView<
+    E,
+>
+    decreases events.len(),
+{
+    if events.len() == 0 {
+        tool
+    } else {
+        spec_fold_all(spec_fold(tool, events[0]), events.drop_first())
+    }
+}
+
+/// V16. After an overflow, no run of events without a `ClearAll` lifts the
+/// gate, however many entries it answers. Every run keeps at most
+/// `MAX_PENDING` entries.
+pub proof fn theorem_an_overflow_gates_until_clear_all<E>(
+    tool: PendingView<E>,
+    events: Seq<PendingEvent<E>>,
+)
+    ensures
+        (tool.overflowed && forall|i: int| 0 <= i < events.len() ==> !(#[trigger] events[i] is ClearAll))
+            ==> (spec_fold_all(tool, events).overflowed && spec_gates(
+            spec_fold_all(tool, events),
+        )),
+        tool.entries.len() <= MAX_PENDING ==> spec_fold_all(tool, events).entries.len()
+            <= MAX_PENDING,
+    decreases events.len(),
+{
+    if events.len() > 0 {
+        let rest = events.drop_first();
+        assert forall|i: int| 0 <= i < rest.len() implies rest[i] == events[i + 1] by {}
+        theorem_an_overflow_gates_until_clear_all(spec_fold(tool, events[0]), rest);
     }
 }
 

@@ -261,7 +261,8 @@ the outcomes it makes: refusals, interrupts and workflow-run tools.
 Only these bases give `NoEffect`:
 
 1. a harness refusal before dispatch: mandate, unknown tool, probe,
-   read-only, `allowed_effects`, labels or skill (`harness.rs:1616-1660`);
+   read-only, `allowed_effects`, labels or skill (`harness.rs:1616-1660`),
+   or a refused authorization, because the tool asks before it acts;
 2. any failure of a confined tool, because only a recorded result moves the
    head;
 3. any failure of a compiled-in tool whose `effect()` is `ReadOnly`;
@@ -279,6 +280,39 @@ manifest entry says otherwise.
 raises it before it acts, by contract. It is never `Unknown`, so the
 connect-and-rerun loop and its bound of `MAX_AUTHORIZATION_WAITS + 1` runs
 stay as they are. A refused authorization ends as `NoEffect`.
+
+**The post-execute discard (#3013).** The harness can drop the workspace
+change of a call after `execute` returned `Ok`. Two arms do so: the
+read-only refusal (`READ_ONLY_WORKSPACE_REFUSAL`) and the save cap. The
+model reads an error in both.
+
+- A confined or trusted `ReadOnly` tool gives `NoEffect`, by basis 2 or 3.
+  The dropped change was its only change.
+- Any other tool gives `Effect`. It returned a result, and it can reach a
+  target outside the workspace. P2 reads a save failure the same way.
+- The discard is never `Unknown`, so it makes no pending entry. The call
+  never runs again.
+
+**The kernel (#3013).** `classify_outcome` in `reversibility/kernel.rs`
+reads the kind from a `CallPath`, with three flags. `confined` and
+`read_only_trusted` give bases 2 and 3. `refusal_trusted` gives basis 4: a
+compiled-in tool passes `true`, and an imported tool passes `false`.
+`merge` gives basis 5. `may_execute` is the re-run guard of P3.
+
+**Kinds and the pending fold (#3013).** `fold_pending` moves the pending
+state of one tool. Only an `Unknown` kind under `Enforce` adds an entry.
+The state carries `ask_once`:
+
+- A person's `NotLanded` lifts its entry and sets `ask_once`. A person
+  applies no fence, so the next call of that tool asks once.
+- An operator `ClearAll` sets `ask_once` for the same reason. It also lifts
+  each entry and the overflow flag.
+- A fenced `NotLanded` from a reconcile sets no `ask_once`, because it is
+  basis 5.
+- Only an approval clears `ask_once`. A refused approval keeps it, so the
+  next call asks again.
+- `gates` is true while an entry, the overflow flag or `ask_once` remains.
+  The kernel `gate` then asks, or refuses at once in a probe.
 
 ### 5.5 Unknown outcome and reconcile
 
@@ -503,11 +537,11 @@ states the contract regeneration and indexes every target.
 | # | Target | Phase |
 |---|---|---|
 | V11 | `may_execute(earlier_starts, confined, read_only_trusted, idempotent)` is false when `earlier_starts > 0` and all three flags are false. | 2 |
-| V12 | `classify_outcome` gives `NoEffect` only from bases 1 to 5. `AwaitingAuthorization` is never `Unknown`. A timeout or a non-`Refused` error of a tool that is not confined and not `ReadOnly` gives `Unknown`. | 2 |
+| V12 | `classify_outcome` gives `NoEffect` only from bases 1 to 5. `AwaitingAuthorization` is never `Unknown`. A timeout or a non-`Refused` error of a tool that is not confined and not `ReadOnly` gives `Unknown`. The post-execute discard is never `Unknown`. | 2 |
 | V13 | The authorization theorems still hold. An authorization re-run has `earlier_starts == 0`. | 2 |
 | V14 | `gate(decision, pending, probe)` is monotone. Deny stays Deny. Pending in a probe refuses. Pending elsewhere gives at least `RequireApproval`. | 2 |
 | V15 | `merge(Unknown, reconciled)` is total. `NoEffect` comes only from `NotLanded`, and `Effect` only from `Landed`. | 2 |
-| V16 | The pending fold adds an entry only for `Unknown` under `Enforce`. It removes one only on a readable answer or a reconcile result. An approval never removes one. An overflow sets a sticky flag that only `ClearAll` clears. | 2 |
+| V16 | The pending fold adds an entry only for `Unknown` under `Enforce`. It removes one only on a readable answer or a reconcile result. An approval never removes one. An overflow sets a sticky flag that only `ClearAll` clears. A person's `NotLanded` sets `ask_once`, and only an approval clears it. The fold keeps at most 4 entries. | 2 |
 
 The soundness of `earlier_starts` is a conformance property, not a Verus
 target ([section 9](#9-tests)).
