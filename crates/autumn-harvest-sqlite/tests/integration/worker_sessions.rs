@@ -24,31 +24,27 @@ const T0: i64 = 1_800_000_000_000;
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
-fn err(e: HarvestError) -> String {
-    e.to_string()
-}
-
 /// Runs two members on one session, then completes the session.
 #[workflow]
 async fn pipeline(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
     let session = ctx
         .create_session(SessionOptions::new("gpu"))
         .await
-        .map_err(err)?;
+        .map_err(|e| e.to_string())?;
     let a = session
         .execute_activity_raw("double", json!(n), "gpu")
         .await
-        .map_err(err)?;
+        .map_err(|e| e.to_string())?;
     let b = session
         .execute_activity_raw("double", a, "gpu")
         .await
-        .map_err(err)?;
+        .map_err(|e| e.to_string())?;
     let out = json!({
         "session": session.id().to_string(),
         "host": session.host_worker_id(),
         "out": b,
     });
-    session.complete().await.map_err(err)?;
+    session.complete().await.map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -60,15 +56,15 @@ async fn holds_session(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
     let session = ctx
         .create_session(SessionOptions::new("gpu"))
         .await
-        .map_err(err)?;
+        .map_err(|e| e.to_string())?;
     let id = session.id().to_string();
-    ctx.wait_for_signal("go").await.map_err(err)?;
+    ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
     match session
         .execute_activity_raw("double", json!(n), "gpu")
         .await
     {
         Ok(out) => {
-            session.complete().await.map_err(err)?;
+            session.complete().await.map_err(|e| e.to_string())?;
             Ok(json!({ "session": id, "out": out }))
         }
         Err(e) => Ok(json!({ "session": id, "error": e.to_string() })),
@@ -81,7 +77,7 @@ async fn acquires_with_timeout(ctx: &WorkflowContext, _n: i64) -> Result<Value, 
     let options = SessionOptions::new("gpu").with_acquisition_timeout(Duration::from_millis(500));
     match ctx.create_session(options).await {
         Ok(session) => {
-            session.complete().await.map_err(err)?;
+            session.complete().await.map_err(|e| e.to_string())?;
             Ok(json!("acquired"))
         }
         Err(HarvestError::SessionAcquireTimeout { .. }) => Ok(json!("timed out")),
@@ -95,11 +91,11 @@ async fn leaves_session_open(ctx: &WorkflowContext, n: i64) -> Result<Value, Str
     let session = ctx
         .create_session(SessionOptions::new("gpu"))
         .await
-        .map_err(err)?;
+        .map_err(|e| e.to_string())?;
     let out = session
         .execute_activity_raw("double", json!(n), "gpu")
         .await
-        .map_err(err)?;
+        .map_err(|e| e.to_string())?;
     Ok(json!({ "session": session.id().to_string(), "out": out }))
 }
 
@@ -110,13 +106,13 @@ async fn drops_then_works(ctx: &WorkflowContext, n: i64) -> Result<Value, String
         let session = ctx
             .create_session(SessionOptions::new("gpu"))
             .await
-            .map_err(err)?;
+            .map_err(|e| e.to_string())?;
         session.id().to_string()
     };
     let out = ctx
         .execute_activity_raw("double", json!(n), "default")
         .await
-        .map_err(err)?;
+        .map_err(|e| e.to_string())?;
     Ok(json!({ "session": id, "out": out }))
 }
 
@@ -129,15 +125,15 @@ async fn drops_then_locks(ctx: &WorkflowContext, n: i64) -> Result<Value, String
         let session = ctx
             .create_session(SessionOptions::new("gpu"))
             .await
-            .map_err(err)?;
+            .map_err(|e| e.to_string())?;
         session.id().to_string()
     };
-    let guard = ctx.mutex("k").acquire().await.map_err(err)?;
+    let guard = ctx.mutex("k").acquire().await.map_err(|e| e.to_string())?;
     guard.release();
     let out = ctx
         .execute_activity_raw("double", json!(n), "default")
         .await
-        .map_err(err)?;
+        .map_err(|e| e.to_string())?;
     Ok(json!({ "session": id, "out": out }))
 }
 
@@ -209,8 +205,7 @@ fn names(rt: &SqliteRuntime, exec: ExecutionId) -> Vec<String> {
         .collect()
 }
 
-async fn assert_replays(rt: &SqliteRuntime, exec: ExecutionId, workflow: &str) {
-    let history = rt.load_history(exec).unwrap();
+async fn assert_replays(history: Vec<WorkflowEvent>, workflow: &str) {
     let report = WorkflowReplayer::new()
         .register_fn(workflow, handler_of(workflow))
         .replay_from_events(history.clone())
@@ -262,7 +257,7 @@ async fn a_session_pins_its_members_to_this_worker_and_replays() {
             _ => None,
         });
     assert_eq!(acquired, Some(json!(rt.worker_id())));
-    assert_replays(&rt, exec, "pipeline").await;
+    assert_replays(rt.load_history(exec).unwrap(), "pipeline").await;
 }
 
 #[tokio::test]
@@ -273,14 +268,14 @@ async fn set_worker_id_names_the_host() {
     let exec = rt.start_workflow("pipeline", json!(1)).unwrap();
     rt.run_until_blocked(exec).await.unwrap();
     assert_eq!(completed(&rt, exec)["host"], json!("edge-1"));
-    assert_replays(&rt, exec, "pipeline").await;
+    assert_replays(rt.load_history(exec).unwrap(), "pipeline").await;
 }
 
 #[tokio::test]
 async fn each_runtime_gets_its_own_worker_id() {
     let a = runtime();
     let b = runtime();
-    assert!(!a.worker_id().is_empty());
+    assert_ne!(a.worker_id(), "");
     assert_ne!(a.worker_id(), b.worker_id());
 }
 
@@ -306,7 +301,7 @@ async fn a_cap_of_zero_times_out_the_acquire() {
             ..
         }
     )));
-    assert_replays(&rt, exec, "acquires_with_timeout").await;
+    assert_replays(rt.load_history(exec).unwrap(), "acquires_with_timeout").await;
 }
 
 #[tokio::test]
@@ -335,8 +330,8 @@ async fn a_full_cap_defers_the_next_acquire_until_a_release() {
     clock.store(T0 + 1_000, Ordering::SeqCst);
     rt.run_until_blocked(waiter).await.unwrap();
     assert_eq!(completed(&rt, waiter)["out"], json!(4));
-    assert_replays(&rt, holder, "holds_session").await;
-    assert_replays(&rt, waiter, "pipeline").await;
+    assert_replays(rt.load_history(holder).unwrap(), "holds_session").await;
+    assert_replays(rt.load_history(waiter).unwrap(), "pipeline").await;
 }
 
 #[tokio::test]
@@ -385,7 +380,7 @@ async fn a_reopen_under_a_new_worker_breaks_the_session() {
             true
         ))
     );
-    assert_replays(&rt, exec, "holds_session").await;
+    assert_replays(rt.load_history(exec).unwrap(), "holds_session").await;
 }
 
 #[tokio::test]
@@ -411,7 +406,7 @@ async fn a_fixed_worker_id_keeps_the_session_across_a_reopen() {
     assert_eq!(out["out"], json!(4));
     let record = rt.session(session_id(&out)).unwrap().unwrap();
     assert_eq!(record.state, SessionState::Completed);
-    assert_replays(&rt, exec, "holds_session").await;
+    assert_replays(rt.load_history(exec).unwrap(), "holds_session").await;
 }
 
 #[tokio::test]
@@ -429,7 +424,7 @@ async fn a_lease_past_its_end_breaks_the_session() {
     assert!(error.contains("session lease expired"), "{error}");
     let record = rt.session(session_id(&out)).unwrap().unwrap();
     assert_eq!(record.state, SessionState::Broken);
-    assert_replays(&rt, exec, "holds_session").await;
+    assert_replays(rt.load_history(exec).unwrap(), "holds_session").await;
 }
 
 #[tokio::test]
@@ -453,7 +448,7 @@ async fn a_run_that_ends_breaks_its_open_session() {
             .any(|n| n == autumn_harvest::context::SESSION_DROP_RELEASE_ACTIVITY_NAME),
         "the last cycle records no drop release"
     );
-    assert_replays(&rt, exec, "leaves_session_open").await;
+    assert_replays(rt.load_history(exec).unwrap(), "leaves_session_open").await;
 }
 
 #[tokio::test]
@@ -471,7 +466,7 @@ async fn a_dropped_session_releases_at_the_next_suspension() {
             .iter()
             .any(|n| n == autumn_harvest::context::SESSION_DROP_RELEASE_ACTIVITY_NAME)
     );
-    assert_replays(&rt, exec, "drops_then_works").await;
+    assert_replays(rt.load_history(exec).unwrap(), "drops_then_works").await;
 }
 
 #[tokio::test]
@@ -485,7 +480,7 @@ async fn a_drop_release_leaves_a_mutex_batch() {
     assert_eq!(out["out"], json!(14));
     let record = rt.session(session_id(&out)).unwrap().unwrap();
     assert_eq!(record.state, SessionState::Completed);
-    assert_replays(&rt, exec, "drops_then_locks").await;
+    assert_replays(rt.load_history(exec).unwrap(), "drops_then_locks").await;
 }
 
 #[tokio::test]

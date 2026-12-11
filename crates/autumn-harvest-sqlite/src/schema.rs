@@ -644,19 +644,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "last_error",
         "ALTER TABLE harvest_tasks ADD COLUMN last_error TEXT",
     )?;
-    // The worker session of a task, its pinned host and its start bound.
-    for (column, ddl) in [
-        ("session_id", "TEXT"),
-        ("session_worker_id", "TEXT"),
-        ("schedule_to_start_at", "INTEGER"),
-    ] {
-        add_column_if_absent(
-            conn,
-            "harvest_tasks",
-            column,
-            &format!("ALTER TABLE harvest_tasks ADD COLUMN {column} {ddl}"),
-        )?;
-    }
+    add_session_task_columns(conn)?;
     // issue #2021: store a cooperative cancel request until the seal.
     add_column_if_absent(
         conn,
@@ -892,6 +880,24 @@ fn back_fill_promise_keys(conn: &Connection) -> SqliteResult<()> {
 }
 
 /// Run `add_column_sql` iff `table` does not already have a column named `column`.
+/// Add the worker-session columns of `harvest_tasks`: the session of a
+/// task, its pinned host and its start bound.
+fn add_session_task_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("session_id", "TEXT"),
+        ("session_worker_id", "TEXT"),
+        ("schedule_to_start_at", "INTEGER"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_tasks",
+            column,
+            &format!("ALTER TABLE harvest_tasks ADD COLUMN {column} {ddl}"),
+        )?;
+    }
+    Ok(())
+}
+
 /// Returns `true` when it added the column.
 ///
 /// `table`/`column` are backend-internal string LITERALS, never caller input. So

@@ -131,18 +131,7 @@ pub async fn drain_ready(
             break;
         };
 
-        // A session task meets its session before anything runs. The
-        // acquire, the release and the drop release have no body, so the
-        // session module runs them. A member runs only on a live session of
-        // this worker. Else the gate fails it with `SessionBroken`.
-        let gate = match spec {
-            None => session::run_reserved(conn, exec_id, &task, owner.sessions, failure_now())
-                .map(session::Gate::Settled)?,
-            // A task with no session reads no clock here, so the clock
-            // reads of the body stay as they were.
-            Some(_) if task.session_id.is_none() => session::Gate::Admit,
-            Some(_) => session::admit_member(conn, exec_id, &task, owner.sessions, failure_now())?,
-        };
+        let gate = session_gate(conn, exec_id, &task, spec, owner, failure_now)?;
         let (session::Gate::Admit, Some(spec)) = (gate, spec) else {
             let settled = gate == session::Gate::Settled(true);
             produced |= settled;
@@ -166,18 +155,8 @@ pub async fn drain_ready(
         // and the finalize recheck would catch it only after the side effect.
         // In `_as_of` simulation `failure_now() == now`, so nothing changes.
         let claim_now = failure_now();
-        if schedule_to_close_exceeded(claim_now, task.schedule_to_close_at) {
-            finalize_activity_timeout(conn, exec_id, &task, TimeoutType::ScheduleToClose)?;
-            produced = true;
-            if settle_after_first_terminal {
-                break;
-            }
-            continue;
-        }
-        // A task that never started times out at its start bound, as the
-        // Postgres scanner times out a `PENDING` row.
-        if task.attempt == 0 && task.schedule_to_start_at.is_some_and(|at| claim_now >= at) {
-            finalize_activity_timeout(conn, exec_id, &task, TimeoutType::ScheduleToStart)?;
+        if let Some(bound) = passed_bound(&task, claim_now) {
+            finalize_activity_timeout(conn, exec_id, &task, bound)?;
             produced = true;
             if settle_after_first_terminal {
                 break;
@@ -375,6 +354,43 @@ enum Claimed<'a> {
     /// The next task needs a freeze, so its claim must be synced. The
     /// transaction rolled back.
     NeedsSync,
+}
+
+/// The deadline that a claimed task passed before its body runs, if any.
+///
+/// The total deadline comes first. A task that never started also times out
+/// at its start bound, as the Postgres scanner times out a `PENDING` row.
+fn passed_bound(task: &ClaimedTask, claim_now: i64) -> Option<TimeoutType> {
+    if schedule_to_close_exceeded(claim_now, task.schedule_to_close_at) {
+        Some(TimeoutType::ScheduleToClose)
+    } else if task.attempt == 0 && task.schedule_to_start_at.is_some_and(|at| claim_now >= at) {
+        Some(TimeoutType::ScheduleToStart)
+    } else {
+        None
+    }
+}
+
+/// Meet a claimed task with its session before anything runs.
+///
+/// The acquire, the release and the drop release have no body, so the
+/// session module runs them. A member runs only on a live session of this
+/// worker. Else the gate fails it with `SessionBroken`. A task with no
+/// session reads no clock here, so the clock reads of a body stay as they
+/// were.
+fn session_gate(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    spec: Option<&ActivitySpec>,
+    owner: &RunOwner<'_>,
+    failure_now: &(dyn Fn() -> i64 + Send + Sync),
+) -> SqliteResult<session::Gate> {
+    match spec {
+        None => session::run_reserved(conn, exec_id, task, owner.sessions, failure_now())
+            .map(session::Gate::Settled),
+        Some(_) if task.session_id.is_none() => Ok(session::Gate::Admit),
+        Some(_) => session::admit_member(conn, exec_id, task, owner.sessions, failure_now()),
+    }
 }
 
 /// Claim the next ready task of `exec_id` and freeze its defaults.
