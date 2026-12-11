@@ -12,8 +12,9 @@
 //! slot then counts from that slot, or from now after a long gap.
 //!
 //! The backend accepts the core [`WorkflowSchedule`]. It rejects, by name,
-//! each field it cannot honor. It ignores `jitter`: jitter spreads the fires
-//! of a fleet, and one writer has no fleet. Retry jitter has the same rule.
+//! each field it cannot honor. It ignores `jitter`. Postgres spreads the
+//! fires with it, so the parity guard lists it as a gap. Retry jitter is
+//! ignored too.
 
 use autumn_harvest::policy::{CatchupPolicy, OverlapPolicy, Schedule, WorkflowSchedule};
 use autumn_harvest::schedule_patch::{
@@ -366,17 +367,16 @@ fn effective_under(
 /// ignored here, so an override of either would change nothing. It is
 /// refused, not dropped, so an operator never sees a silent no-op.
 fn refuse_unsupported_override(patch: &WorkflowSchedulePatch) -> SqliteResult<()> {
-    match first(OVERRIDE_REFUSALS, patch) {
-        Some(refusal) => Err(SqliteError::Unsupported(format!(
+    first(OVERRIDE_REFUSALS, patch).map_or(Ok(()), |refusal| {
+        Err(SqliteError::Unsupported(format!(
             "WorkflowSchedulePatch.{} — the sqlite backend cannot override it (issue #2390)",
             refusal.feature
-        ))),
-        None => Ok(()),
-    }
+        )))
+    })
 }
 
 /// The override fields that this backend refuses, in report order.
-pub(crate) const OVERRIDE_REFUSALS: &[Refusal<WorkflowSchedulePatch>] = &[
+pub const OVERRIDE_REFUSALS: &[Refusal<WorkflowSchedulePatch>] = &[
     Refusal::new("input", |p| p.input.is_some()),
     Refusal::new("queue_name", |p| p.queue_name.is_some()),
     Refusal::new("catchup", |p| p.catchup.is_some()),
@@ -671,13 +671,12 @@ pub fn slot_workflow_id(workflow_name: &str, slot: i64) -> String {
 /// Refuse each field this backend cannot honor, by name. The message starts
 /// with the field token, as other unsupported features do.
 fn check_supported(schedule: &WorkflowSchedule) -> SqliteResult<()> {
-    match first(SCHEDULE_REFUSALS, schedule) {
-        Some(refusal) => Err(SqliteError::Unsupported(format!(
+    first(SCHEDULE_REFUSALS, schedule).map_or(Ok(()), |refusal| {
+        Err(SqliteError::Unsupported(format!(
             "WorkflowSchedule.{} — the sqlite backend does not support it (issue #2031)",
             refusal.feature
-        ))),
-        None => Ok(()),
-    }
+        )))
+    })
 }
 
 /// The catch-up policy that `schedule` resolves to.
@@ -690,8 +689,8 @@ fn catchup_of(schedule: &WorkflowSchedule) -> CatchupPolicy {
 }
 
 /// The `WorkflowSchedule` fields that this backend refuses, in report order.
-pub(crate) const SCHEDULE_REFUSALS: &[Refusal<WorkflowSchedule>] = &[
-    // A DAG schedule fires the shadow workflow of its DAG (issue #2934).
+pub const SCHEDULE_REFUSALS: &[Refusal<WorkflowSchedule>] = &[
+    // A DAG schedule fires the shadow workflow of its DAG.
     // So its `workflow_name` is the DAG name, as on Postgres.
     Refusal::new("dag_name", |s| {
         s.dag_name

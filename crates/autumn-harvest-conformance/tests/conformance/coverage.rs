@@ -76,6 +76,9 @@ const COMMAND_GAPS: &[(&str, u32)] = &[
     ("rejects_cross_type_continue_as_new", 2943),
     ("rejects_worker_session", 2935),
     ("rejects_two_local_activities", 2944),
+    ("rejects_acquire_beside_cancellable_timer", 2944),
+    ("rejects_external_beside_cancellable_timer", 2944),
+    ("rejects_side_effect_after_external", 2944),
     ("rejects_unawaited_activity_in_last_cycle", 2944),
     ("rejects_unawaited_timer_in_last_cycle", 2944),
     ("rejects_unawaited_signal_wait_in_last_cycle", 2944),
@@ -250,9 +253,11 @@ fn every_command_rejection_is_a_gap_or_a_postgres_rule() {
 /// What the corpus does with one field of `DagInfo`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DagField {
-    /// The graph. [`features_of`] reads it, and a scenario covers each part.
+    /// A field of the graph or a name. [`features_of`] reads the tasks of
+    /// the graph, and a scenario covers each feature.
     Graph,
-    /// A schedule or trigger option. This named suite covers it on SQLite.
+    /// An option outside the graph. The file at this path, from the
+    /// repository root, classifies it on `SQLite`.
     Elsewhere(&'static str),
 }
 
@@ -284,9 +289,9 @@ fn dag_info_census() -> Vec<(&'static str, DagField)> {
             sla: _,
         } = info;
     }
-    let schedule = "autumn-harvest-sqlite tests/integration/dag_workflows.rs";
-    let shadow = "the WorkflowInfo census of autumn-harvest-sqlite runtime/parity.rs";
-    let plugin = "autumn-harvest-plugin tests/sqlite_plugin/dag_parity.rs";
+    let schedule = "crates/autumn-harvest-sqlite/tests/integration/dag_workflows.rs";
+    let shadow = "crates/autumn-harvest-sqlite/src/runtime/parity.rs";
+    let plugin = "crates/autumn-harvest-plugin/tests/sqlite_plugin/dag_parity.rs";
     vec![
         ("name", Graph),
         ("module", Graph),
@@ -315,7 +320,8 @@ fn every_dag_info_field_has_a_home() {
     assert_eq!(names.len(), census.len(), "the census repeats a field");
     for (field, class) in census {
         if let DagField::Elsewhere(suite) = class {
-            assert!(!suite.is_empty(), "{field} needs the suite that covers it");
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            assert!(root.join(suite).is_file(), "{field}: no file {suite}");
         }
     }
 }

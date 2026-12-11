@@ -1,4 +1,5 @@
-//! The `#[dag]` scenarios: one per DAG feature.
+//! The `#[dag]` scenarios. Each DAG feature has one, and one scenario can
+//! cover several features.
 //!
 //! A DAG lowers to a shadow workflow, so each scenario runs it as a workflow
 //! on both backends. `runner::check` compares the histories and replays each
@@ -14,7 +15,8 @@
 //! a failure beside a completion could change the history.
 
 // The `#[activity]` macro reads its inputs, so an unused input is a used
-// underscore binding. Some bodies never await.
+// underscore binding. Most activity bodies do not await, and each one
+// returns a `Result`, as the macro requires.
 #![allow(
     clippy::used_underscore_binding,
     clippy::unused_async,
@@ -24,12 +26,12 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use autumn_harvest::dag::DagInputBinding;
-use autumn_harvest::policy::JitterPolicy;
+use autumn_harvest::dag::{DagInputBinding, DagSignalGate};
 use autumn_harvest::prelude::*;
 use autumn_harvest::{ActivityInfo, DagInfo, WorkflowInfo};
 use serde_json::{Value, json};
 
+use crate::corpus::exact;
 use crate::scenario::Scenario;
 
 /// The second queue of the Postgres worker. A node routed here must run.
@@ -121,8 +123,13 @@ pub fn features_of(dag: &DagInfo) -> BTreeSet<DagFeature> {
         if condition.is_some() {
             out.insert(DagFeature::Condition);
         }
-        if let Some(gate) = signal {
-            out.insert(match (gate.timeout, gate.on_timeout) {
+        if let Some(DagSignalGate {
+            signal_name: _,
+            timeout,
+            on_timeout,
+        }) = signal
+        {
+            out.insert(match (timeout, on_timeout) {
                 (None, _) => DagFeature::SignalGate,
                 (Some(_), GateTimeoutAction::Continue) => DagFeature::GateTimeoutContinue,
                 (Some(_), GateTimeoutAction::FailRun) => DagFeature::GateTimeoutFailRun,
@@ -142,11 +149,6 @@ pub fn features_of(dag: &DagInfo) -> BTreeSet<DagFeature> {
         }
     }
     out
-}
-
-/// Turn off the jitter of `policy`, as `corpus::exact` does.
-const fn exact(policy: RetryPolicy) -> RetryPolicy {
-    policy.with_jitter(JitterPolicy::None)
 }
 
 // ── Activities ───────────────────────────────────────────────────────────────
@@ -237,6 +239,19 @@ pub async fn dag_flaky(ctx: &ActivityContext) -> Result<Value, String> {
     Ok(json!({ "attempt": attempt }))
 }
 
+/// Sleeps longer than the start-to-close bound of its node.
+#[activity(retry = RetryPolicy::fixed(1, Duration::ZERO))]
+pub async fn dag_slow(_ctx: &ActivityContext) -> Result<Value, String> {
+    tokio::time::sleep(SLOW_BODY).await;
+    Ok(json!("late"))
+}
+
+/// The time that `dag_slow` sleeps. It is longer than [`SLOW_BOUND`].
+const SLOW_BODY: Duration = Duration::from_secs(3);
+
+/// The start-to-close bound of the `dag_slow` node.
+const SLOW_BOUND: Duration = Duration::from_secs(1);
+
 /// Every activity of the DAG scenarios.
 pub fn activities() -> Vec<ActivityInfo> {
     vec![
@@ -252,6 +267,7 @@ pub fn activities() -> Vec<ActivityInfo> {
         dag_reserve_info(),
         dag_release_info(),
         dag_flaky_info(),
+        dag_slow_info(),
     ]
 }
 
@@ -324,6 +340,26 @@ pub fn dag_maps_and_fails_fast() -> Scenario {
         "dag_maps_and_fails_fast",
         __autumn_dag_info_conf_map_fail_fast,
         || vec![shadow(&__autumn_dag_info_conf_map_fail_fast())],
+    )
+}
+
+/// `negative → square (mapped, fail fast) → collect`. The one item fails, so
+/// the map fails, `collect` is skipped and the run fails.
+#[dag]
+fn conf_map_fail_fast_fails(dag: &mut DagBuilder) {
+    let negative = dag.activity(dag_negative);
+    let square = dag
+        .map_activity(dag_square)
+        .over(&negative)
+        .map_failure_policy(MapFailurePolicy::FailFast);
+    let _collect = dag.activity(dag_collect).upstream(&square);
+}
+
+pub fn dag_map_fail_fast_fails() -> Scenario {
+    dag_scenario(
+        "dag_map_fail_fast_fails",
+        __autumn_dag_info_conf_map_fail_fast_fails,
+        || vec![shadow(&__autumn_dag_info_conf_map_fail_fast_fails())],
     )
 }
 
@@ -467,13 +503,12 @@ pub fn dag_gate_times_out_and_fails() -> Scenario {
     )
 }
 
-/// One node with its own retry policy, start-to-close bound and queue.
+/// One node with its own retry policy and queue.
 #[dag]
 fn conf_task_options(dag: &mut DagBuilder) {
     let _flaky = dag
         .activity(dag_flaky)
         .retry(exact(RetryPolicy::fixed(2, Duration::ZERO)))
-        .start_to_close(Duration::from_secs(30))
         .queue(DAG_QUEUE);
 }
 
@@ -482,5 +517,23 @@ pub fn dag_task_options() -> Scenario {
         "dag_task_options",
         __autumn_dag_info_conf_task_options,
         || vec![shadow(&__autumn_dag_info_conf_task_options())],
+    )
+}
+
+/// One node whose body outlives its start-to-close bound. It has one
+/// attempt, so the timeout fails the run.
+#[dag]
+fn conf_task_times_out(dag: &mut DagBuilder) {
+    let _slow = dag
+        .activity(dag_slow)
+        .retry(exact(RetryPolicy::fixed(1, Duration::ZERO)))
+        .start_to_close(SLOW_BOUND);
+}
+
+pub fn dag_task_times_out() -> Scenario {
+    dag_scenario(
+        "dag_task_times_out",
+        __autumn_dag_info_conf_task_times_out,
+        || vec![shadow(&__autumn_dag_info_conf_task_times_out())],
     )
 }

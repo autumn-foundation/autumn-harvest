@@ -192,12 +192,13 @@ rt.register_activity(&reserve_inventory_info());
   #2029). If `#[workflow(...)]` declares a feature this v0.1 backend cannot
   honor, registration **panics at setup time** and names it. These features
   are `concurrency`, `debounce`, `batch`, `throttle`, `quota` and a raised
-  `max_input_bytes`. A setting is never dropped silently.
+  `max_input_bytes`. Registration accepts `sla` and runs no scanner, a gap
+  that the parity guard lists.
 - **`register_activity(&ActivityInfo)`** is the default. It runs the
   `#[activity]` body with an `ActivityContext`. It honors the
   declared `#[activity(...)]` defaults it can (`schedule_to_close`, the full
   `retry` policy — `max_attempts` + backoff + non-retryable classification —
-  `start_to_close`, `queue`) and **panics** for one it cannot
+  `start_to_close`) and records `queue`, with no routing. It **panics** for one it cannot
   (`heartbeat_timeout`, `schedule_to_start`, `circuit_breaker`, `rate_limit_*`,
   `max_concurrent`, …). This keeps a declared setting from taking
   silently-wrong effect. A `local = true` activity runs inline as a local
@@ -665,8 +666,8 @@ loop {
   Register each workflow before you poll, or call `delete_schedule` when
   you remove one. Any other fire error, such as a failed write, is
   returned after the pass, as a run's error is.
-- `jitter` is ignored. Jitter spreads the fires of a fleet, and one writer
-  has no fleet.
+- `jitter` is ignored. Postgres spreads the fires with it, so this is a
+  gap. Issue #2940 ports it.
 - Each other field this backend cannot honor is rejected with
   `SqliteError::Unsupported("WorkflowSchedule.<field> — ...")`: `catchup`,
   a `catchup_policy` other than `SkipAll`, the buffer and cancel overlap
@@ -674,7 +675,8 @@ loop {
   `retry_policy`, `execution_timeout`, `chain_execution_timeout`,
   `all_writable_shards`, a `dag_name` that differs from the
   `workflow_name`, and a `queue_name` other than `default`. Issue #2940
-  ports these fields. A `dag_name` equal to the `workflow_name` fires a
+  ports these fields, except two. Issue #2949 ports `all_writable_shards`,
+  and issue #2948 ports `queue_name`. A `dag_name` equal to the `workflow_name` fires a
   registered DAG ([§9b](#9b-dags)).
 
 **Retention.** `purge_terminal(older_than)` removes each terminal run closed
@@ -1462,9 +1464,9 @@ the first execution error to the caller. A sealed execution is terminal, so
 later passes skip it.
 
 This backend has no non-goals. Every feature is meant to run on both
-backends, and each gap below has an issue under epic #2019. A gap is
-rejected by name until its issue ships, so a partial, silently-wrong
-implementation never ships.
+backends, and each gap below has an issue under epic #2019. Most gaps are
+rejected by name until their issue ships. So a partial, silently-wrong
+implementation does not ship. The silent gaps follow the list.
 
 - Worker sessions: #2935.
 - Workflow admission options (`concurrency`, `debounce`, `batch`,
@@ -1475,7 +1477,8 @@ implementation never ships.
 - Pause and resume of a run, an activity type and a queue: #2938.
 - Reset, fork and batch operations: #2939.
 - The schedule fields that `upsert_schedule` refuses, and the schedule
-  routes that answer `501`: #2940.
+  routes that answer `501`: #2940. A schedule `queue_name` is #2948, and
+  `all_writable_shards` is #2949.
 - The management routes that answer `501`: #2941.
 - A continue-as-new to a different type: #2943.
 - The batch shapes above that Postgres accepts: #2944.
@@ -1490,19 +1493,22 @@ implementation never ships.
 The silent gaps have issues too. `#[workflow(sla)]` (#2946), a code
 schedule's `jitter` (#2940) and an activity's `default_queue` routing
 (#2948) are accepted and ignored. A workflow's `chain_execution_timeout` is
-accepted and ignored too. It has no child issue yet, so it cites the epic.
+accepted and ignored too. Two retry rules differ as well. Postgres retries
+a start-to-close timeout per the retry policy, and this backend seals it.
+Postgres applies the jitter of a retry policy, and this backend waits the
+base delay. These three have no child issue yet, so they cite the epic.
 
 ### The parity guard (issue #2942)
 
-CI fails on a gap that no allow list names. Each list is in a test, and
-each entry names its issue:
+CI fails on a gap of a guarded surface that no allow list names. Each list
+is in a test, and each entry names its issue:
 
 | Surface | Guard | List |
 |---|---|---|
 | `WorkflowInfo`, `ActivityInfo`, `WorkflowSchedule` and the schedule override | `runtime/parity.rs` in this crate | `RUNTIME_GAPS` |
 | Command shapes | `coverage.rs` in `autumn-harvest-conformance` | `COMMAND_GAPS` |
 | Plugin options | `sqlite/parity.rs` in `autumn-harvest-plugin` | `OPTION_GAPS` |
-| Management routes | `tests/sqlite_plugin/route_parity.rs` | `ROUTE_GAPS` |
+| Management routes | `tests/sqlite_plugin/route_parity.rs` in `autumn-harvest-plugin` | `ROUTE_GAPS` |
 
 Each guard also fails on a stale entry. So when a gap closes, its entry
 goes in the same change. `cargo xtask audit parity-gaps` fails a change
@@ -1511,11 +1517,20 @@ that adds an entry, so a list only shrinks.
 The registration and schedule refusals are tables. The code refuses
 through the table, and the guard reads the same table. A census
 destructures each option struct with no `..`, so a new Postgres field does
-not compile until its author classifies it. A field is honoured, inert,
-refused or ignored. An ignored field is a gap.
+not compile until its author classifies it. A field is honored, inert,
+refused or ignored. An ignored field is a gap. A refusal that Postgres
+makes too is not a gap. `runtime/parity.rs` lists each one in `SHARED`.
 
 A command shape that Postgres refuses too is not a gap. `coverage.rs`
 lists each one in `POSTGRES_RULES`, with its evidence.
+
+The ratchet compares the keys of each list. The plugin list keys an option
+by its name, so a new wording of its reason is not a new entry. A rename of
+a key reads as a new entry, so do not rename one.
+
+The option guard covers the options of `HarvestPlugin` and of its builder.
+It does not cover the `harvest.*` configuration. The plugin refuses
+`harvest.worker_enabled = false` at boot. Issue #2948 ports it.
 
 DAGs shipped under #2934. Schedules and retention shipped under issue #2031.
 `HarvestPlugin` serves the core management routes on this backend since

@@ -32,8 +32,9 @@ use crate::scenario::{Scenario, Step};
 
 pub use crate::dags::{
     dag_binds_one_upstream, dag_compensation, dag_condition, dag_gate_times_out_and_continues,
-    dag_gate_times_out_and_fails, dag_map_collects_a_failure, dag_maps_and_fails_fast,
-    dag_merges_upstreams, dag_signal_gate, dag_task_options, dag_trigger_rules,
+    dag_gate_times_out_and_fails, dag_map_collects_a_failure, dag_map_fail_fast_fails,
+    dag_maps_and_fails_fast, dag_merges_upstreams, dag_signal_gate, dag_task_options,
+    dag_task_times_out, dag_trigger_rules,
 };
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -48,7 +49,7 @@ fn err(e: impl std::fmt::Display) -> String {
 /// worker applies that jitter to an activity retry. `SQLite` waits the base
 /// delay (issue #2517). A positive backoff in the corpus must use this
 /// function.
-const fn exact(policy: RetryPolicy) -> RetryPolicy {
+pub const fn exact(policy: RetryPolicy) -> RetryPolicy {
     policy.with_jitter(JitterPolicy::None)
 }
 
@@ -1050,6 +1051,33 @@ pub fn rejects_acquire_beside_timer() -> Scenario {
 }
 
 #[workflow]
+pub async fn acquires_beside_cancellable_timer(
+    ctx: &WorkflowContext,
+    _n: i64,
+) -> Result<(), String> {
+    let gate = ctx.start_timer("gate", 1);
+    let (guard, fired) = tokio::join!(ctx.mutex("k").acquire(), gate.await_fire());
+    fired.map_err(err)?;
+    guard.map_err(err)?.release();
+    Ok(())
+}
+
+/// A mutex acquire that shares its batch with the await of a cancellable
+/// timer.
+///
+/// The await emits `ArmTimer` for firing. Postgres treats that command as
+/// bookkeeping, so it accepts the batch. `SQLite` refuses it.
+pub fn rejects_acquire_beside_cancellable_timer() -> Scenario {
+    Scenario::new(
+        "rejects_acquire_beside_cancellable_timer",
+        "acquires_beside_cancellable_timer",
+        || vec![acquires_beside_cancellable_timer_info()],
+        &[],
+    )
+    .rejected("AcquireMutex")
+}
+
+#[workflow]
 pub async fn local_beside_timer(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     let info = local_double_info();
     let (out, nap) = tokio::join!(
@@ -1309,6 +1337,60 @@ pub async fn joins_external_and_timer(ctx: &WorkflowContext, _n: i64) -> Result<
     );
     nap.map_err(err)?;
     reply.map_err(err)
+}
+
+#[workflow]
+pub async fn joins_external_and_cancellable_timer(
+    ctx: &WorkflowContext,
+    _n: i64,
+) -> Result<Value, String> {
+    let gate = ctx.start_timer("gate", 1);
+    let (reply, fired) = tokio::join!(
+        ctx.execute_activity_external("bridge", json!({}), "default", 60),
+        gate.await_fire(),
+    );
+    fired.map_err(err)?;
+    reply.map_err(err)
+}
+
+/// An external activity that shares its batch with the await of a
+/// cancellable timer.
+///
+/// Postgres treats the `ArmTimer` of the await as bookkeeping, so it accepts
+/// the batch. `SQLite` refuses it.
+pub fn rejects_external_beside_cancellable_timer() -> Scenario {
+    Scenario::new(
+        "rejects_external_beside_cancellable_timer",
+        "joins_external_and_cancellable_timer",
+        || vec![joins_external_and_cancellable_timer_info()],
+        &[],
+    )
+    .rejected("ScheduleExternalActivity")
+}
+
+#[workflow]
+pub async fn marks_after_external(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+    let (reply, seven) = tokio::join!(
+        ctx.execute_activity_external("bridge", json!({}), "default", 60),
+        async { ctx.side_effect("seven", || 7) },
+    );
+    let seven: i64 = seven.map_err(err)?;
+    let reply = reply.map_err(err)?;
+    Ok(json!({ "reply": reply, "seven": seven }))
+}
+
+/// A side effect that follows an external activity in its batch.
+///
+/// Postgres treats a side effect as bookkeeping, so it accepts the batch.
+/// `SQLite` refuses it.
+pub fn rejects_side_effect_after_external() -> Scenario {
+    Scenario::new(
+        "rejects_side_effect_after_external",
+        "marks_after_external",
+        || vec![marks_after_external_info()],
+        &[],
+    )
+    .rejected("ScheduleExternalActivity")
 }
 
 /// An external activity that shares its batch with a timer.

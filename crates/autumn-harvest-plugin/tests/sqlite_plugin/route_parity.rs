@@ -210,8 +210,12 @@ const ROUTE_GAPS: &[(&str, u32)] = &[
     ("PUT /calendars/{name}", 2940),
 ];
 
-/// The time that one probe waits. A stream route never ends its body, so a
-/// probe that times out has reached a handler that serves.
+/// Each route whose probe never ends, because it serves a stream. A probe of
+/// any other route that times out fails the test, so a hung handler does not
+/// pass as served.
+const STREAM_ROUTES: &[&str] = &[];
+
+/// The time that one probe waits.
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
 
 /// `path` with each `{param}` replaced by a value that parses.
@@ -221,7 +225,9 @@ const PROBE_BUDGET: Duration = Duration::from_secs(2);
 fn concrete(path: &str) -> String {
     path.split('/')
         .map(|segment| match segment.strip_prefix('{') {
-            Some(_) if segment.contains("id") => "00000000-0000-4000-8000-000000000001",
+            Some(_) if segment == "{id}" || segment.ends_with("_id}") => {
+                "00000000-0000-4000-8000-000000000001"
+            }
             Some(_) => "probe",
             None => segment,
         })
@@ -245,15 +251,28 @@ async fn probe(client: &TestClient, method: &str, path: &str) -> Option<TestResp
         .ok()
 }
 
-/// Each Postgres route that answers `501` or `405` on SQLite.
-async fn unserved(client: &TestClient) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+/// The probes of every Postgres route on SQLite.
+#[derive(Default)]
+struct Probes {
+    /// Each route that answers `501` or `405`.
+    unserved: BTreeSet<String>,
+    /// Each route whose probe did not end in the budget.
+    timed_out: BTreeSet<String>,
+}
+
+/// Probe each Postgres route once.
+async fn probe_all(client: &TestClient) -> Probes {
+    let mut out = Probes::default();
     for (method, path) in management_api_routes() {
-        let Some(response) = probe(client, method, path).await else {
-            continue;
-        };
-        if matches!(response.status.as_u16(), 501 | 405) {
-            out.insert(format!("{method} {path}"));
+        let route = format!("{method} {path}");
+        match probe(client, method, path).await {
+            None => {
+                out.timed_out.insert(route);
+            }
+            Some(response) if matches!(response.status.as_u16(), 501 | 405) => {
+                out.unserved.insert(route);
+            }
+            Some(_) => {}
         }
     }
     out
@@ -263,7 +282,15 @@ async fn unserved(client: &TestClient) -> BTreeSet<String> {
 async fn every_unserved_postgres_route_is_in_the_allow_list() {
     let dir = tempfile::tempdir().unwrap();
     let client = super::app(dir.path(), "dev");
-    let unserved = unserved(&client).await;
+    let Probes {
+        unserved,
+        timed_out,
+    } = probe_all(&client).await;
+    let streams: BTreeSet<String> = STREAM_ROUTES.iter().map(|r| (*r).to_owned()).collect();
+    assert_eq!(
+        timed_out, streams,
+        "only the routes in STREAM_ROUTES may outlive the probe budget"
+    );
     let listed: BTreeSet<String> = ROUTE_GAPS.iter().map(|(r, _)| (*r).to_owned()).collect();
 
     let unlisted: Vec<&String> = unserved.difference(&listed).collect();
@@ -273,7 +300,7 @@ async fn every_unserved_postgres_route_is_in_the_allow_list() {
          list them. Port the route, do not list it:\n{}",
         unlisted
             .iter()
-            .map(|r| format!("    (\"{r}\", 0),"))
+            .map(|r| format!("    {r}"))
             .collect::<Vec<_>>()
             .join("\n")
     );

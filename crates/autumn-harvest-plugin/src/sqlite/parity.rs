@@ -1,6 +1,6 @@
 //! The parity guard of the plugin options.
 //!
-//! A refusal is a gap to close, not a documented limit. This test fails
+//! A refusal is a gap to close, not a documented limit. These tests fail
 //! while an option that the SQLite build refuses is not in [`OPTION_GAPS`]
 //! with its issue. It also fails on a stale entry, so the list shrinks when
 //! a gap closes. `cargo xtask audit parity-gaps` fails a change that adds an
@@ -15,22 +15,12 @@ use std::collections::BTreeSet;
 
 use crate::HarvestPlugin;
 
-/// Each plugin option that the SQLite build refuses, with the issue that
-/// ports it. Remove an entry when its gap closes. Never add one.
+/// Each plugin option that the SQLite build refuses, by its key, with the
+/// issue that ports it. Remove an entry when its gap closes. Never add one.
 const OPTION_GAPS: &[(&str, u32)] = &[
-    (
-        "#[webhook(queue = ..)]: one SQLite writer drains every queue",
-        2948,
-    ),
-    (
-        "SourceBinding::queue: one SQLite writer drains every queue",
-        2948,
-    ),
-    (
-        "a Starts connector binding in BrokerCoordinates mode: SQLite has no start \
-         idempotency table. Use IdempotencyMode::WorkflowId",
-        2948,
-    ),
+    ("#[webhook(queue = ..)]", 2948),
+    ("SourceBinding::queue", 2948),
+    ("a Starts connector binding in BrokerCoordinates mode", 2948),
     ("HarvestPlugin::with_metrics_scrape", 2946),
     ("HarvestPlugin::synthetic_canary", 2946),
     ("HarvestPlugin::agent_overlay_store", 2947),
@@ -43,12 +33,12 @@ const OPTION_GAPS: &[(&str, u32)] = &[
     ("WorkerConfig::with_cost_hold", 2947),
 ];
 
-/// Each check of the SQLite build, by option and issue.
+/// Each check of the SQLite build, by key and issue.
 fn observed() -> BTreeSet<(String, u32)> {
     HarvestPlugin::new()
         .sqlite_option_checks()
         .into_iter()
-        .map(|check| (check.option.to_owned(), check.issue))
+        .map(|check| (check.key().to_owned(), check.issue))
         .collect()
 }
 
@@ -89,5 +79,13 @@ fn every_option_gap_names_one_issue_once() {
     for (option, issue) in OPTION_GAPS {
         assert!(*issue > 0, "{option} names no issue");
         assert!(seen.insert(*option), "{option} is listed twice");
+    }
+}
+
+#[test]
+fn each_option_check_has_its_own_key() {
+    let mut seen = BTreeSet::new();
+    for check in HarvestPlugin::new().sqlite_option_checks() {
+        assert!(seen.insert(check.key()), "{} shares its key", check.option);
     }
 }

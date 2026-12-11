@@ -1349,8 +1349,8 @@ mod empty_queue_tests {
             .map_err(|e| e.to_string())
     }
 
-    /// Postgres records an empty queue as `default`, so the histories of the
-    /// two backends match.
+    /// Postgres records an empty queue as `default` when the activity has no
+    /// default queue, so the histories of the two backends match.
     #[tokio::test]
     async fn an_empty_queue_is_recorded_as_the_default_queue() {
         let mut rt = SqliteRuntime::open_in_memory().unwrap();

@@ -981,18 +981,19 @@ no-op would let an app believe a protection or a feature is on.
 | A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
-| `harvest.worker_enabled = false` | not planned: the app process is the only writer. A role that turns off `harvest.worker`, `web` included, does not stop the driver either ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)) |
+| `harvest.worker_enabled = false` | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): the app process is the only writer. A role that turns off `harvest.worker`, `web` included, does not stop the driver either ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)) |
 | `with_metrics_scrape` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
 
-The `sqlite::parity` unit test fails while the build refuses an option that
-`OPTION_GAPS` does not list with its issue. `build_sqlite` destructures the
+The `sqlite::parity` unit tests fail while the build refuses an option that
+`OPTION_GAPS` does not list with its issue. They cover the options of the
+plugin and of its builder, not the `harvest.*` configuration. `build_sqlite` destructures the
 plugin with no `..`, so a new plugin option does not compile until its
 author decides what SQLite does with it. The `route_parity` module of the
 SQLite suite calls each route of the Postgres router. A `501` or a `405`
 fails unless `ROUTE_GAPS` lists the route with its issue. Each guard also
 fails on a stale entry, and `cargo xtask audit parity-gaps` fails a change
-that adds one. See "The parity guard" in
-[`sqlite-backend.md`](sqlite-backend.md).
+that adds one. See
+[The parity guard](sqlite-backend.md#the-parity-guard-issue-2942).
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)`, `load_shed`, `ramp_guard`,

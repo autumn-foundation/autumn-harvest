@@ -53,12 +53,14 @@ const LISTS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The entry keys of the list `name` in `source`, or `None` when the source
-/// has no such list.
+/// The entry keys of the list `name` in `source`.
+///
+/// Returns `None` when the source has no such list. It also returns `None`
+/// when an entry key is not a string literal.
 ///
 /// An entry is a `("key", issue)` tuple, so each string literal is a key.
 /// rustfmt can put the key on its own line, and it can split a long key
-/// with a `\` continuation. A `//` comment line is skipped.
+/// with a `\` continuation. The parser skips a `//` comment line.
 fn entries(source: &str, name: &str) -> Option<Vec<String>> {
     let head = format!("const {name}: &[(&str, u32)] = &[");
     let start = source.find(&head)? + head.len();
@@ -70,13 +72,22 @@ fn entries(source: &str, name: &str) -> Option<Vec<String>> {
         .collect::<Vec<_>>()
         .join("\n");
     let mut keys = Vec::new();
+    let mut code = String::new();
     let mut rest = body.as_str();
     while let Some(open) = rest.find('"') {
+        code.push_str(&rest[..open]);
         let (key, tail) = read_string(&rest[open + 1..])?;
         keys.push(key);
         rest = tail;
     }
-    Some(keys)
+    code.push_str(rest);
+    // Each entry has one issue number. A key that is not a literal adds a
+    // number with no string, so the counts differ and the list fails.
+    let numbers = code
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|run| !run.is_empty())
+        .count();
+    (numbers == keys.len()).then_some(keys)
 }
 
 /// Read a Rust string body up to its closing quote. Returns the value and
@@ -135,6 +146,25 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+/// The keys of the list `name` at the commit `sha`, or `None` when that
+/// commit has no such list.
+///
+/// The list is read at `path` first. A list that moved is found by its
+/// declaration anywhere in the tree, so a move does not skip the ratchet.
+fn base_entries(root: &Path, sha: &str, path: &str, name: &str) -> Option<Vec<String>> {
+    let at =
+        |file: &str| git(root, &["show", &format!("{sha}:{file}")]).and_then(|s| entries(&s, name));
+    if let Some(keys) = at(path) {
+        return Some(keys);
+    }
+    let declaration = format!("const {name}: &[(&str, u32)] = &[");
+    let files = git(root, &["grep", "-l", "-F", &declaration, sha, "--", "*.rs"])?;
+    files
+        .lines()
+        .filter_map(|line| line.split_once(':').map(|(_, file)| file))
+        .find_map(at)
+}
+
 /// Checks the real tree and prints the findings.
 fn check(base: Option<&str>) -> Result<ExitCode> {
     let root = repo_root();
@@ -153,13 +183,14 @@ fn check(base: Option<&str>) -> Result<ExitCode> {
         let source = std::fs::read_to_string(root.join(path))
             .with_context(|| format!("cannot read {path}"))?;
         let Some(head) = entries(&source, name) else {
-            found.push(format!("{path}: no `const {name}` list"));
+            found.push(format!(
+                "{path}: no `const {name}` list, or an entry key is not a string literal"
+            ));
             continue;
         };
         total += head.len();
         let Some(sha) = &merge_base else { continue };
-        let base_source = git(&root, &["show", &format!("{sha}:{path}")]);
-        let base = base_source.as_deref().and_then(|s| entries(s, name));
+        let base = base_entries(&root, sha, path, name);
         if base.is_none() {
             println!("{path}: {name} is new at this change, so it is not ratcheted");
         }
@@ -187,6 +218,16 @@ fn self_test() -> Result<()> {
     ensure!(entries(source, "B_GAPS").is_none(), "an absent list parses");
     let empty = entries("const C_GAPS: &[(&str, u32)] = &[];", "C_GAPS");
     ensure!(empty == Some(Vec::new()), "{empty:?}");
+    let hidden = "const D_GAPS: &[(&str, u32)] = &[\n    (\"one\", 1),\n    (TWO, 2),\n];\n";
+    ensure!(
+        entries(hidden, "D_GAPS").is_none(),
+        "a key that is not a literal is hidden"
+    );
+    let noted = "const E_GAPS: &[(&str, u32)] = &[\n    // a note\n    (\"one\", 1),\n];\n";
+    ensure!(
+        entries(noted, "E_GAPS") == Some(vec!["one".to_owned()]),
+        "a comment line is not skipped"
+    );
 
     let base = vec!["one".to_owned(), "two".to_owned()];
     let shrunk = added("f.rs", "A_GAPS", Some(&base), &["one".to_owned()]);
@@ -208,8 +249,12 @@ fn self_test() -> Result<()> {
 
 /// Runs `cargo xtask audit parity-gaps`.
 pub fn run(args: Args) -> Result<ExitCode> {
-    if !args.self_test {
-        return check(args.base.as_deref());
+    let Args {
+        base,
+        self_test: fixtures,
+    } = args;
+    if !fixtures {
+        return check(base.as_deref());
     }
     match self_test() {
         Ok(()) => {

@@ -71,6 +71,7 @@ pub enum Command {
     MixedVersionContract(mixed_version_contract::Args),
     /// Port of `docs/audits/openapi-response-coverage.py`.
     OpenapiResponseCoverage(openapi_response_coverage::Args),
+    /// Fails when a `SQLite` gap list gains an entry.
     ParityGaps(parity_gaps::Args),
     /// Port of `docs/audits/required-migration-versions-sync.py`.
     RequiredMigrationVersionsSync(required_migration_versions_sync::Args),

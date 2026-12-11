@@ -70,14 +70,14 @@ Add a rule only with its reason, here and in `compare.rs`.
 - Each named rejection in `crates/autumn-harvest-sqlite/src/runtime/` has a
   rejection scenario, or a reason in `UNREACHABLE_REJECTIONS`.
 - Each rejection scenario and each unreachable rejection is a gap in
-  `COMMAND_GAPS`, with its issue, or a rule that Postgres shares, in
-  `POSTGRES_RULES`, with its evidence (issue #2942). A stale entry fails.
+  `COMMAND_GAPS`, with its issue. Or it is a rule that Postgres shares, in
+  `POSTGRES_RULES`, with its evidence. A stale entry fails.
   `cargo xtask audit parity-gaps` fails a change that adds a gap.
 - Each `#[dag]` feature has a scenario that runs on both backends.
   `dags.rs` reads the built graph of each DAG scenario. It destructures
   each `DagTask` and matches each DAG enum with no wildcard, so a new DAG
   feature does not compile until it has a `DagFeature`. Each field of
-  `DagInfo` is a graph field or names the suite that covers it.
+  `DagInfo` is a graph field, or it names the suite where it is classified.
 
 `timing.rs` runs without Docker too. Each corpus activity has a retry
 policy, and each retry waits its base delay for every jitter seed.
@@ -89,7 +89,8 @@ variant fails to compile until its author classifies it.
 
 ## DAG scenarios
 
-`dags.rs` holds one scenario per DAG feature. A `#[dag]` lowers to a
+`dags.rs` holds a scenario for each DAG feature. One scenario can cover
+several features. A `#[dag]` lowers to a
 shadow workflow, so the drivers run it as a workflow with a null input.
 The Postgres worker also drains `DAG_QUEUE`, so a node on its own queue
 runs. A level holds at most one activity that can fail, because rule N5

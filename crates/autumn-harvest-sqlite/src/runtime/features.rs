@@ -64,9 +64,10 @@ pub(super) const fn command_name(cmd: &WorkflowCommand) -> &'static str {
 ///   `concurrency` (#247), `debounce` (#499), `batch` (#518), and `throttle`
 ///   (#607). Also `quota` (#946). A raised `max_input_bytes` (#252) lowers the
 ///   effective input cap versus the declared contract if dropped.
+/// - **IGNORED, a gap** — `sla` (#487): no scanner, so no `sla_breached`
+///   metric. The run executes correctly.
 /// - **ACCEPTED, inert** — pure metadata / observability. Execution never
 ///   consults them here, so ignoring them is harmless:
-///   - `sla` (#487): no scanner, so no `sla_breached` metric; NO wrong execution.
 ///   - `owner` / `runbook_url` / `severity` (#372).
 ///   - `description` + `input_schema` / `output_schema` / `error_schema` (#373):
 ///     HTTP-edge discovery/validation, and this backend has no HTTP edge.
@@ -82,8 +83,8 @@ pub(super) fn unsupported_workflow_feature(
     first(WORKFLOW_REFUSALS, info).map(|r| (r.feature, r.hint))
 }
 
-/// The `WorkflowInfo` refusals, most impactful first. The first match is
-/// reported. Each hint points at the supported alternative, or states that
+/// The `WorkflowInfo` refusals, most impactful first. The check reports
+/// the first match. Each hint points at the supported alternative, or states that
 /// none exists. So an author gets an actionable failure at setup, not a
 /// silent runtime divergence.
 pub(super) const WORKFLOW_REFUSALS: &[Refusal<WorkflowInfo>] = &[
@@ -146,7 +147,8 @@ pub(super) const WORKFLOW_REFUSALS: &[Refusal<WorkflowInfo>] = &[
 ///     `non_retryable_errors` included. The TYPED path carries it on the
 ///     command. The RAW path reads the registry at claim time.
 ///   - `default_start_to_close`: the same two paths.
-///   - `default_queue`: recorded.
+///   - `default_queue`: recorded. Its routing is a gap, because one writer
+///     drains every queue.
 ///   - `is_local`: `RunLocalActivity` runs the body inline (issue #2029).
 /// - **REJECTED** (reported here): each is a dispatch-admission or cross-worker
 ///   semantic with no single-writer analog, or a cap raiser. A cap raiser would
@@ -170,8 +172,8 @@ pub(super) fn unsupported_activity_feature(
     first(ACTIVITY_REFUSALS, info).map(|r| (r.feature, r.hint))
 }
 
-/// The `ActivityInfo` refusals, most impactful first. The first match is
-/// reported.
+/// The `ActivityInfo` refusals, most impactful first. The check reports
+/// the first match.
 pub(super) const ACTIVITY_REFUSALS: &[Refusal<ActivityInfo>] = &[
     Refusal::new(
         "schedule_to_close on a local activity",

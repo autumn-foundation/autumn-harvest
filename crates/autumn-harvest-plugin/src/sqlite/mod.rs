@@ -436,7 +436,8 @@ fn api_router(
 /// One option that the SQLite build checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OptionCheck {
-    /// The option, as the refusal names it.
+    /// The option, as the refusal names it. A reason can follow its name
+    /// after `": "`.
     pub option: &'static str,
     /// The issue that ports the option.
     pub issue: u32,
@@ -448,13 +449,21 @@ impl OptionCheck {
     pub(crate) const fn new(option: &'static str, issue: u32, set: bool) -> Self {
         Self { option, issue, set }
     }
+
+    /// The name of the option, without its reason. The allow list uses it,
+    /// so a new wording of the reason does not read as a new gap.
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> &'static str {
+        self.option
+            .split_once(": ")
+            .map_or(self.option, |(name, _)| name)
+    }
 }
 
 /// The checks of the options that live on the builder.
 pub(crate) fn builder_checks(builder: &HarvestBuilder) -> Vec<OptionCheck> {
     let mut checks = retention_checks(builder.retention_config());
-    // The SQLite worker reads no cost hold, so a held type would run
-    // (autumn#1720).
+    // The SQLite worker reads no cost hold, so a held type would run.
     checks.push(OptionCheck::new(
         "WorkerConfig::with_cost_hold",
         2947,
@@ -470,8 +479,7 @@ fn builder_refusals(builder: &HarvestBuilder) -> Vec<(&'static str, u32)> {
 }
 
 /// The `(option, issue)` of each check that is set.
-#[cfg(test)]
-fn set_only(checks: Vec<OptionCheck>) -> Vec<(&'static str, u32)> {
+pub(crate) fn set_only(checks: Vec<OptionCheck>) -> Vec<(&'static str, u32)> {
     checks
         .into_iter()
         .filter(|check| check.set)
@@ -480,7 +488,7 @@ fn set_only(checks: Vec<OptionCheck>) -> Vec<(&'static str, u32)> {
 }
 
 /// The check of the one option that a Harvest per fleet tenant cannot
-/// honour.
+/// honor.
 ///
 /// Each tenant driver shares the one plugin state. The agent keys its
 /// memory, its workspace and its transcript by agent id, with no tenant. So
@@ -497,7 +505,7 @@ pub(crate) fn tenant_check(builder: &HarvestBuilder, per_tenant: bool) -> Option
     )
 }
 
-/// The options that a Harvest per fleet tenant cannot honour.
+/// The options that a Harvest per fleet tenant cannot honor.
 #[cfg(test)]
 fn tenant_refusals(builder: &HarvestBuilder, per_tenant: bool) -> Vec<(&'static str, u32)> {
     set_only(vec![tenant_check(builder, per_tenant)])

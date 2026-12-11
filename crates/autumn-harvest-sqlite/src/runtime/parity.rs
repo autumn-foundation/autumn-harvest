@@ -1,7 +1,7 @@
 //! The parity guard of the runtime.
 //!
 //! A refusal is a gap to close, not a documented limit. These tests fail
-//! while a refusal or an ignored field is not in [`GAPS`] with its issue.
+//! while a refusal or an ignored field is not in [`RUNTIME_GAPS`] with its issue.
 //! They also fail on a stale entry, so the list shrinks when a gap closes.
 //! `cargo xtask audit parity-gaps` fails a change that adds an entry.
 //!
@@ -78,13 +78,13 @@ const SHARED: &[(&str, &str)] = &[(
 /// What a backend does with one field of an option struct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Field {
-    /// The runtime honours the field.
+    /// The runtime honors the field.
     Honored,
     /// Neither backend changes a run for it, or a refused field gates it.
     Inert,
     /// The runtime refuses the field under this table feature.
     Refused(&'static str),
-    /// The runtime drops the field, but Postgres honours it. It is a gap.
+    /// The runtime drops the field, but Postgres honors it. It is a gap.
     Ignored,
 }
 

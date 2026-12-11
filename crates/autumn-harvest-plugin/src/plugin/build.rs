@@ -27,15 +27,14 @@ use super::{HarvestPlugin, HarvestRuntimeSlot};
 impl HarvestPlugin {
     /// Each option that the SQLite build checks, and whether `self` sets it.
     ///
-    /// Each check is listed whatever the cargo features. Only its test reads
-    /// a feature. So the parity guard sees every refusal on every build.
+    /// The list holds each check, whatever the cargo features. Only its test
+    /// reads a feature. So the parity guard sees every refusal on every build.
     #[cfg(feature = "sqlite")]
     pub(crate) fn sqlite_option_checks(&self) -> Vec<crate::sqlite::OptionCheck> {
         use crate::sqlite::OptionCheck as Check;
         let mut checks = vec![
             // MCP, webhooks and connectors start runs through the SQLite
-            // handle (issue #2471). A field that SQLite cannot honour is
-            // refused here.
+            // handle. This build refuses a field that SQLite cannot honor.
             Check::new(
                 "#[webhook(queue = ..)]: one SQLite writer drains every queue",
                 2948,
@@ -74,8 +73,7 @@ impl HarvestPlugin {
                 2945,
                 self.decode_payloads_on_read,
             ),
-            // The SQLite worker reads no cost hold, so a held type would run
-            // (autumn#1720).
+            // The SQLite worker reads no cost hold, so a held type would run.
             Check::new(
                 "HarvestPlugin::cost_deferrable_activities",
                 2947,
@@ -93,7 +91,7 @@ impl HarvestPlugin {
     }
 
     #[cfg(all(feature = "sqlite", not(feature = "webhooks")))]
-    #[allow(clippy::unused_self)]
+    #[expect(clippy::unused_self, reason = "the twin with the feature reads self")]
     const fn webhook_sets_a_queue(&self) -> bool {
         false
     }
@@ -104,7 +102,7 @@ impl HarvestPlugin {
     }
 
     #[cfg(all(feature = "sqlite", not(feature = "connectors")))]
-    #[allow(clippy::unused_self)]
+    #[expect(clippy::unused_self, reason = "the twin with the feature reads self")]
     const fn connector_sets_a_queue(&self) -> bool {
         false
     }
@@ -115,7 +113,7 @@ impl HarvestPlugin {
     }
 
     #[cfg(all(feature = "sqlite", not(feature = "connectors")))]
-    #[allow(clippy::unused_self)]
+    #[expect(clippy::unused_self, reason = "the twin with the feature reads self")]
     const fn connector_coordinates_starts(&self) -> bool {
         false
     }
@@ -126,7 +124,7 @@ impl HarvestPlugin {
     }
 
     #[cfg(all(feature = "sqlite", not(feature = "metrics")))]
-    #[allow(clippy::unused_self)]
+    #[expect(clippy::unused_self, reason = "the twin with the feature reads self")]
     const fn metrics_scrape_set(&self) -> bool {
         false
     }
@@ -140,12 +138,7 @@ impl HarvestPlugin {
     /// here until its author decides what SQLite does with it.
     #[cfg(feature = "sqlite")]
     pub(super) fn build_sqlite(self, app: AppBuilder) -> AppBuilder {
-        let refused: Vec<(&'static str, u32)> = self
-            .sqlite_option_checks()
-            .into_iter()
-            .filter(|check| check.set)
-            .map(|check| (check.option, check.issue))
-            .collect();
+        let refused = crate::sqlite::set_only(self.sqlite_option_checks());
         let Self {
             builder,
             api_path,
@@ -155,7 +148,7 @@ impl HarvestPlugin {
             mcp_tools_prefix,
             mcp_tasks_enabled,
             mcp_tasks_path,
-            // Refused above when set.
+            // `sqlite_option_checks` refuses it when set.
             decode_payloads_on_read: _,
             role_auth_enabled,
             api_tokens_enabled,
@@ -171,7 +164,7 @@ impl HarvestPlugin {
             durable_route_max_chain_steps: _,
             durable_route_max_streams: _,
             require_embedded_harvest_mode: _,
-            // Refused above when set.
+            // `sqlite_option_checks` refuses it when set.
             canary_config: _,
             agent_overlay_store: _,
             cost_deferral: _,

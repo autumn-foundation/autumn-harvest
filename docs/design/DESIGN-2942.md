@@ -1,10 +1,13 @@
 # Design — the SQLite parity guard (issue #2942)
 
 A refusal on SQLite is a gap to close, not a documented limit. This record
-plans the guard that makes each gap visible to CI. The guard fails on a new
-refusal, on a new Postgres option that SQLite does not classify, on a
-Postgres route that SQLite does not serve, and on a `#[dag]` feature with no
-conformance scenario.
+plans the guard that makes each gap visible to CI. The guard fails on each
+of these:
+
+- a new refusal;
+- a new Postgres option that SQLite does not classify;
+- a Postgres route that SQLite does not serve;
+- a `#[dag]` feature with no conformance scenario.
 
 **No migration. No new `WorkflowEvent` variant. No `harvest_events` write. No
 new route. No public API.**
@@ -58,7 +61,7 @@ new route. No public API.**
 
 ### 0.4 Six thinking hats
 
-- **White (facts).** F1 to F10. About 200 Postgres routes answer `501` on SQLite today.
+- **White (facts).** F1 to F10. Many Postgres routes answer `501` on SQLite today.
 - **Red (feelings).** A long allow list looks like debt. That is the point: the list is the debt, in one place, with an issue on each line.
 - **Black (risks).** A route sweep is slow, and an app boot can flake. One boot serves every probe. The tables change `const fn` checks into plain `fn`s, with no caller in a `const` context.
 - **Yellow (value).** Each gap issue gets a test that turns green when its entry goes. "Done" becomes "the entry is gone".
@@ -69,20 +72,40 @@ new route. No public API.**
 
 ## 1. Decisions
 
-1. **Runtime guard** (`crates/autumn-harvest-sqlite/src/parity.rs`, test only). The registration and schedule tables, and a census of `WorkflowInfo`, `ActivityInfo`, `WorkflowSchedule` and `WorkflowSchedulePatch`. `GAPS` lists each refused or ignored field with its issue. `SHARED` lists each refusal that Postgres makes too, with its reason.
+1. **Runtime guard** (`crates/autumn-harvest-sqlite/src/runtime/parity.rs`, test only). The registration and schedule tables, and a census of `WorkflowInfo`, `ActivityInfo`, `WorkflowSchedule` and `WorkflowSchedulePatch`. `RUNTIME_GAPS` lists each refused or ignored field with its issue. `SHARED` lists each refusal that Postgres makes too, with its reason.
 2. **Command guard** (`coverage.rs`). Each rejection scenario and each unreachable rejection is in `COMMAND_GAPS` or `POSTGRES_RULES`.
-3. **Plugin option guard** (`crates/autumn-harvest-plugin/src/sqlite/parity.rs`, test only). `build_sqlite` destructures `HarvestPlugin` with no `..`. Each refusal is a named check.
+3. **Plugin option guard** (`crates/autumn-harvest-plugin/src/sqlite/parity.rs`, test only). `build_sqlite` destructures `HarvestPlugin` with no `..`. Each refusal is a named check in `sqlite_option_checks`, `builder_checks` or `tenant_check`. `OPTION_GAPS` keys each one by its name.
 4. **Route guard** (`tests/sqlite_plugin/route_parity.rs`). One boot. Each route of `management_api_routes()` gets one request. A `501` or a `405` must be in `ROUTE_GAPS`.
-5. **DAG scenarios** (`tests/conformance/dags.rs`). One scenario per DAG feature, run on both backends.
+5. **DAG scenarios** (`tests/conformance/dags.rs`). Each DAG feature has a scenario, run on both backends. One scenario can cover several features.
 6. **Ratchet** (`cargo xtask audit parity-gaps --base origin/trunk-dev`). It reads each `*_GAPS` list at the base and at the head. A new entry fails.
 
 ## 2. Acceptance criteria
 
 | AC | Criterion |
 |----|-----------|
-| AC1 | A test fails while a refusal in `features.rs`, `schedule_activity.rs`, `schedule.rs::check_supported`, `commands.rs` (beyond the Postgres rules), `builder_refusals` or `build_sqlite` is not in an allow list with its issue. |
+| AC1 | A test fails while a refusal is not in an allow list with its issue. The refusal sites are `features.rs`, `schedule_activity.rs`, `schedule.rs::check_supported`, `commands.rs` (beyond the Postgres rules), `builder_refusals` and `build_sqlite`. |
 | AC2 | The allow list starts with today's refusals, and can only shrink. |
-| AC3 | A test boots the SQLite plugin and calls every route of the Postgres router. A `501` fails unless the route is in the allow list. |
+| AC3 | A test boots the SQLite plugin and calls every route of the Postgres router. A `501` or a `405` fails unless the route is in the allow list. |
 | AC4 | Each `#[dag]` feature has a conformance scenario on both backends. |
 | AC5 | A new Postgres-only option, command or route fails CI. |
 | AC6 | Each new history replays with `ReplaySucceeded` on the core `WorkflowReplayer`. |
+
+## 3. Review and follow-ups
+
+Four reviews read the change: guard soundness, test validity, repository rules and docs. This change fixes these findings:
+
+- A cancellable timer await beside an acquire or an external activity, and a side effect after an external activity, are SQLite-only rejections. Each one now has a scenario and a `COMMAND_GAPS` entry.
+- A start-to-close bound now fires in `dag_task_times_out`. A fail-fast map now fails in `dag_map_fail_fast_fails`.
+- A route probe that times out must be in `STREAM_ROUTES`. A hung handler no longer passes as served.
+- `OPTION_GAPS` keys an option by its name, and each key is unique.
+- The ratchet finds a list that moved, and it fails a list with a key that is not a string literal.
+
+These findings need a change of their own. Each one can let a gap ship with a green CI:
+
+- A census of the `HarvestBuilder`, `WorkerConfig` and `RetentionConfig` fields, of the request fields of each route, and of nested structs such as `RetryPolicy`.
+- A route probe that compares the matched route template. A static Postgres route can reach a SQLite `{id}` handler and answer `400`.
+- A ratchet on `SHARED`, `POSTGRES_RULES` and `UNREACHABLE_REJECTIONS`, and a Postgres run of each rejection scenario that proves its class.
+- A check that each `Refused` census class matches its refusal predicate.
+- One constructor for each `SqliteError::Unsupported`, so the coverage scan sees each refusal. `schedule.rs::check_trigger_policy` is outside every table today.
+- A CI build of the SQLite plugin with every plugin feature.
+- Expected-event assertions in the DAG scenarios, so a defect on both backends fails.
