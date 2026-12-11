@@ -843,6 +843,10 @@ then needs a person. The gate keys on the tool name only.
   A probe refuses the call at once.
 - An approval releases one call. It never lifts an entry. It clears only
   the ask-once state.
+- A durable agent keeps the pending state of each tool in
+  `AgentState.unresolved` (issue #3025). It crosses ops and
+  continue-as-new, and no control op clears it. Only an op under `Enforce`
+  that passed the patch reads or changes it.
 
 `tool_reconcile:` is a reserved prefix, so no generic signal ingress
 delivers it. Until the answer routes of issue #3029 land, an embedder sends

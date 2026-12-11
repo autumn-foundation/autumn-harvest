@@ -4967,7 +4967,7 @@ mod pending_gate {
     use crate::common::{TryFnModel, answer, calls, report, runtime, tool_results};
 
     /// The name of the approval notice activity in a history.
-    const NOTICE: &str = "agent_approval_notice";
+    pub const NOTICE: &str = "agent_approval_notice";
 
     /// The text of a reason that asks once after an answer with no fence.
     const ASKS_ONCE: &str = "asks once";
@@ -5109,7 +5109,7 @@ mod pending_gate {
     }
 
     /// The reason of the approval notice of the wait `signal`.
-    fn notice_reason(rt: &SqliteRuntime, exec: ExecutionId, signal: &str) -> String {
+    pub fn notice_reason(rt: &SqliteRuntime, exec: ExecutionId, signal: &str) -> String {
         rt.load_history(exec)
             .unwrap()
             .iter()
@@ -5400,5 +5400,316 @@ mod pending_gate {
             harness(tool.twin(), 4),
         )
         .await;
+    }
+}
+
+/// The pending entries of a durable agent (issue #3025).
+///
+/// Phase 2 record section 5.5 holds the rule. `AgentState.unresolved`
+/// carries the pending state of each tool across ops, control ops and
+/// continue-as-new. No control op clears it, so the overflow flag stays.
+#[cfg(feature = "sqlite")]
+mod pending_state {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::types::ExecutionId;
+    use autumn_harvest_agent::approval::approval_call_id;
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentId, AgentOp, AgentProfile, AgentState, Approval, Control,
+        ErrorKind, HeartbeatSetting, RevMode, Rule, Tool, ToolContext, ToolEffect, ToolRules,
+        agent_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use jiff::Timestamp;
+    use serde_json::{Value, json};
+
+    use super::pending_gate::{NOTICE, notice_reason};
+    use crate::common::{Reply, ScriptedModel, answer, calls, runtime};
+
+    /// The name of the tool whose outcome is in doubt.
+    const SEND: &str = "send_x";
+
+    /// The name of the reconcile activity in a history.
+    const RECONCILE: &str = "agent_tool_reconcile";
+
+    /// Durable agent histories that `512e329` recorded under a `Shadow`
+    /// ceiling, before the phase 2 patch. Each agent times out on `send_x`
+    /// in two ops, and continues as new after each op. The `opted` agent
+    /// opts in to `Shadow`. The `plain` agent does not opt in.
+    const PRE_PATCH_HISTORY: &str = include_str!("fixtures/pre_3025_history.json");
+
+    /// An app `Write` tool that is not idempotent and does not reconcile.
+    /// Each run fails with a tool error after it may have acted, so its
+    /// outcome is `Unknown`.
+    #[derive(Debug, Default)]
+    struct Doubtful {
+        runs: AtomicUsize,
+    }
+
+    impl Tool for Doubtful {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let err = AgentError::new(ErrorKind::Tool, "the connection reset");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+    }
+
+    /// A harness of `tool` whose `clerk` agent opts in to `Enforce` and
+    /// continues as new after each op. The `opted` and `plain` agents of
+    /// the fixture opt in to `Shadow` and to nothing.
+    fn harness(replies: Vec<Reply>, tool: Arc<Doubtful>) -> AgentHarness {
+        let mut clerk = AgentProfile::new("clerk").max_ops_per_run(1);
+        clerk.reversibility = Some(RevMode::Enforce);
+        let mut opted = AgentProfile::new("opted").max_ops_per_run(1);
+        opted.reversibility = Some(RevMode::Shadow);
+        AgentHarness::new(ScriptedModel::new(replies))
+            .tool(tool)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .agent(clerk)
+            .agent(opted)
+            .agent(AgentProfile::new("plain").max_ops_per_run(1))
+            .enforce_ceiling_for_tests()
+    }
+
+    /// One approval wait: the call id and the notice reason.
+    type Wait = (String, String);
+
+    /// Drive `agent` through each checkpoint, and approve each call that
+    /// waits. Each execution goes in `runs`, and each wait in `waits`.
+    async fn drive(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+        runs: &mut Vec<ExecutionId>,
+        waits: &mut Vec<Wait>,
+    ) {
+        let mut exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        for _ in 0..64 {
+            if !runs.contains(&exec) {
+                runs.push(exec);
+            }
+            match rt
+                .run_until_blocked_as_of(exec, Timestamp::now())
+                .await
+                .unwrap()
+            {
+                RunState::ContinuedAsNew(next) => exec = next,
+                RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                    let id = approval_call_id(&signal).unwrap().to_owned();
+                    waits.push((id, notice_reason(rt, exec, &signal)));
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                RunState::InProgress => tokio::time::sleep(Duration::from_millis(5)).await,
+                _ => return,
+            }
+        }
+        panic!("the agent did not settle");
+    }
+
+    /// The state of `agent`. The query is boxed, so the future is `Send`.
+    fn state(
+        rt: &SqliteRuntime,
+        agent: &AgentId,
+    ) -> impl Future<Output = AgentState> + Send + 'static {
+        let query = Box::pin(sqlite::state(rt, agent));
+        async move { query.await.unwrap().expect("the agent runs") }
+    }
+
+    /// The reason of the wait of the call `id`.
+    fn reason<'a>(waits: &'a [Wait], id: &str) -> &'a str {
+        waits.iter().find(|(call, _)| call == id).map_or_else(
+            || panic!("no wait for {id}: {waits:?}"),
+            |(_, reason)| reason.as_str(),
+        )
+    }
+
+    /// The names of the activities that `events` schedule.
+    fn scheduled(events: &[WorkflowEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Replay each run of `agent` strictly on `harness`.
+    async fn replay(
+        workflow_id: &str,
+        runs: &[(ExecutionId, Vec<WorkflowEvent>)],
+        harness: impl Fn() -> AgentHarness,
+    ) {
+        for (exec, events) in runs {
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_info()])
+                .with_workflow_id(workflow_id)
+                .with_state(harness())
+                .with_execution_id(*exec)
+                .replay_from_events(events.clone())
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+    }
+
+    /// Record section 9 and criterion 6. A durable agent under `Enforce`
+    /// has five unknown outcomes of `send_x`, so it keeps four entries and
+    /// the overflow flag. `ClearTranscript`, `ResetMemory`,
+    /// `ResetWorkspace` and each other control op in turn keep the entries
+    /// and the flag. Each op
+    /// continues as new, and the next op still asks before `send_x`. Each
+    /// run replays strictly to the same gates.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_control_op_clears_a_pending_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut replies: Vec<Reply> = (1..=5)
+            .map(|n| calls(&[(format!("c{n}").as_str(), SEND, json!({"to": n}))], 1))
+            .collect();
+        replies.push(answer("tried", 1));
+        replies.push(calls(&[("d1", SEND, json!({"to": 6}))], 1));
+        replies.push(answer("asked", 1));
+        let tool = Arc::new(Doubtful::default());
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(replies, Arc::clone(&tool)),
+        );
+        let agent = AgentId::new("clerk", "c-1").unwrap();
+        let (mut runs, mut waits) = (Vec::new(), Vec::new());
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send five"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        let before = state(&rt, &agent).await;
+        assert_eq!(before.last_answer.as_deref(), Some("tried"));
+        let pending = before
+            .unresolved
+            .get(SEND)
+            .unwrap_or_else(|| panic!("an entry crosses the op: {:?}", before.unresolved));
+        assert_eq!(pending.entries.len(), 4, "{pending:?}");
+        assert!(pending.overflowed, "{pending:?}");
+        let first = pending.entries[0].signal.clone();
+        assert!(first.starts_with("tool_reconcile:"), "{first}");
+        assert!(!reason(&waits, "c1").contains("tool_reconcile:"));
+        for id in ["c2", "c3", "c4", "c5"] {
+            assert!(reason(&waits, id).contains(&first), "{id}: {waits:?}");
+        }
+
+        // The three resets come first, as the record row names them. The
+        // unit test `every_control_variant_is_named_once` names each
+        // variant, so a new one reaches this list too.
+        for control in [
+            Control::ClearTranscript,
+            Control::ResetMemory,
+            Control::ResetWorkspace,
+            Control::Pause { reason: None },
+            Control::Resume,
+            Control::SetHeartbeat {
+                setting: HeartbeatSetting::Off,
+            },
+            Control::ReloadProfile,
+        ] {
+            sqlite::send(&mut rt, &agent, &AgentOp::Control(control.clone()), None).unwrap();
+            drive(&mut rt, &agent, &mut runs, &mut waits).await;
+            let after = state(&rt, &agent).await;
+            assert_eq!(after.unresolved, before.unresolved, "{control:?}");
+        }
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send again"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        let gated = reason(&waits, "d1");
+        assert!(gated.contains(&first), "the next op still asks: {gated}");
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 6);
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("asked"));
+        assert_eq!(after.unresolved, before.unresolved);
+
+        assert!(runs.len() >= 5, "each op continues as new: {runs:?}");
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let histories: Vec<_> = runs
+            .iter()
+            .map(|exec| (*exec, rt.load_history(*exec).unwrap()))
+            .collect();
+        // Each later run starts with the entry in its input.
+        for (exec, events) in &histories[1..] {
+            let started = serde_json::to_string(&events[0]).unwrap();
+            assert!(started.contains(&first), "{exec}: {started}");
+        }
+        replay(agent.as_str(), &histories, || {
+            harness(Vec::new(), Arc::default())
+        })
+        .await;
+    }
+
+    /// Record section 9. A durable agent history from before the phase 2
+    /// patch holds a timeout outcome in two ops. On an `Enforce` worker it
+    /// replays strictly, with no reconcile and no gate. No state that it
+    /// recorded holds an `unresolved` key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pre_patch_timeout_history_replays_with_no_gate() {
+        assert!(!PRE_PATCH_HISTORY.contains("agent_reversibility_unknown"));
+        assert!(!PRE_PATCH_HISTORY.contains("\"unresolved\""));
+        let doc: Value = serde_json::from_str(PRE_PATCH_HISTORY).unwrap();
+        for kind in ["opted", "plain"] {
+            let workflow_id = doc[kind]["workflow_id"].as_str().unwrap();
+            let runs: Vec<(ExecutionId, Vec<WorkflowEvent>)> = doc[kind]["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|run| {
+                    (
+                        serde_json::from_value(run["execution_id"].clone()).unwrap(),
+                        serde_json::from_value(run["events"].clone()).unwrap(),
+                    )
+                })
+                .collect();
+            let timeouts = runs
+                .iter()
+                .flat_map(|(_, events)| events)
+                .filter(|event| {
+                    matches!(
+                        event,
+                        WorkflowEvent::ActivityCompleted { output, .. }
+                            if output["kind"] == "unknown"
+                                && output["unknown"]["cause"] == "timeout"
+                    )
+                })
+                .count();
+            assert_eq!(timeouts, 2, "{kind}");
+            for (_, events) in &runs {
+                let names = scheduled(events);
+                assert!(!names.iter().any(|name| name == RECONCILE), "{names:?}");
+                assert!(!names.iter().any(|name| name == NOTICE), "{names:?}");
+            }
+            replay(workflow_id, &runs, || harness(Vec::new(), Arc::default())).await;
+        }
     }
 }

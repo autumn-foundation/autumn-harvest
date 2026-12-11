@@ -3083,8 +3083,9 @@ fn note_unresolved(tree: &mut Tree, slot: Slot<'_>, call: Called, outcome: &Tool
 }
 
 /// Whether the calls of a run of `mode` reconcile an unknown outcome:
-/// under `Enforce` and the phase 2 patch only (issue #3023).
-const fn reconciles(mode: RevRun) -> bool {
+/// under `Enforce` and the phase 2 patch only (issue #3023). Only such a
+/// run reads and writes the pending state (issues #3024 and #3025).
+pub(crate) const fn reconciles(mode: RevRun) -> bool {
     matches!(mode.mode, RevMode::Enforce) && mode.unknown_outcome
 }
 

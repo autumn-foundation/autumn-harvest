@@ -111,7 +111,12 @@ impl ReconcileAnswer {
 }
 
 /// One call of a tool whose outcome stays unresolved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A durable agent stores it in `AgentState.unresolved` (issue #3025). An
+/// unknown field is ignored, so a later field reads as absent on this
+/// binary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Unresolved {
     /// The [`reconcile_signal`] of the call.
     pub signal: String,
@@ -129,8 +134,84 @@ pub type Pending = PendingTool<Unresolved>;
 /// The pending state of each tool of a run tree, by tool name.
 ///
 /// A tool with no entry, no flag and no `ask_once` has no key, so an
-/// empty map means that no call is gated.
+/// empty map means that no call is gated. A durable agent carries it in
+/// `AgentState.unresolved` (issue #3025).
 pub type Unresolveds = BTreeMap<String, Pending>;
+
+/// The stored form of a [`PendingTool`], as it is written (issue #3025).
+///
+/// Each part that holds nothing is left out, so a state that gates once
+/// writes `{"ask_once": true}`. The kernel type has no serde of its own,
+/// because Verus checks a copy of it.
+#[derive(Serialize)]
+struct StoredRef<'a, E> {
+    #[serde(skip_serializing_if = "<[E]>::is_empty")]
+    entries: &'a [E],
+    #[serde(skip_serializing_if = "is_false")]
+    overflowed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overflow_signal: Option<&'a E>,
+    #[serde(skip_serializing_if = "is_false")]
+    ask_once: bool,
+}
+
+/// The stored form of a [`PendingTool`], as it is read. A missing part
+/// reads as empty, and an unknown field is ignored.
+#[derive(Deserialize)]
+struct Stored<E> {
+    #[serde(default = "Vec::new")]
+    entries: Vec<E>,
+    #[serde(default)]
+    overflowed: bool,
+    #[serde(default = "Option::default")]
+    overflow_signal: Option<E>,
+    #[serde(default)]
+    ask_once: bool,
+}
+
+/// Whether `value` is false. A serde skip predicate.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl<E: Serialize> Serialize for PendingTool<E> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        StoredRef {
+            entries: &self.entries,
+            overflowed: self.overflowed,
+            overflow_signal: self.overflow_signal.as_ref(),
+            ask_once: self.ask_once,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de, E: Deserialize<'de>> Deserialize<'de> for PendingTool<E> {
+    /// Read a stored state. A state over the bound keeps its gate: the
+    /// first [`MAX_PENDING`](kernel::MAX_PENDING) entries stay. The next
+    /// entry becomes the overflow entry when the state holds none, and the
+    /// overflow flag is set, as the fold would set it (V16).
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let Stored {
+            mut entries,
+            mut overflowed,
+            mut overflow_signal,
+            ask_once,
+        } = Stored::deserialize(deserializer)?;
+        if entries.len() > kernel::MAX_PENDING {
+            let mut over = entries.split_off(kernel::MAX_PENDING).into_iter();
+            overflowed = true;
+            overflow_signal = overflow_signal.or_else(|| over.next());
+        }
+        Ok(Self {
+            entries,
+            overflowed,
+            overflow_signal,
+            ask_once,
+        })
+    }
+}
 
 /// Add the merged outcome of a call of `tool` to `map`.
 ///
@@ -167,9 +248,9 @@ fn fold(map: &mut Unresolveds, tool: &str, event: PendingEvent<Unresolved>) {
 }
 
 /// The answer signals of `tool`, in the order that the workflow drains
-/// them: the signal of each entry, then the signal of the call that
-/// overflowed. The workflow drains each name once, with every payload that
-/// it holds, and folds each payload with [`answer`].
+/// them. The signal of each entry comes first, then the signal of the call
+/// that overflowed. The workflow drains each name once, with every payload
+/// that it holds, and folds each payload with [`answer`].
 pub fn answer_signals(map: &Unresolveds, tool: &str) -> Vec<String> {
     map.get(tool).map_or_else(Vec::new, |state| {
         state
@@ -566,8 +647,8 @@ mod tests {
         }
     }
 
-    /// The reason cut of a notice keeps the signal, with a long tool name,
-    /// a long call id and a reason of the table after it.
+    /// The reason cut of a notice keeps the signal. The tool name and the
+    /// call id are long, and a reason of the table follows the signal.
     #[test]
     fn the_notice_cut_keeps_the_signal() {
         use crate::harness::{REASON_CUT_BYTES, cut_bytes};
@@ -653,5 +734,59 @@ mod tests {
             "{}",
             reason(&cleared)
         );
+    }
+
+    /// Issue #3025. The stored form of a state writes only what it holds,
+    /// and decodes to the same state. A state with each part round trips.
+    #[test]
+    fn a_stored_state_round_trips_and_writes_only_what_it_holds() {
+        let all = unknowns(0..5);
+        let wire = serde_json::to_value(&all).unwrap();
+        let state = &wire[SEND];
+        assert_eq!(state["entries"].as_array().map(Vec::len), Some(MAX_PENDING));
+        assert_eq!(state["overflowed"], json!(true));
+        assert_eq!(
+            state["overflow_signal"],
+            json!({
+                "signal": reconcile_signal(4, 0, "c4"),
+                "step": 4,
+                "call_id": "c4",
+                "cause": "timeout",
+            })
+        );
+        assert!(state.get("ask_once").is_none(), "{state}");
+        let back: Unresolveds = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, all);
+
+        let mut once = unknowns(0..1);
+        answer(
+            &mut once,
+            SEND,
+            &reconcile_signal(0, 0, "c0"),
+            json!({"verdict": "not_landed"}),
+        );
+        let wire = serde_json::to_value(&once).unwrap();
+        assert_eq!(wire, json!({SEND: {"ask_once": true}}));
+        let back: Unresolveds = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, once);
+    }
+
+    /// Issue #3025. A stored state over the bound keeps its gate. The
+    /// first [`MAX_PENDING`] entries stay, and the rest set the overflow
+    /// flag, as the fold would (V16). An unknown field is ignored.
+    #[test]
+    fn a_stored_state_over_the_bound_keeps_its_gate() {
+        let entries: Vec<_> = (0..6)
+            .map(|round| serde_json::to_value(entry(round)).unwrap())
+            .collect();
+        let wire = json!({"entries": entries, "later": 1});
+        let state: Pending = serde_json::from_value(wire).unwrap();
+        assert_eq!(state.entries, (0..4).map(entry).collect::<Vec<_>>());
+        assert!(state.overflowed);
+        assert_eq!(state.overflow_signal, Some(entry(4)));
+        assert!(gates(&state));
+
+        let empty: Pending = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(empty, Pending::default());
     }
 }

@@ -345,3 +345,30 @@ yet.
 the agent workflows, before you raise a ceiling to `Enforce`. A worker
 without it cannot run the reconcile. The call then stays unresolved when
 `schedule_to_close` ends.
+
+## 10. `AgentState.unresolved` — STATE ADDITION
+
+**What changed.** `AgentState` has a new public field, `unresolved`
+(issue #3025). It holds the pending state of each tool whose call had an
+unknown outcome, by tool name. The pending gate of the agent adapter guide
+reads it.
+
+- An op under `Enforce` that passed the patch of section 6 reads it at its
+  start and writes it back at its end. Any other op keeps it as it was.
+- It crosses ops and continue-as-new. No control op clears it:
+  `ClearTranscript`, `ResetMemory` and `ResetWorkspace` keep each entry and
+  the overflow flag.
+- An empty map writes no key, so a state with no entry records the same
+  bytes as before.
+- `reversibility::Unresolved`, `Pending` and `Unresolveds` are now public.
+  `Unresolved` is `#[non_exhaustive]`.
+
+**Who is affected.** Code that reads the state of a durable agent, and a
+test that compares a whole `AgentState`. `Enforce` stays refused until
+issue #3031, so no production agent holds an entry yet.
+
+**What to do.** Nothing to build. Build an `AgentState` with
+`AgentState::default()` and set fields after it, because the struct is
+`#[non_exhaustive]`. A worker of an older release drops the field at the
+next checkpoint, so the entries are lost. Do not roll a worker back below
+this release while an agent holds an entry.

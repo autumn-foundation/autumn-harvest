@@ -651,6 +651,31 @@ The model reads one merged result per call id:
   module `pending_gate`, each with a strict replay. The fold and the
   decision cases are in the unit tests of `reversibility/pending.rs`.
 
+**As built (#3025).**
+
+- `AgentState.unresolved` is `Unresolveds`, the map of `Tree.unresolved`.
+  It has `skip_serializing_if` on an empty map, so a state with no entry
+  writes no key.
+- `segment_tree` reads it only for an op under `Enforce` that passed the
+  `agent_reversibility_unknown` patch. `fold_segment` writes it back from
+  such an op, a failed op included. Any other op starts with an empty map
+  and keeps the state as it was. So a later op under `Enforce` still gates.
+- No control op clears it. Continue-as-new carries it in the state.
+- `PendingTool` gets its serde in `reversibility/pending.rs`, not in the
+  kernel, because Verus checks a copy of the kernel type. Each part that
+  holds nothing is left out, so a state that only asks once writes
+  `{"ask_once": true}`.
+- A stored state over `MAX_PENDING` keeps its gate. The first 4 entries
+  stay, the overflow flag is set, and the next entry becomes the overflow
+  entry when there is none. An unknown field is ignored.
+- `Unresolved`, `Pending` and `Unresolveds` are public, because
+  `AgentState` is. `Unresolved` is `#[non_exhaustive]`.
+- A strategy op runs its draws as child runs, and a child does not read the
+  map of the agent. A draw therefore starts with no entry of an earlier op.
+- The record rows of section 9 are in `tests/agent_reversibility.rs`,
+  module `pending_state`. The pre-patch history is the fixture
+  `tests/fixtures/pre_3025_history.json`, which `512e329` recorded.
+
 `ToolCallRequest.approval` holds the approval signal name. `gated_call`
 holds a `ToolCall`, not a `ToolCallRequest`, and `run_tool` builds the
 request (`workflow.rs:2174-2213`). So `Slot` carries the approval signal
