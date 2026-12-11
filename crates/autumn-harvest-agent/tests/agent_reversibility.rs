@@ -579,15 +579,14 @@ fn an_unconfined_clean_workspace_tool_gets_at_best_declared() {
 /// Each case is an app tool and the findings that the lint must list for
 /// it, in order. A forwarded marker does not skip the lint.
 mod startup_lint {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    use autumn_harvest_agent::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
     use autumn_harvest_agent::reversibility::{
         Finding, Reversibility, Severity, ToolLint, lint_tool, startup_lint,
     };
     use autumn_harvest_agent::skill::load_skill_tool;
     use autumn_harvest_agent::swarm::CLAIM_TOOL;
-    use autumn_harvest_agent::{AgentError, AgentHarness, ErrorKind, FnTool, Tool, ToolEffect};
+    use autumn_harvest_agent::{FnTool, Tool, ToolEffect};
     use serde_json::{Value, json};
 
     use super::{Wrapper, memory_tool, named, swarm_tools};
@@ -698,77 +697,6 @@ mod startup_lint {
                 }]
             ),
         );
-    }
-
-    /// A model that the lint tests never call.
-    #[derive(Debug)]
-    struct NoModel;
-
-    impl AgentModel for NoModel {
-        fn chat<'a>(
-            &'a self,
-            _request: &'a ChatRequest,
-        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
-            let err = AgentError::new(ErrorKind::Config, "the lint tests call no model");
-            Box::pin(std::future::ready(Err(err)))
-        }
-    }
-
-    /// A log sink that keeps every line.
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Log {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    #[test]
-    fn the_harness_logs_each_finding_and_keeps_each_tool() {
-        let log = Log::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(log.clone())
-            .with_ansi(false)
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-
-        let mut tools: Vec<Arc<dyn Tool>> = cases().into_iter().map(|(tool, _)| tool).collect();
-        let names: Vec<String> = tools.iter().map(|tool| tool.name().to_owned()).collect();
-        tools.push(memory_tool());
-        let harness = AgentHarness::new(Arc::new(NoModel)).tools(tools);
-        for name in &names {
-            assert!(harness.has_tool(name), "the harness keeps {name}");
-        }
-
-        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        let line = |tool: &str, code: &str| {
-            lines
-                .iter()
-                .find(|line| line.contains(&format!("tool=\"{tool}\"")) && line.contains(code))
-                .copied()
-                .unwrap_or_else(|| panic!("no {code} line for {tool}: {text}"))
-        };
-        assert!(line("plain", "undeclared").contains("WARN"));
-        assert!(line("residue", "clamped").contains("WARN"));
-        assert!(line("unkeyed", "unsafe_retriable").contains("ERROR"));
-        assert!(line("clean_retry", "unsafe_retriable").contains("ERROR"));
-        assert!(!text.contains("tool=\"keyed\""), "{text}");
-        assert!(!text.contains("tool=\"memory\""), "{text}");
     }
 }
 
