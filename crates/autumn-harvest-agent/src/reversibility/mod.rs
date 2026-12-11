@@ -128,6 +128,8 @@ pub(crate) mod pivot;
 mod reconcile;
 #[cfg(test)]
 mod refused_tests;
+#[cfg(test)]
+mod timeout_tests;
 mod turn;
 mod unit;
 mod waiver;
@@ -149,8 +151,9 @@ pub(crate) use demotion::{demote, demoted_class};
 pub(crate) use lint::log_lint;
 pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
+pub(crate) use mode::{BASE_VOCAB, RevRun, check_ceiling, read_mode};
 pub use mode::{CeilingRefused, effective};
-pub(crate) use mode::{RevRun, check_ceiling, read_mode};
+pub use outcome::OUTCOME_UNKNOWN;
 pub use reconcile::{Classified, Reconciled, UndoToken};
 #[cfg(test)]
 pub(crate) use turn::UNCLASSIFIED;

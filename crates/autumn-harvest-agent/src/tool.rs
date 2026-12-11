@@ -82,12 +82,17 @@ pub struct ToolContext {
     /// The cancellation of the tool-call activity (issue #2913).
     ///
     /// It fires when the activity is cancelled or its run is terminated. A
-    /// tool that runs for long stops on it, as the sandbox tool does.
+    /// tool that runs for long stops on it, as the sandbox tool does. It
+    /// also fires when the call runs out of its time budget (issue #3018).
+    /// The harness then waits a short grace and drops the call.
     pub cancel: CancellationToken,
-    /// The deadline of the tool-call attempt, if it has one (issue #2913).
+    /// The time by which the call must end, if its attempt has a deadline
+    /// (issue #2913).
     ///
-    /// A tool can refuse work that cannot finish before it. Read it with
-    /// [`ToolContext::time_left`].
+    /// The harness sets the deadline of the attempt less
+    /// [`SAVE_RESERVE`](crate::harness::SAVE_RESERVE), or sooner by the
+    /// tool time budget (issue #3018). A tool can refuse work that cannot
+    /// finish before it. Read it with [`ToolContext::time_left`].
     pub deadline: Option<Instant>,
     /// The end user that the run acts for, if the app set one (issue
     /// #2954).

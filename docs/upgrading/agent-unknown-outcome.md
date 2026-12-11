@@ -120,3 +120,46 @@ this change, a crash re-run read `0` there. No public API changed.
 file, and an existing row reads `0`. The change only adds a column, so an
 older build still opens the file. An older build does not count a
 reclaim.
+
+## 4. The tool timeout is an unknown outcome — BEHAVIOUR CHANGE
+
+**What changed.** A tool call now ends inside the `start_to_close` of its
+activity (issue #3018). Before, the open of the workspace, the execute and
+the save each had the full tool time budget. Together they could pass the
+10-minute bound, and an overrun failed the run.
+
+- The open and the execute end at the deadline of the attempt less
+  `harness::SAVE_RESERVE`, one minute. The save ends five seconds before
+  the deadline.
+- At the end of its budget the call gets its own cancellation on
+  `ToolContext::cancel`. It gets a grace of at most 10 seconds to stop.
+  Then the harness drops it.
+- `ToolContext::deadline` is now the end of the execute budget, not the
+  end of the attempt. On SQLite the call has a deadline too. It is the
+  `start_to_close` of `agent_tool_call`, counted from the start of the
+  body.
+- A timed-out call of a tool that is neither confined nor a trusted read
+  is an unknown outcome. Its content is
+  `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this. Harvest checks the result."}`.
+  Its `ToolOutcome.kind` is `unknown`, with the cause `timeout`. A
+  confined tool or a trusted read keeps the old text, with the kind
+  `no_effect`.
+
+This applies in every mode, also to a run that does not opt in. A run that
+meets no timeout records the same bytes as before.
+
+**Who is affected.**
+
+- An app that reads the text "the tool did not finish within" from a tool
+  result. An app `ReadOnly` tool is not a trusted read, so it reads
+  `outcome_unknown` now.
+- A tool that plans its work from `ToolContext::time_left`. It now sees the
+  time to the cut, which is one minute less on Postgres. On SQLite it sees a
+  deadline where it saw none.
+- A tool that ignores its cancellation. It is dropped 10 seconds after the
+  cut, and its result is not used.
+
+**What to do.** Stop a long tool on `ToolContext::cancel`, and keep its
+work inside `ToolContext::time_left`. Match `outcome_unknown` where an app
+reads the timeout text. A model prompt can tell the model not to repeat a
+call whose result reads `outcome_unknown`.

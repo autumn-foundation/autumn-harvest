@@ -142,8 +142,19 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
         })
     });
     let h = Arc::clone(&harness);
+    // SQLite checks `start_to_close` after the body ends, and an overrun
+    // fails the run. So the call takes that bound as its deadline from the
+    // start of the body, as on Postgres (issue #3018).
+    let attempt = agent_tool_call_info().default_start_to_close;
     rt.register_activity_with_body(&agent_tool_call_info(), move |input| {
-        call(input, |request| h.tool_call(request))
+        let deadline = attempt.and_then(|left| tokio::time::Instant::now().checked_add(left));
+        call(input, |request| {
+            h.tool_call_with(
+                request,
+                tokio_util::sync::CancellationToken::new(),
+                deadline,
+            )
+        })
     });
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_memory_snapshot_info(), move |input| {

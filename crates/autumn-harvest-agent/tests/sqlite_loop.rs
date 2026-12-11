@@ -1047,7 +1047,11 @@ async fn a_slow_tool_is_an_error_result_not_a_failed_run() {
     let report = report(rt.run_until_blocked(exec).await.unwrap());
 
     assert_eq!(report.text, "moved on");
-    assert!(tool_results(&report)[0].contains("did not finish within"));
+    // An app `ReadOnly` tool is not a trusted read, so its timeout is an
+    // unknown outcome (issue #3018).
+    assert!(
+        tool_results(&report)[0].contains(autumn_harvest_agent::reversibility::OUTCOME_UNKNOWN)
+    );
 }
 
 /// `block_in_place` panics on a current-thread runtime. The activity fails

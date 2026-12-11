@@ -305,7 +305,10 @@ a worker. Otherwise the adapter ends a run that the store could carry.
   retryable failure.
 - `tool_timeout(d)` — the time budget of one tool call. The default is
   9 minutes, below the 10-minute `start_to_close`. A call over it is an
-  error result that the model reads.
+  error result that the model reads. The deadline of the attempt, less the
+  one-minute `SAVE_RESERVE`, can end the call sooner (issue #3018). A
+  timed-out call that is not confined, and is not a trusted read, is an
+  unknown outcome: the model reads `outcome_unknown`.
 - `policy_timeout(d)` — the time budget of the policy for all calls of one
   turn. The default is one minute. A call with no decision when the budget
   ends is denied, and the decision is recorded.
@@ -713,15 +716,42 @@ and the deadline of its attempt:
 
 - `ToolContext::cancel` fires when the activity is cancelled or its run is
   terminated. A tool that runs for long stops on it.
-- `ToolContext::deadline` is the end of the attempt, and
-  `ToolContext::time_left` reads the time left.
+- `ToolContext::deadline` is the end of the attempt less
+  `harness::SAVE_RESERVE`, or sooner by the tool time budget (issue
+  #3018). `ToolContext::time_left` reads the time left.
 
 `SandboxTool` passes both to the sandbox runtime, as the engine sandbox
 activity does. A cancelled run stops with its cleanup grace. A run that
 cannot finish before the deadline is refused before it starts.
 
 The SQLite backend runs the tool call in a closure with no activity context.
-There the token never fires, and the call has no deadline.
+There the token of the activity never fires. The call takes the
+`start_to_close` of `agent_tool_call` as its deadline, counted from the
+start of the body, because SQLite checks that bound after the body ends.
+
+### The in-activity timeout of a tool call (issue #3018)
+
+The harness keeps the call inside `start_to_close`, so a slow tool never
+fails the run:
+
+- The open of the workspace and the execute end at the deadline of the
+  attempt less `SAVE_RESERVE`, one minute. A deadline shorter than four
+  reserves keeps a quarter of the time left instead.
+- The save ends five seconds before the deadline. A store that does not
+  answer is a retryable workspace failure, as before.
+- At the end of its budget the call gets its own cancellation on
+  `ToolContext::cancel`. It then gets a grace of at most 10 seconds to stop,
+  and the harness drops it. A result inside the grace is dropped as well.
+- The call ends as an outcome, not as an activity error, so Harvest never
+  runs it again. A confined tool or a trusted read is `NoEffect`, and its
+  head does not move. Any other tool is `Unknown` with the cause `timeout`.
+  The model reads
+  `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this. Harvest checks the result."}`.
+
+This applies in every mode. A run that does not opt in records the kind
+on the timed-out outcome too, because a fault changes the outcome anyway.
+The model can still call the tool again under a new call id. Only the
+`Enforce` pending gate of a later step asks before that call.
 
 Build a context with `ToolContext::new`, and set the other fields after it.
 A struct literal breaks each time a field is added.

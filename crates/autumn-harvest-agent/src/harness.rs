@@ -37,8 +37,9 @@ use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
 use crate::reversibility::kernel::CallPath;
 use crate::reversibility::outcome::{classified, refusal_trusted};
 use crate::reversibility::{
-    CallClass, CeilingRefused, Modifiers, OutcomeKind, RevMode, RevTurn, Waiver, WaiverRefused,
-    check_ceiling, check_waiver, recheck, recorded_class, waived, with_run_rules, with_table,
+    BASE_VOCAB, CallClass, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind, RevMode,
+    RevTurn, Waiver, WaiverRefused, check_ceiling, check_waiver, recheck, recorded_class, waived,
+    with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -88,7 +89,32 @@ pub const DEFAULT_MODEL_TIMEOUT: Duration = Duration::from_mins(13);
 ///
 /// It is below the 10-minute `start_to_close` of `agent_tool_call`. A slow
 /// tool therefore gives the model an error result, and the run goes on.
+/// The deadline of the attempt also bounds the call, less
+/// [`SAVE_RESERVE`]. A slow tool that is not confined is an unknown outcome
+/// (issue #3018).
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_mins(9);
+
+/// The time that a tool call keeps before the deadline of its attempt for
+/// the workspace save: one minute (issue #3018).
+///
+/// The open and the execute of a call end at the deadline less this
+/// reserve. A timeout of the harness therefore fires before
+/// `start_to_close`, which would fail the run. The save then uses the
+/// reserve. A deadline shorter than four reserves keeps a quarter of the
+/// time left instead, so the tool still gets most of it.
+pub const SAVE_RESERVE: Duration = Duration::from_mins(1);
+
+/// The most time that a timed-out tool gets to stop after its cancellation
+/// fires: 10 seconds (issue #3018).
+///
+/// The grace is also at most a quarter of the budget of the call, so it
+/// always ends inside [`SAVE_RESERVE`]. The harness drops the call after
+/// it.
+pub(crate) const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// The time that a tool call keeps after its save to report its result
+/// before the deadline: 5 seconds (issue #3018).
+pub(crate) const REPORT_RESERVE: Duration = Duration::from_secs(5);
 
 /// The default time budget of the policy for all tool calls of one turn: one
 /// minute.
@@ -606,6 +632,10 @@ impl AgentHarness {
     }
 
     /// Set the time budget of one tool call.
+    ///
+    /// The open of the workspace, the execute and the save each get it. The
+    /// deadline of the attempt, less [`SAVE_RESERVE`], can end the open and
+    /// the execute sooner (issue #3018).
     #[must_use]
     pub const fn tool_timeout(mut self, timeout: Duration) -> Self {
         self.tool_timeout = timeout;
@@ -1690,6 +1720,13 @@ impl AgentHarness {
     /// [`ToolContext::deadline`]. A tool that ignores them runs as under
     /// [`tool_call`](Self::tool_call).
     ///
+    /// The open and the execute end at the deadline less [`SAVE_RESERVE`],
+    /// and the save ends inside the deadline (issue #3018). At the end of
+    /// its budget the call gets its own cancellation and a short grace, and
+    /// is then dropped. The outcome of a timed-out call is `Unknown`, unless
+    /// its tool is confined or a trusted read. The model then reads
+    /// [`OUTCOME_UNKNOWN`], in every mode.
+    ///
     /// # Errors
     ///
     /// The errors of [`tool_call`](Self::tool_call).
@@ -1708,8 +1745,9 @@ impl AgentHarness {
             builtins.push(Arc::new(SkillTool));
         }
         let name = &request.call.name;
-        // Only an opted-in call records a kind (M9, issue #3017). A request
-        // with no `rev` then keeps the bytes of its outcome.
+        // Only an opted-in call or a fault path records a kind (M9, issues
+        // #3017 and #3018). A request with no `rev` that meets no fault then
+        // keeps the bytes of its outcome.
         let opted_in = request.rev.is_some();
         // A second check of the mandate. The decision and the call can run on
         // workers with different tool lists.
@@ -1733,14 +1771,24 @@ impl AgentHarness {
             .resolved_call(tool, live.as_ref(), request, cancel, deadline)
             .await?;
         let mut outcome = ended.outcome;
-        if opted_in {
+        // The timeout is the fault path P1. It records its kind in every
+        // mode (M9, issue #3018). A call with no opt-in reads the class of
+        // its tool for the trusted bases, and records no class.
+        let fault = ended.path == CallPath::Timeout;
+        let judged = live
+            .clone()
+            .or_else(|| fault.then(|| recorded_class(Some(tool), BASE_VOCAB)));
+        if let Some(class) = judged.as_ref().filter(|_| opted_in || fault) {
             let (kind, unknown) = classified(
                 ended.path,
-                live.as_ref(),
+                Some(class),
                 refusal_trusted(tool),
                 tool.reconciles(),
                 ended.attempt,
             );
+            if fault && kind == OutcomeKind::Unknown {
+                outcome.content = self.unknown_content(tool.name());
+            }
             outcome.kind = Some(kind);
             outcome.unknown = unknown;
         }
@@ -1829,21 +1877,26 @@ impl AgentHarness {
         // Only a tool that opts in loads the workspace (issue #2274).
         let mount = request.workspace.filter(|_| tool.uses_workspace());
         let handle = match &mount {
-            Some(mount) => Some(self.open_workspace(mount).await?),
+            Some(mount) => Some(self.open_workspace(mount, deadline).await?),
             None => None,
         };
+        // The call ends before the save reserve of its attempt (issue
+        // #3018). Its own token fires at that point. The token of the
+        // activity still reaches it, as a parent.
+        let budget = self.stage_budget(deadline, SAVE_RESERVE);
+        let call_cancel = cancel.child_token();
         let ctx = ToolContext {
             session_id: request.session_id,
             step: request.step,
             workspace: handle.clone(),
-            cancel,
-            deadline,
+            cancel: call_cancel.clone(),
+            deadline: deadline.map(|_| tokio::time::Instant::now() + budget),
             principal: request.principal,
             authorization_waits: request.authorization_waits,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
-        let execution = tool.execute(call.arguments, &ctx);
-        let (outcome, path) = match tokio::time::timeout(self.tool_timeout, execution).await {
+        let ended = bounded(tool.execute(call.arguments, &ctx), budget, &call_cancel).await;
+        let (outcome, path) = match ended {
             Ok(Ok(_)) if request.read_only && changed_workspace(handle.as_ref()) => {
                 // A read-only run never moves the head. A success result
                 // would hide the dropped change from the model (issue #2692).
@@ -1856,7 +1909,7 @@ impl AgentHarness {
             }
             Ok(Ok(output)) => {
                 let saved = mount.as_ref().zip(handle.as_ref()).filter(|_| keep_files);
-                self.kept(&output, saved).await?
+                self.kept(&output, saved, deadline).await?
             }
             Ok(Err(err)) if err.authorization().is_some() => {
                 // A call that asks saves no workspace change (issue
@@ -1872,11 +1925,10 @@ impl AgentHarness {
                 };
                 (self.error_outcome(err.message()), path)
             }
-            Err(_) => (
-                self.error_outcome(&format!(
-                    "the tool did not finish within {:?}",
-                    self.tool_timeout
-                )),
+            // A call whose kind is `Unknown` reads the text of an unknown
+            // outcome instead (issue #3018).
+            Err(TimedOut) => (
+                self.error_outcome(&format!("the tool did not finish within {budget:?}")),
                 CallPath::Timeout,
             ),
         };
@@ -1896,13 +1948,14 @@ impl AgentHarness {
         &self,
         output: &serde_json::Value,
         saved: Option<(&WorkspaceMount, &WorkspaceHandle)>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<(ToolOutcome, CallPath), String> {
         let mut outcome = ToolOutcome::ok(fit_result(
             truncate(&output.to_string(), self.tool_output_limit),
             self.max_result_bytes,
         ));
         if let Some((mount, handle)) = saved {
-            match self.save_workspace(mount, handle).await? {
+            match self.save_workspace(mount, handle, deadline).await? {
                 Ok(head) => outcome.workspace = head,
                 Err(cap) => return Ok((self.error_outcome(&cap), CallPath::Discarded)),
             }
@@ -1962,10 +2015,16 @@ impl AgentHarness {
     /// Load the head of `mount` for one tool call (issue #2274).
     ///
     /// A store failure retries the activity. A missing or changed snapshot
-    /// fails it, because the head is lost.
-    async fn open_workspace(&self, mount: &WorkspaceMount) -> Result<WorkspaceHandle, String> {
+    /// fails it, because the head is lost. The load ends before the save
+    /// reserve of the attempt (issue #3018).
+    async fn open_workspace(
+        &self,
+        mount: &WorkspaceMount,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<WorkspaceHandle, String> {
         let store = self.workspace_store()?;
-        let workspace = tokio::time::timeout(self.tool_timeout, store.load(mount))
+        let budget = self.stage_budget(deadline, SAVE_RESERVE);
+        let workspace = tokio::time::timeout(budget, store.load(mount))
             .await
             .map_err(|_| workspace_timeout())?
             .map_err(|err| workspace_failure(&err))?;
@@ -1977,10 +2036,14 @@ impl AgentHarness {
     /// `Ok(Ok(None))` means no change. `Ok(Err(text))` is a cap, or a later
     /// reset that cleared the scope, which the model reads. `Err` retries the activity: a new attempt runs the tool
     /// again from the same head.
+    ///
+    /// The save ends [`REPORT_RESERVE`] before the deadline of the attempt,
+    /// so a slow store fails inside `start_to_close` (issue #3018).
     async fn save_workspace(
         &self,
         mount: &WorkspaceMount,
         handle: &WorkspaceHandle,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<Result<Option<WorkspaceRef>, String>, String> {
         let workspace = handle.snapshot();
         if !workspace.is_dirty() {
@@ -1988,7 +2051,8 @@ impl AgentHarness {
         }
         let store = self.workspace_store()?;
         let save = store.save(&mount.scope, mount.generation, &workspace);
-        match tokio::time::timeout(self.tool_timeout, save).await {
+        let budget = self.stage_budget(deadline, REPORT_RESERVE);
+        match tokio::time::timeout(budget, save).await {
             Err(_) => Err(workspace_timeout()),
             Ok(Ok(head)) => Ok(Ok(Some(head))),
             Ok(Err(err)) if err.kind() == ErrorKind::Tool => Ok(Err(err.message().to_owned())),
@@ -2068,6 +2132,40 @@ impl AgentHarness {
             (SkillLookup::Missing, None) => {
                 Ended::refused(self.error_outcome("load_skill needs a string argument \"name\""))
             }
+        }
+    }
+
+    /// The time budget of one stage of a tool call that must end `reserve`
+    /// before `deadline` (issue #3018).
+    ///
+    /// It is the tool time budget, or less when the deadline is nearer. A
+    /// deadline shorter than four reserves keeps a quarter of the time left
+    /// as the reserve. With no deadline it is the tool time budget.
+    fn stage_budget(&self, deadline: Option<tokio::time::Instant>, reserve: Duration) -> Duration {
+        let Some(deadline) = deadline else {
+            return self.tool_timeout;
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let reserve = reserve.min(left / RESERVE_SHARE);
+        self.tool_timeout.min(left.saturating_sub(reserve))
+    }
+
+    /// The content of a call to `tool` whose outcome is unknown (issue
+    /// #3018).
+    ///
+    /// It names the tool and tells the model not to call it again for the
+    /// same purpose. A content that does not fit the result cap keeps only
+    /// [`OUTCOME_UNKNOWN`].
+    fn unknown_content(&self, tool: &str) -> String {
+        let detail = format!(
+            "{} may have taken effect. Do not call it again for this. Harvest checks the result.",
+            truncate(tool, crate::mesh::MAX_NAME_LEN)
+        );
+        let content = serde_json::json!({ "error": OUTCOME_UNKNOWN, "detail": detail }).to_string();
+        if content.len() <= max_tool_result_bytes(self.max_result_bytes) {
+            content
+        } else {
+            self.error_outcome(OUTCOME_UNKNOWN).content
         }
     }
 
@@ -2553,6 +2651,35 @@ fn workspace_failure(err: &AgentError) -> String {
 /// exists. [`ToolContext::new`] starts at the same value.
 const FIRST_ATTEMPT: u32 = 1;
 
+/// A deadline shorter than this many reserves keeps a share of the time
+/// left as its reserve instead (issue #3018).
+const RESERVE_SHARE: u32 = 4;
+
+/// A tool call that did not finish within its budget (issue #3018).
+struct TimedOut;
+
+/// Run `execution` for at most `budget` (issue #3018).
+///
+/// At the end of the budget `cancel` fires. The tool then gets a grace of
+/// [`CANCEL_GRACE`], and at most a quarter of the budget, to stop. The
+/// harness then drops it. A result inside the grace is dropped too: the
+/// call already ran out of time, and the timeout decides its outcome.
+async fn bounded<T>(
+    execution: impl Future<Output = T>,
+    budget: Duration,
+    cancel: &CancellationToken,
+) -> Result<T, TimedOut> {
+    let mut execution = std::pin::pin!(execution);
+    if let Ok(done) = tokio::time::timeout(budget, execution.as_mut()).await {
+        return Ok(done);
+    }
+    cancel.cancel();
+    let grace = CANCEL_GRACE.min(budget / RESERVE_SHARE);
+    // The result is dropped, so a stop and an end of the grace look alike.
+    let _ = tokio::time::timeout(grace, execution).await;
+    Err(TimedOut)
+}
+
 /// How one resolved call ended (issue #3017).
 ///
 /// The tool-call activity reads the kind of an opted-in call from `path`.
@@ -2774,7 +2901,9 @@ mod tests {
     use super::*;
     use crate::bounds::json_len;
     use crate::error::ErrorKind;
-    use crate::reversibility::{Basis, OutcomeKind, Reversibility, UnknownCause, UnknownOutcome};
+    use crate::reversibility::{
+        Basis, OUTCOME_UNKNOWN, OutcomeKind, Reversibility, UnknownCause, UnknownOutcome,
+    };
 
     #[test]
     fn retryable_kinds_are_marked_retryable() {
@@ -3755,13 +3884,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(bare.kind, None, "{case}");
-            assert_eq!(bare.unknown, None, "{case}");
-            let mut stripped = serde_json::to_value(&opted).unwrap();
-            for key in ["class", "kind", "unknown"] {
-                stripped.as_object_mut().unwrap().remove(key);
-            }
-            assert_eq!(stripped, serde_json::to_value(&bare).unwrap(), "{case}");
+            // The timeout is the fault path P1 (issue #3018). It records its
+            // kind in every mode, so its bare twin has the kind too.
+            let fault = case == "timeout";
+            assert_eq!(bare.kind, fault.then_some(kind), "{case}");
+            assert_eq!(bare.unknown, facts.filter(|_| fault), "{case}");
+            let strip = |outcome: &ToolOutcome| {
+                let mut stripped = serde_json::to_value(outcome).unwrap();
+                for key in ["class", "kind", "unknown"] {
+                    stripped.as_object_mut().unwrap().remove(key);
+                }
+                stripped
+            };
+            assert_eq!(strip(&opted), strip(&bare), "{case}");
         }
         // The re-check refuses only an opted-in call, so it has no bare twin.
         let mut enforced = kinded_request("send", true);
@@ -3803,6 +3938,9 @@ mod tests {
         ))
     }
 
+    /// A tool name of 64 characters that a timeout text repeats.
+    const LONG_NAME: &str = "a_tool_name_that_is_long_enough_to_fill_the_whole_name_limit_xyz";
+
     /// Lesson (a) of phase 1, end to end: an opted-in outcome with its kind
     /// fits a small cap with escape-heavy content, and keeps its kind. The
     /// kind never changes what the call does: the opted-in outcome has the
@@ -3819,15 +3957,22 @@ mod tests {
                     reconciles: true,
                     ..Kinded::app("idempotent", escaped_error)
                 },
+                // The text of a timeout names the tool (issue #3018).
+                Kinded {
+                    sleeps: true,
+                    ..Kinded::app(LONG_NAME, sent)
+                },
             ]
             .into_iter()
             .fold(AgentHarness::new(Arc::new(NoModel)), |harness, tool| {
                 harness.tool(Arc::new(tool))
             })
+            .tool_timeout(Duration::from_millis(50))
             .max_result_bytes(cap);
             for (name, kind) in [
                 ("error", OutcomeKind::Unknown),
                 ("idempotent", OutcomeKind::Unknown),
+                (LONG_NAME, OutcomeKind::Unknown),
                 ("output", OutcomeKind::Effect),
                 ("ask", OutcomeKind::AwaitingAuthorization),
                 ("missing", OutcomeKind::NoEffect),
@@ -3840,6 +3985,14 @@ mod tests {
                 assert_eq!(outcome.is_error, bare.is_error, "{cap} {name}");
                 assert_eq!(outcome.authorization, bare.authorization, "{cap} {name}");
                 assert_eq!(outcome.workspace, bare.workspace, "{cap} {name}");
+                if name == LONG_NAME {
+                    for timed_out in [&outcome, &bare] {
+                        let content: serde_json::Value =
+                            serde_json::from_str(&timed_out.content).unwrap();
+                        assert_eq!(content["error"], OUTCOME_UNKNOWN, "{cap}: {timed_out:?}");
+                        assert!(json_len(timed_out) <= cap, "{cap}: {timed_out:?}");
+                    }
+                }
                 // A request too large for the cap is a refused
                 // authorization, for the bare call too.
                 let kind = if name == "ask" && bare.authorization.is_none() {

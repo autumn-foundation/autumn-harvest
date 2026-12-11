@@ -2359,6 +2359,390 @@ mod tool_call_recheck {
     }
 }
 
+/// The in-activity timeout of a tool call: P1 of the phase 2 record (issue
+/// #3018).
+///
+/// A timed-out call ends as an outcome, not as an activity error, so the
+/// workflow never runs it again. The fault path sets the kind in every
+/// mode. A `Write` tool that is not confined is `Unknown{Timeout}`, and the
+/// model reads `outcome_unknown`. A confined sandbox is `NoEffect`, and its
+/// head does not move.
+mod tool_timeout {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use autumn_harvest_agent::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
+    use autumn_harvest_agent::reversibility::{OUTCOME_UNKNOWN, OutcomeKind};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, ErrorKind, Tool, ToolCallRequest, ToolContext, ToolEffect,
+        ToolOutcome,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    /// A model that a tool-call activity never calls.
+    #[derive(Debug)]
+    pub struct NoModel;
+
+    impl AgentModel for NoModel {
+        fn chat<'a>(
+            &'a self,
+            _request: &'a ChatRequest,
+        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+            let err = AgentError::new(ErrorKind::Config, "a tool call asks no model");
+            Box::pin(std::future::ready(Err(err)))
+        }
+    }
+
+    /// The name of the sleeping tool.
+    pub const SEND: &str = "send_x";
+
+    /// An app `Write` tool that is not idempotent and sleeps for a minute.
+    /// It keeps a clone of its cancellation, and stops when it fires.
+    #[derive(Debug, Default)]
+    pub struct Sleeper {
+        pub runs: AtomicUsize,
+        pub token: Mutex<Option<CancellationToken>>,
+        /// The time that each call had left, from its deadline.
+        pub left: Mutex<Vec<Option<Duration>>>,
+        /// The tool saw its cancellation before the harness dropped it.
+        pub stopped: AtomicBool,
+    }
+
+    impl Tool for Sleeper {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(async move {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                *self.token.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(ctx.cancel.clone());
+                self.left
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(ctx.time_left());
+                tokio::select! {
+                    () = ctx.cancel.cancelled() => {
+                        self.stopped.store(true, Ordering::SeqCst);
+                        Err(AgentError::new(ErrorKind::Tool, "the send stopped"))
+                    }
+                    () = tokio::time::sleep(Duration::from_mins(1)) => Ok(json!("sent")),
+                }
+            })
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+    }
+
+    /// A tool-call request for `name`, opted in under `Shadow` when `rev`
+    /// holds.
+    pub fn request(name: &str, rev: bool) -> ToolCallRequest {
+        let mut value = json!({
+            "run_id": "run-1",
+            "step": 0,
+            "call": {"id": "c1", "name": name, "arguments": {"runtime": "sh", "code": "sleep 600"}},
+        });
+        if rev {
+            value["rev"] = json!({
+                "bound": "irreversible",
+                "scope": "external",
+                "retriable": false,
+                "speculative": false,
+                "mode": "shadow",
+                "vocab": 1,
+            });
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// The content of `outcome` as JSON.
+    pub fn content(outcome: &ToolOutcome) -> Value {
+        serde_json::from_str(&outcome.content).unwrap()
+    }
+
+    /// The failing test of the ticket, first half. A sleeping `Write` tool
+    /// gives `Unknown{Timeout}` with and without an opt-in. A clone of
+    /// `ctx.cancel` fires inside the grace, so the tool stops before the
+    /// harness drops it. The tool runs once.
+    #[tokio::test]
+    async fn a_sleeping_write_tool_ends_unknown_and_its_cancel_fires() {
+        for rev in [true, false] {
+            let tool = Arc::new(Sleeper::default());
+            let harness = AgentHarness::new(Arc::new(NoModel))
+                .tool(Arc::clone(&tool) as Arc<dyn Tool>)
+                .tool_timeout(Duration::from_millis(50));
+            let outcome = harness
+                .tool_call(request(SEND, rev))
+                .await
+                .expect("a timeout is an outcome, not an activity error");
+            assert!(outcome.is_error, "{outcome:?}");
+            assert_eq!(outcome.kind, Some(OutcomeKind::Unknown), "rev {rev}");
+            assert_eq!(
+                serde_json::to_value(outcome.unknown).unwrap(),
+                json!({"cause": "timeout", "reconcilable": false, "attempt": 1}),
+                "rev {rev}"
+            );
+            let text = content(&outcome);
+            assert_eq!(text["error"], OUTCOME_UNKNOWN, "{outcome:?}");
+            assert_eq!(
+                text["detail"],
+                "send_x may have taken effect. Do not call it again for this. \
+                 Harvest checks the result."
+            );
+            let token = tool.token.lock().unwrap().clone().expect("the tool ran");
+            assert!(token.is_cancelled(), "rev {rev}: the cancel fires");
+            assert!(
+                tool.stopped.load(Ordering::SeqCst),
+                "rev {rev}: the cancel fires inside the grace"
+            );
+            assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "rev {rev}");
+            assert_eq!(
+                outcome.class.is_some(),
+                rev,
+                "only an opt-in records a class"
+            );
+        }
+    }
+
+    /// The failing test of the ticket, second half. A confined sandbox that
+    /// times out gives `NoEffect` with and without an opt-in, and its head
+    /// does not move.
+    #[cfg(feature = "sandbox")]
+    #[tokio::test]
+    async fn a_confined_sandbox_timeout_has_no_effect_and_keeps_the_head() {
+        use autumn_harvest::sandbox::runtime::BoxFuture as SandboxFuture;
+        use autumn_harvest::sandbox::{
+            IsolationLevel, NetworkPolicy, SandboxBackend, SandboxError, SandboxJob,
+            SandboxOutcome, SandboxPolicy, SandboxRuntime,
+        };
+        use autumn_harvest_agent::sandbox::SandboxTool;
+        use autumn_harvest_agent::{InMemoryWorkspaceBlobs, WorkspaceMount, WorkspaceStore};
+
+        /// A microVM with no network that runs until its token fires.
+        #[derive(Debug, Default)]
+        struct Waits {
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl SandboxBackend for Waits {
+            fn isolation(&self) -> IsolationLevel {
+                IsolationLevel::MicroVm
+            }
+
+            fn supports_network(&self) -> bool {
+                false
+            }
+
+            fn execute(
+                &self,
+                _job: SandboxJob,
+                cancel: CancellationToken,
+            ) -> SandboxFuture<'_, Result<SandboxOutcome, SandboxError>> {
+                let cancelled = Arc::clone(&self.cancelled);
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    cancelled.store(true, Ordering::SeqCst);
+                    Err(SandboxError::Cancelled)
+                })
+            }
+        }
+
+        for rev in [true, false] {
+            let backend = Arc::new(Waits::default());
+            let cancelled = Arc::clone(&backend.cancelled);
+            let policy = SandboxPolicy {
+                network: NetworkPolicy::Deny,
+                ..SandboxPolicy::default()
+            };
+            let runtime = SandboxRuntime::new(backend, policy).unwrap();
+            let tool = SandboxTool::new(Arc::new(runtime));
+            let store = WorkspaceStore::new(
+                Arc::new(InMemoryWorkspaceBlobs::default()),
+                autumn_harvest::payload_codec::PayloadCodecs::default(),
+            );
+            let harness = AgentHarness::new(Arc::new(NoModel))
+                .tool(Arc::new(tool))
+                .tool_timeout(Duration::from_millis(50))
+                .workspace(store);
+            let mut call = request("run_code", rev);
+            call.workspace = Some(WorkspaceMount {
+                scope: WorkspaceMount::agent_scope("p1"),
+                head: None,
+                generation: 1,
+            });
+            let outcome = harness.tool_call(call).await.unwrap();
+            assert!(outcome.is_error, "{outcome:?}");
+            assert_eq!(outcome.kind, Some(OutcomeKind::NoEffect), "rev {rev}");
+            assert_eq!(outcome.unknown, None, "rev {rev}");
+            assert_eq!(outcome.workspace, None, "rev {rev}: the head does not move");
+            assert_ne!(content(&outcome)["error"], OUTCOME_UNKNOWN, "{outcome:?}");
+            assert!(
+                cancelled.load(Ordering::SeqCst),
+                "rev {rev}: the cancel fires"
+            );
+        }
+    }
+}
+
+/// P1 end to end on the SQLite backend (issue #3018). A timed-out `Write`
+/// tool runs once. The run goes on, and the model reads `outcome_unknown`.
+/// The history replays strictly.
+#[cfg(feature = "sqlite")]
+mod tool_timeout_run {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::harness::SAVE_RESERVE;
+    use autumn_harvest_agent::model::{BoxFuture, ChatRequest};
+    use autumn_harvest_agent::reversibility::OUTCOME_UNKNOWN;
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, ContentPart, Rule, Tool, ToolContext, ToolEffect,
+        ToolRules, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use super::tool_timeout::{SEND, Sleeper};
+    use crate::common::{TryFnModel, answer, calls, report, runtime, tool_results};
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A harness whose model calls `tool` once, then answers.
+    fn harness_with(tool: Arc<dyn Tool>) -> AgentHarness {
+        let model = TryFnModel::new(|request| match results(request) {
+            0 => calls(&[("c1", SEND, json!({}))], 1),
+            _ => answer("the send is in doubt", 1),
+        });
+        AgentHarness::new(model).tool(tool).policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+        ))
+    }
+
+    fn harness(tool: Arc<Sleeper>) -> AgentHarness {
+        harness_with(tool).tool_timeout(Duration::from_millis(50))
+    }
+
+    /// A tool that records the time its call has left, and returns at once.
+    #[derive(Debug, Default)]
+    struct Probe {
+        left: std::sync::Mutex<Vec<Option<Duration>>>,
+    }
+
+    impl Tool for Probe {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            self.left.lock().unwrap().push(ctx.time_left());
+            Box::pin(std::future::ready(Ok(json!("sent"))))
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+    }
+
+    /// On SQLite the call takes `start_to_close` as its deadline, so the
+    /// tool sees the 10-minute bound less the save reserve, below its own
+    /// 20-minute budget.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sqlite_call_ends_before_the_save_reserve_of_start_to_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent.db");
+        let tool = Arc::new(Probe::default());
+        let harness =
+            harness_with(Arc::clone(&tool) as Arc<dyn Tool>).tool_timeout(Duration::from_mins(20));
+        let mut rt = runtime(&db, harness);
+        let exec = sqlite::start(&mut rt, &AgentTask::new("send it")).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let left = tool.left.lock().unwrap().clone();
+        assert_eq!(left.len(), 1, "the tool ran once");
+        let left = left[0].expect("a deadline on SQLite");
+        let cut = Duration::from_mins(10).saturating_sub(SAVE_RESERVE);
+        assert!(left <= cut, "{left:?}");
+        assert!(
+            left > cut.saturating_sub(Duration::from_secs(30)),
+            "{left:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timed_out_write_runs_once_and_the_model_reads_outcome_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent.db");
+        let tool = Arc::new(Sleeper::default());
+        let mut rt = runtime(&db, harness(Arc::clone(&tool)));
+        let exec = sqlite::start(&mut rt, &AgentTask::new("send it")).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let report = report(state);
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "the tool runs once");
+        let results = tool_results(&report);
+        assert_eq!(results.len(), 1, "{results:?}");
+        let content: Value = serde_json::from_str(&results[0]).unwrap();
+        assert_eq!(content["error"], OUTCOME_UNKNOWN, "{content}");
+        // SQLite hands the call a deadline: `start_to_close` less the save
+        // reserve, no later than the tool budget.
+        let left = tool.left.lock().unwrap().clone();
+        assert_eq!(left.len(), 1, "the tool ran once");
+        let left = left[0].expect("a deadline on SQLite");
+        assert!(left <= Duration::from_millis(50), "{left:?}");
+
+        let events = rt.load_history(exec).unwrap();
+        let replayed = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(Arc::new(Sleeper::default())))
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(replayed.status, ReplayStatus::ReplaySucceeded),
+            "{replayed}"
+        );
+    }
+}
+
 /// The `attended` modifier and the operator waivers of the policy table
 /// (issue #3001).
 ///

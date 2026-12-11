@@ -63,7 +63,9 @@ tempfile = "3"
 rusqlite = { workspace = true }
 # Measures gzip against delta encoding (issue #2009). Already in the lockfile.
 flate2 = "1"
-tokio = { workspace = true }
+# `test-util` for `#[tokio::test(start_paused = true)]`: the tool-call
+# deadline tests (issue #3018) assert minutes of budget without a wait.
+tokio = { workspace = true, features = ["test-util"] }
 # The Postgres overlay store suite (issue #2371) builds its own pool and
 # checks the guard with raw SQL.
 deadpool = { workspace = true }

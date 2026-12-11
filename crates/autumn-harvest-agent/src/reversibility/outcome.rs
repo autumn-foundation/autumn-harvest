@@ -1,4 +1,5 @@
-//! The outcome kind of one opted-in tool call (issue #3017).
+//! The outcome kind of one opted-in tool call (issue #3017), and of a
+//! call on a fault path (issue #3018).
 //!
 //! The tool-call activity names the arm that ended a call as a
 //! [`CallPath`]. [`classified`] reads the flags of the three trusted bases
@@ -9,6 +10,13 @@ use super::class::{Basis, CallClass};
 use super::kernel::{CallPath, classify_outcome};
 use super::wire::{OutcomeKind, UnknownCause, UnknownOutcome};
 use crate::tool::{Tool, ToolEffect};
+
+/// The `error` value of the text that the model reads for a call with an
+/// unknown outcome (issue #3018).
+///
+/// The text tells the model not to call the tool again for the same
+/// purpose, because the first call may have landed.
+pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 
 /// Whether `class` is a trusted read: scope `ReadOnly` and basis
 /// `HarnessVerified`.
@@ -31,8 +39,11 @@ pub const fn refusal_trusted(_tool: &dyn Tool) -> bool {
     true
 }
 
-/// The kind of an opted-in call that ended on `path`, and the facts of an
-/// unknown outcome.
+/// The kind of a call that ended on `path`, and the facts of an unknown
+/// outcome.
+///
+/// The activity asks it for an opted-in call, and for each call that ends
+/// on the fault path P1 (issue #3018).
 ///
 /// - `class` is the live class of the call. A call whose tool did not
 ///   resolve has none, so neither trusted basis applies.

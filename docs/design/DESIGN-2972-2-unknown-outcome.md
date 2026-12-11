@@ -351,6 +351,34 @@ The state carries `ask_once`:
 - The model reads:
   `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this. Harvest checks the result."}`.
 
+**As built (#3018).**
+
+- `harness::SAVE_RESERVE` is 60 s. The open and the execute each run under
+  `min(tool_timeout, deadline - now - SAVE_RESERVE)`. A deadline shorter
+  than four reserves keeps a quarter of the time left as the reserve, so a
+  short attempt still gives the tool most of it.
+- The save runs under `min(tool_timeout, deadline - now - 5 s)`. The 5 s
+  report reserve lets the activity record its result. A slow save keeps its
+  retryable `Err`, and P2 owns that arm.
+- The call gets a child of the activity token. The grace is
+  `min(10 s, budget / 4)`, so it ends inside the reserve. A result inside
+  the grace is dropped. The timeout decides the outcome.
+- `ToolContext.deadline` is the end of the execute budget, so a tool such
+  as the sandbox refuses work that cannot finish before the cut.
+- The kind is set in every mode, because the timeout is a fault path (M9).
+  A call with no opt-in reads the class of its tool at the base vocab for
+  the trusted bases, and records no class. A confined or trusted read keeps
+  the old text "the tool did not finish within <budget>".
+- The text that does not fit the result cap keeps only
+  `{"error":"outcome_unknown"}`.
+- The SQLite backend runs the body with no activity context. The body takes
+  the `start_to_close` of `agent_tool_call` as its deadline, because SQLite
+  checks that bound only after the body ends.
+- The two section 9 rows on P1 are in `tests/agent_reversibility.rs`, in
+  the modules `tool_timeout` and `tool_timeout_run`. The paused-clock cases
+  of the deadline row are in `src/reversibility/timeout_tests.rs`, because
+  they read the grace and the report reserve, which are crate-private.
+
 **P2, save failure after a successful execute.**
 
 - A confined tool keeps today's behaviour. The activity returns `Err`, and
