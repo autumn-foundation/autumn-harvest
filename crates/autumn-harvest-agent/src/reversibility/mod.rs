@@ -39,8 +39,8 @@
 //! - Phase 1 reads the mode once at run start and once at each durable op
 //!   start, behind the `agent_reversibility` patch (issue #2997).
 //!   [`effective`] takes the lower rank of the opt-in and the harness
-//!   ceiling. The harness refuses a ceiling above `Shadow` with
-//!   [`CeilingRefused`].
+//!   ceiling. The harness refuses an `Unknown` ceiling with
+//!   [`CeilingRefused`]. It allows `Enforce` from issue #3031 on.
 //! - Phase 1 carries [`RevCounters`] in the run tree, the report and the
 //!   state of a durable agent (issue #2998). Each recorded call class
 //!   counts at its declared cell and basis. A run that is `Off` counts

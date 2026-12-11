@@ -661,7 +661,8 @@ fn flaky_send_harness(sends: Arc<std::sync::atomic::AtomicUsize>) -> AgentHarnes
         .policy(Arc::new(
             ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
         ))
-        .enforce_ceiling_for_tests()
+        .reversibility_ceiling(autumn_harvest_agent::RevMode::Enforce)
+        .expect("phase 2 allows an Enforce ceiling")
 }
 
 /// The result of `exec` once the run has ended.

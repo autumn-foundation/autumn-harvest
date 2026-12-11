@@ -281,27 +281,17 @@ impl AgentHarness {
     /// `Off`. Raise it only after the workers of the previous release
     /// drain, because an opted-in run then records a new patch marker.
     ///
+    /// The ceiling allows `Off`, `Shadow` and `Enforce` (issue #3031).
+    /// Under `Enforce` a class with a basis other than `HarnessVerified`
+    /// still reads `Irreversible`, because the clamp stays until phase 3.
+    /// Turn `Enforce` on only from shadow data.
+    ///
     /// # Errors
     ///
-    /// Refuses `Enforce` until phase 2 of issue #2972 lands (issue #3031),
-    /// because outcome kinds first exist there. Refuses `Unknown` always.
+    /// Refuses `Unknown` always, because it is a mode of a newer release.
     pub fn reversibility_ceiling(mut self, mode: RevMode) -> Result<Self, CeilingRefused> {
         self.reversibility_ceiling = check_ceiling(mode)?;
         Ok(self)
-    }
-
-    /// Raise the reversibility ceiling to `Enforce` for a test (issue
-    /// #3021).
-    ///
-    /// [`reversibility_ceiling`](Self::reversibility_ceiling) refuses
-    /// `Enforce` until the phase 2 gate closes. The phase 2 tests need the
-    /// mode before that, so this hook skips the refusal. It is not an API.
-    /// Issue #3031 lifts the refusal and removes this hook.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn enforce_ceiling_for_tests(mut self) -> Self {
-        self.reversibility_ceiling = RevMode::Enforce;
-        self
     }
 
     /// Run a tool call again after a re-dispatch, even when its earlier
@@ -3417,41 +3407,25 @@ mod tests {
         assert_eq!(fit_result(text.clone(), 0), text);
     }
 
-    /// Phase 1 allows a ceiling of `Off` or `Shadow` only (issue #2997).
+    /// The harness allows a ceiling of `Off`, `Shadow` or `Enforce` (issues
+    /// #2997 and #3031). It refuses `Unknown`.
     #[test]
-    fn the_harness_refuses_an_enforce_ceiling() {
+    fn the_harness_allows_each_ceiling_but_unknown() {
         let harness = || AgentHarness::new(Arc::new(NoModel));
         assert_eq!(harness().rev_ceiling(), RevMode::Off, "the default");
-        for allowed in [RevMode::Off, RevMode::Shadow] {
+        for allowed in [RevMode::Off, RevMode::Shadow, RevMode::Enforce] {
             let set = harness().reversibility_ceiling(allowed).unwrap();
             assert_eq!(set.rev_ceiling(), allowed);
         }
-        let refused = harness()
+        let lowered = harness()
             .reversibility_ceiling(RevMode::Enforce)
-            .unwrap_err();
-        assert_eq!(refused, CeilingRefused::EnforceNotYet);
-        assert!(refused.to_string().contains("phase 2"), "{refused}");
+            .and_then(|harness| harness.reversibility_ceiling(RevMode::Shadow))
+            .unwrap();
+        assert_eq!(lowered.rev_ceiling(), RevMode::Shadow);
         let refused = harness()
             .reversibility_ceiling(RevMode::Unknown)
             .unwrap_err();
         assert_eq!(refused, CeilingRefused::Unknown);
-    }
-
-    /// The test hook of issue #3021 raises the ceiling to `Enforce`. The
-    /// public builder still refuses `Enforce` until issue #3031.
-    #[test]
-    fn the_test_hook_raises_the_ceiling_to_enforce() {
-        let harness = || AgentHarness::new(Arc::new(NoModel));
-        assert_eq!(
-            harness().enforce_ceiling_for_tests().rev_ceiling(),
-            RevMode::Enforce
-        );
-        let lowered = harness()
-            .enforce_ceiling_for_tests()
-            .reversibility_ceiling(RevMode::Shadow)
-            .unwrap();
-        assert_eq!(lowered.rev_ceiling(), RevMode::Shadow);
-        assert!(harness().reversibility_ceiling(RevMode::Enforce).is_err());
     }
 
     /// The tool-call activity copies the approval name of the request into

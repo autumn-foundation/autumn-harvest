@@ -1508,10 +1508,12 @@ mod mode_read {
     /// record the phase 1 marker only. No tool call carries an approval.
     const PRE_UNKNOWN_HISTORY: &str = include_str!("fixtures/pre_3021_history.json");
 
-    /// The harness with an `Enforce` ceiling, through the test hook of
-    /// issue #3021. Issue #3031 removes the hook.
+    /// The harness with an `Enforce` ceiling, which the builder allows from
+    /// issue #3031 on.
     fn enforce_harness() -> AgentHarness {
-        harness().enforce_ceiling_for_tests()
+        harness()
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
     }
 
     /// The child runs that `events` start.
@@ -1696,7 +1698,9 @@ mod mode_read {
                 RevMode::Shadow,
             ),
             (
-                harness_with(approval_tool(&seen)).enforce_ceiling_for_tests(),
+                harness_with(approval_tool(&seen))
+                    .reversibility_ceiling(RevMode::Enforce)
+                    .expect("phase 2 allows an Enforce ceiling"),
                 RevMode::Enforce,
             ),
         ];
@@ -2180,8 +2184,13 @@ mod table_layer {
             assert_eq!(class.declared, Some(Reversibility::Clean), "{name}");
             assert_eq!(class.basis, Basis::Declared, "{name}");
         }
-        // A request mode that this binary does not know acts as `Shadow`.
-        assert_eq!(turn_decisions(Some("future_mode")).await, app_decisions());
+        // A request mode that this binary does not know acts as `Enforce`,
+        // the strictest mode that it implements (issue #3031).
+        assert_eq!(
+            turn_decisions(Some("future_mode")).await,
+            turn_decisions(Some("enforce")).await
+        );
+        assert_ne!(turn_decisions(Some("future_mode")).await, app_decisions());
     }
 
     async fn turn_decisions(mode: Option<&str>) -> Vec<ToolDecision> {
@@ -2463,7 +2472,8 @@ mod table_layer {
                         harness.tool(app_tool(name, scope, Reversibility::Clean))
                     },
                 )
-                .enforce_ceiling_for_tests()
+                .reversibility_ceiling(RevMode::Enforce)
+                .expect("phase 2 allows an Enforce ceiling")
         }
 
         /// The parked calls of a run whose policy is `rules`, after the
@@ -2704,13 +2714,18 @@ mod tool_call_recheck {
         assert_eq!(outcome.unknown, None);
     }
 
-    /// A request mode that this binary does not know acts as `Shadow`.
+    /// A request mode that this binary does not know acts as `Enforce`,
+    /// the strictest mode that it implements (issue #3031). So a live
+    /// class above the bound is refused before it runs.
     #[tokio::test]
-    async fn an_unknown_request_mode_acts_as_shadow() {
+    async fn an_unknown_request_mode_acts_as_enforce() {
         let (outcome, runs) = call(Some(rev("future_mode", "read_only", "clean"))).await;
-        assert_eq!(runs, 1);
-        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(runs, 0, "the tool never runs");
+        assert!(outcome.is_error, "{outcome:?}");
         assert_eq!(outcome.class, Some(live_class()));
+        let (outcome, runs) = call(Some(rev("future_mode", "external", "irreversible"))).await;
+        assert_eq!(runs, 1, "a call at its bound runs");
+        assert!(!outcome.is_error, "{outcome:?}");
     }
 
     /// Under `Enforce` the activity refuses a live class above the bound
@@ -3708,8 +3723,7 @@ mod units {
         harness_at(script, RevMode::Shadow)
     }
 
-    /// The harness of [`harness`] with a ceiling of `mode`. An `Enforce`
-    /// ceiling takes the test hook of issue #3021.
+    /// The harness of [`harness`] with a ceiling of `mode`.
     fn harness_at(script: &'static [(&'static str, &'static str)], mode: RevMode) -> AgentHarness {
         let harness = TOOLS
             .into_iter()
@@ -3723,11 +3737,7 @@ mod units {
                 },
             )
             .peer(Peer::new("helper", "Writes."));
-        if mode == RevMode::Enforce {
-            harness.enforce_ceiling_for_tests()
-        } else {
-            harness.reversibility_ceiling(mode).unwrap()
-        }
+        harness.reversibility_ceiling(mode).unwrap()
     }
 
     /// The `Shadow` task of a run with the inline peer `helper` and a
@@ -4090,12 +4100,14 @@ mod op_units {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
     use autumn_harvest_agent::approval::approval_call_id;
     use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
     use autumn_harvest_agent::{
         AgentError, AgentHarness, AgentHeartbeat, AgentId, AgentOp, AgentProfile, AgentState,
         Approval, Control, ErrorKind, FnTool, Followups, RevMode, Tool, ToolEffect, Urgency,
-        sqlite,
+        agent_info, sqlite,
     };
     use autumn_harvest_sqlite::{RunState, SqliteRuntime};
     use jiff::{SignedDuration, Timestamp};
@@ -4136,18 +4148,13 @@ mod op_units {
     }
 
     /// The harness of [`harness`], where the profile opts in to `mode` and
-    /// the ceiling is `mode`. An `Enforce` ceiling takes the test hook of
-    /// issue #3021.
+    /// the ceiling is `mode`.
     fn harness_at(replies: Vec<Reply>, mut profile: AgentProfile, mode: RevMode) -> AgentHarness {
         profile.reversibility = Some(mode);
         let harness = AgentHarness::new(ScriptedModel::new(replies))
             .tool(email())
             .agent(profile);
-        if mode == RevMode::Enforce {
-            harness.enforce_ceiling_for_tests()
-        } else {
-            harness.reversibility_ceiling(mode).unwrap()
-        }
+        harness.reversibility_ceiling(mode).unwrap()
     }
 
     fn send_email(id: &str) -> Reply {
@@ -4197,7 +4204,8 @@ mod op_units {
 
     /// Run two heartbeat ticks under `mode`, as [`two_ticks`] does. Approve
     /// each parked call. Returns the state after the second tick and the
-    /// notice reason of each parked call, in order.
+    /// notice reason of each parked call, in order. Each run of the agent
+    /// then replays strictly (issue #3031).
     async fn two_ticks_at(waivers: Vec<Waiver>, mode: RevMode) -> (AgentState, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let replies = vec![
@@ -4211,32 +4219,52 @@ mod op_units {
         profile.waivers = waivers;
         let mut rt = runtime(
             &dir.path().join("agent.db"),
-            harness_at(replies, profile, mode),
+            harness_at(replies, profile.clone(), mode),
         );
         let agent = AgentId::new("watch", "w-1").unwrap();
         let start = Timestamp::now();
         let mut notices = Vec::new();
+        let mut runs = Vec::new();
         sqlite::send(&mut rt, &agent, &AgentOp::Control(Control::Resume), None).unwrap();
         for secs in [0, 90, 300] {
             let at = start + SignedDuration::from_secs(secs);
-            drive_approving(&mut rt, &agent, at, &mut notices).await;
+            drive_approving(&mut rt, &agent, at, &mut notices, &mut runs).await;
         }
         let state = state(&rt, &agent).await;
         assert_eq!(state.ticks, 2);
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        for exec in runs {
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_info()])
+                .with_workflow_id(agent.as_str())
+                .with_state(harness_at(Vec::new(), profile.clone(), mode))
+                .with_execution_id(exec)
+                .replay_from_events(rt.load_history(exec).unwrap())
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
         (state, notices)
     }
 
     /// Drive the agent at the drive clock `at`, as [`drive_at`] does, and
     /// approve each parked call. Pushes the notice reason of each parked
-    /// call to `notices`.
+    /// call to `notices`, and each run that it drives to `runs`.
     async fn drive_approving(
         rt: &mut SqliteRuntime,
         agent: &AgentId,
         at: Timestamp,
         notices: &mut Vec<String>,
+        runs: &mut Vec<ExecutionId>,
     ) {
         let mut exec = sqlite::current_run(rt, agent).unwrap().unwrap();
         loop {
+            if !runs.contains(&exec) {
+                runs.push(exec);
+            }
             match rt.run_until_blocked_as_of(exec, at).await.unwrap() {
                 RunState::ContinuedAsNew(next) => exec = next,
                 RunState::WaitingSignal(signal) if approval_call_id(&signal).is_some() => {
@@ -5157,10 +5185,7 @@ mod reconcile {
             .policy(Arc::new(
                 ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
             ));
-        match mode {
-            RevMode::Enforce => harness.enforce_ceiling_for_tests(),
-            _ => harness.reversibility_ceiling(mode).unwrap(),
-        }
+        harness.reversibility_ceiling(mode).unwrap()
     }
 
     /// Drive `exec` to its end with a clock that moves a minute per
@@ -5310,7 +5335,7 @@ mod reconcile {
 /// The pending gate of a tool with an unresolved outcome (issue #3024).
 ///
 /// Section 5.5 of the phase 2 record holds the rules. Each test runs under
-/// the `Enforce` hook, so the table and the pivot rule ask for each call
+/// an `Enforce` ceiling, so the table and the pivot rule ask for each call
 /// of the app tool too. The tests therefore read the reason of each
 /// approval notice. Only the pending gate names a `tool_reconcile` signal
 /// there, or says that a call asks once.
@@ -5471,7 +5496,8 @@ mod pending_gate {
             .policy(Arc::new(
                 ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
             ))
-            .enforce_ceiling_for_tests()
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
     }
 
     /// The reconcile signal of the call `c{n}`, which runs alone in tool
@@ -6022,7 +6048,8 @@ mod pending_state {
             .agent(clerk)
             .agent(opted)
             .agent(AgentProfile::new("plain").max_ops_per_run(1))
-            .enforce_ceiling_for_tests()
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
     }
 
     /// One approval wait: the call id and the notice reason.
@@ -6401,7 +6428,8 @@ mod interrupted_calls {
                 ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
             ))
             .agent(clerk)
-            .enforce_ceiling_for_tests()
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
     }
 
     /// One approval wait: the call id and the notice reason.
@@ -6684,10 +6712,7 @@ mod shadow_pending {
             .waiver(waiver())
             .unwrap()
             .tool_timeout(Duration::from_millis(50));
-        match mode {
-            RevMode::Enforce => harness.enforce_ceiling_for_tests(),
-            mode => harness.reversibility_ceiling(mode).unwrap(),
-        }
+        harness.reversibility_ceiling(mode).unwrap()
     }
 
     /// The task of a run that opts in to `mode`, with the waiver.
@@ -6857,11 +6882,7 @@ mod unclassified {
             .policy(Arc::new(
                 ToolRules::new().effect(ToolEffect::Internal, Rule::Allow),
             ));
-        if mode == RevMode::Enforce {
-            harness.enforce_ceiling_for_tests()
-        } else {
-            harness.reversibility_ceiling(mode).unwrap()
-        }
+        harness.reversibility_ceiling(mode).unwrap()
     }
 
     /// Register a model-turn activity that acts as an old worker. It drops
@@ -6932,5 +6953,170 @@ mod unclassified {
             "{text}"
         );
         assert_eq!(counted["unclassified_turns"], json!(1), "{counted}");
+    }
+}
+
+/// The `Enforce` ceiling of issue #3031. The builder accepts it once the
+/// phase 2 gate is green. A class with a `Declared` basis still reads
+/// `Irreversible`, because the clamp stays until phase 3.
+#[cfg(feature = "sqlite")]
+mod enforce_ceiling {
+    use std::sync::Arc;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{Basis, CeilingRefused, Reversibility};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentTask, Approval, ContentPart, RevMode, ToolEffect, ToolRules,
+        agent_loop_info, agent_model_turn_info, agent_tool_call_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use super::app_tool;
+    use crate::common::{TryFnModel, answer, calls, runtime};
+    use crate::pending_gate::drive;
+
+    /// The model: one call of `save`, then an answer.
+    fn model() -> Arc<TryFnModel> {
+        TryFnModel::new(|request| {
+            let answered = request
+                .messages
+                .iter()
+                .flat_map(|message| message.content.iter())
+                .any(|part| matches!(part, ContentPart::ToolResult { .. }));
+            if answered {
+                answer("saved", 1)
+            } else {
+                calls(&[("s1", "save", json!({}))], 1)
+            }
+        })
+    }
+
+    /// A harness whose app tool `save` declares `Clean`. The app policy
+    /// allows each call, so only the table asks.
+    fn harness() -> AgentHarness {
+        AgentHarness::new(model())
+            .policy(Arc::new(ToolRules::new()))
+            .tool(app_tool("save", ToolEffect::Write, Reversibility::Clean))
+    }
+
+    /// The value of each recorded side effect named `name`.
+    fn side_effects(events: &[WorkflowEvent], name: &str) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::SideEffectRecorded {
+                    name: Some(recorded),
+                    value,
+                    ..
+                } if recorded == name => Some(value.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The results of each completed activity named `activity`.
+    fn results(events: &[WorkflowEvent], activity: &str) -> Vec<Value> {
+        let scheduled: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled {
+                    activity_id, name, ..
+                } if name == activity => Some(*activity_id),
+                _ => None,
+            })
+            .collect();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityCompleted {
+                    activity_id,
+                    output,
+                    ..
+                } if scheduled.contains(activity_id) => Some(output.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The failing test of issue #3031. The builder accepts an `Enforce`
+    /// ceiling and still refuses `Unknown`. An opted-in run records
+    /// `Enforce` and passes the phase 2 patch. The table asks before the
+    /// app write, because its `Declared` class reads `Irreversible`. The
+    /// call runs once after its approval, and the run replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enforce_ceiling_is_accepted() {
+        let enforce = || {
+            harness()
+                .reversibility_ceiling(RevMode::Enforce)
+                .expect("phase 2 allows an Enforce ceiling")
+        };
+        assert_eq!(
+            harness()
+                .reversibility_ceiling(RevMode::Unknown)
+                .unwrap_err(),
+            CeilingRefused::Unknown
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), enforce());
+        let mut task = AgentTask::new("save it");
+        task.reversibility = Some(RevMode::Enforce);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let (end, waits) = drive(&mut rt, exec, |_, _, _| Approval::Approve).await;
+        assert!(matches!(end, RunState::Completed(_)), "{end:?}");
+        assert_eq!(
+            waits,
+            [(
+                "s1".to_owned(),
+                "the reversibility table asks before a write call of class irreversible".to_owned()
+            )]
+        );
+
+        let events = rt.load_history(exec).unwrap();
+        assert_eq!(
+            side_effects(&events, "agent.reversibility.mode"),
+            [json!("enforce")]
+        );
+        let markers: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::MarkerRecorded { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .filter(|name| name.starts_with("patch:agent_reversibility"))
+            .collect();
+        assert_eq!(
+            markers,
+            [
+                "patch:agent_reversibility",
+                "patch:agent_reversibility_unknown"
+            ]
+        );
+
+        let turns = results(&events, agent_model_turn_info().name);
+        let class = &turns[0]["classes"][0];
+        assert_eq!(
+            class["class"],
+            json!(Reversibility::Irreversible),
+            "{class}"
+        );
+        assert_eq!(class["declared"], json!(Reversibility::Clean), "{class}");
+        assert_eq!(class["basis"], json!(Basis::Declared), "{class}");
+        let outcomes = results(&events, agent_tool_call_info().name);
+        assert_eq!(outcomes.len(), 1, "the approved call runs once");
+        assert_eq!(outcomes[0]["kind"], json!("effect"), "{}", outcomes[0]);
+
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(enforce())
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
     }
 }

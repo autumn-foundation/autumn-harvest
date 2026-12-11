@@ -102,9 +102,6 @@ impl RevRun {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CeilingRefused {
-    /// `Enforce` needs the outcome kinds of phase 2 of issue #2972. The
-    /// harness allows it once issue #3031 lands.
-    EnforceNotYet,
     /// `Unknown` is a mode of a newer release. A ceiling is never `Unknown`,
     /// so a live recording never holds it.
     Unknown,
@@ -113,9 +110,6 @@ pub enum CeilingRefused {
 impl std::fmt::Display for CeilingRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EnforceNotYet => f.write_str(
-                "the reversibility ceiling cannot be enforce before phase 2 of issue #2972",
-            ),
             Self::Unknown => f.write_str("the reversibility ceiling cannot be unknown"),
         }
     }
@@ -125,13 +119,17 @@ impl std::error::Error for CeilingRefused {}
 
 /// Check a ceiling that an app asks the harness for.
 ///
+/// Phase 1 refused `Enforce`, because outcome kinds first exist in phase 2.
+/// Issue #3031 closed the phase 2 gate, so the harness now allows it. A
+/// class with a basis other than `HarnessVerified` stays clamped to
+/// `Irreversible` until phase 3.
+///
 /// # Errors
 ///
-/// Refuses `Enforce` until phase 2, and refuses `Unknown` always.
+/// Refuses `Unknown` always. It is a mode of a newer release.
 pub const fn check_ceiling(mode: RevMode) -> Result<RevMode, CeilingRefused> {
     match mode {
-        RevMode::Off | RevMode::Shadow => Ok(mode),
-        RevMode::Enforce => Err(CeilingRefused::EnforceNotYet),
+        RevMode::Off | RevMode::Shadow | RevMode::Enforce => Ok(mode),
         RevMode::Unknown => Err(CeilingRefused::Unknown),
     }
 }
@@ -295,13 +293,10 @@ mod tests {
     }
 
     #[test]
-    fn the_harness_allows_off_and_shadow_only() {
+    fn the_harness_allows_each_mode_but_unknown() {
         assert_eq!(check_ceiling(RevMode::Off), Ok(RevMode::Off));
         assert_eq!(check_ceiling(RevMode::Shadow), Ok(RevMode::Shadow));
-        assert_eq!(
-            check_ceiling(RevMode::Enforce),
-            Err(CeilingRefused::EnforceNotYet)
-        );
+        assert_eq!(check_ceiling(RevMode::Enforce), Ok(RevMode::Enforce));
         assert_eq!(
             check_ceiling(RevMode::Unknown),
             Err(CeilingRefused::Unknown)

@@ -446,7 +446,8 @@ async fn a_pending_run_is_listed_by_its_attribute() {
         .policy(Arc::new(
             ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
         ))
-        .enforce_ceiling_for_tests();
+        .reversibility_ceiling(RevMode::Enforce)
+        .expect("phase 2 allows an Enforce ceiling");
     let _worker = run_worker(&url, &[&queue, ACTIVITY_QUEUE], harness);
     let mut task = AgentTask::new("Send it three times.");
     task.reversibility = Some(RevMode::Enforce);

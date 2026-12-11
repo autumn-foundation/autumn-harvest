@@ -4404,9 +4404,10 @@ model and the plan of each phase.
 Phase 0 ships the types, the built-in declarations, a startup lint and a
 pure gate kernel. It changes no runtime behaviour. Phase 1 adds the
 `Shadow` mode, which only counts what a gate would do. A run that does not
-opt in still records the same bytes as before. The `Enforce` mode comes in
-phase 2. [Shadow mode](#shadow-mode-phase-1) below tells an operator how to
-opt in safely.
+opt in still records the same bytes as before. Phase 2 adds outcome kinds
+and allows the `Enforce` mode (issue #3031).
+[Shadow mode](#shadow-mode-phase-1) below tells an operator how to opt in
+safely. [Enforce mode](#enforce-mode-phase-2) says when to turn it on.
 
 **Declare a tool.** `Tool` has new provided methods. A tool that
 overrides none of them keeps its behaviour and reads as `Irreversible`.
@@ -4511,11 +4512,11 @@ agent kind before any behaviour changes. The
 [gate of the phase 1 record](design/DESIGN-2972-1-shadow.md#10-gate-and-what-it-ships)
 lists what phase 1 ships.
 
-**`Shadow` only.** `AgentHarness::reversibility_ceiling` refuses
-`Enforce` with `CeilingRefused::EnforceNotYet` until phase 2 ships,
-because outcome kinds first exist there. It always refuses `Unknown`. The
-code paths of `Enforce` exist in phase 1, and unit tests cover them. No
-run can reach them.
+**The ceilings.** `AgentHarness::reversibility_ceiling` accepts `Off`,
+`Shadow` and `Enforce`. Phase 1 refused `Enforce`, because outcome kinds
+first exist in phase 2. Issue #3031 lifted that refusal when the phase 2
+gate closed. The builder always refuses `Unknown` with
+`CeilingRefused::Unknown`.
 
 **The opt-in and the ceiling.** Two settings decide the mode of a run:
 
@@ -4708,6 +4709,42 @@ other call runs and counts in `speculative_refusals`. A sweep or a draw
 batch that may do more than read counts as one opaque step. Under
 `Enforce` the activity denies the call with the reason
 `reversibility::SPECULATIVE`, and a draw keeps only `ReadOnly` effects.
+
+### Enforce mode (phase 2)
+
+Under `Enforce` the gates act. The table layer, the pivot rule, the
+pending gate, the reconcile, the fan-out bound of 1 and the speculative
+rule each change a decision. A turn with no `classes` is denied with
+"call the tool again". The
+[gate of the phase 2 record](design/DESIGN-2972-2-unknown-outcome.md#10-gate-and-what-it-ships)
+lists what phase 2 ships.
+
+- The ceiling still defaults to `Off`. Raise it to `Enforce` only after
+  the workers of the previous release drain. An opted-in run then records
+  the `agent_reversibility_unknown` patch, which an older worker does not
+  know.
+- Turn `Enforce` on per task or per profile, and only from shadow data.
+  The counters of [Counters and metrics](#counters-and-metrics) give the
+  added approval load of an agent kind.
+- The clamp stays until phase 3. A class whose basis is not
+  `HarnessVerified` reads as `Irreversible`, whatever the tool declares. So
+  an app tool that declares `Clean` still asks under the table.
+- A tool-call or model-turn activity that reads a request mode that it
+  does not know acts as `Enforce`, the strictest mode that it implements.
+
+```rust
+use std::error::Error;
+use std::sync::Arc;
+
+use autumn_harvest_agent::{AgentHarness, AgentModel, AgentTask, RevMode};
+
+fn enforce(model: Arc<dyn AgentModel>) -> Result<(AgentHarness, AgentTask), Box<dyn Error>> {
+    let harness = AgentHarness::new(model).reversibility_ceiling(RevMode::Enforce)?;
+    let mut task = AgentTask::new("Send the weekly report.");
+    task.reversibility = Some(RevMode::Enforce);
+    Ok((harness, task))
+}
+```
 
 ### Counters and metrics
 

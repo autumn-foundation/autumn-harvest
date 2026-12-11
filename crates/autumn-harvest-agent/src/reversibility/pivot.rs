@@ -407,9 +407,10 @@ mod tests {
         );
     }
 
-    /// The `Enforce` path, unit-tested only: phase 1 refuses an `Enforce`
-    /// ceiling. A pivot Ask that a person approves opens the next unit. A
-    /// call that runs past the Ask without an approval breaks its bound.
+    /// The `Enforce` path of the fold. The end-to-end rows run in
+    /// `tests/agent_reversibility.rs`, module `units` (issue #3030). A
+    /// pivot Ask that a person approves opens the next unit. A call that
+    /// runs past the Ask without an approval breaks its bound.
     /// The workflow parks that call first with `park` (issue #3003).
     #[test]
     fn under_enforce_only_an_approval_opens_the_next_unit() {

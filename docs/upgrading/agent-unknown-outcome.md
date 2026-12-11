@@ -229,9 +229,10 @@ the workers of the earlier release drain, then raise the ceiling or set the
 opt-in. A tool that wants to name the approval behind its effect can read
 `ToolContext.approval`.
 
-`AgentHarness::enforce_ceiling_for_tests` is a hidden test hook. It is not
-an API. Issue #3031 removes it when the harness allows an `Enforce`
-ceiling.
+`AgentHarness::enforce_ceiling_for_tests` was a hidden test hook, not an
+API. Issue #3031 removed it when the harness began to allow an `Enforce`
+ceiling. [Section 14](#14-the-enforce-ceiling--api-change-behaviour-change)
+says what replaces it.
 
 ## 7. A tool call does not run again after a re-dispatch — BEHAVIOUR CHANGE
 
@@ -337,9 +338,9 @@ with no opt-in and a run that read its mode before section 6 record the
 same bytes as before.
 
 **Who is affected.** An app that registers the agent activities by hand,
-and a test that compares the list of `activities()`. `Enforce` stays
-refused until issue #3031, so no production run schedules the activity
-yet.
+and a test that compares the list of `activities()`. Only an
+`Enforce` run schedules the activity, and the harness allows `Enforce`
+from issue #3031 on.
 
 **What to do.** Register `agent_tool_reconcile` on each worker that runs
 the agent workflows, before you raise a ceiling to `Enforce`. A worker
@@ -434,8 +435,8 @@ rule of phase 1. So every existing history replays strictly.
 
 **Who is affected.** An app that sets the reversibility opt-in under a
 `Shadow` ceiling. Its counters can show fewer units and pivot asks, because
-a workflow tool that refused no longer counts as P. `Enforce` stays refused
-until issue #3031.
+a workflow tool that refused no longer counts as P. The same kinds act
+under `Enforce`, which the harness allows from issue #3031 on.
 
 **What to do.** Nothing. An app tool that opts in to interrupts with
 `Tool::interruptible` should still make each run safe to cut short.
@@ -461,7 +462,8 @@ with the verdict `landed`, `not_landed` or `clear_all`.
   page of Vantage has an "Answer reconcile" button.
 
 **Who is affected.** An operator who answers a pending entry, and a custom
-role that must answer one. `Enforce` stays refused until issue #3031.
+role that must answer one. Only an `Enforce` run makes a pending entry,
+and the harness allows `Enforce` from issue #3031 on.
 
 **What to do.** Send each answer to the new route. A custom role that
 answers a pending entry names the two routes, as the upgrade note of the
@@ -470,4 +472,53 @@ answers a pending entry names the two routes, as the upgrade note of the
 ```sh
 harvest agents answer "$EXEC" reconcile tool_reconcile:3:0:call_1 \
   --payload-json '{"verdict":"landed"}'
+```
+
+## 14. The `Enforce` ceiling — API CHANGE, BEHAVIOUR CHANGE
+
+**What changed.** `AgentHarness::reversibility_ceiling(RevMode::Enforce)`
+now returns `Ok` (issue #3031). Phase 1 refused it with
+`CeilingRefused::EnforceNotYet`, because outcome kinds first exist in
+phase 2. The phase 2 gate is now closed, so that variant is gone.
+`CeilingRefused` keeps `Unknown` only, and stays `#[non_exhaustive]`.
+
+- The ceiling still defaults to `Off`. Nothing changes until an app raises
+  it.
+- The clamp stays until phase 3. A class whose basis is not
+  `HarnessVerified` reads as `Irreversible` under `Enforce` too. So an app
+  tool that declares `Clean` still asks under the table.
+- A model-turn or tool-call activity that decodes a request mode that it
+  does not know now acts as `Enforce`, the strictest mode that it
+  implements. A phase 1 activity acted as `Shadow`. Only a request from a
+  worker of a newer release can carry such a mode.
+- The hidden hook `AgentHarness::enforce_ceiling_for_tests` is removed.
+
+**Who is affected.**
+
+- Code that names `CeilingRefused::EnforceNotYet` no longer compiles.
+  The variant never shipped in a release.
+- A test that called the hidden hook no longer compiles.
+- An app that raises the ceiling to `Enforce` changes the decisions of
+  each opted-in run: the table, the pivot rule, the pending gate, the
+  reconcile, the fan-out bound of 1 and the speculative rule act.
+
+**What to do.**
+
+- Replace `enforce_ceiling_for_tests()` with
+  `reversibility_ceiling(RevMode::Enforce)?`.
+- Drop a match arm on `CeilingRefused::EnforceNotYet`. Keep a wildcard
+  arm, because the enum is `#[non_exhaustive]`.
+- Deploy this release and let the workers of the earlier release drain
+  before you raise a ceiling. Turn `Enforce` on per task or per profile,
+  and only from the `Shadow` counters of that agent kind.
+
+```rust
+use std::error::Error;
+use std::sync::Arc;
+
+use autumn_harvest_agent::{AgentHarness, AgentModel, RevMode};
+
+fn worker(model: Arc<dyn AgentModel>) -> Result<AgentHarness, Box<dyn Error>> {
+    Ok(AgentHarness::new(model).reversibility_ceiling(RevMode::Enforce)?)
+}
 ```

@@ -726,13 +726,13 @@ mod speculative {
         })
     }
 
-    /// The tools of the draw with an `Enforce` ceiling, the test hook of
-    /// issue #3021.
+    /// The tools of the draw with an `Enforce` ceiling.
     fn enforce_harness(ran: &Arc<Mutex<Vec<String>>>) -> AgentHarness {
         tools(ran)
             .into_iter()
             .fold(AgentHarness::new(model_with_skill()), AgentHarness::tool)
-            .enforce_ceiling_for_tests()
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
     }
 
     /// An `Enforce` task with the skill `refund` and the effects
@@ -899,7 +899,8 @@ mod speculative {
         let harness = AgentHarness::new(model_with_skill())
             .tool(sandbox)
             .workspace(store)
-            .enforce_ceiling_for_tests();
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling");
         let mut request = probe_request("run_code", "clean", "internal");
         request.call.arguments = json!({"runtime": "sh", "code": "true", "outputs": ["out.txt"]});
         let outcome = harness.tool_call(request).await.unwrap();

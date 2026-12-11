@@ -1547,13 +1547,14 @@ mod reversibility {
     }
 
     /// The trip harness with the email tool, its waiver and an `Enforce`
-    /// ceiling (the test hook of issue #3021).
+    /// ceiling.
     fn enforce_harness(model: Arc<FnModel>) -> AgentHarness {
         trip_harness(model)
             .tool(email())
             .waiver(waiver())
             .unwrap()
-            .enforce_ceiling_for_tests()
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
     }
 
     /// Record row 12, `Enforce` half (issue #3030). The fan-out bound under

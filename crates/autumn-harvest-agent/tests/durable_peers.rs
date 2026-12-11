@@ -2010,7 +2010,7 @@ mod reversibility {
     }
 
     /// The harness of [`harness`], with the tool `extra` when one is given.
-    /// An `Enforce` setup takes the test hook of issue #3021.
+    /// The ceiling is the mode of the setup.
     fn harness_with(
         model: Arc<FnModel>,
         setup: Setup,
@@ -2040,11 +2040,7 @@ mod reversibility {
             .peer(peer)
             .agent(sender)
             .agent(receiver);
-        if setup.mode == RevMode::Enforce {
-            harness.enforce_ceiling_for_tests()
-        } else {
-            harness.reversibility_ceiling(setup.mode).unwrap()
-        }
+        harness.reversibility_ceiling(setup.mode).unwrap()
     }
 
     /// The counters of `state` on the wire.

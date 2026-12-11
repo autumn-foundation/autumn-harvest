@@ -882,6 +882,24 @@ unsupported while any run has `agent_unknown_outcome` set.
 - Under the patch the `Enforce` refusal of a class above its bound is
   `NoEffect`. It lands nothing and is no violation.
 
+**As built (#3031).**
+
+- `check_ceiling` accepts `Enforce`, so
+  `AgentHarness::reversibility_ceiling(RevMode::Enforce)` returns `Ok`.
+  `CeilingRefused::EnforceNotYet` is gone. It never shipped in a release.
+  The builder still refuses `Unknown`, and the ceiling still defaults to
+  `Off`.
+- The clamp stays. A class whose basis is not `HarnessVerified` still
+  reads `Irreversible` under `Enforce`.
+  `enforce_ceiling::enforce_ceiling_is_accepted` in `agent_reversibility.rs`
+  shows it for an app `Write` tool that declares `Clean`.
+- `turn::acting` reads an `Unknown` request mode as `Enforce`, the
+  strictest mode that a phase 2 binary implements (hub section 2.1). It
+  read `Shadow` in phase 1. The model-turn table layer, the speculative
+  rule and the activity re-check follow it.
+- The hook `AgentHarness::enforce_ceiling_for_tests` is gone. Each test
+  that used it calls `reversibility_ceiling(RevMode::Enforce)`.
+
 ## 7. Verus proof targets
 
 The proofs go in `formal/verus/src/agent_reversibility.rs`. The kernel
@@ -1019,6 +1037,27 @@ Only an `Enforce` turn records that text, and no released ceiling allows
 - Risk retired: Harvest itself no longer repeats or loses a write on the
   four paths, in every mode. Under `Enforce`, a model re-call of the same
   tool also needs approval.
+
+**Gate walk (#3031).** The gate closed with each item green. The phase 2
+rows ran with the `Enforce` ceiling of the builder, not a test hook.
+
+| Gate item | Where it lives |
+|---|---|
+| V11 to V16 | `formal/verus/src/agent_reversibility.rs`; `cargo xtask check verus-proofs` and `verus_proofs_coverage` |
+| Phase 2 rows of [section 9](#9-tests), agent crate | `agent_reversibility.rs` modules `mode_read`, `tool_timeout`, `tool_timeout_run`, `outcome_kinds`, `reconcile`, `pending_gate`, `pending_state`, `interrupted_calls`, `tool_call_recheck` and `enforce_ceiling`; `agent_workspace.rs`, `crash_resume.rs`, `tool_authorization.rs` and `agent_reversibility_postgres.rs`; the lib tests of `reversibility::reconcile`, `timeout_tests` and `reconcile_tests` |
+| Phase 2 rows, plugin | `reserved_signal_namespaces` (`answers.rs`), `custom_roles.rs`, `sqlite_plugin/reserved_parity.rs` and `sqlite_plugin_agent.rs` |
+| Phase 1 rows that name `Enforce` | [As built (#3030)](#9-tests): `agent_reversibility.rs`, `fan_out.rs`, `durable_peers.rs` and `draws.rs`. The row 11 heartbeat test now replays each run strictly. |
+| The conformance scenario | `earlier_starts_counts_a_reclaim` on both backends, `activity_earlier_starts_db_tests` on Postgres, and the `schema.rs` migrate tests |
+| [Hub section 1.6](DESIGN-2972.md#16-reserved-signal-namespaces) tests | `reserved_signal_namespaces`, `custom_roles.rs`, `connector_integration.rs`, `ui_integration.rs`, `sqlite_plugin.rs`, `audit_tests.rs`, the CLI `agent_answer` tests, the `signal-send-sites` xtask tests and the `approval.rs` prefix test |
+| [Hub criterion 2](DESIGN-2972.md#5-acceptance-criteria), phase 2 share | No `WorkflowEvent` variant, no writer of `harvest_events`, no Postgres migration and no change to `CLAUDE.md` since phase 1. SQLite adds one column, `harvest_tasks.reclaims`. |
+| [Hub audits](DESIGN-2972.md#61-audits-every-phase-passes) | `comment-hygiene`, `ledger-profiles`, `diesel-table-width`, `root-files`, `corpus-link-check` and `signal-send-sites` |
+
+Two rows hold a part at the unit level only. Under `Enforce` the speculative
+rule refuses each app call of a probe first. So the pending gate refusal of
+a probe is tested on `pending::pending_decision`. A declared `Clean` class
+clamps to `Irreversible`, so the P role of an interrupted shared call shows
+in the lib tests `an_interrupted_shared_call_commits_the_unit` of
+`workflow.rs` and `an_interrupted_call_lands_by_its_kind` of `landing.rs`.
 
 The SQLite Ledger profiles that change are those of the claim `SELECT` and
 the two reclaim statements, in `docs/ledger/autumn-harvest-sqlite/queue.toml`.

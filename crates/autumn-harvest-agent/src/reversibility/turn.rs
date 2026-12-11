@@ -224,11 +224,12 @@ pub fn table_decision(gate: Gate, class: &CallClass) -> ToolDecision {
 /// The mode that the model-turn activity acts on for a request mode.
 ///
 /// An `Unknown` mode reads as the strictest mode that this binary
-/// implements. Phase 1 allows `Shadow` only, so it reads as `Shadow`.
-/// Issue #3031 makes it `Enforce`.
+/// implements (hub section 2.1). Phase 1 read it as `Shadow`, because it
+/// allowed `Shadow` only. Phase 2 allows `Enforce` (issue #3031), so it
+/// reads as `Enforce`.
 pub(super) const fn acting(mode: RevMode) -> RevMode {
     match mode {
-        RevMode::Unknown => RevMode::Shadow,
+        RevMode::Unknown => RevMode::Enforce,
         RevMode::Off | RevMode::Shadow | RevMode::Enforce => mode,
     }
 }
@@ -774,9 +775,9 @@ mod tests {
                         assert_eq!(shadow, app(gate), "{call:?} {gate:?}");
                         let unknown =
                             with_table(RevMode::Unknown, app(gate), &call, Modifiers::default());
-                        assert_eq!(unknown, app(gate), "a phase 1 activity reads it as Shadow");
                         let enforce =
                             with_table(RevMode::Enforce, app(gate), &call, Modifiers::default());
+                        assert_eq!(unknown, enforce, "a phase 2 activity reads it as Enforce");
                         assert_eq!(
                             gate_of(&enforce),
                             stricter(gate, table),
@@ -1676,13 +1677,14 @@ mod speculative_tests {
         assert!(rev.would_ask.is_empty(), "{rev:?}");
     }
 
-    /// The activity layer of the rule acts under `Enforce` only. `Shadow`,
-    /// `Off`, an `Unknown` request mode and a run that is not speculative
-    /// keep the decision. A trusted read and a confined call pass.
+    /// The activity layer of the rule acts under `Enforce` only. An
+    /// `Unknown` request mode acts as `Enforce` (issue #3031). `Shadow`,
+    /// `Off` and a run that is not speculative keep the decision. A
+    /// trusted read and a confined call pass.
     #[test]
     fn the_activity_layer_denies_only_under_enforce() {
         let write = app(ToolEffect::Write);
-        for mode in [RevMode::Off, RevMode::Shadow, RevMode::Unknown] {
+        for mode in [RevMode::Off, RevMode::Shadow] {
             assert_eq!(
                 with_run_rules(mode, ToolDecision::Allow, &write, true),
                 ToolDecision::Allow
@@ -1692,10 +1694,13 @@ mod speculative_tests {
             with_run_rules(RevMode::Enforce, ToolDecision::Allow, &write, false),
             ToolDecision::Allow
         );
-        assert_eq!(
-            with_run_rules(RevMode::Enforce, ToolDecision::Allow, &write, true),
-            deny(SPECULATIVE)
-        );
+        for mode in [RevMode::Enforce, RevMode::Unknown] {
+            assert_eq!(
+                with_run_rules(mode, ToolDecision::Allow, &write, true),
+                deny(SPECULATIVE),
+                "{mode:?}"
+            );
+        }
         let ask = ToolDecision::RequireApproval {
             reason: "the app asks".to_owned(),
         };
