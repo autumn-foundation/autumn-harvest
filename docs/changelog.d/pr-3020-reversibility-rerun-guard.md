@@ -11,15 +11,21 @@ ran a tool call again. A send could land twice.
 - The harness applies the kernel guard `may_execute` (V11) after its
   checks and before the open of the workspace. A call with an earlier start
   runs only when its tool is confined, a trusted read or idempotent.
+- A harness check that refuses a call with an earlier start is
+  `Unknown{Rerun}` too, unless the tool is confined or a trusted read. The
+  earlier start may have acted on a worker with another build. The kernel
+  `refused_path` holds the rule, and V12 proves it.
 - Any other call ends as `Unknown{Rerun}`, and the model reads
   `outcome_unknown`. The refused re-run is a fault path, so its kind is set
   in every mode (M9).
 - `ToolContext.attempt` is now `earlier_starts + 1`.
 - New `AgentHarness::rerun_in_doubt(true)` turns the guard off for an app
   that relied on at-least-once runs.
-- On SQLite the tool call now runs as its `#[activity]` body with a
-  context, so it reads the reclaims count of #3016. A runtime whose shared
-  state the app holds keeps the old closure and logs a warning.
+- On SQLite the tool call now runs a body with its context, so it reads
+  the reclaims count of #3016. The new
+  `SqliteRuntime::register_activity_with_context` registers it. The body
+  holds the harness, so an app that holds or later replaces the shared
+  state keeps its tool calls and the guard.
 
 Section 7 of `docs/upgrading/agent-unknown-outcome.md` states the change
 for apps.

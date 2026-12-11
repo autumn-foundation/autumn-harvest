@@ -751,7 +751,7 @@ fails the run:
   runs it again. A confined tool or a trusted read is `NoEffect`, and its
   head does not move. Any other tool is `Unknown` with the cause `timeout`.
   The model reads
-  `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this. Harvest checks the result."}`.
+  `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this."}`.
 
 This applies in every mode. A run that does not opt in records the kind
 on the timed-out outcome too, because a fault changes the outcome anyway.
@@ -772,7 +772,10 @@ runs only when a repeat is safe:
 Any other call does not run, because its earlier start may have acted. It
 is `Unknown` with the cause `rerun`, and the model reads the
 `outcome_unknown` text above. The guard runs after the harness checks and
-before the open of the workspace. This applies in every mode.
+before the open of the workspace. This applies in every mode. A harness
+check that refuses a call with an earlier start gives the same outcome,
+unless the tool is confined or a trusted read. The earlier start may have
+acted on a worker with another build.
 
 `ToolContext::attempt` is `earlier_starts + 1`. A tool that runs again
 reads 2 or more, and can look up its earlier effect by its key. A run after
@@ -4633,7 +4636,8 @@ lists each field that an old worker drops, and why each drop fails safe.
 On SQLite, `sqlite::register` adds the harness to the shared state of the
 runtime, so the workflow can read the ceiling. Call
 `SqliteRuntime::set_shared_state` before `register`, never after. A later
-call replaces the map, and the ceiling then reads `Off`.
+call replaces the map, and the ceiling then reads `Off`. The tool calls
+still run, because their activity holds the harness itself.
 
 **The table.** The model-turn activity records the class of each call in
 `ModelTurn.classes`. It then applies the

@@ -34,7 +34,7 @@ use crate::policy::{
 };
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
-use crate::reversibility::kernel::{CallPath, may_execute};
+use crate::reversibility::kernel::{CallPath, may_execute, refused_path};
 use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
 use crate::reversibility::{
     BASE_VOCAB, CallClass, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind,
@@ -1788,6 +1788,8 @@ impl AgentHarness {
     /// call with an earlier start whose tool is not confined, not a trusted
     /// read and not idempotent. Its outcome is `Unknown` with the cause
     /// `Rerun`, in every mode, and the model reads [`OUTCOME_UNKNOWN`].
+    /// A harness check that refuses a call with an earlier start gives the
+    /// same outcome. Only a confined tool or a trusted read keeps basis 1.
     /// [`rerun_in_doubt`](Self::rerun_in_doubt) turns the guard off.
     ///
     /// # Errors
@@ -1818,11 +1820,11 @@ impl AgentHarness {
         if !permits(&builtins, request.allowed_tools.as_ref(), name) {
             let refusal =
                 self.error_outcome(&format!("the tool {name:?} is not in this agent's mandate"));
-            return Ok(self.unresolved(refusal, opted_in));
+            return Ok(self.unresolved(refusal, opted_in, name, earlier_starts));
         }
         let Some(tool) = self.visible(&builtins).find(|tool| tool.name() == name) else {
             let refusal = self.error_outcome(&format!("unknown tool {name:?}"));
-            return Ok(self.unresolved(refusal, opted_in));
+            return Ok(self.unresolved(refusal, opted_in, name, earlier_starts));
         };
         // An opted-in call records the live class on each outcome once the
         // tool resolves, a refusal and an error included (issue #3000). It
@@ -1869,22 +1871,54 @@ impl AgentHarness {
         Ok(outcome)
     }
 
-    /// The outcome of a refusal before the tool resolves: the mandate or an
-    /// unknown name. An opted-in call records `NoEffect` by basis 1, and no
-    /// class (issue #3017).
-    fn unresolved(&self, mut refusal: ToolOutcome, opted_in: bool) -> ToolOutcome {
-        refusal.kind = opted_in.then_some(OutcomeKind::NoEffect);
+    /// The outcome of a refusal of a call to `tool` before the tool
+    /// resolves: the mandate or an unknown name. It records no class.
+    ///
+    /// On a first start an opted-in call records `NoEffect` by basis 1
+    /// (issue #3017). After an earlier start no tool proves the repeat safe.
+    /// That start may have acted, so the refusal is the fault path P3, in
+    /// every mode.
+    fn unresolved(
+        &self,
+        mut refusal: ToolOutcome,
+        opted_in: bool,
+        tool: &str,
+        earlier_starts: u32,
+    ) -> ToolOutcome {
+        let path = refused_path(self.doubted(earlier_starts), false, false);
+        if path == CallPath::Rerun {
+            let (kind, unknown) =
+                classified(path, None, false, false, earlier_starts.saturating_add(1));
+            refusal = self.error_outcome(RERUN_REFUSAL);
+            refusal.content = self.unknown_content(tool);
+            refusal.kind = Some(kind);
+            refusal.unknown = unknown;
+        } else {
+            refusal.kind = opted_in.then_some(OutcomeKind::NoEffect);
+        }
         fit_recorded(&mut refusal, self.max_result_bytes);
         refusal
+    }
+
+    /// The earlier starts that the re-run guard reads: 0 when
+    /// [`rerun_in_doubt`](Self::rerun_in_doubt) turns the guard off.
+    const fn doubted(&self, earlier_starts: u32) -> u32 {
+        if self.rerun_in_doubt {
+            0
+        } else {
+            earlier_starts
+        }
     }
 
     /// Run one call whose tool resolved to `tool`. `live` is the live class
     /// of an opted-in call.
     ///
     /// The second checks of the decision run first. The reversibility
-    /// re-check runs last among them (issue #3000). The re-run guard then
-    /// runs before the open of the workspace (issue #3020). The result names
-    /// the arm that ended the call, for its outcome kind (issue #3017).
+    /// re-check runs last among them (issue #3000). A refusal after an
+    /// earlier start ends as a refused re-run, unless the harness holds each
+    /// change of the tool. The re-run guard then runs before the open of the
+    /// workspace (issue #3020). The result names the arm that ended the call,
+    /// for its outcome kind (issue #3017).
     async fn resolved_call(
         &self,
         tool: &dyn Tool,
@@ -1897,7 +1931,15 @@ impl AgentHarness {
             deadline,
             earlier_starts,
         } = started;
+        let attempt = earlier_starts.saturating_add(1);
         if let Some(refused) = self.second_checks(tool, live, &request) {
+            let class = live
+                .cloned()
+                .unwrap_or_else(|| recorded_class(Some(tool), BASE_VOCAB));
+            let doubted = self.doubted(earlier_starts);
+            if refused_path(doubted, class.confined, trusted_read(&class)) == CallPath::Rerun {
+                return Ok(Ended::rerun(self.error_outcome(RERUN_REFUSAL), attempt));
+            }
             return Ok(refused);
         }
         let call = request.call;
@@ -1908,14 +1950,8 @@ impl AgentHarness {
         // A re-dispatch runs the call again (P3, issue #3020). The earlier
         // start may have acted, so only a safe repeat runs. The guard runs
         // before the open, so a refused re-run loads no workspace.
-        let attempt = earlier_starts.saturating_add(1);
         if !self.may_run_again(tool, live, earlier_starts) {
-            return Ok(Ended {
-                outcome: self.error_outcome(RERUN_REFUSAL),
-                path: CallPath::Rerun,
-                attempt,
-                fault: true,
-            });
+            return Ok(Ended::rerun(self.error_outcome(RERUN_REFUSAL), attempt));
         }
         // A read-only run can read the files but never moves the head. A call
         // that changes them there is an error (issue #2692). A probe never moves it either, because the head belongs to the
@@ -2067,7 +2103,7 @@ impl AgentHarness {
         live: Option<&CallClass>,
         earlier_starts: u32,
     ) -> bool {
-        if earlier_starts == 0 || self.rerun_in_doubt {
+        if self.doubted(earlier_starts) == 0 {
             return true;
         }
         let class = live
@@ -2437,9 +2473,12 @@ impl AgentHarness {
     /// It names the tool and tells the model not to call it again for the
     /// same purpose. A content that does not fit the result cap keeps only
     /// [`OUTCOME_UNKNOWN`].
+    ///
+    /// The text promises no check. Only an `Enforce` run with the phase 2
+    /// patch reconciles the call, and the workflow then replaces the text.
     fn unknown_content(&self, tool: &str) -> String {
         let detail = format!(
-            "{} may have taken effect. Do not call it again for this. Harvest checks the result.",
+            "{} may have taken effect. Do not call it again for this.",
             truncate(tool, crate::mesh::MAX_NAME_LEN)
         );
         let content = serde_json::json!({ "error": OUTCOME_UNKNOWN, "detail": detail }).to_string();
@@ -3001,6 +3040,16 @@ impl Ended {
             path: CallPath::Refused,
             attempt: FIRST_ATTEMPT,
             fault: false,
+        }
+    }
+
+    /// A refused re-run at `attempt`: the fault path P3 (issue #3020).
+    const fn rerun(outcome: ToolOutcome, attempt: u32) -> Self {
+        Self {
+            outcome,
+            path: CallPath::Rerun,
+            attempt,
+            fault: true,
         }
     }
 }

@@ -421,33 +421,76 @@ async fn an_app_read_cut_off_by_a_crash_does_not_run_again() {
     assert_eq!(unknown["error"], json!(OUTCOME_UNKNOWN));
 }
 
-/// A runtime whose shared state the app holds has no harness there. Its
-/// tool call runs with no context, counts no earlier start, and runs the
-/// write again. `sqlite::register` logs a warning for it (issue #3020).
-#[tokio::test(flavor = "multi_thread")]
-async fn a_held_shared_state_keeps_the_old_rerun() {
-    let (_dir, db, log_path) = crash_in_the_second_tool_call(Kind::Write);
-    let model = logged_model(rest_after_the_crash(), log_path.clone(), "parent", None);
-    let harness =
-        AgentHarness::new(model).tool(step_tool(log_path.clone(), "parent", false, Kind::Write));
-    let mut rt = autumn_harvest_sqlite::SqliteRuntime::open(&db).unwrap();
-    let held = autumn_harvest::context::empty_shared_state();
-    rt.set_shared_state(Arc::clone(&held));
-    sqlite::register(&mut rt, Arc::new(harness));
-    let exec: ExecutionId = std::fs::read_to_string(exec_file(&db))
+/// Run the crashed parent on a runtime whose shared state `share` sets,
+/// around the `sqlite::register` call. Returns the report and the parent
+/// lines of the log.
+async fn resume_shared(
+    db: &Path,
+    log_path: &Path,
+    share: impl FnOnce(&mut autumn_harvest_sqlite::SqliteRuntime, Arc<AgentHarness>),
+) -> (AgentReport, Vec<String>) {
+    let model = logged_model(
+        rest_after_the_crash(),
+        log_path.to_path_buf(),
+        "parent",
+        None,
+    );
+    let harness = AgentHarness::new(model).tool(step_tool(
+        log_path.to_path_buf(),
+        "parent",
+        false,
+        Kind::Write,
+    ));
+    let mut rt = autumn_harvest_sqlite::SqliteRuntime::open(db).unwrap();
+    share(&mut rt, Arc::new(harness));
+    let exec: ExecutionId = std::fs::read_to_string(exec_file(db))
         .unwrap()
         .parse()
         .unwrap();
     let state = rt.run_until_blocked(exec).await.unwrap();
-    assert_eq!(report(state).stop, AgentStop::Completed);
-    let parent: Vec<String> = std::fs::read_to_string(&log_path)
+    let parent: Vec<String> = std::fs::read_to_string(log_path)
         .unwrap()
         .lines()
         .filter(|line| line.starts_with("parent"))
         .map(str::to_owned)
         .collect();
-    assert_eq!(parent, ["parent tool 2 attempt 1", "parent model"]);
+    (report(state), parent)
+}
+
+/// A runtime whose shared state the app holds has no harness there. The
+/// tool call still reads its context, so the guard holds and the write
+/// does not run again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_shared_state_keeps_the_guard() {
+    let (_dir, db, log_path) = crash_in_the_second_tool_call(Kind::Write);
+    let held = autumn_harvest::context::empty_shared_state();
+    let (report, parent) = resume_shared(&db, &log_path, |rt, harness| {
+        rt.set_shared_state(Arc::clone(&held));
+        sqlite::register(rt, harness);
+    })
+    .await;
+    assert_eq!(report.stop, AgentStop::Completed);
+    assert_eq!(parent, ["parent model"]);
+    let unknown: Value = serde_json::from_str(&tool_results(&report)[1]).unwrap();
+    assert_eq!(unknown["error"], json!(OUTCOME_UNKNOWN));
     drop(held);
+}
+
+/// Issue #3020. An app that sets its shared state after
+/// `sqlite::register` drops the harness from the map. Its tool calls still
+/// run, and the guard holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_state_set_after_register_keeps_the_tool_calls() {
+    let (_dir, db, log_path) = crash_in_the_second_tool_call(Kind::Write);
+    let (report, parent) = resume_shared(&db, &log_path, |rt, harness| {
+        sqlite::register(rt, harness);
+        rt.set_shared_state(autumn_harvest::context::empty_shared_state());
+    })
+    .await;
+    assert_eq!(report.stop, AgentStop::Completed);
+    assert_eq!(parent, ["parent model"]);
+    let unknown: Value = serde_json::from_str(&tool_results(&report)[1]).unwrap();
+    assert_eq!(unknown["error"], json!(OUTCOME_UNKNOWN));
 }
 
 /// The file where the child records its execution id.

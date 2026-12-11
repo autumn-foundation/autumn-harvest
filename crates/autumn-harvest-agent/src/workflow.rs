@@ -77,7 +77,7 @@ use crate::message::{
 };
 use crate::policy::ToolDecision;
 use crate::reversibility::kernel::{self, Gate};
-use crate::reversibility::landing::{Reached, fold, read_kind};
+use crate::reversibility::landing::{Reached, fold, read_kind, sent_unknown};
 use crate::reversibility::made::{self, Made};
 use crate::reversibility::metrics;
 use crate::reversibility::pending::{self, pending_decision};
@@ -2610,18 +2610,49 @@ fn pending_gated(ctx: &WorkflowContext, tree: &mut Tree, tool: &str) -> Result<b
     if !reconciles(tree.mode) || !tree.unresolved.contains_key(tool) {
         return Ok(false);
     }
-    for name in pending::answer_signals(&tree.unresolved, tool) {
-        for payload in ctx
-            .drain_signals_raw(&name)
-            .map_err(|err| err.to_string())?
-        {
-            pending::answer(&mut tree.unresolved, tool, &name, payload);
-        }
-    }
+    drain_answers(ctx, &mut tree.unresolved, tool)?;
     // The map held this tool, so an answer that empties it clears the
     // attribute (issue #3026).
     mark_unresolved(ctx, true, &tree.unresolved);
     Ok(pending::gates(&tree.unresolved, tool))
+}
+
+/// Fold each answer that arrived for an entry of `tool` in `map`.
+///
+/// # Errors
+///
+/// Returns the engine error of a failed drain.
+fn drain_answers(ctx: &WorkflowContext, map: &mut Unresolveds, tool: &str) -> Result<(), String> {
+    for name in pending::answer_signals(map, tool) {
+        for payload in ctx
+            .drain_signals_raw(&name)
+            .map_err(|err| err.to_string())?
+        {
+            pending::answer(map, tool, &name, payload);
+        }
+    }
+    Ok(())
+}
+
+/// Fold each answer that arrived for an entry of any tool in `map`.
+///
+/// A durable agent calls it at the start of each op. A run passes no
+/// signal that it read to the next run at continue-as-new. So an answer
+/// that only a later call would drain is lost at the checkpoint. A map
+/// with no entry drains nothing, so it records nothing new.
+///
+/// # Errors
+///
+/// Returns the engine error of a failed drain.
+pub(crate) fn drain_all_answers(
+    ctx: &WorkflowContext,
+    map: &mut Unresolveds,
+) -> Result<(), String> {
+    let tools: Vec<String> = map.keys().cloned().collect();
+    for tool in tools {
+        drain_answers(ctx, map, &tool)?;
+    }
+    Ok(())
 }
 
 /// Count the call in `pending_gates` when the pending gate asks for it and
@@ -2887,7 +2918,7 @@ impl<'a> UnitStep<'a> {
             // A sent durable-peer Ask is one opaque step (issue #3007), and so
             // is a started sweep whose draws may do more than read (issue
             // #3008). A Local sweep is no opaque P step.
-            if matches!(reached, Reached::Sent) && role == Some(Role::P) {
+            if matches!(reached, Reached::Sent(_)) && role == Some(Role::P) {
                 tree.rev.opaque_steps = tree.rev.opaque_steps.saturating_add(1);
             }
             // A ran outcome with no class comes from an old worker that
@@ -2935,7 +2966,7 @@ impl Path {
             Self::Own => Reached::Own(outcome),
             Self::Asked => Reached::Asked,
             Self::Interrupted => Reached::Interrupted(outcome),
-            Self::Sent => Reached::Sent,
+            Self::Sent => Reached::Sent(outcome),
             Self::NotRun => Reached::NotRun,
         }
     }
@@ -3146,16 +3177,17 @@ async fn run_tool(
             skill_room(task.request_cap(), &request),
         ));
     }
-    // Only a run that may reconcile keeps a copy of the request (issue
-    // #3023). Any other run pays no clone.
-    let kept = reconciles(tree.mode).then(|| request.clone());
     // Only a `Shadow` run with the patch keeps the facts of its shadow
     // entry (issue #3028).
     let shadow = shadows(tree.mode).then(|| Called::of(&request));
-    let (outcome, path) = authorized_call(ctx, run, progress, slot, tree.mode, request).await?;
-    let outcome = match kept {
-        Some(request) => settle_call(ctx, task, tree, slot, request, outcome, path).await?,
-        None => outcome,
+    let (outcome, path) =
+        authorized_call(ctx, run, progress, slot, tree.mode, &mut request).await?;
+    // A reconcile gets the request that the workflow dispatched last, with
+    // its connect waits (issue #3023).
+    let outcome = if reconciles(tree.mode) {
+        settle_call(ctx, task, tree, slot, request, outcome, path).await?
+    } else {
+        outcome
     };
     if let Some(call) = shadow {
         note_shadow(tree, slot, call, &outcome, path);
@@ -3291,9 +3323,11 @@ fn note_shadow(tree: &mut Tree, slot: Slot<'_>, call: Called, outcome: &ToolOutc
 /// A derived `Unknown`, or one with no facts, counts as `tool_error`, as
 /// its pending entry does.
 fn count_unknown(mode: RevRun, reached: &Reached<'_>, rev: &mut RevCounters) {
-    let (Reached::Ran(outcome) | Reached::Interrupted(outcome) | Reached::Own(outcome)) = reached
-    else {
-        return;
+    let outcome = match reached {
+        Reached::Ran(outcome) | Reached::Interrupted(outcome) | Reached::Own(outcome) => outcome,
+        // A sent call reads only a recorded kind: a failed sweep.
+        Reached::Sent(outcome) if sent_unknown(mode, outcome) => outcome,
+        Reached::Sent(_) | Reached::NotRun | Reached::Asked => return,
     };
     let Some(read) = read_kind(mode, outcome) else {
         return;
@@ -3408,13 +3442,16 @@ async fn reconcile_call(ctx: &WorkflowContext, request: ReconcileRequest) -> Res
 /// ask took [`Path::Asked`], because the tool asks before it acts. Under
 /// the phase 2 patch of `mode` a refused or interrupted connect wait is
 /// `NoEffect` for the same reason (issue #3027).
+///
+/// `request` ends as the request of the last dispatch, with its connect
+/// waits. A reconcile repeats that request (issue #3023).
 async fn authorized_call(
     ctx: &WorkflowContext,
     run: Run<'_>,
     progress: &mut Progress,
     slot: Slot<'_>,
     mode: RevRun,
-    mut request: ToolCallRequest,
+    request: &mut ToolCallRequest,
 ) -> Result<(ToolOutcome, Path), String> {
     let task = run.task;
     let can_wait = task.probe.is_none() && !task.unattended;
@@ -3727,6 +3764,11 @@ fn adopt_workspace(progress: &mut Progress, outcome: ToolOutcome) -> ToolOutcome
 }
 
 /// Apply one `memory` call to state memory, with the labels of the tree.
+///
+/// The error text reaches the input of the next model turn, so a strict
+/// replay compares it. Before issue #3012 a refused edit had the kind
+/// `Tool`, and the text names the kind. So a refused edit keeps the name
+/// `Tool`, as the lesson write does.
 fn state_memory_edit(
     blocks: &mut [MemoryBlock],
     call: &ToolCall,
@@ -3734,11 +3776,22 @@ fn state_memory_edit(
 ) -> ToolOutcome {
     let edit = serde_json::from_value::<MemoryOp>(call.arguments.clone())
         .map_err(|err| format!("not a valid memory edit: {err}"))
-        .and_then(|op| apply_to(blocks, &op, labels).map_err(|err| format!("{err}")));
+        .and_then(|op| apply_to(blocks, &op, labels).map_err(|err| text_of_before(&err)));
     match edit {
         Ok(block) => ToolOutcome::ok(edit_result(&block).to_string()),
         Err(reason) => ToolOutcome::error(&reason),
     }
+}
+
+/// The text of `err` as a build before issue #3012 wrote it: a refusal
+/// names the kind `Tool`.
+fn text_of_before(err: &crate::error::AgentError) -> String {
+    use crate::error::ErrorKind;
+    let kind = match err.kind() {
+        ErrorKind::Refused => ErrorKind::Tool,
+        kind => kind,
+    };
+    format!("[{kind:?}] {}", err.message())
 }
 
 /// The arguments of a `delegate` call, or `None` when they are not exactly
@@ -5151,7 +5204,19 @@ pub async fn agent_tool_call(
     ctx: &ActivityContext,
     request: ToolCallRequest,
 ) -> Result<ToolOutcome, String> {
-    let harness = harness(ctx)?;
+    tool_call_in(harness(ctx)?, ctx, request).await
+}
+
+/// The body of [`agent_tool_call`] on `harness`.
+///
+/// The SQLite backend runs it with the harness that it captured at
+/// registration. An app that replaces the shared state later then keeps
+/// its tool calls.
+pub(crate) async fn tool_call_in(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: ToolCallRequest,
+) -> Result<ToolOutcome, String> {
     let cancel = CancellationToken::new();
     let deadline = ctx
         .time_remaining()
@@ -5183,7 +5248,16 @@ pub async fn agent_tool_reconcile(
     ctx: &ActivityContext,
     request: ReconcileRequest,
 ) -> Result<ToolOutcome, String> {
-    let harness = harness(ctx)?;
+    tool_reconcile_in(harness(ctx)?, ctx, request).await
+}
+
+/// The body of [`agent_tool_reconcile`] on `harness`, as
+/// [`tool_call_in`] is.
+pub(crate) async fn tool_reconcile_in(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: ReconcileRequest,
+) -> Result<ToolOutcome, String> {
     let cancel = CancellationToken::new();
     let deadline = ctx
         .time_remaining()
@@ -6680,6 +6754,54 @@ mod tests {
         assert!(none.is_empty(), "{none:?}");
     }
 
+    /// Issue #3027. A failed sweep is `Unknown` with the
+    /// cause `ToolError`. It takes the sent path, and the fold and the
+    /// counters read its kind. A started sweep stays one opaque step.
+    #[test]
+    fn a_failed_sweep_counts_as_an_unknown_outcome() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::kernel::Landed;
+        use crate::reversibility::landing::landed;
+        use crate::reversibility::{Basis, Bound, Reversibility};
+        let draws = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = Bound {
+            class: Some(draws),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        for mode in [SHADOW, ENFORCE] {
+            let mode = RevRun {
+                unknown_outcome: true,
+                ..mode
+            };
+            let failed = made::mark(
+                mode,
+                ToolOutcome::error("the sweep failed: boom"),
+                Made::InDoubt(UnknownCause::ToolError),
+            );
+            let acted = made::mark(mode, ToolOutcome::ok("{}"), Made::Acted);
+            assert_eq!(landed(&Path::Sent.reached(&failed), mode), Landed::Unknown);
+            assert_eq!(landed(&Path::Sent.reached(&acted), mode), Landed::Effect);
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            tree.unit = UnitState::first(mode, &mut tree.rev);
+            for outcome in [&failed, &acted] {
+                let step = UnitStep::start(&mut tree, slot, SWEEP_TOOL, false, false);
+                UnitStep::finish(step, &mut tree, Path::Sent.reached(outcome));
+            }
+            assert_eq!(tree.rev.unknown.tool_error, 1, "{mode:?}");
+            assert_eq!(tree.rev.opaque_steps, 2, "{mode:?}");
+        }
+    }
+
     /// Issue #3003. Under `Enforce` the workflow parks a pivot-rule Ask
     /// with the boundary text and counts it once in `pivot_asks`. The
     /// approval opens the next unit, and adds no second count. An app Ask
@@ -7948,5 +8070,35 @@ mod tests {
             "the durable agent \"researcher\" gave no answer: \
              a person interrupted this op while it waited for the reply"
         );
+    }
+
+    /// A state-memory refusal keeps the text of before issue #3012. The
+    /// text reaches the input of the next model turn, so a strict replay
+    /// of an older history compares it.
+    #[test]
+    fn a_refused_state_memory_edit_records_the_text_of_before() {
+        let labels = BTreeSet::new();
+        let mut full = MemoryBlock::new("memory", "notes", 4);
+        full.entries.push("tea".to_owned());
+        let cases = [
+            (
+                json!({"action": "replace", "block": "memory", "old": "milk", "text": "x"}),
+                "[Tool] no entry in \"memory\" contains \"milk\"",
+            ),
+            (
+                json!({"action": "add", "block": "nope", "text": "x"}),
+                "[Tool] no memory block \"nope\"; the blocks are [\"memory\"]",
+            ),
+        ];
+        for (arguments, text) in cases {
+            let call = ToolCall {
+                id: "c1".to_owned(),
+                name: "memory".to_owned(),
+                arguments,
+            };
+            let mut blocks = vec![full.clone()];
+            let outcome = state_memory_edit(&mut blocks, &call, &labels);
+            assert_eq!(outcome, ToolOutcome::error(text), "{text}");
+        }
     }
 }

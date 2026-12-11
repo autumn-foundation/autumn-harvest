@@ -346,16 +346,91 @@ async fn the_guard_runs_before_the_workspace_opens() {
     assert!(first.is_err(), "a first start opens the workspace");
 }
 
-/// The harness checks run before the guard, so a refusal keeps its own
-/// basis on a re-run.
+/// Assert that `outcome` is the unknown outcome of a refused re-run at
+/// attempt 2, and that it records a class exactly when `class` holds. Only
+/// a tool that reconciles makes the outcome reconcilable.
+fn assert_rerun(outcome: &ToolOutcome, class: bool, reconcilable: bool, label: &str) {
+    assert!(outcome.is_error, "{label}");
+    assert_eq!(error_of(outcome), json!(OUTCOME_UNKNOWN), "{label}");
+    assert_eq!(outcome.kind, Some(OutcomeKind::Unknown), "{label}");
+    assert_eq!(
+        outcome.unknown,
+        Some(UnknownOutcome {
+            cause: UnknownCause::Rerun,
+            reconcilable,
+            attempt: 2,
+        }),
+        "{label}"
+    );
+    assert_eq!(outcome.class.is_some(), class, "{label}");
+}
+
+/// P3, issue #3020. A check of the harness refuses a re-dispatch
+/// on a worker with another build. The earlier start may have acted, so
+/// the refusal is not `NoEffect`. It is `Unknown` with the cause `Rerun`,
+/// in every mode, and the model reads `outcome_unknown`.
 #[tokio::test]
-async fn a_harness_refusal_wins_over_the_guard() {
-    let mut refused = request(true);
-    refused.read_only = true;
-    let (outcome, attempts) = run(harness(), Shape::default(), refused, 1).await;
-    assert_eq!(attempts, NONE);
-    assert_eq!(outcome.kind, Some(OutcomeKind::NoEffect));
-    assert_eq!(outcome.unknown, None);
+async fn a_refusal_after_an_earlier_start_is_unknown() {
+    for rev in [false, true] {
+        let mut read_only = request(rev);
+        read_only.read_only = true;
+        let (outcome, attempts) = run(harness(), Shape::default(), read_only, 1).await;
+        assert_eq!(attempts, NONE);
+        assert_rerun(&outcome, rev, false, &format!("read-only rev {rev}"));
+
+        let mut mandate = request(rev);
+        mandate.allowed_tools = Some(["other".to_owned()].into());
+        let (outcome, attempts) = run(harness(), Shape::default(), mandate, 1).await;
+        assert_eq!(attempts, NONE);
+        assert_rerun(&outcome, false, false, &format!("mandate rev {rev}"));
+
+        let (outcome, attempts) = run(harness(), Shape::default(), named(rev, "renamed"), 1).await;
+        assert_eq!(attempts, NONE);
+        assert_rerun(&outcome, false, false, &format!("unknown tool rev {rev}"));
+
+        let idempotent = Shape {
+            idempotent: true,
+            ..Shape::default()
+        };
+        let mut refused = request(rev);
+        refused.read_only = true;
+        let (outcome, attempts) = run(harness(), idempotent, refused, 1).await;
+        assert_eq!(attempts, NONE);
+        // An idempotent tool reconciles by default, so a reconcile can
+        // resolve the outcome under `Enforce`.
+        assert_rerun(&outcome, rev, true, &format!("idempotent rev {rev}"));
+    }
+}
+
+/// A refusal keeps basis 1 on a first start, under `rerun_in_doubt`, and
+/// for a tool whose every change the harness holds.
+#[tokio::test]
+async fn a_refusal_keeps_basis_one_where_no_start_is_in_doubt() {
+    let confined = Shape {
+        confined: true,
+        ..Shape::default()
+    };
+    let cases = [
+        ("first start", harness(), Shape::default(), 0),
+        (
+            "rerun in doubt",
+            harness().rerun_in_doubt(true),
+            Shape::default(),
+            1,
+        ),
+        ("confined", harness(), confined, 1),
+    ];
+    for (label, harness, shape, earlier_starts) in cases {
+        let mut refused = named(true, name(shape));
+        refused.read_only = true;
+        let (outcome, attempts) = run(harness, shape, refused, earlier_starts).await;
+        assert_eq!(attempts, NONE, "{label}");
+        assert_eq!(outcome.kind, Some(OutcomeKind::NoEffect), "{label}");
+        assert_eq!(outcome.unknown, None, "{label}");
+        assert_ne!(error_of(&outcome), json!(OUTCOME_UNKNOWN), "{label}");
+    }
+    let (outcome, _) = run(harness(), Shape::default(), named(false, "renamed"), 0).await;
+    assert_eq!(outcome.kind, None, "no opt-in and no fault records no kind");
 }
 
 /// The outcome of a refused re-run fits a small result cap, and keeps its

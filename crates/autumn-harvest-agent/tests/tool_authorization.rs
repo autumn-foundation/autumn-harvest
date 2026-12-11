@@ -22,14 +22,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_agent::authorization::{AUTHORIZATION_REQUIRED, authorization_call_id};
 use autumn_harvest_agent::delivery::{AuthorizationNotice, Delivery, Report};
+use autumn_harvest_agent::reversibility::Classified;
 use autumn_harvest_agent::{
-    AgentError, AgentHarness, AgentId, AgentOp, AgentProfile, AgentStop, AgentTask,
-    AuthorizationAnswer, AuthorizationRequest, BoxFuture, EndUserId, FnTool,
-    MAX_AUTHORIZATION_WAITS, PendingAuthorization, Principal, ToolContext, ToolEffect, Urgency,
-    agent_info, agent_loop_info, sqlite,
+    AgentError, AgentHarness, AgentId, AgentOp, AgentProfile, AgentStop, AgentTask, Approval,
+    AuthorizationAnswer, AuthorizationRequest, BoxFuture, EndUserId, ErrorKind, FnTool,
+    MAX_AUTHORIZATION_WAITS, OutcomeKind, PendingAuthorization, Principal, Reconciled, RevMode,
+    Rule, Tool, ToolContext, ToolEffect, ToolOutcome, ToolRules, Urgency, agent_info,
+    agent_loop_info, sqlite,
 };
 use autumn_harvest_sqlite::{ExecutionId, RunState, SqliteRuntime};
 use common::{ScriptedModel, answer, calls, report, runtime, tool_results};
@@ -662,4 +665,170 @@ async fn the_open_waits_list_by_run_and_by_end_user() {
         1,
         "the answer for one user leaves the other wait open"
     );
+}
+
+/// The outcome of each completed tool call in `events`.
+fn tool_outcomes(events: &[WorkflowEvent]) -> Vec<ToolOutcome> {
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityScheduled {
+                activity_id, name, ..
+            } if name == "agent_tool_call" => Some(*activity_id),
+            _ => None,
+        })
+        .collect();
+    events
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityCompleted {
+                activity_id,
+                output,
+            } if calls.contains(activity_id) => {
+                Some(serde_json::from_value(output.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Record section 9 of the phase 2 record (V13). A tool asks, the user
+/// connects, and the call runs again with no earlier start. Under `Shadow`
+/// the two outcomes record `AwaitingAuthorization`, then `Effect`, never
+/// `Unknown`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connect_and_rerun_records_awaiting_authorization_then_effect() {
+    let (_dir, db) = fresh_db();
+    let (account, notices) = (Account::new(), Arc::new(Notices::default()));
+    let harness = harness(script(), &account, &notices)
+        .reversibility_ceiling(RevMode::Shadow)
+        .unwrap();
+    let mut rt = runtime(&db, harness);
+    let mut task = task();
+    task.reversibility = Some(RevMode::Shadow);
+    let exec = sqlite::start(&mut rt, &task).unwrap();
+    let signal = parked(&mut rt, exec).await;
+    account.connect();
+    sqlite::authorize(&mut rt, exec, &signal, &AuthorizationAnswer::Connected).unwrap();
+    let report = report(rt.run_until_blocked(exec).await.unwrap());
+    assert_eq!(report.stop, AgentStop::Completed);
+    let seen = account.seen();
+    assert!(
+        seen.len() <= MAX_AUTHORIZATION_WAITS as usize + 1,
+        "{seen:?}"
+    );
+    assert_eq!((seen[0].attempt, seen[1].attempt), (1, 1));
+    let outcomes = tool_outcomes(&rt.load_history(exec).unwrap());
+    let kinds: Vec<_> = outcomes.iter().map(|outcome| outcome.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Some(OutcomeKind::AwaitingAuthorization),
+            Some(OutcomeKind::Effect)
+        ]
+    );
+    assert!(outcomes.iter().all(|outcome| outcome.unknown.is_none()));
+    assert_replays(&rt, exec).await;
+}
+
+/// A write tool that asks until the account is connected. After the
+/// connect its call fails after it may have acted, so its outcome is
+/// `Unknown`. Its reconcile records the connect waits that it read.
+#[derive(Debug, Default)]
+struct DoubtfulAccount {
+    connected: AtomicBool,
+    reconciled: Mutex<Vec<u32>>,
+}
+
+impl Tool for DoubtfulAccount {
+    fn name(&self) -> &'static str {
+        "github_comment"
+    }
+
+    fn description(&self) -> &'static str {
+        "Comment on a GitHub issue."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        let err = if self.connected.load(Ordering::SeqCst) {
+            AgentError::new(ErrorKind::Tool, "the connection reset")
+        } else {
+            AgentError::authorization_required(
+                AuthorizationRequest::new("github").connect_url(CONNECT_URL),
+            )
+        };
+        Box::pin(std::future::ready(Err(err)))
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
+    }
+
+    fn reconciles(&self) -> bool {
+        true
+    }
+
+    fn reconcile<'a>(
+        &'a self,
+        _input: Value,
+        _capture: Option<&'a Classified>,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+        self.reconciled
+            .lock()
+            .unwrap()
+            .push(ctx.authorization_waits);
+        Box::pin(std::future::ready(Ok(Reconciled::landed(json!("posted")))))
+    }
+}
+
+/// Issue #3023. The reconcile of a call that passed a
+/// connect wait gets the request that the workflow dispatched last. So the
+/// tool reads one connect wait, not zero.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reconcile_reads_the_connect_waits_of_the_last_dispatch() {
+    let (_dir, db) = fresh_db();
+    let tool = Arc::new(DoubtfulAccount::default());
+    let script = vec![
+        calls(&[("g1", "github_comment", json!({}))], 1),
+        answer("posted", 1),
+    ];
+    let harness = AgentHarness::new(ScriptedModel::new(script))
+        .tool(Arc::clone(&tool) as Arc<dyn Tool>)
+        .policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+        ))
+        .reversibility_ceiling(RevMode::Enforce)
+        .unwrap();
+    let mut rt = runtime(&db, harness);
+    let mut task = task();
+    task.reversibility = Some(RevMode::Enforce);
+    let exec = sqlite::start(&mut rt, &task).unwrap();
+    let mut state = rt.run_until_blocked(exec).await.unwrap();
+    for _ in 0..8 {
+        match &state {
+            RunState::WaitingSignal(signal) if signal.starts_with("tool_authorization:") => {
+                tool.connected.store(true, Ordering::SeqCst);
+                sqlite::authorize(&mut rt, exec, signal, &AuthorizationAnswer::Connected).unwrap();
+            }
+            RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                sqlite::decide(&mut rt, exec, signal, &Approval::Approve).unwrap();
+            }
+            _ => break,
+        }
+        state = rt.run_until_blocked(exec).await.unwrap();
+    }
+    let report = report(state);
+    assert_eq!(report.stop, AgentStop::Completed);
+    assert_eq!(tool_results(&report), vec!["\"posted\"".to_owned()]);
+    assert_eq!(*tool.reconciled.lock().unwrap(), [1]);
+    assert_replays(&rt, exec).await;
 }

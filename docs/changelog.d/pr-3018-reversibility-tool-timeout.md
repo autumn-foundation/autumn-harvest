@@ -17,7 +17,8 @@ full tool time budget. Together they could pass the 10-minute
   call now has a deadline too, from the `start_to_close` of
   `agent_tool_call`, because SQLite checks that bound after the body ends.
 - A timed-out call of a tool that is neither confined nor a trusted read is
-  `Unknown` with the cause `timeout`. The model reads `outcome_unknown`. A
+  `Unknown` with the cause `timeout`. The model reads `outcome_unknown`,
+  which promises no check, because only `Enforce` reconciles the call. A
   confined tool or a trusted read is `NoEffect`, and its head does not move.
 - The timeout is a fault path, so its kind is set in every mode (M9). A run
   that meets no timeout records the same bytes as before.

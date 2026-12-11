@@ -11,7 +11,8 @@ to such a call, nor to the other outcomes that it makes itself.
   interrupted connect wait are `no_effect`.
 - A tool that the workflow runs is `effect` when it acts and `no_effect`
   when it refuses. An inline delegation whose child does not complete, and
-  a sweep whose child fails, are `unknown`.
+  a sweep whose child fails, are `unknown`. The fold and the `unknown`
+  counters read the kind of a failed sweep.
 - An interrupted call is `unknown` with the cause `interrupted`. It is
   `no_effect` when the turn recorded it as confined or as a trusted read.
   It folds as P for a shared call. Under `Enforce` it adds a pending entry,

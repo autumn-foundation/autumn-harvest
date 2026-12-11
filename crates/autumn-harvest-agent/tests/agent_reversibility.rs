@@ -2991,8 +2991,7 @@ mod tool_timeout {
             assert_eq!(text["error"], OUTCOME_UNKNOWN, "{outcome:?}");
             assert_eq!(
                 text["detail"],
-                "send_x may have taken effect. Do not call it again for this. \
-                 Harvest checks the result."
+                "send_x may have taken effect. Do not call it again for this."
             );
             let token = tool.token.lock().unwrap().clone().expect("the tool ran");
             assert!(token.is_cancelled(), "rev {rev}: the cancel fires");
@@ -6310,6 +6309,69 @@ mod pending_state {
         assert!(after.unresolved.is_empty(), "{:?}", after.unresolved);
         let current = sqlite::current_run(&rt, &agent).unwrap().unwrap();
         assert!(!listed(&rt, current), "the last answer clears it");
+
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let histories: Vec<_> = runs
+            .iter()
+            .map(|exec| (*exec, rt.load_history(*exec).unwrap()))
+            .collect();
+        replay(agent.as_str(), &histories, || {
+            harness(Vec::new(), Arc::default())
+        })
+        .await;
+    }
+
+    /// Issue #3029. An answer that arrives while the agent
+    /// is idle folds into the state at the next op, even an op that never
+    /// calls the tool. The checkpoint after that op keeps the answer, so
+    /// the next call does not ask, and the attribute goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_survives_an_op_that_does_not_call_the_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            calls(&[("c1", SEND, json!({"to": 1}))], 1),
+            answer("tried", 1),
+            answer("nothing to send", 1),
+            calls(&[("d1", SEND, json!({"to": 2}))], 1),
+            answer("sent", 1),
+        ];
+        let tool = Arc::new(Doubtful {
+            fails: Some(1),
+            ..Doubtful::default()
+        });
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(replies, Arc::clone(&tool)),
+        );
+        let agent = AgentId::new("clerk", "c-3").unwrap();
+        let (mut runs, mut waits) = (Vec::new(), Vec::new());
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send once"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        let held = state(&rt, &agent).await;
+        let first = held.unresolved[SEND].entries[0].signal.clone();
+        let current = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        rt.send_signal(current, &first, json!({"verdict": "landed"}))
+            .unwrap();
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("anything?"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        let idle = state(&rt, &agent).await;
+        assert_eq!(idle.last_answer.as_deref(), Some("nothing to send"));
+        assert!(idle.unresolved.is_empty(), "{:?}", idle.unresolved);
+        let after_idle = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        assert_ne!(after_idle, current, "the op continued as new");
+        assert!(!listed(&rt, after_idle), "the answer clears the mark");
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send again"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        assert!(
+            !reason(&waits, "d1").contains(&first),
+            "the pending gate does not ask: {waits:?}"
+        );
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("sent"));
 
         sqlite::delete(&mut rt, &agent, None).unwrap();
         sqlite::drive(&mut rt, &agent).await.unwrap();

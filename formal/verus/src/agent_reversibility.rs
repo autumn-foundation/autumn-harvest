@@ -61,6 +61,7 @@
 //!   after an earlier start. A plain write is not confined, not a trusted
 //!   read and not idempotent. A first start always runs.
 //! - V12. `classify_outcome` gives `NoEffect` exactly from bases 1 to 4.
+//!   A refusal after an earlier start is `Unknown` (`refused_path`).
 //!   The authorization arm is never `Unknown`. A call in doubt of a tool
 //!   that the harness does not hold is `Unknown`. The post-execute discard
 //!   is never `Unknown`.
@@ -2463,6 +2464,58 @@ pub proof fn theorem_the_post_execute_discard_is_never_unknown(
         } else {
             OutcomeKind::Effect
         }),
+{
+}
+
+/// The path of a call that a check of the harness refused (V11, V12).
+pub open spec fn spec_refused_path(
+    earlier_starts: u32,
+    confined: bool,
+    read_only_trusted: bool,
+) -> CallPath {
+    if earlier_starts == 0 || confined || read_only_trusted {
+        CallPath::Refused
+    } else {
+        CallPath::Rerun
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs refused_path
+pub fn refused_path(earlier_starts: u32, confined: bool, read_only_trusted: bool) -> (r: CallPath)
+    ensures
+        r == spec_refused_path(earlier_starts, confined, read_only_trusted),
+{
+    if earlier_starts == 0 || confined || read_only_trusted {
+        CallPath::Refused
+    } else {
+        CallPath::Rerun
+    }
+}
+
+/// V11 and V12. A refusal after an earlier start is never `NoEffect`,
+/// unless the harness holds each change of the tool. It is `Unknown`, as a
+/// refused re-run is. A refusal on a first start keeps basis 1.
+pub proof fn theorem_a_refusal_after_an_earlier_start_is_never_no_effect(
+    earlier_starts: u32,
+    confined: bool,
+    read_only_trusted: bool,
+    refusal_trusted: bool,
+)
+    ensures
+        (spec_classify_outcome(
+            spec_refused_path(earlier_starts, confined, read_only_trusted),
+            confined,
+            read_only_trusted,
+            refusal_trusted,
+        ) == OutcomeKind::NoEffect) <==> (earlier_starts == 0 || confined || read_only_trusted),
+        earlier_starts > 0 && !confined && !read_only_trusted ==> spec_classify_outcome(
+            spec_refused_path(earlier_starts, confined, read_only_trusted),
+            confined,
+            read_only_trusted,
+            refusal_trusted,
+        ) == OutcomeKind::Unknown,
+        spec_refused_path(earlier_starts, confined, read_only_trusted) is Rerun
+            <==> !spec_may_execute(earlier_starts, confined, read_only_trusted, false),
 {
 }
 

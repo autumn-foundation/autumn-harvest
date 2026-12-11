@@ -89,10 +89,13 @@ pub struct ToolContext {
     /// The time by which the call must end, if its attempt has a deadline
     /// (issue #2913).
     ///
-    /// The harness sets the deadline of the attempt less
+    /// A tool call gets the deadline of the attempt less
     /// [`SAVE_RESERVE`](crate::harness::SAVE_RESERVE), or sooner by the
-    /// tool time budget (issue #3018). A tool can refuse work that cannot
-    /// finish before it. Read it with [`ToolContext::time_left`].
+    /// tool time budget (issue #3018). A reconcile keeps the smaller report
+    /// reserve of five seconds instead. An attempt shorter than four
+    /// reserves keeps a quarter of the time left as its reserve. A tool can
+    /// refuse work that cannot finish before it. Read it with
+    /// [`ToolContext::time_left`].
     pub deadline: Option<Instant>,
     /// The end user that the run acts for, if the app set one (issue
     /// #2954).
@@ -255,10 +258,12 @@ pub trait Tool: std::any::Any + Send + Sync + std::fmt::Debug {
 
     /// Find out whether a call with an unknown outcome landed (issue #3014).
     ///
-    /// The harness calls it after a timeout or a re-run left the outcome of
-    /// a call unknown, and only when [`reconciles`](Self::reconciles) is
-    /// true. `ctx` holds the idempotency key of that call, and the next
-    /// [`attempt`](ToolContext::attempt). `capture` is `None` until phase 3.
+    /// The harness calls it after a call ended with an unknown outcome: a
+    /// timeout, a refused re-run or a tool error. It calls it only when
+    /// [`reconciles`](Self::reconciles) is true, and only in a run under
+    /// `Enforce` that passed the phase 2 patch. `ctx` holds the idempotency
+    /// key of that call, and the next [`attempt`](ToolContext::attempt).
+    /// `capture` is `None` until phase 3.
     ///
     /// The default checks [`idempotent`](Self::idempotent), not
     /// `reconciles`. An idempotent tool runs the call again under the same

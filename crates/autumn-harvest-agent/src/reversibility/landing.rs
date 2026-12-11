@@ -46,10 +46,12 @@ pub enum Reached<'a> {
     /// The workflow ran a tool of its own and returned this outcome. The
     /// class of the tool is its bound and its outcome class.
     Own(&'a ToolOutcome),
-    /// The workflow sent the message of a durable-peer Ask (issue #3007).
-    /// The send is the effect, so the call lands at its bound. Its reply,
-    /// a timeout included, folds as not run.
-    Sent,
+    /// The workflow sent the message of a durable-peer Ask (issue #3007),
+    /// or a sweep started its child (issue #3008). The send is the effect,
+    /// so the call lands at its bound. Its reply, a timeout included, folds
+    /// as not run. The outcome is the one that the workflow made for the
+    /// call. Under the phase 2 patch a failed sweep reads `Unknown`.
+    Sent(&'a ToolOutcome),
 }
 
 /// The landing of a call from its path and its outcome (section 5.3 of
@@ -71,7 +73,7 @@ pub const fn landed_v1(reached: &Reached<'_>) -> Landed {
     match reached {
         Reached::NotRun | Reached::Asked => Landed::Nothing,
         Reached::Interrupted(_) => Landed::Unknown,
-        Reached::Sent => Landed::Effect,
+        Reached::Sent(_) => Landed::Effect,
         Reached::Ran(outcome) => {
             if !outcome.is_error && outcome.class.is_some() {
                 Landed::Effect
@@ -197,7 +199,8 @@ const fn unknown_cause() -> ! {
 /// A workflow-run tool takes its bound as its class, so its `Effect` always
 /// lands. An interrupted call lands by the kind that the workflow made for
 /// it (P4, issue #3027). `Unknown` is P for a shared call, and `NoEffect`
-/// lands nothing. Any other path, and any call of a run without the patch,
+/// lands nothing. A sent call lands [`Landed::Unknown`] when its kind reads
+/// `Unknown`: a failed sweep. Any other path, and any call of a run without the patch,
 /// keeps [`landed_v1`]. A missing kind maps by the rule of #2995, which
 /// equals [`landed_v1`] on the same outcome.
 ///
@@ -211,11 +214,35 @@ pub fn landed(reached: &Reached<'_>, run: RevRun) -> Landed {
         // An interrupted call never reads `Effect`, so its class does not
         // matter.
         Reached::Own(outcome) | Reached::Interrupted(outcome) => (*outcome, true),
-        Reached::NotRun | Reached::Asked | Reached::Sent => {
+        // A sent call lands at its bound. Only a kind that reads `Unknown`
+        // changes that: a failed sweep (issue #3027).
+        Reached::Sent(outcome) => {
+            return if sent_unknown(run, outcome) {
+                Landed::Unknown
+            } else {
+                landed_v1(reached)
+            };
+        }
+        Reached::NotRun | Reached::Asked => {
             return landed_v1(reached);
         }
     };
     read_kind(run, outcome).map_or_else(|| landed_v1(reached), |read| landing(read.kind, classed))
+}
+
+/// Whether a sent call reads `Unknown` in a run of `run`: a failed sweep
+/// (issue #3027).
+///
+/// A sent call reads only a recorded kind. A missing kind keeps the rule
+/// of phase 1, so the send lands at its bound.
+///
+/// # Panics
+///
+/// Panics on a catch-all kind or cause, as [`read_kind`] does.
+#[must_use]
+pub fn sent_unknown(run: RevRun, outcome: &ToolOutcome) -> bool {
+    outcome.kind.is_some()
+        && read_kind(run, outcome).is_some_and(|read| read.kind == OutcomeKind::Unknown)
 }
 
 /// The landing of a known kind. `classed` is true when the call has its
@@ -272,7 +299,7 @@ pub fn fold(
         | Reached::Asked
         | Reached::Interrupted(_)
         | Reached::Own(_)
-        | Reached::Sent => bound,
+        | Reached::Sent(_) => bound,
     };
     let verified = latest.is_some_and(|class| kernel::verified(&class.basis));
     let bound_role = kernel::role_of(bound);
@@ -437,7 +464,7 @@ mod tests {
             (Reached::Ran(&dropped), Landed::Unknown),
             (Reached::Own(&ran(None, false)), Landed::Effect),
             (Reached::Own(&ran(None, true)), Landed::Unknown),
-            (Reached::Sent, Landed::Effect),
+            (Reached::Sent(&ran(None, true)), Landed::Effect),
         ];
         for (reached, landed) in cases {
             assert_eq!(landed_v1(&reached), landed, "{reached:?}");
@@ -604,7 +631,8 @@ mod tests {
             read_only_mandate: true,
             draw_effects: None,
         });
-        let (role, violation) = fold_v1(Some(&ask), &Reached::Sent, false);
+        let sent = ran(None, false);
+        let (role, violation) = fold_v1(Some(&ask), &Reached::Sent(&sent), false);
         assert_eq!((role, violation), (Some(Role::P), false));
         assert_eq!(settle(Phase::Open, role, violation), Phase::Committed);
         let (role, violation) = fold_v1(Some(&ask), &Reached::NotRun, false);
@@ -762,7 +790,7 @@ mod tests {
             Reached::NotRun,
             Reached::Asked,
             Reached::Interrupted(&interrupted),
-            Reached::Sent,
+            Reached::Sent(&interrupted),
         ] {
             assert_eq!(landed(&reached, on), landed_v1(&reached), "{reached:?}");
         }

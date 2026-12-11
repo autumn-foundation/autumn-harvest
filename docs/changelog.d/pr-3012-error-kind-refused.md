@@ -19,7 +19,9 @@ read as an unknown outcome and gate its tool.
   older build stored.
 - The refine lesson write records the text of a failed write, which names
   the kind. A refused edit keeps the name `Tool` there, so the recorded
-  bytes stay the same.
+  bytes stay the same. So does a state-memory edit, which the workflow
+  makes. Its text reaches the input of the next model turn, so a strict
+  replay of an older history still matches.
 - A memory store keeps the kind of a failed edit as text. A build before
   this change reads `refused` as `tool`.
 

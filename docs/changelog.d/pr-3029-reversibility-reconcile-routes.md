@@ -11,6 +11,9 @@ deliver it, under the reserved signal namespace of hub section 1.6.
   `POST /workflows/{id}/agent-answers/reconcile/{signal_name}` and
   `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}`.
   `audit::AGENT_ANSWER_ROUTES` now holds eight routes.
+- Each op of a durable agent folds the answers of every pending entry at
+  its start. An answer that arrives while the agent is idle then survives
+  the next continue-as-new, also when no op calls the tool.
 - Each route takes `require_admin` as a route layer, so it needs the answer
   grant. A `mutate` token and a role that names only the approval routes
   get `403`.

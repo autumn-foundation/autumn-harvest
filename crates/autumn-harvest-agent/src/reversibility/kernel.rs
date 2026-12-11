@@ -838,6 +838,29 @@ pub const fn may_execute(
     earlier_starts == 0 || confined || read_only_trusted || idempotent
 }
 
+/// The path of a call that a check of the harness refused before it ran
+/// (V11 and V12).
+///
+/// A refusal on a first start is basis 1: the call did not act. A
+/// re-dispatch is different. Its earlier start may have acted, for example
+/// on a worker with another build. So a refusal after an earlier start is
+/// [`CallPath::Rerun`], unless the harness holds each change of the tool:
+/// it is `confined` or a trusted read. `earlier_starts` is 0 when the guard
+/// is off.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn refused_path(
+    earlier_starts: u32,
+    confined: bool,
+    read_only_trusted: bool,
+) -> CallPath {
+    if earlier_starts == 0 || confined || read_only_trusted {
+        CallPath::Refused
+    } else {
+        CallPath::Rerun
+    }
+}
+
 /// How one tool call ended, as the tool-call activity or the workflow saw
 /// it (issue #3013).
 ///

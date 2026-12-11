@@ -148,7 +148,7 @@ These hub rows bind this phase:
 
 | # | Failure | Answer | Phase |
 |---|---|---|---|
-| R1 | A worker dies mid-call, and reclaim re-runs a send. | `earlier_starts >= 1`. A tool that is not confined, not trusted `ReadOnly` and not idempotent does not run. The outcome is `Unknown{Rerun}`. | 2 |
+| R1 | A worker dies mid-call, and reclaim re-runs a send. | `earlier_starts >= 1`. A tool that is not confined, not a trusted read and not idempotent does not run. The outcome is `Unknown{Rerun}`. A harness check that refuses the re-run gives the same outcome. | 2 |
 | R2 | SQLite crashes, and the open flips `RUNNING` to `PENDING`. | The flip increments `reclaims`, so the guard applies. | 2 |
 | R3 | A quarantine, then a redrive, makes a new row at attempt 1. | The full-history branch counts the earlier `ActivityStarted`. | 2 |
 | R4 | The store fails after a networked `git push` landed. | The tool is not confined. The outcome is `Effect` with a "not saved" note. No second push runs. | 2 |
@@ -265,14 +265,16 @@ Only these bases give `NoEffect`:
    or a refused authorization, because the tool asks before it acts;
 2. any failure of a confined tool, because only a recorded result moves the
    head;
-3. any failure of a compiled-in tool whose `effect()` is `ReadOnly`;
+3. any failure of a trusted read: a `ReadOnly` built-in on the fixed list,
+   whose basis is `HarnessVerified` (hub section 1.1). An app tool that
+   declares `ReadOnly` is not a trusted read;
 4. `ErrorKind::Refused` from a compiled-in tool;
 5. a reconcile result of `NotLanded`.
 
 A person's `NotLanded` answer is not a basis.
 [Section 5.5](#55-unknown-outcome-and-reconcile) says what it does.
 
-Any other error from a tool that is not confined and not `ReadOnly` is
+Any other error from a tool that is not confined and not a trusted read is
 `Unknown`. An imported tool's `Refused` is `Unknown` unless an operator
 manifest entry says otherwise.
 
@@ -349,6 +351,9 @@ outcomes, so a kind moves only the unit fold and the pending gate.
   refusal comes before any change. A refused delegation, sweep or peer send
   is `NoEffect`. A durable-peer Ask is `Effect` once its message is out. A
   started sweep is `Effect`, and a failed one is `Unknown{ToolError}`.
+  Both take the sent path, and `Reached::Sent` carries the outcome. So the
+  fold lands a failed sweep `Unknown`, and the `unknown` counters count it
+  as `tool_error`. A sent call reads only a recorded kind.
 - An inline delegation is `Effect` when its child completes. Any other end
   is `Unknown`, with the cause `Interrupted` when an interrupt ended the
   child, and `ToolError` otherwise. The workflow cannot ask a child again,
@@ -374,7 +379,10 @@ outcomes, so a kind moves only the unit fold and the pending gate.
 - The kind is `NoEffect` for a confined or trusted `ReadOnly` tool. Otherwise
   it is `Unknown{Timeout}`, reconcilable when `reconciles()` is true.
 - The model reads:
-  `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this. Harvest checks the result."}`.
+  `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this."}`.
+  The text promises no check. Only an `Enforce` run with the patch
+  reconciles the call, and `reconcile::merged` then replaces the text. Under
+  `Off` and `Shadow` nothing checks the result (section 6.1).
 
 **As built (#3018).**
 
@@ -443,9 +451,16 @@ the number of earlier claims of this activity whose handler may have started.
 
 `tool_call_with` applies the re-run guard after the harness checks and
 before `open_workspace`. The guard holds when `earlier_starts > 0`. It also
-needs a tool that is not confined, not trusted `ReadOnly` and not
+needs a tool that is not confined, not a trusted read and not
 `idempotent()`. Then the call does not run. The outcome is
 `Unknown{Rerun, attempt}`.
+
+A harness check that refuses a call with `earlier_starts > 0` is not basis
+1. The earlier start was dispatched and may have acted, for example on a
+worker with another build. So the refusal is `Unknown{Rerun, attempt}` too,
+unless the tool is confined or a trusted read. A refusal by the mandate or
+by an unknown name has no tool to prove the repeat safe, so it is always
+`Unknown{Rerun}` there. `rerun_in_doubt(true)` keeps basis 1.
 
 `StartedActivity` carries the new count into `ActivityContext`
 (`worker/activity_start.rs:628-632`, `worker/activity_task.rs:756-799`).
@@ -468,10 +483,17 @@ relied on at-least-once runs.
 - An app `ReadOnly` tool is not a trusted read, so it does not run again
   either. The `ReadOnly` crash case of section 9 sets `rerun_in_doubt(true)`
   to keep its re-run. A second case shows the refusal without it.
-- On SQLite the tool call runs as its `#[activity]` body, because the
-  closure form gets no context. `sqlite::register` puts the harness in the
-  shared state. A runtime whose shared state the app holds keeps the
-  closure, which counts no earlier start, and logs a warning.
+- On SQLite the tool call runs a body that gets its activity context,
+  through `SqliteRuntime::register_activity_with_context`. The body holds
+  the harness itself. So a runtime whose shared state the app holds, or
+  replaces after `sqlite::register`, keeps its tool calls and the guard.
+  The reconcile registers the same way.
+- A refusal by a harness check after an earlier start is not basis 1.
+  `kernel::refused_path` maps it to `CallPath::Rerun`, unless the tool is
+  confined or a trusted read. The
+  refusal then is `Unknown{Rerun}`, in every mode, and the model reads
+  `outcome_unknown`. `rerun_tests.rs` holds the cases, and V12 proves the
+  rule.
 - The Postgres row of section 9 reads the recorded outcome of the redriven
   call. The run does not go on after it, because the redrive of an
   activity leaves the workflow task of the run `FAILED`. That gap is in the
@@ -569,9 +591,10 @@ The model reads one merged result per call id:
 **As built (#3023).**
 
 - `agent_tool_reconcile` takes `ReconcileRequest { call, unknown }`. `call`
-  is the `ToolCallRequest` of the call, so the activity repeats the same
-  checks on the same request. A tool whose `reconciles()` is false is not
-  asked. The reconcile gets no workspace, so it never moves the head.
+  is the `ToolCallRequest` of the last dispatch of the call, so the
+  activity repeats the same checks on the same request. A call that passed
+  a connect wait therefore carries its `authorization_waits`. A tool
+  whose `reconciles()` is false is not asked. The reconcile gets no workspace, so it never moves the head.
 - The retry is `exponential(100, 1 s)`, so `schedule_to_close` ends the
   retries first. A retryable `ErrorKind` and a reconcile past its budget
   return the retryable error `RECONCILE_FAILED`. The budget keeps the 5 s
@@ -704,6 +727,10 @@ The model reads one merged result per call id:
   such an op, a failed op included. Any other op starts with an empty map
   and keeps the state as it was. So a later op under `Enforce` still gates.
 - No control op clears it. Continue-as-new carries it in the state.
+- Each op of a durable agent first drains the answer signals of every
+  entry in the state, whatever the op does (#3029). A run
+  passes no signal that it read to the next run. So an answer that only a
+  later call of the tool drained was lost at the checkpoint.
 - `PendingTool` gets its serde in `reversibility/pending.rs`, not in the
   kernel, because Verus checks a copy of the kernel type. Each part that
   holds nothing is left out, so a state that only asks once writes
@@ -928,7 +955,7 @@ states the contract regeneration and indexes every target.
 | # | Target | Phase |
 |---|---|---|
 | V11 | `may_execute(earlier_starts, confined, read_only_trusted, idempotent)` is false when `earlier_starts > 0` and all three flags are false. | 2 |
-| V12 | `classify_outcome` gives `NoEffect` only from bases 1 to 5. `AwaitingAuthorization` is never `Unknown`. A timeout or a non-`Refused` error of a tool that is not confined and not `ReadOnly` gives `Unknown`. The post-execute discard is never `Unknown`. | 2 |
+| V12 | `classify_outcome` gives `NoEffect` only from bases 1 to 5. `AwaitingAuthorization` is never `Unknown`. A timeout or a non-`Refused` error of a tool that is not confined and not a trusted read gives `Unknown`. The post-execute discard is never `Unknown`. A refusal after an earlier start (`refused_path`) is never `NoEffect` unless the tool is confined or a trusted read. | 2 |
 | V13 | The authorization theorems still hold. An authorization re-run has `earlier_starts == 0`. | 2 |
 | V14 | `gate(decision, pending, probe)` is monotone. Deny stays Deny. Pending in a probe refuses. Pending elsewhere gives at least `RequireApproval`. | 2 |
 | V15 | `merge(Unknown, reconciled)` is total. `NoEffect` comes only from `NotLanded`, and `Effect` only from `Landed`. | 2 |
@@ -1021,7 +1048,7 @@ Only an `Enforce` turn records that text, and no released ceiling allows
 | same | A pre-patch history with a timeout outcome replays with no reconcile and no gate. An `Enforce` history with an entry replays to the same gate decisions. `AgentState.unresolved` crosses continue-as-new. | 2 |
 | `crates/autumn-harvest-agent/tests/agent_workspace.rs` | A save failure after a non-confined tool succeeded: the tool runs once, the outcome is `Effect` with the note, the head stays. A confined sandbox still runs up to three times. | 2 |
 | same | A store failure on open re-runs the call, and the body runs once in total. | 2 |
-| `crates/autumn-harvest-agent/tests/crash_resume.rs` | A `Write` tool that is not idempotent, aborted mid-call, does not run again, and the model reads `outcome_unknown`. An idempotent tool runs again with `attempt == 2`. The `ReadOnly` case stays green. | 2 |
+| `crates/autumn-harvest-agent/tests/crash_resume.rs` | A `Write` tool that is not idempotent, aborted mid-call, does not run again, and the model reads `outcome_unknown`. An idempotent tool runs again with `attempt == 2`. An app `ReadOnly` tool is not a trusted read, so it does not run again either. | 2 |
 | `crates/autumn-harvest-agent/tests/tool_authorization.rs` | A tool asks, the user connects, and the call runs again with `earlier_starts == 0`: `AwaitingAuthorization`, then `Effect`, never `Unknown`, at most `MAX + 1` runs. | 2 |
 | `crates/autumn-harvest-agent/tests/agent_reversibility_postgres.rs` (new) | Quarantine at threshold 1, then a redrive: `agent_tool_call` sees `earlier_starts >= 1` and does not run the tool. | 2 |
 | `crates/autumn-harvest-conformance` scenario | `earlier_starts` is 0 on a first claim and at least 1 after a reclaim, on both backends. It is 0 after `release_unstarted_claim` on Postgres. | 2 |

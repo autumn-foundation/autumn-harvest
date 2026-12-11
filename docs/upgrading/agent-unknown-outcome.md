@@ -213,7 +213,7 @@ the save each had the full tool time budget. Together they could pass the
   body.
 - A timed-out call of a tool that is neither confined nor a trusted read
   is an unknown outcome. Its content is
-  `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this. Harvest checks the result."}`.
+  `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this."}`.
   Its `ToolOutcome.kind` is `unknown`, with the cause `timeout`. A
   confined tool or a trusted read keeps the old text, with the kind
   `no_effect`.
@@ -324,13 +324,17 @@ a payment could land twice.
 - Any other call does not run. Its content is the `outcome_unknown` text
   of section 4. Its `ToolOutcome.kind` is `unknown`, with the cause
   `rerun`.
+- A harness check that refuses a call with an earlier start gives the same
+  outcome, unless the tool is confined or a trusted read. The check can be
+  the mandate, an unknown tool name, the labels or the effect set, for
+  example after a deploy renamed the tool. The earlier start may have
+  acted, so the refusal is not `no_effect`.
 - `ToolContext.attempt` is now `earlier_starts() + 1`, so a re-run reads 2
   or more. A run after a connect wait is a new activity, so it reads 1.
-- On SQLite, `sqlite::register` puts the harness in the shared state of the
-  runtime. The runtime then runs the `#[activity]` body of the tool call,
-  so the call reads its context. A runtime whose shared state the app
-  holds runs the body with no context. That call counts no earlier start,
-  so it runs again after a crash, and `register` logs a warning.
+- On SQLite, `sqlite::register` registers the tool call with
+  `SqliteRuntime::register_activity_with_context`. The body reads its
+  context and holds the harness itself. So the guard holds also when the
+  app holds the shared state map, or replaces it after `register`.
 
 This applies in every mode, also to a run that does not opt in. A call that
 starts once records the same bytes as before.
@@ -340,16 +344,13 @@ starts once records the same bytes as before.
 - An app whose tools relied on the re-run after a crash or a redrive, for
   example a read declared `ReadOnly` or a write that is safe to repeat but
   not declared `idempotent()`.
-- An app that calls `SqliteRuntime::set_shared_state` after
-  `sqlite::register`, or keeps a clone of the shared state map. Its tool
-  calls lose the guard on SQLite.
 
 **What to do.** Declare `idempotent()` on a tool whose repeat under the
 same key changes nothing. That tool runs again and reads its attempt. An
 app that needs the old at-least-once runs for every tool sets
 `AgentHarness::rerun_in_doubt(true)`. The guard then stays off, and a
-write can run twice. On SQLite, call `set_shared_state` before
-`sqlite::register`.
+write can run twice. On SQLite, still call `set_shared_state` before
+`sqlite::register`, so the workflow reads the reversibility ceiling.
 
 ## 8. The workflow reads the outcome kind — BEHAVIOUR CHANGE
 

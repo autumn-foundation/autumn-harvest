@@ -54,9 +54,9 @@ pub struct UndoToken {}
 /// What a reconcile found out about a call with an unknown outcome (issue
 /// #3014).
 ///
-/// It has no serde and is not a wire type. The tool-call activity maps
-/// `Landed` to `Effect`, `NotLanded` to `NoEffect` and `Unknowable` to
-/// `Unknown`.
+/// It has no serde and is not a wire type. The reconcile activity
+/// `agent_tool_reconcile` maps `Landed` to `Effect`, `NotLanded` to
+/// `NoEffect` and `Unknowable` to `Unknown`.
 ///
 /// Build a result with [`landed`](Self::landed),
 /// [`not_landed`](Self::not_landed) or [`unknowable`](Self::unknowable).

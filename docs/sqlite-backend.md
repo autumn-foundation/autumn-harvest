@@ -240,6 +240,20 @@ rt.register_activity_with_ledger(&summarise_info(), |input| {
 });
 ```
 
+- **`register_activity_with_context(&ActivityInfo, body)`** runs the same
+  audit, but `body` is an async closure that gets the `ActivityContext` of
+  its attempt, as the `#[activity]` body does. The closure can hold its own
+  values, so a later `set_shared_state` cannot drop them. The agent crate
+  registers its tool call this way:
+
+```rust,ignore
+let tool = Arc::clone(&my_tool);
+rt.register_activity_with_context(&reserve_inventory_info(), move |ctx, input| {
+    let tool = Arc::clone(&tool);
+    Box::pin(async move { tool.run(ctx.earlier_starts(), input).await })
+});
+```
+
 - **`register_activity_raw(name, ActivitySpec::new(max_attempts, body))`** is the
   escape hatch — a hand-made body that carries no `ActivityInfo` and runs no
   audit. Use it when you don't have (or don't want) the macro companion:

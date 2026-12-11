@@ -1682,6 +1682,12 @@ impl AgentRun<'_> {
             Ok(clears) => state.pending_clears.extend(clears),
             Err(err) => fail(&mut state, &err.to_string()),
         }
+        // A reconcile answer folds into the state at each op, whatever the
+        // op does. The checkpoint after this op then keeps it, because a
+        // run passes no signal that it read to the next run.
+        if let Err(err) = crate::workflow::drain_all_answers(self.ctx, &mut state.unresolved) {
+            fail(&mut state, &err);
+        }
         // One recorded clock read per op. Replay reads the same time.
         let now = self.ctx.system_now().as_millisecond();
         self.publish(&state, self.profile.as_ref().ok(), "running", now);

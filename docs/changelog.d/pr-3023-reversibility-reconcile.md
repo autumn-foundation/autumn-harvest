@@ -8,7 +8,9 @@ Many tools can say whether a write landed. Harvest now asks them.
   `schedule_to_close` 10 minutes, exponential retry), in `activities()`
   and in `sqlite::register`. Its input is the new
   `ReconcileRequest { call, unknown }`, which refuses an unknown field.
-- The activity repeats the harness checks of the call, then calls
+- The activity repeats the harness checks of the last dispatch of the
+  call, so a call after a connect wait keeps its `authorization_waits`.
+  It then calls
   `Tool::reconcile` with the key of the call and the recorded attempt plus
   one. `Landed` is `effect`, `NotLanded` is `no_effect`, and `Unknowable`,
   a failed check or an error that is not retryable is `unknown`. A
