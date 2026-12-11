@@ -65,10 +65,25 @@ facts.
   them. Erasure does not.
 - `retain` deletes keys of the same or an older generation than the kept
   head (`workspace.rs:963-972`). Only durable ops run it
-  (`agent/mod.rs:2595-2597`, `2233-2249`).
+  (`agent/mod.rs:2718-2720`, `2323-2339`).
 - `holds_tombstone` refuses an erased source before any decoder
-  (`eval.rs:1693-1696`, `2235-2246`). App helpers read history through
-  `load_history_with_codecs` (`postgres.rs:741-754`).
+  (`eval.rs:1704-1708`, `2245-2257`). App helpers read history through
+  `load_history_with_codecs` (`postgres.rs:752-753`, in the helper at
+  `crates/autumn-harvest-agent/src/postgres.rs:746-757`) and
+  `rt.load_history` (`sqlite.rs:687-693`).
+- The refine readers use `load_history_inflated` (`postgres.rs:1395-1418`)
+  and `SqliteReader::load_history` (`sqlite.rs:432-448`). With no
+  offloader, `load_history_inflated` is `load_history_with_codecs`
+  (`crates/autumn-harvest/src/store.rs:1797-1807`).
+- Erasure reaches only terminal children on the same shard
+  (`crates/autumn-harvest/src/erase.rs:35-38`).
+- A retry of an activity counts as an earlier start
+  (`crates/autumn-harvest/src/context/activity/info.rs:155`).
+- History retention is off by default, with type and tenant overrides and
+  legal holds (`crates/autumn-harvest/src/retention/config.rs:87-108`,
+  `:283`).
+- A deleted history loads as empty
+  (`crates/autumn-harvest/src/store.rs:1444-1468`).
 - Signal-with-start attaches to a running run, and starts fresh over a
   terminal one under `AllowDuplicate`
   (`crates/autumn-harvest/src/execution/with_start.rs:43`, `59-70`).
@@ -127,7 +142,7 @@ The hub lists compensation under an operator grant as [out of scope][h08].
 | R23 | A key of one call equals the undo key of another. | The preimage is length-prefixed with a purpose byte. Verus proves it injective. | 3 |
 | R24 | A concurrent write lands between capture and execute. | `execute` enforces `If-Match v0` and fails with no effect. | 3 |
 | R25 | A concurrent write lands between forward and undo. | The restore uses `If-Match post_version`. A mismatch is `Conflict` and never overwrites. | 3 |
-| R26 | Erasure runs while a post-terminal undo waits. | The activity reads the source and returns `Erased` on a tombstone. The compensation run holds refs only. | 3 |
+| R26 | Erasure runs while a post-terminal undo waits. | The activity reads the parent chain of the source and returns `Erased` on a tombstone. The compensation run holds refs only. An erasure between the read and the inverse is a known limit ([question 12](#11-open-questions)). | 3 |
 | R27 | A post-terminal undo races a live durable agent. | `agent_compensation` refuses durable-agent runs and `CONTINUED_AS_NEW` or `MIGRATED` roots. | 3 |
 
 This record owns R12 and R23 to R27. R12 keeps its source number. It
@@ -184,6 +199,13 @@ Phase 3 adds `precondition: Option<Precondition>`, `effect_key()` and
 caller to build it with `::new` plus fields, so a new field breaks no such
 caller (`tool.rs:64-65`). A full struct literal still breaks.
 
+Phase 3 also adds `undo_deadline: Option<jiff::Timestamp>` to `ToolContext`
+(#3033). It is the latest `valid_until` and `Remote` expiry that the harness
+accepts for this call. It is `Some` only for a tool with `captures()` or
+`compensates()`, in a run whose mode is not `Off`, with a non-zero window.
+`ToolContext::new` sets `None`. `ToolContext` is not `Serialize`
+(`tool.rs:66`), so this is not a wire field.
+
 ### 5.2 Effect keys and legacy keys
 
 `effect_key()` and `compensation_key()` apply only to a tool that opts in to
@@ -230,7 +252,10 @@ pub struct Classified { class: Reversibility, basis: Basis,
                         before: Option<BeforeImage>, fence: Fence,
                         target: TargetRef /* opaque, <= 512 bytes, no secret */ }
 
-pub enum BeforeImage { Inline { value: Value }, Remote { locator: String },
+pub enum BeforeImage { Inline { value: Value },
+                       #[non_exhaustive] Remote { locator: String,
+                           #[serde(default, skip_serializing_if = "Option::is_none")]
+                           expires_at: Option<jiff::Timestamp> },
                        #[serde(other)] Unknown }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,7 +267,10 @@ pub struct UndoToken { v: u8, key: String, target: TargetRef, inverse: Inverse,
                        fence: Fence, residue: Vec<Residue> }
 
 pub enum BeforeImageRef { Workspace { head: Option<WorkspaceRef> }, Capture,
-                          Remote { locator: String }, #[serde(other)] Unknown }
+                          #[non_exhaustive] Remote { locator: String,
+                              #[serde(default, skip_serializing_if = "Option::is_none")]
+                              expires_at: Option<jiff::Timestamp> },
+                          #[serde(other)] Unknown }
 pub enum Inverse { Restore, Discard, Native { data: Value },
                    Mcp { entry_digest: String, tool: String, args: Value },
                    #[serde(other)] Unknown }
@@ -260,6 +288,14 @@ pub enum CompensationStatus { Restored, AlreadyRestored, Fenced, NotLanded,
   with an unknown `v` decodes, and `compensate` gives `Unsupported`.
 - Every `UndoToken` field after `v` takes a serde default, so a newer token
   still decodes.
+- `BeforeImage::remote(locator, expires_at)` and the matching
+  `BeforeImageRef` constructor build a `Remote` (#3033). They take a
+  timestamp, not an `Option`, so a tool cannot leave the expiry out.
+- A missing `expires_at` is invalid by rule, not by decode failure. The
+  capture is refused, or the token is refused. A strict decode error would
+  fail the run under [M7][hm].
+- `UndoToken::with_valid_until(at)` sets a tool's bound. The harness keeps
+  the minimum of it and the window, and never raises it (#3033).
 - A token from `reconcile` counts as an undo for the outcome role only after
   the harness checks it as it checks a token from `execute_effect`.
 
@@ -375,7 +411,7 @@ again, or escalates it.
   `head == newest post`, and each before equals the previous post.
 - The workflow refuses a non-tail single undo.
 - A token's window ends when the op's recorded `retain` runs
-  (`agent/mod.rs:2595-2597`). The registry drops the token there, with no
+  (`agent/mod.rs:2718-2720`). The registry drops the token there, with no
   clock. `retain`, `reset` and `erase` do not change.
 - A restore can move the head back to the op-start head, which has an older
   generation. The TLA model gets that action.
@@ -387,6 +423,8 @@ again, or escalates it.
   `MIGRATED`, and a run that is not a durable agent. A durable agent's undo
   goes through its live `tool_undo` signal only.
 - Admission takes only tokens whose unit stayed `Open` to the run end.
+- The admission activity reads the root state and workflow name through the
+  same `UndoSource` (#3034).
 - At admission, an activity re-reads the statuses of every earlier run of
   `agent_compensation:<root>`, refs only. Each continue-as-new input also
   carries the folded statuses. So a restarted run never compensates a token
@@ -405,15 +443,41 @@ again, or escalates it.
   it, and its grant check and `requested_by` stamp always run.
 - Input and history hold refs only: the source execution, call refs, the
   requester and statuses.
-- The activity `agent_tool_compensate` reads the source history through a
-  harness-installed `UndoSource`. Postgres uses `load_history_with_codecs`
-  and SQLite `rt.load_history`, so no query is new.
-- It returns `Erased` when the source holds a tombstone. It returns a status
-  and a fixed code, never tool text. So no payload copy lands outside the
-  erased run.
-- Each post-terminal token carries a finite `valid_until`, capped by a
-  harness `undo_window`. The run stays open on `undo_request:tree` until
-  each token is compensated or expired. It continues as new every 64
+- The activity `agent_tool_compensate` reads the source through the
+  `UndoSource` that `AgentHarness::undo_source` installs ([question
+  12](#11-open-questions)). Postgres uses `load_history_inflated`, and
+  SQLite uses `SqliteReader::load_history`. No query is new.
+- Its input holds refs only: `root`, `exec` and `call`. A live `tool_undo`
+  uses the same shape, with `exec` equal to `root`.
+- It reads each run on the parent chain from `exec` to `root`. A tombstone
+  in any of them gives `Erased`, before any decode.
+- A chain that does not reach `root` gives `Refused { code: "not_in_tree"
+  }`. A missing run gives `Expired`.
+- A failed read or decode gives `Refused { code: "source_unreadable" }`.
+  No reader gives `Refused { code: "undo_source_missing" }`.
+- Each of these returns before `may_execute` and before the inverse. A read
+  failure is a status, never an activity error. So a retry never turns it
+  into `InDoubt`.
+- `source_unreadable` and `undo_source_missing` leave the token `Open`. A
+  later attempt is a new activity.
+- The read and the inverse run in this one activity. A separate read
+  activity would put the token into the compensation history.
+- It returns a status and a fixed code, never tool text. So no payload copy
+  lands outside the erased run.
+- The principal and the effect bound come from the recorded source request,
+  never from the input.
+- The activity that checks a token sets `valid_until = min(tool value,
+  activity clock + undo_window)` and records it (#3033). A non-workspace
+  token always has one.
+- Admission records `Expired` for a token whose `valid_until` is absent or
+  past. It returns one `close_by`, the latest `valid_until` it admitted.
+- At each attempt, `agent_tool_compensate` checks the tombstone (`Erased`),
+  then an empty source (`Expired`), then the clock (`Expired`). All three
+  come before any compensate call. A clock miss after an earlier start of
+  the same compensate gives `InDoubt`.
+- The run waits on `undo_request:tree` behind a durable timer to
+  `close_by`. It then records `Expired` for each unfinished ref, discards
+  each `Remote` copy and completes. It continues as new every 64
   compensations.
 - A compensation is a forward call under the undo key. So
   `agent_tool_compensate` applies `may_execute(earlier_starts, ...)` with
@@ -426,6 +490,77 @@ again, or escalates it.
   only for an inverse declared idempotent under the undo key. After that the
   run fails, so a person can restart it.
 - The search attribute `agent_compensation_of` names the root.
+
+**Undo window (#3033).**
+
+```rust
+pub const DEFAULT_UNDO_WINDOW: Duration = Duration::from_hours(24);
+pub const MAX_UNDO_WINDOW: Duration = Duration::from_hours(720);
+impl AgentHarness {
+    #[must_use]
+    pub const fn undo_window(mut self, window: Duration) -> Self
+}
+```
+
+- The window W counts from the call, not from the run end.
+  `agent_tool_capture` gives the tool `ctx.undo_deadline = capture clock +
+  W`.
+- `agent_tool_effect` sets `valid_until = min(tool value, effect clock +
+  W)`. A `Reconciled::Landed` token gets the same clamp on the clock of the
+  reconcile activity (#3011).
+- The value is recorded in `ActivityCompleted.output`, and replay reads it
+  there. The activity reads W through `harness(ctx)`, never from workflow
+  code.
+- A `Remote` expiry is set at capture, before the run end is known. The run
+  end is not in history, and retention deletes it. So the call is the
+  anchor.
+- With one W per worker, expiry follows call order. That keeps the
+  newest-first stop sound.
+- The setter cuts a value above `MAX_UNDO_WINDOW` down to the cap. The
+  startup lint lists the cut. A non-zero value below one hour is kept, and
+  it fails closed.
+- `undo_window(Duration::ZERO)` turns off every non-workspace token, live
+  and post-terminal. The hub class clamp stays, so no token gets the C role.
+  Workspace undo does not change.
+- If a deploy moves W to zero between the gate and the effect, the effect
+  refuses the token. That takes the no-token violation path (R19) and fails
+  closed.
+- Only `AgentHarness` sets W. A later profile, task or manifest window may
+  only lower it, as a `min` with the harness value. It would be an additive
+  `Option<u64>` with `serde(default, skip_serializing_if =
+  "Option::is_none")`.
+- A deploy changes only the tokens minted after it.
+- A workspace token takes no window. It ends at the op `retain`, with no
+  clock ([K7][hk]).
+- In a live run, the registry drops a token at `valid_until`. A `tool_undo`
+  on it gives `Expired`.
+- `Expired` is final for that token, and it is not a success. The
+  newest-first pass stops there, and older tokens of the tree stay.
+- A later request after `close_by` starts a fresh run under
+  `AllowDuplicate`. Its admission re-reads the earlier statuses.
+- From `valid_until` on, `rev_at` reads `Irreversible` (V24).
+- No `CompensationStatus` is new. An `Expired` counter follows the replay
+  suppression of `reversibility::metrics`.
+- W is read only by `agent_tool_capture`, `agent_tool_effect`, the
+  reconcile check, `agent_tool_compensate` and the opted-in model-turn
+  clamp. So a run that is `Off` or does not opt in records the same bytes.
+- `close_by` is a timestamp in `agent_compensation` history, not payload.
+  So the run still holds refs and codes only.
+
+Retention has no pin ([K7][hk]). The worker cannot read
+`RetentionConfig`, and a deleted source gives `Expired`. So the operator
+keeps the history retention at W or longer for these:
+
+- the source workflow type;
+- `agent_compensation`;
+- each tenant override that can match either of them. A tenant override
+  wins over a type override.
+
+A restart that cannot see the earlier statuses of a failed
+`agent_compensation` run could run an unfenced inverse twice. Retention
+counts from close, and a compensation run closes after the forward call.
+So retention of W or longer is enough. A legal hold extends retention, never
+the window.
 
 **Principal.** Compensation runs under the forward's recorded
 `ToolCallRequest.principal`, never a wider grant. When `compensate` raises
@@ -461,8 +596,11 @@ Harvest erasure does not reach it, so the design bounds its life:
   `valid_until`.
 - A `discard_before_image` step deletes the copy. It runs on compensation,
   on expiry and on erasure of the source execution, under a fixed hook.
-- A tool that cannot delete the copy may not use `Remote`. Its class is
-  capped at `Residue`.
+- A tool whose target does not itself delete the copy at `expires_at` may
+  not use `Remote`. Its class is capped at `Residue` (#3033).
+- Capture refuses an expiry later than `ctx.undo_deadline` as `NoEffect`.
+  A token whose `Remote` expiry is later than its `valid_until` gets no C
+  role and counts a violation.
 
 ### 5.5 Memory compensation and legacy keys
 
@@ -532,10 +670,10 @@ section][h4] states the contract regeneration and indexes every target.
 | V18 | Under a monotonic counter, the fence branch restores or deletes only at `post_version`. It bumps at `v0`. It leaves the forward precondition false in every branch. This holds for `VersionCas` and `KeyedCreate`. | 3 |
 | V19 | `IfPresent` admits compensation only on a key-provenance predicate. An unknown reconcile gives P and escalation. | 3 |
 | V20 | A token compensates at most once, across a re-dispatch, a retry after the inverse landed, and a restart of `agent_compensation`. A terminal status or `InDoubt` never schedules a second compensate. | 3 |
-| V21 | Post-terminal admission refuses a non-terminal, `CONTINUED_AS_NEW` or `MIGRATED` root, a durable-agent run, and a token of a committed unit. | 3 |
+| V21 | Post-terminal admission refuses a non-terminal, `CONTINUED_AS_NEW` or `MIGRATED` root, a durable-agent run, and a token of a committed unit. It also refuses a token whose `valid_until` is absent or past (#3033). | 3 |
 | V22 | Compensation is newest-first within a tree and stops at the first status that is not a success. No backward compensation follows a pivot. | 3 |
 | V23 | An accepted class is at most the bound. Only a basis with an enforced precondition lowers it. A workspace tool that is not confined has no `HarnessVerified` basis. | 3 |
-| V24 | `rev_at(t)` is non-decreasing in `t`. | 3 |
+| V24 | `rev_at(t)` is non-decreasing in `t`. The clamp `min(tool, anchor + window)` never raises a tool's bound, and a kept `Remote` expiry is at most `valid_until` (#3033). The kernel fn is `undo_valid_until` in `reversibility/kernel.rs`. | 3 |
 
 TLA, phase 3: `formal/tla/AgentWorkspaceRetention.tla` gets the action
 "head := op-start head within the op". No `retain` or `reset` attempt, a stale
@@ -562,7 +700,8 @@ byte-identical histories for a run with no opt-in.
 
 | File | Case | Phase |
 |---|---|---|
-| `crates/autumn-harvest-agent/src/reversibility/` unit tests | `("r", 2, "3:c")` and `("r:2", 3, "c")` both join naively to `"r:2:3:c"`, and their forward keys differ. `fwd("x#undo")` differs from `undo("x")`. | 3 |
+| `crates/autumn-harvest-agent/src/reversibility/` unit tests | A window above `MAX_UNDO_WINDOW` is cut to it. Zero and small values are kept (#3033). | 3 |
+| same | `("r", 2, "3:c")` and `("r:2", 3, "c")` both join naively to `"r:2:3:c"`, and their forward keys differ. `fwd("x#undo")` differs from `undo("x")`. | 3 |
 | same | An unknown `Precondition`, `BeforeImageRef` or `Inverse` kind decodes to its catch-all. An `UndoToken` with an unknown `v` decodes, and `compensate` gives `Unsupported`. | 3 |
 | same | A tool-written token in `Reconciled::Landed` with a wrong key is refused and does not set the C role (#3011). | 3 |
 | `crates/autumn-harvest-agent/tests/agent_reversibility.rs` | An old fleet without `agent_tool_effect` never runs a request with a precondition. | 3 |
@@ -572,6 +711,14 @@ byte-identical histories for a run with no opt-in.
 | same | An eventually consistent placement returns `Unknowable`, never `NotLanded`. | 3 |
 | same | A missing echo on a capture-lowered call halts the run with a violation. | 3 |
 | same | A post-terminal undo with the source erased mid-request returns `Erased`. The compensation history holds no source payload. | 3 |
+| same | A child token whose root or ancestor is erased gives `Erased`, while the child on another shard is not erased. A ref outside the tree of `root` gives `Refused { code: "not_in_tree" }` (#3034). | 3 |
+| same | A source read with identity codecs over encrypted rows gives `Refused { code: "source_unreadable" }`. No inverse runs, and the token stays `Open`. A later request compensates on a new activity (#3034). | 3 |
+| same | A token past `valid_until` gives `Expired`, `compensate` never runs, and older tokens stay. A clock miss after an earlier start gives `InDoubt` (#3033). | 3 |
+| same | A tool `valid_until` later than the window is lowered. An earlier one is kept (#3033). | 3 |
+| same | A `Remote` expiry later than `undo_deadline` at capture gives `NoEffect` with a violation. A token whose `Remote` expiry is later than its `valid_until` gets no C role, with a violation (#3033). | 3 |
+| same | `undo_window(ZERO)` keeps the clamp and mints no non-workspace token. A workspace suffix undo still works (#3033). | 3 |
+| same | A source deleted by retention gives `Expired`. An erased source gives `Erased`, before any clock check (#3033). | 3 |
+| same | `agent_compensation` closes at `close_by` and discards each `Remote` copy (#3033). | 3 |
 | same | Admission refuses a post-terminal undo for a durable-agent run, a `CONTINUED_AS_NEW` root and a committed unit. | 3 |
 | same | Two concurrent undo requests for one tree attach to one run, newest-first. The run continues as new after 64 compensations. | 3 |
 | same | The compensation run fails, and a person restarts it. No token compensates twice. A transport error after the inverse landed gives `InDoubt`, with no retry. | 3 |
@@ -607,7 +754,11 @@ with `unit_committed` after a memory write commits the unit.
 - Ships: `agent_tool_capture`, `agent_tool_effect`, preconditions, fences
   and `IfPresent`.
 - Ships: the registry, `tool_undo` and the workspace suffix undo.
-- Ships: `agent_compensation` with `UndoSource`, and `undo_authorization`.
+- Ships: `agent_compensation`, the sealed `UndoSource` with its Postgres
+  and SQLite readers, `AgentHarness::undo_source`, and
+  `undo_authorization`.
+- Ships: `AgentHarness::undo_window`, `ToolContext.undo_deadline` and
+  `UndoToken::with_valid_until`.
 - Ships: the `undo` answer routes with the decode of the undo request, and
   the post-terminal route, on both backends. `agent_compensation` is
   already in `RESERVED_WORKFLOW_TYPES`: the reserved-namespace fix put it
@@ -632,11 +783,87 @@ reach the inverse? This needs an ADR 0022 amendment. O27 rejects it for v1.
 **10.** The default `undo_window` for post-terminal tokens trades storage
 and erasure scope against review latency.
 
+Answer (#3033):
+
+- The window runs from the call, with a default of 24 hours and a cap of
+  30 days. A short window fails closed, because a late undo gets `Expired`.
+  A long default adds exposure that cannot be pulled back from minted
+  tokens.
+- 24 hours covers review on the same working day. An operator raises it from
+  evidence. The 30-day cap bounds the life of a remote copy that erasure
+  left behind.
+- The call is the anchor, because a `Remote` expiry is set at capture. The
+  run end is not in history, and retention deletes it.
+- The setting is on `AgentHarness` only. Only durable agents read a profile,
+  and any client fills the task of a generic start. A later setting only
+  lowers it, and a tool lowers it through its token.
+- Zero turns off remote tokens and keeps the class clamp. So zero can only
+  narrow, and no live token on a durable agent loses its clock.
+- Workspace tokens end at `retain`, because history is their fence.
+- There is no retention pin, so a deleted source gives `Expired`. The worker
+  cannot read the engine retention config.
+- The operator keeps the retention of the source type, of
+  `agent_compensation` and of each tenant override at W or longer. Otherwise
+  a restart could lose the earlier statuses and run an inverse twice.
+- Erasure gives `Erased` first, so the window never revives an erased
+  source.
+- The target enforces the `Remote` expiry, because no Harvest run is sure to
+  be alive at that time.
+- An expired token gives `Expired` with no tool call, and the run closes at
+  `close_by`. A clock miss after an earlier start gives `InDoubt`, because
+  the inverse may have landed.
+
+Decided in #3033.
+
 **11.** Cross-op workspace undo for durable agents, and post-terminal undo
 of `agent_loop` workspace tokens, need a pin key form and TLA work.
 
 **12.** Does `UndoSource` belong on `AgentHarness`, or is it a narrower
 trait that each backend's history reader implements?
+
+Answer (#3034): a narrow sealed trait, in an `AgentHarness` slot.
+
+- `UndoSource` lives in `reversibility/source.rs`. Its read sits on a
+  private supertrait. No code outside the crate can call or implement it.
+  An app reader could return a cached copy from before an erasure, or a
+  made-up principal.
+- `postgres::Sources` and `sqlite::Sources` implement it. They are the
+  refine readers, so no reader is new.
+- `AgentHarness::undo_source` installs it in its own field, apart from
+  `refine_sources`. One install never grants the other.
+- The read returns the stored state, the workflow name and id, the parent
+  and the decoded history. Admission needs the raw state and the name. A
+  private function finds the forward call. Phase 4 reads `entry_digest`
+  there, so the trait does not change.
+- Postgres decodes with the worker codecs and inflates offloaded fields.
+  Otherwise an offloaded token would not decode. SQLite has no codec.
+- The reader keeps no cache and never writes. So `harvest_events` gains no
+  rewriter.
+- `holds_tombstone` moves out of the `eval` module. The compensator and
+  `eval::task_of` share it, so one predicate exists.
+- The check walks the parent chain from `exec` to `root`, because erasure
+  reaches only terminal children on the same shard.
+- A read failure is a recorded status, never an activity error. A retry
+  would count as an earlier start and give a false `InDoubt`.
+- Only `agent_tool_compensate` and the admission activity read the source.
+  The `agent_compensation` workflow code never does, so replay is not
+  affected.
+- An Off run never schedules these activities, so it records the same bytes.
+
+Known limits, recorded against R26:
+
+- An erasure that commits between the read and the inverse is not closed.
+  The window is one activity attempt, because the reader keeps no cache.
+- A live suffix undo reads the chain once per token. The history cap bounds
+  it.
+- `sqlite::Sources` needs a file path. An in-memory database disables undo,
+  and fails closed.
+- A `PostgresAgents` with the wrong codecs fails closed as
+  `source_unreadable`.
+- Retention can delete the source before `valid_until`, which gives
+  `Expired`. [Question 10](#11-open-questions) sets the retention rule.
+
+Decided in #3034.
 
 **13.** Should the harness forbid detached tasks in a tool that declares a
 fence?

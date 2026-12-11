@@ -463,7 +463,7 @@ its rows, defaults and notes:
   `Classified` and `UndoToken`, `ErrorKind::Refused`, and
   `ToolContext.attempt` and `ToolContext.approval`;
 - [phase 3][p3]: `compensates`, `captures`, `classify`, `execute_effect` and
-  `compensate`, and the `ToolContext` precondition and keys.
+  `compensate`, and the `ToolContext` precondition, keys and undo deadline.
 
 ### 1.3 Wire shapes
 
@@ -1704,7 +1704,8 @@ This record keeps the cross-cutting questions. The other questions keep
 their numbers and live in the phase records:
 
 - 1 to 7: the [phase 2 record][p2];
-- 9 to 15, 23 and 24: the [phase 3 record][p3];
+- 9 to 15, 23 and 24: the [phase 3 record][p3]. #3033 closed 10, and
+  #3034 closed 12;
 - 17, 18, 20 and 21: the [phase 1 record][p1]. #2981 closed 20, and
   #2982 closed 21 in [section 1.3](#13-wire-shapes). #2994 narrowed 18;
 - 19 and 22: the [phase 0 record][p0]. #2980 closed 22;
