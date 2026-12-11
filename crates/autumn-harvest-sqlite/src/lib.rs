@@ -531,6 +531,11 @@
 //!   neither honors nor rejects it. This backend drops it silently. A
 //!   continue-as-new chain (issue #2023) therefore runs with no chain cap.
 //!
+//! Postgres honours `sla` and `chain_execution_timeout`, so each one is a gap.
+//! The parity guard of the runtime lists each refused or ignored field with
+//! its issue. It fails on a field that it does not list. See "The parity
+//! guard" in `docs/sqlite-backend.md`.
+//!
 //! Honoring the rejected admission gates is real, out-of-v0.1-scope work tracked
 //! as issue #1068 follow-ups — hence rejection rather than a partial,
 //! silently-wrong implementation.
@@ -863,6 +868,7 @@ mod operator;
 mod overlay_log;
 mod query;
 mod queue;
+mod refusal;
 mod retention;
 mod runtime;
 mod schedule;

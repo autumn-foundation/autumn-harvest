@@ -30,6 +30,12 @@ use serde_json::{Value, json};
 use crate::commands::CommandKind as K;
 use crate::scenario::{Scenario, Step};
 
+pub use crate::dags::{
+    dag_binds_one_upstream, dag_compensation, dag_condition, dag_gate_times_out_and_continues,
+    dag_gate_times_out_and_fails, dag_map_collects_a_failure, dag_maps_and_fails_fast,
+    dag_merges_upstreams, dag_signal_gate, dag_task_options, dag_trigger_rules,
+};
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -133,6 +139,7 @@ fn gated_activities() -> Vec<ActivityInfo> {
 pub fn all_activities() -> Vec<ActivityInfo> {
     let mut all = shared_activities();
     all.push(gated_retry_info());
+    all.extend(crate::dags::activities());
     all
 }
 
@@ -1031,7 +1038,7 @@ pub async fn acquires_beside_timer(ctx: &WorkflowContext, _n: i64) -> Result<(),
 
 /// A mutex acquire that shares its batch with a timer.
 ///
-/// Postgres accepts it. `SQLite` cannot replay the grant in that position.
+/// `ctx.timer` emits `StartTimer`. Postgres refuses an acquire beside it too.
 pub fn rejects_acquire_beside_timer() -> Scenario {
     Scenario::new(
         "rejects_acquire_beside_timer",
@@ -1059,6 +1066,31 @@ pub fn rejects_local_activity_beside_timer() -> Scenario {
         "rejects_local_activity_beside_timer",
         "local_beside_timer",
         || vec![local_beside_timer_info()],
+        &[],
+    )
+    .activities(shared_activities)
+    .rejected("RunLocalActivity")
+}
+
+#[workflow]
+pub async fn joins_two_local_activities(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let info = local_double_info();
+    let (a, b) = tokio::join!(
+        ctx.execute_local_activity::<_, i64>(&info, n),
+        ctx.execute_local_activity::<_, i64>(&info, n + 1),
+    );
+    Ok(a.map_err(err)? + b.map_err(err)?)
+}
+
+/// Two local activities in one batch.
+///
+/// Postgres runs the last one inline and the others on a later cycle.
+/// `SQLite` runs one local activity per batch.
+pub fn rejects_two_local_activities() -> Scenario {
+    Scenario::new(
+        "rejects_two_local_activities",
+        "joins_two_local_activities",
+        || vec![joins_two_local_activities_info()],
         &[],
     )
     .activities(shared_activities)

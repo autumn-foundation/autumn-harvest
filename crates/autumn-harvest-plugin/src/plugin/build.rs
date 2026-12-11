@@ -25,112 +25,212 @@ use super::startup::start_harvest_runtime;
 use super::{HarvestPlugin, HarvestRuntimeSlot};
 
 impl HarvestPlugin {
+    /// Each option that the SQLite build checks, and whether `self` sets it.
+    ///
+    /// Each check is listed whatever the cargo features. Only its test reads
+    /// a feature. So the parity guard sees every refusal on every build.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn sqlite_option_checks(&self) -> Vec<crate::sqlite::OptionCheck> {
+        use crate::sqlite::OptionCheck as Check;
+        let mut checks = vec![
+            // MCP, webhooks and connectors start runs through the SQLite
+            // handle (issue #2471). A field that SQLite cannot honour is
+            // refused here.
+            Check::new(
+                "#[webhook(queue = ..)]: one SQLite writer drains every queue",
+                2948,
+                self.webhook_sets_a_queue(),
+            ),
+            Check::new(
+                "SourceBinding::queue: one SQLite writer drains every queue",
+                2948,
+                self.connector_sets_a_queue(),
+            ),
+            Check::new(
+                "a Starts connector binding in BrokerCoordinates mode: SQLite has no start \
+                 idempotency table. Use IdempotencyMode::WorkflowId",
+                2948,
+                self.connector_coordinates_starts(),
+            ),
+            Check::new(
+                "HarvestPlugin::with_metrics_scrape",
+                2946,
+                self.metrics_scrape_set(),
+            ),
+            Check::new(
+                "HarvestPlugin::synthetic_canary",
+                2946,
+                self.canary_config.is_some(),
+            ),
+            Check::new(
+                "HarvestPlugin::agent_overlay_store",
+                2947,
+                self.agent_overlay_store.is_some(),
+            ),
+            // This backend stores no codec envelope, so a read has nothing to
+            // decode. The option would only look like a protection.
+            Check::new(
+                "HarvestPlugin::decode_payloads_on_read",
+                2945,
+                self.decode_payloads_on_read,
+            ),
+            // The SQLite worker reads no cost hold, so a held type would run
+            // (autumn#1720).
+            Check::new(
+                "HarvestPlugin::cost_deferrable_activities",
+                2947,
+                !self.cost_deferral.activities.is_empty(),
+            ),
+            crate::sqlite::tenant_check(&self.builder, self.sqlite_per_tenant),
+        ];
+        checks.extend(crate::sqlite::builder_checks(&self.builder));
+        checks
+    }
+
+    #[cfg(all(feature = "sqlite", feature = "webhooks"))]
+    fn webhook_sets_a_queue(&self) -> bool {
+        self.webhook_triggers.iter().any(|t| t.queue.is_some())
+    }
+
+    #[cfg(all(feature = "sqlite", not(feature = "webhooks")))]
+    #[allow(clippy::unused_self)]
+    const fn webhook_sets_a_queue(&self) -> bool {
+        false
+    }
+
+    #[cfg(all(feature = "sqlite", feature = "connectors"))]
+    fn connector_sets_a_queue(&self) -> bool {
+        self.connectors.iter().any(|c| c.binding.queue.is_some())
+    }
+
+    #[cfg(all(feature = "sqlite", not(feature = "connectors")))]
+    #[allow(clippy::unused_self)]
+    const fn connector_sets_a_queue(&self) -> bool {
+        false
+    }
+
+    #[cfg(all(feature = "sqlite", feature = "connectors"))]
+    fn connector_coordinates_starts(&self) -> bool {
+        sqlite_coordinate_starts(&self.connectors, self.builder.workflow_infos())
+    }
+
+    #[cfg(all(feature = "sqlite", not(feature = "connectors")))]
+    #[allow(clippy::unused_self)]
+    const fn connector_coordinates_starts(&self) -> bool {
+        false
+    }
+
+    #[cfg(all(feature = "sqlite", feature = "metrics"))]
+    const fn metrics_scrape_set(&self) -> bool {
+        self.metrics_scrape_enabled
+    }
+
+    #[cfg(all(feature = "sqlite", not(feature = "metrics")))]
+    #[allow(clippy::unused_self)]
+    const fn metrics_scrape_set(&self) -> bool {
+        false
+    }
+
     /// Build on the SQLite backend (issue #2467).
     ///
     /// Each option that this backend cannot honour yet is collected with
     /// its issue. `crate::sqlite::build` then refuses them all in one panic.
+    ///
+    /// The destructure has no `..`. A new plugin field is a compile error
+    /// here until its author decides what SQLite does with it.
     #[cfg(feature = "sqlite")]
     pub(super) fn build_sqlite(self, app: AppBuilder) -> AppBuilder {
-        let mut refused: Vec<(&'static str, u32)> = Vec::new();
-        let mut refuse = |set: bool, option: &'static str, issue: u32| {
-            if set {
-                refused.push((option, issue));
-            }
-        };
-        // MCP, webhooks and connectors start runs through the SQLite handle
-        // (issue #2471). A field that SQLite cannot honour is refused here.
-        #[cfg(feature = "webhooks")]
-        refuse(
-            self.webhook_triggers.iter().any(|t| t.queue.is_some()),
-            "#[webhook(queue = ..)]: one SQLite writer drains every queue",
-            crate::sqlite::EPIC_ISSUE,
+        let refused: Vec<(&'static str, u32)> = self
+            .sqlite_option_checks()
+            .into_iter()
+            .filter(|check| check.set)
+            .map(|check| (check.option, check.issue))
+            .collect();
+        let Self {
+            builder,
+            api_path,
+            api_middleware,
+            mcp_tool_middleware,
+            mcp_tools_enabled,
+            mcp_tools_prefix,
+            mcp_tasks_enabled,
+            mcp_tasks_path,
+            // Refused above when set.
+            decode_payloads_on_read: _,
+            role_auth_enabled,
+            api_tokens_enabled,
+            authorizer,
+            api_rate_limit,
+            roles,
+            #[cfg(feature = "oidc")]
+            oidc,
+            allow_unauthenticated_mutations,
+            // These tune Postgres machinery that SQLite does not have.
+            status_thresholds: _,
+            durable_route_max_waiters: _,
+            durable_route_max_chain_steps: _,
+            durable_route_max_streams: _,
+            require_embedded_harvest_mode: _,
+            // Refused above when set.
+            canary_config: _,
+            agent_overlay_store: _,
+            cost_deferral: _,
+            #[cfg(feature = "metrics")]
+                metrics_scrape_enabled: _,
+            #[cfg(feature = "webhooks")]
+            webhook_triggers,
+            #[cfg(feature = "connectors")]
+            connectors,
+            sqlite_path,
+            sqlite_per_tenant,
+            sqlite_tenant_replica,
+        } = self;
+        #[cfg(not(feature = "mcp"))]
+        let _ = (
+            mcp_tool_middleware,
+            mcp_tools_enabled,
+            mcp_tools_prefix,
+            mcp_tasks_enabled,
+            mcp_tasks_path,
         );
-        #[cfg(feature = "connectors")]
-        {
-            refuse(
-                self.connectors.iter().any(|c| c.binding.queue.is_some()),
-                "SourceBinding::queue: one SQLite writer drains every queue",
-                crate::sqlite::EPIC_ISSUE,
-            );
-            refuse(
-                sqlite_coordinate_starts(&self.connectors, self.builder.workflow_infos()),
-                "a Starts connector binding in BrokerCoordinates mode: SQLite has no start \
-                 idempotency table. Use IdempotencyMode::WorkflowId",
-                crate::sqlite::EPIC_ISSUE,
-            );
-        }
-        #[cfg(feature = "metrics")]
-        refuse(
-            self.metrics_scrape_enabled,
-            "HarvestPlugin::with_metrics_scrape",
-            crate::sqlite::EPIC_ISSUE,
-        );
-        refuse(
-            self.canary_config.is_some(),
-            "HarvestPlugin::synthetic_canary",
-            crate::sqlite::EPIC_ISSUE,
-        );
-        refuse(
-            self.agent_overlay_store.is_some(),
-            "HarvestPlugin::agent_overlay_store",
-            crate::sqlite::EPIC_ISSUE,
-        );
-        // This backend stores no codec envelope, so a read has nothing to
-        // decode. The option would only look like a protection.
-        refuse(
-            self.decode_payloads_on_read,
-            "HarvestPlugin::decode_payloads_on_read",
-            crate::sqlite::EPIC_ISSUE,
-        );
-        // The SQLite worker reads no cost hold, so a held type would run
-        // (autumn#1720).
-        refuse(
-            !self.cost_deferral.activities.is_empty(),
-            "HarvestPlugin::cost_deferrable_activities",
-            crate::sqlite::EPIC_ISSUE,
-        );
-        refused.extend(crate::sqlite::tenant_refusals(
-            &self.builder,
-            self.sqlite_per_tenant,
-        ));
         // The SQLite driver is the only writer, so no role moves it. A role
         // can still name a Harvest capability.
         crate::sqlite::build(
             crate::background::declare_capabilities(app),
             crate::sqlite::SqliteParts {
-                builder: self.builder,
-                api_path: self.api_path,
-                api_middleware: self.api_middleware,
-                allow_unauthenticated_mutations: self.allow_unauthenticated_mutations,
-                path: self.sqlite_path,
-                per_tenant: self.sqlite_per_tenant,
-                tenant_replica: self.sqlite_tenant_replica,
+                builder,
+                api_path,
+                api_middleware,
+                allow_unauthenticated_mutations,
+                path: sqlite_path,
+                per_tenant: sqlite_per_tenant,
+                tenant_replica: sqlite_tenant_replica,
                 auth: crate::api::AdminAuthLayers {
-                    api_tokens: self.api_tokens_enabled,
-                    read_only_role: self.role_auth_enabled,
-                    authorizer: self.authorizer,
-                    rate_limit: self.api_rate_limit,
-                    roles: self.roles,
+                    api_tokens: api_tokens_enabled,
+                    read_only_role: role_auth_enabled,
+                    authorizer,
+                    rate_limit: api_rate_limit,
+                    roles,
                 },
                 #[cfg(feature = "mcp")]
                 mcp: McpMount {
-                    tools: self.mcp_tools_enabled,
-                    tasks: self.mcp_tasks_enabled,
-                    middleware: self.mcp_tool_middleware,
-                    tools_prefix: self.mcp_tools_prefix,
-                    tasks_path: self.mcp_tasks_path,
+                    tools: mcp_tools_enabled,
+                    tasks: mcp_tasks_enabled,
+                    middleware: mcp_tool_middleware,
+                    tools_prefix: mcp_tools_prefix,
+                    tasks_path: mcp_tasks_path,
                     roles: None,
                     #[cfg(feature = "oidc")]
                     oidc: None,
                     api_path: None,
-                    role_auth_enabled: self.role_auth_enabled,
+                    role_auth_enabled,
                 },
                 #[cfg(feature = "webhooks")]
-                webhooks: self.webhook_triggers,
+                webhooks: webhook_triggers,
                 #[cfg(feature = "connectors")]
-                connectors: self.connectors,
+                connectors,
                 #[cfg(feature = "oidc")]
-                oidc: self.oidc,
+                oidc,
                 refused,
             },
         )

@@ -8,6 +8,7 @@ mod commands;
 mod compare;
 mod corpus;
 mod coverage;
+mod dags;
 mod pg;
 mod runner;
 mod scenario;
@@ -92,6 +93,18 @@ corpus! {
         rejects_unawaited_activity_in_last_cycle,
         rejects_unawaited_timer_in_last_cycle,
         rejects_unawaited_signal_wait_in_last_cycle,
+        rejects_two_local_activities,
+        dag_binds_one_upstream,
+        dag_merges_upstreams,
+        dag_maps_and_fails_fast,
+        dag_map_collects_a_failure,
+        dag_trigger_rules,
+        dag_condition,
+        dag_compensation,
+        dag_signal_gate,
+        dag_gate_times_out_and_continues,
+        dag_gate_times_out_and_fails,
+        dag_task_options,
     }
     defects {
         same_cycle_signal_to_new_child =>

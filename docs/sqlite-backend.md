@@ -1487,8 +1487,37 @@ implementation never ships.
   multi-server crash recovery and push wake-ups: #2948.
 - Sharding, the Vantage write pages and dead letters: #2949.
 
-#2942 adds the CI guard: a refusal list that can only shrink. DAGs shipped
-under #2934. Schedules and retention shipped under issue #2031.
+The silent gaps have issues too. `#[workflow(sla)]` (#2946), a code
+schedule's `jitter` (#2940) and an activity's `default_queue` routing
+(#2948) are accepted and ignored. A workflow's `chain_execution_timeout` is
+accepted and ignored too. It has no child issue yet, so it cites the epic.
+
+### The parity guard (issue #2942)
+
+CI fails on a gap that no allow list names. Each list is in a test, and
+each entry names its issue:
+
+| Surface | Guard | List |
+|---|---|---|
+| `WorkflowInfo`, `ActivityInfo`, `WorkflowSchedule` and the schedule override | `runtime/parity.rs` in this crate | `RUNTIME_GAPS` |
+| Command shapes | `coverage.rs` in `autumn-harvest-conformance` | `COMMAND_GAPS` |
+| Plugin options | `sqlite/parity.rs` in `autumn-harvest-plugin` | `OPTION_GAPS` |
+| Management routes | `tests/sqlite_plugin/route_parity.rs` | `ROUTE_GAPS` |
+
+Each guard also fails on a stale entry. So when a gap closes, its entry
+goes in the same change. `cargo xtask audit parity-gaps` fails a change
+that adds an entry, so a list only shrinks.
+
+The registration and schedule refusals are tables. The code refuses
+through the table, and the guard reads the same table. A census
+destructures each option struct with no `..`, so a new Postgres field does
+not compile until its author classifies it. A field is honoured, inert,
+refused or ignored. An ignored field is a gap.
+
+A command shape that Postgres refuses too is not a gap. `coverage.rs`
+lists each one in `POSTGRES_RULES`, with its evidence.
+
+DAGs shipped under #2934. Schedules and retention shipped under issue #2031.
 `HarvestPlugin` serves the core management routes on this backend since
 issue #2467. See [`sqlite-plugin.md`](sqlite-plugin.md).
 
@@ -1521,7 +1550,8 @@ Read them with `SqliteReader::workflow_logs`, `count_workflow_logs` and
 The `autumn-harvest-conformance` crate runs one corpus of workflows on both
 backends. Each scenario must give the same outcome and a replay-equivalent
 history. Each primitive that this backend rejects must fail loudly, by name.
-A guard fails when a command that this backend accepts has no scenario. See
+A guard fails when a command that this backend accepts has no scenario.
+Each `#[dag]` feature has a scenario too (issue #2942). See
 [`crates/autumn-harvest-conformance/README.md`](../crates/autumn-harvest-conformance/README.md).
 
 ---

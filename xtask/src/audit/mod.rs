@@ -20,6 +20,7 @@ pub mod ledger_profiles;
 pub mod libpq_keyword_sync;
 pub mod mixed_version_contract;
 pub mod openapi_response_coverage;
+pub mod parity_gaps;
 pub mod required_migration_versions_sync;
 pub mod root_files;
 pub mod shard_weight_drift;
@@ -70,6 +71,7 @@ pub enum Command {
     MixedVersionContract(mixed_version_contract::Args),
     /// Port of `docs/audits/openapi-response-coverage.py`.
     OpenapiResponseCoverage(openapi_response_coverage::Args),
+    ParityGaps(parity_gaps::Args),
     /// Port of `docs/audits/required-migration-versions-sync.py`.
     RequiredMigrationVersionsSync(required_migration_versions_sync::Args),
     /// Port of `docs/audits/root-files.py`.
@@ -118,6 +120,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::LibpqKeywordSync(args) => libpq_keyword_sync::run(args),
         Command::MixedVersionContract(args) => mixed_version_contract::run(args),
         Command::OpenapiResponseCoverage(args) => openapi_response_coverage::run(args),
+        Command::ParityGaps(args) => parity_gaps::run(args),
         Command::RequiredMigrationVersionsSync(args) => required_migration_versions_sync::run(args),
         Command::RootFiles(args) => root_files::run(args),
         Command::ShardWeightDrift(args) => shard_weight_drift::run(args),

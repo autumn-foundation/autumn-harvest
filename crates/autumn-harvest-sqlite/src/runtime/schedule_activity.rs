@@ -20,7 +20,8 @@ use super::support::duration_to_millis_saturating;
 /// LOUDLY. None is silently ignored.
 /// - `activity_id`/`name`/`input`/`queue`: honored and persisted onto the task
 ///   row. One worker drains all queues in a single process, so `queue`
-///   *routing* is a no-op. It is still recorded for fidelity.
+///   *routing* is a no-op. It is still recorded for fidelity. An empty
+///   `queue` is recorded as `default`, as on Postgres.
 /// - `retry_policy_override`: honored IN FULL (issue #1069). The WHOLE policy
 ///   is serialized onto the task row (`retry_policy_json`). So the worker uses
 ///   its `max_attempts` over the registered [`ActivitySpec`] default. It also
@@ -171,6 +172,9 @@ pub(super) fn apply_schedule_activity(
             (max_attempts, retry_json, start_to_close_ms, None, false)
         };
 
+    // An empty queue is the default queue, as on Postgres. A DAG task with no
+    // queue sends one, and the two histories must match.
+    let queue = if queue.is_empty() { "default" } else { queue };
     persist_scheduled_activity(
         conn,
         exec,

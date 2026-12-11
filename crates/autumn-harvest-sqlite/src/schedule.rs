@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
+use crate::refusal::{Refusal, first};
 
 /// One stored schedule, as [`SqliteRuntime::list_schedules`](crate::SqliteRuntime::list_schedules)
 /// returns it.
@@ -365,36 +366,36 @@ fn effective_under(
 /// ignored here, so an override of either would change nothing. It is
 /// refused, not dropped, so an operator never sees a silent no-op.
 fn refuse_unsupported_override(patch: &WorkflowSchedulePatch) -> SqliteResult<()> {
-    let refused = [
-        ("input", patch.input.is_some()),
-        ("queue_name", patch.queue_name.is_some()),
-        ("catchup", patch.catchup.is_some()),
-        ("jitter", patch.jitter.is_some()),
-        (
-            "overlap_policy",
-            patch
-                .overlap_policy
-                .is_some_and(|p| !matches!(p, OverlapPolicy::Skip | OverlapPolicy::AllowAll)),
-        ),
-        ("buffer_all_max", patch.buffer_all_max.is_some()),
-        ("calendar", patch.calendar.is_some()),
-        ("skip_policy", patch.skip_policy.is_some()),
-        (
-            "consecutive_failure_limit",
-            patch.consecutive_failure_limit.is_some(),
-        ),
-        ("end_at", patch.end_at.is_some()),
-        ("max_runs", patch.max_runs.is_some()),
-        ("catchup_policy", patch.catchup_policy.is_some()),
-        ("retry_policy", patch.retry_policy.is_some()),
-    ];
-    match refused.iter().find(|(_, refused)| *refused) {
-        Some((field, _)) => Err(SqliteError::Unsupported(format!(
-            "WorkflowSchedulePatch.{field} — the sqlite backend cannot override it (issue #2390)"
+    match first(OVERRIDE_REFUSALS, patch) {
+        Some(refusal) => Err(SqliteError::Unsupported(format!(
+            "WorkflowSchedulePatch.{} — the sqlite backend cannot override it (issue #2390)",
+            refusal.feature
         ))),
         None => Ok(()),
     }
 }
+
+/// The override fields that this backend refuses, in report order.
+pub(crate) const OVERRIDE_REFUSALS: &[Refusal<WorkflowSchedulePatch>] = &[
+    Refusal::new("input", |p| p.input.is_some()),
+    Refusal::new("queue_name", |p| p.queue_name.is_some()),
+    Refusal::new("catchup", |p| p.catchup.is_some()),
+    Refusal::new("jitter", |p| p.jitter.is_some()),
+    Refusal::new("overlap_policy", |p| {
+        p.overlap_policy
+            .is_some_and(|o| !matches!(o, OverlapPolicy::Skip | OverlapPolicy::AllowAll))
+    }),
+    Refusal::new("buffer_all_max", |p| p.buffer_all_max.is_some()),
+    Refusal::new("calendar", |p| p.calendar.is_some()),
+    Refusal::new("skip_policy", |p| p.skip_policy.is_some()),
+    Refusal::new("consecutive_failure_limit", |p| {
+        p.consecutive_failure_limit.is_some()
+    }),
+    Refusal::new("end_at", |p| p.end_at.is_some()),
+    Refusal::new("max_runs", |p| p.max_runs.is_some()),
+    Refusal::new("catchup_policy", |p| p.catchup_policy.is_some()),
+    Refusal::new("retry_policy", |p| p.retry_policy.is_some()),
+];
 
 /// Remove the schedule of `workflow_name`. Its runs keep running.
 pub fn delete(conn: &Connection, workflow_name: &str) -> SqliteResult<()> {
@@ -670,56 +671,57 @@ pub fn slot_workflow_id(workflow_name: &str, slot: i64) -> String {
 /// Refuse each field this backend cannot honor, by name. The message starts
 /// with the field token, as other unsupported features do.
 fn check_supported(schedule: &WorkflowSchedule) -> SqliteResult<()> {
-    let catchup = schedule.catchup_policy.unwrap_or(if schedule.catchup {
-        CatchupPolicy::Unbounded
-    } else {
-        CatchupPolicy::SkipAll
-    });
-    let refused = [
-        // A DAG schedule fires the shadow workflow of its DAG (issue #2934).
-        // So its `workflow_name` is the DAG name, as on Postgres.
-        (
-            "dag_name",
-            schedule
-                .dag_name
-                .as_ref()
-                .is_some_and(|dag| *dag != schedule.workflow_name),
-        ),
-        (
-            "catchup_policy",
-            schedule.catchup_policy.is_some() && catchup != CatchupPolicy::SkipAll,
-        ),
-        ("catchup", catchup != CatchupPolicy::SkipAll),
-        (
-            "overlap_policy",
-            !matches!(
-                schedule.overlap_policy,
-                OverlapPolicy::Skip | OverlapPolicy::AllowAll
-            ),
-        ),
-        ("calendar", schedule.calendar.is_some()),
-        ("end_at", schedule.end_at.is_some()),
-        ("max_runs", schedule.max_runs.is_some()),
-        (
-            "consecutive_failure_limit",
-            schedule.consecutive_failure_limit.is_some(),
-        ),
-        ("retry_policy", schedule.retry_policy.is_some()),
-        ("execution_timeout", schedule.execution_timeout.is_some()),
-        (
-            "chain_execution_timeout",
-            schedule.chain_execution_timeout.is_some(),
-        ),
-        ("all_writable_shards", schedule.all_writable_shards),
-        ("queue_name", schedule.queue_name != "default"),
-    ];
-    match refused.iter().find(|(_, refused)| *refused) {
-        Some((field, _)) => Err(SqliteError::Unsupported(format!(
-            "WorkflowSchedule.{field} — the sqlite backend does not support it (issue #2031)"
+    match first(SCHEDULE_REFUSALS, schedule) {
+        Some(refusal) => Err(SqliteError::Unsupported(format!(
+            "WorkflowSchedule.{} — the sqlite backend does not support it (issue #2031)",
+            refusal.feature
         ))),
         None => Ok(()),
     }
 }
+
+/// The catch-up policy that `schedule` resolves to.
+fn catchup_of(schedule: &WorkflowSchedule) -> CatchupPolicy {
+    schedule.catchup_policy.unwrap_or(if schedule.catchup {
+        CatchupPolicy::Unbounded
+    } else {
+        CatchupPolicy::SkipAll
+    })
+}
+
+/// The `WorkflowSchedule` fields that this backend refuses, in report order.
+pub(crate) const SCHEDULE_REFUSALS: &[Refusal<WorkflowSchedule>] = &[
+    // A DAG schedule fires the shadow workflow of its DAG (issue #2934).
+    // So its `workflow_name` is the DAG name, as on Postgres.
+    Refusal::new("dag_name", |s| {
+        s.dag_name
+            .as_ref()
+            .is_some_and(|dag| *dag != s.workflow_name)
+    }),
+    Refusal::new("catchup_policy", |s| {
+        s.catchup_policy.is_some() && catchup_of(s) != CatchupPolicy::SkipAll
+    }),
+    Refusal::new("catchup", |s| catchup_of(s) != CatchupPolicy::SkipAll),
+    Refusal::new("overlap_policy", |s| {
+        !matches!(
+            s.overlap_policy,
+            OverlapPolicy::Skip | OverlapPolicy::AllowAll
+        )
+    }),
+    Refusal::new("calendar", |s| s.calendar.is_some()),
+    Refusal::new("end_at", |s| s.end_at.is_some()),
+    Refusal::new("max_runs", |s| s.max_runs.is_some()),
+    Refusal::new("consecutive_failure_limit", |s| {
+        s.consecutive_failure_limit.is_some()
+    }),
+    Refusal::new("retry_policy", |s| s.retry_policy.is_some()),
+    Refusal::new("execution_timeout", |s| s.execution_timeout.is_some()),
+    Refusal::new("chain_execution_timeout", |s| {
+        s.chain_execution_timeout.is_some()
+    }),
+    Refusal::new("all_writable_shards", |s| s.all_writable_shards),
+    Refusal::new("queue_name", |s| s.queue_name != "default"),
+];
 
 /// The first slot of `schedule` after `now`, in epoch milliseconds.
 fn first_slot(schedule: &Schedule, now: i64) -> Option<i64> {
