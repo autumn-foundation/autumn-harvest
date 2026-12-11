@@ -24,6 +24,9 @@ read as an unknown outcome and gate its tool.
   replay of an older history still matches.
 - A memory store keeps the kind of a failed edit as text. A build before
   this change reads `refused` as `tool`.
+- The `FileMemoryStore` of the autoresearch example keeps the kind of a
+  failed edit too, so a retry of its key returns `Refused`. A file from an
+  older build holds the message only, and it reads as `Tool`.
 
 No new `WorkflowEvent` variant, no migration, no SQL and no patch id. The
 model reads only the message of a tool error, and no message changes, so a
