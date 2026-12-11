@@ -86,7 +86,8 @@ fn worker_config(queue: &str) -> WorkerRuntimeConfig {
         scanner: autumn_harvest::scanner_lease::ScannerConfig::default(),
         dr: autumn_harvest::replication::DrConfig::default(),
         worker_id: "conformance".to_owned(),
-        queues: vec![queue.to_owned()],
+        // A DAG node can name its own queue. The worker drains it too.
+        queues: vec![queue.to_owned(), crate::dags::DAG_QUEUE.to_owned()],
         notification_database_url: None,
         max_concurrent_workflows: 4,
         max_concurrent_activities: 4,

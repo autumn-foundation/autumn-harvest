@@ -523,8 +523,14 @@
 //! concurrency limit of 0, or a throttle with a burst under one token or no
 //! refill. The Postgres build refuses the same policies.
 //!
-//! `chain_execution_timeout` is not audited. This backend drops it, so a
-//! continue-as-new chain runs with no chain cap.
+//! Two fields are gaps, because Postgres honors them. This backend accepts
+//! `sla` and runs no scanner, so no `harvest.workflow.sla_breached` metric
+//! comes. Issue #2946 ports the scanner. It drops `chain_execution_timeout`,
+//! so a continue-as-new chain runs with no chain cap.
+//!
+//! The parity guard of the runtime lists each refused or ignored field with
+//! its issue. It fails on a field that it does not list. See "The parity
+//! guard" in `docs/sqlite-backend.md`.
 //!
 //! ## Unsupported `ActivityInfo`-level features — honored or rejected at registration
 //!
@@ -560,7 +566,8 @@
 //!     (a per-attempt post-execution `ActivityTimedOut { StartToClose }`). The
 //!     timeout is terminal here. Postgres retries it per the retry policy (issue
 //!     #1809, ADR 0005).
-//!   - `default_queue` — recorded on the task row (single-writer routing is a no-op).
+//!   - `default_queue` — recorded on the task row. Its routing is a gap: one
+//!     writer drains every queue. Issue #2948 ports it.
 //!   - `is_local` — the body runs inline as a local activity (issue #2029).
 //! - **REJECTED:** each is a dispatch-admission or cross-worker semantic with no
 //!   single-writer analog, or a cap raiser. A cap raiser would otherwise silently
@@ -854,6 +861,7 @@ mod operator;
 mod overlay_log;
 mod query;
 mod queue;
+mod refusal;
 mod retention;
 mod runtime;
 mod schedule;

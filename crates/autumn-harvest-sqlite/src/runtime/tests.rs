@@ -1313,3 +1313,45 @@ mod history_cache_tests {
         );
     }
 }
+
+// The `#[workflow]` macro references the input param through its expansion.
+#[allow(clippy::used_underscore_binding)]
+mod empty_queue_tests {
+    use autumn_harvest::WorkflowEvent;
+    use autumn_harvest::prelude::*;
+    use serde_json::{Value, json};
+
+    use crate::runtime::{ActivitySpec, RunState, SqliteRuntime};
+
+    /// A DAG task with no queue schedules its activity on the queue `""`.
+    #[workflow]
+    async fn no_queue_wf(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+        ctx.execute_activity_raw("act", json!(1), "")
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Postgres records an empty queue as `default` when the activity has no
+    /// default queue, so the histories of the two backends match.
+    #[tokio::test]
+    async fn an_empty_queue_is_recorded_as_the_default_queue() {
+        let mut rt = SqliteRuntime::open_in_memory().unwrap();
+        rt.register_workflow(&no_queue_wf_info());
+        rt.register_activity_raw("act", ActivitySpec::new(1, Ok));
+        let exec = rt.start_workflow("no_queue_wf", json!(1)).unwrap();
+
+        let state = rt.run_until_blocked(exec).await.unwrap();
+
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let queues: Vec<String> = rt
+            .load_history(exec)
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { queue, .. } => Some(queue),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(queues, ["default"]);
+    }
+}

@@ -67,6 +67,9 @@ mod reserved_parity;
 #[path = "sqlite_plugin/admission_parity.rs"]
 mod admission_parity;
 
+#[path = "sqlite_plugin/route_parity.rs"]
+mod route_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);
@@ -339,7 +342,7 @@ fn an_option_with_no_sqlite_port_fails_the_build_and_names_its_issue() {
         .cloned()
         .unwrap_or_default();
     assert!(
-        message.contains("decode_payloads_on_read (#2466)"),
+        message.contains("decode_payloads_on_read (#2945)"),
         "{message}"
     );
 }
@@ -360,7 +363,7 @@ fn a_cost_hold_fails_the_build_on_sqlite() {
         .cloned()
         .unwrap_or_default();
     assert!(
-        message.contains("HarvestPlugin::cost_deferrable_activities (#2466)"),
+        message.contains("HarvestPlugin::cost_deferrable_activities (#2947)"),
         "{message}"
     );
 }
