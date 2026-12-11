@@ -590,6 +590,9 @@ pub struct ActivityContext {
     /// task row's `heartbeat_timeout`; `None` for test / local / no-flusher
     /// contexts unless [`Self::with_heartbeat_timeout`] is called.
     heartbeat_timeout: Option<std::time::Duration>,
+    /// The LLM budget and the spend that an embedded backend read at claim.
+    /// [`Self::check_llm_budget`] checks it. `None` checks nothing here.
+    llm_budget: Option<crate::llm_budget::LlmBudgetSnapshot>,
     /// Owning-run and dispatch identity for [`Self::info`] (issue #783).
     ///
     /// A **required** constructor argument, not an optional builder. With an

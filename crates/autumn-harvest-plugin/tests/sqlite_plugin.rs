@@ -64,6 +64,9 @@ mod start_walk;
 #[path = "sqlite_plugin/reserved_parity.rs"]
 mod reserved_parity;
 
+#[path = "sqlite_plugin/admission_parity.rs"]
+mod admission_parity;
+
 /// A value given to `HarvestPlugin::state`. The activity reads it back.
 #[derive(Debug)]
 struct Prefix(&'static str);

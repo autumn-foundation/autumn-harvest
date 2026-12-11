@@ -40,8 +40,8 @@ use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
 use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
 use autumn_harvest_sqlite::{
-    AdmittedUpdate, PurgePolicy, SignalDelivery, SignalWithStart, SignalWithStartOutcome,
-    SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
+    Admission, AdmittedUpdate, PurgePolicy, SignalDelivery, SignalWithStart,
+    SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
 };
 use autumn_web::fleet_layout::FleetDbKey;
 use serde_json::Value;
@@ -380,6 +380,32 @@ pub struct Started<T> {
     pub workflow_id: Option<String>,
 }
 
+/// The result of an admitted start, and the state of the run that it
+/// started, if any.
+#[derive(Debug)]
+pub struct Admitted {
+    /// What the runtime did with the start.
+    pub admission: Admission,
+    /// The run that the start created or found, or that a full batch
+    /// started. `None` while a debounce, a batch or a throttle holds it.
+    pub started: Option<Started<ExecutionId>>,
+}
+
+impl Admitted {
+    /// Read the state of the run of `admission`, if it has one.
+    fn read(runtime: &SqliteRuntime, admission: Admission) -> Self {
+        let exec = match &admission {
+            Admission::Started(outcome) => Some(outcome.exec_id),
+            Admission::Batched(batch) => batch.flushed,
+            _ => None,
+        };
+        Self {
+            started: exec.map(|exec| Started::read(runtime, exec, exec)),
+            admission,
+        }
+    }
+}
+
 impl<T> Started<T> {
     /// Read the state and the business id of `exec` right after a write.
     ///
@@ -453,6 +479,13 @@ pub enum Command {
         input: Value,
         options: StartOptions,
         reply: oneshot::Sender<SqliteResult<Started<StartOutcome>>>,
+    },
+    /// Start a run, or hold it under the admission options of its type.
+    Admit {
+        workflow_name: String,
+        input: Value,
+        options: StartOptions,
+        reply: oneshot::Sender<SqliteResult<Admitted>>,
     },
     /// Return any run of the key, or else start one (issue #2470).
     StartOnce {
@@ -840,6 +873,17 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
                 .start_workflow_with_options(&workflow_name, input, options)
                 .map(|outcome| Started::read(runtime, outcome.exec_id, outcome));
             let _ = reply.send(started);
+        }
+        Command::Admit {
+            workflow_name,
+            input,
+            options,
+            reply,
+        } => {
+            let admitted = runtime
+                .admit_start(&workflow_name, input, options)
+                .map(|admission| Admitted::read(runtime, admission));
+            let _ = reply.send(admitted);
         }
         Command::StartOnce {
             workflow_name,

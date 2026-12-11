@@ -147,7 +147,7 @@ pub use eligibility::{
     EligibilityShardError, EligibilitySummary, EligibleWorkerInfo, IneligibleWorkerInfo,
     QueueEligibilityResponse, ShardEligibilityResponse, TaskEligibilityResponse,
 };
-pub(crate) use errors::map_error;
+pub(crate) use errors::{map_error, quota_exceeded_body};
 #[cfg(feature = "sqlite")]
 pub(crate) use history_export::parse_history_export_query;
 #[cfg(feature = "sqlite")]

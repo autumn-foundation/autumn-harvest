@@ -484,62 +484,45 @@
 //!   in the same transaction and appends `WorkflowRetryScheduled`.
 //!   [`SqliteRuntime::successor`] returns the retry. It waits for its backoff.
 //!
-//! ## Unsupported `WorkflowInfo`-level features — rejected at registration
+//! ## Workflow admission options
 //!
 //! [`SqliteRuntime::register_workflow`](crate::SqliteRuntime::register_workflow)
-//! retains the workflow's `name`, `handler`, `execution_timeout` and
-//! workflow-level `retry_policy` (issue #2029). Every OTHER `WorkflowInfo` field
-//! (populated by `#[workflow(...)]` attributes or the fluent builder) would
-//! otherwise be **silently dropped**. `register_workflow` closes that class as
-//! the command layer closes its own (above). It audits the incoming
-//! [`WorkflowInfo`](autumn_harvest::WorkflowInfo). It **PANICS at registration**
-//! if the info declares an execution- or admission-affecting feature that this
-//! v0.1 backend cannot honor. The Postgres `HarvestPlugin::build()` panics on a
-//! misconfiguration in the same way. The panic names the feature and points at
-//! the supported alternative (issue #1069). The partition:
+//! honors each `WorkflowInfo` field that changes execution or admission. The
+//! other fields are metadata, and execution never reads them.
 //!
-//! - **REJECTED (would change lifecycle or admission semantics if ignored):**
-//!   - `concurrency` (#247), `debounce` (#499), `batch` (#518), `throttle` (#607) —
-//!     pre-start admission-gate features with no single-writer analog.
-//!   - `quota` (#946) — per-tenant resource quota enforcement needs the shared
-//!     Postgres backend's admission-time advisory lock, absent here.
-//!   - a raised `max_input_bytes` (#252). This backend's replay caps do not take
-//!     a per-workflow raised input cap. The global default would apply and
-//!     silently REJECT an input that the workflow declared acceptable. The
-//!     rejection surfaces the divergence at setup, not as a surprising runtime
-//!     `PayloadTooLarge`.
-//! - **ACCEPTED, inert:** pure metadata or observability. Execution never
-//!   consults these fields here, so ignoring them is harmless, NOT
-//!   silently-wrong.
-//!   - `sla` (#487). There is no scanner, so no `harvest.workflow.sla_breached`
-//!     metric. The run's lifecycle is unaffected either way.
-//!   - `owner` / `runbook_url` / `severity` (#372).
-//!   - `description` + `input_schema` / `output_schema` / `error_schema` (#373):
-//!     HTTP-edge discovery and validation. This backend has no HTTP edge.
-//!   - `mcp` (#597): HTTP-edge MCP tool exposure. A bare runtime logs a `WARN`
-//!     for `mcp` at registration (issue #2488).
-//!   - `declared_activities` / `declared_children` (#802): an opt-in dependency
-//!     declaration. Only the Postgres plugin's `catalog_consistency` deploy-time
-//!     preflight check and its `/workflows/registered` discovery endpoint read
-//!     it. This backend has neither. The core execution path never reads either
-//!     field.
-//!   - `module` (diagnostics).
-//! - **HONORED:** `name` (the registration key), `handler` (the dispatch fn),
-//!   `execution_timeout` (#243) and the workflow-level `retry_policy` (#523). See
-//!   [issue #2029](#timers-mutex-local-activities-timeout-and-retry-issue-2029).
-//! - **NOT AUDITED:** `chain_execution_timeout` (#617). `register_workflow`
-//!   neither honors nor rejects it. This backend drops it silently. A
-//!   continue-as-new chain (issue #2023) therefore runs with no chain cap.
+//! - **`concurrency`.** A start stores the resolved key on the run. Under
+//!   `cancel_running`, a start that creates a run asks the oldest open runs
+//!   of its type and key to cancel, until the limit holds. Each ends
+//!   `CANCELLED` with `SUPERSEDE_CANCEL_REASON` at its next drive. An
+//!   attach, a child and a successor never supersede. This backend runs one
+//!   workflow task at a time, so a `defer` limit always holds.
+//! - **`quota`.** A run that a start or a child start creates counts toward
+//!   its key. A new run that reaches a cap returns
+//!   [`SqliteError::QuotaExceeded`], and its transaction writes nothing. A
+//!   child over its quota makes its parent wait 500 ms to 3 s, then try
+//!   again. A continue-as-new and a retry keep the key and are exempt. This
+//!   backend has no dead letter queue, so that stock is zero. The LLM caps
+//!   bound each activity attempt, from the ledger spend at claim.
+//! - **`max_input_bytes`.** The declared cap raises the global input cap of
+//!   the type. It never lowers it. Each start path, the workflow context and
+//!   replay use it.
+//! - **`debounce`, `batch` and `throttle`.**
+//!   [`SqliteRuntime::admit_start`](crate::SqliteRuntime::admit_start) can
+//!   hold a start under them. A drive pass fires each held start when it is
+//!   due, and [`SqliteRuntime::next_wake_at`](crate::SqliteRuntime::next_wake_at)
+//!   reports that time. A plain start that one of them can hold returns
+//!   [`SqliteError::DeferrableStart`], as the typed Postgres client refuses
+//!   it. A schedule slot takes a throttle token, as on Postgres.
+//!   Signal-with-start does not.
 //!
-//! Honoring the rejected admission gates is real, out-of-v0.1-scope work tracked
-//! as issue #1068 follow-ups — hence rejection rather than a partial,
-//! silently-wrong implementation.
+//! `chain_execution_timeout` is not audited. This backend drops it, so a
+//! continue-as-new chain runs with no chain cap.
 //!
 //! ## Unsupported `ActivityInfo`-level features — honored or rejected at registration
 //!
 //! This closes the **third** author-declared-feature ingress surface (issue
 //! #1069), after the `ScheduleActivity` command fields and the `WorkflowInfo`
-//! fields above. A `#[activity(...)]` can declare *dispatch-time defaults* that
+//! fields. A `#[activity(...)]` can declare *dispatch-time defaults* that
 //! the Postgres worker enforces from `ActivityInfo`. Those defaults are NOT
 //! copied into the `ScheduleActivity` command. So a name-only body registration
 //! never saw them, and they were neither honored nor rejected. The audited,
@@ -909,9 +892,10 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
-    ActivityBody, ActivitySpec, AdmittedUpdate, ExecutionOutcome, LedgerActivityBody, PassReport,
-    RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRuntime, StartOptions,
-    StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    ActivityBody, ActivitySpec, Admission, AdmittedUpdate, BatchAdmission, DebounceAdmission,
+    ExecutionOutcome, LedgerActivityBody, PassReport, PendingKind, PendingStart, RunState,
+    SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRuntime, StartOptions,
+    StartOutcome, ThrottleAdmission, UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
 pub use crate::statement_trace::StatementTrace;

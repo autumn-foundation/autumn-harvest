@@ -1,16 +1,9 @@
-//! Registration-time rejection of unsupported `WorkflowInfo`-level features
-//! (#1069). Issue #2029 honors `execution_timeout` and `retry_policy`.
+//! The `WorkflowInfo` fields at registration.
 //!
-//! [`SqliteRuntime::register_workflow`] retains ONLY `name` + `handler`. Every
-//! other execution- or admission-affecting `WorkflowInfo` field would be
-//! silently dropped, which diverges from the declared `#[workflow(...)]`
-//! contract. This backend rejects such a workflow LOUDLY at registration and
-//! names the feature. The setup-time panic mirrors the Postgres
-//! `HarvestPlugin::build()` panic on misconfiguration. Pure metadata /
-//! observability-only fields (`description`, `sla`, schemas,
-//! owner/runbook/severity, `mcp`) are accepted and inert. These tests drive the
-//! PUBLIC API (`register_workflow`) rather than the private audit fn, which has
-//! its own in-crate unit coverage.
+//! The runtime honors every field that changes execution or admission. The
+//! `admission` tests cover the admission options. The metadata fields
+//! (`description`, `sla`, the schemas, owner, runbook, severity and `mcp`)
+//! register and change nothing. These tests use the public API.
 
 // The `#[workflow]` macro references the workflow's input parameter, so a
 // deliberately-unused param reads as a "used underscore binding" through the
@@ -48,22 +41,6 @@ async fn execution_timeout_and_workflow_retry_register_and_run() {
         let state = rt.run_until_blocked(exec).await.unwrap();
         assert!(matches!(state, RunState::Completed(_)), "{name}: {state:?}");
     }
-}
-
-// ── Rejected: quota (issue #1239) ────────────────────────────────────────────
-
-#[workflow(quota(key = "input", max_active_executions = 100))]
-async fn quota_wf(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
-    let _ = ctx;
-    Ok(0)
-}
-
-#[test]
-#[should_panic(expected = "quota")]
-fn registering_a_workflow_with_quota_panics_naming_the_feature() {
-    let mut rt = SqliteRuntime::open_in_memory().unwrap();
-    // Would silently register with no cap enforced — reject at setup instead.
-    rt.register_workflow(&quota_wf_info());
 }
 
 // ── Accepted (inert): metadata / observability-only fields ─────────────────────

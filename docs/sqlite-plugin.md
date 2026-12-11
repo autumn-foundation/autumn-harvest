@@ -601,7 +601,7 @@ stores, so it can be a subset of the Postgres body.
 | `GET /workflows/{id}` | the run and the first 100 events |
 | `GET /workflows/{id}/history` | `after`, `limit`, `event_type` |
 | `GET /workflows/{id}/result` | `wait` |
-| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy` |
+| `POST /workflows/{workflow_name}/start` | `workflow_id`, `input`, `memo`, `search_attrs`, `reuse_policy`. A start that a debounce, a batch or a throttle holds answers `202` with the Postgres body. A quota refusal answers `429` |
 | `POST /workflows/{workflow_name}/signal-with-start` | |
 | `POST /workflows/{id}/signal/{signal_name}` | `Idempotency-Key` header or `idempotency_key` query |
 | `POST /workflows/{id}/cancel`, `/terminate` | optional `reason` |

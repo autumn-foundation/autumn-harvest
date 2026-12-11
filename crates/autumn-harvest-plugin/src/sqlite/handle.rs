@@ -21,8 +21,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use super::driver::{
-    Command, KeyedSignal, MAX_CHAIN_HOPS, MAX_RETRY_HOPS, Retention, RoutedSignal, RoutedUpdate,
-    SignalWithStartParams, Started, StopAck,
+    Admitted, Command, KeyedSignal, MAX_CHAIN_HOPS, MAX_RETRY_HOPS, Retention, RoutedSignal,
+    RoutedUpdate, SignalWithStartParams, Started, StopAck,
 };
 
 /// Why a [`HarvestSqlite`] call failed.
@@ -341,6 +341,28 @@ impl HarvestSqlite {
         let workflow_name = workflow_name.to_owned();
         Ok(self
             .call(|reply| Command::Start {
+                workflow_name,
+                input,
+                options,
+                reply,
+            })
+            .await??)
+    }
+
+    /// Start a run, or hold it under the admission options of its type, as
+    /// [`SqliteRuntime::admit_start`](autumn_harvest_sqlite::SqliteRuntime::admit_start)
+    /// does. The start route and the triggers use it.
+    pub(crate) async fn admit_with_state(
+        &self,
+        workflow_name: &str,
+        input: Value,
+        options: StartOptions,
+    ) -> Result<Admitted, HarvestSqliteError> {
+        self.validate_input(workflow_name, &input)
+            .map_err(HarvestSqliteError::InvalidInput)?;
+        let workflow_name = workflow_name.to_owned();
+        Ok(self
+            .call(|reply| Command::Admit {
                 workflow_name,
                 input,
                 options,

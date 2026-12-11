@@ -1,0 +1,225 @@
+//! The token buckets and the held rows of the start throttle.
+//!
+//! A bucket stores its balance at `last_refilled_at`. A read adds the refill
+//! since then, up to `burst`. A start takes one token. A start that finds a
+//! run already there gives its token back.
+
+use autumn_harvest::throttle::ThrottlePolicy;
+use jiff::Timestamp;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+
+use crate::error::SqliteResult;
+
+use super::ThrottleAdmission;
+use super::deferred::{StoredOptions, millis};
+
+/// The most rows of one bucket that one fire pass starts.
+const FIRE_PER_KEY_CAP: i64 = autumn_harvest::throttle::THROTTLE_FIRE_PER_KEY_CAP;
+
+/// The most rows that one fire pass starts.
+const FIRE_BATCH_SIZE: i64 = autumn_harvest::throttle::THROTTLE_FIRE_BATCH_SIZE;
+
+/// Create the bucket of `bucket` with a full balance, or take the declared
+/// rate and burst of `policy` for a bucket that exists.
+pub(super) fn ensure_bucket(
+    conn: &Connection,
+    bucket: &str,
+    policy: &ThrottlePolicy,
+    now: i64,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "INSERT INTO harvest_start_throttle_buckets \
+           (bucket_key, tokens, refill_rate, burst, last_refilled_at) \
+         VALUES (?1, ?3, ?2, ?3, ?4) \
+         ON CONFLICT (bucket_key) DO UPDATE SET \
+           refill_rate = excluded.refill_rate, burst = excluded.burst",
+    )?
+    .execute(params![bucket, policy.refill_per_sec, policy.burst, now])?;
+    Ok(())
+}
+
+/// The balance of `bucket` at `now`, with its refill. `None` when the bucket
+/// does not exist.
+fn balance(conn: &Connection, bucket: &str, now: i64) -> SqliteResult<Option<(f64, f64)>> {
+    let row: Option<(f64, f64, f64, i64)> = conn
+        .prepare_cached(
+            "SELECT tokens, refill_rate, burst, last_refilled_at \
+               FROM harvest_start_throttle_buckets WHERE bucket_key = ?1",
+        )?
+        .query_row(params![bucket], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .optional()?;
+    Ok(row.map(|(tokens, rate, burst, last)| {
+        #[allow(clippy::cast_precision_loss)] // a span of milliseconds
+        let elapsed = now.saturating_sub(last).max(0) as f64 / 1_000.0;
+        (burst.min(elapsed.mul_add(rate, tokens)), burst)
+    }))
+}
+
+/// Store the balance `tokens` of `bucket` at `now`.
+fn set_balance(conn: &Connection, bucket: &str, tokens: f64, now: i64) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_start_throttle_buckets SET tokens = ?2, last_refilled_at = ?3 \
+         WHERE bucket_key = ?1",
+    )?
+    .execute(params![bucket, tokens, now])?;
+    Ok(())
+}
+
+/// Take one token from `bucket` at `now`. Returns `false` and writes nothing
+/// when the balance is below one token.
+pub(super) fn try_take(conn: &Connection, bucket: &str, now: i64) -> SqliteResult<bool> {
+    match balance(conn, bucket, now)? {
+        Some((tokens, _)) if tokens >= 1.0 => {
+            set_balance(conn, bucket, tokens - 1.0, now)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Give one token back to `bucket` at `now`, up to its burst.
+pub(super) fn give_back(conn: &Connection, bucket: &str, now: i64) -> SqliteResult<()> {
+    if let Some((tokens, burst)) = balance(conn, bucket, now)? {
+        set_balance(conn, bucket, burst.min(tokens + 1.0), now)?;
+    }
+    Ok(())
+}
+
+/// The held row of `(workflow_name, workflow_id)` that has not expired at
+/// `now`, if any.
+pub(super) fn held_row(
+    conn: &Connection,
+    workflow_name: &str,
+    workflow_id: &str,
+    now: i64,
+) -> SqliteResult<Option<ThrottleAdmission>> {
+    conn.prepare_cached(
+        "SELECT throttle_key, deferred_at, expires_at FROM harvest_start_throttle \
+          WHERE workflow_name = ?1 AND workflow_id = ?2 \
+            AND (expires_at IS NULL OR expires_at > ?3) \
+          ORDER BY id LIMIT 1",
+    )?
+    .query_row(params![workflow_name, workflow_id, now], |row| {
+        Ok(ThrottleAdmission {
+            workflow_id: workflow_id.to_string(),
+            throttle_key: row.get(0)?,
+            deferred_at: millis(row.get(1)?),
+            expires_at: row.get::<_, Option<i64>>(2)?.map(millis),
+            fresh: false,
+        })
+    })
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Whether `bucket` holds a row that has not expired at `now`. A new start
+/// then waits behind it, so the bucket starts its rows in order.
+pub(super) fn has_held_rows(conn: &Connection, bucket: &str, now: i64) -> SqliteResult<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM harvest_start_throttle \
+              WHERE bucket_key = ?1 AND (expires_at IS NULL OR expires_at > ?2))",
+        )?
+        .query_row(params![bucket, now], |row| row.get(0))?)
+}
+
+/// A start to hold in the throttle.
+pub(super) struct HeldStart<'a> {
+    pub(super) workflow_name: &'a str,
+    pub(super) throttle_key: &'a str,
+    pub(super) bucket: &'a str,
+    pub(super) workflow_id: &'a str,
+    pub(super) input: &'a Value,
+    pub(super) options: &'a StoredOptions,
+}
+
+/// Hold `start` at `now`, until a token is free or `expires_at`.
+pub(super) fn hold(
+    conn: &Connection,
+    start: &HeldStart<'_>,
+    now: i64,
+    expires_at: Option<Timestamp>,
+) -> SqliteResult<ThrottleAdmission> {
+    conn.prepare_cached(
+        "INSERT INTO harvest_start_throttle (workflow_name, throttle_key, bucket_key, \
+           workflow_id, input, start_options, deferred_at, expires_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    .execute(params![
+        start.workflow_name,
+        start.throttle_key,
+        start.bucket,
+        start.workflow_id,
+        serde_json::to_string(start.input)?,
+        serde_json::to_string(start.options)?,
+        now,
+        expires_at.map(Timestamp::as_millisecond),
+    ])?;
+    Ok(ThrottleAdmission {
+        workflow_id: start.workflow_id.to_string(),
+        throttle_key: start.throttle_key.to_string(),
+        deferred_at: millis(now),
+        expires_at,
+        fresh: true,
+    })
+}
+
+/// Delete each held row that expired at `now`. Returns how many it deleted.
+pub(super) fn drop_expired(conn: &Connection, now: i64) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("DELETE FROM harvest_start_throttle WHERE expires_at <= ?1")?
+        .execute(params![now])?)
+}
+
+/// One held row that a fire pass can start.
+pub(super) struct DueRow {
+    pub(super) id: i64,
+    pub(super) workflow_name: String,
+    pub(super) bucket: String,
+    pub(super) workflow_id: String,
+    pub(super) input: String,
+    pub(super) options: String,
+}
+
+/// The held rows that a fire pass at `now` tries, oldest first: at most
+/// [`FIRE_PER_KEY_CAP`] of one bucket and [`FIRE_BATCH_SIZE`] in all. A row
+/// that a quota put back waits until its `deferred_at`.
+const DUE_ROWS_SQL: &str = "\
+SELECT id, workflow_name, bucket_key, workflow_id, input, start_options FROM ( \
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY bucket_key ORDER BY deferred_at, id) AS n \
+      FROM harvest_start_throttle WHERE deferred_at <= ?1 \
+) WHERE n <= ?2 ORDER BY deferred_at, id LIMIT ?3";
+
+/// See [`DUE_ROWS_SQL`].
+pub(super) fn due_rows(conn: &Connection, now: i64) -> SqliteResult<Vec<DueRow>> {
+    conn.prepare_cached(DUE_ROWS_SQL)?
+        .query_map(params![now, FIRE_PER_KEY_CAP, FIRE_BATCH_SIZE], |row| {
+            Ok(DueRow {
+                id: row.get(0)?,
+                workflow_name: row.get(1)?,
+                bucket: row.get(2)?,
+                workflow_id: row.get(3)?,
+                input: row.get(4)?,
+                options: row.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()
+        .map_err(Into::into)
+}
+
+/// Delete the held row `id`.
+pub(super) fn delete_row(conn: &Connection, id: i64) -> SqliteResult<()> {
+    conn.prepare_cached("DELETE FROM harvest_start_throttle WHERE id = ?1")?
+        .execute(params![id])?;
+    Ok(())
+}
+
+/// Hold the row `id` again until `at`.
+pub(super) fn hold_until(conn: &Connection, id: i64, at: i64) -> SqliteResult<()> {
+    conn.prepare_cached("UPDATE harvest_start_throttle SET deferred_at = ?2 WHERE id = ?1")?
+        .execute(params![id, at])?;
+    Ok(())
+}

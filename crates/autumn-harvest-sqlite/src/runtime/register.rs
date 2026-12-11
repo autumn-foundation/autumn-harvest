@@ -9,31 +9,20 @@ use jiff::Timestamp;
 use serde_json::Value;
 
 use super::SqliteRuntime;
-use super::features::{unsupported_activity_feature, unsupported_workflow_feature};
+use super::features::unsupported_activity_feature;
 use super::spec::{ActivityRunner, ActivitySpec, WorkflowPolicy};
 
 impl SqliteRuntime {
     /// Register a workflow handler (by name) from its macro-generated
     /// [`WorkflowInfo`].
     ///
-    /// The runtime keeps `name`, `handler`, `execution_timeout` and the
-    /// workflow-level `retry_policy` (issue #2029). A start freezes the last two
-    /// on the run. Every other `WorkflowInfo` field is
-    /// either pure metadata / observability (accepted and inert) or an
-    /// execution/admission-affecting feature this v0.1 backend does not implement.
-    /// The latter are **rejected LOUDLY at registration** rather than silently
-    /// dropped — see [`unsupported_workflow_feature`] and the crate-level
-    /// "Unsupported `WorkflowInfo`-level features" section for the full audit.
-    ///
-    /// # Panics
-    ///
-    /// Panics (setup-time, mirroring the Postgres `HarvestPlugin::build()` panic on
-    /// registration misconfiguration) if `info` declares an unsupported execution- or
-    /// admission-affecting feature. That includes `concurrency`,
-    /// `debounce`, `batch`, `throttle`, `quota`, or a raised `max_input_bytes`. The
-    /// panic message names the specific feature and points at the supported
-    /// alternative. Running the workflow with the feature silently missing would
-    /// diverge from the declared `#[workflow(...)]` contract (issue #1069).
+    /// The runtime honors every field that changes execution or admission.
+    /// Execution reads `execution_timeout` and the workflow-level
+    /// `retry_policy` (issue #2029). Admission reads `concurrency`,
+    /// `debounce`, `batch`, `throttle`, `quota` and `max_input_bytes`. A
+    /// start freezes the timeout and the retry policy on the run. See
+    /// [`admit_start`](Self::admit_start) for the options that can hold a
+    /// start. The other fields are metadata, and execution never reads them.
     ///
     /// A workflow with `mcp = true` registers and runs. It logs a `WARN`,
     /// because a bare runtime has no HTTP edge and exposes no MCP tools
@@ -48,25 +37,11 @@ impl SqliteRuntime {
     /// This is [`register_workflow`](Self::register_workflow) without the
     /// `mcp` warning. The `autumn-harvest-plugin` SQLite driver always uses it.
     /// The plugin build logs one warning instead (issue #2609).
-    ///
-    /// # Panics
-    ///
-    /// Panics on the same unsupported features as `register_workflow`.
     pub fn register_workflow_mcp_served(&mut self, info: &WorkflowInfo) {
         self.register_workflow_inner(info, false);
     }
 
     pub(super) fn register_workflow_inner(&mut self, info: &WorkflowInfo, warn_mcp: bool) {
-        if let Some((feature, hint)) = unsupported_workflow_feature(info) {
-            panic!(
-                "autumn-harvest-sqlite (v0.1): workflow `{}` declares the unsupported \
-                 `{feature}` feature. This embedded single-writer backend does not \
-                 implement it, so honoring it is a v0.1 non-goal (issue \
-                 #1068 follow-ups) — registering it anyway would silently drop the \
-                 setting and diverge from the #[workflow(...)] contract. {hint}",
-                info.name,
-            );
-        }
         if info.mcp && warn_mcp {
             // `mcp` only marks the workflow. Nothing here serves its tools (issue #2488).
             tracing::warn!(
@@ -81,13 +56,8 @@ impl SqliteRuntime {
         self.workflows.insert(info.name.to_string(), info.handler);
         self.workflow_infos
             .insert(info.name.to_string(), info.clone());
-        self.workflow_policies.insert(
-            info.name.to_string(),
-            WorkflowPolicy {
-                execution_timeout: info.execution_timeout,
-                retry_policy: info.retry_policy.clone(),
-            },
-        );
+        self.workflow_policies
+            .insert(info.name.to_string(), WorkflowPolicy::of(info));
     }
 
     /// Register an activity from its macro-generated [`ActivityInfo`]. The
@@ -127,7 +97,7 @@ impl SqliteRuntime {
     /// third author-declared-feature ingress surface (issue #1069). The other two
     /// are the command layer ([`apply_schedule_activity`](super::schedule_activity::apply_schedule_activity), which carries the
     /// per-dispatch `retry_policy_override` / `start_to_close_override`) and the
-    /// workflow-registration layer ([`unsupported_workflow_feature`]). An
+    /// workflow-registration layer ([`register_workflow`](Self::register_workflow)). An
     /// activity's `#[activity(...)]` also declares *dispatch-time defaults*. The
     /// Postgres worker enforces them from `ActivityInfo`, but the
     /// `ScheduleActivity` command does NOT carry them. So a name-only

@@ -259,6 +259,10 @@ impl SqliteRuntime {
                 started_at: now,
                 fields: RunFields::default(),
                 input_check: input_check.as_ref(),
+                admission: self
+                    .workflow_policies
+                    .get(workflow_name)
+                    .map(|p| &p.admission),
             },
         )?;
         let signal_delivered = stage_keyed(

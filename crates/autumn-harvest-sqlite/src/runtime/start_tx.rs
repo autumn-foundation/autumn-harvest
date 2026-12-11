@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::error::{SqliteError, SqliteResult};
 use crate::{composition, queue, schedule, store};
 
+use super::admission::AdmissionPolicy;
 use super::cancel_seal::CANCELLED_STATE;
 use super::checks::check_input_cap;
 use super::outcome::StartOutcome;
@@ -103,7 +104,11 @@ impl StartMatrix {
         fresh: FreshRun<'_>,
     ) -> SqliteResult<StartOutcome> {
         if self == Self::SignalWithStart {
-            check_input_cap(&input)?;
+            let cap = fresh.admission.map_or_else(
+                || AdmissionPolicy::default().input_cap(),
+                AdmissionPolicy::input_cap,
+            );
+            check_input_cap(&input, cap)?;
         }
         if let Some(info) = fresh.input_check
             && let Err(violations) = info.validate_input(&input)
@@ -141,6 +146,9 @@ pub(super) struct FreshRun<'a> {
     /// meet (issue #2467). Only a signal-with-start sets it: the start route
     /// checks before its own attach decision, as on Postgres.
     pub(super) input_check: Option<&'a WorkflowInfo>,
+    /// The admission options of the type. The new run gets its keys, its
+    /// quota check and its input cap from them.
+    pub(super) admission: Option<&'a AdmissionPolicy>,
 }
 
 /// Start the run of the slot of `due` inside the caller's fire transaction
@@ -150,6 +158,7 @@ pub(super) fn start_slot(
     conn: &Connection,
     due: &schedule::Due,
     config: &store::RunConfig,
+    admission: Option<&AdmissionPolicy>,
     now: i64,
 ) -> SqliteResult<bool> {
     let workflow_id = schedule::slot_workflow_id(&due.workflow_name, due.slot);
@@ -158,6 +167,7 @@ pub(super) fn start_slot(
         started_at: now,
         fields: RunFields::default(),
         input_check: None,
+        admission,
     };
     match start_in_tx(
         conn,

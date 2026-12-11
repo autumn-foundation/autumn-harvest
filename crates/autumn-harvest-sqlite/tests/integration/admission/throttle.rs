@@ -1,0 +1,288 @@
+//! Start throttles. Mirrors `throttle_tests.rs` of the core crate.
+
+#![allow(clippy::used_underscore_binding)]
+
+use autumn_harvest::WorkflowIdReusePolicy;
+use autumn_harvest::prelude::*;
+use autumn_harvest_sqlite::{
+    Admission, ExecutionFilter, ExecutionOutcome, PendingKind, SignalWithStart, SqliteError,
+    SqliteRuntime, StartOptions,
+};
+use serde_json::{Value, json};
+
+use super::{T0, assert_replays, runtime};
+
+#[workflow(throttle(rate = "1/s", burst = 3, key = "input.k"))]
+async fn paced(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+#[workflow(throttle(rate = "1/s", burst = 1))]
+async fn unkeyed(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+#[workflow(throttle(rate = "1/s", burst = 1, key = "input.k", schedule_to_start = "5s"))]
+async fn expiring(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+/// Waits for `go`, so it stays active.
+#[workflow(throttle(rate = "1/s", burst = 1, key = "input.k"))]
+async fn waiting(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+fn admit_id(rt: &mut SqliteRuntime, name: &str, id: &str, input: Value) -> Admission {
+    rt.admit_start(name, input, StartOptions::new().workflow_id(id))
+        .unwrap()
+}
+
+fn throttle_rows(rt: &SqliteRuntime) -> usize {
+    rt.pending_starts()
+        .unwrap()
+        .iter()
+        .filter(|row| row.kind == PendingKind::Throttle)
+        .count()
+}
+
+fn run_count(rt: &SqliteRuntime, name: &str) -> usize {
+    rt.list_executions(&ExecutionFilter {
+        workflow_name: Some(name.to_string()),
+        ..ExecutionFilter::default()
+    })
+    .unwrap()
+    .executions
+    .len()
+}
+
+#[tokio::test]
+async fn a_burst_paces_and_every_start_eventually_runs() {
+    let (mut rt, clock) = runtime(&[paced_info()]);
+    let mut started = 0;
+    let mut deferred = 0;
+    for n in 0..10 {
+        match admit_id(
+            &mut rt,
+            "paced",
+            &format!("p-{n}"),
+            json!({ "k": "a", "n": n }),
+        ) {
+            Admission::Started(outcome) => {
+                assert!(outcome.created);
+                started += 1;
+            }
+            Admission::Throttled(t) => {
+                assert!(t.fresh);
+                assert_eq!(t.throttle_key, "a");
+                deferred += 1;
+            }
+            other => panic!("unexpected admission {other:?}"),
+        }
+    }
+    assert_eq!((started, deferred), (3, 7), "the burst admits three");
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(run_count(&rt, "paced"), 3, "no token is left");
+    assert_eq!(
+        rt.next_wake_at().unwrap(),
+        Some(T0 + 1_000),
+        "one token refills"
+    );
+
+    let mut seconds = 0;
+    while throttle_rows(&rt) > 0 {
+        seconds += 1;
+        assert!(
+            seconds <= 7,
+            "every deferred start fires within seven seconds"
+        );
+        let before = run_count(&rt, "paced");
+        clock.set(seconds * 1_000);
+        rt.run_until_idle().await.unwrap();
+        assert_eq!(
+            run_count(&rt, "paced"),
+            before + 1,
+            "one token fires one start"
+        );
+    }
+    assert_eq!(run_count(&rt, "paced"), 10);
+    let exec = rt.newest_run_of_key("paced", "p-9").unwrap().unwrap();
+    assert!(matches!(
+        rt.outcome(exec).unwrap(),
+        ExecutionOutcome::Completed(_)
+    ));
+    assert_replays(&rt, exec, &[paced_info()]).await;
+}
+
+#[tokio::test]
+async fn deferred_starts_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("throttle.db");
+    {
+        let mut rt = SqliteRuntime::open(&path).unwrap();
+        rt.register_workflow(&unkeyed_info());
+        admit_id(&mut rt, "unkeyed", "u-1", json!(1));
+        let second = admit_id(&mut rt, "unkeyed", "u-2", json!(2));
+        assert!(matches!(second, Admission::Throttled(_)), "{second:?}");
+    }
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    rt.register_workflow(&unkeyed_info());
+    rt.set_clock(|| jiff::Timestamp::now() + jiff::SignedDuration::from_secs(5));
+    rt.run_until_idle().await.unwrap();
+    assert!(rt.newest_run_of_key("unkeyed", "u-2").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn an_unkeyed_throttle_shares_one_bucket() {
+    let (mut rt, _clock) = runtime(&[unkeyed_info()]);
+    assert!(matches!(
+        admit_id(&mut rt, "unkeyed", "a", json!(1)),
+        Admission::Started(_)
+    ));
+    let Admission::Throttled(t) = admit_id(&mut rt, "unkeyed", "b", json!(2)) else {
+        panic!("the second start waits for a token");
+    };
+    assert_eq!(t.throttle_key, "");
+    assert_eq!(t.deferred_at.as_millisecond(), T0);
+}
+
+#[tokio::test]
+async fn independent_keys_throttle_independently() {
+    let (mut rt, _clock) = runtime(&[expiring_info()]);
+    assert!(matches!(
+        admit_id(&mut rt, "expiring", "a", json!({ "k": "a" })),
+        Admission::Started(_)
+    ));
+    assert!(matches!(
+        admit_id(&mut rt, "expiring", "b", json!({ "k": "b" })),
+        Admission::Started(_)
+    ));
+    assert!(matches!(
+        admit_id(&mut rt, "expiring", "c", json!({ "k": "a" })),
+        Admission::Throttled(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_retry_with_the_same_workflow_id_keeps_one_pending_row() {
+    let (mut rt, _clock) = runtime(&[unkeyed_info()]);
+    admit_id(&mut rt, "unkeyed", "a", json!(1));
+    let Admission::Throttled(first) = admit_id(&mut rt, "unkeyed", "b", json!(2)) else {
+        panic!("throttled");
+    };
+    assert!(first.fresh);
+    let Admission::Throttled(retry) = admit_id(&mut rt, "unkeyed", "b", json!(2)) else {
+        panic!("throttled");
+    };
+    assert!(!retry.fresh, "a retry finds its pending row");
+    assert_eq!(throttle_rows(&rt), 1);
+}
+
+#[tokio::test]
+async fn a_deferred_start_past_schedule_to_start_is_dropped() {
+    let (mut rt, clock) = runtime(&[expiring_info()]);
+    admit_id(&mut rt, "expiring", "a", json!({ "k": "a" }));
+    let Admission::Throttled(_) = admit_id(&mut rt, "expiring", "b", json!({ "k": "a" })) else {
+        panic!("throttled");
+    };
+    clock.set(5_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 0, "the expired row is dropped");
+    assert!(rt.newest_run_of_key("expiring", "b").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn reject_duplicate_bypasses_the_throttle_for_an_active_run() {
+    let (mut rt, _clock) = runtime(&[waiting_info()]);
+    admit_id(&mut rt, "waiting", "w", json!({ "k": "a" }));
+    let err = rt
+        .admit_start(
+            "waiting",
+            json!({ "k": "a" }),
+            StartOptions::new()
+                .workflow_id("w")
+                .reuse_policy(WorkflowIdReusePolicy::RejectDuplicate),
+        )
+        .unwrap_err();
+    assert!(matches!(err, SqliteError::AlreadyExists { .. }), "{err:?}");
+    assert_eq!(throttle_rows(&rt), 0, "a bypass writes no pending row");
+    let attach = admit_id(&mut rt, "waiting", "w", json!({ "k": "a" }));
+    assert!(
+        matches!(attach, Admission::Started(ref o) if !o.created),
+        "an attach takes no token: {attach:?}"
+    );
+}
+
+#[tokio::test]
+async fn terminate_if_running_never_bypasses() {
+    let (mut rt, _clock) = runtime(&[waiting_info()]);
+    admit_id(&mut rt, "waiting", "w", json!({ "k": "a" }));
+    let admission = rt
+        .admit_start(
+            "waiting",
+            json!({ "k": "a" }),
+            StartOptions::new()
+                .workflow_id("w")
+                .reuse_policy(WorkflowIdReusePolicy::TerminateIfRunning),
+        )
+        .unwrap();
+    assert!(
+        matches!(admission, Admission::Throttled(_)),
+        "{admission:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_fire_that_finds_its_run_refunds_the_token() {
+    let (mut rt, clock) = runtime(&[unkeyed_info()]);
+    admit_id(&mut rt, "unkeyed", "a", json!(1));
+    let Admission::Throttled(_) = rt
+        .admit_start(
+            "unkeyed",
+            json!(2),
+            StartOptions::new()
+                .workflow_id("b")
+                .reuse_policy(WorkflowIdReusePolicy::RejectDuplicate),
+        )
+        .unwrap()
+    else {
+        panic!("throttled");
+    };
+    // Signal-with-start does not consult the throttle, as on Postgres.
+    rt.signal_with_start(SignalWithStart {
+        workflow_name: "unkeyed",
+        workflow_id: "b",
+        input: json!(2),
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        signal_name: "noop",
+        signal_payload: json!(null),
+        idempotency_key: None,
+    })
+    .unwrap();
+    clock.set(1_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(
+        throttle_rows(&rt),
+        0,
+        "the fire drops a row whose run exists"
+    );
+    let next = admit_id(&mut rt, "unkeyed", "c", json!(3));
+    assert!(
+        matches!(next, Admission::Started(_)),
+        "the refunded token admits the next start: {next:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_plain_start_that_can_be_throttled_is_refused() {
+    let (mut rt, _clock) = runtime(&[unkeyed_info()]);
+    let err = rt.start_workflow("unkeyed", json!(1)).unwrap_err();
+    assert!(
+        matches!(err, SqliteError::DeferrableStart { feature, .. } if feature == "throttle"),
+        "{err:?}"
+    );
+}

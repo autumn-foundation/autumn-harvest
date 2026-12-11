@@ -187,12 +187,10 @@ rt.register_workflow(&process_order_info());
 rt.register_activity(&reserve_inventory_info());
 ```
 
-- **`register_workflow(&WorkflowInfo)`** retains the workflow's `name`,
-  `handler`, `execution_timeout` and workflow-level `retry_policy` (issue
-  #2029). If `#[workflow(...)]` declares a feature this v0.1 backend cannot
-  honor, registration **panics at setup time** and names it. These features
-  are `concurrency`, `debounce`, `batch`, `throttle`, `quota` and a raised
-  `max_input_bytes`. A setting is never dropped silently.
+- **`register_workflow(&WorkflowInfo)`** honors each field that changes
+  execution or admission: `execution_timeout` and the workflow-level
+  `retry_policy` (issue #2029), and the admission options. See
+  [Workflow admission options](#workflow-admission-options).
 - **`register_activity(&ActivityInfo)`** is the default. It runs the
   `#[activity]` body with an `ActivityContext`. It honors the
   declared `#[activity(...)]` defaults it can (`schedule_to_close`, the full
@@ -310,6 +308,36 @@ a warning, and the last good checkpoint stays.
 
 Postgres applies the same cap to activity results, external completions and
 heartbeats (issue #2225).
+
+### Workflow admission options
+
+The runtime honors each admission option of `#[workflow(...)]`, as Postgres
+does.
+
+| Option | Effect on this backend |
+| --- | --- |
+| `concurrency` | A start stores the key on the run. Under `cancel_running`, a new run asks the oldest open runs of its type and key to cancel, until the limit holds. An attach, a child and a successor never supersede. A `defer` limit always holds, because one workflow task runs at a time. |
+| `quota` | A new run that reaches a cap returns `SqliteError::QuotaExceeded` and writes nothing. A child over its quota makes its parent wait 500 ms to 3 s. A continue-as-new and a retry keep the key and are exempt. The dead letter stock is zero: this backend has no dead letter queue. The LLM caps bound each activity attempt. |
+| `max_input_bytes` | Raises the input cap of the type. It never lowers the global cap. Each start path, the workflow context and replay use it. |
+| `debounce` | `admit_start` holds the start. The last input wins. The fire comes after the quiet window, or at the `max_wait` cap. |
+| `batch` | `admit_start` adds the payload to the open batch of its key. The run gets a JSON array of the payloads. A full batch starts its run at once. |
+| `throttle` | `admit_start` takes a token, or holds the start in order until a token is free. A schedule slot takes a token too. |
+
+```rust
+use autumn_harvest_sqlite::{Admission, StartOptions};
+
+match rt.admit_start("sync_user", json!({ "user": 7 }), StartOptions::new())? {
+    Admission::Started(outcome) => println!("started {}", outcome.exec_id),
+    Admission::Debounced(held) => println!("fires at {}", held.fire_at),
+    other => println!("held: {other:?}"),
+}
+```
+
+A drive pass fires each held start when it is due. `next_wake_at` reports
+that time. `pending_starts` lists the held starts. A plain start, such as
+`start_workflow`, that an option can hold returns
+`SqliteError::DeferrableStart`. The typed Postgres client refuses the same
+start.
 
 ---
 
@@ -1467,8 +1495,6 @@ rejected by name until its issue ships, so a partial, silently-wrong
 implementation never ships.
 
 - Worker sessions: #2935.
-- Workflow admission options (`concurrency`, `debounce`, `batch`,
-  `throttle`, `quota`, a raised `max_input_bytes`): #2936.
 - Activity dispatch options (`heartbeat_timeout`, `schedule_to_start`,
   `circuit_breaker`, `rate_limit_*`, `max_concurrent`, `requires`, raised
   caps): #2937.

@@ -217,6 +217,14 @@ pub async fn drain_ready(
             }
             ActivityRunner::Handler(handler) => {
                 let ctx = activity_context(exec_id, owner, &task, claim_now, max_attempts);
+                // The spend is read once, at claim. A local activity is not
+                // checked, as on Postgres.
+                let budget =
+                    crate::runtime::llm_budget(conn, exec_id, owner.quota.as_ref(), claim_now)?;
+                let ctx = match (ctx, budget) {
+                    ((ctx, rx), Some(snapshot)) => (ctx.with_llm_budget(snapshot), rx),
+                    (ctx, None) => ctx,
+                };
                 let (result, calls) = run_handler(conn, *handler, ctx, &task).await;
                 llm_calls = calls;
                 result
@@ -453,6 +461,9 @@ pub struct RunOwner<'a> {
     pub workflow_type: &'a str,
     /// The app state that `ctx.state::<T>()` reads (issue #2467).
     pub state: &'a SharedState,
+    /// The quota of the workflow type. Its LLM caps bound each activity
+    /// attempt of the run.
+    pub quota: Option<autumn_harvest::quota::QuotaPolicy>,
 }
 
 /// The heartbeat channel capacity. The drain empties it on every poll, so a
@@ -1764,6 +1775,7 @@ mod tests {
             workflow_id: "wf-test",
             workflow_type: "test_workflow",
             state: &TEST_STATE,
+            quota: None,
         }
     }
 

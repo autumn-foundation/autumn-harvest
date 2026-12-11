@@ -199,6 +199,7 @@ impl SqliteRuntime {
         }
         let now = (self.now_fn)().as_millisecond();
         let config = self.start_config(workflow_name, now)?;
+        let cap = self.input_cap(workflow_name);
         let tx = self.conn.transaction()?;
         let Some(manual) = schedule::load_manual(&tx, workflow_name)? else {
             return Err(SqliteError::ScheduleNotFound(workflow_name.to_string()));
@@ -217,12 +218,16 @@ impl SqliteRuntime {
         if !self.workflows.contains_key(workflow_name) {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
         }
-        check_input_cap(&manual.input)?;
+        check_input_cap(&manual.input, cap)?;
         let fresh = FreshRun {
             config: &config,
             started_at: now,
             fields: RunFields::default(),
             input_check: None,
+            admission: self
+                .workflow_policies
+                .get(workflow_name)
+                .map(|p| &p.admission),
         };
         let outcome = start_in_tx(
             &tx,

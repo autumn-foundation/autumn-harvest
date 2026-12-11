@@ -117,12 +117,26 @@ impl ActivitySpec {
     }
 }
 
-/// The timeout and retry declarations of a registered workflow (issue #2029).
+/// The run and admission declarations of a registered workflow (issue
+/// #2029).
 pub struct WorkflowPolicy {
     /// `#[workflow(execution_timeout = ..)]`.
     pub(super) execution_timeout: Option<std::time::Duration>,
     /// `#[workflow(retry = ..)]`.
     pub(super) retry_policy: Option<autumn_harvest::policy::RetryPolicy>,
+    /// The admission options of the type.
+    pub(super) admission: super::admission::AdmissionPolicy,
+}
+
+impl WorkflowPolicy {
+    /// The declarations of `info`.
+    pub(super) fn of(info: &autumn_harvest::WorkflowInfo) -> Self {
+        Self {
+            execution_timeout: info.execution_timeout,
+            retry_policy: info.retry_policy.clone(),
+            admission: super::admission::AdmissionPolicy::of(info),
+        }
+    }
 }
 
 /// The [`store::RunConfig`] of a fresh run that starts at `now`, from its
