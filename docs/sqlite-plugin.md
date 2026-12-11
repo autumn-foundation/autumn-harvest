@@ -973,15 +973,27 @@ no-op would let an app believe a protection or a feature is on.
 
 | Option or mode | Issue |
 | --- | --- |
-| `decode_payloads_on_read`: this backend stores no codec envelope, so a read has nothing to decode | the epic |
-| `synthetic_canary`, `agent_overlay_store` | the epic |
-| `agent` with `sqlite_per_tenant()`: each tenant would share one agent memory | the epic: see [The durable agent](#the-durable-agent) |
-| `RetentionConfig::tenant_overrides`, `summary`, `payload_orphan_grace_secs` | the epic: see [Retention](#retention) |
-| A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | the epic: see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
+| `decode_payloads_on_read`: this backend stores no codec envelope, so a read has nothing to decode | [#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945) |
+| `synthetic_canary` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
+| `agent_overlay_store`, `cost_deferrable_activities`, `WorkerConfig::with_cost_hold` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947) |
+| `agent` with `sqlite_per_tenant()`: each tenant would share one agent memory | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947): see [The durable agent](#the-durable-agent) |
+| `RetentionConfig::tenant_overrides`, `summary`, `payload_orphan_grace_secs` | [#2947](https://github.com/autumn-foundation/autumn-harvest/issues/2947), [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) and [#2945](https://github.com/autumn-foundation/autumn-harvest/issues/2945): see [Retention](#retention) |
+| A webhook or connector `queue`, and a `Starts` connector binding in `BrokerCoordinates` mode | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): see [MCP, webhooks and connectors](#mcp-webhooks-and-connectors) |
 | `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
-| `harvest.worker_enabled = false` | not planned: the app process is the only writer. A role that turns off `harvest.worker`, `web` included, does not stop the driver either ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)) |
-| `with_metrics_scrape` | the epic |
+| `harvest.worker_enabled = false` | [#2948](https://github.com/autumn-foundation/autumn-harvest/issues/2948): the app process is the only writer. A role that turns off `harvest.worker`, `web` included, does not stop the driver either ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)) |
+| `with_metrics_scrape` | [#2946](https://github.com/autumn-foundation/autumn-harvest/issues/2946) |
+
+The `sqlite::parity` unit tests fail while the build refuses an option that
+`OPTION_GAPS` does not list with its issue. They cover the options of the
+plugin and of its builder, not the `harvest.*` configuration. `build_sqlite` destructures the
+plugin with no `..`, so a new plugin option does not compile until its
+author decides what SQLite does with it. The `route_parity` module of the
+SQLite suite calls each route of the Postgres router. A `501` or a `405`
+fails unless `ROUTE_GAPS` lists the route with its issue. Each guard also
+fails on a stale entry, and `cargo xtask audit parity-gaps` fails a change
+that adds one. See
+[The parity guard](sqlite-backend.md#the-parity-guard-issue-2942).
 
 These options do nothing on SQLite, because they tune Postgres machinery that
 this backend does not have: `worker(..)`, `load_shed`, `ramp_guard`,

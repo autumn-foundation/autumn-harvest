@@ -147,8 +147,8 @@ impl SqliteRuntime {
     ///   to this registry entry at CLAIM time (issue #1069).
     ///   `default_start_to_close`: the TYPED path sends the command's
     ///   `start_to_close_override`, and the RAW path uses the same claim-time
-    ///   registry fallback. `default_queue` is recorded; single-writer routing
-    ///   is a no-op.
+    ///   registry fallback. `default_queue` is recorded. Its routing is a gap,
+    ///   because one writer drains every queue.
     /// - **REJECTED** at registration (setup-time panic, mirroring
     ///   [`register_workflow`]): `default_heartbeat_timeout`,
     ///   `default_schedule_to_start`, `circuit_breaker`, `rate_limit_*`,
