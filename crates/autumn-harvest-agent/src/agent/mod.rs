@@ -1373,6 +1373,14 @@ pub struct AgentState {
     /// `Off`. It never holds the mode. The box keeps the state small.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<Box<RevCounters>>,
+    /// The pending state of each tool with an unresolved outcome, by tool
+    /// name (issue #3025). An op under `Enforce` that passed the phase 2
+    /// patch reads it at its start and writes it back at its end. Any other
+    /// op keeps it as it was. It crosses ops and continue-as-new, and no
+    /// control op clears it. Only an answer on a `tool_reconcile` signal
+    /// lifts an entry.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub unresolved: crate::reversibility::Unresolveds,
     /// Set by a good `Control::ReloadProfile`. The entity loop clears it and
     /// takes a checkpoint after the op, so no snapshot holds it.
     #[serde(skip)]
@@ -1674,6 +1682,12 @@ impl AgentRun<'_> {
             Ok(clears) => state.pending_clears.extend(clears),
             Err(err) => fail(&mut state, &err.to_string()),
         }
+        // A reconcile answer folds into the state at each op, whatever the
+        // op does. The checkpoint after this op then keeps it, because a
+        // run passes no signal that it read to the next run.
+        if let Err(err) = crate::workflow::drain_all_answers(self.ctx, &mut state.unresolved) {
+            fail(&mut state, &err);
+        }
         // One recorded clock read per op. Replay reads the same time.
         let now = self.ctx.system_now().as_millisecond();
         self.publish(&state, self.profile.as_ref().ok(), "running", now);
@@ -1897,6 +1911,12 @@ impl AgentRun<'_> {
                 state
                     .profile_version
                     .map(|version| serde_json::json!(format!("{version}"))),
+            ),
+            // Each op sets it again from the state, so each run after a
+            // continue-as-new carries it while an entry stays (issue #3026).
+            (
+                crate::reversibility::UNKNOWN_OUTCOME_ATTR,
+                crate::reversibility::pending::marker(&state.unresolved),
             ),
         ];
         if let Err(err) = self
@@ -3093,6 +3113,18 @@ fn segment_tree(
             BTreeMap::new()
         },
         violations: if mode.is_on() { state.violations } else { 0 },
+        // The pending entries cross ops, control ops and continue-as-new
+        // (issue #3025). Only an op under `Enforce` that passed the phase
+        // 2 patch reads them. Any other op starts empty and records
+        // nothing new.
+        unresolved: if crate::workflow::reconciles(mode) {
+            state.unresolved.clone()
+        } else {
+            crate::reversibility::Unresolveds::new()
+        },
+        // The shadow pending set never persists, so each op starts it
+        // empty (issue #3028).
+        shadow_pending: crate::reversibility::Unresolveds::new(),
     }
 }
 
@@ -3114,6 +3146,12 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> 
     if tree.mode.is_on() {
         state.demoted = tree.demoted;
         state.violations = tree.violations;
+    }
+    // The pending entries go back only from an op that read them (issue
+    // #3025). Any other op keeps them as they were, so a later op under
+    // `Enforce` still gates.
+    if crate::workflow::reconciles(tree.mode) {
+        state.unresolved = tree.unresolved;
     }
     state.steer = progress.steer.take().unwrap_or_default();
     state.sent = progress.sent.take();
@@ -3523,6 +3561,7 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: 1,
+            unknown_outcome: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3584,6 +3623,7 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: 1,
+            unknown_outcome: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3633,6 +3673,7 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: 1,
+            unknown_outcome: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3671,6 +3712,57 @@ mod tests {
         assert_eq!(next.violations, 2);
     }
 
+    /// Issue #3025. Only an op under `Enforce` that passed the phase 2
+    /// patch reads the pending entries of the state and writes them back.
+    /// Any other op starts with none and keeps the state as it was.
+    #[test]
+    fn only_a_patched_enforce_op_reads_and_writes_the_pending_entries() {
+        let id = AgentId::new("support", "acct-1").unwrap();
+        let profile = AgentProfile::new("support");
+        let run = |mode: RevMode, unknown_outcome: bool| RevRun {
+            mode,
+            vocab: 1,
+            unknown_outcome,
+        };
+        let entry: crate::reversibility::Unresolved = serde_json::from_value(serde_json::json!({
+            "signal": "tool_reconcile:0:0:c1",
+            "step": 0,
+            "call_id": "c1",
+            "cause": "tool_error",
+        }))
+        .unwrap();
+        let mut pending = crate::reversibility::Pending::default();
+        pending.entries.push(entry);
+        let mut state = AgentState::default();
+        state.unresolved.insert("send_x".to_owned(), pending);
+        let held = state.unresolved.clone();
+        let op = |state: &mut AgentState, mode: RevRun, clear: bool| {
+            let op = (Mode::Attended(None), mode);
+            let mut tree = segment_tree(state, &id, &profile, "r".into(), Vec::new(), op);
+            let read = tree.unresolved.clone();
+            if clear {
+                tree.unresolved.clear();
+            }
+            let mut progress = Progress::new("r".into(), Vec::new());
+            fold_segment(state, &mut progress, tree);
+            read
+        };
+        for other in [
+            RevRun::OFF,
+            run(RevMode::Shadow, false),
+            run(RevMode::Shadow, true),
+            run(RevMode::Enforce, false),
+        ] {
+            assert!(op(&mut state, other, true).is_empty(), "{other:?}");
+            assert_eq!(state.unresolved, held, "{other:?} keeps the state");
+        }
+        let enforce = run(RevMode::Enforce, true);
+        assert_eq!(op(&mut state, enforce, false), held);
+        assert_eq!(state.unresolved, held);
+        assert_eq!(op(&mut state, enforce, true), held);
+        assert!(state.unresolved.is_empty(), "the op writes its map back");
+    }
+
     /// The tool key of a native tool.
     fn native_key_of(tool: &str) -> String {
         crate::reversibility::native_key(tool)
@@ -3678,7 +3770,8 @@ mod tests {
 
     /// Issue #3005. The integration test `no_control_op_changes_the_demotions`
     /// sends each `Control` variant to a running agent and checks that the
-    /// demotions stay. This test names each variant once in an exhaustive
+    /// demotions stay. `no_control_op_clears_a_pending_entry` does the same
+    /// for the pending entries (issue #3025). This test names each variant once in an exhaustive
     /// match. So a new variant fails to compile here, and its author adds it
     /// to the list of that test too.
     #[test]
@@ -3878,6 +3971,31 @@ mod tests {
             Agent::payload(&reload),
             serde_json::json!({"kind": "op", "op": {"type": "control", "action": "reload_profile"}})
         );
+    }
+
+    /// Issue #3025. A state with no pending entry writes no
+    /// `unresolved` key, so a run with no opt-in records the same bytes.
+    /// A pending entry crosses a checkpoint.
+    #[test]
+    fn an_empty_pending_map_writes_no_key() {
+        let wire = serde_json::to_value(AgentState::default()).unwrap();
+        assert!(wire.get("unresolved").is_none(), "{wire}");
+
+        let mut state = AgentState::default();
+        let entry: crate::reversibility::Unresolved = serde_json::from_value(serde_json::json!({
+            "signal": "tool_reconcile:0:0:c1",
+            "step": 0,
+            "call_id": "c1",
+            "cause": "timeout",
+        }))
+        .unwrap();
+        let mut pending = crate::reversibility::Pending::default();
+        pending.entries.push(entry);
+        state.unresolved.insert("send_x".to_owned(), pending);
+        let wire = serde_json::to_value(&state).unwrap();
+        assert_eq!(wire["unresolved"]["send_x"]["entries"][0]["call_id"], "c1");
+        let back: AgentState = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, state);
     }
 
     #[test]

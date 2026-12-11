@@ -1702,6 +1702,17 @@ pub trait MetricsRecorder: Send + Sync {
         let _ = (mode, kind, count);
     }
 
+    /// The unknown outcomes of an agent run tree of one cause (issue
+    /// #3028).
+    ///
+    /// Maps to the counter
+    /// [`METRIC_AGENT_REVERSIBILITY_UNKNOWN_OUTCOMES`](super::METRIC_AGENT_REVERSIBILITY_UNKNOWN_OUTCOMES)
+    /// with labels `mode` and `reason`. It is emitted as
+    /// [`record_agent_reversibility_calls`](Self::record_agent_reversibility_calls) is.
+    fn record_agent_reversibility_unknown_outcomes(&self, mode: &str, reason: &str, count: u64) {
+        let _ = (mode, reason, count);
+    }
+
     // ── Durable mutex (issue #691) ────────────────────────────────────────
 
     /// A workflow acquired a durable mutex; record how long it waited from

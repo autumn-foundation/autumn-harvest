@@ -8636,7 +8636,56 @@
               }
             }
           ],
-          "description": "Rate of the other reversibility counts: run and op starts, units opened, pivot asks, speculative and receiver refusals, violations, unclassified turns and outcomes, opaque steps and demotion clears. A steady violation rate points to a tool that declares a lower class than it acts on."
+          "description": "Rate of the other reversibility counts: run and op starts, units opened, pivot asks, speculative and receiver refusals, violations, unclassified turns and outcomes, opaque steps, demotion clears and pending gates. A steady violation rate points to a tool that declares a lower class than it acts on."
+        },
+        {
+          "id": 300906,
+          "type": "timeseries",
+          "title": "Unknown tool-call outcomes by reason",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "gridPos": {
+            "h": 8,
+            "w": 12,
+            "x": 0,
+            "y": 243
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "fillOpacity": 10,
+                "showPoints": "never",
+                "lineWidth": 1
+              }
+            },
+            "overrides": []
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "refId": "A",
+              "expr": "sum by (mode, reason) (rate(harvest_agent_reversibility_unknown_outcomes_total[$__rate_interval]))",
+              "legendFormat": "{{mode}} {{reason}}",
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              }
+            }
+          ],
+          "description": "Rate of the tool-call outcomes whose effect is unknown, by reason: timeout, tool_error, rerun or interrupted. Under shadow each such call would gate the next call of its tool under enforce. A steady tool_error rate points to an app tool that reports a refusal as a tool error."
         }
       ]
     }

@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::kernel::{Gate, Gated};
-use super::{Basis, CallClass, RevMode, Reversibility};
+use super::{Basis, CallClass, RevMode, Reversibility, UnknownCause};
 use crate::tool::ToolEffect;
 
 /// Whether `value` is 0. A serde skip predicate.
@@ -388,6 +388,18 @@ impl UnknownCounts {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Count one unknown outcome of `cause` (issue #3028).
+    pub(crate) const fn add(&mut self, cause: UnknownCause) {
+        let slot = match cause {
+            UnknownCause::Timeout => &mut self.timeout,
+            UnknownCause::ToolError => &mut self.tool_error,
+            UnknownCause::Rerun => &mut self.rerun,
+            UnknownCause::Interrupted => &mut self.interrupted,
+            UnknownCause::Other => &mut self.other,
+        };
+        add(slot, 1);
     }
 
     /// Add every count of `other`, with `saturating_add`.

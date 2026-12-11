@@ -665,6 +665,9 @@ fn audit_coverage_all_mutation_routes_declared() {
         // Issue #3005: the demotion clear routes.
         "POST /workflows/{id}/agent-answers/demotion/{signal_name}",
         "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}",
+        // Issue #3029: the reconcile answer routes.
+        "POST /workflows/{id}/agent-answers/reconcile/{signal_name}",
+        "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}",
     ];
 
     let declared_routes: std::collections::HashSet<&str> =

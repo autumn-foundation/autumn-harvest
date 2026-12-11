@@ -22,6 +22,9 @@ Some changes have their own guide:
 - [Agent answer routes](agent-answer-routes.md): a generic signal route
   refuses an agent answer, which moves to the answer route of its kind
   (issue #2972). It lands after 0.11.0.
+- [Agent tool calls with an unknown outcome](agent-unknown-outcome.md): the
+  changes of phase 2 of issue #2972, such as `ErrorKind::Refused`. It lands
+  after 0.11.0.
 
 Read [Lock-safe online migrations](online-migrations.md) before you write a
 migration.

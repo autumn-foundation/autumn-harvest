@@ -40,7 +40,8 @@ pub struct Confined {
 
 impl Confined {
     /// The value for the tool type `T`. Only the sandbox tool builds one.
-    #[cfg(feature = "sandbox")]
+    /// A unit test also builds one, for a confined test tool.
+    #[cfg(any(test, feature = "sandbox"))]
     pub(crate) const fn of<T: Any>() -> Self {
         Self {
             owner: TypeId::of::<T>(),

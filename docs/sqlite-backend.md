@@ -144,6 +144,12 @@ async fn reserve_inventory(ctx: &ActivityContext, order: Order) -> Result<String
 >   `max_attempts()` is `1`. Postgres applies its engine default.
 > - A re-run after a crash, or after a dropped drive, keeps its `attempt`
 >   number. Postgres counts the lost attempt.
+> - `ctx.earlier_starts()` is `attempt() - 1` plus the reclaims of the task
+>   (issue #3016). A crash re-run, or a re-run after a dropped drive, reads
+>   at least `1`, though its `attempt` stays the same. The
+>   `harvest_tasks.reclaims` column holds the count, and the open adds it
+>   to an older file. Postgres also counts the starts before a redrive
+>   (issue #3015).
 > - `ctx.state::<T>()` is always `None`, `ctx.headers()` is empty, and
 >   `ctx.metrics()` records nothing.
 > - `heartbeat_timeout` is rejected at registration. No scanner times out a
@@ -232,6 +238,20 @@ rt.register_activity_with_ledger(&summarise_info(), |input| {
     let call = LlmCall::new("claude-sonnet-5-5", reply.input_tokens, reply.output_tokens)
         .with_latency(reply.latency);
     Ok((serde_json::json!(reply.text), vec![call]))
+});
+```
+
+- **`register_activity_with_context(&ActivityInfo, body)`** runs the same
+  audit, but `body` is an async closure that gets the `ActivityContext` of
+  its attempt, as the `#[activity]` body does. The closure can hold its own
+  values, so a later `set_shared_state` cannot drop them. The agent crate
+  registers its tool call this way:
+
+```rust,ignore
+let tool = Arc::clone(&my_tool);
+rt.register_activity_with_context(&reserve_inventory_info(), move |ctx, input| {
+    let tool = Arc::clone(&tool);
+    Box::pin(async move { tool.run(ctx.earlier_starts(), input).await })
 });
 ```
 

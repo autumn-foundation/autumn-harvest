@@ -103,6 +103,38 @@ pub async fn very_slow_retry(ctx: &ActivityContext, n: i64) -> Result<i64, Strin
     Ok(n)
 }
 
+/// Returns `ActivityContext::earlier_starts` (issue #3016).
+#[activity(retry = RetryPolicy::fixed(2, Duration::ZERO))]
+pub async fn reports_earlier_starts(ctx: &ActivityContext, _n: i64) -> Result<u32, String> {
+    Ok(ctx.earlier_starts())
+}
+
+/// Waits on its first start until a cancel, then fails. A later start
+/// returns 1 (issue #3016).
+///
+/// A Postgres drain cancels the wait, and the failure gives the claim back.
+/// `SQLite` drops the waiting body. Each backend counts its own number of
+/// earlier starts, so the result says only that it counted one.
+///
+/// A second start that counts no earlier start returns 0 at once. The wait
+/// also ends after ten seconds with 0. So a missed count fails the scenario
+/// and never hangs the suite.
+#[activity(retry = RetryPolicy::fixed(3, Duration::ZERO))]
+pub async fn hangs_on_its_first_start(ctx: &ActivityContext, _n: i64) -> Result<u32, String> {
+    if ctx.earlier_starts() == 0 {
+        let hung_before = FIRST_START_HUNG.swap(true, Ordering::SeqCst);
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !ctx.is_cancelled() {
+            if hung_before || std::time::Instant::now() >= end {
+                return Ok(0);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        return Err("the first start was cancelled".to_owned());
+    }
+    Ok(ctx.earlier_starts().min(1))
+}
+
 /// A local activity that doubles its input.
 #[activity(local = true, retry = RetryPolicy::fixed(2, Duration::ZERO))]
 pub async fn local_double(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -144,6 +176,20 @@ pub fn all_activities() -> Vec<ActivityInfo> {
     all
 }
 
+/// Set when `hangs_on_its_first_start` waits on its first start.
+static FIRST_START_HUNG: AtomicBool = AtomicBool::new(false);
+
+/// Reset the hang flag. Each run of a scenario registers its activities
+/// first.
+fn reclaim_activities() -> Vec<ActivityInfo> {
+    FIRST_START_HUNG.store(false, Ordering::SeqCst);
+    shared_activities()
+}
+
+fn first_start_hung() -> bool {
+    FIRST_START_HUNG.load(Ordering::SeqCst)
+}
+
 fn open_retry_gate() {
     RETRY_GATE.store(true, Ordering::SeqCst);
 }
@@ -157,6 +203,8 @@ fn shared_activities() -> Vec<ActivityInfo> {
         slow_retry_info(),
         very_slow_retry_info(),
         local_double_info(),
+        reports_earlier_starts_info(),
+        hangs_on_its_first_start_info(),
     ]
 }
 
@@ -661,6 +709,37 @@ pub fn race_activity_wins() -> Scenario {
     )
     .input(json!(3))
     .activities(shared_activities)
+}
+
+// ── Earlier starts (issue #3016) ─────────────────────────────────────────────
+
+#[workflow]
+pub async fn counts_earlier_starts(ctx: &WorkflowContext, n: i64) -> Result<Vec<u32>, String> {
+    let first = ctx
+        .execute_activity(&reports_earlier_starts_info(), n)
+        .await
+        .map_err(err)?;
+    let reclaimed = ctx
+        .execute_activity(&hangs_on_its_first_start_info(), n)
+        .await
+        .map_err(err)?;
+    Ok(vec![first, reclaimed])
+}
+
+/// A first claim counts no earlier start. A claim after a reclaim counts at
+/// least one, on each backend.
+pub fn earlier_starts_counts_a_reclaim() -> Scenario {
+    Scenario::new(
+        "earlier_starts_counts_a_reclaim",
+        "counts_earlier_starts",
+        || vec![counts_earlier_starts_info()],
+        &[K::ScheduleActivity],
+    )
+    .activities(reclaim_activities)
+    .output(json!([0, 1]))
+    .step(Step::Reclaim {
+        hung: first_start_hung,
+    })
 }
 
 // ── Side effects, markers, bookkeeping ──────────────────────────────────────

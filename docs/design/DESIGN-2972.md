@@ -279,7 +279,7 @@ Each row names two positions that the planning weighed against each other.
 |---|---|---|---|
 | M1 | One position refuses a pending-gated call at once in an unattended run. The other parks every Ask, attended or not. | One Ask rule. A pending gate parks like any Ask. A probe refuses at once. | `gated_call` sends a notice to every run except a probe (`workflow.rs:2183-2193`). So an operator can answer an unattended Ask. `can_wait` encodes ADR 0022: an end user cannot connect for an unattended run. The pending gate waits for an operator, as an approval does. Under `Enforce` a probe never makes a pending entry (the speculative runs of the [phase 1 record][p1]). |
 | M2 | One position reads `retriable()` as "a repeat under the same key changes nothing". The other adds "and a repeat fails only for a transient cause". | Two declarations. `idempotent()` gates re-execution and the default reconcile. `retriable()` implies `idempotent()`. It gates the R role only on a trusted basis ([section 1.5](#15-units-and-the-pivot-rule)). | `swarm_submit` is keyed but the gate can refuse it for good (`swarm/tools.rs:309-324`). Its re-execution is safe. Forward recovery after a pivot is not. |
-| M3 | Two signatures for `reconcile`, with defaults `Unknowable` and `Unknown`. | One signature with `input`, an optional capture and the `ToolContext`. The result is `Landed`, `NotLanded` or `Unknowable`. | The context gives the effect key. The capture exists only from phase 3. |
+| M3 | Two signatures for `reconcile`, with defaults `Unknowable` and `Unknown`. | One signature from phase 2 on: `reconcile<'a>(&'a self, input: Value, capture: Option<&'a Classified>, ctx: &'a ToolContext) -> BoxFuture<'a, Result<Reconciled, AgentError>>`. The result is `Landed`, `NotLanded` or `Unknowable`. `Landed.undo` is `Option<Box<UndoToken>>`. Phase 2 ships `Classified` and `UndoToken` opaque and `#[non_exhaustive]`. Phase 3 fills them (#3011). | The context gives the effect key. The capture exists only from phase 3. An opaque type gains fields with no break. No app tool can build a token before phase 3 can check one. |
 | M4 | One position allows `NotLanded` when "the target dedupes the key". The other says that a dedupe without pre-emption is no fence. | `NotLanded` needs a strongly consistent lookup by key and a fence that the reconcile itself applied. | A delayed forward request can be the first one that the target sees. A dedupe then accepts it (K5). The harness half of the contract does not stop a zombie on another worker after a lease giveback (`claimed_task.rs:374-384`). |
 | M5 | One position reads the mode from the harness alone. The other needs a task opt-in, because a marker in every run changes every history. | Effective mode = the smaller of the task opt-in and the harness ceiling. Each phase that adds workflow commands has its own patch id. | A run with no opt-in records no marker. A run that started under an older phase never schedules the commands of a later phase on replay. |
 | M6 | One position accepts the drain precondition for a dropped `ToolCallRequest.rev`. The other calls the drain precondition insufficient and adds the activity name `agent_tool_effect`. | Both, each where it fits. A dropped `rev` fails safe enough under drain. A request with a precondition or an undo intent goes to `agent_tool_effect`. | Without `rev` the workflow gate still decided, and strict clamps still bind draws (`sampling/draws.rs:279-295`). Without a precondition, a write runs unguarded. A capability miss fails such a run past its redelivery budget (`worker/config.rs:181-186`). So drain is still the liveness precondition. |
@@ -459,7 +459,8 @@ its rows, defaults and notes:
 
 - [phase 0][p0]: `reversibility`, `idempotent`, `retriable`,
   `confinement` and `builtin`;
-- [phase 2][p2]: `reconciles` and `reconcile`, `ErrorKind::Refused`, and
+- [phase 2][p2]: `reconciles` and `reconcile`, `Reconciled`, the opaque
+  `Classified` and `UndoToken`, `ErrorKind::Refused`, and
   `ToolContext.attempt` and `ToolContext.approval`;
 - [phase 3][p3]: `compensates`, `captures`, `classify`, `execute_effect` and
   `compensate`, and the `ToolContext` precondition and keys.
@@ -485,7 +486,8 @@ variant.
 | `ToolCallRequest` | `precondition: Option<Precondition>`, `undo_intent`, `entry_digest` | `agent_tool_effect` only | 3, 4 |
 | `ToolOutcome` | `kind: Option<OutcomeKind>`, `unknown: Option<UnknownOutcome>` | workflow | 2 |
 | `ToolOutcome` | `class: Option<CallClass>`, `residue: Vec<Residue>`, `irreversible: Vec<IrreversibleEffect>` | workflow | 1 |
-| `ToolOutcome` | `undo: Option<Box<UndoToken>>` | workflow | 3 |
+| `ToolOutcome` | `undo: Option<Box<UndoToken>>`; `Reconciled::Landed.undo` has the same type | workflow | 3 |
+| `ReconcileRequest` | `call`, `unknown` (phase 2); `capture: Option<Classified>` (phase 3) | `agent_tool_reconcile` | 2, 3 |
 | `AgentTask` | `attended: bool`, `reversibility: Option<RevMode>`, `waivers: Box<[Waiver]>` | workflow | 1 |
 | `AgentProfile` | `reversibility: Option<RevMode>`, `waivers: Vec<Waiver>` | profile read | 1 |
 | `AgentState` | `followup_unit: Option<UnitSeed>`, `demoted: BTreeMap<String, Demotion>`, `violations: u32`, `unresolved` (phase 2), `reversibility: Option<Box<RevCounters>>` | durable agent | 1, 2 |
@@ -601,7 +603,8 @@ impl SeedPhase { pub fn to_phase(self, vocab: u32) -> Phase; }
   `false` for `speculative` would be the lax reading.
 - An activity that decodes `RevTurn.mode` or `RevCall.mode` as `Unknown`
   acts as the strictest mode that its binary implements. A phase 1 binary
-  reads it as `Shadow`.
+  reads it as `Shadow`. From phase 2 a binary reads it as `Enforce`
+  (#3031).
 - Each value has a vocab index. Every phase 0 value has index 1. `Unknown`
   and `Other` are inside no vocab. One index covers `Reversibility`,
   `Basis`, `Residue`, `IrreversibleEffect`, `OutcomeKind`, `UnknownCause`
@@ -801,7 +804,8 @@ pub struct UnknownCounts { pub timeout: u64, pub tool_error: u64, pub rerun: u64
   - `would_ask`: term 1 is Ask, and term 2 is Allow;
   - `pivot_asks`: term 4 is Ask, and terms 1 to 3 and term 2 are Allow;
   - `pending_gates`: the phase 2 pending gate gave Ask, under the
-    condition of `pivot_asks`.
+    condition of `pivot_asks`. A pivot-rule Ask on the same call counts in
+    `pending_gates`, not in `pivot_asks` (#3028).
 - **Load sum.** The sum of the added-load counts is exactly the approval
   and refusal load that the reversibility terms add over the app layers.
 - **Cells.** `calls` and `attended_calls` key on the declared class
@@ -1505,6 +1509,9 @@ children and draws use the mode in their parent's task.
   drain.
 - Phase 1 allows `Shadow` only. The harness refuses an `Enforce` ceiling
   until phase 2 ships, because outcome kinds first exist there.
+- Phase 2 allows `Enforce`. #3031 lifted the refusal when the phase 2 gate
+  closed. The builder still refuses `Unknown`, and the clamp of a class
+  that is not `HarnessVerified` stays until phase 3.
 
 The mode rules of #2983:
 
@@ -1575,6 +1582,9 @@ replay.
     because a dropped waiver only raises a cell (#2981).
   - The seed phase is the exception too. A reader maps a seed value that is
     unknown or outside the op's vocab to `Breached` (#2983).
+- A phase 2 workflow drops a phase 3 `ToolOutcome.undo`, so that call is
+  not compensable. A phase 2 worker refuses a `ReconcileRequest` with a
+  capture. The call stays gated (#3011).
 
 The always-on activity fixes P1 to P3 are in the [phase 2 record][p2].
 
@@ -1671,7 +1681,7 @@ Each record holds the full Ships, Gate and Risk bullets of its phase.
 |---|---|---|---|---|---|
 | 0 | [Agree the types][p0] | The types, the built-in declarations and the pure kernel | V1 to V6, the wire and kernel unit tests, the declaration table test and `reversibility_docs.rs` | ADR 0023, these records, a changelog fragment, the guide section, the phase 0 Tool API rows, the startup lint | landed |
 | 1 | [Shadow first][p1] | Classes, the table layer, the mode, units, waivers, `attended`, the fan-out bound and the speculative rule | V7 to V10 and the `Shadow` test rows of phase 1 | `ModelTurn.classes`, the activity re-check, the patch and vocab, unit state, the shadow counters and a guide section; `Shadow` only | landed |
-| 2 | [The unknown outcome][p2] | The four paths, `earlier_starts`, the reconcile and the pending gate | V11 to V16, the phase 2 test rows, the phase 1 rows that name `Enforce`, the conformance scenario and the tests of [section 1.6](#16-reserved-signal-namespaces) | `ErrorKind::Refused`, `OutcomeKind`, P1 to P4, the SQLite column, `agent_tool_reconcile`; allows `Enforce` | not started |
+| 2 | [The unknown outcome][p2] | The four paths, `earlier_starts`, the reconcile and the pending gate | V11 to V16, the phase 2 test rows, the phase 1 rows that name `Enforce`, the conformance scenario and the tests of [section 1.6](#16-reserved-signal-namespaces) | `ErrorKind::Refused`, `OutcomeKind`, P1 to P4, the SQLite column, `agent_tool_reconcile`; allows `Enforce` | landed |
 | 3 | [Compensation][p3] | Keys, capture, fences, tokens and undo | V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase 3 test rows | `agent_tool_capture`, `agent_tool_effect`, the registry, `tool_undo`, `agent_compensation`; lifts the class clamp | not started |
 | 4 | [MCP][p4] | The import adapter, the manifest and the export hints | The phase 4 test rows | The adapter, the manifest and the `reversibility` argument of `#[workflow(mcp)]` | not started |
 | 5 | [Write ledger export][p5] | The opt-in export, Postgres only | The phase 5 test row | The export, its own Postgres migration and its Ledger profiles | not started |
@@ -1706,6 +1716,10 @@ This record keeps questions 8, 16, 25, 28, 29 and 30.
 The phase 1 decisions #2994, #2995 and #2996 had no number. The
 [phase 1 record][p1] holds them in its sections 5.3 and 5.4. They leave
 question 30 open, so `swarm_renew` stays P.
+
+The phase 2 decision #3011 had no number either. It fixes the `reconcile`
+signature from phase 2 on. [M3](#04-conflicts-resolved-against-the-code)
+and section 5.1 of the [phase 2 record][p2] hold it.
 
 **8.** A catch-all in workflow code relies on the contained-panic path, which
 ends after `workflow_panic_max_attempts`. Does the engine need a call that

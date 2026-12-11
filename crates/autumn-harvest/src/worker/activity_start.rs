@@ -416,6 +416,10 @@ pub(super) struct PendingActivity {
     pub(super) activity_id: ActivityExecId,
     /// The event id of the next append.
     pub(super) next_event_id: i32,
+    /// The `ActivityStarted` events of `activity_id` before this claim
+    /// (issue #3015). Only the full-history branch counts them, so a task
+    /// row with an activity id gives `0`.
+    pub(super) earlier_starts: u32,
 }
 
 /// Locks the execution row `FOR UPDATE`, then finds the pending activity of
@@ -425,8 +429,13 @@ pub(super) struct PendingActivity {
 ///
 /// A task row with an activity id reads only the events of that id, and the
 /// largest event id. No payload is decoded. A task row without one is older
-/// than activity ids on task rows. It matches by name, so it still loads the
-/// full history.
+/// than activity ids on task rows, or a dead-letter redrive. It matches by
+/// name, so it still loads the full history.
+///
+/// The full-history branch also counts the earlier `ActivityStarted` events of
+/// the activity (issue #3015). A redrive row starts again at attempt 1, so
+/// that count is the only trace of the starts before the quarantine. The count
+/// reads the loaded history, so it sends no query.
 ///
 /// The caller must run inside a transaction, so the lock outlives this call.
 ///
@@ -452,6 +461,7 @@ pub(super) async fn lock_workflow_execution_and_find_pending_activity(
                     execution,
                     activity_id,
                     next_event_id: history.next_event_id,
+                    earlier_starts: count_activity_starts(&history.events, activity_id),
                 },
             ),
         );
@@ -467,7 +477,25 @@ pub(super) async fn lock_workflow_execution_and_find_pending_activity(
         execution,
         activity_id,
         next_event_id,
+        earlier_starts: 0,
     }))
+}
+
+/// The `ActivityStarted` events of `activity_id` in `history` (issue #3015).
+///
+/// The count saturates at `u32::MAX`. An event id is an `i32`, so no stored
+/// history reaches that bound.
+pub(super) fn count_activity_starts(history: &[WorkflowEvent], activity_id: ActivityExecId) -> u32 {
+    let starts = history
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                WorkflowEvent::ActivityStarted { activity_id: id, .. } if *id == activity_id
+            )
+        })
+        .count();
+    u32::try_from(starts).unwrap_or(u32::MAX)
 }
 
 /// Take the execution row's `FOR UPDATE` lock **without** loading history.
@@ -629,6 +657,10 @@ pub(super) struct StartedActivity {
     pub(super) activity_id: ActivityExecId,
     pub(super) workflow_id: String,
     pub(super) workflow_name: String,
+    /// The `ActivityStarted` events of the activity before this claim, as
+    /// counted on the full-history branch (issue #3015). `0` on the by-id
+    /// branch, where `attempt` already counts the earlier claims.
+    pub(super) earlier_starts: u32,
 }
 
 /// Whether this claim's `ActivityStarted` committed (issue #1788).
@@ -688,6 +720,25 @@ async fn reconcile_lost_start(
             outcome => return outcome,
         }
     }
+}
+
+/// The earlier starts that [`reconcile_lost_start`] reports for this claim's
+/// start, or `None` when it finds no start. Tests use it (issue #3015).
+///
+/// # Errors
+///
+/// The reconcile error.
+#[doc(hidden)]
+pub async fn reconcile_lost_start_earlier_starts_for_test(
+    pool: &DbPool,
+    task: &TaskQueueItem,
+    exec_id: ExecutionId,
+    activity_name: &str,
+    worker_id: &str,
+) -> HarvestResult<Option<u32>> {
+    reconcile_lost_start(pool, task, exec_id, activity_name, worker_id)
+        .await
+        .map(|started| started.map(|started| started.earlier_starts))
 }
 
 /// Whether a WASM start marker whose connection was lost committed (issue
@@ -823,10 +874,18 @@ async fn read_lost_start(
         return Ok(None);
     }
     let execution = load_workflow_execution(&mut conn, exec_id).await?;
+    // The history holds the start of this claim too, so it does not count.
+    // A row with an activity id counts none, as the start transaction does.
+    let earlier_starts = if task.activity_id.is_none() {
+        count_activity_starts(&events, activity_id).saturating_sub(1)
+    } else {
+        0
+    };
     Ok(Some(StartedActivity {
         activity_id,
         workflow_id: execution.workflow_id,
         workflow_name: execution.workflow_name,
+        earlier_starts,
     }))
 }
 
@@ -963,6 +1022,7 @@ async fn append_activity_started_if_pending(
                 execution,
                 activity_id,
                 next_event_id,
+                earlier_starts,
             }) = lock_workflow_execution_and_find_pending_activity(
                 conn,
                 exec_id,
@@ -1005,6 +1065,7 @@ async fn append_activity_started_if_pending(
                 activity_id,
                 workflow_id: execution.workflow_id,
                 workflow_name: execution.workflow_name,
+                earlier_starts,
             }))
         }),
     )

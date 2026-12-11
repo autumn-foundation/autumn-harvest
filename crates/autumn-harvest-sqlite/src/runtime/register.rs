@@ -1,6 +1,9 @@
 //! Workflow, activity and handler registration.
 
-use autumn_harvest::context::WorkflowLogPolicy;
+use std::future::Future;
+use std::pin::Pin;
+
+use autumn_harvest::context::{ActivityContext, WorkflowLogPolicy};
 use autumn_harvest::llm_ledger::LlmCall;
 use autumn_harvest::{
     ActivityInfo, QueryHandlerInfo, SignalHandlerInfo, UpdateHandlerInfo, WorkflowInfo,
@@ -188,6 +191,33 @@ impl SqliteRuntime {
         body: impl Fn(Value) -> Result<Value, String> + Send + Sync + 'static,
     ) {
         self.register_audited_activity(info, ActivityRunner::Closure(Box::new(body)));
+    }
+
+    /// Register an activity from its [`ActivityInfo`], but run an async
+    /// `body` that gets the `ActivityContext` of its attempt.
+    ///
+    /// The audit, the declared defaults and the context are the same as for
+    /// [`register_activity`](Self::register_activity). The context holds the
+    /// attempt, the deadline, the earlier starts and the shared state. The body is a closure, so it can hold its own values. A later
+    /// [`set_shared_state`](Self::set_shared_state) cannot drop them. A
+    /// library that needs its value in each attempt uses this form.
+    ///
+    /// # Panics
+    ///
+    /// Panics on an unsupported `ActivityInfo`-level feature, as
+    /// [`register_activity`](Self::register_activity) does.
+    pub fn register_activity_with_context<F>(&mut self, info: &ActivityInfo, body: F)
+    where
+        F: for<'a> Fn(
+                &'a ActivityContext,
+                Value,
+            )
+                -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.register_audited_activity(info, ActivityRunner::Context(Box::new(body)));
     }
 
     /// Register an activity from its [`ActivityInfo`], and run a synchronous

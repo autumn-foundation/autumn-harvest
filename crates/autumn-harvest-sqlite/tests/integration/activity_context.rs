@@ -78,6 +78,7 @@ async fn report_info(ctx: &ActivityContext, _n: i64) -> Result<Value, String> {
         "activity_type": info.activity_type,
         "activity_id": info.activity_id.to_string(),
         "attempt": info.attempt,
+        "earlier_starts": ctx.earlier_starts(),
         "max_attempts": info.max_attempts,
         "is_local": info.is_local,
         "queue_name": info.queue_name,
@@ -366,6 +367,87 @@ async fn a_dropped_drive_does_not_strand_the_task() {
     assert_eq!(
         completed_within(&mut rt, exec).await,
         json!({ "resumed": { "done": 9 } })
+    );
+}
+
+// ── earlier_starts counts the reclaims (issue #3016) ─────────────────────────
+
+/// A first start signals and hangs. A start after an earlier one reports
+/// `(attempt, earlier_starts)`.
+#[activity]
+async fn hangs_on_its_first_start(ctx: &ActivityContext, key: i64) -> Result<Value, String> {
+    if ctx.earlier_starts() == 0 {
+        checkpointed(key).notify_one();
+        std::future::pending::<()>().await;
+    }
+    Ok(json!({
+        "attempt": ctx.info().attempt,
+        "earlier_starts": ctx.earlier_starts(),
+    }))
+}
+
+#[workflow]
+async fn rerun_flow(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
+    ctx.execute_activity(&hangs_on_its_first_start_info(), n)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// A first claim has no earlier start.
+#[tokio::test]
+async fn earlier_starts_is_zero_on_a_first_claim() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&info_flow_info());
+    rt.register_activity(&report_info_info());
+    let exec = rt.start_workflow("info_flow", json!(0)).unwrap();
+
+    let out = completed(&mut rt, exec).await;
+    assert_eq!(out["attempt"], json!(1));
+    assert_eq!(out["earlier_starts"], json!(0));
+}
+
+/// A caller drops the drive while the body hangs. The next drive reclaims
+/// the task, and the re-run counts the earlier start. `attempt` stays 1,
+/// because a reclaim consumes no attempt.
+#[tokio::test]
+async fn a_dropped_drive_counts_as_an_earlier_start() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&rerun_flow_info());
+    rt.register_activity(&hangs_on_its_first_start_info());
+    let exec = rt.start_workflow("rerun_flow", json!(3016)).unwrap();
+
+    drop_drive_after_checkpoint(&mut rt, exec, 3016).await;
+
+    assert_eq!(
+        completed_within(&mut rt, exec).await,
+        json!({ "attempt": 1, "earlier_starts": 1 })
+    );
+}
+
+/// A crash leaves the task `RUNNING`. The open reclaims it, and the re-run
+/// counts the earlier start.
+#[tokio::test]
+async fn a_crash_counts_as_an_earlier_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rerun.db");
+
+    let exec = {
+        let mut rt = SqliteRuntime::open(&path).unwrap();
+        rt.register_workflow(&rerun_flow_info());
+        rt.register_activity(&hangs_on_its_first_start_info());
+        let exec = rt.start_workflow("rerun_flow", json!(3017)).unwrap();
+        // Dropping the drive and then the runtime is the crash.
+        drop_drive_after_checkpoint(&mut rt, exec, 3017).await;
+        exec
+    };
+
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    rt.register_workflow(&rerun_flow_info());
+    rt.register_activity(&hangs_on_its_first_start_info());
+
+    assert_eq!(
+        completed_within(&mut rt, exec).await,
+        json!({ "attempt": 1, "earlier_starts": 1 })
     );
 }
 

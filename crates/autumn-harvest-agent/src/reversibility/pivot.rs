@@ -13,7 +13,7 @@
 //!   [`UnitState::dispatch`] opens the next unit when a person approves
 //!   that Ask. Under `Shadow` the run treats each such Ask as approved.
 //! - [`UnitState::settle`] moves the phase on the outcome role and the
-//!   violation that [`fold_v1`](super::landing::fold_v1) gives.
+//!   violation that [`fold`](super::landing::fold) gives.
 //!
 //! Nothing here is recorded. The workflow rebuilds the state from the
 //! recorded classes and outcomes on replay. A run with the mode `Off`
@@ -163,7 +163,7 @@ impl UnitState {
 
     /// Move the unit on the outcome of a call.
     ///
-    /// `role` and `violation` come from `fold_v1`. The phase moves by
+    /// `role` and `violation` come from `fold`. The phase moves by
     /// [`kernel::settle`], so it never goes down. A shared role adds a
     /// step. A violation adds one to the count of the unit and to the
     /// observational `rev.violations`, which no gate reads.
@@ -254,11 +254,13 @@ mod tests {
     const SHADOW: RevRun = RevRun {
         mode: RevMode::Shadow,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     const ENFORCE: RevRun = RevRun {
         mode: RevMode::Enforce,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     fn class(scope: ToolEffect, class: Reversibility, basis: Basis) -> CallClass {
@@ -405,9 +407,10 @@ mod tests {
         );
     }
 
-    /// The `Enforce` path, unit-tested only: phase 1 refuses an `Enforce`
-    /// ceiling. A pivot Ask that a person approves opens the next unit. A
-    /// call that runs past the Ask without an approval breaks its bound.
+    /// The `Enforce` path of the fold. The end-to-end rows run in
+    /// `tests/agent_reversibility.rs`, module `units` (issue #3030). A
+    /// pivot Ask that a person approves opens the next unit. A call that
+    /// runs past the Ask without an approval breaks its bound.
     /// The workflow parks that call first with `park` (issue #3003).
     #[test]
     fn under_enforce_only_an_approval_opens_the_next_unit() {

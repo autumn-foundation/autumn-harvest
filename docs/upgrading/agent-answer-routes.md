@@ -19,7 +19,8 @@ upgrade. Send its answer to the new route after the upgrade.
 ## 1. Reserved signal names — BEHAVIOR CHANGE
 
 **What changed.** Seven prefixes are reserved. Issue #3005 adds the
-seventh, `tool_demotion:`. The match is exact: it is
+seventh, `tool_demotion:`. Issue #3029 adds the `reconcile` route for
+`tool_reconcile:`. The match is exact: it is
 case-sensitive, it includes the colon, and it does not trim the name.
 
 | Prefix | Answer kind | Answer route accepts it |
@@ -27,7 +28,7 @@ case-sensitive, it includes the colon, and it does not trim the name.
 | `tool_approval:` | `approval` | yes |
 | `tool_authorization:` | `authorization` | yes |
 | `undo_authorization:` | `authorization` | yes |
-| `tool_reconcile:` | none yet | no |
+| `tool_reconcile:` | `reconcile` | yes |
 | `tool_undo:` | none yet | no |
 | `undo_request:` | none | no |
 | `tool_demotion:` | `demotion` | yes |

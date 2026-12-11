@@ -218,8 +218,8 @@ fn answer_paths(kind: &str, name: &str) -> [String; 2] {
 }
 
 /// A role that names only the approval routes answers an approval there.
-/// It gets the role `403` on each authorization route and on each demotion
-/// route (issue #3005).
+/// It gets the role `403` on each authorization route, on each demotion
+/// route (issue #3005) and on each reconcile route (issue #3029).
 #[tokio::test]
 async fn a_role_naming_the_approval_routes_answers_only_approvals() {
     let approve = serde_json::json!({"verdict": "approve"});
@@ -245,6 +245,12 @@ async fn a_role_naming_the_approval_routes_answers_only_approvals() {
         let out = post_json(answer_app("agent-approver"), &path, &clear).await;
         assert!(role_contract::role_denied(&out), "{path}: {out:?}");
     }
+    // Issue #3029: an approval relay cannot lift a pending entry.
+    let landed = serde_json::json!({"verdict": "landed"});
+    for path in answer_paths("reconcile", "tool_reconcile:0:0:c1") {
+        let out = post_json(answer_app("agent-approver"), &path, &landed).await;
+        assert!(role_contract::role_denied(&out), "{path}: {out:?}");
+    }
 }
 
 /// `harvest-operator` has the `mutate` scope and names no answer route. So
@@ -267,6 +273,11 @@ async fn the_operator_role_never_reaches_an_answer_route() {
             "demotion",
             "tool_demotion:clear",
             serde_json::json!({"target": {"kind": "native", "tool": "send", "violations": 1}}),
+        ),
+        (
+            "reconcile",
+            "tool_reconcile:0:0:c1",
+            serde_json::json!({"verdict": "landed"}),
         ),
     ];
     for (kind, name, payload) in cases {

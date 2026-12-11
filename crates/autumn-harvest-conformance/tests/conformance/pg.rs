@@ -268,11 +268,80 @@ async fn pending_token(
     rows[0].token
 }
 
+/// The worker of a run. A [`Step::Reclaim`] replaces it.
+struct Workers {
+    url: String,
+    queue: &'static str,
+    registry: Arc<HandlerRegistry>,
+    worker: Arc<Worker>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Workers {
+    fn start(url: &str, queue: &'static str, registry: Arc<HandlerRegistry>) -> Self {
+        let worker = Arc::new(
+            Worker::new(worker_config(queue), Arc::clone(&registry)).expect("build the worker"),
+        );
+        let pool = pool(url);
+        let handle = tokio::spawn({
+            let worker = Arc::clone(&worker);
+            async move { worker.run(&pool).await }
+        });
+        Self {
+            url: url.to_owned(),
+            queue,
+            registry,
+            worker,
+            handle,
+        }
+    }
+
+    /// Stop the worker and wait until its run ends.
+    async fn stop(&mut self) {
+        self.worker.shutdown();
+        let handle = &mut self.handle;
+        assert!(
+            tokio::time::timeout(WAIT, handle).await.is_ok(),
+            "postgres: the worker did not stop"
+        );
+    }
+
+    /// Stop the worker, then start a new one. The drain of the old worker
+    /// gives back the claim of a body that its cancel ended.
+    async fn restart(&mut self) {
+        self.stop().await;
+        let url = self.url.clone();
+        *self = Self::start(&url, self.queue, Arc::clone(&self.registry));
+    }
+}
+
+/// Stops the worker when it drops, also when a wait panics.
+///
+/// A worker that outlives a failed test can claim the tasks of the next test
+/// on a shared `HARVEST_TEST_DATABASE_URL` database.
+impl Drop for Workers {
+    fn drop(&mut self) {
+        self.worker.shutdown();
+    }
+}
+
 /// Run the script against `root`. Return the result of each update.
-async fn run_steps(conn: &mut AsyncPgConnection, root: ExecutionId, steps: &[Step]) -> Vec<Value> {
+async fn run_steps(
+    conn: &mut AsyncPgConnection,
+    workers: &mut Workers,
+    root: ExecutionId,
+    steps: &[Step],
+) -> Vec<Value> {
     let mut update_results = Vec::new();
     for step in steps {
         match step {
+            Step::Reclaim { hung } => {
+                let deadline = Deadline::new("the body to hang");
+                while !hung() {
+                    deadline.tick().await;
+                }
+                workers.restart().await;
+            }
             Step::Signals(batch) => send_batch(conn, root, batch).await,
             Step::AwaitEvent { event, count } => await_event(conn, root, event, *count).await,
             Step::Run(hook) => hook(),
@@ -343,23 +412,16 @@ pub async fn run(scenario: &Scenario) -> Run {
             HandlerRegistry::new((scenario.workflows)(), (scenario.activities)())
                 .with_handler_infos(Vec::new(), (scenario.updates)(), Vec::new()),
         );
-    let worker = Arc::new(Worker::new(worker_config(queue), registry).expect("build the worker"));
-    let pool = pool(&db.url);
-    let handle = tokio::spawn({
-        let worker = Arc::clone(&worker);
-        async move { worker.run(&pool).await }
-    });
-    let guard = StopOnDrop(Arc::clone(&worker));
+    let mut workers = Workers::start(&db.url, queue, registry);
 
-    let update_results = run_steps(&mut conn, root, &scenario.steps).await;
+    let update_results = run_steps(&mut conn, &mut workers, root, &scenario.steps).await;
 
     let chain = follow_chain(&mut conn, root).await;
     let ids = executions_of(&mut conn, &chain, scenario.workflow).await;
 
     // Stop the worker before the final read. A late write after a terminal
     // event then shows up in the history, as defect E6 does.
-    drop(guard);
-    let _ = handle.await;
+    workers.stop().await;
 
     let mut executions = Vec::new();
     for (id, role, workflow) in ids {
@@ -416,18 +478,6 @@ async fn executions_of(
         next += 1;
     }
     ids
-}
-
-/// Stops the worker when it drops, also when a wait panics.
-///
-/// A worker that outlives a failed test can claim the tasks of the next test
-/// on a shared `HARVEST_TEST_DATABASE_URL` database.
-struct StopOnDrop(Arc<Worker>);
-
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.shutdown();
-    }
 }
 
 /// Wait until `exec` is terminal. Return its state.

@@ -192,9 +192,22 @@ pub fn waived(
 ///
 /// The reason names the gated cell. The workflow compares a recorded
 /// `Enforce` decision with it to tell whether the table added the load.
+///
+/// The article goes before the scope name, so an `internal` or `external`
+/// cell reads "an" (issue #3030). Only an `Enforce` turn records this text.
+/// No released ceiling allows `Enforce`, so no stored history holds the old
+/// text.
 pub fn table_decision(gate: Gate, class: &CallClass) -> ToolDecision {
     let cell = match kernel::gated_class(Some(class)) {
-        Gated::Known(cell) => format!("a {} call of class {}", cell.scope, cell.class),
+        Gated::Known(cell) => {
+            let scope = cell.scope.as_str();
+            let article = if scope.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
+            format!("{article} {scope} call of class {}", cell.class)
+        }
         Gated::Top => "a call of an unknown class".to_owned(),
     };
     match gate {
@@ -211,11 +224,12 @@ pub fn table_decision(gate: Gate, class: &CallClass) -> ToolDecision {
 /// The mode that the model-turn activity acts on for a request mode.
 ///
 /// An `Unknown` mode reads as the strictest mode that this binary
-/// implements. Phase 1 allows `Shadow` only, so it reads as `Shadow`.
-/// Issue #3031 makes it `Enforce`.
+/// implements (hub section 2.1). Phase 1 read it as `Shadow`, because it
+/// allowed `Shadow` only. Phase 2 allows `Enforce` (issue #3031), so it
+/// reads as `Enforce`.
 pub(super) const fn acting(mode: RevMode) -> RevMode {
     match mode {
-        RevMode::Unknown => RevMode::Shadow,
+        RevMode::Unknown => RevMode::Enforce,
         RevMode::Off | RevMode::Shadow | RevMode::Enforce => mode,
     }
 }
@@ -638,11 +652,13 @@ mod tests {
     const SHADOW: RevRun = RevRun {
         mode: RevMode::Shadow,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     const ENFORCE: RevRun = RevRun {
         mode: RevMode::Enforce,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     /// The table of section 1.4 of the hub, as data. Rows are the known
@@ -759,9 +775,9 @@ mod tests {
                         assert_eq!(shadow, app(gate), "{call:?} {gate:?}");
                         let unknown =
                             with_table(RevMode::Unknown, app(gate), &call, Modifiers::default());
-                        assert_eq!(unknown, app(gate), "a phase 1 activity reads it as Shadow");
                         let enforce =
                             with_table(RevMode::Enforce, app(gate), &call, Modifiers::default());
+                        assert_eq!(unknown, enforce, "a phase 2 activity reads it as Enforce");
                         assert_eq!(
                             gate_of(&enforce),
                             stricter(gate, table),
@@ -962,9 +978,37 @@ mod tests {
         );
     }
 
+    /// Issue #3030. The table reason names the gated cell with the article
+    /// of its scope. An app read is no trusted source, so it gates as an
+    /// `Internal` call.
+    #[test]
+    fn the_table_reason_takes_the_article_of_the_scope() {
+        let reason = |scope, gate| {
+            let class = CallClass::new(scope, Reversibility::Irreversible, Basis::Declared);
+            match table_decision(gate, &class) {
+                ToolDecision::RequireApproval { reason } | ToolDecision::Deny { reason } => reason,
+                ToolDecision::Allow => String::new(),
+            }
+        };
+        let ask = "the reversibility table asks before";
+        assert_eq!(
+            reason(ToolEffect::ReadOnly, Gate::Ask),
+            format!("{ask} an internal call of class irreversible")
+        );
+        assert_eq!(
+            reason(ToolEffect::Write, Gate::Ask),
+            format!("{ask} a write call of class irreversible")
+        );
+        assert_eq!(
+            reason(ToolEffect::External, Gate::Deny),
+            "the reversibility table denies an external call of class irreversible"
+        );
+    }
+
     /// Record row 8, `Shadow` half. A turn with no classes counts as
     /// unclassified and keeps its decisions. Under `Enforce` each call that
-    /// the workflow does not run itself is denied (#3030 owns the run).
+    /// the workflow does not run itself is denied. The run of the row is
+    /// `unclassified` in `tests/agent_reversibility.rs` (issue #3030).
     #[test]
     fn a_turn_with_no_classes_counts_as_unclassified() {
         let inline = WorkflowRun::InlineDelegate.class(Case {
@@ -1442,11 +1486,13 @@ mod speculative_tests {
     const SHADOW: RevRun = RevRun {
         mode: RevMode::Shadow,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     const ENFORCE: RevRun = RevRun {
         mode: RevMode::Enforce,
         vocab: 1,
+        unknown_outcome: false,
     };
 
     const DRAW: RunRules = RunRules {
@@ -1631,13 +1677,14 @@ mod speculative_tests {
         assert!(rev.would_ask.is_empty(), "{rev:?}");
     }
 
-    /// The activity layer of the rule acts under `Enforce` only. `Shadow`,
-    /// `Off`, an `Unknown` request mode and a run that is not speculative
-    /// keep the decision. A trusted read and a confined call pass.
+    /// The activity layer of the rule acts under `Enforce` only. An
+    /// `Unknown` request mode acts as `Enforce` (issue #3031). `Shadow`,
+    /// `Off` and a run that is not speculative keep the decision. A
+    /// trusted read and a confined call pass.
     #[test]
     fn the_activity_layer_denies_only_under_enforce() {
         let write = app(ToolEffect::Write);
-        for mode in [RevMode::Off, RevMode::Shadow, RevMode::Unknown] {
+        for mode in [RevMode::Off, RevMode::Shadow] {
             assert_eq!(
                 with_run_rules(mode, ToolDecision::Allow, &write, true),
                 ToolDecision::Allow
@@ -1647,10 +1694,13 @@ mod speculative_tests {
             with_run_rules(RevMode::Enforce, ToolDecision::Allow, &write, false),
             ToolDecision::Allow
         );
-        assert_eq!(
-            with_run_rules(RevMode::Enforce, ToolDecision::Allow, &write, true),
-            deny(SPECULATIVE)
-        );
+        for mode in [RevMode::Enforce, RevMode::Unknown] {
+            assert_eq!(
+                with_run_rules(mode, ToolDecision::Allow, &write, true),
+                deny(SPECULATIVE),
+                "{mode:?}"
+            );
+        }
         let ask = ToolDecision::RequireApproval {
             reason: "the app asks".to_owned(),
         };

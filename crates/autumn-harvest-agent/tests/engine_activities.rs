@@ -233,6 +233,9 @@ fn clock_tool() -> Arc<dyn autumn_harvest_agent::Tool> {
     .shared()
 }
 
+/// The tool sees the attempt deadline less the save reserve (issue
+/// #3018). A 90-second attempt is shorter than four reserves, so it keeps a
+/// quarter as the reserve, and the tool sees 67.5 seconds.
 #[tokio::test]
 async fn the_tool_handler_hands_the_attempt_deadline_to_the_tool() {
     let harness = AgentHarness::new(ScriptedModel::new(Vec::new())).tool(clock_tool());
@@ -247,8 +250,8 @@ async fn the_tool_handler_hands_the_attempt_deadline_to_the_tool() {
     let outcome: ToolOutcome = serde_json::from_value(raw).unwrap();
     let left: u64 = serde_json::from_str(&outcome.content).unwrap();
     assert!(
-        (80..=90).contains(&left),
-        "the tool sees the attempt deadline: {left}"
+        (60..=67).contains(&left),
+        "the tool sees the attempt deadline less the reserve: {left}"
     );
 }
 
@@ -445,6 +448,7 @@ fn the_engine_registration_builds() {
         [
             "agent_model_turn",
             "agent_tool_call",
+            "agent_tool_reconcile",
             "agent_memory_snapshot",
             "agent_deliver",
             "agent_approval_notice",

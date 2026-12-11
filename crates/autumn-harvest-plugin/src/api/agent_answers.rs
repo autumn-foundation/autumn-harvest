@@ -39,7 +39,10 @@ use super::state::HarvestApiState;
 use super::workflow_bodies::SignalQuery;
 use autumn_harvest::audit::OP_WORKFLOW_AGENT_ANSWER;
 use autumn_harvest::types::ExecutionId;
-use autumn_harvest_agent::{AnswerKind, Approval, AuthorizationAnswer, ClearTarget, DemotionClear};
+use autumn_harvest_agent::{
+    AnswerKind, Approval, AuthorizationAnswer, ClearTarget, DemotionClear, ReconcileAnswer,
+    ReconcileVerdict,
+};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::extract::{Path, Query};
@@ -275,6 +278,56 @@ pub(super) async fn answer_demotion_by_id(
     answer_route_request(&api_state, request, &headers).await
 }
 
+/// `POST /workflows/{id}/agent-answers/reconcile/{signal_name}`.
+///
+/// It delivers a [`ReconcileAnswer`] under a `tool_reconcile:` name (issue
+/// #3029). The route stamps its audit actor as `answered_by`.
+pub(super) async fn answer_reconcile(
+    Extension(api_state): Extension<HarvestApiState>,
+    Path((id, signal_name)): Path<(String, String)>,
+    Query(query): Query<SignalQuery>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let target = AnswerTarget::Execution(id);
+    let request = api_request(
+        AnswerKind::Reconcile,
+        target,
+        signal_name,
+        query,
+        &headers,
+        payload,
+    );
+    answer_route_request(&api_state, request, &headers).await
+}
+
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}`.
+///
+/// The by-id form of [`answer_reconcile`]. A durable agent keeps its
+/// pending entries across continue-as-new, so this is the form an operator
+/// uses for it.
+pub(super) async fn answer_reconcile_by_id(
+    Extension(api_state): Extension<HarvestApiState>,
+    Path((workflow_name, workflow_id, signal_name)): Path<(String, String, String)>,
+    Query(query): Query<SignalQuery>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let target = AnswerTarget::BusinessId {
+        workflow_name,
+        workflow_id,
+    };
+    let request = api_request(
+        AnswerKind::Reconcile,
+        target,
+        signal_name,
+        query,
+        &headers,
+        payload,
+    );
+    answer_route_request(&api_state, request, &headers).await
+}
+
 /// The route of an audit row: the template, with the decoded signal name.
 ///
 /// `NewAuditRecord` has no field for a signal name. So the name takes the
@@ -287,7 +340,8 @@ pub fn audited_route(template: &str, signal_name: &str) -> String {
 ///
 /// The route delivers the encoded form. So the agent reads exactly the
 /// value that the route checked. A demotion clear gets `actor` as its
-/// `cleared_by`, over any value that the client sent.
+/// `cleared_by`, and a reconcile answer gets it as its `answered_by`. Each
+/// overwrites any value that the client sent.
 fn decode_answer(kind: AnswerKind, payload: Value, actor: &str) -> Result<Value, String> {
     match kind {
         AnswerKind::Approval => canonical::<Approval>(payload, "Approval"),
@@ -295,7 +349,26 @@ fn decode_answer(kind: AnswerKind, payload: Value, actor: &str) -> Result<Value,
             canonical::<AuthorizationAnswer>(payload, "AuthorizationAnswer")
         }
         AnswerKind::Demotion => decode_clear(payload, actor),
+        AnswerKind::Reconcile => decode_reconcile(payload, actor),
     }
+}
+
+/// A [`ReconcileAnswer`] stamped with `actor`, encoded again (issue #3029).
+///
+/// The workflow reads a verdict that this binary does not know as no
+/// answer, so the entry stays. The route refuses such a verdict, so the
+/// operator learns that at once.
+fn decode_reconcile(payload: Value, actor: &str) -> Result<Value, String> {
+    let answer: ReconcileAnswer = serde_json::from_value(payload)
+        .map_err(|error| format!("the payload is not a ReconcileAnswer: {error}"))?;
+    if answer.verdict == ReconcileVerdict::Unknown {
+        return Err(
+            "the payload is not a ReconcileAnswer: its verdict is not landed, not_landed or clear_all"
+                .to_owned(),
+        );
+    }
+    serde_json::to_value(answer.answered_by(actor))
+        .map_err(|error| format!("the payload is not a ReconcileAnswer: {error}"))
 }
 
 /// A [`DemotionClear`] stamped with `actor`, encoded again.
@@ -370,7 +443,8 @@ pub fn refuse_answer_kind(kind: AnswerKind, signal_name: &str) -> Option<Respons
 /// The payload of `kind` in its decoded form, or the `400` of an
 /// undecodable payload. Both backends deliver the decoded form.
 ///
-/// `actor` is the audit actor of the request. A demotion clear records it.
+/// `actor` is the audit actor of the request. A demotion clear and a
+/// reconcile answer record it.
 pub fn decode_answer_payload(
     kind: AnswerKind,
     payload: Value,
@@ -645,6 +719,34 @@ mod tests {
         assert!(decode_answer(AnswerKind::Demotion, wildcard, "ops").is_err());
         let approve = json!({"verdict": "approve"});
         assert!(decode_answer(AnswerKind::Demotion, approve, "ops").is_err());
+    }
+
+    #[test]
+    fn a_reconcile_answer_records_the_audit_actor() {
+        for verdict in ["landed", "not_landed", "clear_all"] {
+            let sent = json!({"verdict": verdict, "answered_by": "forged", "extra": 1});
+            assert_eq!(
+                decode_answer(AnswerKind::Reconcile, sent, "ops"),
+                Ok(json!({"verdict": verdict, "answered_by": "ops"}))
+            );
+        }
+        let bare = json!({"verdict": "landed"});
+        assert_eq!(
+            decode_answer(AnswerKind::Reconcile, bare, "ops"),
+            Ok(json!({"verdict": "landed", "answered_by": "ops"}))
+        );
+        for payload in [
+            json!({"verdict": "maybe"}),
+            json!({}),
+            json!({"verdict": "approve"}),
+            json!("landed"),
+            json!({"verdict": "landed", "answered_by": 7}),
+        ] {
+            assert!(
+                decode_answer(AnswerKind::Reconcile, payload.clone(), "ops").is_err(),
+                "{payload}"
+            );
+        }
     }
 
     #[test]

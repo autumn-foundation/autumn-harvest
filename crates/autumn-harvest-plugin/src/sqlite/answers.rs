@@ -71,7 +71,15 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         )
         .route(
             "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}",
-            post(demotion_by_id).route_layer(admin),
+            post(demotion_by_id).route_layer(admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/agent-answers/reconcile/{signal_name}",
+            post(reconcile).route_layer(admin.clone()),
+        )
+        .route(
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}",
+            post(reconcile_by_id).route_layer(admin),
         )
 }
 
@@ -255,8 +263,50 @@ async fn demotion_by_id(
     answer(&state, request).await
 }
 
+/// `POST /workflows/{id}/agent-answers/reconcile/{signal_name}` (issue #3029).
+async fn reconcile(
+    State(state): State<ApiState>,
+    Path(AnswerParams { id, signal_name }): Path<AnswerParams>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request = Request {
+        kind: AnswerKind::Reconcile,
+        target: Target::Execution(id),
+        signal_name,
+        raw_query,
+        headers,
+        body,
+    };
+    answer(&state, request).await
+}
+
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}`.
+async fn reconcile_by_id(
+    State(state): State<ApiState>,
+    Path(params): Path<ByIdAnswerParams>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request = Request {
+        kind: AnswerKind::Reconcile,
+        target: Target::BusinessId {
+            workflow_name: params.workflow_name,
+            workflow_id: params.workflow_id,
+        },
+        signal_name: params.signal_name,
+        raw_query,
+        headers,
+        body,
+    };
+    answer(&state, request).await
+}
+
 /// The payload of `kind` in its decoded form, or the `400` of a body that
-/// is not an answer of `kind`. A demotion clear records `actor`.
+/// is not an answer of `kind`. A demotion clear and a reconcile answer
+/// record `actor`.
 fn decode_body(kind: AnswerKind, body: &Bytes, actor: &str) -> Result<Value, Box<Response>> {
     let payload: Value = serde_json::from_slice(body).map_err(|error| {
         let message = format!("the body is not JSON: {error}");

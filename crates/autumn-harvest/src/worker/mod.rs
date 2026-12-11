@@ -82,7 +82,7 @@ pub use activity_start::{
     activity_events_sql_for_test, any_activity_wait_already_resolved,
     append_activity_started_for_test, append_activity_started_without_handler_for_test,
     append_start_for_test, lost_start_committed, reconcile_lost_marker_for_test,
-    reconcile_lost_start_for_test,
+    reconcile_lost_start_earlier_starts_for_test, reconcile_lost_start_for_test,
 };
 pub(crate) use activity_timeout::deadline_would_be_exceeded;
 pub use activity_timeout::observe_task_cancellation;
