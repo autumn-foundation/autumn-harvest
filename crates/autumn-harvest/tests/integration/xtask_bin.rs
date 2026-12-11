@@ -2,7 +2,9 @@
 //!
 //! The guards that once ran a shell or Python script now run the xtask port of
 //! that script. `xtask()` builds the binary once per test process. Each call
-//! then returns a fresh `Command` for it, rooted at the repository.
+//! then returns a fresh `Command` for it, rooted at the repository. Under
+//! `cargo xtask ci run-suites`, `HARVEST_XTASK_BIN` names the running binary,
+//! and no build runs.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,6 +23,13 @@ pub fn repo_root() -> PathBuf {
 pub fn xtask_path() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
+        // `cargo xtask ci run-suites` names its own binary here. A build of
+        // xtask would relink that running binary, and Windows refuses that.
+        if let Some(bin) = std::env::var_os("HARVEST_XTASK_BIN").map(PathBuf::from) {
+            if bin.is_file() {
+                return bin;
+            }
+        }
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let status = Command::new(cargo)
             .args(["build", "--quiet", "--package", "xtask"])
