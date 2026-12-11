@@ -115,6 +115,8 @@ mod marker;
 pub(crate) mod metrics;
 mod mode;
 pub(crate) mod pivot;
+#[cfg(test)]
+mod refused_tests;
 mod turn;
 mod unit;
 mod waiver;

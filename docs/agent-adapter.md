@@ -784,6 +784,12 @@ over its time budget. Every other kind fails the model call at once. Your
 `Unavailable`. A tool call runs once, and a tool error is a result that the model
 reads.
 
+A tool that checks its input before it acts, and refuses it, returns
+`AgentError::refused`. Its kind, `ErrorKind::Refused`, says that nothing
+changed. It is not retryable. The built-in tools return it for an argument
+error (issue #3012). Return `ErrorKind::Tool` from a call that may have
+acted.
+
 The run fails when a model call fails for good: a non-retryable kind, for
 example a rejected API key, or four failed attempts.
 

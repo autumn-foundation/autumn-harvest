@@ -2381,7 +2381,7 @@ fn stand_in(tool: &dyn Tool) -> bool {
 /// [`WORKFLOW_TOOLS`](crate::reversibility::WORKFLOW_TOOLS), keyed by name
 /// and task setting (issue #2991). So this stand-in declares nothing more.
 #[derive(Debug)]
-struct WorkflowTool(ToolDefinition);
+pub(crate) struct WorkflowTool(pub(crate) ToolDefinition);
 
 impl Tool for WorkflowTool {
     fn name(&self) -> &str {
@@ -2405,10 +2405,11 @@ impl Tool for WorkflowTool {
         _input: serde_json::Value,
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
-        let err = AgentError::new(
-            crate::error::ErrorKind::Tool,
-            format!("{} runs in the workflow, not in the harness", self.0.name),
-        );
+        // The stand-in never acts, so its error is a refusal (issue #3012).
+        let err = AgentError::refused(format!(
+            "{} runs in the workflow, not in the harness",
+            self.0.name
+        ));
         Box::pin(std::future::ready(Err(err)))
     }
 

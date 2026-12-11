@@ -256,7 +256,8 @@ pub async fn a_failed_memory_edit_keeps_its_error(make: MakeStores<'_>) {
         .unwrap();
     let retry = make().memory.apply(&scope, remove, &key).await.unwrap_err();
     assert_eq!(retry, first, "the retry returns the stored error");
-    assert_eq!(retry.kind(), ErrorKind::Tool);
+    // The check refused the edit before it acted (issue #3012).
+    assert_eq!(retry.kind(), ErrorKind::Refused);
     let blocks = make().memory.load(&scope).await.unwrap();
     let memory = blocks.iter().find(|block| block.label == "memory").unwrap();
     assert_eq!(memory.entries, ["likes tea"], "the retry removed nothing");

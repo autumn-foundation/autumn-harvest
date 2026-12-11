@@ -282,14 +282,23 @@ fn failed(error: &str) -> LessonOutcome {
 }
 
 /// `Err` for a store error that a retry can fix, else a failed write.
+///
+/// History records the text of a failed write. Before issue #3012 a refused
+/// edit had the kind `Tool`, and the text names the kind. So a refused edit
+/// keeps the name `Tool`, and a new run records the bytes that it recorded
+/// before.
 fn store_error(err: &AgentError) -> Result<LessonOutcome, String> {
     if err.kind().is_retryable() {
-        Err(err.to_string())
-    } else {
-        Ok(failed(&format!(
-            "the memory store refused the lesson: {err}"
-        )))
+        return Err(err.to_string());
     }
+    let kind = match err.kind() {
+        crate::error::ErrorKind::Refused => crate::error::ErrorKind::Tool,
+        kind => kind,
+    };
+    Ok(failed(&format!(
+        "the memory store refused the lesson: [{kind:?}] {}",
+        err.message()
+    )))
 }
 
 /// Bound a store call by the hook timeout of `harness`.
@@ -332,7 +341,7 @@ async fn remove(
     };
     Ok(match bounded(harness, store.apply(scope, op, key)).await? {
         Ok(_) => Ok(true),
-        Err(err) if err.kind() == crate::error::ErrorKind::Tool => Ok(false),
+        Err(err) if crate::memory::edit_refused(&err) => Ok(false),
         Err(err) => Err(err),
     })
 }
@@ -625,6 +634,29 @@ mod tests {
         RefineStatus::Rejected,
         RefineStatus::Superseded,
     ];
+
+    #[test]
+    fn a_refused_lesson_write_records_the_text_of_before() {
+        let text = "memory block \"lessons\" is full";
+        let refused = AgentError::refused(text);
+        let tool = AgentError::new(crate::error::ErrorKind::Tool, text);
+        assert_eq!(store_error(&refused), store_error(&tool));
+        assert_eq!(
+            store_error(&refused),
+            Ok(failed(&format!(
+                "the memory store refused the lesson: [Tool] {text}"
+            )))
+        );
+        let config = AgentError::new(crate::error::ErrorKind::Config, "no block");
+        assert_eq!(
+            store_error(&config),
+            Ok(failed(
+                "the memory store refused the lesson: [Config] no block"
+            ))
+        );
+        let slow = AgentError::new(crate::error::ErrorKind::Unavailable, "down");
+        assert_eq!(store_error(&slow), Err(slow.to_string()));
+    }
 
     #[test]
     fn only_an_adoption_writes_a_lesson() {

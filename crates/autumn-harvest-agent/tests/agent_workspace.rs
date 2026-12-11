@@ -754,3 +754,28 @@ async fn a_read_only_call_that_only_reads_the_workspace_succeeds() {
     assert!(!outcome.is_error, "got {}", outcome.content);
     assert_eq!(outcome.workspace, None);
 }
+
+/// A workspace over its cap after the tool ran stays a `Tool` error, and
+/// the model reads it (issue #3012). The tool may have acted, so it is
+/// never a refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workspace_cap_still_reaches_the_model() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let harness = AgentHarness::new(ScriptedModel::new(Vec::new()))
+        .tool(write_tool(runs.clone()))
+        .workspace(memory_store().max_bytes(1));
+
+    let outcome = harness
+        .tool_call(workspace_request("write_file", "notes.txt", false))
+        .await
+        .expect("a cap is an outcome, not an activity failure");
+
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the tool ran");
+    assert!(outcome.is_error, "got {}", outcome.content);
+    assert!(
+        outcome.content.contains("the caps are 1 bytes"),
+        "got {}",
+        outcome.content
+    );
+    assert_eq!(outcome.workspace, None, "no head moves");
+}

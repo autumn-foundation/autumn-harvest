@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use super::Verdict;
 use super::board::{ClaimOutcome, Swarm};
 use super::kernel::FenceRefusal;
-use crate::error::{AgentError, ErrorKind};
+use crate::error::AgentError;
 use crate::model::BoxFuture;
 use crate::reversibility::{Builtin, Reversibility};
 use crate::tool::{Tool, ToolContext, ToolEffect};
@@ -98,17 +98,18 @@ struct SwarmTool {
     kind: Kind,
 }
 
-/// A tool error that the model reads.
-fn tool_error(message: impl Into<String>) -> AgentError {
-    AgentError::new(ErrorKind::Tool, message)
-}
-
 /// The member of the call: its session.
+///
+/// Each call reads it before it acts, so a call with no session is refused
+/// (issue #3012). The input readers below refuse a missing field the same
+/// way.
 fn member(ctx: &ToolContext) -> Result<String, AgentError> {
     ctx.session_id
         .as_ref()
         .map(|session| session.as_str().to_owned())
-        .ok_or_else(|| tool_error("the swarm tools need a session; run them in a durable agent"))
+        .ok_or_else(|| {
+            AgentError::refused("the swarm tools need a session; run them in a durable agent")
+        })
 }
 
 /// The idempotency key of the call.
@@ -121,7 +122,7 @@ fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
     input
         .get(name)
         .and_then(Value::as_str)
-        .ok_or_else(|| tool_error(format!("the input needs the text field {name:?}")))
+        .ok_or_else(|| AgentError::refused(format!("the input needs the text field {name:?}")))
 }
 
 /// The optional text field `name` of `input`.
@@ -134,16 +135,22 @@ fn number(input: &Value, name: &str) -> Result<u64, AgentError> {
     input
         .get(name)
         .and_then(Value::as_u64)
-        .ok_or_else(|| tool_error(format!("the input needs the number field {name:?}")))
+        .ok_or_else(|| AgentError::refused(format!("the input needs the number field {name:?}")))
 }
 
 /// Run `f` on the workspace of the call.
+///
+/// A call with no workspace is refused (issue #3012). Each tool calls this
+/// before it acts. A later call on the same context then finds the
+/// workspace.
 fn with_workspace<T>(
     ctx: &ToolContext,
     f: impl FnOnce(&mut Workspace) -> T,
 ) -> Result<T, AgentError> {
     let handle = ctx.workspace.as_ref().ok_or_else(|| {
-        tool_error("the swarm tools need a workspace; turn it on with AgentProfile::workspace")
+        AgentError::refused(
+            "the swarm tools need a workspace; turn it on with AgentProfile::workspace",
+        )
     })?;
     Ok(handle.with(f))
 }
