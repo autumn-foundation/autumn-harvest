@@ -322,7 +322,7 @@ does.
 | `max_input_bytes` | Raises the input cap of the type. It never lowers the global cap. Each start path, the workflow context and replay use it. |
 | `debounce` | `admit_start` holds the start. The last input wins. The fire comes after the quiet window, or at the `max_wait` cap. |
 | `batch` | `admit_start` adds the payload to the open batch of its key. The run gets a JSON array of the payloads, and its keys come from the first payload. A full batch starts its run at once. `max_size` must be 1 to 1000, and `max_wait` at most 24 hours. |
-| `throttle` | `admit_start` takes a token, or holds the start in order until a token is free. A schedule slot takes a token too. |
+| `throttle` | `admit_start` takes a token, or holds the start in order until a token is free. A schedule slot takes a token too. A held slot counts toward the run limit of its schedule. |
 
 ```rust
 use autumn_harvest_sqlite::{Admission, StartOptions};

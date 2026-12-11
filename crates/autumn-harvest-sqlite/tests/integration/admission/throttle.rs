@@ -388,6 +388,36 @@ async fn a_schedule_slot_takes_a_token_and_waits_for_one() {
 }
 
 #[tokio::test]
+async fn a_held_slot_counts_toward_the_run_limit_of_its_schedule() {
+    let (mut rt, clock) = runtime(&[hourly_info()]);
+    assert!(matches!(
+        admit_id(&mut rt, "hourly", "manual", json!(1)),
+        Admission::Started(_)
+    ));
+    let schedule = WorkflowSchedule::new(
+        "hourly",
+        Schedule::Interval(std::time::Duration::from_secs(60)),
+    )
+    .with_input(json!("slot"));
+    rt.upsert_schedule(&schedule).unwrap();
+    for _ in 0..3 {
+        let slot = rt.next_wake_at().unwrap().expect("a slot is due later");
+        clock.set(slot - T0);
+        rt.run_until_idle().await.unwrap();
+    }
+    assert_eq!(
+        throttle_rows(&rt),
+        1,
+        "a held slot fills the one run of the schedule, so later slots are dropped"
+    );
+
+    clock.set(3_600_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 0);
+    assert_eq!(run_count(&rt, "hourly"), 2, "only the held slot starts");
+}
+
+#[tokio::test]
 async fn exhausted_buckets_never_block_a_bucket_with_a_token() {
     let (mut rt, clock) = runtime(&[slow_keyed_info(), fast_keyed_info()]);
     // Ten exhausted buckets hold ten old rows each. They fill a scan of 100.
