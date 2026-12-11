@@ -37,6 +37,18 @@ async fn waiting(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     Ok(input)
 }
 
+#[workflow(throttle(rate = "1/h", burst = 1, key = "input.k"))]
+async fn slow_keyed(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+#[workflow(throttle(rate = "1/s", burst = 1, key = "input.k"))]
+async fn fast_keyed(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
 #[workflow(throttle(rate = "1/h", burst = 1))]
 async fn hourly(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     let _ = ctx;
@@ -367,4 +379,34 @@ async fn a_schedule_slot_takes_a_token_and_waits_for_one() {
         let exec: autumn_harvest::ExecutionId = run.exec_id.value().unwrap().parse().unwrap();
         assert_replays(&rt, exec, &[hourly_info()]).await;
     }
+}
+
+#[tokio::test]
+async fn exhausted_buckets_never_block_a_bucket_with_a_token() {
+    let (mut rt, clock) = runtime(&[slow_keyed_info(), fast_keyed_info()]);
+    // Ten exhausted buckets hold ten old rows each. They fill a scan of 100.
+    for key in 0..10 {
+        for n in 0..11 {
+            rt.admit_start(
+                "slow_keyed",
+                json!({ "k": key, "n": n }),
+                StartOptions::new(),
+            )
+            .unwrap();
+        }
+    }
+    clock.set(1);
+    admit_id(&mut rt, "fast_keyed", "f-1", json!({ "k": "f" }));
+    let Admission::Throttled(_) = admit_id(&mut rt, "fast_keyed", "f-2", json!({ "k": "f" }))
+    else {
+        panic!("throttled");
+    };
+    clock.set(1_001);
+    rt.run_until_idle().await.unwrap();
+    let exec = rt
+        .newest_run_of_key("fast_keyed", "f-2")
+        .unwrap()
+        .expect("the bucket with a token fires its row");
+    assert_replays(&rt, exec, &[fast_keyed_info()]).await;
+    assert_eq!(throttle_rows(&rt), 100, "the exhausted rows stay held");
 }

@@ -189,22 +189,40 @@ pub(super) struct DueRow {
     pub(super) options: String,
 }
 
-/// The held rows that a fire pass at `now` tries, oldest first: at most
-/// [`FIRE_PER_KEY_CAP`] of one bucket and [`FIRE_BATCH_SIZE`] in all. A row
-/// that a quota put back waits until its `deferred_at`. `?4` is a JSON
-/// array of the registered types, as in the debounce and batch scan.
+/// The held rows that a fire pass at `now` tries. A row of a bucket with no
+/// token is left out before the limit, as on Postgres. Otherwise exhausted
+/// buckets with old rows fill each scan, and a ready bucket never fires.
+///
+/// One bucket gives at most [`FIRE_PER_KEY_CAP`] rows, in FIFO order, and a
+/// scan takes at most [`FIRE_BATCH_SIZE`]. The rank in the bucket comes
+/// first, so ready buckets share the scan. A row that a quota put back waits
+/// until its `deferred_at`. `?4` is a JSON array of the registered types,
+/// as in the debounce and batch scan. A row with no bucket stays a
+/// candidate, and its take fails.
 const DUE_ROWS_SQL: &str = "\
 SELECT id, workflow_name, bucket_key, workflow_id, input, start_options FROM ( \
-    SELECT *, ROW_NUMBER() OVER (PARTITION BY bucket_key ORDER BY deferred_at, id) AS n \
-      FROM harvest_start_throttle \
-     WHERE deferred_at <= ?1 AND workflow_name IN (SELECT value FROM json_each(?4)) \
-) WHERE n <= ?2 ORDER BY deferred_at, id LIMIT ?3";
+    SELECT s.id, s.workflow_name, s.bucket_key, s.workflow_id, s.input, s.start_options, \
+           s.deferred_at, \
+           ROW_NUMBER() OVER (PARTITION BY s.bucket_key ORDER BY s.deferred_at, s.id) AS n \
+      FROM harvest_start_throttle s \
+      LEFT JOIN harvest_start_throttle_buckets b ON b.bucket_key = s.bucket_key \
+     WHERE s.deferred_at <= ?1 AND s.workflow_name IN (SELECT value FROM json_each(?4)) \
+       AND (b.bucket_key IS NULL \
+            OR MIN(b.burst, b.tokens + MAX(0, ?1 - b.last_refilled_at) * b.refill_rate / 1000.0) \
+               >= ?5) \
+) WHERE n <= ?2 ORDER BY n, deferred_at, id LIMIT ?3";
 
 /// See [`DUE_ROWS_SQL`].
 pub(super) fn due_rows(conn: &Connection, now: i64, registered: &str) -> SqliteResult<Vec<DueRow>> {
     conn.prepare_cached(DUE_ROWS_SQL)?
         .query_map(
-            params![now, FIRE_PER_KEY_CAP, FIRE_BATCH_SIZE, registered],
+            params![
+                now,
+                FIRE_PER_KEY_CAP,
+                FIRE_BATCH_SIZE,
+                registered,
+                1.0 - TOKEN_EPSILON
+            ],
             |row| {
                 Ok(DueRow {
                     id: row.get(0)?,

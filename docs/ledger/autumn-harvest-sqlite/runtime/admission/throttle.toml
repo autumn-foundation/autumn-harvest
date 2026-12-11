@@ -23,7 +23,7 @@ measured = "unmeasured"
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_start_throttle"]
+tables = ["harvest_start_throttle", "harvest_start_throttle_buckets"]
 measured = "unmeasured"
 
 ["ensure_bucket"]
