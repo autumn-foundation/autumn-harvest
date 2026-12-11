@@ -597,8 +597,9 @@ The model reads one merged result per call id:
   whose `reconciles()` is false is not asked. The reconcile gets no workspace, so it never moves the head.
 - The retry is `exponential(100, 1 s)`, so `schedule_to_close` ends the
   retries first. A retryable `ErrorKind` and a reconcile past its budget
-  return the retryable error `RECONCILE_FAILED`. The budget keeps the 5 s
-  report reserve of the attempt.
+  return the retryable error `RECONCILE_FAILED`. The budget keeps the 10 s
+  cancel grace and the 5 s report reserve of the attempt. A reconcile that
+  ignores its cancellation therefore still ends before the deadline.
 - `run_tool` keeps a copy of the request only under `Enforce` and the
   patch. It reads the kind through `landing::read_kind`. Only a recorded
   `Unknown` of a dispatched call settles. A derived `Unknown` keeps its

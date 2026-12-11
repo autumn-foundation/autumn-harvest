@@ -125,6 +125,11 @@ pub(crate) const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// before the deadline: 5 seconds (issue #3018).
 pub(crate) const REPORT_RESERVE: Duration = Duration::from_secs(5);
 
+/// The time that a reconcile leaves before the deadline of its attempt
+/// (issue #3023). It is the cancel grace and the report reserve, because
+/// [`bounded`] can use the full grace after the budget ends.
+const RECONCILE_RESERVE: Duration = CANCEL_GRACE.saturating_add(REPORT_RESERVE);
+
 /// The default time budget of the policy for all tool calls of one turn: one
 /// minute.
 ///
@@ -2254,8 +2259,11 @@ impl AgentHarness {
             return unresolved("a harness check refused the call");
         }
         // The reconcile keeps the report reserve of its own attempt, as the
-        // save of a call does (issue #3018).
-        let budget = self.stage_budget(deadline, REPORT_RESERVE);
+        // save of a call does (issue #3018). It also keeps the cancel grace.
+        // A reconcile that ignores its cancellation then still ends before
+        // the report reserve, so the engine reads the retryable error and
+        // not a timeout.
+        let budget = self.stage_budget(deadline, RECONCILE_RESERVE);
         let call_cancel = cancel.child_token();
         let call = request.call;
         let ctx = ToolContext {

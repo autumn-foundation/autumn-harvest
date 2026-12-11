@@ -6,14 +6,16 @@
 //! `docs/design/DESIGN-2972-2-unknown-outcome.md` holds the rule.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use autumn_harvest::builder::DEFAULT_MAX_ACTIVITY_RESULT_BYTES;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::bounds::json_len;
 use crate::error::{AgentError, ErrorKind};
-use crate::harness::{AgentHarness, RECONCILE_FAILED, max_tool_result_bytes};
+use crate::harness::{AgentHarness, RECONCILE_FAILED, REPORT_RESERVE, max_tool_result_bytes};
 use crate::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
 use crate::reversibility::{
     Classified, Found, OUTCOME_UNKNOWN, OutcomeKind, ReconcileRequest, Reconciled, UnknownCause,
@@ -358,4 +360,82 @@ fn each_answer_gives_one_merged_result() {
         ToolOutcome::error(OUTCOME_UNKNOWN).content,
         "{small:?}"
     );
+}
+
+/// A `Write` tool whose reconcile ignores its cancellation and never ends.
+#[derive(Debug)]
+struct Hanging;
+
+impl Tool for Hanging {
+    fn name(&self) -> &'static str {
+        SEND
+    }
+
+    fn description(&self) -> &'static str {
+        "Send a message."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        let err = AgentError::new(ErrorKind::Tool, "a reconcile never executes");
+        Box::pin(std::future::ready(Err(err)))
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
+    }
+
+    fn reconciles(&self) -> bool {
+        true
+    }
+
+    fn reconcile<'a>(
+        &'a self,
+        _input: Value,
+        _capture: Option<&'a Classified>,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A reconcile that ignores its cancellation ends before its deadline. The
+/// engine then reads the retryable error, not a timeout. A deadline of a
+/// minute or more keeps the full report reserve.
+#[tokio::test(start_paused = true)]
+async fn a_reconcile_that_ignores_its_cancel_ends_inside_the_deadline() {
+    for left in [
+        Duration::from_mins(2),
+        Duration::from_secs(30),
+        Duration::from_secs(4),
+    ] {
+        let start = Instant::now();
+        let deadline = start + left;
+        let ended = AgentHarness::new(Arc::new(NoModel))
+            .tool(Arc::new(Hanging))
+            .tool_timeout(Duration::from_mins(10))
+            .tool_reconcile(request(SEND), CancellationToken::new(), Some(deadline))
+            .await;
+        let err = ended.expect_err("a reconcile that times out is a retryable error");
+        assert!(err.contains(RECONCILE_FAILED), "{left:?}: {err}");
+        let now = Instant::now();
+        assert!(now < deadline, "{left:?}: ended {:?} late", now - deadline);
+        let reserve = if left >= Duration::from_mins(1) {
+            REPORT_RESERVE
+        } else {
+            Duration::ZERO
+        };
+        assert!(
+            now + reserve <= deadline,
+            "{left:?}: only {:?} of the report reserve is left",
+            deadline - now
+        );
+    }
 }
