@@ -154,3 +154,33 @@ fn an_insert_into_a_held_map_gives_the_value_back() {
     drop(held);
     assert!(rt.insert_shared_state(Other(8)).is_ok());
 }
+
+/// A context body keeps its own value and reads the shared state of each
+/// attempt. A later `set_shared_state` replaces the map, but not the
+/// closure, so the body still holds its value (issue #2972).
+#[tokio::test]
+async fn a_context_body_keeps_its_value_after_a_later_set_shared_state() {
+    let held: Arc<str> = Arc::from("held");
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&tagged_info());
+    for info in [remote_tag_info(), local_tag_info()] {
+        let held = Arc::clone(&held);
+        rt.register_activity_with_context(&info, move |ctx, _input| {
+            let held = Arc::clone(&held);
+            Box::pin(async move { Ok(json!(format!("{held}+{}", tag_of_activity(ctx)))) })
+        });
+    }
+    let mut map: HashMap<TypeId, Box<dyn Any + Send + Sync>> = HashMap::new();
+    map.insert(TypeId::of::<Tag>(), Box::new(Tag("hive")));
+    rt.set_shared_state(Arc::new(map));
+    let exec = rt.start_workflow("tagged", json!(1)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    rt.send_signal(exec, "go", json!(null)).unwrap();
+    let RunState::Completed(output) = rt.run_until_blocked(exec).await.unwrap() else {
+        panic!("the run completes after the signal");
+    };
+    assert_eq!(
+        output,
+        json!({ "workflow": "hive", "remote": "held+hive", "local": "held+hive" })
+    );
+}

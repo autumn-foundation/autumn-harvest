@@ -97,18 +97,23 @@ impl Turns {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn get(&self, before: &[Value], visible: &[Value]) -> Option<Vec<Value>> {
-        let key = turn_key(before, visible);
+        self.get_key(&turn_key(before, visible))
+    }
+
+    /// The raw blocks of the turn with this [`turn_key`].
+    pub fn get_key(&self, key: &str) -> Option<Vec<Value>> {
         if let Some(raw) = self
             .memory
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .turns
-            .get(&key)
+            .get(key)
         {
             return Some(raw.clone());
         }
-        self.store.as_ref()?.get(&key)
+        self.store.as_ref()?.get(key)
     }
 }
 
@@ -119,14 +124,76 @@ impl Turns {
 /// from one release to the next.
 #[must_use]
 pub fn turn_key(before: &[Value], visible: &[Value]) -> String {
-    let digest = Sha256::digest(json!([before, visible]).to_string().as_bytes());
-    digest
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            use std::fmt::Write as _;
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
+    let mut prefix = KeyPrefix::new();
+    for entry in before {
+        prefix.push(entry);
+    }
+    prefix.key(visible)
+}
+
+/// The running hash of the context before a turn.
+///
+/// A turn key hashes the compact JSON text `[[c0,c1,...],[v0,v1,...]]`. The
+/// prefix holds the hash state after `[[c0,c1,...`. Each key clones that
+/// state and adds only the visible blocks of its turn. So a request hashes
+/// each context entry once, not once for each later turn.
+#[derive(Clone)]
+struct KeyPrefix {
+    hash: Sha256,
+    empty: bool,
+}
+
+impl KeyPrefix {
+    fn new() -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"[[");
+        Self { hash, empty: true }
+    }
+
+    /// Add the next entry of the context.
+    fn push(&mut self, entry: &Value) {
+        if !self.empty {
+            self.hash.update(b",");
+        }
+        self.empty = false;
+        hash_json(&mut self.hash, entry);
+    }
+
+    /// The key of a turn with these visible blocks after the context so far.
+    fn key(&self, visible: &[Value]) -> String {
+        let mut hash = self.hash.clone();
+        hash.update(b"],");
+        hash_json(&mut hash, visible);
+        hash.update(b"]");
+        hash.finalize()
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    }
+}
+
+/// Add the compact JSON text of `value` to `hash`, as `to_string` prints it.
+fn hash_json(hash: &mut Sha256, value: &(impl serde::Serialize + ?Sized)) {
+    /// Each byte that the serializer writes goes into the hash.
+    struct Feed<'a>(&'a mut Sha256);
+
+    impl std::io::Write for Feed<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // The writer never fails, and a `Value` has string keys only. So the
+    // serializer has no error to return.
+    let _ = serde_json::to_writer(Feed(hash), value);
 }
 
 /// The blocks of a response that go back to the API.
@@ -248,22 +315,56 @@ pub fn request_body(
     fallbacks: bool,
     replay: impl Fn(&[Value], &[Value]) -> Option<Vec<Value>>,
 ) -> Value {
+    body_with(request, model, fallbacks, |before, _, visible| {
+        replay(before, visible)
+    })
+}
+
+/// [`request_body`], with `replay` given the [`turn_key`] of each assistant
+/// turn in place of its context.
+///
+/// The keys come from one running hash of the context. So the request hashes
+/// each message once, not once for each later assistant turn.
+pub(super) fn request_body_keyed(
+    request: &ChatRequest,
+    model: &str,
+    fallbacks: bool,
+    replay: impl Fn(&str) -> Option<Vec<Value>>,
+) -> Value {
+    body_with(request, model, fallbacks, |_, prefix, visible| {
+        replay(&prefix.key(visible))
+    })
+}
+
+/// The body of [`request_body`]. `replay` gets the context before each
+/// assistant turn, its running hash and the visible blocks of the turn.
+fn body_with(
+    request: &ChatRequest,
+    model: &str,
+    fallbacks: bool,
+    replay: impl Fn(&[Value], &KeyPrefix, &[Value]) -> Option<Vec<Value>>,
+) -> Value {
     let system = system_text(request);
     // The first entry is the system prompt, so a message at `index` of the
     // wire has the context `keyed[..=index]` before it.
     let keyed = turn_context(request);
+    let mut prefix = KeyPrefix::new();
+    prefix.push(&keyed[0]);
     let messages: Vec<Value> = keyed[1..]
         .iter()
         .enumerate()
         .map(|(index, message)| {
-            if message["role"] != "assistant" {
-                return message.clone();
-            }
-            let shown = message["content"].as_array().cloned().unwrap_or_default();
-            replay(&keyed[..=index], &shown).map_or_else(
-                || message.clone(),
-                |raw| json!({"role": "assistant", "content": raw}),
-            )
+            let wire = if message["role"] == "assistant" {
+                let shown = message["content"].as_array().map_or(&[][..], Vec::as_slice);
+                replay(&keyed[..=index], &prefix, shown).map_or_else(
+                    || message.clone(),
+                    |raw| json!({"role": "assistant", "content": raw}),
+                )
+            } else {
+                message.clone()
+            };
+            prefix.push(message);
+            wire
         })
         .collect();
     let tools: Vec<Value> = request
@@ -460,6 +561,86 @@ mod tests {
 
     /// The pinned key of [`the_turn_key_is_stable_across_releases`].
     const TURN_KEY_OF_A: &str = "b7a2938c960c1c6955c99292910d767edc89d2d117f2343da65badacccb5be11";
+
+    /// A context with escapes, non-ASCII text, nested input and numbers.
+    fn awkward_request() -> ChatRequest {
+        ChatRequest {
+            messages: vec![
+                ChatMessage::text(
+                    ChatRole::System,
+                    "Quote \"this\".\n\tTab, \u{1F33E} and \\.",
+                ),
+                ChatMessage::text(ChatRole::User, "Résumé \u{0}\u{7f} line\r\nbreak"),
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: vec![
+                        ContentPart::Text("Reading.".into()),
+                        ContentPart::ToolCall {
+                            id: "toolu_1".into(),
+                            name: "read_file".into(),
+                            arguments: json!({"path": "a/b.py", "n": [1, -2.5, 1e300, null, true]}),
+                        },
+                    ],
+                },
+                ChatMessage {
+                    role: ChatRole::Tool,
+                    content: vec![ContentPart::ToolResult {
+                        tool_call_id: "toolu_1".into(),
+                        content: "{\"ok\": \"✓\"}".into(),
+                    }],
+                },
+                ChatMessage::text(ChatRole::Assistant, ""),
+                ChatMessage::text(ChatRole::User, "Again."),
+                ChatMessage::text(ChatRole::Assistant, "Done \u{2028}."),
+            ],
+            ..request()
+        }
+    }
+
+    /// The running hash gives the key that one hash of the whole JSON text
+    /// gives. A durable store keeps turns under that key.
+    #[test]
+    fn the_running_key_is_the_hash_of_the_whole_text() {
+        let keyed = turn_context(&awkward_request());
+        for end in 0..=keyed.len() {
+            let before = &keyed[..end];
+            let visible = keyed.get(end).map_or(&[][..], |m| {
+                m["content"].as_array().map_or(&[][..], Vec::as_slice)
+            });
+            let text = json!([before, visible]).to_string();
+            let whole =
+                Sha256::digest(text.as_bytes())
+                    .iter()
+                    .fold(String::new(), |mut hex, byte| {
+                        use std::fmt::Write as _;
+                        let _ = write!(hex, "{byte:02x}");
+                        hex
+                    });
+            assert_eq!(turn_key(before, visible), whole, "context of {end} entries");
+        }
+    }
+
+    /// The keyed body asks for each assistant turn by the [`turn_key`] of
+    /// its context and its visible blocks, and builds the same body.
+    #[test]
+    fn the_keyed_body_asks_for_the_key_of_each_turn() {
+        let request = awkward_request();
+        let by_context = std::cell::RefCell::new(Vec::new());
+        let plain = request_body(&request, DEFAULT_MODEL, true, |before, visible| {
+            by_context.borrow_mut().push(turn_key(before, visible));
+            Some(vec![
+                json!({"type": "text", "text": turn_key(before, visible)}),
+            ])
+        });
+        let by_key = std::cell::RefCell::new(Vec::new());
+        let keyed = request_body_keyed(&request, DEFAULT_MODEL, true, |key| {
+            by_key.borrow_mut().push(key.to_owned());
+            Some(vec![json!({"type": "text", "text": key})])
+        });
+        assert_eq!(by_context.borrow().len(), 3, "three assistant turns");
+        assert_eq!(by_key, by_context);
+        assert_eq!(keyed, plain);
+    }
 
     #[test]
     fn a_thinking_block_goes_back_unchanged_in_the_next_request() {

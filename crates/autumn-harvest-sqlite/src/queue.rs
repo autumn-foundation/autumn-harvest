@@ -122,6 +122,11 @@ pub struct ClaimedTask {
     /// The previous attempt's error message (issue #2024). `None` on the
     /// first attempt.
     pub last_error: Option<String>,
+    /// How many times a reclaim put this task back from `RUNNING` (issue
+    /// #3016). A reclaim consumes no attempt, but the body may have run. So
+    /// the worker reports `attempt + reclaims` as
+    /// `ActivityContext::earlier_starts`.
+    pub reclaims: u32,
 }
 
 fn next_task_seq(conn: &Connection) -> SqliteResult<i64> {
@@ -165,6 +170,9 @@ const NEXT_TIMER_ARM_SEQ_SQL: &str = "SELECT MAX(arm_seq) FROM harvest_timers";
 /// row ids into a temporary b-tree, even when no row matches. That b-tree
 /// allocates about 95 KB per call. The probe reads the same index and opens
 /// no temporary b-tree. See `docs/performance-sqlite-reclaim-probe.md`.
+///
+/// Each flip adds 1 to `reclaims` (issue #3016). The dropped body may have
+/// run, so the next claim counts it in `ActivityContext::earlier_starts`.
 pub fn reclaim_running_for_execution(
     conn: &Connection,
     exec_id: ExecutionId,
@@ -182,20 +190,28 @@ pub fn reclaim_running_for_execution(
     Ok(n)
 }
 
+const RECLAIM_ORPHANED_RUNNING_SQL: &str =
+    "UPDATE harvest_tasks SET state = 'PENDING', reclaims = reclaims + 1 WHERE state = 'RUNNING'";
+
 const HAS_RUNNING_FOR_EXECUTION_SQL: &str =
     "SELECT EXISTS (SELECT 1 FROM harvest_tasks WHERE exec_id = ?1 AND state = 'RUNNING')";
 
-const RECLAIM_RUNNING_FOR_EXECUTION_SQL: &str =
-    "UPDATE harvest_tasks SET state = 'PENDING' WHERE state = 'RUNNING' AND exec_id = ?1";
+const RECLAIM_RUNNING_FOR_EXECUTION_SQL: &str = "UPDATE harvest_tasks \
+     SET state = 'PENDING', reclaims = reclaims + 1 WHERE state = 'RUNNING' AND exec_id = ?1";
 
 /// Reclaim tasks stranded `RUNNING` by a crash, flipping them back to `PENDING`.
 ///
 /// Safe because this backend is single-server: any `RUNNING` row observed at
 /// startup was claimed by a process that has since exited without finalizing.
 /// Returns the number of rows reclaimed.
+///
+/// Each flip adds 1 to `reclaims` (issue #3016), as
+/// [`reclaim_running_for_execution`] does. The crashed body may have run,
+/// and the flip consumes no attempt. So the next claim reports the reclaim
+/// through `ActivityContext::earlier_starts`.
 pub fn reclaim_orphaned_running(conn: &Connection) -> SqliteResult<usize> {
     let n = conn
-        .prepare_cached("UPDATE harvest_tasks SET state = 'PENDING' WHERE state = 'RUNNING'")?
+        .prepare_cached(RECLAIM_ORPHANED_RUNNING_SQL)?
         .execute([])?;
     Ok(n)
 }
@@ -315,7 +331,7 @@ pub fn freeze_task_defaults(
 /// reads past a task only when that task waits for a retry backoff.
 const CLAIM_NEXT_READY_TASK_SQL: &str = "SELECT task_id, activity_id, name, input_json, attempt, \
      max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, schedule_to_close_at, \
-     defaults_frozen, queue, heartbeat_details, last_error \
+     defaults_frozen, queue, heartbeat_details, last_error, reclaims \
      FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND run_at <= ?2 \
      ORDER BY seq LIMIT 1";
 
@@ -366,6 +382,7 @@ pub fn claim_next_ready_task_tx(
                     row.get::<_, String>(11)?,
                     row.get::<_, Option<String>>(12)?,
                     row.get::<_, Option<String>>(13)?,
+                    row.get::<_, i64>(14)?,
                 ),
             ))
         })
@@ -383,7 +400,7 @@ pub fn claim_next_ready_task_tx(
         scheduled_at,
         schedule_to_close_at,
         defaults_frozen,
-        (queue, heartbeat_json, last_error),
+        (queue, heartbeat_json, last_error, reclaims),
     )) = row
     else {
         // No ready task — commit the empty read tx to release the lock cleanly.
@@ -429,6 +446,7 @@ pub fn claim_next_ready_task_tx(
         queue,
         heartbeat_details,
         last_error,
+        reclaims: u32::try_from(reclaims).map_err(|_| SqliteError::corrupt("reclaims"))?,
     };
     Ok(Some((tx, task)))
 }
@@ -850,7 +868,8 @@ mod tests {
         CANCEL_ACTIVITY_TASK_SQL, DELETE_UNDELIVERED_SIGNALS_SQL, NEXT_TIMER_ARM_SEQ_SQL,
         cancel_activity_task, claim_next_ready_task_tx, delete_undelivered_signals_for_execution,
         due_timers, due_timers_with_deadlines, enqueue_activity, enqueue_timer,
-        reclaim_running_for_execution, requeue_task_to_back,
+        reclaim_orphaned_running, reclaim_running_for_execution, requeue_task,
+        requeue_task_to_back,
     };
     use crate::schema;
 
@@ -968,6 +987,88 @@ mod tests {
         assert_eq!(state("stranded"), "PENDING");
         assert_eq!(state("done"), "DONE");
         assert_eq!(state("foreign"), "RUNNING");
+    }
+
+    /// The `reclaims` count of the task named `name`.
+    fn reclaims(conn: &Connection, name: &str) -> i64 {
+        conn.query_row(
+            "SELECT reclaims FROM harvest_tasks WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Each reclaim counts on the rows that it flips (issue #3016). A row that
+    /// it does not flip keeps its count. A requeue and a finish keep it too.
+    #[test]
+    fn each_reclaim_counts_on_the_rows_that_it_flips() {
+        let conn = open();
+        let exec = ExecutionId::new();
+        let other = ExecutionId::new();
+        enqueue(&conn, exec, "stranded", 0);
+        enqueue(&conn, exec, "waiting", 0);
+        enqueue(&conn, other, "foreign", 0);
+        conn.execute(
+            "UPDATE harvest_tasks SET state = 'RUNNING' WHERE name IN ('stranded', 'foreign')",
+            [],
+        )
+        .unwrap();
+
+        assert_eq!(reclaim_running_for_execution(&conn, exec).unwrap(), 1);
+        assert_eq!(reclaims(&conn, "stranded"), 1);
+        assert_eq!(
+            reclaims(&conn, "waiting"),
+            0,
+            "a PENDING row was not reclaimed"
+        );
+        assert_eq!(
+            reclaims(&conn, "foreign"),
+            0,
+            "a row of another run keeps its count"
+        );
+
+        // The open-time reclaim takes every RUNNING row.
+        conn.execute(
+            "UPDATE harvest_tasks SET state = 'RUNNING' WHERE name = 'stranded'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(reclaim_orphaned_running(&conn).unwrap(), 2);
+        assert_eq!(reclaims(&conn, "stranded"), 2);
+        assert_eq!(reclaims(&conn, "foreign"), 1);
+        assert_eq!(reclaims(&conn, "waiting"), 0);
+
+        // A requeue for a retry keeps the count, so it never goes back.
+        let task_id: String = conn
+            .query_row(
+                "SELECT task_id FROM harvest_tasks WHERE name = 'stranded'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        requeue_task(&conn, &task_id, 1, 0, "boom").unwrap();
+        assert_eq!(reclaims(&conn, "stranded"), 2);
+    }
+
+    /// The claim reads the count of its row (issue #3016).
+    #[test]
+    fn the_claim_reads_the_reclaim_count() {
+        let mut conn = open();
+        let exec = ExecutionId::new();
+        enqueue(&conn, exec, "first", 0);
+        let (tx, task) = claim_next_ready_task_tx(&mut conn, exec, 0)
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!((task.attempt, task.reclaims), (0, 0));
+
+        assert_eq!(reclaim_running_for_execution(&conn, exec).unwrap(), 1);
+        let (tx, task) = claim_next_ready_task_tx(&mut conn, exec, 0)
+            .unwrap()
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!((task.attempt, task.reclaims), (0, 1));
     }
 
     // Every drive runs the reclaim, and almost every drive finds no row. The

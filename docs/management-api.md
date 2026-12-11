@@ -44,10 +44,11 @@ New route families added in **0.5.0** (all in the contract; each has a CLI verb)
 - `GET` and `PUT /agents/{kind}/profile/policy`, `POST .../policy/reset` and `GET .../policy/changes` — the refine policy of an agent kind (#2394).
 - `GET /dags/{dag_name}/runs/{run_exec_id}` — DAG run graph view (#690).
 - `POST /workflows/{id}/agent-answers/approval/{signal_name}`,
-  `.../authorization/{signal_name}` and `.../demotion/{signal_name}`, plus
-  their by-id forms — the answer of an agent wait, and the clear of a tool
-  demotion. They need the answer grant. See
-  [Agent answers](#agent-answers-issue-2972) (#2972, #3005).
+  `.../authorization/{signal_name}`, `.../demotion/{signal_name}` and
+  `.../reconcile/{signal_name}`, plus their by-id forms — the answer of an
+  agent wait, the clear of a tool demotion and the verdict on an unknown
+  outcome. They need the answer grant. See
+  [Agent answers](#agent-answers-issue-2972) (#2972, #3005, #3029).
 
 ## Authorization: token scopes and the authorizer hook
 
@@ -359,6 +360,7 @@ All routes are prefixed `P = /workflows/by-id/{workflow_name}/{workflow_id}`:
 | `POST` | `P/agent-answers/approval/{signal_name}` | `POST /workflows/{id}/agent-answers/approval/{signal_name}` | **answer grant** |
 | `POST` | `P/agent-answers/authorization/{signal_name}` | `POST /workflows/{id}/agent-answers/authorization/{signal_name}` | **answer grant** |
 | `POST` | `P/agent-answers/demotion/{signal_name}` | `POST /workflows/{id}/agent-answers/demotion/{signal_name}` | **answer grant** |
+| `POST` | `P/agent-answers/reconcile/{signal_name}` | `POST /workflows/{id}/agent-answers/reconcile/{signal_name}` | **answer grant** |
 | `GET`  | `P/query/{query_name}` | `GET /workflows/{id}/query/{query_name}` | read-only |
 | `POST` | `P/query/{query_name}` | `POST /workflows/{id}/query/{query_name}` | read-only |
 | `POST` | `P/cancel` | `POST /workflows/{id}/cancel` | **admin** |
@@ -1104,6 +1106,7 @@ kind has two routes, and the kind is a literal path segment:
 | `approval` | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}` | `tool_approval:` | `Approval`: `{"verdict":"approve"}`, `{"verdict":"edit","arguments":{..}}` or `{"verdict":"reject","reason":".."}` |
 | `authorization` | `POST /workflows/{id}/agent-answers/authorization/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}` | `tool_authorization:`, `undo_authorization:` | `AuthorizationAnswer`: `{"outcome":"connected"}` or `{"outcome":"declined","reason":".."}` |
 | `demotion` | `POST /workflows/{id}/agent-answers/demotion/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}` | `tool_demotion:` | `DemotionClear`: `{"target":{"kind":"native","tool":"send","violations":2},"reason":".."}` |
+| `reconcile` | `POST /workflows/{id}/agent-answers/reconcile/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}` | `tool_reconcile:` | `ReconcileAnswer`: `{"verdict":"landed"}`, `{"verdict":"not_landed"}` or `{"verdict":"clear_all"}` |
 
 **The grant.** Each route is `Mutating`, is in `audit::ADMIN_SCOPE_ROUTES`
 and takes `require_admin` as a route layer. The answer grant is the `admin`
@@ -1150,7 +1153,7 @@ harvest agents answer <exec-id> approval tool_approval:0:1:write_1 \
 ```
 
 `harvest workflow signal` with a reserved name prints the `403` and names
-this command. The SQLite API serves the same six routes.
+this command. The SQLite API serves the same eight routes.
 
 **Demotion clears (issue #3005).** A tool whose live class is above its
 declared bound gets a demotion entry in the state of its durable agent. The
@@ -1175,6 +1178,28 @@ harvest agents demotion clear support/ada --tool send --reason "fixed in 1.4"
 
 The command reads the state, then sends one checked clear with the count
 that it read. `--all` sends one checked clear for each entry.
+
+**Reconcile answers (issue #3029).** A write with an unknown outcome gets a
+pending entry in the state of its durable agent. The next call of the tool
+then waits for a person. The wait names the signal
+`tool_reconcile:{round}:{position}:{call_id}` first. The `reconcile` kind
+delivers the verdict on that write.
+
+- `landed` says that the write took effect, and its entry goes.
+  `not_landed` says that it did not. Its entry goes, but the next call of
+  the tool still asks once. `clear_all` lifts every entry of the tool and
+  its overflow flag, and the next call still asks once.
+- The route sets `answered_by` to the audit actor. It overwrites any value
+  that the client sent.
+- The route refuses any other verdict with `400` `undecodable_answer`, so
+  an unknown verdict never reaches the run.
+- A forged `tool_reconcile:` name on a generic signal route gets `403`
+  `reserved_signal_namespace`, and the entry stays.
+
+```bash
+harvest agents answer <exec-id> reconcile tool_reconcile:3:0:call_1 \
+  --payload-json '{"verdict":"landed"}'
+```
 
 ## Schedule herd forecast
 

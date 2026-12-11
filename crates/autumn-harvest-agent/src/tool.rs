@@ -12,7 +12,7 @@ use crate::authorization::Principal;
 use crate::error::AgentError;
 use crate::message::{RunId, SessionId, ToolDefinition};
 use crate::model::BoxFuture;
-use crate::reversibility::{Builtin, Confined, Reversibility};
+use crate::reversibility::{Builtin, Classified, Confined, Reconciled, Reversibility};
 use crate::workspace::WorkspaceHandle;
 
 /// What a tool can change. A policy uses it to gate calls.
@@ -82,11 +82,19 @@ pub struct ToolContext {
     /// The cancellation of the tool-call activity (issue #2913).
     ///
     /// It fires when the activity is cancelled or its run is terminated. A
-    /// tool that runs for long stops on it, as the sandbox tool does.
+    /// tool that runs for long stops on it, as the sandbox tool does. It
+    /// also fires when the call runs out of its time budget (issue #3018).
+    /// The harness then waits a short grace and drops the call.
     pub cancel: CancellationToken,
-    /// The deadline of the tool-call attempt, if it has one (issue #2913).
+    /// The time by which the call must end, if its attempt has a deadline
+    /// (issue #2913).
     ///
-    /// A tool can refuse work that cannot finish before it. Read it with
+    /// A tool call gets the deadline of the attempt less
+    /// [`SAVE_RESERVE`](crate::harness::SAVE_RESERVE), or sooner by the
+    /// tool time budget (issue #3018). A reconcile keeps the smaller report
+    /// reserve of five seconds instead. An attempt shorter than four
+    /// reserves keeps a quarter of the time left as its reserve. A tool can
+    /// refuse work that cannot finish before it. Read it with
     /// [`ToolContext::time_left`].
     pub deadline: Option<Instant>,
     /// The end user that the run acts for, if the app set one (issue
@@ -101,13 +109,34 @@ pub struct ToolContext {
     /// It is 0 on the first run. A run after the user connected an account
     /// has 1 or more. The idempotency key stays the same.
     pub authorization_waits: u32,
+    /// The run of this call under its idempotency key, from 1 (issue #3014).
+    ///
+    /// It is 1 on the first run. A run after a crash, a reclaim or a redrive
+    /// has 2 or more. So a tool can see that an earlier run may have acted.
+    /// A reconcile gets the attempt after the one with the unknown outcome.
+    ///
+    /// The tool-call activity sets it to the earlier starts of its activity
+    /// plus 1 (issue #3020). Only a tool whose repeat is safe runs with 2 or
+    /// more, unless the app sets `AgentHarness::rerun_in_doubt`.
+    pub attempt: u32,
+    /// The name of the approval signal that released this call, if a person
+    /// approved it (issue #3014).
+    ///
+    /// It is `None` when no approval released the call. A tool can record it
+    /// beside its effect, to name the approval that allowed the effect.
+    ///
+    /// The harness sets it only for a run that opts in to reversibility
+    /// with a mode other than `Off` (issue #3021). Any other run keeps the
+    /// request bytes of an older release, so its tool reads `None`.
+    pub approval: Option<String>,
 }
 
 impl ToolContext {
     /// A context for `call_id` of `run_id` at step 0.
     ///
-    /// It has no session, no workspace, no deadline and no principal. Its token never fires
-    /// unless the caller cancels it.
+    /// It has no session, no workspace, no deadline, no principal and no
+    /// approval. Its attempt is 1. Its token never fires unless the caller
+    /// cancels it.
     #[must_use]
     pub fn new(run_id: RunId, call_id: impl Into<String>) -> Self {
         Self {
@@ -120,6 +149,8 @@ impl ToolContext {
             deadline: None,
             principal: None,
             authorization_waits: 0,
+            attempt: 1,
+            approval: None,
         }
     }
 
@@ -213,6 +244,55 @@ pub trait Tool: std::any::Any + Send + Sync + std::fmt::Debug {
     /// flag alone, because R needs a trusted basis.
     fn retriable(&self) -> bool {
         false
+    }
+
+    /// Whether [`reconcile`](Self::reconcile) can find out whether a call
+    /// landed (issue #3014). The default is [`idempotent`](Self::idempotent),
+    /// because the default reconcile runs the call again under its key.
+    ///
+    /// Override it together with `reconcile`. A tool with a lookup by key
+    /// can return `true` without being idempotent.
+    fn reconciles(&self) -> bool {
+        self.idempotent()
+    }
+
+    /// Find out whether a call with an unknown outcome landed (issue #3014).
+    ///
+    /// The harness calls it after a call ended with an unknown outcome: a
+    /// timeout, a refused re-run or a tool error. It calls it only when
+    /// [`reconciles`](Self::reconciles) is true, and only in a run under
+    /// `Enforce` that passed the phase 2 patch. `ctx` holds the idempotency
+    /// key of that call, and the next [`attempt`](ToolContext::attempt).
+    /// `capture` is `None` until phase 3.
+    ///
+    /// The default checks [`idempotent`](Self::idempotent), not
+    /// `reconciles`. An idempotent tool runs the call again under the same
+    /// key. Its output gives [`Reconciled::landed`], and its error passes
+    /// through. Any other tool gives [`Reconciled::Unknowable`]. A failed
+    /// run proves nothing, so the default never gives `NotLanded`.
+    ///
+    /// Return [`Reconciled::not_landed`] only when a strongly consistent
+    /// lookup by the key found nothing, and the reconcile itself applied a
+    /// fence. Without the fence, a delayed forward request can land after
+    /// the lookup. A search or a dedupe of the target is no fence, so return
+    /// [`Reconciled::unknowable`] for it.
+    fn reconcile<'a>(
+        &'a self,
+        input: serde_json::Value,
+        capture: Option<&'a Classified>,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+        // Phase 3 passes a capture. The default reads only the key.
+        let _ = capture;
+        if !self.idempotent() {
+            return Box::pin(async {
+                Ok(Reconciled::unknowable(
+                    "the tool is not idempotent and has no lookup by key",
+                ))
+            });
+        }
+        let run = self.execute(input, ctx);
+        Box::pin(async move { run.await.map(Reconciled::landed) })
     }
 
     /// The proof that every effect of the tool stays in the run's workspace
@@ -510,6 +590,7 @@ impl Tool for FnTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reversibility::{Classified, Reconciled};
     use serde_json::json;
 
     #[tokio::test]
@@ -679,6 +760,134 @@ mod tests {
         assert!(!ctx.cancel.is_cancelled());
         assert_eq!(ctx.time_left(), None);
         assert_eq!((ctx.principal, ctx.authorization_waits), (None, 0));
+    }
+
+    #[tokio::test]
+    async fn default_reconcile_is_unknowable_for_a_tool_that_is_not_idempotent() {
+        let runs = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen = Arc::clone(&runs);
+        let tool = FnTool::new("send", "Send once.", json!({}), move |_input| {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(json!("sent")) }
+        });
+        let ctx = ToolContext::new(RunId::new("r"), "c");
+        assert!(!tool.reconciles());
+        let reconciled = tool.reconcile(json!({}), None, &ctx).await.unwrap();
+        assert!(
+            matches!(reconciled, Reconciled::Unknowable { .. }),
+            "{reconciled:?}"
+        );
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let bare = Bare.reconcile(json!({}), None, &ctx).await.unwrap();
+        assert!(matches!(bare, Reconciled::Unknowable { .. }), "{bare:?}");
+        assert!(!Bare.reconciles());
+    }
+
+    #[tokio::test]
+    async fn an_idempotent_fn_tool_reconciles_to_landed_under_the_same_key() {
+        let tool: Arc<dyn Tool> = FnTool::with_context(
+            "put",
+            "Put once per key.",
+            json!({}),
+            |input, ctx| async move {
+                Ok(json!({
+                    "key": format!("{}:{}:{}", ctx.run_id.as_str(), ctx.step, ctx.call_id),
+                    "attempt": ctx.attempt,
+                    "input": input,
+                }))
+            },
+        )
+        .idempotent()
+        .shared();
+        assert!(tool.reconciles());
+        let ctx = ToolContext {
+            step: 4,
+            attempt: 2,
+            ..ToolContext::new(RunId::new("r"), "c")
+        };
+        let forward = tool.execute(json!({"n": 1}), &ctx).await.unwrap();
+        let reconciled = tool.reconcile(json!({"n": 1}), None, &ctx).await.unwrap();
+        assert_eq!(reconciled, Reconciled::landed(forward.clone()));
+        let Reconciled::Landed { output, undo, .. } = reconciled else {
+            panic!("a landed result");
+        };
+        assert_eq!(output["key"], json!("r:4:c"));
+        assert_eq!(output, forward);
+        assert_eq!(undo, None);
+    }
+
+    #[tokio::test]
+    async fn the_default_reconcile_passes_an_error_through_and_never_says_not_landed() {
+        let tool = FnTool::new("put", "Fail.", json!({}), |_input| async {
+            Err(AgentError::refused("bad input"))
+        })
+        .idempotent();
+        let ctx = ToolContext::new(RunId::new("r"), "c");
+        let err = tool.reconcile(json!({}), None, &ctx).await.unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Refused);
+        let err = FnTool::new("put", "Fail.", json!({}), |_input| async {
+            Err(AgentError::new(crate::error::ErrorKind::Tool, "down"))
+        })
+        .idempotent()
+        .reconcile(json!({}), None, &ctx)
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Tool);
+    }
+
+    #[test]
+    fn a_tool_may_reconcile_without_being_idempotent() {
+        /// A tool with a lookup by key that is not idempotent.
+        #[derive(Debug)]
+        struct Lookup;
+
+        impl Tool for Lookup {
+            fn name(&self) -> &'static str {
+                "lookup"
+            }
+
+            fn description(&self) -> &'static str {
+                "Look up a key."
+            }
+
+            fn input_schema(&self) -> serde_json::Value {
+                json!({})
+            }
+
+            fn execute<'a>(
+                &'a self,
+                _input: serde_json::Value,
+                _ctx: &'a ToolContext,
+            ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+                Box::pin(async { Ok(json!(null)) })
+            }
+
+            fn reconciles(&self) -> bool {
+                true
+            }
+
+            fn reconcile<'a>(
+                &'a self,
+                _input: serde_json::Value,
+                _capture: Option<&'a Classified>,
+                _ctx: &'a ToolContext,
+            ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+                Box::pin(async { Ok(Reconciled::not_landed()) })
+            }
+        }
+
+        assert!(Lookup.reconciles());
+        assert!(!Lookup.idempotent());
+        let ctx = ToolContext::new(RunId::new("r"), "c");
+        let reconciled = futures::executor::block_on(Lookup.reconcile(json!({}), None, &ctx));
+        assert_eq!(reconciled.unwrap(), Reconciled::not_landed());
+    }
+
+    #[test]
+    fn a_new_context_is_the_first_attempt_with_no_approval() {
+        let ctx = ToolContext::new(RunId::new("r"), "c");
+        assert_eq!((ctx.attempt, ctx.approval), (1, None));
     }
 
     #[test]

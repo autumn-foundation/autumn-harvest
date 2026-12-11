@@ -102,7 +102,8 @@ pub fn local_by_name(tool: &dyn Tool) -> bool {
 ///
 /// A wrapper that forwards the value of a tool that it holds is not
 /// confined.
-fn confined(tool: &dyn Tool) -> bool {
+#[must_use]
+pub fn confined(tool: &dyn Tool) -> bool {
     tool.confinement()
         .is_some_and(|confined| confined.binds(tool))
 }

@@ -21,7 +21,7 @@
 
 use autumn_harvest::WorkflowContext;
 
-use super::{BasisCells, CellCounts, RevCounters, RevMode, Reversibility};
+use super::{BasisCells, CellCounts, RevCounters, RevMode, Reversibility, UnknownCounts};
 use crate::tool::ToolEffect;
 
 /// The events `kind` of the run starts and the durable op starts.
@@ -44,6 +44,9 @@ pub const KIND_OPAQUE_STEP: &str = "opaque_step";
 pub const KIND_RECEIVER_REFUSAL: &str = "receiver_refusal";
 /// The events `kind` of each operator clear that removed a demotion.
 pub const KIND_DEMOTION_CLEARED: &str = "demotion_cleared";
+/// The events `kind` of each call that only the pending gate asks for
+/// (issue #3028).
+pub const KIND_PENDING_GATE: &str = "pending_gate";
 
 /// One non-zero sample of the reversibility metrics.
 ///
@@ -77,6 +80,13 @@ pub enum Sample {
     Event {
         mode: &'static str,
         kind: &'static str,
+        count: u64,
+    },
+    /// `harvest.agent.reversibility.unknown_outcomes`, by the cause of the
+    /// outcome (issue #3028).
+    UnknownOutcomes {
+        mode: &'static str,
+        reason: &'static str,
         count: u64,
     },
 }
@@ -155,13 +165,32 @@ const fn bases(calls: &BasisCells) -> [(&'static str, &CellCounts); 4] {
     ]
 }
 
+/// The five causes of `unknown`, each with its `reason` label. The label
+/// is the wire name of the cause.
+const fn causes(unknown: &UnknownCounts) -> [(&'static str, u64); 5] {
+    let UnknownCounts {
+        timeout,
+        tool_error,
+        rerun,
+        interrupted,
+        other,
+    } = *unknown;
+    [
+        ("timeout", timeout),
+        ("tool_error", tool_error),
+        ("rerun", rerun),
+        ("interrupted", interrupted),
+        ("other", other),
+    ]
+}
+
 /// The non-zero samples of `rev` under `mode`. `Off` and `Unknown` give
 /// none.
 ///
 /// A start count carries the mode that it counts, whatever `mode` is.
-/// `attended_calls` stays in the reports only. Issue #3028 maps
-/// `pending_gates` to the `pending_gate` kind, and `unknown` to
-/// `harvest.agent.reversibility.unknown_outcomes`.
+/// `attended_calls` stays in the reports only. `pending_gates` maps to the
+/// `pending_gate` kind. `unknown` maps to
+/// `harvest.agent.reversibility.unknown_outcomes` (issue #3028).
 pub fn samples(mode: RevMode, rev: &RevCounters) -> Vec<Sample> {
     let Some(mode) = mode_label(mode) else {
         return Vec::new();
@@ -182,8 +211,8 @@ pub fn samples(mode: RevMode, rev: &RevCounters) -> Vec<Sample> {
         shadow_starts,
         enforce_starts,
         demotions_cleared,
-        pending_gates: _,
-        unknown: _,
+        pending_gates,
+        unknown,
     } = *rev;
     let mut out = Vec::new();
     for (basis, counts) in bases(&calls) {
@@ -227,9 +256,17 @@ pub fn samples(mode: RevMode, rev: &RevCounters) -> Vec<Sample> {
         (mode, KIND_OPAQUE_STEP, opaque_steps),
         (mode, KIND_RECEIVER_REFUSAL, receiver_refusals),
         (mode, KIND_DEMOTION_CLEARED, demotions_cleared),
+        (mode, KIND_PENDING_GATE, pending_gates),
     ];
     for (mode, kind, count) in events {
         out.push(Sample::Event { mode, kind, count });
+    }
+    for (reason, count) in causes(&unknown) {
+        out.push(Sample::UnknownOutcomes {
+            mode,
+            reason,
+            count,
+        });
     }
     out.retain(|sample| sample.count() > 0);
     out
@@ -242,7 +279,8 @@ impl Sample {
             Self::Calls { count, .. }
             | Self::WouldAsk { count, .. }
             | Self::WouldDeny { count, .. }
-            | Self::Event { count, .. } => count,
+            | Self::Event { count, .. }
+            | Self::UnknownOutcomes { count, .. } => count,
         }
     }
 }
@@ -282,6 +320,11 @@ pub fn emit(ctx: &WorkflowContext, mode: RevMode, rev: &RevCounters) {
                 count,
             } => metrics.would_deny(mode, scope, class, count),
             Sample::Event { mode, kind, count } => metrics.event(mode, kind, count),
+            Sample::UnknownOutcomes {
+                mode,
+                reason,
+                count,
+            } => metrics.unknown_outcomes(mode, reason, count),
         }
     }
 }
@@ -309,7 +352,7 @@ mod tests {
             "enforce_starts": 14,
             "demotions_cleared": 15,
             "pending_gates": 16,
-            "unknown": {"timeout": 17},
+            "unknown": {"timeout": 17, "tool_error": 18, "rerun": 19, "interrupted": 20, "other": 21},
         }))
         .unwrap()
     }
@@ -328,6 +371,11 @@ mod tests {
     fn each_count_maps_to_one_sample_with_closed_labels() {
         let shadow = "shadow";
         let event = |mode, kind, count| Sample::Event { mode, kind, count };
+        let unknown = |mode, reason, count| Sample::UnknownOutcomes {
+            mode,
+            reason,
+            count,
+        };
         let expected = vec![
             Sample::Calls {
                 mode: shadow,
@@ -366,8 +414,47 @@ mod tests {
             event(shadow, KIND_OPAQUE_STEP, 11),
             event(shadow, KIND_RECEIVER_REFUSAL, 7),
             event(shadow, KIND_DEMOTION_CLEARED, 15),
+            event(shadow, KIND_PENDING_GATE, 16),
+            unknown(shadow, "timeout", 17),
+            unknown(shadow, "tool_error", 18),
+            unknown(shadow, "rerun", 19),
+            unknown(shadow, "interrupted", 20),
+            unknown(shadow, "other", 21),
         ];
         assert_eq!(samples(RevMode::Shadow, &every_count()), expected);
+    }
+
+    /// Issue #3028. Each `reason` label is the wire name of its cause, and
+    /// each count of `unknown` maps to the label of its own cause.
+    #[test]
+    fn each_unknown_reason_is_the_wire_name_of_its_cause() {
+        use super::super::UnknownCause;
+        for cause in [
+            UnknownCause::Timeout,
+            UnknownCause::ToolError,
+            UnknownCause::Rerun,
+            UnknownCause::Interrupted,
+            UnknownCause::Other,
+        ] {
+            let mut rev = RevCounters::default();
+            rev.unknown.add(cause);
+            let wire = serde_json::to_value(cause).unwrap();
+            let got = samples(RevMode::Enforce, &rev);
+            let [
+                Sample::UnknownOutcomes {
+                    mode,
+                    reason,
+                    count,
+                },
+            ] = got.as_slice()
+            else {
+                panic!("one unknown sample: {got:?}");
+            };
+            assert_eq!(
+                (*mode, *reason, *count),
+                ("enforce", wire.as_str().unwrap(), 1)
+            );
+        }
     }
 
     /// The labels are the wire names of the enums, so a dashboard reads

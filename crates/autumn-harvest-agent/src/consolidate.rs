@@ -53,7 +53,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{AgentId, AgentMemory, AgentProfile};
 use crate::consolidate_all::{CONSOLIDATE_ALL_WORKFLOW_NAME, ConsolidateAll};
 use crate::episode::{Appended, Episode, EpisodeReset, EpisodeSettings, PassMark, fact_hash};
-use crate::error::{AgentError, ErrorKind};
+use crate::error::AgentError;
 use crate::harness::{AgentHarness, model_failure};
 use crate::memory::{
     EditKey, Guarded, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, WriteGuard, escape,
@@ -1311,7 +1311,7 @@ async fn apply_fact(
         )
         .await?;
     let gone = match &applied {
-        Err(err) if err.kind() == ErrorKind::Tool && !fact.verb.is_add() => {
+        Err(err) if crate::memory::edit_refused(err) && !fact.verb.is_add() => {
             match held.load(Ordering::Relaxed) {
                 TARGET_GONE => true,
                 TARGET_HELD => false,
@@ -1398,14 +1398,14 @@ pub(crate) async fn write_facts(
                 }
                 // The reason names the target by its hash. The store message
                 // quotes the entry text, so it stays out of the report.
-                Err(err) if err.kind() == ErrorKind::Tool && gone => {
+                Err(err) if crate::memory::edit_refused(&err) && gone => {
                     out.edit_drops.push(format!(
                         "{} of fact {} dropped: no single entry of the block matches it",
                         fact.verb.as_str(),
                         fact.target.as_deref().map(fact_hash).unwrap_or_default(),
                     ));
                 }
-                Err(err) if err.kind() == ErrorKind::Tool => {
+                Err(err) if crate::memory::edit_refused(&err) => {
                     out.refusals
                         .push(crate::agent::cut(err.message(), MAX_REFUSAL_BYTES));
                     refused.extend(fact.sources.iter().cloned());

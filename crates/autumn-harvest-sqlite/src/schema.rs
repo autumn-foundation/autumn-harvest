@@ -52,6 +52,9 @@
 //! - `harvest_schedule_overrides` — operator overrides of those schedules
 //!   (issue #2390). One row per workflow name. An override wins over the code
 //!   value and survives a reopen, as on Postgres.
+//! - `harvest_entity_state` — the newest state snapshot of each entity key
+//!   (issue #2259), as on Postgres. A trigger writes it. See
+//!   [`entity_state`](crate::entity_state).
 //! - `harvest_llm_ledger` — the agent cost ledger (issue #2275). One row per
 //!   LLM call of a completed activity attempt, keyed `(exec_id, event_seq,
 //!   call_index)`. See [`llm_ledger`](crate::llm_ledger).
@@ -285,9 +288,16 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
     heartbeat_details TEXT,                -- The latest heartbeat payload as JSON (issue
                                            -- #2024). NULL = no heartbeat yet. A retry or a
                                            -- reopen reads it back as the checkpoint.
-    last_error TEXT                        -- The previous attempt's error message (issue
+    last_error TEXT,                       -- The previous attempt's error message (issue
                                            -- #2024). `ActivityContext::previous_failure`
                                            -- reads it. NULL on the first attempt.
+    reclaims INTEGER NOT NULL DEFAULT 0    -- How many times a reclaim put this row back
+                                           -- from RUNNING to PENDING (issue #3016). A
+                                           -- reclaimed body may have run, and a reclaim
+                                           -- consumes no attempt. So the worker reports
+                                           -- `attempt + reclaims` as
+                                           -- `ActivityContext::earlier_starts`. The count
+                                           -- only grows.
 );
 
 -- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation
@@ -533,6 +543,8 @@ use crate::error::SqliteResult;
 /// Current migrations:
 /// - **issue #2024** — `harvest_tasks.heartbeat_details` and
 ///   `harvest_tasks.last_error`. Both are nullable, so an old row is valid.
+/// - **issue #3016** — `harvest_tasks.reclaims`, the count of reclaims of a
+///   task. It defaults to 0, so an old row has no counted reclaim.
 /// - **issue #2026** — `harvest_executions.parent_exec_id` and
 ///   `parent_close_policy` link a child to its parent. `harvest_signals.idempotency_key`
 ///   holds the dedup key of an external signal. All are nullable. Their indexes
@@ -605,6 +617,13 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "harvest_tasks",
         "last_error",
         "ALTER TABLE harvest_tasks ADD COLUMN last_error TEXT",
+    )?;
+    // issue #3016: the reclaim count that `earlier_starts` reads.
+    add_column_if_absent(
+        conn,
+        "harvest_tasks",
+        "reclaims",
+        "ALTER TABLE harvest_tasks ADD COLUMN reclaims INTEGER NOT NULL DEFAULT 0",
     )?;
     // issue #2021: store a cooperative cancel request until the seal.
     add_column_if_absent(
@@ -1351,6 +1370,60 @@ mod tests {
         fresh.execute_batch(SCHEMA).unwrap();
         assert!(column_exists(&fresh, "harvest_tasks", "heartbeat_details").unwrap());
         assert!(column_exists(&fresh, "harvest_tasks", "last_error").unwrap());
+    }
+
+    // Issue #3016: an old table gains the reclaim count. An existing row reads
+    // 0, because no reclaim of it was counted before the column existed. A
+    // fresh table has the column, and `migrate` leaves it as it is.
+    #[test]
+    fn migrate_adds_the_reclaim_count() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_tasks \
+             (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, \
+              run_at, seq, max_attempts, retry_policy_json, start_to_close_ms, scheduled_at) \
+             VALUES ('t1', 'e1', 'a1', 'act', '{}', 'default', 'RUNNING', 0, 0, 0, NULL, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        assert!(!column_exists(&conn, "harvest_tasks", "reclaims").unwrap());
+
+        conn.execute_batch(SCHEMA).unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        assert!(column_exists(&conn, "harvest_tasks", "reclaims").unwrap());
+        let reclaims: i64 = conn
+            .query_row(
+                "SELECT reclaims FROM harvest_tasks WHERE task_id = 't1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reclaims, 0, "a migrated row has no counted reclaim");
+    }
+
+    #[test]
+    fn a_fresh_table_has_the_reclaim_count_and_migrate_keeps_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        assert!(column_exists(&conn, "harvest_tasks", "reclaims").unwrap());
+        let before = task_columns(&conn);
+        migrate(&conn).unwrap();
+        assert_eq!(
+            task_columns(&conn),
+            before,
+            "migrate is a no-op on a fresh table"
+        );
+    }
+
+    /// The `(name, type, notnull, default)` of each `harvest_tasks` column.
+    fn task_columns(conn: &Connection) -> Vec<(String, String, i64, Option<String>)> {
+        let mut stmt = conn.prepare("PRAGMA table_info(harvest_tasks)").unwrap();
+        stmt.query_map([], |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
     }
 
     // The pre-#2026 `harvest_executions` and `harvest_signals` shapes.

@@ -38,6 +38,13 @@ For a scenario that SQLite supports, the test asserts:
 5. Rule C1: the workflow code emits each command that the scenario covers.
    The replay debugger shows the commands on each backend. A kind in
    `NOT_SEEN_IN_REPLAY` needs its event instead, if it has one.
+6. Rule O1: a scenario that names an output completes with it on each
+   backend. Two runs that fail alike would pass the comparison alone.
+
+A `Step::Reclaim` loses the claim of a body that waits, as a crash does
+(issue #3016). Postgres stops its worker. The drain cancels the body, and
+the worker gives the claim back. A new worker then claims the task again.
+SQLite drops the drive instead, and the next drive reclaims the task.
 
 For a primitive that SQLite rejects, the test asserts that SQLite fails the
 run with `error_type = "UnsupportedFeature"` and the exact feature token. It
@@ -69,6 +76,15 @@ Add a rule only with its reason, here and in `compare.rs`.
 - `REJECTED_IN_LAST_CYCLE` matches the arms of the SQLite terminal drain.
 - Each named rejection in `crates/autumn-harvest-sqlite/src/runtime/` has a
   rejection scenario, or a reason in `UNREACHABLE_REJECTIONS`.
+- Each rejection scenario and each unreachable rejection is a gap in
+  `COMMAND_GAPS`, with its issue. Or it is a rule that Postgres shares, in
+  `POSTGRES_RULES`, with its evidence. A stale entry fails.
+  `cargo xtask audit parity-gaps` fails a change that adds a gap.
+- Each `#[dag]` feature has a scenario that runs on both backends.
+  `dags.rs` reads the built graph of each DAG scenario. It destructures
+  each `DagTask` and matches each DAG enum with no wildcard, so a new DAG
+  feature does not compile until it has a `DagFeature`. Each field of
+  `DagInfo` is a graph field, or it names the suite where it is classified.
 
 `timing.rs` runs without Docker too. Each corpus activity has a retry
 policy, and each retry waits its base delay for every jitter seed.
@@ -77,6 +93,15 @@ policy, and each retry waits its base delay for every jitter seed.
 
 `commands.rs` maps each `WorkflowCommand` variant with no wildcard arm. A new
 variant fails to compile until its author classifies it.
+
+## DAG scenarios
+
+`dags.rs` holds a scenario for each DAG feature. One scenario can cover
+several features. A `#[dag]` lowers to a
+shadow workflow, so the drivers run it as a workflow with a null input.
+The Postgres worker also drains `DAG_QUEUE`, so a node on its own queue
+runs. A level holds at most one activity that can fail, because rule N5
+sorts completions only. A gate signal arrives before the first cycle.
 
 ## Add a scenario
 

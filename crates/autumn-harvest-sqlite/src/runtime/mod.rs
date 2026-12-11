@@ -32,6 +32,8 @@ mod terminal;
 mod updates;
 
 #[cfg(test)]
+mod parity;
+#[cfg(test)]
 mod tests;
 
 pub use outcome::{
@@ -39,8 +41,8 @@ pub use outcome::{
     SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use spec::{
-    ActivityBody, ActivityRunner, ActivitySpec, LedgerActivityBody, WorkflowPolicy,
-    fresh_run_config,
+    ActivityBody, ActivityRunner, ActivitySpec, ContextActivityBody, ContextFn, LedgerActivityBody,
+    WorkflowPolicy, fresh_run_config,
 };
 pub use support::duration_to_millis_saturating;
 

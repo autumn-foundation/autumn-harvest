@@ -106,6 +106,7 @@ fn answer_payload(kind: AnswerKind) -> Value {
         AnswerKind::Demotion => {
             json!({"target": {"kind": "native", "tool": "send", "violations": 1}})
         }
+        AnswerKind::Reconcile => json!({"verdict": "landed"}),
     }
 }
 

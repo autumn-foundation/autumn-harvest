@@ -1,10 +1,14 @@
 //! The agent loop on the embedded SQLite backend.
 //!
-//! The harness lives in process state, and `ctx.state::<T>()` is always `None`
-//! on this backend. [`register`] therefore wraps each harness method in a
-//! closure for `register_activity_with_body`. The closure
+//! The harness lives in process state. [`register`] therefore wraps most
+//! harness methods in a closure for `register_activity_with_body`. The closure
 //! runs the async body with `block_in_place` on the current Tokio runtime, so
 //! drive the runtime from a multi-thread Tokio runtime.
+//!
+//! The tool call is the exception (issue #3020). [`register`] adds the harness
+//! to the shared state of the runtime, and the runtime runs the `#[activity]`
+//! body of the tool call with a context. That context counts the earlier
+//! starts of the call, which the re-run guard reads.
 //!
 //! The model turn registers with `register_activity_with_ledger` instead
 //! (issue #2275). Its closure returns the cost ledger call of the turn, which
@@ -65,7 +69,8 @@ use crate::types::{AgentTask, ModelTurnRequest};
 use crate::workflow::{
     WORKFLOW_NAME, agent_approval_notice_info, agent_authorization_notice_info, agent_deliver_info,
     agent_discover_peers_info, agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info,
-    agent_precheck_info, agent_tool_call_info,
+    agent_precheck_info, agent_tool_call_info, agent_tool_reconcile_info, tool_call_in,
+    tool_reconcile_in,
 };
 
 /// Register the agent workflows and their activities against `harness`.
@@ -76,11 +81,14 @@ use crate::workflow::{
 /// It also adds the harness to the shared state of the runtime, so the
 /// workflow reads the reversibility ceiling (issue #2997). Call
 /// `SqliteRuntime::set_shared_state` before it, never after, because that
-/// call replaces the whole map. A runtime whose map the app still holds
-/// keeps the ceiling `Off`, and the call logs a warning.
+/// call replaces the whole map. A runtime whose map the app still holds, or
+/// replaces later, reads the ceiling as `Off`. The call logs a warning for
+/// a held map. The tool-call activity holds the harness itself, so its
+/// calls and the re-run guard work in each case (issue #3020).
 pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
     let ceiling = harness.rev_ceiling();
-    if rt.insert_shared_state((*harness).clone()).is_err() && ceiling != RevMode::Off {
+    let shared = rt.insert_shared_state((*harness).clone()).is_ok();
+    if !shared && ceiling != RevMode::Off {
         tracing::warn!(
             ?ceiling,
             "the app holds the shared state of the runtime, so the reversibility ceiling stays off"
@@ -141,10 +149,8 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
             Ok((turn, calls))
         })
     });
-    let h = Arc::clone(&harness);
-    rt.register_activity_with_body(&agent_tool_call_info(), move |input| {
-        call(input, |request| h.tool_call(request))
-    });
+    register_tool_call(rt, &harness);
+    register_tool_reconcile(rt, &harness);
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_memory_snapshot_info(), move |input| {
         call(input, |scope| h.memory_snapshot(scope))
@@ -171,6 +177,54 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
     rt.register_activity_with_body(&agent_precheck_info(), move |input| {
         call(input, |task| harness.precheck_tick(task))
     });
+}
+
+/// Register the tool-call activity against `harness`.
+///
+/// The body gets the `ActivityContext` of its attempt. Its context counts
+/// the earlier starts of the task, which a reclaim after a crash raises
+/// (issue #3020). The re-run guard of the harness reads that count, as on
+/// Postgres. Its deadline is the `start_to_close` of the attempt from the
+/// claim (issue #3018).
+///
+/// The body holds `harness` itself and reads none from the shared state.
+/// So a call to `set_shared_state` after `register`, or a map that the app
+/// still holds, keeps the tool calls and the guard.
+fn register_tool_call(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
+    let h = Arc::clone(harness);
+    rt.register_activity_with_context(&agent_tool_call_info(), move |ctx, input| {
+        let h = Arc::clone(&h);
+        Box::pin(async move {
+            let request = decode(input)?;
+            encode(tool_call_in(&h, ctx, request).await?)
+        })
+    });
+}
+
+/// Register the reconcile activity against `harness` (issue #3023).
+///
+/// The body gets the `ActivityContext` of its attempt, whose deadline is
+/// the `start_to_close` of the attempt. It holds `harness`, as the tool
+/// call does.
+fn register_tool_reconcile(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
+    let h = Arc::clone(harness);
+    rt.register_activity_with_context(&agent_tool_reconcile_info(), move |ctx, input| {
+        let h = Arc::clone(&h);
+        Box::pin(async move {
+            let request = decode(input)?;
+            encode(tool_reconcile_in(&h, ctx, request).await?)
+        })
+    });
+}
+
+/// The input of an activity.
+fn decode<I: DeserializeOwned>(input: Value) -> Result<I, String> {
+    serde_json::from_value(input).map_err(|e| format!("malformed activity input: {e}"))
+}
+
+/// The output of an activity.
+fn encode<O: Serialize>(output: O) -> Result<Value, String> {
+    serde_json::to_value(output).map_err(|e| format!("activity output is not JSON: {e}"))
 }
 
 /// Register the strategy runs, their policy read and the key of a vote.

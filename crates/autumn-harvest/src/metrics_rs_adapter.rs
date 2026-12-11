@@ -57,14 +57,14 @@ use crate::telemetry::{
     METRIC_ACTIVITY_PANIC, METRIC_ACTIVITY_PAUSE_ACTIONS, METRIC_ACTIVITY_RETRIES,
     METRIC_ADMISSION_BLOCKED, METRIC_ADMISSION_BYPASSED, METRIC_ADMISSION_GATES_ACTIVE,
     METRIC_AGENT_REVERSIBILITY_CALLS, METRIC_AGENT_REVERSIBILITY_EVENTS,
-    METRIC_AGENT_REVERSIBILITY_WOULD_ASK, METRIC_AGENT_REVERSIBILITY_WOULD_DENY,
-    METRIC_API_RATE_LIMITED, METRIC_BUILD_RAMP_ABORTED, METRIC_CANARY_FAILURE,
-    METRIC_CANARY_ROUNDTRIP, METRIC_CANARY_SUCCESS, METRIC_CIRCUIT_CLOSED, METRIC_CIRCUIT_DEFERRED,
-    METRIC_CIRCUIT_TRIPPED, METRIC_COMPLETION_TRIGGER_FIRED, METRIC_COMPLETION_TRIGGER_SKIPPED,
-    METRIC_CONCURRENCY_RESIDUAL_OVER_LIMIT, METRIC_CONCURRENCY_SUPERSEDED,
-    METRIC_CONNECTOR_DISPATCHED, METRIC_CONNECTOR_LAG, METRIC_CONNECTOR_POISONED,
-    METRIC_CONNECTOR_RECEIVED, METRIC_COST_HOLD, METRIC_DB_CLAIM_SLOT_MISS,
-    METRIC_DB_POOL_ACQUIRE_TIMEOUT, METRIC_DB_TRANSACTION_RETRY,
+    METRIC_AGENT_REVERSIBILITY_UNKNOWN_OUTCOMES, METRIC_AGENT_REVERSIBILITY_WOULD_ASK,
+    METRIC_AGENT_REVERSIBILITY_WOULD_DENY, METRIC_API_RATE_LIMITED, METRIC_BUILD_RAMP_ABORTED,
+    METRIC_CANARY_FAILURE, METRIC_CANARY_ROUNDTRIP, METRIC_CANARY_SUCCESS, METRIC_CIRCUIT_CLOSED,
+    METRIC_CIRCUIT_DEFERRED, METRIC_CIRCUIT_TRIPPED, METRIC_COMPLETION_TRIGGER_FIRED,
+    METRIC_COMPLETION_TRIGGER_SKIPPED, METRIC_CONCURRENCY_RESIDUAL_OVER_LIMIT,
+    METRIC_CONCURRENCY_SUPERSEDED, METRIC_CONNECTOR_DISPATCHED, METRIC_CONNECTOR_LAG,
+    METRIC_CONNECTOR_POISONED, METRIC_CONNECTOR_RECEIVED, METRIC_COST_HOLD,
+    METRIC_DB_CLAIM_SLOT_MISS, METRIC_DB_POOL_ACQUIRE_TIMEOUT, METRIC_DB_TRANSACTION_RETRY,
     METRIC_DB_TRANSACTION_RETRY_EXHAUSTED, METRIC_DEBOUNCE_FIRED, METRIC_DECISION_OWNER_FENCED,
     METRIC_DECISION_OWNER_WOKEN, METRIC_DISPATCH_DROPPED_HINTS, METRIC_DLQ_ENTRIES,
     METRIC_DLQ_REDRIVEN, METRIC_EXTERNAL_BY_ID_FOUND_OVER_INCOMPLETE_FANOUT,
@@ -1703,6 +1703,15 @@ impl MetricsRecorder for MetricsRsRecorder {
         .increment(count);
     }
 
+    fn record_agent_reversibility_unknown_outcomes(&self, mode: &str, reason: &str, count: u64) {
+        counter!(
+            METRIC_AGENT_REVERSIBILITY_UNKNOWN_OUTCOMES,
+            METRIC_LABEL_MODE => mode.to_owned(),
+            METRIC_LABEL_REASON => reason.to_owned(),
+        )
+        .increment(count);
+    }
+
     fn record_mutex_wait(&self, workflow: &str, seconds: f64) {
         histogram!(
             METRIC_MUTEX_WAIT,
@@ -2521,6 +2530,7 @@ mod tests {
             rec.record_agent_reversibility_would_ask("shadow", "write", "residue", 1);
             rec.record_agent_reversibility_would_deny("enforce", "external", "clean", 1);
             rec.record_agent_reversibility_event("shadow", "unit_opened", 3);
+            rec.record_agent_reversibility_unknown_outcomes("enforce", "timeout", 2);
         });
         let label = |key: &str, value: &str| (key.to_owned(), value.to_owned());
         let cell = |mode: &str, scope: &str, class: &str| {
@@ -2550,6 +2560,13 @@ mod tests {
                     vec![
                         label(METRIC_LABEL_MODE, "shadow"),
                         label(METRIC_LABEL_KIND, "unit_opened"),
+                    ]
+                ),
+                (
+                    METRIC_AGENT_REVERSIBILITY_UNKNOWN_OUTCOMES.to_owned(),
+                    vec![
+                        label(METRIC_LABEL_MODE, "enforce"),
+                        label(METRIC_LABEL_REASON, "timeout"),
                     ]
                 ),
             ]

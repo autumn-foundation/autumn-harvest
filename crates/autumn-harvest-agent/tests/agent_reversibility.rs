@@ -1208,8 +1208,13 @@ mod mode_read {
     /// A harness whose `write` tool asks for an approval.
     fn harness() -> AgentHarness {
         let recorder = Arc::new(Recorder::default());
+        harness_with(recorded_tool("write", ToolEffect::Write, &recorder))
+    }
+
+    /// A harness whose tool `write` asks for an approval.
+    fn harness_with(write: Arc<dyn autumn_harvest_agent::Tool>) -> AgentHarness {
         AgentHarness::new(model())
-            .tool(recorded_tool("write", ToolEffect::Write, &recorder))
+            .tool(write)
             .policy(Arc::new(
                 ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
             ))
@@ -1321,18 +1326,46 @@ mod mode_read {
             .collect()
     }
 
-    /// The number of `agent_reversibility` markers in `events`.
+    /// The number of `agent_reversibility` markers in `events`. A phase
+    /// patch such as `agent_reversibility_unknown` does not count.
     fn markers(events: &[WorkflowEvent]) -> usize {
+        marker_count(events, PATCH_MARKER)
+    }
+
+    /// The number of markers named `marker` in `events`.
+    fn marker_count(events: &[WorkflowEvent], marker: &str) -> usize {
         events
             .iter()
-            .filter(|event| {
-                matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if name.starts_with(PATCH_MARKER))
-            })
+            .filter(|event| matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if name == marker))
             .count()
+    }
+
+    /// The names of the reversibility markers in `events`, in order: the
+    /// mode patch, a phase patch and a value patch.
+    fn rev_markers(events: &[WorkflowEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::MarkerRecorded { name, .. } if name.starts_with(PATCH_MARKER) => {
+                    Some(name.clone())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Replay `events` strictly on a worker with a `Shadow` ceiling.
     async fn replay(
+        exec: ExecutionId,
+        workflow_id: Option<&str>,
+        events: Vec<WorkflowEvent>,
+    ) -> ReplayReport {
+        replay_on(shadow_harness(), exec, workflow_id, events).await
+    }
+
+    /// Replay `events` strictly on a worker that holds `harness`.
+    async fn replay_on(
+        harness: AgentHarness,
         exec: ExecutionId,
         workflow_id: Option<&str>,
         events: Vec<WorkflowEvent>,
@@ -1346,7 +1379,7 @@ mod mode_read {
             },
         );
         replayer
-            .with_state(shadow_harness())
+            .with_state(harness)
             .with_execution_id(exec)
             .replay_from_events(events)
             .await
@@ -1466,6 +1499,257 @@ mod mode_read {
         assert!(text.contains("does not know"), "{text}");
     }
 
+    /// The marker of the phase 2 patch (hub section 2.2).
+    const UNKNOWN_MARKER: &str = "patch:agent_reversibility_unknown";
+
+    /// A history that this branch recorded at `512e329`, before the phase 2
+    /// patch. It holds four runs of the script of this module on a worker
+    /// with a `Shadow` ceiling. The two opted-in runs read `Shadow` and
+    /// record the phase 1 marker only. No tool call carries an approval.
+    const PRE_UNKNOWN_HISTORY: &str = include_str!("fixtures/pre_3021_history.json");
+
+    /// The harness with an `Enforce` ceiling, which the builder allows from
+    /// issue #3031 on.
+    fn enforce_harness() -> AgentHarness {
+        harness()
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
+    }
+
+    /// The child runs that `events` start.
+    fn child_ids(events: &[WorkflowEvent]) -> Vec<ExecutionId> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ChildWorkflowStarted { child_id, .. } => Some(*child_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The input of each tool-call activity in `events`.
+    fn tool_requests(events: &[WorkflowEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. }
+                    if name == "agent_tool_call" =>
+                {
+                    Some(input.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Phase 2 record section 9, first row (issue #3021). An opted-in run
+    /// under a ceiling of `Off` records the `agent_reversibility` marker and
+    /// no phase 2 or phase 3 marker. Its mode is `Off`, so it asks no later
+    /// patch (hub section 2.1, step 5).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_run_under_an_off_ceiling_records_only_the_mode_marker() {
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, harness());
+
+        let (exec, events) = run_loop(&mut rt, &root_task(Some(RevMode::Shadow))).await;
+        assert_eq!(rev_markers(&events), [PATCH_MARKER]);
+        assert_eq!(recorded_modes(&events), [json!("off")]);
+        for child in child_ids(&events) {
+            let child = rt.load_history(child).unwrap();
+            assert_eq!(rev_markers(&child), Vec::<String>::new());
+        }
+        assert_replayed(&replay(exec, None, events).await);
+
+        let id = agent(OPTED_KIND);
+        let (exec, events) = run_agent(&mut rt, &id).await;
+        assert_eq!(rev_markers(&events), [PATCH_MARKER]);
+        assert_eq!(recorded_modes(&events), [json!("off")]);
+        assert_replayed(&replay(exec, Some(id.as_str()), events).await);
+    }
+
+    /// An opted-in run whose mode is not `Off` asks the phase 2 patch right
+    /// after the mode (hub section 2.1, step 5). A durable agent asks it at
+    /// each op start. A fan-out child reads the mode of its parent, so it
+    /// asks the patch too. Each history replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_run_that_is_on_records_the_unknown_patch() {
+        let cases = [
+            (shadow_harness(), RevMode::Shadow, "shadow"),
+            (enforce_harness(), RevMode::Enforce, "enforce"),
+        ];
+        for (harness, opt_in, mode) in cases {
+            let (_dir, db) = fresh_db();
+            let mut rt = runtime(&db, harness);
+
+            let (exec, events) = run_loop(&mut rt, &root_task(Some(opt_in))).await;
+            assert_eq!(
+                rev_markers(&events),
+                [PATCH_MARKER, UNKNOWN_MARKER],
+                "{mode}"
+            );
+            assert_eq!(recorded_modes(&events), [json!(mode)]);
+            // `Enforce` bounds the fan-out to 1, so its delegations run
+            // inline on the tree of the root and start no child run.
+            let children = child_ids(&events);
+            let fan_out = if opt_in == RevMode::Shadow { 2 } else { 0 };
+            assert_eq!(children.len(), fan_out, "{mode}");
+            for child in children {
+                let child = rt.load_history(child).unwrap();
+                assert_eq!(
+                    rev_markers(&child),
+                    [PATCH_MARKER, UNKNOWN_MARKER],
+                    "{mode}"
+                );
+            }
+            assert_replayed(&replay(exec, None, events).await);
+
+            // The profile opts in to `Shadow`, so each op reads `Shadow`.
+            let id = agent(OPTED_KIND);
+            let (exec, events) = run_agent(&mut rt, &id).await;
+            assert_eq!(
+                rev_markers(&events),
+                [PATCH_MARKER, UNKNOWN_MARKER],
+                "{mode}"
+            );
+            assert_eq!(recorded_modes(&events), [json!("shadow")]);
+            assert_replayed(&replay(exec, Some(id.as_str()), events).await);
+        }
+    }
+
+    /// Hub section 5, criterion 1, phase 2 share (issue #3021). A history
+    /// from before the phase 2 patch replays strictly on a phase 2 worker,
+    /// whatever its ceiling. A strict replay compares each activity input,
+    /// so an opted-in run of that history still sends no approval name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_history_from_before_the_unknown_patch_replays_strictly() {
+        assert!(!PRE_UNKNOWN_HISTORY.contains(UNKNOWN_MARKER));
+        let doc: Value = serde_json::from_str(PRE_UNKNOWN_HISTORY).unwrap();
+        for name in ["loop_plain", "loop_opted", "agent_plain", "agent_opted"] {
+            let run = &doc[name];
+            let exec: ExecutionId = serde_json::from_value(run["execution_id"].clone()).unwrap();
+            let events: Vec<WorkflowEvent> = serde_json::from_value(run["events"].clone()).unwrap();
+            let opted = name.ends_with("opted");
+            assert_eq!(markers(&events), usize::from(opted), "{name}");
+            let requests = tool_requests(&events);
+            assert_eq!(requests.len(), 1, "{name}");
+            assert_eq!(requests[0].get("rev").is_some(), opted, "{name}");
+            assert!(requests[0].get("approval").is_none(), "{name}");
+            for harness in [shadow_harness(), enforce_harness()] {
+                let report =
+                    replay_on(harness, exec, run["workflow_id"].as_str(), events.clone()).await;
+                assert_replayed(&report);
+            }
+        }
+    }
+
+    /// A `write` tool that records the approval name of each run.
+    fn approval_tool(
+        seen: &Arc<Mutex<Vec<Option<String>>>>,
+    ) -> Arc<dyn autumn_harvest_agent::Tool> {
+        let seen = Arc::clone(seen);
+        autumn_harvest_agent::FnTool::with_context(
+            "write",
+            "A test tool.",
+            json!({"type": "object"}),
+            move |input: Value, ctx: autumn_harvest_agent::ToolContext| {
+                seen.lock().unwrap().push(ctx.approval);
+                async move { Ok(json!({"echo": input})) }
+            },
+        )
+        .effect(ToolEffect::Write)
+        .shared()
+    }
+
+    /// Run `task`, answer its approval with `answer` and let it end.
+    /// Returns the run, the approval name and the history.
+    async fn answered_loop(
+        rt: &mut SqliteRuntime,
+        task: &AgentTask,
+        decision: &Approval,
+    ) -> (ExecutionId, String, Vec<WorkflowEvent>) {
+        let exec = sqlite::start(rt, task).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the run waits on its approval");
+        };
+        sqlite::decide(rt, exec, &signal, decision).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        (exec, signal, rt.load_history(exec).unwrap())
+    }
+
+    /// Issue #3021. An approved call of an opted-in run whose mode is not
+    /// `Off` reads the name of its approval signal, after `Approve` and
+    /// after `Edit`. The request records the name, and the history replays
+    /// strictly. A run with no opt-in, or with the mode `Off`, keeps its
+    /// old request bytes, so its tool reads no name.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_approved_call_reads_its_approval_name() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let take =
+            |seen: &Arc<Mutex<Vec<Option<String>>>>| std::mem::take(&mut *seen.lock().unwrap());
+        let edit = Approval::Edit {
+            arguments: json!({"n": 2}),
+        };
+        let on = [
+            (
+                harness_with(approval_tool(&seen))
+                    .reversibility_ceiling(RevMode::Shadow)
+                    .unwrap(),
+                RevMode::Shadow,
+            ),
+            (
+                harness_with(approval_tool(&seen))
+                    .reversibility_ceiling(RevMode::Enforce)
+                    .expect("phase 2 allows an Enforce ceiling"),
+                RevMode::Enforce,
+            ),
+        ];
+        for (harness, opt_in) in on {
+            let (_dir, db) = fresh_db();
+            let mut rt = runtime(&db, harness);
+            for decision in [&Approval::Approve, &edit] {
+                let task = root_task(Some(opt_in));
+                let (exec, signal, events) = answered_loop(&mut rt, &task, decision).await;
+                assert!(signal.starts_with("tool_approval:"), "{signal}");
+                assert_eq!(
+                    take(&seen),
+                    [Some(signal.clone())],
+                    "{opt_in:?} {decision:?}"
+                );
+                let requests = tool_requests(&events);
+                assert_eq!(requests[0]["approval"], json!(signal));
+                assert_replayed(&replay(exec, None, events).await);
+            }
+        }
+
+        // The durable agent passes the name from its op too.
+        let (_dir, db) = fresh_db();
+        let shadow = harness_with(approval_tool(&seen))
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap();
+        let mut rt = runtime(&db, shadow);
+        run_op(&mut rt, &agent(OPTED_KIND)).await;
+        let names = take(&seen);
+        assert_eq!(names.len(), 1);
+        assert!(
+            names[0]
+                .as_deref()
+                .is_some_and(|name| name.starts_with("tool_approval:"))
+        );
+
+        // No opt-in, and an opt-in under an `Off` ceiling, send no name.
+        run_op(&mut rt, &agent(PLAIN_KIND)).await;
+        assert_eq!(take(&seen), [None]);
+        let off = harness_with(approval_tool(&seen));
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, off);
+        for task in [root_task(None), root_task(Some(RevMode::Shadow))] {
+            let (_, _, events) = answered_loop(&mut rt, &task, &Approval::Approve).await;
+            assert_eq!(take(&seen), [None]);
+            assert!(tool_requests(&events)[0].get("approval").is_none());
+        }
+    }
+
     /// The report that ends the run of `events`.
     fn final_report(events: &[WorkflowEvent]) -> Value {
         events
@@ -1548,11 +1832,11 @@ mod mode_read {
     }
 
     /// The key of one emitted series: the metric, then its labels in order.
-    type Series = (&'static str, Vec<(&'static str, String)>);
+    pub type Series = (&'static str, Vec<(&'static str, String)>);
 
     /// A recorder that sums each reversibility series that it gets.
     #[derive(Default)]
-    struct Emitted(Mutex<BTreeMap<Series, u64>>);
+    pub struct Emitted(Mutex<BTreeMap<Series, u64>>);
 
     impl Emitted {
         fn add(&self, metric: &'static str, labels: Vec<(&'static str, String)>, count: u64) {
@@ -1561,7 +1845,7 @@ mod mode_read {
             *sums.entry((metric, labels)).or_default() += count;
         }
 
-        fn take(&self) -> BTreeMap<Series, u64> {
+        pub fn take(&self) -> BTreeMap<Series, u64> {
             std::mem::take(&mut *self.0.lock().unwrap())
         }
     }
@@ -1618,10 +1902,20 @@ mod mode_read {
             let labels = vec![("mode", mode.to_owned()), ("kind", kind.to_owned())];
             self.add("events", labels, count);
         }
+
+        fn record_agent_reversibility_unknown_outcomes(
+            &self,
+            mode: &str,
+            reason: &str,
+            count: u64,
+        ) {
+            let labels = vec![("mode", mode.to_owned()), ("reason", reason.to_owned())];
+            self.add("unknown_outcomes", labels, count);
+        }
     }
 
     /// The events `kind` of each count field (hub section 1.3).
-    const KINDS: [(&str, &str); 10] = [
+    const KINDS: [(&str, &str); 11] = [
         ("shadow_starts", "start"),
         ("units", "unit_opened"),
         ("pivot_asks", "pivot_ask"),
@@ -1632,6 +1926,7 @@ mod mode_read {
         ("opaque_steps", "opaque_step"),
         ("receiver_refusals", "receiver_refusal"),
         ("demotions_cleared", "demotion_cleared"),
+        ("pending_gates", "pending_gate"),
     ];
 
     /// Split a cell key such as `read_only_clean` into its scope and class.
@@ -1643,7 +1938,7 @@ mod mode_read {
     /// The `Shadow` series that the counters of a run tree sum to. A test
     /// copy of the projection, so the two can disagree. `attended_calls`
     /// stays in the reports only.
-    fn series(counters: &Value) -> BTreeMap<Series, u64> {
+    pub fn series(counters: &Value) -> BTreeMap<Series, u64> {
         let mut sums = BTreeMap::new();
         let mode = || ("mode", "shadow".to_owned());
         for (basis, cells) in counters["calls"].as_object().into_iter().flatten() {
@@ -1670,6 +1965,10 @@ mod mode_read {
                 let labels = vec![mode(), ("kind", kind.to_owned())];
                 sums.insert(("events", labels), count);
             }
+        }
+        for (reason, count) in counters["unknown"].as_object().into_iter().flatten() {
+            let labels = vec![mode(), ("reason", reason.clone())];
+            sums.insert(("unknown_outcomes", labels), count.as_u64().unwrap());
         }
         sums
     }
@@ -1885,8 +2184,13 @@ mod table_layer {
             assert_eq!(class.declared, Some(Reversibility::Clean), "{name}");
             assert_eq!(class.basis, Basis::Declared, "{name}");
         }
-        // A request mode that this binary does not know acts as `Shadow`.
-        assert_eq!(turn_decisions(Some("future_mode")).await, app_decisions());
+        // A request mode that this binary does not know acts as `Enforce`,
+        // the strictest mode that it implements (issue #3031).
+        assert_eq!(
+            turn_decisions(Some("future_mode")).await,
+            turn_decisions(Some("enforce")).await
+        );
+        assert_ne!(turn_decisions(Some("future_mode")).await, app_decisions());
     }
 
     async fn turn_decisions(mode: Option<&str>) -> Vec<ToolDecision> {
@@ -2115,6 +2419,185 @@ mod table_layer {
             assert!(text.contains("does not know"), "{text}");
         }
     }
+
+    /// Record row 1, `Enforce` half (issue #3030). The turn of
+    /// [`shadow_run`] parks each call that `Shadow` counted as a would-be
+    /// Ask.
+    mod enforce_run {
+        use std::sync::Arc;
+
+        use autumn_harvest::event::WorkflowEvent;
+        use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+        use autumn_harvest_agent::reversibility::Reversibility;
+        use autumn_harvest_agent::{
+            AgentHarness, AgentTask, Approval, ContentPart, RevMode, Rule, ToolRules,
+            agent_loop_info, agent_tool_call_info, sqlite,
+        };
+        use autumn_harvest_sqlite::RunState;
+        use serde_json::{Value, json};
+
+        use super::{TOOLS, app_tool, every_call};
+        use crate::common::{TryFnModel, answer, runtime};
+        use crate::pending_gate::{Wait, drive};
+
+        /// The model: the calls of the turn, then an answer.
+        fn model() -> std::sync::Arc<TryFnModel> {
+            TryFnModel::new(|request| {
+                let answered = request
+                    .messages
+                    .iter()
+                    .flat_map(|message| message.content.iter())
+                    .any(|part| matches!(part, ContentPart::ToolResult { .. }));
+                if answered {
+                    answer("done", 1)
+                } else {
+                    every_call()
+                }
+            })
+        }
+
+        /// The rules of [`super::harness`]: ask before acting, and allow
+        /// `email` by name.
+        fn rules() -> ToolRules {
+            ToolRules::ask_before_acting().tool("email", Rule::Allow)
+        }
+
+        /// The tools of the turn under `rules`, with an `Enforce` ceiling.
+        fn enforce_harness(rules: ToolRules) -> AgentHarness {
+            TOOLS
+                .into_iter()
+                .fold(
+                    AgentHarness::new(model()).policy(Arc::new(rules)),
+                    |harness, (name, scope)| {
+                        harness.tool(app_tool(name, scope, Reversibility::Clean))
+                    },
+                )
+                .reversibility_ceiling(RevMode::Enforce)
+                .expect("phase 2 allows an Enforce ceiling")
+        }
+
+        /// The parked calls of a run whose policy is `rules`, after the
+        /// approval of each, with the report and a strict replay.
+        async fn run(rules: ToolRules) -> (Vec<Wait>, Value, usize) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rt = runtime(&dir.path().join("agent.db"), enforce_harness(rules.clone()));
+            let mut task = AgentTask::new("go");
+            task.reversibility = Some(RevMode::Enforce);
+            let exec = sqlite::start(&mut rt, &task).unwrap();
+            let (end, waits) = drive(&mut rt, exec, |_, _, _| Approval::Approve).await;
+            let RunState::Completed(output) = end else {
+                panic!("the run completes: {end:?}");
+            };
+            let events = rt.load_history(exec).unwrap();
+            let ran = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        WorkflowEvent::ActivityScheduled { name, .. }
+                            if *name == agent_tool_call_info().name
+                    )
+                })
+                .count();
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_loop_info()])
+                .with_state(enforce_harness(rules))
+                .with_execution_id(exec)
+                .replay_from_events(events)
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+            (waits, output, ran)
+        }
+
+        /// The table asks before the gated cell of an app call.
+        fn table(cell: &str) -> String {
+            format!("the reversibility table asks before {cell}")
+        }
+
+        /// The boundary text of the pivot rule when an approval ends `unit`
+        /// after one step.
+        fn boundary(unit: u32) -> String {
+            format!(
+                "point of no return: approving ends unit {unit}, and its 1 earlier step can no longer be undone; "
+            )
+        }
+
+        /// The table is its own `Strictest` layer under `Enforce`. Each
+        /// call of the turn asks, so each parks with a notice:
+        ///
+        /// - the table asks for `lookup`, `note` and `email`. An app read is
+        ///   no trusted source, so `lookup` gates as an `Internal` call;
+        /// - the app Ask of `save` keeps its reason, as a tie keeps the app
+        ///   decision;
+        /// - the app `by_name` Allow of `email` does not lower the table Ask.
+        ///
+        /// Each app call is P. So the first approved call commits unit 1,
+        /// and each later approval also ends its unit. Each call runs once,
+        /// the report counts what `Shadow` counts, and the run replays
+        /// strictly.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn each_reachable_cell_parks_under_enforce() {
+            let (waits, output, ran) = run(rules()).await;
+            let internal = table("an internal call of class irreversible");
+            let expected = [
+                ("c0", internal.clone()),
+                ("c1", format!("{}{internal}", boundary(1))),
+                (
+                    "c2",
+                    format!("{}save needs approval before it runs", boundary(2)),
+                ),
+                (
+                    "c3",
+                    format!(
+                        "{}{}",
+                        boundary(3),
+                        table("an external call of class irreversible")
+                    ),
+                ),
+            ];
+            let expected: Vec<Wait> = expected
+                .into_iter()
+                .map(|(id, reason)| (id.to_owned(), reason))
+                .collect();
+            assert_eq!(waits, expected);
+            assert_eq!(ran, 4, "each approved call runs once");
+            assert_eq!(
+                output["reversibility"],
+                json!({
+                    "calls": {"declared": {
+                        "read_only_clean": 1,
+                        "internal_clean": 1,
+                        "write_clean": 1,
+                        "external_clean": 1,
+                    }},
+                    "would_ask": {
+                        "internal_irreversible": 2,
+                        "external_irreversible": 1,
+                    },
+                    "enforce_starts": 1,
+                    "units": 4,
+                }),
+                "{output}"
+            );
+        }
+
+        /// An app Deny is the strictest layer. The table Ask of the same
+        /// call does not lower it, so the call neither parks nor runs.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_app_deny_stays_a_deny_under_enforce() {
+            let (waits, output, ran) =
+                run(rules().tool("note", Rule::Deny("notes are off".to_owned()))).await;
+            let ids: Vec<&str> = waits.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(ids, ["c0", "c2", "c3"], "the denied call parks nothing");
+            assert_eq!(ran, 3, "the denied call does not run");
+            let results = &output["messages"][2]["content"];
+            let note = results[1]["tool_result"]["content"].as_str().unwrap();
+            assert!(note.contains("notes are off"), "{note}");
+        }
+    }
 }
 
 /// The activity re-check of the live class of a call (issue #3000).
@@ -2128,7 +2611,7 @@ mod tool_call_recheck {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use autumn_harvest_agent::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
-    use autumn_harvest_agent::reversibility::{Basis, CallClass, Reversibility};
+    use autumn_harvest_agent::reversibility::{Basis, CallClass, OutcomeKind, Reversibility};
     use autumn_harvest_agent::{
         AgentError, AgentHarness, ErrorKind, FnTool, ToolCallRequest, ToolEffect, ToolOutcome,
     };
@@ -2226,16 +2709,23 @@ mod tool_call_recheck {
         assert_eq!(outcome.class, Some(live_class()));
         assert_eq!(outcome.residue, []);
         assert_eq!(outcome.irreversible, []);
-        assert_eq!(outcome.kind, None, "phase 1 sets no kind");
+        // Phase 2 sets the kind of an opted-in call (issue #3017).
+        assert_eq!(outcome.kind, Some(OutcomeKind::Effect));
+        assert_eq!(outcome.unknown, None);
     }
 
-    /// A request mode that this binary does not know acts as `Shadow`.
+    /// A request mode that this binary does not know acts as `Enforce`,
+    /// the strictest mode that it implements (issue #3031). So a live
+    /// class above the bound is refused before it runs.
     #[tokio::test]
-    async fn an_unknown_request_mode_acts_as_shadow() {
+    async fn an_unknown_request_mode_acts_as_enforce() {
         let (outcome, runs) = call(Some(rev("future_mode", "read_only", "clean"))).await;
-        assert_eq!(runs, 1);
-        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(runs, 0, "the tool never runs");
+        assert!(outcome.is_error, "{outcome:?}");
         assert_eq!(outcome.class, Some(live_class()));
+        let (outcome, runs) = call(Some(rev("future_mode", "external", "irreversible"))).await;
+        assert_eq!(runs, 1, "a call at its bound runs");
+        assert!(!outcome.is_error, "{outcome:?}");
     }
 
     /// Under `Enforce` the activity refuses a live class above the bound
@@ -2300,6 +2790,47 @@ mod tool_call_recheck {
         assert_eq!(runs.load(Ordering::SeqCst), 0);
     }
 
+    /// The activity half of the record row on refusals (issue #3017).
+    /// `ErrorKind::Refused` from a compiled-in `Write` tool gives `NoEffect`.
+    /// `ErrorKind::Tool` gives `Unknown` with the cause `tool_error`.
+    #[tokio::test]
+    async fn a_compiled_in_refusal_has_no_effect_and_a_tool_error_is_unknown() {
+        for (error, kind) in [
+            (AgentError::refused("no such inbox"), OutcomeKind::NoEffect),
+            (
+                AgentError::new(ErrorKind::Tool, "the relay hung up"),
+                OutcomeKind::Unknown,
+            ),
+        ] {
+            let tool = FnTool::new(EMAIL, "Send an email.", json!({"type": "object"}), {
+                let error = error.clone();
+                move |_| {
+                    let error = error.clone();
+                    async move { Err::<Value, _>(error) }
+                }
+            })
+            .effect(ToolEffect::Write)
+            .shared();
+            let harness = AgentHarness::new(Arc::new(NoModel)).tool(tool);
+            let rev = rev("shadow", "external", "irreversible");
+            let outcome = harness.tool_call(request(EMAIL, Some(rev))).await.unwrap();
+            assert!(outcome.is_error, "{outcome:?}");
+            assert_eq!(outcome.kind, Some(kind), "{error}");
+            let unknown = serde_json::to_value(outcome.unknown).unwrap();
+            if kind == OutcomeKind::Unknown {
+                assert_eq!(
+                    unknown,
+                    json!({"cause": "tool_error", "reconcilable": false, "attempt": 1})
+                );
+            } else {
+                assert_eq!(unknown, Value::Null);
+            }
+            // A request with no `rev` records no kind.
+            let bare = harness.tool_call(request(EMAIL, None)).await.unwrap();
+            assert_eq!((bare.kind, bare.unknown), (None, None));
+        }
+    }
+
     /// A request with no `rev` records the same bytes: the request and the
     /// outcome hold no reversibility key.
     #[tokio::test]
@@ -2312,6 +2843,389 @@ mod tool_call_recheck {
         assert_eq!(
             serde_json::to_value(&outcome).unwrap(),
             json!({"content": "\"sent\"", "is_error": false})
+        );
+    }
+}
+
+/// The in-activity timeout of a tool call: P1 of the phase 2 record (issue
+/// #3018).
+///
+/// A timed-out call ends as an outcome, not as an activity error, so the
+/// workflow never runs it again. The fault path sets the kind in every
+/// mode. A `Write` tool that is not confined is `Unknown{Timeout}`, and the
+/// model reads `outcome_unknown`. A confined sandbox is `NoEffect`, and its
+/// head does not move.
+mod tool_timeout {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use autumn_harvest_agent::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
+    use autumn_harvest_agent::reversibility::{OUTCOME_UNKNOWN, OutcomeKind};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, ErrorKind, Tool, ToolCallRequest, ToolContext, ToolEffect,
+        ToolOutcome,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    /// A model that a tool-call activity never calls.
+    #[derive(Debug)]
+    pub struct NoModel;
+
+    impl AgentModel for NoModel {
+        fn chat<'a>(
+            &'a self,
+            _request: &'a ChatRequest,
+        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+            let err = AgentError::new(ErrorKind::Config, "a tool call asks no model");
+            Box::pin(std::future::ready(Err(err)))
+        }
+    }
+
+    /// The name of the sleeping tool.
+    pub const SEND: &str = "send_x";
+
+    /// An app `Write` tool that is not idempotent and sleeps for a minute.
+    /// It keeps a clone of its cancellation, and stops when it fires.
+    #[derive(Debug, Default)]
+    pub struct Sleeper {
+        pub runs: AtomicUsize,
+        pub token: Mutex<Option<CancellationToken>>,
+        /// The time that each call had left, from its deadline.
+        pub left: Mutex<Vec<Option<Duration>>>,
+        /// The tool saw its cancellation before the harness dropped it.
+        pub stopped: AtomicBool,
+    }
+
+    impl Tool for Sleeper {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(async move {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                *self.token.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(ctx.cancel.clone());
+                self.left
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(ctx.time_left());
+                tokio::select! {
+                    () = ctx.cancel.cancelled() => {
+                        self.stopped.store(true, Ordering::SeqCst);
+                        Err(AgentError::new(ErrorKind::Tool, "the send stopped"))
+                    }
+                    () = tokio::time::sleep(Duration::from_mins(1)) => Ok(json!("sent")),
+                }
+            })
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+    }
+
+    /// A tool-call request for `name`, opted in under `Shadow` when `rev`
+    /// holds.
+    pub fn request(name: &str, rev: bool) -> ToolCallRequest {
+        let mut value = json!({
+            "run_id": "run-1",
+            "step": 0,
+            "call": {"id": "c1", "name": name, "arguments": {"runtime": "sh", "code": "sleep 600"}},
+        });
+        if rev {
+            value["rev"] = json!({
+                "bound": "irreversible",
+                "scope": "external",
+                "retriable": false,
+                "speculative": false,
+                "mode": "shadow",
+                "vocab": 1,
+            });
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// The content of `outcome` as JSON.
+    pub fn content(outcome: &ToolOutcome) -> Value {
+        serde_json::from_str(&outcome.content).unwrap()
+    }
+
+    /// The failing test of the ticket, first half. A sleeping `Write` tool
+    /// gives `Unknown{Timeout}` with and without an opt-in. A clone of
+    /// `ctx.cancel` fires inside the grace, so the tool stops before the
+    /// harness drops it. The tool runs once.
+    #[tokio::test]
+    async fn a_sleeping_write_tool_ends_unknown_and_its_cancel_fires() {
+        for rev in [true, false] {
+            let tool = Arc::new(Sleeper::default());
+            let harness = AgentHarness::new(Arc::new(NoModel))
+                .tool(Arc::clone(&tool) as Arc<dyn Tool>)
+                .tool_timeout(Duration::from_millis(50));
+            let outcome = harness
+                .tool_call(request(SEND, rev))
+                .await
+                .expect("a timeout is an outcome, not an activity error");
+            assert!(outcome.is_error, "{outcome:?}");
+            assert_eq!(outcome.kind, Some(OutcomeKind::Unknown), "rev {rev}");
+            assert_eq!(
+                serde_json::to_value(outcome.unknown).unwrap(),
+                json!({"cause": "timeout", "reconcilable": false, "attempt": 1}),
+                "rev {rev}"
+            );
+            let text = content(&outcome);
+            assert_eq!(text["error"], OUTCOME_UNKNOWN, "{outcome:?}");
+            assert_eq!(
+                text["detail"],
+                "send_x may have taken effect. Do not call it again for this."
+            );
+            let token = tool.token.lock().unwrap().clone().expect("the tool ran");
+            assert!(token.is_cancelled(), "rev {rev}: the cancel fires");
+            assert!(
+                tool.stopped.load(Ordering::SeqCst),
+                "rev {rev}: the cancel fires inside the grace"
+            );
+            assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "rev {rev}");
+            assert_eq!(
+                outcome.class.is_some(),
+                rev,
+                "only an opt-in records a class"
+            );
+        }
+    }
+
+    /// The failing test of the ticket, second half. A confined sandbox that
+    /// times out gives `NoEffect` with and without an opt-in, and its head
+    /// does not move.
+    #[cfg(feature = "sandbox")]
+    #[tokio::test]
+    async fn a_confined_sandbox_timeout_has_no_effect_and_keeps_the_head() {
+        use autumn_harvest::sandbox::runtime::BoxFuture as SandboxFuture;
+        use autumn_harvest::sandbox::{
+            IsolationLevel, NetworkPolicy, SandboxBackend, SandboxError, SandboxJob,
+            SandboxOutcome, SandboxPolicy, SandboxRuntime,
+        };
+        use autumn_harvest_agent::sandbox::SandboxTool;
+        use autumn_harvest_agent::{InMemoryWorkspaceBlobs, WorkspaceMount, WorkspaceStore};
+
+        /// A microVM with no network that runs until its token fires.
+        #[derive(Debug, Default)]
+        struct Waits {
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl SandboxBackend for Waits {
+            fn isolation(&self) -> IsolationLevel {
+                IsolationLevel::MicroVm
+            }
+
+            fn supports_network(&self) -> bool {
+                false
+            }
+
+            fn execute(
+                &self,
+                _job: SandboxJob,
+                cancel: CancellationToken,
+            ) -> SandboxFuture<'_, Result<SandboxOutcome, SandboxError>> {
+                let cancelled = Arc::clone(&self.cancelled);
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    cancelled.store(true, Ordering::SeqCst);
+                    Err(SandboxError::Cancelled)
+                })
+            }
+        }
+
+        for rev in [true, false] {
+            let backend = Arc::new(Waits::default());
+            let cancelled = Arc::clone(&backend.cancelled);
+            let policy = SandboxPolicy {
+                network: NetworkPolicy::Deny,
+                ..SandboxPolicy::default()
+            };
+            let runtime = SandboxRuntime::new(backend, policy).unwrap();
+            let tool = SandboxTool::new(Arc::new(runtime));
+            let store = WorkspaceStore::new(
+                Arc::new(InMemoryWorkspaceBlobs::default()),
+                autumn_harvest::payload_codec::PayloadCodecs::default(),
+            );
+            let harness = AgentHarness::new(Arc::new(NoModel))
+                .tool(Arc::new(tool))
+                .tool_timeout(Duration::from_millis(50))
+                .workspace(store);
+            let mut call = request("run_code", rev);
+            call.workspace = Some(WorkspaceMount {
+                scope: WorkspaceMount::agent_scope("p1"),
+                head: None,
+                generation: 1,
+            });
+            let outcome = harness.tool_call(call).await.unwrap();
+            assert!(outcome.is_error, "{outcome:?}");
+            assert_eq!(outcome.kind, Some(OutcomeKind::NoEffect), "rev {rev}");
+            assert_eq!(outcome.unknown, None, "rev {rev}");
+            assert_eq!(outcome.workspace, None, "rev {rev}: the head does not move");
+            assert_ne!(content(&outcome)["error"], OUTCOME_UNKNOWN, "{outcome:?}");
+            assert!(
+                cancelled.load(Ordering::SeqCst),
+                "rev {rev}: the cancel fires"
+            );
+        }
+    }
+}
+
+/// P1 end to end on the SQLite backend (issue #3018). A timed-out `Write`
+/// tool runs once. The run goes on, and the model reads `outcome_unknown`.
+/// The history replays strictly.
+#[cfg(feature = "sqlite")]
+mod tool_timeout_run {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::harness::SAVE_RESERVE;
+    use autumn_harvest_agent::model::{BoxFuture, ChatRequest};
+    use autumn_harvest_agent::reversibility::OUTCOME_UNKNOWN;
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, ContentPart, Rule, Tool, ToolContext, ToolEffect,
+        ToolRules, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use super::tool_timeout::{SEND, Sleeper};
+    use crate::common::{TryFnModel, answer, calls, report, runtime, tool_results};
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A harness whose model calls `tool` once, then answers.
+    fn harness_with(tool: Arc<dyn Tool>) -> AgentHarness {
+        let model = TryFnModel::new(|request| match results(request) {
+            0 => calls(&[("c1", SEND, json!({}))], 1),
+            _ => answer("the send is in doubt", 1),
+        });
+        AgentHarness::new(model).tool(tool).policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+        ))
+    }
+
+    fn harness(tool: Arc<Sleeper>) -> AgentHarness {
+        harness_with(tool).tool_timeout(Duration::from_millis(50))
+    }
+
+    /// A tool that records the time its call has left, and returns at once.
+    #[derive(Debug, Default)]
+    struct Probe {
+        left: std::sync::Mutex<Vec<Option<Duration>>>,
+    }
+
+    impl Tool for Probe {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            self.left.lock().unwrap().push(ctx.time_left());
+            Box::pin(std::future::ready(Ok(json!("sent"))))
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+    }
+
+    /// On SQLite the call takes `start_to_close` as its deadline, so the
+    /// tool sees the 10-minute bound less the save reserve, below its own
+    /// 20-minute budget.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sqlite_call_ends_before_the_save_reserve_of_start_to_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent.db");
+        let tool = Arc::new(Probe::default());
+        let harness =
+            harness_with(Arc::clone(&tool) as Arc<dyn Tool>).tool_timeout(Duration::from_mins(20));
+        let mut rt = runtime(&db, harness);
+        let exec = sqlite::start(&mut rt, &AgentTask::new("send it")).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let left = tool.left.lock().unwrap().clone();
+        assert_eq!(left.len(), 1, "the tool ran once");
+        let left = left[0].expect("a deadline on SQLite");
+        let cut = Duration::from_mins(10).saturating_sub(SAVE_RESERVE);
+        assert!(left <= cut, "{left:?}");
+        assert!(
+            left > cut.saturating_sub(Duration::from_secs(30)),
+            "{left:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timed_out_write_runs_once_and_the_model_reads_outcome_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent.db");
+        let tool = Arc::new(Sleeper::default());
+        let mut rt = runtime(&db, harness(Arc::clone(&tool)));
+        let exec = sqlite::start(&mut rt, &AgentTask::new("send it")).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let report = report(state);
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "the tool runs once");
+        let results = tool_results(&report);
+        assert_eq!(results.len(), 1, "{results:?}");
+        let content: Value = serde_json::from_str(&results[0]).unwrap();
+        assert_eq!(content["error"], OUTCOME_UNKNOWN, "{content}");
+        // SQLite hands the call a deadline: `start_to_close` less the save
+        // reserve, no later than the tool budget.
+        let left = tool.left.lock().unwrap().clone();
+        assert_eq!(left.len(), 1, "the tool ran once");
+        let left = left[0].expect("a deadline on SQLite");
+        assert!(left <= Duration::from_millis(50), "{left:?}");
+
+        let events = rt.load_history(exec).unwrap();
+        let replayed = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(Arc::new(Sleeper::default())))
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(replayed.status, ReplayStatus::ReplaySucceeded),
+            "{replayed}"
         );
     }
 }
@@ -2714,13 +3628,14 @@ mod units {
     use autumn_harvest_agent::mesh::DELEGATE_TOOL;
     use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
     use autumn_harvest_agent::{
-        AgentHarness, AgentTask, ChatRequest, ChatRole, ContentPart, FnTool, Mandate, Peer,
-        RevMode, Tool, ToolEffect, agent_loop_info, sqlite,
+        AgentHarness, AgentTask, Approval, ChatRequest, ChatRole, ContentPart, FnTool, Mandate,
+        Peer, RevMode, Tool, ToolEffect, agent_loop_info, sqlite,
     };
     use autumn_harvest_sqlite::RunState;
     use serde_json::{Value, json};
 
     use crate::common::{Reply, TryFnModel, answer, calls, runtime};
+    use crate::pending_gate::{Wait, drive};
 
     /// The input of the child of the delegation.
     const CHILD_INPUT: &str = "write it";
@@ -2804,7 +3719,12 @@ mod units {
     /// A `Shadow` harness with each app tool, the inline peer `helper` and
     /// a waiver of each tool cell.
     fn harness(script: &'static [(&'static str, &'static str)]) -> AgentHarness {
-        TOOLS
+        harness_at(script, RevMode::Shadow)
+    }
+
+    /// The harness of [`harness`] with a ceiling of `mode`.
+    fn harness_at(script: &'static [(&'static str, &'static str)], mode: RevMode) -> AgentHarness {
+        let harness = TOOLS
             .into_iter()
             .fold(
                 AgentHarness::new(model(script)),
@@ -2815,21 +3735,63 @@ mod units {
                         .unwrap()
                 },
             )
-            .peer(Peer::new("helper", "Writes."))
-            .reversibility_ceiling(RevMode::Shadow)
-            .unwrap()
+            .peer(Peer::new("helper", "Writes."));
+        harness.reversibility_ceiling(mode).unwrap()
     }
 
     /// The `Shadow` task of a run with the inline peer `helper` and a
     /// waiver of each tool cell.
     fn task(attended: bool) -> AgentTask {
+        task_at(attended, RevMode::Shadow)
+    }
+
+    /// The task of [`task`] with the opt-in `mode`.
+    fn task_at(attended: bool, mode: RevMode) -> AgentTask {
         let mut task = AgentTask::new("go").mandate(Mandate::new("root").peers(["helper"]));
         if attended {
             task = task.attended();
         }
-        task.reversibility = Some(RevMode::Shadow);
+        task.reversibility = Some(mode);
         task.waivers = TOOLS.iter().map(|(name, _)| waiver(name)).collect();
         task
+    }
+
+    /// Run `script` under `Enforce` to its end, and approve each parked
+    /// call. Returns each wait and the counters of the report, after a
+    /// strict replay of the history.
+    async fn enforced(
+        script: &'static [(&'static str, &'static str)],
+        attended: bool,
+    ) -> (Vec<Wait>, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness_at(script, RevMode::Enforce),
+        );
+        let exec = sqlite::start(&mut rt, &task_at(attended, RevMode::Enforce)).unwrap();
+        let (end, waits) = drive(&mut rt, exec, |_, _, _| Approval::Approve).await;
+        let RunState::Completed(output) = end else {
+            panic!("the run completes: {end:?}");
+        };
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness_at(script, RevMode::Enforce))
+            .with_execution_id(exec)
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+        (waits, output["reversibility"].clone())
+    }
+
+    /// The boundary text of an approval that ends `unit` after `steps`
+    /// shared steps.
+    fn boundary(unit: u32, steps: &str) -> String {
+        format!(
+            "point of no return: approving ends unit {unit}, and its {steps} can no longer be undone"
+        )
     }
 
     /// Run `script` under `Shadow` to its end. Returns the counters of the
@@ -2909,6 +3871,56 @@ mod units {
         );
     }
 
+    /// Record row 3 and phase 1 criterion 8.1, `Enforce` half (issue
+    /// #3030). An attended run sends an email, posts, then sends an email.
+    /// Each cell is waived, so the table allows each call:
+    ///
+    /// - the first email runs at once and commits unit 1;
+    /// - the post is a second pivot of unit 1, so it parks with the
+    ///   boundary text. Its approval starts unit 2, where the post is the
+    ///   first step;
+    /// - the second email is a second pivot of unit 2, so it parks with the
+    ///   boundary text of unit 2. Its approval starts unit 3.
+    ///
+    /// The `Shadow` analog counts the same two asks and three units.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn email_post_email_parks_at_each_second_pivot_under_enforce() {
+        static SCRIPT: [(&str, &str); 3] = [("e1", "email"), ("p1", "post"), ("e2", "email")];
+        let (waits, counted) = enforced(&SCRIPT, true).await;
+        let expected: Vec<Wait> = vec![
+            ("p1".to_owned(), boundary(1, "1 earlier step")),
+            ("e2".to_owned(), boundary(2, "1 earlier step")),
+        ];
+        assert_eq!(waits, expected);
+        let calls = calls_of(3, 0);
+        assert_eq!(
+            counted,
+            json!({
+                "calls": calls,
+                "attended_calls": calls,
+                "pivot_asks": 2,
+                "enforce_starts": 1,
+                "units": 3,
+            }),
+        );
+    }
+
+    /// Record rows 4 and 6 under `Enforce`. After a pivot, an app tool
+    /// that declares `retriable()` parks, because it counts as P. A child
+    /// email after a parent pivot parks in the parent unit too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retriable_app_call_and_a_child_write_park_after_a_pivot() {
+        static RETRIABLE: [(&str, &str); 2] = [("e1", "email"), ("n1", "notify")];
+        static CHILD: [(&str, &str); 2] = [("e1", "email"), ("d1", DELEGATE_TOOL)];
+        for (script, parked) in [(&RETRIABLE, "n1"), (&CHILD, "child")] {
+            let (waits, counted) = enforced(script, false).await;
+            let expected: Vec<Wait> = vec![(parked.to_owned(), boundary(1, "1 earlier step"))];
+            assert_eq!(waits, expected);
+            assert_eq!(counted["pivot_asks"], json!(1), "{counted}");
+            assert_eq!(counted["units"], json!(2), "{counted}");
+        }
+    }
+
     /// Record row 4, `Shadow` half. An app tool declares `retriable()` on
     /// an `Irreversible` `External` call, and its cell is waived. The
     /// harness records no trusted R, so the call is P. After a pivot it
@@ -2924,6 +3936,159 @@ mod units {
     }
 }
 
+/// The workflow reads the recorded outcome kind (issue #3022).
+///
+/// A run that passed the `agent_reversibility_unknown` patch folds each
+/// call by its recorded kind. An `Unknown` outcome is P. A `NoEffect`
+/// refusal lands nothing, where phase 1 read every error as `Unknown`.
+#[cfg(feature = "sqlite")]
+mod outcome_kinds {
+    use std::sync::Arc;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::Reversibility;
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, ChatRequest, ContentPart, ErrorKind, FnTool, RevMode,
+        Tool, ToolEffect, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use crate::common::{Reply, TryFnModel, answer, calls, runtime};
+
+    /// An app tool with `uses_workspace()` that declares `Clean` at
+    /// `Write`. It fails each call with an error of `kind`.
+    fn workspace_tool(name: &str, kind: ErrorKind) -> Arc<dyn Tool> {
+        FnTool::new(
+            name,
+            "Edits files.",
+            json!({"type": "object"}),
+            move |_| async move { Err::<Value, _>(AgentError::new(kind, "the edit failed")) },
+        )
+        .effect(ToolEffect::Write)
+        .reversibility(Reversibility::Clean)
+        .uses_workspace()
+        .shared()
+    }
+
+    /// An app email tool. It declares `Irreversible` at `External`, so it
+    /// is P.
+    fn email() -> Arc<dyn Tool> {
+        FnTool::new(
+            "email",
+            "Send an email.",
+            json!({"type": "object"}),
+            |_| async { Ok(json!("sent")) },
+        )
+        .effect(ToolEffect::External)
+        .reversibility(Reversibility::Irreversible)
+        .shared()
+    }
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A model that calls `first`, then `email`, one call per turn, then
+    /// answers.
+    fn model(first: &'static str) -> Arc<TryFnModel> {
+        TryFnModel::new(move |request| -> Reply {
+            match results(request) {
+                0 => calls(&[("w1", first, json!({}))], 1),
+                1 => calls(&[("e1", "email", json!({}))], 1),
+                _ => answer("done", 1),
+            }
+        })
+    }
+
+    /// A `Shadow` harness whose `edit` tool fails with a tool error and
+    /// whose `check` tool refuses its input.
+    fn harness(first: &'static str) -> AgentHarness {
+        AgentHarness::new(model(first))
+            .tool(workspace_tool("edit", ErrorKind::Tool))
+            .tool(workspace_tool("check", ErrorKind::Refused))
+            .tool(email())
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap()
+    }
+
+    /// The recorded kind of each tool-call outcome in `events`.
+    fn kinds(events: &[WorkflowEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityCompleted { output, .. }
+                    if output.get("is_error").is_some() =>
+                {
+                    Some(output["kind"].clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Run `first`, then `email`, under `Shadow` to the end. Returns the
+    /// counters of the report and the recorded kinds, after a strict
+    /// replay of the history.
+    async fn run(first: &'static str) -> (Value, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(first));
+        let mut task = AgentTask::new("go");
+        task.reversibility = Some(RevMode::Shadow);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let RunState::Completed(output) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("a Shadow run parks no call");
+        };
+        let events: Vec<WorkflowEvent> = rt.load_history(exec).unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                WorkflowEvent::MarkerRecorded { name, .. } if name == "patch:agent_reversibility_unknown"
+            )),
+            "the run passed the phase 2 patch"
+        );
+        let recorded = kinds(&events);
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(first))
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+        (output["reversibility"].clone(), recorded)
+    }
+
+    /// Record row of issue #3022, the failing test of the ticket. An app
+    /// tool with `uses_workspace()` that declares `Clean` meets an
+    /// `Unknown` outcome. Its role is P, so it commits the unit. The email
+    /// after it then meets a pivot Ask, and the approval that `Shadow`
+    /// assumes opens unit 2.
+    ///
+    /// The same tool with a `Refused` error records `NoEffect`. It lands
+    /// nothing, so the email is the first pivot of the unit, and the run
+    /// keeps one unit. Phase 1 read that error as `Unknown`, which opened
+    /// a second unit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_outcome_of_a_clean_workspace_tool_is_p() {
+        let (counted, recorded) = run("edit").await;
+        assert_eq!(recorded, [json!("unknown"), json!("effect")]);
+        assert_eq!(counted["units"], json!(2), "{counted}");
+        let (counted, recorded) = run("check").await;
+        assert_eq!(recorded, [json!("no_effect"), json!("effect")]);
+        assert_eq!(counted["units"], json!(1), "{counted}");
+    }
+}
+
 /// The units of the ops of a durable agent (issue #3004), `Shadow` half.
 ///
 /// A message, a peer message and a tick each open a fresh unit. A steer
@@ -2934,16 +4099,21 @@ mod op_units {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::approval::approval_call_id;
     use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
     use autumn_harvest_agent::{
         AgentError, AgentHarness, AgentHeartbeat, AgentId, AgentOp, AgentProfile, AgentState,
-        Control, ErrorKind, FnTool, Followups, RevMode, Tool, ToolEffect, Urgency, sqlite,
+        Approval, Control, ErrorKind, FnTool, Followups, RevMode, Tool, ToolEffect, Urgency,
+        agent_info, sqlite,
     };
     use autumn_harvest_sqlite::{RunState, SqliteRuntime};
     use jiff::{SignedDuration, Timestamp};
     use serde_json::{Value, json};
 
     use crate::common::{Reply, ScriptedModel, answer, calls, runtime};
+    use crate::pending_gate::notice_reason;
 
     /// An app email tool. It declares `Irreversible` at `External`.
     fn email() -> Arc<dyn Tool> {
@@ -2972,13 +4142,18 @@ mod op_units {
     }
 
     /// A `Shadow` harness with the email tool, `replies` and `profile`.
-    fn harness(replies: Vec<Reply>, mut profile: AgentProfile) -> AgentHarness {
-        profile.reversibility = Some(RevMode::Shadow);
-        AgentHarness::new(ScriptedModel::new(replies))
+    fn harness(replies: Vec<Reply>, profile: AgentProfile) -> AgentHarness {
+        harness_at(replies, profile, RevMode::Shadow)
+    }
+
+    /// The harness of [`harness`], where the profile opts in to `mode` and
+    /// the ceiling is `mode`.
+    fn harness_at(replies: Vec<Reply>, mut profile: AgentProfile, mode: RevMode) -> AgentHarness {
+        profile.reversibility = Some(mode);
+        let harness = AgentHarness::new(ScriptedModel::new(replies))
             .tool(email())
-            .agent(profile)
-            .reversibility_ceiling(RevMode::Shadow)
-            .unwrap()
+            .agent(profile);
+        harness.reversibility_ceiling(mode).unwrap()
     }
 
     fn send_email(id: &str) -> Reply {
@@ -3023,6 +4198,14 @@ mod op_units {
     /// Run two heartbeat ticks that each send one email. Returns the state
     /// after the second tick.
     async fn two_ticks(waivers: Vec<Waiver>) -> AgentState {
+        two_ticks_at(waivers, RevMode::Shadow).await.0
+    }
+
+    /// Run two heartbeat ticks under `mode`, as [`two_ticks`] does. Approve
+    /// each parked call. Returns the state after the second tick and the
+    /// notice reason of each parked call, in order. Each run of the agent
+    /// then replays strictly (issue #3031).
+    async fn two_ticks_at(waivers: Vec<Waiver>, mode: RevMode) -> (AgentState, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let replies = vec![
             send_email("t1"),
@@ -3033,23 +4216,71 @@ mod op_units {
         let beat = AgentHeartbeat::every(Duration::from_secs(60)).allow_actions();
         let mut profile = AgentProfile::new("watch").heartbeat(beat);
         profile.waivers = waivers;
-        let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, profile));
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness_at(replies, profile.clone(), mode),
+        );
         let agent = AgentId::new("watch", "w-1").unwrap();
         let start = Timestamp::now();
+        let mut notices = Vec::new();
+        let mut runs = Vec::new();
         sqlite::send(&mut rt, &agent, &AgentOp::Control(Control::Resume), None).unwrap();
-        drive_at(&mut rt, &agent, start).await;
-        drive_at(&mut rt, &agent, start + SignedDuration::from_secs(90)).await;
-        drive_at(&mut rt, &agent, start + SignedDuration::from_secs(300)).await;
+        for secs in [0, 90, 300] {
+            let at = start + SignedDuration::from_secs(secs);
+            drive_approving(&mut rt, &agent, at, &mut notices, &mut runs).await;
+        }
         let state = state(&rt, &agent).await;
         assert_eq!(state.ticks, 2);
-        state
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        for exec in runs {
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_info()])
+                .with_workflow_id(agent.as_str())
+                .with_state(harness_at(Vec::new(), profile.clone(), mode))
+                .with_execution_id(exec)
+                .replay_from_events(rt.load_history(exec).unwrap())
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+        (state, notices)
+    }
+
+    /// Drive the agent at the drive clock `at`, as [`drive_at`] does, and
+    /// approve each parked call. Pushes the notice reason of each parked
+    /// call to `notices`, and each run that it drives to `runs`.
+    async fn drive_approving(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+        at: Timestamp,
+        notices: &mut Vec<String>,
+        runs: &mut Vec<ExecutionId>,
+    ) {
+        let mut exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        loop {
+            if !runs.contains(&exec) {
+                runs.push(exec);
+            }
+            match rt.run_until_blocked_as_of(exec, at).await.unwrap() {
+                RunState::ContinuedAsNew(next) => exec = next,
+                RunState::WaitingSignal(signal) if approval_call_id(&signal).is_some() => {
+                    notices.push(notice_reason(rt, exec, &signal));
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                _ => break,
+            }
+        }
     }
 
     /// The `Shadow` analog of record row 11. Each tick opens a fresh unit,
     /// so each email is the first pivot of its unit and the pivot rule
     /// never asks. With a `[heartbeat]` waiver the table allows each email.
-    /// Without it each email counts one would-be Ask of the table. #3030
-    /// owns the half where each tick parks with a notice.
+    /// Without it each email counts one would-be Ask of the table. The
+    /// `Enforce` test below holds the half where each tick parks with a
+    /// notice.
     #[tokio::test(flavor = "multi_thread")]
     async fn two_ticks_each_send_one_email_in_their_own_unit() {
         let waived = two_ticks(vec![waiver(WaiverSource::Heartbeat)]).await;
@@ -3064,6 +4295,34 @@ mod op_units {
                 "calls": two_emails(),
                 "would_ask": {"external_irreversible": 2},
                 "shadow_starts": 2,
+                "units": 2,
+            })
+        );
+    }
+
+    /// Record row 11, the parking half (issue #3030). Under `Enforce` two
+    /// heartbeat ticks each send one email in their own unit. With a
+    /// `[heartbeat]` waiver both pass, and nothing parks. Without it the
+    /// table asks, so each tick parks with a notice. Each email is the
+    /// first pivot of its unit, so no notice names a boundary.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_enforce_an_unwaived_tick_parks_with_a_notice() {
+        let (waived, notices) =
+            two_ticks_at(vec![waiver(WaiverSource::Heartbeat)], RevMode::Enforce).await;
+        assert_eq!(notices, Vec::<String>::new(), "a waived tick parks nothing");
+        assert_eq!(
+            counters(&waived),
+            json!({"calls": two_emails(), "enforce_starts": 2, "units": 2})
+        );
+        let (unwaived, notices) = two_ticks_at(Vec::new(), RevMode::Enforce).await;
+        let ask = "the reversibility table asks before an external call of class irreversible";
+        assert_eq!(notices, [ask, ask], "each tick parks once");
+        assert_eq!(
+            counters(&unwaived),
+            json!({
+                "calls": two_emails(),
+                "would_ask": {"external_irreversible": 2},
+                "enforce_starts": 2,
                 "units": 2,
             })
         );
@@ -3772,5 +5031,2154 @@ mod demotion {
                 "{report}"
             );
         }
+    }
+}
+
+/// The reconcile of an unknown outcome (issue #3023).
+///
+/// Phase 2 record section 5.5 holds the rule. Under `Enforce` and the
+/// phase 2 patch, a call whose outcome is a reconcilable `Unknown` runs
+/// `agent_tool_reconcile` inline. The model reads one merged result per
+/// call id. An activity error or a timeout leaves the call unresolved, and
+/// the run goes on (R10). Under `Shadow` no reconcile runs.
+#[cfg(feature = "sqlite")]
+mod reconcile {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::{ExecutionId, TimeoutType};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{Classified, OUTCOME_UNKNOWN};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, Approval, ChatRequest, ContentPart, ErrorKind,
+        Reconciled, RevMode, Rule, Tool, ToolContext, ToolEffect, ToolRules, agent_loop_info,
+        sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::{Value, json};
+
+    use crate::common::{TryFnModel, answer, calls, report, runtime, tool_results};
+
+    /// The name of the tool whose outcome is in doubt.
+    const SEND: &str = "send_x";
+
+    /// The name of the reconcile activity in a history.
+    const RECONCILE: &str = "agent_tool_reconcile";
+
+    /// What the reconcile of the test tool answers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Answer {
+        Landed,
+        NotLanded,
+        Unknowable,
+        /// A retryable error on each attempt.
+        Failing,
+        /// The tool does not reconcile, so no reconcile runs.
+        None,
+    }
+
+    /// An app `Write` tool that is not idempotent. Each call fails with a
+    /// tool error after it may have acted, so its outcome is `Unknown`.
+    #[derive(Debug)]
+    struct Doubtful {
+        answer: Answer,
+        runs: AtomicUsize,
+        /// The attempt that each reconcile read.
+        attempts: Mutex<Vec<u32>>,
+    }
+
+    impl Doubtful {
+        fn new(answer: Answer) -> Arc<Self> {
+            Arc::new(Self {
+                answer,
+                runs: AtomicUsize::new(0),
+                attempts: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn attempts(&self) -> Vec<u32> {
+            self.attempts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Tool for Doubtful {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let err = AgentError::new(ErrorKind::Tool, "the connection reset");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn reconciles(&self) -> bool {
+            self.answer != Answer::None
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _input: Value,
+            capture: Option<&'a Classified>,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+            assert!(capture.is_none(), "phase 2 passes no capture");
+            self.attempts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(ctx.attempt);
+            let result = match self.answer {
+                Answer::Landed => Ok(Reconciled::landed(json!("sent as #7"))),
+                Answer::NotLanded => Ok(Reconciled::not_landed()),
+                Answer::Unknowable => Ok(Reconciled::unknowable("no lookup by key")),
+                Answer::Failing | Answer::None => Err(AgentError::new(
+                    ErrorKind::Unavailable,
+                    "the lookup is down",
+                )),
+            };
+            Box::pin(std::future::ready(result))
+        }
+    }
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A harness whose model calls `tool` once, then answers, under the
+    /// ceiling `mode`.
+    fn harness(tool: &Arc<Doubtful>, mode: RevMode) -> AgentHarness {
+        let model = TryFnModel::new(|request| match results(request) {
+            0 => calls(&[("c1", SEND, json!({"to": "ops"}))], 1),
+            _ => answer("the send is in doubt", 1),
+        });
+        let harness = AgentHarness::new(model)
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ));
+        harness.reversibility_ceiling(mode).unwrap()
+    }
+
+    /// Drive `exec` to its end with a clock that moves a minute per
+    /// pass, so each retry backoff and the `schedule_to_close` of a
+    /// reconcile end. Each approval that the run asks for is given.
+    async fn drive(rt: &mut SqliteRuntime, exec: ExecutionId) -> RunState {
+        let mut at = Timestamp::now();
+        for _ in 0..64 {
+            match rt.run_until_blocked_as_of(exec, at).await.unwrap() {
+                RunState::WaitingSignal(signal) => {
+                    assert!(signal.starts_with("tool_approval:"), "{signal}");
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                RunState::InProgress | RunState::WaitingTimer => {
+                    at += SignedDuration::from_mins(1);
+                }
+                done => return done,
+            }
+        }
+        panic!("the run did not end");
+    }
+
+    /// The number of reconcile activities that `events` schedule.
+    fn reconciles(events: &[WorkflowEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    WorkflowEvent::ActivityScheduled { name, .. } if name == RECONCILE
+                )
+            })
+            .count()
+    }
+
+    /// Run one call of `tool` under `mode` to its end. Returns the tool
+    /// results that the model read and the history, after a strict replay.
+    async fn run(tool: &Arc<Doubtful>, mode: RevMode) -> (Vec<String>, Vec<WorkflowEvent>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(tool, mode));
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(mode);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let state = drive(&mut rt, exec).await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let results = tool_results(&report(state));
+        let events = rt.load_history(exec).unwrap();
+        let replayed = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(&Doubtful::new(tool.answer), mode))
+            .with_execution_id(exec)
+            .replay_from_events(events.clone())
+            .await;
+        assert!(
+            matches!(replayed.status, ReplayStatus::ReplaySucceeded),
+            "{replayed}"
+        );
+        (results, events)
+    }
+
+    /// The text of a call that stays unresolved under `Enforce`.
+    fn unresolved(result: &str) {
+        let content: Value = serde_json::from_str(result).unwrap();
+        assert_eq!(content["error"], OUTCOME_UNKNOWN, "{content}");
+        let detail = content["detail"].as_str().unwrap();
+        assert!(detail.contains("A person must confirm"), "{detail}");
+        assert!(
+            detail.contains(&format!("The next {SEND} call needs approval")),
+            "{detail}"
+        );
+    }
+
+    /// The failing test of the ticket (R10). A reconcile that fails on
+    /// each attempt ends at its `schedule_to_close`. The call stays
+    /// unresolved, the run goes on, and the tool runs once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reconcile_that_fails_until_schedule_to_close_ends_unresolved() {
+        let tool = Doubtful::new(Answer::Failing);
+        let (results, events) = run(&tool, RevMode::Enforce).await;
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "the send ran once");
+        assert_eq!(reconciles(&events), 1, "one reconcile activity");
+        assert!(tool.attempts().len() > 1, "the reconcile retried");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                WorkflowEvent::ActivityTimedOut {
+                    timeout_type: TimeoutType::ScheduleToClose,
+                    ..
+                }
+            )),
+            "schedule_to_close ended the reconcile"
+        );
+        assert_eq!(results.len(), 1, "{results:?}");
+        unresolved(&results[0]);
+    }
+
+    /// Each reconcile result gives the model one result for the call id.
+    /// `Landed` gives the output, `NotLanded` the readback text, and
+    /// `Unknowable` or a tool that does not reconcile the text of an
+    /// unresolved call. The reconcile reads the recorded attempt plus one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_reconcile_result_reaches_the_model_once() {
+        for answer in [
+            Answer::Landed,
+            Answer::NotLanded,
+            Answer::Unknowable,
+            Answer::None,
+        ] {
+            let tool = Doubtful::new(answer);
+            let (results, events) = run(&tool, RevMode::Enforce).await;
+            assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "{answer:?}");
+            assert_eq!(results.len(), 1, "{answer:?}: {results:?}");
+            let result = &results[0];
+            match answer {
+                Answer::Landed => assert_eq!(result, "\"sent as #7\"", "{answer:?}"),
+                Answer::NotLanded => {
+                    let content: Value = serde_json::from_str(result).unwrap();
+                    let error = content["error"].as_str().unwrap();
+                    assert!(error.contains("confirmed by a readback"), "{error}");
+                }
+                Answer::Unknowable | Answer::None => unresolved(result),
+                Answer::Failing => unreachable!(),
+            }
+            let expected = usize::from(answer != Answer::None);
+            assert_eq!(reconciles(&events), expected, "{answer:?}");
+            let attempts = vec![2; expected];
+            assert_eq!(tool.attempts(), attempts, "{answer:?}");
+        }
+    }
+
+    /// Under `Shadow` no reconcile runs, and the model reads the tool error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_shadow_no_reconcile_runs() {
+        let tool = Doubtful::new(Answer::Landed);
+        let (results, events) = run(&tool, RevMode::Shadow).await;
+        assert_eq!(reconciles(&events), 0);
+        assert_eq!(
+            tool.attempts(),
+            Vec::<u32>::new(),
+            "no reconcile asked the tool"
+        );
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].contains("the connection reset"), "{results:?}");
+    }
+}
+
+/// The pending gate of a tool with an unresolved outcome (issue #3024).
+///
+/// Section 5.5 of the phase 2 record holds the rules. Each test runs under
+/// an `Enforce` ceiling, so the table and the pivot rule ask for each call
+/// of the app tool too. The tests therefore read the reason of each
+/// approval notice. Only the pending gate names a `tool_reconcile` signal
+/// there, or says that a call asks once.
+#[cfg(feature = "sqlite")]
+mod pending_gate {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::approval::approval_call_id;
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{Classified, OUTCOME_UNKNOWN};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, Approval, ChatRequest, ContentPart, ErrorKind,
+        Reconciled, RevMode, Rule, Tool, ToolContext, ToolEffect, ToolRules, UNKNOWN_OUTCOME_ATTR,
+        agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{ExecutionFilter, RunState, SqliteRuntime};
+    use serde_json::{Value, json};
+
+    use super::tool_timeout::{SEND, Sleeper};
+    use crate::common::{TryFnModel, answer, calls, report, runtime, tool_results};
+
+    /// The name of the approval notice activity in a history.
+    pub const NOTICE: &str = "agent_approval_notice";
+
+    /// The text of a reason that asks once after an answer with no fence.
+    const ASKS_ONCE: &str = "asks once";
+
+    /// An app `Write` tool that is not idempotent. Its first `fails` runs
+    /// fail with a tool error after they may have acted, so each of them is
+    /// `Unknown`. Its reconcile answers from a queue.
+    #[derive(Debug)]
+    struct Flaky {
+        fails: usize,
+        reconciles: bool,
+        answers: Mutex<VecDeque<Reconciled>>,
+        runs: AtomicUsize,
+    }
+
+    impl Flaky {
+        /// A tool whose first `fails` runs are in doubt and that does not
+        /// reconcile.
+        fn failing(fails: usize) -> Arc<Self> {
+            Arc::new(Self {
+                fails,
+                reconciles: false,
+                answers: Mutex::new(VecDeque::new()),
+                runs: AtomicUsize::new(0),
+            })
+        }
+
+        /// A tool whose runs are each in doubt, and whose reconciles answer
+        /// `answers` in turn.
+        fn reconciling(answers: Vec<Reconciled>) -> Arc<Self> {
+            Arc::new(Self {
+                fails: usize::MAX,
+                reconciles: true,
+                answers: Mutex::new(answers.into()),
+                runs: AtomicUsize::new(0),
+            })
+        }
+
+        /// A fresh tool with the same script, for a replay.
+        fn twin(&self) -> Arc<Self> {
+            Arc::new(Self {
+                fails: self.fails,
+                reconciles: self.reconciles,
+                answers: Mutex::new(VecDeque::new()),
+                runs: AtomicUsize::new(0),
+            })
+        }
+
+        fn runs(&self) -> usize {
+            self.runs.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Tool for Flaky {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            let run = self.runs.fetch_add(1, Ordering::SeqCst);
+            let result = if run < self.fails {
+                Err(AgentError::new(ErrorKind::Tool, "the connection reset"))
+            } else {
+                Ok(json!("sent"))
+            };
+            Box::pin(std::future::ready(result))
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn reconciles(&self) -> bool {
+            self.reconciles
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _input: Value,
+            _capture: Option<&'a Classified>,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+            let next = self
+                .answers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or_else(|| Reconciled::unknowable("no answer left"));
+            Box::pin(std::future::ready(Ok(next)))
+        }
+    }
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A harness whose model calls `send_x` once in each of `n` turns, with
+    /// other arguments each time, then answers. The ceiling is `Enforce`.
+    fn harness(tool: Arc<dyn Tool>, n: usize) -> AgentHarness {
+        let model = TryFnModel::new(move |request| {
+            let done = results(request);
+            if done < n {
+                let id = format!("c{}", done + 1);
+                calls(&[(id.as_str(), SEND, json!({"to": done}))], 1)
+            } else {
+                answer("done", 1)
+            }
+        });
+        AgentHarness::new(model)
+            .tool(tool)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
+    }
+
+    /// The reconcile signal of the call `c{n}`, which runs alone in tool
+    /// round `n - 1`.
+    fn signal(n: u32) -> String {
+        format!("tool_reconcile:{}:0:c{n}", n - 1)
+    }
+
+    /// The reason of the approval notice of the wait `signal`.
+    pub fn notice_reason(rt: &SqliteRuntime, exec: ExecutionId, signal: &str) -> String {
+        rt.load_history(exec)
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. } if name == NOTICE => {
+                    Some(input)
+                }
+                _ => None,
+            })
+            .find(|input| input["signal"] == signal)
+            .and_then(|input| input["reason"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("no notice for {signal}"))
+    }
+
+    /// One approval wait of a run: the call id and the notice reason.
+    pub type Wait = (String, String);
+
+    /// Drive `exec` to its end. `answer` decides each approval wait from
+    /// its call id and reason. It may send reconcile answers first.
+    pub async fn drive(
+        rt: &mut SqliteRuntime,
+        exec: ExecutionId,
+        mut answer: impl FnMut(&mut SqliteRuntime, &str, &str) -> Approval,
+    ) -> (RunState, Vec<Wait>) {
+        let mut waits = Vec::new();
+        for _ in 0..64 {
+            match rt.run_until_blocked(exec).await.unwrap() {
+                RunState::WaitingSignal(signal) => {
+                    let id = approval_call_id(&signal)
+                        .unwrap_or_else(|| panic!("an approval wait: {signal}"))
+                        .to_owned();
+                    let reason = notice_reason(rt, exec, &signal);
+                    let approval = answer(rt, &id, &reason);
+                    waits.push((id, reason));
+                    sqlite::decide(rt, exec, &signal, &approval).unwrap();
+                }
+                RunState::InProgress | RunState::WaitingTimer => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                done => return (done, waits),
+            }
+        }
+        panic!("the run did not end");
+    }
+
+    /// Send the reconcile answer `payload` on `signal`.
+    fn send(rt: &mut SqliteRuntime, exec: ExecutionId, signal: &str, payload: Value) {
+        rt.send_signal(exec, signal, payload).unwrap();
+    }
+
+    /// The reason of the wait of the call `id`.
+    fn reason<'a>(waits: &'a [Wait], id: &str) -> &'a str {
+        waits.iter().find(|(call, _)| call == id).map_or_else(
+            || panic!("no wait for {id}: {waits:?}"),
+            |(_, reason)| reason.as_str(),
+        )
+    }
+
+    /// A reason that the pending gate did not touch.
+    fn ungated(waits: &[Wait], id: &str) {
+        let reason = reason(waits, id);
+        assert!(!reason.contains("tool_reconcile:"), "{id}: {reason}");
+        assert!(!reason.contains(ASKS_ONCE), "{id}: {reason}");
+    }
+
+    /// Replay the history `events` of `exec` strictly on a fresh harness.
+    async fn replays(events: Vec<WorkflowEvent>, exec: ExecutionId, harness: AgentHarness) {
+        let replayed = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness)
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(replayed.status, ReplayStatus::ReplaySucceeded),
+            "{replayed}"
+        );
+    }
+
+    /// The text of a call that stays unresolved.
+    fn unresolved(result: &str) {
+        let content: Value = serde_json::from_str(result).unwrap();
+        assert_eq!(content["error"], OUTCOME_UNKNOWN, "{content}");
+    }
+
+    /// Record section 9 (R6). Under `Enforce` a timeout on `send_x` gates
+    /// the next `send_x`, which has other arguments. It parks with a
+    /// notice that names the pending call and its signal, in an attended
+    /// and in an unattended run. The approval releases the one call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timeout_gates_the_next_call_of_the_tool() {
+        for unattended in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let tool = Arc::new(Sleeper::default());
+            let build =
+                |tool: Arc<Sleeper>| harness(tool, 2).tool_timeout(Duration::from_millis(50));
+            let mut rt = runtime(&dir.path().join("agent.db"), build(Arc::clone(&tool)));
+            let mut task = AgentTask::new("send it twice");
+            task.reversibility = Some(RevMode::Enforce);
+            task.max_steps = 16;
+            task.attended = !unattended;
+            task.unattended = unattended;
+            let exec = sqlite::start(&mut rt, &task).unwrap();
+            let (state, waits) = drive(&mut rt, exec, |_, _, _| Approval::Approve).await;
+            assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+            ungated(&waits, "c1");
+            let gated = reason(&waits, "c2");
+            assert!(gated.contains(&signal(1)), "{unattended}: {gated}");
+            assert!(gated.contains("c1"), "{unattended}: {gated}");
+            assert_eq!(tool.runs.load(Ordering::SeqCst), 2, "{unattended}");
+            let results = tool_results(&report(state));
+            assert_eq!(results.len(), 2, "{results:?}");
+            replays(
+                rt.load_history(exec).unwrap(),
+                exec,
+                build(Arc::new(Sleeper::default())),
+            )
+            .await;
+        }
+    }
+
+    /// Record section 9. The reconcile answers `Landed`, `NotLanded` and
+    /// `Unknowable` in turn. Only `Unknowable` leaves an entry. An
+    /// unreadable answer keeps it, and a readable `ReconcileAnswer` lifts
+    /// it. The model reads one result per call id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_an_unknowable_reconcile_leaves_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Flaky::reconciling(vec![
+            Reconciled::landed(json!("sent")),
+            Reconciled::not_landed(),
+            Reconciled::unknowable("no lookup by key"),
+            Reconciled::landed(json!("sent")),
+        ]);
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(Arc::clone(&tool) as Arc<dyn Tool>, 6),
+        );
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(RevMode::Enforce);
+        task.max_steps = 16;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let (state, waits) = drive(&mut rt, exec, |rt, id, _| match id {
+            "c4" => {
+                send(rt, exec, &signal(3), json!({"verdict": "maybe"}));
+                Approval::Reject {
+                    reason: "not yet".to_owned(),
+                }
+            }
+            "c5" => {
+                send(rt, exec, &signal(3), json!({"verdict": "landed"}));
+                Approval::Reject {
+                    reason: "not yet".to_owned(),
+                }
+            }
+            _ => Approval::Approve,
+        })
+        .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        for id in ["c1", "c2", "c3", "c6"] {
+            ungated(&waits, id);
+        }
+        for id in ["c4", "c5"] {
+            let gated = reason(&waits, id);
+            assert!(gated.contains(&signal(3)), "{id}: {gated}");
+        }
+        assert_eq!(tool.runs(), 4, "the rejected calls did not run");
+        let report = report(state);
+        let results = tool_results(&report);
+        assert_eq!(results.len(), 6, "one result per call id: {results:?}");
+        assert_eq!(results[0], "\"sent\"");
+        unresolved(&results[2]);
+        replays(
+            rt.load_history(exec).unwrap(),
+            exec,
+            harness(tool.twin(), 6),
+        )
+        .await;
+    }
+
+    /// Record section 9. Five unknown outcomes of one tool, then four
+    /// answers: the overflow flag keeps the gate. Only a `ClearAll` lifts
+    /// it, and the next call still asks once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn five_unknowns_and_four_answers_keep_the_gate_until_clear_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Flaky::failing(5);
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(Arc::clone(&tool) as Arc<dyn Tool>, 9),
+        );
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(RevMode::Enforce);
+        task.max_steps = 16;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let rejected = || Approval::Reject {
+            reason: "not yet".to_owned(),
+        };
+        let (state, waits) = drive(&mut rt, exec, |rt, id, _| match id {
+            "c6" => {
+                for n in 1..=4 {
+                    send(rt, exec, &signal(n), json!({"verdict": "landed"}));
+                }
+                rejected()
+            }
+            "c7" => {
+                send(rt, exec, &signal(5), json!({"verdict": "clear_all"}));
+                rejected()
+            }
+            _ => Approval::Approve,
+        })
+        .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        ungated(&waits, "c1");
+        for id in ["c2", "c3", "c4", "c5", "c6"] {
+            let gated = reason(&waits, id);
+            assert!(gated.contains(&signal(1)), "{id}: {gated}");
+        }
+        let overflow = reason(&waits, "c7");
+        assert!(overflow.contains("ClearAll"), "{overflow}");
+        assert!(overflow.contains(&signal(5)), "{overflow}");
+        assert!(!overflow.contains(&signal(1)), "{overflow}");
+        let once = reason(&waits, "c8");
+        assert!(once.contains(ASKS_ONCE), "{once}");
+        assert!(!once.contains("ClearAll"), "{once}");
+        ungated(&waits, "c9");
+        assert_eq!(tool.runs(), 7, "the rejected calls did not run");
+        replays(
+            rt.load_history(exec).unwrap(),
+            exec,
+            harness(tool.twin(), 9),
+        )
+        .await;
+    }
+
+    /// Record section 9. A person's `NotLanded` lifts the entry. The next
+    /// call of the tool still asks once, and its approval clears that.
+    /// The model never reads `NoEffect` for the call in doubt.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_person_not_landed_answer_asks_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Flaky::failing(1);
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(Arc::clone(&tool) as Arc<dyn Tool>, 4),
+        );
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(RevMode::Enforce);
+        task.max_steps = 16;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let (state, waits) = drive(&mut rt, exec, |rt, id, _| {
+            if id == "c2" {
+                send(
+                    rt,
+                    exec,
+                    &signal(1),
+                    json!({"verdict": "not_landed", "answered_by": "ops"}),
+                );
+                Approval::Reject {
+                    reason: "not yet".to_owned(),
+                }
+            } else {
+                Approval::Approve
+            }
+        })
+        .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        ungated(&waits, "c1");
+        let gated = reason(&waits, "c2");
+        assert!(gated.contains(&signal(1)), "{gated}");
+        let once = reason(&waits, "c3");
+        assert!(once.contains(ASKS_ONCE), "{once}");
+        assert!(!once.contains(&signal(1)), "{once}");
+        ungated(&waits, "c4");
+        assert_eq!(tool.runs(), 3);
+        let results = tool_results(&report(state));
+        assert_eq!(results.len(), 4, "{results:?}");
+        unresolved(&results[0]);
+        assert!(
+            results
+                .iter()
+                .all(|result| !result.contains("did not take effect")),
+            "{results:?}"
+        );
+        replays(
+            rt.load_history(exec).unwrap(),
+            exec,
+            harness(tool.twin(), 4),
+        )
+        .await;
+    }
+
+    /// Whether a list query by the search attribute `agent_unknown_outcome`
+    /// finds `exec` (issue #3026).
+    pub fn listed(rt: &SqliteRuntime, exec: ExecutionId) -> bool {
+        let filter = ExecutionFilter::new().search_attribute(UNKNOWN_OUTCOME_ATTR, json!(true));
+        rt.list_executions(&filter)
+            .unwrap()
+            .executions
+            .iter()
+            .any(|row| row.execution_id() == Some(exec))
+    }
+
+    /// The failing test of issue #3026. A run with a pending entry carries
+    /// the search attribute, so a list query finds it. The `landed` answer
+    /// lifts the last entry, and the next call of the tool clears the
+    /// attribute. Each wait reads the attribute that the cycle before it
+    /// wrote.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_run_carries_the_attribute_until_the_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Flaky::failing(1);
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(Arc::clone(&tool) as Arc<dyn Tool>, 3),
+        );
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(RevMode::Enforce);
+        task.max_steps = 16;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let mut seen = Vec::new();
+        let (state, waits) = drive(&mut rt, exec, |rt, id, _| {
+            seen.push((id.to_owned(), listed(rt, exec)));
+            if id == "c2" {
+                send(rt, exec, &signal(1), json!({"verdict": "landed"}));
+            }
+            Approval::Approve
+        })
+        .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert!(reason(&waits, "c2").contains(&signal(1)), "{waits:?}");
+        ungated(&waits, "c3");
+        let expected = [("c1", false), ("c2", true), ("c3", false)];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(id, listed)| ((*id).to_owned(), *listed))
+            .collect();
+        assert_eq!(seen, expected, "the attribute follows the pending map");
+        assert!(!listed(&rt, exec), "the ended run does not carry it");
+        replays(
+            rt.load_history(exec).unwrap(),
+            exec,
+            harness(tool.twin(), 3),
+        )
+        .await;
+    }
+
+    /// Issue #3026. Four answers leave only the overflow flag, and the run
+    /// keeps the attribute. A `clear_all` leaves the ask-once state, so the
+    /// next call still asks and the run keeps it. The approval of that call
+    /// empties the map and clears the attribute.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flag_only_run_keeps_the_attribute_until_clear_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Flaky::failing(5);
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(Arc::clone(&tool) as Arc<dyn Tool>, 9),
+        );
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(RevMode::Enforce);
+        task.max_steps = 16;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let rejected = || Approval::Reject {
+            reason: "not yet".to_owned(),
+        };
+        let mut seen = Vec::new();
+        let (state, waits) = drive(&mut rt, exec, |rt, id, _| {
+            seen.push((id.to_owned(), listed(rt, exec)));
+            match id {
+                "c6" => {
+                    for n in 1..=4 {
+                        send(rt, exec, &signal(n), json!({"verdict": "landed"}));
+                    }
+                    rejected()
+                }
+                "c7" => {
+                    send(rt, exec, &signal(5), json!({"verdict": "clear_all"}));
+                    rejected()
+                }
+                _ => Approval::Approve,
+            }
+        })
+        .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let overflow = reason(&waits, "c7");
+        assert!(overflow.contains("ClearAll"), "{overflow}");
+        assert!(!overflow.contains(&signal(1)), "only the flag: {overflow}");
+        assert!(reason(&waits, "c8").contains(ASKS_ONCE), "{waits:?}");
+        let expected: Vec<_> = (1..=9)
+            .map(|n| (format!("c{n}"), (2..=8).contains(&n)))
+            .collect();
+        assert_eq!(seen, expected, "the flag holds the attribute");
+        replays(
+            rt.load_history(exec).unwrap(),
+            exec,
+            harness(tool.twin(), 9),
+        )
+        .await;
+    }
+
+    /// Issue #3026. A run under `Shadow` notes no entry, so it never
+    /// carries the attribute. Neither does a run with no opt-in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_notes_no_entry_never_carries_the_attribute() {
+        for mode in [Some(RevMode::Shadow), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let tool = Flaky::failing(2);
+            let model = TryFnModel::new(move |request| {
+                let done = results(request);
+                if done < 2 {
+                    let id = format!("c{}", done + 1);
+                    calls(&[(id.as_str(), SEND, json!({"to": done}))], 1)
+                } else {
+                    answer("done", 1)
+                }
+            });
+            let build = AgentHarness::new(model)
+                .tool(Arc::clone(&tool) as Arc<dyn Tool>)
+                .policy(Arc::new(
+                    ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
+                ))
+                .reversibility_ceiling(RevMode::Shadow)
+                .unwrap();
+            let mut rt = runtime(&dir.path().join("agent.db"), build);
+            let mut task = AgentTask::new("send it");
+            task.reversibility = mode;
+            task.max_steps = 16;
+            let exec = sqlite::start(&mut rt, &task).unwrap();
+            let mut seen = Vec::new();
+            let (state, _) = drive(&mut rt, exec, |rt, _, _| {
+                seen.push(listed(rt, exec));
+                Approval::Approve
+            })
+            .await;
+            assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+            assert_eq!(seen, [false, false], "{mode:?}");
+            assert!(!listed(&rt, exec), "{mode:?}");
+        }
+    }
+}
+
+/// The pending entries of a durable agent (issue #3025).
+///
+/// Phase 2 record section 5.5 holds the rule. `AgentState.unresolved`
+/// carries the pending state of each tool across ops, control ops and
+/// continue-as-new. No control op clears it, so the overflow flag stays.
+#[cfg(feature = "sqlite")]
+mod pending_state {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::types::ExecutionId;
+    use autumn_harvest_agent::approval::approval_call_id;
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentId, AgentOp, AgentProfile, AgentState, Approval, Control,
+        ErrorKind, HeartbeatSetting, RevMode, Rule, Tool, ToolContext, ToolEffect, ToolRules,
+        agent_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use jiff::Timestamp;
+    use serde_json::{Value, json};
+
+    use super::pending_gate::{NOTICE, listed, notice_reason};
+    use crate::common::{Reply, ScriptedModel, answer, calls, runtime};
+
+    /// The name of the tool whose outcome is in doubt.
+    const SEND: &str = "send_x";
+
+    /// The name of the reconcile activity in a history.
+    const RECONCILE: &str = "agent_tool_reconcile";
+
+    /// Durable agent histories that `512e329` recorded under a `Shadow`
+    /// ceiling, before the phase 2 patch. Each agent times out on `send_x`
+    /// in two ops, and continues as new after each op. The `opted` agent
+    /// opts in to `Shadow`. The `plain` agent does not opt in.
+    const PRE_PATCH_HISTORY: &str = include_str!("fixtures/pre_3025_history.json");
+
+    /// An app `Write` tool that is not idempotent and does not reconcile.
+    /// Each run fails with a tool error after it may have acted, so its
+    /// outcome is `Unknown`.
+    #[derive(Debug, Default)]
+    struct Doubtful {
+        runs: AtomicUsize,
+        /// The number of runs that fail. `None` fails each run.
+        fails: Option<usize>,
+    }
+
+    impl Tool for Doubtful {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            let run = self.runs.fetch_add(1, Ordering::SeqCst);
+            let result = if self.fails.is_none_or(|fails| run < fails) {
+                Err(AgentError::new(ErrorKind::Tool, "the connection reset"))
+            } else {
+                Ok(json!("sent"))
+            };
+            Box::pin(std::future::ready(result))
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+    }
+
+    /// A harness of `tool` whose `clerk` agent opts in to `Enforce` and
+    /// continues as new after each op. The `opted` and `plain` agents of
+    /// the fixture opt in to `Shadow` and to nothing.
+    fn harness(replies: Vec<Reply>, tool: Arc<Doubtful>) -> AgentHarness {
+        let mut clerk = AgentProfile::new("clerk").max_ops_per_run(1);
+        clerk.reversibility = Some(RevMode::Enforce);
+        let mut opted = AgentProfile::new("opted").max_ops_per_run(1);
+        opted.reversibility = Some(RevMode::Shadow);
+        AgentHarness::new(ScriptedModel::new(replies))
+            .tool(tool)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .agent(clerk)
+            .agent(opted)
+            .agent(AgentProfile::new("plain").max_ops_per_run(1))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
+    }
+
+    /// One approval wait: the call id and the notice reason.
+    type Wait = (String, String);
+
+    /// Drive `agent` through each checkpoint, and approve each call that
+    /// waits. Each execution goes in `runs`, and each wait in `waits`.
+    async fn drive(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+        runs: &mut Vec<ExecutionId>,
+        waits: &mut Vec<Wait>,
+    ) {
+        let mut exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        for _ in 0..64 {
+            if !runs.contains(&exec) {
+                runs.push(exec);
+            }
+            match rt
+                .run_until_blocked_as_of(exec, Timestamp::now())
+                .await
+                .unwrap()
+            {
+                RunState::ContinuedAsNew(next) => exec = next,
+                RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                    let id = approval_call_id(&signal).unwrap().to_owned();
+                    waits.push((id, notice_reason(rt, exec, &signal)));
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                RunState::InProgress => tokio::time::sleep(Duration::from_millis(5)).await,
+                _ => return,
+            }
+        }
+        panic!("the agent did not settle");
+    }
+
+    /// The state of `agent`. The query is boxed, so the future is `Send`.
+    fn state(
+        rt: &SqliteRuntime,
+        agent: &AgentId,
+    ) -> impl Future<Output = AgentState> + Send + 'static {
+        let query = Box::pin(sqlite::state(rt, agent));
+        async move { query.await.unwrap().expect("the agent runs") }
+    }
+
+    /// The reason of the wait of the call `id`.
+    fn reason<'a>(waits: &'a [Wait], id: &str) -> &'a str {
+        waits.iter().find(|(call, _)| call == id).map_or_else(
+            || panic!("no wait for {id}: {waits:?}"),
+            |(_, reason)| reason.as_str(),
+        )
+    }
+
+    /// The names of the activities that `events` schedule.
+    fn scheduled(events: &[WorkflowEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Replay each run of `agent` strictly on `harness`.
+    async fn replay(
+        workflow_id: &str,
+        runs: &[(ExecutionId, Vec<WorkflowEvent>)],
+        harness: impl Fn() -> AgentHarness,
+    ) {
+        for (exec, events) in runs {
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_info()])
+                .with_workflow_id(workflow_id)
+                .with_state(harness())
+                .with_execution_id(*exec)
+                .replay_from_events(events.clone())
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+    }
+
+    /// Record section 9 and criterion 6. A durable agent under `Enforce`
+    /// has five unknown outcomes of `send_x`, so it keeps four entries and
+    /// the overflow flag. `ClearTranscript`, `ResetMemory`,
+    /// `ResetWorkspace` and each other control op in turn keep the entries
+    /// and the flag. Each op
+    /// continues as new, and the next op still asks before `send_x`. Each
+    /// run replays strictly to the same gates.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_control_op_clears_a_pending_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut replies: Vec<Reply> = (1..=5)
+            .map(|n| calls(&[(format!("c{n}").as_str(), SEND, json!({"to": n}))], 1))
+            .collect();
+        replies.push(answer("tried", 1));
+        replies.push(calls(&[("d1", SEND, json!({"to": 6}))], 1));
+        replies.push(answer("asked", 1));
+        let tool = Arc::new(Doubtful::default());
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(replies, Arc::clone(&tool)),
+        );
+        let agent = AgentId::new("clerk", "c-1").unwrap();
+        let (mut runs, mut waits) = (Vec::new(), Vec::new());
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send five"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        let before = state(&rt, &agent).await;
+        assert_eq!(before.last_answer.as_deref(), Some("tried"));
+        let pending = before
+            .unresolved
+            .get(SEND)
+            .unwrap_or_else(|| panic!("an entry crosses the op: {:?}", before.unresolved));
+        assert_eq!(pending.entries.len(), 4, "{pending:?}");
+        assert!(pending.overflowed, "{pending:?}");
+        let first = pending.entries[0].signal.clone();
+        assert!(first.starts_with("tool_reconcile:"), "{first}");
+        assert!(!reason(&waits, "c1").contains("tool_reconcile:"));
+        for id in ["c2", "c3", "c4", "c5"] {
+            assert!(reason(&waits, id).contains(&first), "{id}: {waits:?}");
+        }
+
+        // The three resets come first, as the record row names them. The
+        // unit test `every_control_variant_is_named_once` names each
+        // variant, so a new one reaches this list too.
+        for control in [
+            Control::ClearTranscript,
+            Control::ResetMemory,
+            Control::ResetWorkspace,
+            Control::Pause { reason: None },
+            Control::Resume,
+            Control::SetHeartbeat {
+                setting: HeartbeatSetting::Off,
+            },
+            Control::ReloadProfile,
+        ] {
+            sqlite::send(&mut rt, &agent, &AgentOp::Control(control.clone()), None).unwrap();
+            drive(&mut rt, &agent, &mut runs, &mut waits).await;
+            let after = state(&rt, &agent).await;
+            assert_eq!(after.unresolved, before.unresolved, "{control:?}");
+        }
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send again"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        let gated = reason(&waits, "d1");
+        assert!(gated.contains(&first), "the next op still asks: {gated}");
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 6);
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("asked"));
+        assert_eq!(after.unresolved, before.unresolved);
+
+        assert!(runs.len() >= 5, "each op continues as new: {runs:?}");
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let histories: Vec<_> = runs
+            .iter()
+            .map(|exec| (*exec, rt.load_history(*exec).unwrap()))
+            .collect();
+        // Each later run starts with the entry in its input.
+        for (exec, events) in &histories[1..] {
+            let started = serde_json::to_string(&events[0]).unwrap();
+            assert!(started.contains(&first), "{exec}: {started}");
+        }
+        replay(agent.as_str(), &histories, || {
+            harness(Vec::new(), Arc::default())
+        })
+        .await;
+    }
+
+    /// Record section 9. A durable agent history from before the phase 2
+    /// patch holds a timeout outcome in two ops. On an `Enforce` worker it
+    /// replays strictly, with no reconcile and no gate. No state that it
+    /// recorded holds an `unresolved` key.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pre_patch_timeout_history_replays_with_no_gate() {
+        assert!(!PRE_PATCH_HISTORY.contains("agent_reversibility_unknown"));
+        assert!(!PRE_PATCH_HISTORY.contains("\"unresolved\""));
+        let doc: Value = serde_json::from_str(PRE_PATCH_HISTORY).unwrap();
+        for kind in ["opted", "plain"] {
+            let workflow_id = doc[kind]["workflow_id"].as_str().unwrap();
+            let runs: Vec<(ExecutionId, Vec<WorkflowEvent>)> = doc[kind]["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|run| {
+                    (
+                        serde_json::from_value(run["execution_id"].clone()).unwrap(),
+                        serde_json::from_value(run["events"].clone()).unwrap(),
+                    )
+                })
+                .collect();
+            let timeouts = runs
+                .iter()
+                .flat_map(|(_, events)| events)
+                .filter(|event| {
+                    matches!(
+                        event,
+                        WorkflowEvent::ActivityCompleted { output, .. }
+                            if output["kind"] == "unknown"
+                                && output["unknown"]["cause"] == "timeout"
+                    )
+                })
+                .count();
+            assert_eq!(timeouts, 2, "{kind}");
+            for (_, events) in &runs {
+                let names = scheduled(events);
+                assert!(!names.iter().any(|name| name == RECONCILE), "{names:?}");
+                assert!(!names.iter().any(|name| name == NOTICE), "{names:?}");
+            }
+            replay(workflow_id, &runs, || harness(Vec::new(), Arc::default())).await;
+        }
+    }
+
+    /// Issue #3026. A durable agent keeps the search attribute while its
+    /// state holds an entry, and each run after a continue-as-new carries
+    /// it. The `landed` answer lifts the entry at the next call of the
+    /// tool, and the attribute goes. Each run replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_attribute_crosses_continue_as_new_until_the_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            calls(&[("c1", SEND, json!({"to": 1}))], 1),
+            answer("tried", 1),
+            calls(&[("d1", SEND, json!({"to": 2}))], 1),
+            answer("sent", 1),
+        ];
+        let tool = Arc::new(Doubtful {
+            fails: Some(1),
+            ..Doubtful::default()
+        });
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(replies, Arc::clone(&tool)),
+        );
+        let agent = AgentId::new("clerk", "c-2").unwrap();
+        let (mut runs, mut waits) = (Vec::new(), Vec::new());
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send once"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        let held = state(&rt, &agent).await;
+        let first = held.unresolved[SEND].entries[0].signal.clone();
+        let current = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        assert!(runs.len() >= 2, "the op continues as new: {runs:?}");
+        assert_eq!(runs.last(), Some(&current));
+        assert!(listed(&rt, current), "the run after continue-as-new");
+
+        rt.send_signal(current, &first, json!({"verdict": "landed"}))
+            .unwrap();
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send again"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        assert!(!reason(&waits, "d1").contains(&first), "{waits:?}");
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("sent"));
+        assert!(after.unresolved.is_empty(), "{:?}", after.unresolved);
+        let current = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        assert!(!listed(&rt, current), "the last answer clears it");
+
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let histories: Vec<_> = runs
+            .iter()
+            .map(|exec| (*exec, rt.load_history(*exec).unwrap()))
+            .collect();
+        replay(agent.as_str(), &histories, || {
+            harness(Vec::new(), Arc::default())
+        })
+        .await;
+    }
+
+    /// Issue #3029. An answer that arrives while the agent
+    /// is idle folds into the state at the next op, even an op that never
+    /// calls the tool. The checkpoint after that op keeps the answer, so
+    /// the next call does not ask, and the attribute goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_answer_survives_an_op_that_does_not_call_the_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            calls(&[("c1", SEND, json!({"to": 1}))], 1),
+            answer("tried", 1),
+            answer("nothing to send", 1),
+            calls(&[("d1", SEND, json!({"to": 2}))], 1),
+            answer("sent", 1),
+        ];
+        let tool = Arc::new(Doubtful {
+            fails: Some(1),
+            ..Doubtful::default()
+        });
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(replies, Arc::clone(&tool)),
+        );
+        let agent = AgentId::new("clerk", "c-3").unwrap();
+        let (mut runs, mut waits) = (Vec::new(), Vec::new());
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send once"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        let held = state(&rt, &agent).await;
+        let first = held.unresolved[SEND].entries[0].signal.clone();
+        let current = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        rt.send_signal(current, &first, json!({"verdict": "landed"}))
+            .unwrap();
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("anything?"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        let idle = state(&rt, &agent).await;
+        assert_eq!(idle.last_answer.as_deref(), Some("nothing to send"));
+        assert!(idle.unresolved.is_empty(), "{:?}", idle.unresolved);
+        let after_idle = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        assert_ne!(after_idle, current, "the op continued as new");
+        assert!(!listed(&rt, after_idle), "the answer clears the mark");
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send again"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        assert!(
+            !reason(&waits, "d1").contains(&first),
+            "the pending gate does not ask: {waits:?}"
+        );
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("sent"));
+
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let histories: Vec<_> = runs
+            .iter()
+            .map(|exec| (*exec, rt.load_history(*exec).unwrap()))
+            .collect();
+        replay(agent.as_str(), &histories, || {
+            harness(Vec::new(), Arc::default())
+        })
+        .await;
+    }
+}
+
+/// Issue #3027: the outcome kinds that the workflow makes, and P4.
+///
+/// The record row of section 9: a `Refused` error of a compiled-in `Write`
+/// tool gives `NoEffect` and no entry. A tool error gives `Unknown`. An
+/// interrupted shared call is P. Each durable agent runs under `Enforce`
+/// with the phase 2 patch, and each run replays strictly.
+#[cfg(feature = "sqlite")]
+mod interrupted_calls {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::types::ExecutionId;
+    use autumn_harvest_agent::approval::approval_call_id;
+    use autumn_harvest_agent::reversibility::{Reversibility, UnknownCause};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentId, AgentOp, AgentProfile, AgentState, Approval, ErrorKind,
+        FnTool, RevMode, Rule, Tool, ToolEffect, ToolRules, Urgency, agent_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use jiff::Timestamp;
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+
+    use super::pending_gate::notice_reason;
+    use crate::common::{Reply, ScriptedModel, answer, calls, runtime};
+
+    /// The app tool that an interrupt can cancel.
+    const EDIT: &str = "edit";
+
+    /// The app tool that refuses its input.
+    const CHECK: &str = "check";
+
+    /// The app tool that fails after it may have acted.
+    const SEND: &str = "send";
+
+    /// An app tool that declares `Clean` at `Write`. It opts in to
+    /// interrupts. Its first run tells `started`, then
+    /// hangs until the drive drops it.
+    fn edit(runs: Arc<AtomicUsize>, started: Arc<Notify>) -> Arc<dyn Tool> {
+        FnTool::new(EDIT, "Edit a file.", json!({"type": "object"}), move |_| {
+            let run = runs.fetch_add(1, Ordering::SeqCst);
+            let started = Arc::clone(&started);
+            async move {
+                if run == 0 {
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(json!("edited"))
+            }
+        })
+        .effect(ToolEffect::Write)
+        .reversibility(Reversibility::Clean)
+        .interruptible()
+        .shared()
+    }
+
+    /// An app `Write` tool that fails each call with an error of `kind`.
+    fn failing(name: &str, kind: ErrorKind) -> Arc<dyn Tool> {
+        FnTool::new(
+            name,
+            "Act once.",
+            json!({"type": "object"}),
+            move |_| async move { Err::<Value, _>(AgentError::new(kind, "it failed")) },
+        )
+        .effect(ToolEffect::Write)
+        .shared()
+    }
+
+    /// The tools of one agent: the hanging edit, the refusing check and
+    /// the failing send.
+    struct Tools {
+        runs: Arc<AtomicUsize>,
+        started: Arc<Notify>,
+    }
+
+    impl Tools {
+        fn new() -> Self {
+            Self {
+                runs: Arc::new(AtomicUsize::new(0)),
+                started: Arc::new(Notify::new()),
+            }
+        }
+
+        fn runs(&self) -> usize {
+            self.runs.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A harness whose `clerk` agent opts in to `Enforce` and continues as
+    /// new after each op.
+    fn harness(replies: Vec<Reply>, tools: &Tools) -> AgentHarness {
+        let mut clerk = AgentProfile::new("clerk").max_ops_per_run(1);
+        clerk.reversibility = Some(RevMode::Enforce);
+        AgentHarness::new(ScriptedModel::new(replies))
+            .tool(edit(Arc::clone(&tools.runs), Arc::clone(&tools.started)))
+            .tool(failing(CHECK, ErrorKind::Refused))
+            .tool(failing(SEND, ErrorKind::Tool))
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .agent(clerk)
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
+    }
+
+    /// One approval wait: the call id and the notice reason.
+    type Wait = (String, String);
+
+    /// The outcome of one drive step.
+    enum Step {
+        /// The run reached a block that is not an approval.
+        Settled,
+        /// The edit started and hangs, so the drive was dropped.
+        Hung,
+    }
+
+    /// Drive `agent` and approve each call that waits. With `hang` set,
+    /// the drive is dropped once the edit starts. Each execution goes in
+    /// `runs`, and each wait in `waits`.
+    async fn drive(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+        hang: Option<&Notify>,
+        runs: &mut Vec<ExecutionId>,
+        waits: &mut Vec<Wait>,
+    ) -> Step {
+        let mut exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        for _ in 0..64 {
+            if !runs.contains(&exec) {
+                runs.push(exec);
+            }
+            let state = match hang {
+                Some(started) => tokio::select! {
+                    state = rt.run_until_blocked_as_of(exec, Timestamp::now()) => state.unwrap(),
+                    () = started.notified() => return Step::Hung,
+                },
+                None => rt
+                    .run_until_blocked_as_of(exec, Timestamp::now())
+                    .await
+                    .unwrap(),
+            };
+            match state {
+                RunState::ContinuedAsNew(next) => exec = next,
+                RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                    let id = approval_call_id(&signal).unwrap().to_owned();
+                    waits.push((id, notice_reason(rt, exec, &signal)));
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                RunState::InProgress => tokio::time::sleep(Duration::from_millis(5)).await,
+                _ => return Step::Settled,
+            }
+        }
+        panic!("the agent did not settle");
+    }
+
+    /// The state of `agent`. The query is boxed, so the future is `Send`.
+    fn state(
+        rt: &SqliteRuntime,
+        agent: &AgentId,
+    ) -> impl Future<Output = AgentState> + Send + 'static {
+        let query = Box::pin(sqlite::state(rt, agent));
+        async move { query.await.unwrap().expect("the agent runs") }
+    }
+
+    /// The recorded kind of each tool-call outcome in `events`.
+    fn kinds(events: &[WorkflowEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityCompleted { output, .. }
+                    if output.get("is_error").is_some() =>
+                {
+                    Some(output["kind"].clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// End `agent`, then replay each of its runs strictly. Returns the
+    /// histories.
+    async fn end_and_replay(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+        runs: &[ExecutionId],
+    ) -> Vec<WorkflowEvent> {
+        sqlite::delete(rt, agent, None).unwrap();
+        sqlite::drive(rt, agent).await.unwrap();
+        let mut all = Vec::new();
+        for exec in runs {
+            let events = rt.load_history(*exec).unwrap();
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_info()])
+                .with_workflow_id(agent.as_str())
+                .with_state(harness(Vec::new(), &Tools::new()))
+                .with_execution_id(*exec)
+                .replay_from_events(events.clone())
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+            all.extend(events);
+        }
+        all
+    }
+
+    /// The first half of the record row. A `Refused` error of a
+    /// compiled-in `Write` tool records `NoEffect` and adds no entry. A
+    /// tool error records `Unknown` and adds one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_adds_no_entry_and_a_tool_error_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            calls(&[("k1", CHECK, json!({}))], 1),
+            calls(&[("s1", SEND, json!({}))], 1),
+            answer("tried", 1),
+        ];
+        let tools = Tools::new();
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, &tools));
+        let agent = AgentId::new("clerk", "k-1").unwrap();
+        let (mut runs, mut waits) = (Vec::new(), Vec::new());
+        sqlite::send(&mut rt, &agent, &AgentOp::message("check, then send"), None).unwrap();
+        drive(&mut rt, &agent, None, &mut runs, &mut waits).await;
+
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("tried"));
+        let held: Vec<&str> = after.unresolved.keys().map(String::as_str).collect();
+        assert_eq!(held, [SEND], "{:?}", after.unresolved);
+        assert_eq!(
+            after.unresolved[SEND].entries[0].cause,
+            UnknownCause::ToolError
+        );
+        let events = end_and_replay(&mut rt, &agent, &runs).await;
+        assert_eq!(kinds(&events), [json!("no_effect"), json!("unknown")]);
+    }
+
+    /// The second half of the record row, and P4. An interrupt cancels a
+    /// started `edit`. The call is `Unknown{Interrupted}`, so its role is
+    /// P, and the tool never runs it again.
+    ///
+    /// Under `Enforce` the call adds a pending entry, which crosses the
+    /// op. The interrupt message runs as the next op. Its call of `edit`
+    /// asks, and the reason names the entry. The approval releases the
+    /// call and keeps the entry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupted_shared_call_is_p() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            calls(&[("e1", EDIT, json!({"line": 1}))], 1),
+            calls(&[("e2", EDIT, json!({"line": 2}))], 1),
+            answer("edited", 1),
+        ];
+        let tools = Tools::new();
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, &tools));
+        let agent = AgentId::new("clerk", "e-1").unwrap();
+        let (mut runs, mut waits) = (Vec::new(), Vec::new());
+        sqlite::send(&mut rt, &agent, &AgentOp::message("edit it"), None).unwrap();
+        let step = drive(&mut rt, &agent, Some(&tools.started), &mut runs, &mut waits).await;
+        assert!(matches!(step, Step::Hung), "the edit started");
+
+        let urgent = AgentOp::urgent("edit line 2 instead", "m-2", Urgency::Interrupt);
+        sqlite::send(&mut rt, &agent, &urgent, Some("m-2")).unwrap();
+        drive(&mut rt, &agent, None, &mut runs, &mut waits).await;
+
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("edited"));
+        assert_eq!(tools.runs(), 2, "the interrupted edit never ran again");
+        // A declared class clamps to `Irreversible`, so the bound role of
+        // `edit` is P. The interrupted call lands P too, so it breaks no
+        // bound. The fold cases in `reversibility::landing` show the role.
+        assert_eq!(after.violations, 0, "the interrupted edit lands P");
+        assert!(after.demoted.is_empty(), "{:?}", after.demoted);
+        let pending = after
+            .unresolved
+            .get(EDIT)
+            .unwrap_or_else(|| panic!("the interrupted call is pending: {:?}", after.unresolved));
+        assert_eq!(pending.entries.len(), 1, "{pending:?}");
+        let entry = &pending.entries[0];
+        assert_eq!(entry.cause, UnknownCause::Interrupted);
+        assert_eq!(entry.call_id, "e1");
+        let gated = waits.iter().find(|(id, _)| id == "e2").map_or_else(
+            || panic!("e2 asks: {waits:?}"),
+            |(_, reason)| reason.as_str(),
+        );
+        assert!(gated.contains(&entry.signal), "{gated}");
+        end_and_replay(&mut rt, &agent, &runs).await;
+    }
+}
+
+/// The shadow pending set and the phase 2 counters (issue #3028).
+///
+/// Hub section 2.1 says that `Shadow` computes the pending set. It never
+/// gates, and it never persists. The run counts each unknown outcome by
+/// its cause, and each call that only the pending gate would ask for.
+///
+/// The app tool `send_x` declares `Irreversible` at `External`, so it is
+/// P. A waiver keeps its table cell at Allow. Its first run times out, and
+/// its second sends. The timeout commits the unit, so the pivot rule also
+/// asks for the second call. A call adds to one count only, and the
+/// pending gate wins that tie.
+#[cfg(feature = "sqlite")]
+mod shadow_pending {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, Approval, ChatRequest, ContentPart, FnTool, RevMode,
+        Tool, ToolEffect, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use serde_json::{Value, json};
+
+    use super::mode_read::{Emitted, series};
+    use crate::common::{Reply, TryFnModel, answer, calls, runtime};
+
+    /// The name of the app tool.
+    const SEND: &str = "send_x";
+
+    /// The app tool `send_x`. Its first run sleeps past the tool timeout,
+    /// and each later run sends.
+    fn send(runs: Arc<AtomicUsize>) -> Arc<dyn Tool> {
+        FnTool::new(
+            SEND,
+            "Send a message.",
+            json!({"type": "object"}),
+            move |_| {
+                let run = runs.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if run == 0 {
+                        tokio::time::sleep(Duration::from_mins(1)).await;
+                    }
+                    Ok::<Value, AgentError>(json!("sent"))
+                }
+            },
+        )
+        .effect(ToolEffect::External)
+        .reversibility(Reversibility::Irreversible)
+        .shared()
+    }
+
+    /// A native waiver of the `(External, Irreversible)` cell of `send_x`.
+    fn waiver() -> Waiver {
+        serde_json::from_value(json!({
+            "kind": "native",
+            "tool": SEND,
+            "scope": "external",
+            "class": "irreversible",
+            "sources": [WaiverSource::Run],
+            "expires_at": null,
+        }))
+        .unwrap()
+    }
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A harness whose model calls `send_x` once in each of two turns,
+    /// then answers. `mode` is the ceiling.
+    fn harness(mode: RevMode) -> AgentHarness {
+        let model = TryFnModel::new(|request| -> Reply {
+            let done = results(request);
+            if done < 2 {
+                let id = format!("s{}", done + 1);
+                calls(&[(id.as_str(), SEND, json!({"to": done}))], 1)
+            } else {
+                answer("done", 1)
+            }
+        });
+        let harness = AgentHarness::new(model)
+            .tool(send(Arc::new(AtomicUsize::new(0))))
+            .waiver(waiver())
+            .unwrap()
+            .tool_timeout(Duration::from_millis(50));
+        harness.reversibility_ceiling(mode).unwrap()
+    }
+
+    /// The task of a run that opts in to `mode`, with the waiver.
+    fn task(mode: Option<RevMode>) -> AgentTask {
+        let mut task = AgentTask::new("send it twice");
+        task.reversibility = mode;
+        task.waivers = vec![waiver()].into();
+        task.max_steps = 16;
+        task
+    }
+
+    /// The names of the scheduled activities in `events`.
+    fn scheduled(events: &[WorkflowEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drive `exec` to its end. Each approval wait is approved. Returns
+    /// the output of the run and the number of waits.
+    async fn drive(rt: &mut SqliteRuntime, exec: autumn_harvest::ExecutionId) -> (Value, usize) {
+        let mut waits = 0;
+        for _ in 0..64 {
+            match rt.run_until_blocked(exec).await.unwrap() {
+                RunState::WaitingSignal(signal) => {
+                    waits += 1;
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                RunState::InProgress | RunState::WaitingTimer => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                RunState::Completed(output) => return (output, waits),
+                other => panic!("the run did not complete: {other:?}"),
+            }
+        }
+        panic!("the run did not end");
+    }
+
+    /// Run the script to its end under a ceiling of `ceiling` and the
+    /// opt-in `opt_in`. Returns the output, the number of waits, the
+    /// history and the emitted series. The history replays strictly.
+    async fn run(
+        ceiling: RevMode,
+        opt_in: Option<RevMode>,
+    ) -> (Value, usize, Vec<WorkflowEvent>, Arc<Emitted>) {
+        let dir = tempfile::tempdir().unwrap();
+        let emitted = Arc::new(Emitted::default());
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(ceiling));
+        rt.set_metrics(emitted.clone());
+        let exec = sqlite::start(&mut rt, &task(opt_in)).unwrap();
+        let (output, waits) = drive(&mut rt, exec).await;
+        let events = rt.load_history(exec).unwrap();
+        let replayed = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(ceiling))
+            .with_execution_id(exec)
+            .replay_from_events(events.clone())
+            .await;
+        assert!(
+            matches!(replayed.status, ReplayStatus::ReplaySucceeded),
+            "{replayed}"
+        );
+        (output, waits, events, emitted)
+    }
+
+    /// The failing test of issue #3028. Under `Shadow` the timeout of the
+    /// first call counts one `Unknown{Timeout}`, and the next call counts
+    /// one would-be gate and no pivot Ask. The assumed approval opens unit
+    /// 2. Nothing parks, and no reconcile runs. The metrics hold the same
+    /// counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shadow_timeout_counts_one_unknown_and_one_would_be_gate() {
+        let (output, waits, events, emitted) = run(RevMode::Shadow, Some(RevMode::Shadow)).await;
+        let counted = &output["reversibility"];
+        assert_eq!(counted["unknown"], json!({"timeout": 1}), "{counted}");
+        assert_eq!(counted["pending_gates"], json!(1), "{counted}");
+        assert_eq!(counted.get("pivot_asks"), None, "{counted}");
+        assert_eq!(counted["units"], json!(2), "{counted}");
+        assert_eq!(waits, 0, "Shadow parks no call");
+        let names = scheduled(&events);
+        assert!(
+            !names.iter().any(|name| name == "agent_tool_reconcile"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name == "agent_approval_notice"),
+            "{names:?}"
+        );
+        assert_eq!(emitted.take(), series(counted), "{counted}");
+    }
+
+    /// Issue #3028. The same script with no opt-in, and with an opt-in
+    /// under a ceiling of `Off`, counts nothing and emits nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn off_adds_no_counter() {
+        for (ceiling, opt_in) in [
+            (RevMode::Shadow, None),
+            (RevMode::Off, Some(RevMode::Shadow)),
+        ] {
+            let (output, waits, _, emitted) = run(ceiling, opt_in).await;
+            assert!(output.get("reversibility").is_none(), "{output}");
+            assert_eq!(waits, 0);
+            assert!(emitted.take().is_empty());
+        }
+    }
+
+    /// Issue #3028. The counts mean the same under `Enforce`. The second
+    /// call parks for the pending gate and the pivot rule. It counts one
+    /// pending gate, and the approval opens unit 2.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enforce_counts_the_same_gates() {
+        let (output, waits, _, _) = run(RevMode::Enforce, Some(RevMode::Enforce)).await;
+        let counted = &output["reversibility"];
+        assert_eq!(counted["unknown"], json!({"timeout": 1}), "{counted}");
+        assert_eq!(counted["pending_gates"], json!(1), "{counted}");
+        assert_eq!(counted.get("pivot_asks"), None, "{counted}");
+        assert_eq!(counted["units"], json!(2), "{counted}");
+        assert_eq!(waits, 1, "{counted}");
+    }
+}
+
+/// Record row 8 (issue #3030). A model turn from an old worker drops the
+/// reversibility input, so it records no `classes`.
+#[cfg(feature = "sqlite")]
+mod unclassified {
+    use std::sync::Arc;
+
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentTask, ModelTurnRequest, RevMode, Rule, ToolEffect, ToolRules,
+        agent_loop_info, agent_model_turn_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use serde_json::{Value, json};
+
+    use crate::common::{Recorder, TryFnModel, answer, calls, recorded_tool, runtime};
+
+    /// The text of the first tool result of a request, if any.
+    fn first_result(request: &autumn_harvest_agent::ChatRequest) -> Option<String> {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|part| match part {
+                autumn_harvest_agent::ContentPart::ToolResult { content, .. } => {
+                    Some(content.clone())
+                }
+                _ => None,
+            })
+    }
+
+    /// A harness whose model calls the app `Internal` tool `note` once,
+    /// then answers with the text of the result. The app allows the call.
+    fn harness(recorder: &Arc<Recorder>, mode: RevMode) -> AgentHarness {
+        let model = TryFnModel::new(|request| {
+            first_result(request).map_or_else(
+                || calls(&[("c1", "note", json!({}))], 1),
+                |result| answer(&result, 1),
+            )
+        });
+        let harness = AgentHarness::new(model)
+            .tool(recorded_tool("note", ToolEffect::Internal, recorder))
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Internal, Rule::Allow),
+            ));
+        harness.reversibility_ceiling(mode).unwrap()
+    }
+
+    /// Register a model-turn activity that acts as an old worker. It drops
+    /// the reversibility input before the turn, so the turn records no
+    /// class.
+    fn old_model_turn(rt: &mut SqliteRuntime, harness: AgentHarness) {
+        let harness = Arc::new(harness);
+        rt.register_activity_with_body(&agent_model_turn_info(), move |input| {
+            let mut request: ModelTurnRequest =
+                serde_json::from_value(input).map_err(|err| err.to_string())?;
+            request.rev = None;
+            let harness = Arc::clone(&harness);
+            let handle = tokio::runtime::Handle::current();
+            let turn =
+                tokio::task::block_in_place(|| handle.block_on(harness.model_turn(request)))?;
+            serde_json::to_value(turn).map_err(|err| err.to_string())
+        });
+    }
+
+    /// Run one call under `mode` with an old model-turn worker. Returns the
+    /// answer, the counters of the report and the number of tool runs,
+    /// after a strict replay.
+    async fn run(mode: RevMode) -> (Value, Value, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(&recorder, mode));
+        old_model_turn(&mut rt, harness(&recorder, mode));
+        let mut task = AgentTask::new("go");
+        task.reversibility = Some(mode);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let RunState::Completed(output) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the run completes");
+        };
+        let replay = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(&Arc::new(Recorder::default()), mode))
+            .with_execution_id(exec)
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(replay.status, ReplayStatus::ReplaySucceeded),
+            "{replay}"
+        );
+        let runs = recorder.runs().len();
+        (
+            output["text"].clone(),
+            output["reversibility"].clone(),
+            runs,
+        )
+    }
+
+    /// Under `Enforce` the workflow denies each call of a turn with no
+    /// classes. The tool does not run, and the model reads "call the tool
+    /// again". Under `Shadow` the tool runs, and the turn counts as
+    /// unclassified in both modes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_with_no_classes_denies_under_enforce_and_counts_under_shadow() {
+        let (text, counted, runs) = run(RevMode::Enforce).await;
+        assert_eq!(runs, 0, "the denied call does not run");
+        let text = text.as_str().unwrap();
+        assert!(text.contains("call the tool again"), "{text}");
+        assert_eq!(counted["unclassified_turns"], json!(1), "{counted}");
+
+        let (text, counted, runs) = run(RevMode::Shadow).await;
+        assert_eq!(runs, 1, "a Shadow run keeps the decision");
+        assert!(
+            !text.as_str().unwrap().contains("call the tool again"),
+            "{text}"
+        );
+        assert_eq!(counted["unclassified_turns"], json!(1), "{counted}");
+    }
+}
+
+/// The `Enforce` ceiling of issue #3031. The builder accepts it once the
+/// phase 2 gate is green. A class with a `Declared` basis still reads
+/// `Irreversible`, because the clamp stays until phase 3.
+#[cfg(feature = "sqlite")]
+mod enforce_ceiling {
+    use std::sync::Arc;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{Basis, CeilingRefused, Reversibility};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentTask, Approval, ContentPart, RevMode, ToolEffect, ToolRules,
+        agent_loop_info, agent_model_turn_info, agent_tool_call_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use super::app_tool;
+    use crate::common::{TryFnModel, answer, calls, runtime};
+    use crate::pending_gate::drive;
+
+    /// The model: one call of `save`, then an answer.
+    fn model() -> Arc<TryFnModel> {
+        TryFnModel::new(|request| {
+            let answered = request
+                .messages
+                .iter()
+                .flat_map(|message| message.content.iter())
+                .any(|part| matches!(part, ContentPart::ToolResult { .. }));
+            if answered {
+                answer("saved", 1)
+            } else {
+                calls(&[("s1", "save", json!({}))], 1)
+            }
+        })
+    }
+
+    /// A harness whose app tool `save` declares `Clean`. The app policy
+    /// allows each call, so only the table asks.
+    fn harness() -> AgentHarness {
+        AgentHarness::new(model())
+            .policy(Arc::new(ToolRules::new()))
+            .tool(app_tool("save", ToolEffect::Write, Reversibility::Clean))
+    }
+
+    /// The value of each recorded side effect named `name`.
+    fn side_effects(events: &[WorkflowEvent], name: &str) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::SideEffectRecorded {
+                    name: Some(recorded),
+                    value,
+                    ..
+                } if recorded == name => Some(value.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The results of each completed activity named `activity`.
+    fn results(events: &[WorkflowEvent], activity: &str) -> Vec<Value> {
+        let scheduled: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled {
+                    activity_id, name, ..
+                } if name == activity => Some(*activity_id),
+                _ => None,
+            })
+            .collect();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityCompleted {
+                    activity_id,
+                    output,
+                    ..
+                } if scheduled.contains(activity_id) => Some(output.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The failing test of issue #3031. The builder accepts an `Enforce`
+    /// ceiling and still refuses `Unknown`. An opted-in run records
+    /// `Enforce` and passes the phase 2 patch. The table asks before the
+    /// app write, because its `Declared` class reads `Irreversible`. The
+    /// call runs once after its approval, and the run replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enforce_ceiling_is_accepted() {
+        let enforce = || {
+            harness()
+                .reversibility_ceiling(RevMode::Enforce)
+                .expect("phase 2 allows an Enforce ceiling")
+        };
+        assert_eq!(
+            harness()
+                .reversibility_ceiling(RevMode::Unknown)
+                .unwrap_err(),
+            CeilingRefused::Unknown
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), enforce());
+        let mut task = AgentTask::new("save it");
+        task.reversibility = Some(RevMode::Enforce);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let (end, waits) = drive(&mut rt, exec, |_, _, _| Approval::Approve).await;
+        assert!(matches!(end, RunState::Completed(_)), "{end:?}");
+        assert_eq!(
+            waits,
+            [(
+                "s1".to_owned(),
+                "the reversibility table asks before a write call of class irreversible".to_owned()
+            )]
+        );
+
+        let events = rt.load_history(exec).unwrap();
+        assert_eq!(
+            side_effects(&events, "agent.reversibility.mode"),
+            [json!("enforce")]
+        );
+        let markers: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::MarkerRecorded { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .filter(|name| name.starts_with("patch:agent_reversibility"))
+            .collect();
+        assert_eq!(
+            markers,
+            [
+                "patch:agent_reversibility",
+                "patch:agent_reversibility_unknown"
+            ]
+        );
+
+        let turns = results(&events, agent_model_turn_info().name);
+        let class = &turns[0]["classes"][0];
+        assert_eq!(
+            class["class"],
+            json!(Reversibility::Irreversible),
+            "{class}"
+        );
+        assert_eq!(class["declared"], json!(Reversibility::Clean), "{class}");
+        assert_eq!(class["basis"], json!(Basis::Declared), "{class}");
+        let outcomes = results(&events, agent_tool_call_info().name);
+        assert_eq!(outcomes.len(), 1, "the approved call runs once");
+        assert_eq!(outcomes[0]["kind"], json!("effect"), "{}", outcomes[0]);
+
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(enforce())
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
     }
 }

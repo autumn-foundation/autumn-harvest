@@ -317,7 +317,7 @@ it.
 | Scope | Reaches | Denied (`403`) |
 |---|---|---|
 | `read` | Every `ReadOnly` and `PublicSafe` route. | Every mutating route. |
-| `mutate` | Every route except the admin-only ones. | `POST /admin/tokens`, `DELETE /admin/tokens/{id}`, and the six agent answer routes `POST .../agent-answers/{approval,authorization,demotion}/{signal_name}`. |
+| `mutate` | Every route except the admin-only ones. | `POST /admin/tokens`, `DELETE /admin/tokens/{id}`, and the eight agent answer routes `POST .../agent-answers/{approval,authorization,demotion,reconcile}/{signal_name}`. |
 | `admin` | Every route. | Nothing. |
 
 The `read` gate uses the same `audit::CLASSIFIED_ROUTES` taxonomy as the

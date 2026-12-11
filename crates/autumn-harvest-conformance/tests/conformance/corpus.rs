@@ -30,6 +30,13 @@ use serde_json::{Value, json};
 use crate::commands::CommandKind as K;
 use crate::scenario::{Scenario, Step};
 
+pub use crate::dags::{
+    dag_binds_one_upstream, dag_compensation, dag_condition, dag_gate_times_out_and_continues,
+    dag_gate_times_out_and_fails, dag_map_collects_a_failure, dag_map_fail_fast_fails,
+    dag_maps_and_fails_fast, dag_merges_upstreams, dag_signal_gate, dag_task_options,
+    dag_task_times_out, dag_trigger_rules,
+};
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -42,7 +49,7 @@ fn err(e: impl std::fmt::Display) -> String {
 /// worker applies that jitter to an activity retry. `SQLite` waits the base
 /// delay (issue #2517). A positive backoff in the corpus must use this
 /// function.
-const fn exact(policy: RetryPolicy) -> RetryPolicy {
+pub const fn exact(policy: RetryPolicy) -> RetryPolicy {
     policy.with_jitter(JitterPolicy::None)
 }
 
@@ -96,6 +103,38 @@ pub async fn very_slow_retry(ctx: &ActivityContext, n: i64) -> Result<i64, Strin
     Ok(n)
 }
 
+/// Returns `ActivityContext::earlier_starts` (issue #3016).
+#[activity(retry = RetryPolicy::fixed(2, Duration::ZERO))]
+pub async fn reports_earlier_starts(ctx: &ActivityContext, _n: i64) -> Result<u32, String> {
+    Ok(ctx.earlier_starts())
+}
+
+/// Waits on its first start until a cancel, then fails. A later start
+/// returns 1 (issue #3016).
+///
+/// A Postgres drain cancels the wait, and the failure gives the claim back.
+/// `SQLite` drops the waiting body. Each backend counts its own number of
+/// earlier starts, so the result says only that it counted one.
+///
+/// A second start that counts no earlier start returns 0 at once. The wait
+/// also ends after ten seconds with 0. So a missed count fails the scenario
+/// and never hangs the suite.
+#[activity(retry = RetryPolicy::fixed(3, Duration::ZERO))]
+pub async fn hangs_on_its_first_start(ctx: &ActivityContext, _n: i64) -> Result<u32, String> {
+    if ctx.earlier_starts() == 0 {
+        let hung_before = FIRST_START_HUNG.swap(true, Ordering::SeqCst);
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !ctx.is_cancelled() {
+            if hung_before || std::time::Instant::now() >= end {
+                return Ok(0);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        return Err("the first start was cancelled".to_owned());
+    }
+    Ok(ctx.earlier_starts().min(1))
+}
+
 /// A local activity that doubles its input.
 #[activity(local = true, retry = RetryPolicy::fixed(2, Duration::ZERO))]
 pub async fn local_double(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -133,7 +172,22 @@ fn gated_activities() -> Vec<ActivityInfo> {
 pub fn all_activities() -> Vec<ActivityInfo> {
     let mut all = shared_activities();
     all.push(gated_retry_info());
+    all.extend(crate::dags::activities());
     all
+}
+
+/// Set when `hangs_on_its_first_start` waits on its first start.
+static FIRST_START_HUNG: AtomicBool = AtomicBool::new(false);
+
+/// Reset the hang flag. Each run of a scenario registers its activities
+/// first.
+fn reclaim_activities() -> Vec<ActivityInfo> {
+    FIRST_START_HUNG.store(false, Ordering::SeqCst);
+    shared_activities()
+}
+
+fn first_start_hung() -> bool {
+    FIRST_START_HUNG.load(Ordering::SeqCst)
 }
 
 fn open_retry_gate() {
@@ -149,6 +203,8 @@ fn shared_activities() -> Vec<ActivityInfo> {
         slow_retry_info(),
         very_slow_retry_info(),
         local_double_info(),
+        reports_earlier_starts_info(),
+        hangs_on_its_first_start_info(),
     ]
 }
 
@@ -655,6 +711,37 @@ pub fn race_activity_wins() -> Scenario {
     .activities(shared_activities)
 }
 
+// ── Earlier starts (issue #3016) ─────────────────────────────────────────────
+
+#[workflow]
+pub async fn counts_earlier_starts(ctx: &WorkflowContext, n: i64) -> Result<Vec<u32>, String> {
+    let first = ctx
+        .execute_activity(&reports_earlier_starts_info(), n)
+        .await
+        .map_err(err)?;
+    let reclaimed = ctx
+        .execute_activity(&hangs_on_its_first_start_info(), n)
+        .await
+        .map_err(err)?;
+    Ok(vec![first, reclaimed])
+}
+
+/// A first claim counts no earlier start. A claim after a reclaim counts at
+/// least one, on each backend.
+pub fn earlier_starts_counts_a_reclaim() -> Scenario {
+    Scenario::new(
+        "earlier_starts_counts_a_reclaim",
+        "counts_earlier_starts",
+        || vec![counts_earlier_starts_info()],
+        &[K::ScheduleActivity],
+    )
+    .activities(reclaim_activities)
+    .output(json!([0, 1]))
+    .step(Step::Reclaim {
+        hung: first_start_hung,
+    })
+}
+
 // ── Side effects, markers, bookkeeping ──────────────────────────────────────
 
 #[workflow]
@@ -1031,12 +1118,39 @@ pub async fn acquires_beside_timer(ctx: &WorkflowContext, _n: i64) -> Result<(),
 
 /// A mutex acquire that shares its batch with a timer.
 ///
-/// Postgres accepts it. `SQLite` cannot replay the grant in that position.
+/// `ctx.timer` emits `StartTimer`. Postgres refuses an acquire beside it too.
 pub fn rejects_acquire_beside_timer() -> Scenario {
     Scenario::new(
         "rejects_acquire_beside_timer",
         "acquires_beside_timer",
         || vec![acquires_beside_timer_info()],
+        &[],
+    )
+    .rejected("AcquireMutex")
+}
+
+#[workflow]
+pub async fn acquires_beside_cancellable_timer(
+    ctx: &WorkflowContext,
+    _n: i64,
+) -> Result<(), String> {
+    let gate = ctx.start_timer("gate", 1);
+    let (guard, fired) = tokio::join!(ctx.mutex("k").acquire(), gate.await_fire());
+    fired.map_err(err)?;
+    guard.map_err(err)?.release();
+    Ok(())
+}
+
+/// A mutex acquire that shares its batch with the await of a cancellable
+/// timer.
+///
+/// The await emits `ArmTimer` for firing. Postgres treats that command as
+/// bookkeeping, so it accepts the batch. `SQLite` refuses it.
+pub fn rejects_acquire_beside_cancellable_timer() -> Scenario {
+    Scenario::new(
+        "rejects_acquire_beside_cancellable_timer",
+        "acquires_beside_cancellable_timer",
+        || vec![acquires_beside_cancellable_timer_info()],
         &[],
     )
     .rejected("AcquireMutex")
@@ -1059,6 +1173,31 @@ pub fn rejects_local_activity_beside_timer() -> Scenario {
         "rejects_local_activity_beside_timer",
         "local_beside_timer",
         || vec![local_beside_timer_info()],
+        &[],
+    )
+    .activities(shared_activities)
+    .rejected("RunLocalActivity")
+}
+
+#[workflow]
+pub async fn joins_two_local_activities(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
+    let info = local_double_info();
+    let (a, b) = tokio::join!(
+        ctx.execute_local_activity::<_, i64>(&info, n),
+        ctx.execute_local_activity::<_, i64>(&info, n + 1),
+    );
+    Ok(a.map_err(err)? + b.map_err(err)?)
+}
+
+/// Two local activities in one batch.
+///
+/// Postgres runs the last one inline and the others on a later cycle.
+/// `SQLite` runs one local activity per batch.
+pub fn rejects_two_local_activities() -> Scenario {
+    Scenario::new(
+        "rejects_two_local_activities",
+        "joins_two_local_activities",
+        || vec![joins_two_local_activities_info()],
         &[],
     )
     .activities(shared_activities)
@@ -1277,6 +1416,60 @@ pub async fn joins_external_and_timer(ctx: &WorkflowContext, _n: i64) -> Result<
     );
     nap.map_err(err)?;
     reply.map_err(err)
+}
+
+#[workflow]
+pub async fn joins_external_and_cancellable_timer(
+    ctx: &WorkflowContext,
+    _n: i64,
+) -> Result<Value, String> {
+    let gate = ctx.start_timer("gate", 1);
+    let (reply, fired) = tokio::join!(
+        ctx.execute_activity_external("bridge", json!({}), "default", 60),
+        gate.await_fire(),
+    );
+    fired.map_err(err)?;
+    reply.map_err(err)
+}
+
+/// An external activity that shares its batch with the await of a
+/// cancellable timer.
+///
+/// Postgres treats the `ArmTimer` of the await as bookkeeping, so it accepts
+/// the batch. `SQLite` refuses it.
+pub fn rejects_external_beside_cancellable_timer() -> Scenario {
+    Scenario::new(
+        "rejects_external_beside_cancellable_timer",
+        "joins_external_and_cancellable_timer",
+        || vec![joins_external_and_cancellable_timer_info()],
+        &[],
+    )
+    .rejected("ScheduleExternalActivity")
+}
+
+#[workflow]
+pub async fn marks_after_external(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
+    let (reply, seven) = tokio::join!(
+        ctx.execute_activity_external("bridge", json!({}), "default", 60),
+        async { ctx.side_effect("seven", || 7) },
+    );
+    let seven: i64 = seven.map_err(err)?;
+    let reply = reply.map_err(err)?;
+    Ok(json!({ "reply": reply, "seven": seven }))
+}
+
+/// A side effect that follows an external activity in its batch.
+///
+/// Postgres treats a side effect as bookkeeping, so it accepts the batch.
+/// `SQLite` refuses it.
+pub fn rejects_side_effect_after_external() -> Scenario {
+    Scenario::new(
+        "rejects_side_effect_after_external",
+        "marks_after_external",
+        || vec![marks_after_external_info()],
+        &[],
+    )
+    .rejected("ScheduleExternalActivity")
 }
 
 /// An external activity that shares its batch with a timer.

@@ -508,11 +508,12 @@
 //!     silently REJECT an input that the workflow declared acceptable. The
 //!     rejection surfaces the divergence at setup, not as a surprising runtime
 //!     `PayloadTooLarge`.
+//! - **IGNORED, a gap:** `sla` (#487). There is no scanner, so no
+//!   `harvest.workflow.sla_breached` metric. The lifecycle of the run does not
+//!   change. Issue #2946 ports the scanner.
 //! - **ACCEPTED, inert:** pure metadata or observability. Execution never
 //!   consults these fields here, so ignoring them is harmless, NOT
 //!   silently-wrong.
-//!   - `sla` (#487). There is no scanner, so no `harvest.workflow.sla_breached`
-//!     metric. The run's lifecycle is unaffected either way.
 //!   - `owner` / `runbook_url` / `severity` (#372).
 //!   - `description` + `input_schema` / `output_schema` / `error_schema` (#373):
 //!     HTTP-edge discovery and validation. This backend has no HTTP edge.
@@ -531,9 +532,13 @@
 //!   neither honors nor rejects it. This backend drops it silently. A
 //!   continue-as-new chain (issue #2023) therefore runs with no chain cap.
 //!
-//! Honoring the rejected admission gates is real, out-of-v0.1-scope work tracked
-//! as issue #1068 follow-ups — hence rejection rather than a partial,
-//! silently-wrong implementation.
+//! Postgres honors `sla` and `chain_execution_timeout`, so each one is a gap.
+//! The parity guard of the runtime lists each refused or ignored field with
+//! its issue. It fails on a field that it does not list. See "The parity
+//! guard" in `docs/sqlite-backend.md`.
+//!
+//! Issue #2936 ports the rejected admission gates. Until then each one is
+//! rejected, not run as a partial, silently-wrong implementation.
 //!
 //! ## Unsupported `ActivityInfo`-level features — honored or rejected at registration
 //!
@@ -569,7 +574,8 @@
 //!     (a per-attempt post-execution `ActivityTimedOut { StartToClose }`). The
 //!     timeout is terminal here. Postgres retries it per the retry policy (issue
 //!     #1809, ADR 0005).
-//!   - `default_queue` — recorded on the task row (single-writer routing is a no-op).
+//!   - `default_queue` — recorded on the task row. Its routing is a gap: one
+//!     writer drains every queue. Issue #2948 ports it.
 //!   - `is_local` — the body runs inline as a local activity (issue #2029).
 //! - **REJECTED:** each is a dispatch-admission or cross-worker semantic with no
 //!   single-writer analog, or a cap raiser. A cap raiser would otherwise silently
@@ -850,6 +856,7 @@ mod agent_store;
 pub mod append_only;
 mod auth;
 mod composition;
+mod entity_state;
 mod error;
 mod external_task;
 pub mod fleet_epoch;
@@ -863,6 +870,7 @@ mod operator;
 mod overlay_log;
 mod query;
 mod queue;
+mod refusal;
 mod retention;
 mod runtime;
 mod schedule;
@@ -887,6 +895,7 @@ pub use crate::auth::{
     AuditFilter, AuditRow, MAX_AUDIT_PAGE, NewAuditRow, NewDeadLetter, NewToken, SqliteAuthStore,
     StoredToken,
 };
+pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
@@ -909,9 +918,10 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
-    ActivityBody, ActivitySpec, AdmittedUpdate, ExecutionOutcome, LedgerActivityBody, PassReport,
-    RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRuntime, StartOptions,
-    StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    ActivityBody, ActivitySpec, AdmittedUpdate, ContextActivityBody, ContextFn, ExecutionOutcome,
+    LedgerActivityBody, PassReport, RunState, SignalDelivery, SignalWithStart,
+    SignalWithStartOutcome, SqliteRuntime, StartOptions, StartOutcome,
+    UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
 pub use crate::statement_trace::StatementTrace;

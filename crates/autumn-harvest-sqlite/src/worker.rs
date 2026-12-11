@@ -41,8 +41,8 @@ use autumn_harvest::context::{ActivityIdentity, SharedState};
 use autumn_harvest::llm_ledger::LlmCall;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::{
-    ActivityContext, ActivityExecId, ActivityHandlerFn, ExecutionId, TimeoutType, TimerId,
-    WorkflowCommand, WorkflowEvent, WorkflowHistoryPolicy,
+    ActivityContext, ActivityExecId, ExecutionId, TimeoutType, TimerId, WorkflowCommand,
+    WorkflowEvent, WorkflowHistoryPolicy,
 };
 use jiff::Timestamp;
 use rusqlite::Connection;
@@ -51,7 +51,7 @@ use tokio::sync::mpsc;
 
 use crate::error::SqliteResult;
 use crate::queue::{self, ClaimedTask};
-use crate::runtime::{ActivityRunner, ActivitySpec, LedgerActivityBody};
+use crate::runtime::{ActivityRunner, ActivitySpec, ContextFn, LedgerActivityBody};
 use crate::store;
 
 /// Run all ready work for `exec_id` at logical time `now`.
@@ -217,7 +217,13 @@ pub async fn drain_ready(
             }
             ActivityRunner::Handler(handler) => {
                 let ctx = activity_context(exec_id, owner, &task, claim_now, max_attempts);
-                let (result, calls) = run_handler(conn, *handler, ctx, &task).await;
+                let (result, calls) = run_handler(conn, handler, ctx, &task).await;
+                llm_calls = calls;
+                result
+            }
+            ActivityRunner::Context(body) => {
+                let ctx = activity_context(exec_id, owner, &task, claim_now, max_attempts);
+                let (result, calls) = run_handler(conn, body.as_ref(), ctx, &task).await;
                 llm_calls = calls;
                 result
             }
@@ -464,6 +470,10 @@ const HEARTBEAT_CHANNEL_CAPACITY: usize = 16;
 /// The values match the Postgres worker for one process. `attempt` is 1-based.
 /// `previous_failure` is set on a retry only. The returned receiver gets every
 /// heartbeat of the attempt.
+///
+/// `earlier_starts` is `task.attempt + task.reclaims` (issue #3016). Each
+/// consumed attempt ran the body. Each reclaim followed a claim whose body may
+/// have run, and it consumed no attempt.
 fn activity_context(
     exec_id: ExecutionId,
     owner: &RunOwner<'_>,
@@ -496,6 +506,7 @@ fn activity_context(
         task.schedule_to_close_at,
     ))
     .with_attempt(attempt)
+    .with_earlier_starts(task.attempt.saturating_add(task.reclaims))
     .with_max_attempts(max_attempts)
     .with_previous_failure(if attempt > 1 {
         task.last_error.clone()
@@ -543,7 +554,7 @@ fn attempt_deadline(
 #[allow(clippy::needless_pass_by_ref_mut)]
 async fn run_handler(
     conn: &mut Connection,
-    handler: ActivityHandlerFn,
+    handler: &ContextFn,
     (ctx, mut heartbeats): (ActivityContext, mpsc::Receiver<Value>),
     task: &ClaimedTask,
 ) -> (Result<Value, String>, Vec<LlmCall>) {
@@ -1392,7 +1403,7 @@ pub async fn run_local_attempt(
             llm_calls = calls;
             result
         }
-        ActivityRunner::Handler(handler) => {
+        ActivityRunner::Handler(_) | ActivityRunner::Context(_) => {
             let identity = ActivityIdentity::new(
                 exec_id,
                 owner.workflow_id,
@@ -1408,7 +1419,7 @@ pub async fn run_local_attempt(
                 .with_max_attempts(run.max_attempts())
                 .with_deadline(deadline)
                 .with_previous_failure(previous_failure);
-            let body = run_local_handler(*handler, &ctx, run.input.clone());
+            let body = run_local_handler(&spec.body, &ctx, run.input.clone());
             let Some(result) = within_budget(body, budget).await else {
                 return (Err(local_timeout_error(run, budget)), Vec::new());
             };
@@ -1497,7 +1508,7 @@ where
 /// Await one local `#[activity]` handler, and contain a panic in the call
 /// or in a poll (issue #2029).
 async fn run_local_handler(
-    handler: ActivityHandlerFn,
+    runner: &ActivityRunner,
     ctx: &ActivityContext,
     input: Value,
 ) -> Result<Value, String> {
@@ -1505,6 +1516,14 @@ async fn run_local_handler(
         Err(handler_panic_activity_envelope(
             autumn_harvest::error::panic_message(payload),
         ))
+    };
+    let handler: &ContextFn = match runner {
+        ActivityRunner::Handler(handler) => handler,
+        ActivityRunner::Context(body) => body.as_ref(),
+        // The caller runs a closure body inline, so it never reaches here.
+        ActivityRunner::Closure(_) | ActivityRunner::Ledger(_) => {
+            return Err("a closure activity has no async handler".to_owned());
+        }
     };
     let call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(ctx, input)));
     let mut body = match call {
@@ -1807,6 +1826,7 @@ mod tests {
             queue: "default".to_string(),
             heartbeat_details: None,
             last_error: None,
+            reclaims: 0,
         }
     }
 

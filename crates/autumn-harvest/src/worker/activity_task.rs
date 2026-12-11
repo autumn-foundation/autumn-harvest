@@ -792,6 +792,9 @@ pub(super) async fn process_activity_task(
     .with_metrics(registry.telemetry().metrics.clone())
     .with_idempotency_key(IdempotencyKey::from_activity_exec_id(activity_id))
     .with_attempt(task_attempt(task))
+    // The getter takes the larger of this count and `attempt - 1` (issue
+    // #3015). Only a redrive row brings a count, from its full-history start.
+    .with_earlier_starts(started.earlier_starts)
     .with_max_attempts(u32::try_from(task.max_attempts.max(1)).unwrap_or(1))
     .with_previous_failure(if task_attempt(task) > 1 {
         // task.error carries the human-readable message from the previous

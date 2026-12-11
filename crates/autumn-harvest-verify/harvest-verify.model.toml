@@ -84,11 +84,11 @@
 # model error, not a warning, because an unexplained rule is how a model rots.
 #
 # The version string is printed with every verdict ("no non-determinism found,
-# under model 2026.12.10, up to boundaries ..."), so a verdict can always be
+# under model 2026.12.11, up to boundaries ..."), so a verdict can always be
 # traced to the rules that produced it. Bump the date component when rows change,
 # or when the analysis gives another structure manifest for the same MIR.
 
-version = "2026.12.10"
+version = "2026.12.11"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # AMBIENT TYPES — statics of these types are taint roots
@@ -1819,6 +1819,10 @@ reason = "context/workflow/info.rs; workflow-execution identity metadata, fixed 
 path = "attempt"
 receiver = "ActivityContext"
 reason = "Activity-side: 1-based attempt number for this activity execution (context/activity/info.rs)."
+[[non_sink]]
+path = "earlier_starts"
+receiver = "ActivityContext"
+reason = "Activity-side: context/activity/info.rs; the earlier claims whose handler may have started (issue #3015). The worker sets it from the claim row and the start transaction before the handler runs. It is a const read, and no workflow command."
 [[non_sink]]
 path = "previous_failure"
 receiver = "ActivityContext"
