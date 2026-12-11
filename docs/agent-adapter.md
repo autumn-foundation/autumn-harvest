@@ -855,6 +855,10 @@ then needs a person. The gate keys on the tool name only.
   The key goes when the map is empty. An overflow flag keeps it until
   `clear_all`, and an ask-once state keeps it until the next approval. A
   durable agent sets it again at each op, so it crosses continue-as-new.
+- Under `Shadow`, in a run that passed the patch, the workflow folds a
+  shadow pending set (issue #3028). It never gates, drains no signal and
+  is not stored, so each run and each op starts it empty. It only feeds
+  the `pending_gates` count, which shows how often `Enforce` would ask.
 
 `tool_reconcile:` is a reserved prefix, so no generic signal ingress
 delivers it. Until the answer routes of issue #3029 land, an embedder sends
@@ -4710,8 +4714,13 @@ first op whose mode is not `Off`, and an `Off` op after it adds nothing.
 - each call, by scope, declared class and basis, in `calls`, and its
   attended subset in `attended_calls`;
 - the load that the reversibility terms add over the app layers, in
-  `would_ask`, `would_deny`, `pivot_asks`, `speculative_refusals` and
-  `receiver_refusals`. A call adds to one of them at most;
+  `would_ask`, `would_deny`, `pivot_asks`, `speculative_refusals`,
+  `receiver_refusals` and `pending_gates`. A call adds to one of them at
+  most. When the pending gate and the pivot rule both ask, the call counts
+  in `pending_gates` (issue #3028);
+- the outcomes whose kind is `Unknown`, by cause, in `unknown` (issue
+  #3028). Only a run that passed the `agent_reversibility_unknown` patch
+  counts them;
 - `units`, `opaque_steps`, `violations`, `unclassified_turns`,
   `unclassified_outcomes`, `shadow_starts` and `demotions_cleared`.
 
@@ -4722,8 +4731,10 @@ and the rule of the added load. A count is skipped when it is zero, so a
 
 The workflow emits the counters as the `harvest.agent.reversibility.calls`,
 `harvest.agent.reversibility.would_ask`,
-`harvest.agent.reversibility.would_deny` and
-`harvest.agent.reversibility.events` counters. The `mode` label is
+`harvest.agent.reversibility.would_deny`,
+`harvest.agent.reversibility.events` and
+`harvest.agent.reversibility.unknown_outcomes` counters. The last one has
+the label `reason`, the cause of the outcome. The `mode` label is
 `shadow` or `enforce`. No label holds a tool name, an agent kind or a run
 id. `agent_loop` emits once at the end of its run. A durable op emits when
 it opens and before it folds. The durable replay check gates each emit, so a replay

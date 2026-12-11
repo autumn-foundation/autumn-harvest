@@ -87,4 +87,13 @@ impl<'a> AgentReversibilityMetrics<'a> {
             recorder.record_agent_reversibility_event(mode, kind, count);
         }
     }
+
+    /// Add `count` unknown outcomes of one cause to
+    /// [`METRIC_AGENT_REVERSIBILITY_UNKNOWN_OUTCOMES`](super::METRIC_AGENT_REVERSIBILITY_UNKNOWN_OUTCOMES)
+    /// (issue #3028).
+    pub fn unknown_outcomes(&self, mode: &'static str, reason: &'static str, count: u64) {
+        if let Some(recorder) = self.recorder.filter(|_| count > 0) {
+            recorder.record_agent_reversibility_unknown_outcomes(mode, reason, count);
+        }
+    }
 }

@@ -497,6 +497,11 @@ pub(crate) struct Tree {
     /// 2 patch adds to it, so any other run keeps it empty. Inline children
     /// share it. Each entry is rebuilt from history on replay.
     pub(crate) unresolved: Unresolveds,
+    /// The shadow pending set of a `Shadow` run that passed the phase 2
+    /// patch (issue #3028). It folds as the pending state of `Enforce`
+    /// would, but it never gates a call, and no store keeps it. Each run
+    /// and each durable op starts it empty. Only the counters read it.
+    pub(crate) shadow_pending: Unresolveds,
 }
 
 /// The sender side of durable peer messages (issue #2269).
@@ -945,6 +950,7 @@ fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun
         demoted: BTreeMap::new(),
         violations: 0,
         unresolved: Unresolveds::new(),
+        shadow_pending: Unresolveds::new(),
     }
 }
 
@@ -2535,12 +2541,15 @@ async fn decide(
     call: ToolCall,
     decision: ToolDecision,
 ) -> Result<ToolOutcome, String> {
-    let decision = park(tree, slot, decision);
-    let decision = pending_gate(ctx, run, tree, &call.name, decision)?;
+    let probe = run.task.probe.is_some();
+    let pending = pending_gated(ctx, tree, &call.name)?;
+    let sole = pending_load(tree, slot, &decision, pending, probe);
+    let decision = park(tree, slot, decision, sole);
+    let decision = pending_gate(tree, &call.name, decision, probe);
     match decision {
         ToolDecision::Allow => {
             slot.exercise(tree);
-            let step = UnitStep::start(tree, slot, &call.name, false);
+            let step = UnitStep::start(tree, slot, &call.name, false, sole);
             let (outcome, path) = run_tool(ctx, run, progress, tree, slot, call).await?;
             UnitStep::finish(step, tree, path.reached(&outcome));
             Ok(outcome)
@@ -2558,7 +2567,10 @@ async fn decide(
 /// of hub section 1.5. The Ask counts in `pivot_asks` here, when it is
 /// the only term that asks. The approval then adds no second count. A
 /// tree under `Shadow`, or with the mode `Off`, keeps the decision.
-fn park(tree: &mut Tree, slot: Slot<'_>, decision: ToolDecision) -> ToolDecision {
+///
+/// `pending` says that the call counted in `pending_gates`. The pivot Ask
+/// then counts nothing, so the added-load counts stay disjoint.
+fn park(tree: &mut Tree, slot: Slot<'_>, decision: ToolDecision, pending: bool) -> ToolDecision {
     let Some(bound) = slot.bound else {
         return decision;
     };
@@ -2571,32 +2583,32 @@ fn park(tree: &mut Tree, slot: Slot<'_>, decision: ToolDecision) -> ToolDecision
         ToolDecision::RequireApproval { .. } => Gate::Ask,
         ToolDecision::Deny { .. } => Gate::Deny,
     };
-    if !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
+    if !pending && !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
         tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
     }
     tree.unit.park(gate, decision)
 }
 
-/// The decision of a call after the pending gate (issue #3024).
+/// Whether the pending state of the tree gates the next call of `tool`
+/// (issues #3024 and #3028).
 ///
-/// Only a run under `Enforce` that passed the phase 2 patch gates. Before
-/// it decides, the workflow drains the answer signal of each entry of the
-/// tool, so an answer that arrived lifts its entry first. The kernel gate
-/// then asks, or refuses at once in a probe. Any other run, and a tool
-/// with nothing pending, keeps the decision and reads no signal.
+/// - Under `Enforce` with the phase 2 patch, the workflow first drains the
+///   answer signal of each entry of the tool. An answer that arrived lifts
+///   its entry first.
+/// - Under `Shadow` with the patch, the shadow pending set answers. It
+///   drains no signal.
+/// - Any other run, and a tool with nothing pending, reads no signal and
+///   is not gated.
 ///
 /// # Errors
 ///
 /// Returns the engine error of a failed drain.
-fn pending_gate(
-    ctx: &WorkflowContext,
-    run: Run<'_>,
-    tree: &mut Tree,
-    tool: &str,
-    decision: ToolDecision,
-) -> Result<ToolDecision, String> {
+fn pending_gated(ctx: &WorkflowContext, tree: &mut Tree, tool: &str) -> Result<bool, String> {
+    if shadows(tree.mode) {
+        return Ok(pending::gates(&tree.shadow_pending, tool));
+    }
     if !reconciles(tree.mode) || !tree.unresolved.contains_key(tool) {
-        return Ok(decision);
+        return Ok(false);
     }
     for name in pending::answer_signals(&tree.unresolved, tool) {
         for payload in ctx
@@ -2609,13 +2621,49 @@ fn pending_gate(
     // The map held this tool, so an answer that empties it clears the
     // attribute (issue #3026).
     mark_unresolved(ctx, true, &tree.unresolved);
-    let probe = run.task.probe.is_some();
-    Ok(pending_decision(
-        decision,
-        tree.unresolved.get(tool),
-        tool,
-        probe,
-    ))
+    Ok(pending::gates(&tree.unresolved, tool))
+}
+
+/// Count the call in `pending_gates` when the pending gate asks for it and
+/// no stricter term adds load (issue #3028). Returns whether it counted.
+///
+/// The count follows hub section 1.3. Terms 1 and 3 and the app layers
+/// must allow the call. A pivot-rule Ask does not stop the count. The
+/// pending gate then wins the tie, as its text leads the reason of the
+/// notice. In a probe the gate refuses, and the speculative rule refuses
+/// first, so a probe counts nothing here.
+fn pending_load(
+    tree: &mut Tree,
+    slot: Slot<'_>,
+    decision: &ToolDecision,
+    pending: bool,
+    probe: bool,
+) -> bool {
+    let Some(bound) = slot.bound else {
+        return false;
+    };
+    let sole = pending
+        && !probe
+        && !bound.refused
+        && bound.table == Gate::Allow
+        && matches!(decision, ToolDecision::Allow);
+    if sole {
+        tree.rev.pending_gates = tree.rev.pending_gates.saturating_add(1);
+    }
+    sole
+}
+
+/// The decision of a call after the pending gate (issue #3024).
+///
+/// Only a run under `Enforce` that passed the phase 2 patch gates.
+/// [`pending_gated`] drained the answers first. The kernel gate then asks,
+/// or refuses at once in a probe. Any other run, and a tool with nothing
+/// pending, keeps the decision.
+fn pending_gate(tree: &Tree, tool: &str, decision: ToolDecision, probe: bool) -> ToolDecision {
+    if !reconciles(tree.mode) {
+        return decision;
+    }
+    pending_decision(decision, tree.unresolved.get(tool), tool, probe)
 }
 
 /// Wait for a decision on one gated call, then run it or refuse it.
@@ -2724,7 +2772,7 @@ async fn approved_call(
     }
     slot.exercise(tree);
     slot.release(tree);
-    let step = UnitStep::start(tree, slot, &call.name, true);
+    let step = UnitStep::start(tree, slot, &call.name, true, false);
     let (outcome, path) = run_tool(ctx, run, progress, tree, slot, call).await?;
     UnitStep::finish(step, tree, path.reached(&outcome));
     Ok(outcome)
@@ -2798,14 +2846,21 @@ impl<'a> UnitStep<'a> {
     /// A pivot-rule Ask counts in `pivot_asks` when it is the only term
     /// that asks. A call that a person approved had an Ask before, so it
     /// adds no load here. Under `Enforce` [`park`] counted that Ask. Under
-    /// `Shadow` the run treats the Ask as approved.
-    fn start(tree: &mut Tree, slot: Slot<'a>, tool: &str, approved: bool) -> Option<Self> {
+    /// `Shadow` the run treats the Ask as approved. A call that counted in
+    /// `pending_gates` counts no pivot Ask either (issue #3028).
+    fn start(
+        tree: &mut Tree,
+        slot: Slot<'a>,
+        tool: &str,
+        approved: bool,
+        pending: bool,
+    ) -> Option<Self> {
         let bound = slot.bound?;
         let gate = tree.unit.gate(bound.class.as_ref());
         let recorded = if approved { Gate::Ask } else { Gate::Allow };
         // A call that a run rule refused counted there. Under `Shadow` it
         // runs, but its pivot Ask adds no second load.
-        if !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
+        if !pending && !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
             tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
         }
         let unapproved = tree.unit.dispatch(gate, approved, &mut tree.rev);
@@ -2840,6 +2895,7 @@ impl<'a> UnitStep<'a> {
             if matches!(reached, Reached::Ran(outcome) if outcome.class.is_none()) {
                 tree.rev.unclassified_outcomes = tree.rev.unclassified_outcomes.saturating_add(1);
             }
+            count_unknown(tree.mode, &reached, &mut tree.rev);
             tree.unit.settle(role, violation, &mut tree.rev);
             if violation {
                 tree.violations = kernel::strike(tree.violations, true);
@@ -3093,11 +3149,17 @@ async fn run_tool(
     // Only a run that may reconcile keeps a copy of the request (issue
     // #3023). Any other run pays no clone.
     let kept = reconciles(tree.mode).then(|| request.clone());
+    // Only a `Shadow` run with the patch keeps the facts of its shadow
+    // entry (issue #3028).
+    let shadow = shadows(tree.mode).then(|| Called::of(&request));
     let (outcome, path) = authorized_call(ctx, run, progress, slot, tree.mode, request).await?;
     let outcome = match kept {
         Some(request) => settle_call(ctx, task, tree, slot, request, outcome, path).await?,
         None => outcome,
     };
+    if let Some(call) = shadow {
+        note_shadow(tree, slot, call, &outcome, path);
+    }
     Ok((outcome, path))
 }
 
@@ -3125,11 +3187,7 @@ async fn settle_call(
     if !matches!(path, Path::Ran | Path::Interrupted) {
         return Ok(outcome);
     }
-    let call = Called {
-        tool: request.call.name.clone(),
-        id: request.call.id.clone(),
-        step: request.step,
-    };
+    let call = Called::of(&request);
     let outcome = if path == Path::Ran {
         settle_unknown(ctx, task, tree.mode, request, outcome).await?
     } else {
@@ -3174,17 +3232,29 @@ struct Called {
     step: u32,
 }
 
-/// Add the merged outcome of a dispatched call to the pending state of its
-/// tool (issue #3024).
+impl Called {
+    /// The facts of the call that `request` dispatches.
+    fn of(request: &ToolCallRequest) -> Self {
+        Self {
+            tool: request.call.name.clone(),
+            id: request.call.id.clone(),
+            step: request.step,
+        }
+    }
+}
+
+/// The pending entry of a dispatched call, with the kind that the workflow
+/// read. `None` when the run did not pass the phase 2 patch.
 ///
-/// The workflow reads the kind with [`read_kind`]. Only a kind that stays
-/// `Unknown` under `Enforce` adds an entry. A kind that the workflow
-/// derived has no facts, so its cause is `ToolError`. That outcome is an
-/// error of a tool that may have acted.
-fn note_unresolved(tree: &mut Tree, slot: Slot<'_>, call: Called, outcome: &ToolOutcome) {
-    let Some(read) = read_kind(tree.mode, outcome) else {
-        return;
-    };
+/// A kind that the workflow derived has no facts, so its cause is
+/// `ToolError`. That outcome is an error of a tool that may have acted.
+fn unresolved_entry(
+    mode: RevRun,
+    slot: Slot<'_>,
+    call: Called,
+    outcome: &ToolOutcome,
+) -> Option<(String, OutcomeKind, Unresolved)> {
+    let read = read_kind(mode, outcome)?;
     let cause = read
         .unknown
         .map_or(UnknownCause::ToolError, |unknown| unknown.cause);
@@ -3194,13 +3264,59 @@ fn note_unresolved(tree: &mut Tree, slot: Slot<'_>, call: Called, outcome: &Tool
         call_id: call.id,
         cause,
     };
-    pending::note(
-        &mut tree.unresolved,
-        &call.tool,
-        read.kind,
-        tree.mode.mode,
-        entry,
-    );
+    Some((call.tool, read.kind, entry))
+}
+
+/// Add the outcome of a dispatched call to the shadow pending set of a
+/// `Shadow` run (issue #3028).
+///
+/// The set reads the same paths as the pending state of `Enforce`: a call
+/// that ran and an interrupted call. It folds an `Unknown` kind as
+/// `Enforce` would. It never gates and sets no search attribute.
+fn note_shadow(tree: &mut Tree, slot: Slot<'_>, call: Called, outcome: &ToolOutcome, path: Path) {
+    if !matches!(path, Path::Ran | Path::Interrupted) {
+        return;
+    }
+    if let Some((tool, kind, entry)) = unresolved_entry(tree.mode, slot, call, outcome) {
+        pending::note_shadow(&mut tree.shadow_pending, &tool, kind, entry);
+    }
+}
+
+/// Count an outcome that the unit fold reads as `Unknown`, by its cause
+/// (issue #3028).
+///
+/// Only a run that passed the phase 2 patch reads a kind, so any other
+/// run counts nothing. Under `Enforce` the fold reads the outcome after
+/// any reconcile, so a call that the reconcile resolved counts nothing.
+/// A derived `Unknown`, or one with no facts, counts as `tool_error`, as
+/// its pending entry does.
+fn count_unknown(mode: RevRun, reached: &Reached<'_>, rev: &mut RevCounters) {
+    let (Reached::Ran(outcome) | Reached::Interrupted(outcome) | Reached::Own(outcome)) = reached
+    else {
+        return;
+    };
+    let Some(read) = read_kind(mode, outcome) else {
+        return;
+    };
+    if read.kind == OutcomeKind::Unknown {
+        let cause = read
+            .unknown
+            .map_or(UnknownCause::ToolError, |unknown| unknown.cause);
+        rev.unknown.add(cause);
+    }
+}
+
+/// Add the merged outcome of a dispatched call to the pending state of its
+/// tool (issue #3024).
+///
+/// The workflow reads the kind with [`read_kind`]. Only a kind that stays
+/// `Unknown` under `Enforce` adds an entry. A kind that the workflow
+/// derived has no facts, so its cause is `ToolError`. That outcome is an
+/// error of a tool that may have acted.
+fn note_unresolved(tree: &mut Tree, slot: Slot<'_>, call: Called, outcome: &ToolOutcome) {
+    if let Some((tool, kind, entry)) = unresolved_entry(tree.mode, slot, call, outcome) {
+        pending::note(&mut tree.unresolved, &tool, kind, tree.mode.mode, entry);
+    }
 }
 
 /// Whether the calls of a run of `mode` reconcile an unknown outcome:
@@ -3208,6 +3324,12 @@ fn note_unresolved(tree: &mut Tree, slot: Slot<'_>, call: Called, outcome: &Tool
 /// run reads and writes the pending state (issues #3024 and #3025).
 pub(crate) const fn reconciles(mode: RevRun) -> bool {
     matches!(mode.mode, RevMode::Enforce) && mode.unknown_outcome
+}
+
+/// Whether a run of `mode` folds the shadow pending set: under `Shadow`
+/// and the phase 2 patch only (issue #3028).
+const fn shadows(mode: RevRun) -> bool {
+    matches!(mode.mode, RevMode::Shadow) && mode.unknown_outcome
 }
 
 /// The one result of a call whose recorded outcome is `Unknown` (issue
@@ -5830,6 +5952,7 @@ mod tests {
             demoted: BTreeMap::new(),
             violations: 0,
             unresolved: Unresolveds::new(),
+            shadow_pending: Unresolveds::new(),
         };
         let ask = ToolDecision::RequireApproval {
             reason: "ask".into(),
@@ -5937,27 +6060,27 @@ mod tests {
         let mut outcome = ToolOutcome::ok("sent");
         outcome.class = Some(email);
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Asked.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Open));
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
         assert_eq!(tree.rev.pivot_asks, 0);
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Interrupted.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (2, Phase::Committed));
         assert_eq!((tree.rev.pivot_asks, tree.rev.units), (1, 2));
 
         // A person approved the call, so its recorded Ask was app load.
-        let step = UnitStep::start(&mut tree, slot, "email", true);
+        let step = UnitStep::start(&mut tree, slot, "email", true, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.rev.pivot_asks, tree.rev.units), (1, 3));
 
         let before = tree.unit;
-        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false);
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false, false);
         assert!(step.is_none());
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!(tree.unit, before);
@@ -5994,20 +6117,20 @@ mod tests {
         let mut classed = ToolOutcome::ok("sent");
         classed.class = Some(email);
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Asked.reached(&dropped));
         assert_eq!(tree.rev.unclassified_outcomes, 0);
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&dropped));
         assert_eq!(tree.rev.unclassified_outcomes, 1);
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&classed));
         assert_eq!(tree.rev.unclassified_outcomes, 1);
 
-        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false);
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&dropped));
         assert_eq!(tree.rev.unclassified_outcomes, 1);
     }
@@ -6054,7 +6177,7 @@ mod tests {
             let mut tree = bare_tree();
             tree.mode = mode;
             tree.unit = UnitState::first(mode, &mut tree.rev);
-            let step = UnitStep::start(&mut tree, slot, "email", false);
+            let step = UnitStep::start(&mut tree, slot, "email", false, false);
             UnitStep::finish(step, &mut tree, Path::Ran.reached(outcome));
             assert_eq!(tree.unit.phase, phase, "{patched} {:?}", outcome.kind);
         }
@@ -6085,7 +6208,7 @@ mod tests {
         tree.unit = UnitState::first(mode, &mut tree.rev);
         let mut outcome = ToolOutcome::ok("sent");
         outcome.kind = Some(OutcomeKind::Other);
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
     }
 
@@ -6305,7 +6428,7 @@ mod tests {
             tree.mode = mode;
             tree.unit = UnitState::first(mode, &mut tree.rev);
             let outcome = interrupted_call(mode, slot.class);
-            let step = UnitStep::start(&mut tree, slot, "tool", false);
+            let step = UnitStep::start(&mut tree, slot, "tool", false, false);
             UnitStep::finish(step, &mut tree, Path::Interrupted.reached(&outcome));
             assert_eq!(tree.unit.phase, phase, "{class:?}");
         }
@@ -6378,6 +6501,185 @@ mod tests {
         }
     }
 
+    /// Issue #3028. Only a `Shadow` run that passed the phase 2 patch folds
+    /// the shadow pending set. It reads a call that ran and an interrupted
+    /// call, as the `Enforce` state does. It never gates a call, and the
+    /// state of `Enforce` stays empty.
+    #[test]
+    fn only_a_patched_shadow_run_folds_the_shadow_set_and_it_never_gates() {
+        use crate::reversibility::{OutcomeKind, UnknownCause, UnknownOutcome};
+        let patched = RevRun {
+            unknown_outcome: true,
+            ..SHADOW
+        };
+        let mut timed_out = ToolOutcome::error("timed out");
+        timed_out.kind = Some(OutcomeKind::Unknown);
+        timed_out.unknown = Some(UnknownOutcome {
+            cause: UnknownCause::Timeout,
+            reconcilable: false,
+            attempt: 1,
+        });
+        let called = || Called {
+            tool: "send_x".to_owned(),
+            id: "c1".to_owned(),
+            step: 4,
+        };
+        let slot = Slot::round(0, 3);
+        assert!(shadows(patched));
+        for mode in [SHADOW, ENFORCE, RevRun::OFF] {
+            assert!(!shadows(mode), "{mode:?}");
+        }
+        assert!(!shadows(RevRun {
+            unknown_outcome: true,
+            ..ENFORCE
+        }));
+        for (path, held) in [
+            (Path::Ran, true),
+            (Path::Interrupted, true),
+            (Path::Own, false),
+            (Path::Asked, false),
+            (Path::Sent, false),
+        ] {
+            let mut tree = bare_tree();
+            tree.mode = patched;
+            note_shadow(&mut tree, slot, called(), &timed_out, path);
+            assert_eq!(pending::gates(&tree.shadow_pending, "send_x"), held);
+            assert!(tree.unresolved.is_empty(), "{path:?}");
+            if held {
+                let entry = &tree.shadow_pending["send_x"].entries[0];
+                assert_eq!(entry.signal, "tool_reconcile:3:0:c1");
+                assert_eq!(entry.cause, UnknownCause::Timeout);
+            }
+            assert_eq!(
+                pending_gate(&tree, "send_x", ToolDecision::Allow, false),
+                ToolDecision::Allow,
+                "a shadow entry never gates"
+            );
+        }
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        note_shadow(&mut tree, slot, called(), &timed_out, Path::Ran);
+        assert!(tree.shadow_pending.is_empty(), "no patch, no entry");
+    }
+
+    /// Issue #3028, hub section 1.3. A call counts in `pending_gates` only
+    /// when the pending gate asks and the table, the run rules and the app
+    /// layers allow. A pivot-rule Ask does not stop the count, and the
+    /// pivot Ask then counts nothing.
+    #[test]
+    fn a_pending_gate_counts_only_when_no_other_term_adds_load() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Reversibility};
+        use crate::tool::ToolEffect;
+        let send = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = |table, refused| Bound {
+            class: Some(send.clone()),
+            table,
+            refused,
+        };
+        let allowed = bound(Gate::Allow, false);
+        let asked = bound(Gate::Ask, false);
+        let refused = bound(Gate::Allow, true);
+        let ask = ToolDecision::RequireApproval {
+            reason: "app".to_owned(),
+        };
+        let allow = ToolDecision::Allow;
+        for (bound, decision, pending, probe, counted) in [
+            (Some(&allowed), &allow, true, false, true),
+            (Some(&allowed), &allow, false, false, false),
+            (Some(&allowed), &allow, true, true, false),
+            (Some(&allowed), &ask, true, false, false),
+            (Some(&asked), &allow, true, false, false),
+            (Some(&refused), &allow, true, false, false),
+            (None, &allow, true, false, false),
+        ] {
+            let mut tree = bare_tree();
+            let slot = Slot {
+                bound,
+                ..Slot::round(0, 0)
+            };
+            let sole = pending_load(&mut tree, slot, decision, pending, probe);
+            assert_eq!(sole, counted, "{bound:?} {decision:?} {pending} {probe}");
+            assert_eq!(tree.rev.pending_gates, u64::from(counted));
+        }
+
+        // The unit is committed, so the pivot rule asks too. The pending
+        // gate wins, and the pivot Ask counts nothing.
+        for mode in [SHADOW, ENFORCE] {
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            tree.unit = UnitState::first(mode, &mut tree.rev);
+            tree.unit.phase = crate::reversibility::Phase::Committed;
+            let slot = Slot {
+                bound: Some(&allowed),
+                ..Slot::round(0, 0)
+            };
+            let sole = pending_load(&mut tree, slot, &allow, true, false);
+            let decision = park(&mut tree, slot, ToolDecision::Allow, sole);
+            if mode == ENFORCE {
+                assert!(matches!(decision, ToolDecision::RequireApproval { .. }));
+            } else {
+                let step = UnitStep::start(&mut tree, slot, "send_x", false, sole);
+                assert!(step.is_some());
+            }
+            assert_eq!(
+                (tree.rev.pending_gates, tree.rev.pivot_asks),
+                (1, 0),
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// Issue #3028. The unit fold counts each `Unknown` outcome by its
+    /// cause, in a run that passed the phase 2 patch. A derived `Unknown`
+    /// counts as `tool_error`. Any other run, and any other kind, counts
+    /// nothing.
+    #[test]
+    fn the_fold_counts_each_unknown_outcome_by_its_cause() {
+        use crate::reversibility::{OutcomeKind, UnknownCause, UnknownOutcome};
+        let patched = |mode: RevRun| RevRun {
+            unknown_outcome: true,
+            ..mode
+        };
+        let unknown = |cause| {
+            let mut outcome = ToolOutcome::error("in doubt");
+            outcome.kind = Some(OutcomeKind::Unknown);
+            outcome.unknown = Some(UnknownOutcome {
+                cause,
+                reconcilable: false,
+                attempt: 1,
+            });
+            outcome
+        };
+        let rerun = unknown(UnknownCause::Rerun);
+        let interrupted = unknown(UnknownCause::Interrupted);
+        let derived = ToolOutcome::error("no kind");
+        let mut sent = ToolOutcome::ok("sent");
+        sent.kind = Some(OutcomeKind::Effect);
+        let mut rev = RevCounters::default();
+        for mode in [patched(SHADOW), patched(ENFORCE)] {
+            count_unknown(mode, &Path::Ran.reached(&rerun), &mut rev);
+            count_unknown(mode, &Path::Interrupted.reached(&interrupted), &mut rev);
+            count_unknown(mode, &Path::Own.reached(&derived), &mut rev);
+            count_unknown(mode, &Path::Ran.reached(&sent), &mut rev);
+            count_unknown(mode, &Path::Asked.reached(&rerun), &mut rev);
+        }
+        assert_eq!(
+            serde_json::to_value(rev.unknown).unwrap(),
+            serde_json::json!({"rerun": 2, "interrupted": 2, "tool_error": 2})
+        );
+        let mut none = RevCounters::default();
+        for mode in [SHADOW, ENFORCE, RevRun::OFF] {
+            count_unknown(mode, &Path::Ran.reached(&rerun), &mut none);
+            count_unknown(mode, &Path::Ran.reached(&derived), &mut none);
+        }
+        assert!(none.is_empty(), "{none:?}");
+    }
+
     /// Issue #3003. Under `Enforce` the workflow parks a pivot-rule Ask
     /// with the boundary text and counts it once in `pivot_asks`. The
     /// approval opens the next unit, and adds no second count. An app Ask
@@ -6413,21 +6715,22 @@ mod tests {
         outcome.class = Some(email);
 
         assert_eq!(
-            park(&mut tree, slot, ToolDecision::Allow),
+            park(&mut tree, slot, ToolDecision::Allow, false),
             ToolDecision::Allow
         );
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
 
-        let ToolDecision::RequireApproval { reason } = park(&mut tree, slot, ToolDecision::Allow)
+        let ToolDecision::RequireApproval { reason } =
+            park(&mut tree, slot, ToolDecision::Allow, false)
         else {
             panic!("the second pivot parks");
         };
         assert!(reason.starts_with("point of no return: approving ends unit 1"));
         assert_eq!(tree.rev.pivot_asks, 1);
         // `Approve` and `Edit` both run the call through `approved_call`.
-        let step = UnitStep::start(&mut tree, slot, "email", true);
+        let step = UnitStep::start(&mut tree, slot, "email", true, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (2, Phase::Committed));
         assert_eq!(
@@ -6438,7 +6741,7 @@ mod tests {
         let app = ToolDecision::RequireApproval {
             reason: "the app asks".to_owned(),
         };
-        let ToolDecision::RequireApproval { reason } = park(&mut tree, slot, app) else {
+        let ToolDecision::RequireApproval { reason } = park(&mut tree, slot, app, false) else {
             panic!("an app Ask stays an Ask");
         };
         assert!(reason.starts_with("point of no return: approving ends unit 2"));
@@ -6447,7 +6750,7 @@ mod tests {
 
         // A slot with no bound is a run with the mode `Off`.
         assert_eq!(
-            park(&mut tree, Slot::round(0, 0), ToolDecision::Allow),
+            park(&mut tree, Slot::round(0, 0), ToolDecision::Allow, false),
             ToolDecision::Allow
         );
     }
@@ -6485,10 +6788,10 @@ mod tests {
         let app = ToolDecision::RequireApproval {
             reason: "the app asks".to_owned(),
         };
-        assert_eq!(park(&mut tree, slot, app.clone()), app);
+        assert_eq!(park(&mut tree, slot, app.clone(), false), app);
         let mut outcome = ToolOutcome::ok("noted");
         outcome.class = Some(local);
-        let step = UnitStep::start(&mut tree, slot, "email", true);
+        let step = UnitStep::start(&mut tree, slot, "email", true, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
         assert_eq!((tree.rev.units, tree.rev.pivot_asks), (1, 0));
@@ -6537,19 +6840,19 @@ mod tests {
             )])
         };
 
-        let step = UnitStep::start(&mut tree, slot, "notes", false);
+        let step = UnitStep::start(&mut tree, slot, "notes", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
         assert_eq!(tree.demoted, entry(1));
         assert_eq!((tree.violations, tree.rev.violations), (1, 1));
 
-        let step = UnitStep::start(&mut tree, slot, "notes", false);
+        let step = UnitStep::start(&mut tree, slot, "notes", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Breached));
         assert_eq!(tree.demoted, entry(2));
         assert_eq!((tree.violations, tree.rev.violations), (2, 2));
 
-        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "notes", false);
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "notes", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!(tree.demoted, entry(2));
         assert_eq!(tree.violations, 2);
@@ -6586,7 +6889,7 @@ mod tests {
             Reversibility::Irreversible,
             Basis::Declared,
         ));
-        let step = UnitStep::start(&mut tree, slot, "send", false);
+        let step = UnitStep::start(&mut tree, slot, "send", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Breached));
         assert_eq!(
@@ -7094,6 +7397,7 @@ mod tests {
             demoted: BTreeMap::new(),
             violations: 0,
             unresolved: Unresolveds::new(),
+            shadow_pending: Unresolveds::new(),
         }
     }
 

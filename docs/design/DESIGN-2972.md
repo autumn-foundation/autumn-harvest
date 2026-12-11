@@ -803,7 +803,8 @@ pub struct UnknownCounts { pub timeout: u64, pub tool_error: u64, pub rerun: u64
   - `would_ask`: term 1 is Ask, and term 2 is Allow;
   - `pivot_asks`: term 4 is Ask, and terms 1 to 3 and term 2 are Allow;
   - `pending_gates`: the phase 2 pending gate gave Ask, under the
-    condition of `pivot_asks`.
+    condition of `pivot_asks`. A pivot-rule Ask on the same call counts in
+    `pending_gates`, not in `pivot_asks` (#3028).
 - **Load sum.** The sum of the added-load counts is exactly the approval
   and refusal load that the reversibility terms add over the app layers.
 - **Cells.** `calls` and `attended_calls` key on the declared class

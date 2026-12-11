@@ -239,6 +239,7 @@ pub use names_lifecycle::CAPABILITY_MISS_OUTCOME_RELEASED;
 pub use names_lifecycle::METRIC_ACTIVITY_PANIC;
 pub use names_lifecycle::METRIC_AGENT_REVERSIBILITY_CALLS;
 pub use names_lifecycle::METRIC_AGENT_REVERSIBILITY_EVENTS;
+pub use names_lifecycle::METRIC_AGENT_REVERSIBILITY_UNKNOWN_OUTCOMES;
 pub use names_lifecycle::METRIC_AGENT_REVERSIBILITY_WOULD_ASK;
 pub use names_lifecycle::METRIC_AGENT_REVERSIBILITY_WOULD_DENY;
 pub use names_lifecycle::METRIC_CIRCUIT_CLOSED;

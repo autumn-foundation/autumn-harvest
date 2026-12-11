@@ -3116,6 +3116,9 @@ fn segment_tree(
         } else {
             crate::reversibility::Unresolveds::new()
         },
+        // The shadow pending set never persists, so each op starts it
+        // empty (issue #3028).
+        shadow_pending: crate::reversibility::Unresolveds::new(),
     }
 }
 

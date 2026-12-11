@@ -248,6 +248,24 @@ pub fn note(
     fold(map, tool, PendingEvent::Outcome { kind, mode, entry });
 }
 
+/// Add the outcome of a call of `tool` to the shadow pending set `map`
+/// of a `Shadow` run (issue #3028).
+///
+/// The set folds as the pending state of `Enforce` would fold it, with
+/// the same kernel fold and the same bound. It never gates a call, and
+/// no store keeps it. No answer reaches it, because a `Shadow` run drains
+/// no signal. So it is an upper bound of the `Enforce` state: a reconcile
+/// could lift an entry that it keeps.
+pub fn note_shadow(map: &mut Unresolveds, tool: &str, kind: OutcomeKind, entry: Unresolved) {
+    note(map, tool, kind, super::RevMode::Enforce, entry);
+}
+
+/// Whether the state of `tool` in `map` gates its next call: an entry,
+/// the overflow flag or `ask_once` remains.
+pub fn gates(map: &Unresolveds, tool: &str) -> bool {
+    map.get(tool).is_some_and(kernel::gates)
+}
+
 /// Fold an approval of one call of `tool` into `map`. It clears
 /// `ask_once` only, so each entry and the overflow flag stay.
 pub fn approve(map: &mut Unresolveds, tool: &str) {

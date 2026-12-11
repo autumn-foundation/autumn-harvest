@@ -1828,11 +1828,11 @@ mod mode_read {
     }
 
     /// The key of one emitted series: the metric, then its labels in order.
-    type Series = (&'static str, Vec<(&'static str, String)>);
+    pub type Series = (&'static str, Vec<(&'static str, String)>);
 
     /// A recorder that sums each reversibility series that it gets.
     #[derive(Default)]
-    struct Emitted(Mutex<BTreeMap<Series, u64>>);
+    pub struct Emitted(Mutex<BTreeMap<Series, u64>>);
 
     impl Emitted {
         fn add(&self, metric: &'static str, labels: Vec<(&'static str, String)>, count: u64) {
@@ -1841,7 +1841,7 @@ mod mode_read {
             *sums.entry((metric, labels)).or_default() += count;
         }
 
-        fn take(&self) -> BTreeMap<Series, u64> {
+        pub fn take(&self) -> BTreeMap<Series, u64> {
             std::mem::take(&mut *self.0.lock().unwrap())
         }
     }
@@ -1898,10 +1898,20 @@ mod mode_read {
             let labels = vec![("mode", mode.to_owned()), ("kind", kind.to_owned())];
             self.add("events", labels, count);
         }
+
+        fn record_agent_reversibility_unknown_outcomes(
+            &self,
+            mode: &str,
+            reason: &str,
+            count: u64,
+        ) {
+            let labels = vec![("mode", mode.to_owned()), ("reason", reason.to_owned())];
+            self.add("unknown_outcomes", labels, count);
+        }
     }
 
     /// The events `kind` of each count field (hub section 1.3).
-    const KINDS: [(&str, &str); 10] = [
+    const KINDS: [(&str, &str); 11] = [
         ("shadow_starts", "start"),
         ("units", "unit_opened"),
         ("pivot_asks", "pivot_ask"),
@@ -1912,6 +1922,7 @@ mod mode_read {
         ("opaque_steps", "opaque_step"),
         ("receiver_refusals", "receiver_refusal"),
         ("demotions_cleared", "demotion_cleared"),
+        ("pending_gates", "pending_gate"),
     ];
 
     /// Split a cell key such as `read_only_clean` into its scope and class.
@@ -1923,7 +1934,7 @@ mod mode_read {
     /// The `Shadow` series that the counters of a run tree sum to. A test
     /// copy of the projection, so the two can disagree. `attended_calls`
     /// stays in the reports only.
-    fn series(counters: &Value) -> BTreeMap<Series, u64> {
+    pub fn series(counters: &Value) -> BTreeMap<Series, u64> {
         let mut sums = BTreeMap::new();
         let mode = || ("mode", "shadow".to_owned());
         for (basis, cells) in counters["calls"].as_object().into_iter().flatten() {
@@ -1950,6 +1961,10 @@ mod mode_read {
                 let labels = vec![mode(), ("kind", kind.to_owned())];
                 sums.insert(("events", labels), count);
             }
+        }
+        for (reason, count) in counters["unknown"].as_object().into_iter().flatten() {
+            let labels = vec![mode(), ("reason", reason.clone())];
+            sums.insert(("unknown_outcomes", labels), count.as_u64().unwrap());
         }
         sums
     }
@@ -6214,5 +6229,229 @@ mod interrupted_calls {
         );
         assert!(gated.contains(&entry.signal), "{gated}");
         end_and_replay(&mut rt, &agent, &runs).await;
+    }
+}
+
+/// The shadow pending set and the phase 2 counters (issue #3028).
+///
+/// Hub section 2.1 says that `Shadow` computes the pending set. It never
+/// gates, and it never persists. The run counts each unknown outcome by
+/// its cause, and each call that only the pending gate would ask for.
+///
+/// The app tool `send_x` declares `Irreversible` at `External`, so it is
+/// P. A waiver keeps its table cell at Allow. Its first run times out, and
+/// its second sends. The timeout commits the unit, so the pivot rule also
+/// asks for the second call. A call adds to one count only, and the
+/// pending gate wins that tie.
+#[cfg(feature = "sqlite")]
+mod shadow_pending {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, Approval, ChatRequest, ContentPart, FnTool, RevMode,
+        Tool, ToolEffect, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use serde_json::{Value, json};
+
+    use super::mode_read::{Emitted, series};
+    use crate::common::{Reply, TryFnModel, answer, calls, runtime};
+
+    /// The name of the app tool.
+    const SEND: &str = "send_x";
+
+    /// The app tool `send_x`. Its first run sleeps past the tool timeout,
+    /// and each later run sends.
+    fn send(runs: Arc<AtomicUsize>) -> Arc<dyn Tool> {
+        FnTool::new(
+            SEND,
+            "Send a message.",
+            json!({"type": "object"}),
+            move |_| {
+                let run = runs.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if run == 0 {
+                        tokio::time::sleep(Duration::from_mins(1)).await;
+                    }
+                    Ok::<Value, AgentError>(json!("sent"))
+                }
+            },
+        )
+        .effect(ToolEffect::External)
+        .reversibility(Reversibility::Irreversible)
+        .shared()
+    }
+
+    /// A native waiver of the `(External, Irreversible)` cell of `send_x`.
+    fn waiver() -> Waiver {
+        serde_json::from_value(json!({
+            "kind": "native",
+            "tool": SEND,
+            "scope": "external",
+            "class": "irreversible",
+            "sources": [WaiverSource::Run],
+            "expires_at": null,
+        }))
+        .unwrap()
+    }
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A harness whose model calls `send_x` once in each of two turns,
+    /// then answers. `mode` is the ceiling.
+    fn harness(mode: RevMode) -> AgentHarness {
+        let model = TryFnModel::new(|request| -> Reply {
+            let done = results(request);
+            if done < 2 {
+                let id = format!("s{}", done + 1);
+                calls(&[(id.as_str(), SEND, json!({"to": done}))], 1)
+            } else {
+                answer("done", 1)
+            }
+        });
+        let harness = AgentHarness::new(model)
+            .tool(send(Arc::new(AtomicUsize::new(0))))
+            .waiver(waiver())
+            .unwrap()
+            .tool_timeout(Duration::from_millis(50));
+        match mode {
+            RevMode::Enforce => harness.enforce_ceiling_for_tests(),
+            mode => harness.reversibility_ceiling(mode).unwrap(),
+        }
+    }
+
+    /// The task of a run that opts in to `mode`, with the waiver.
+    fn task(mode: Option<RevMode>) -> AgentTask {
+        let mut task = AgentTask::new("send it twice");
+        task.reversibility = mode;
+        task.waivers = vec![waiver()].into();
+        task.max_steps = 16;
+        task
+    }
+
+    /// The names of the scheduled activities in `events`.
+    fn scheduled(events: &[WorkflowEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Drive `exec` to its end. Each approval wait is approved. Returns
+    /// the output of the run and the number of waits.
+    async fn drive(rt: &mut SqliteRuntime, exec: autumn_harvest::ExecutionId) -> (Value, usize) {
+        let mut waits = 0;
+        for _ in 0..64 {
+            match rt.run_until_blocked(exec).await.unwrap() {
+                RunState::WaitingSignal(signal) => {
+                    waits += 1;
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                RunState::InProgress | RunState::WaitingTimer => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                RunState::Completed(output) => return (output, waits),
+                other => panic!("the run did not complete: {other:?}"),
+            }
+        }
+        panic!("the run did not end");
+    }
+
+    /// Run the script to its end under a ceiling of `ceiling` and the
+    /// opt-in `opt_in`. Returns the output, the number of waits, the
+    /// history and the emitted series. The history replays strictly.
+    async fn run(
+        ceiling: RevMode,
+        opt_in: Option<RevMode>,
+    ) -> (Value, usize, Vec<WorkflowEvent>, Arc<Emitted>) {
+        let dir = tempfile::tempdir().unwrap();
+        let emitted = Arc::new(Emitted::default());
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(ceiling));
+        rt.set_metrics(emitted.clone());
+        let exec = sqlite::start(&mut rt, &task(opt_in)).unwrap();
+        let (output, waits) = drive(&mut rt, exec).await;
+        let events = rt.load_history(exec).unwrap();
+        let replayed = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(ceiling))
+            .with_execution_id(exec)
+            .replay_from_events(events.clone())
+            .await;
+        assert!(
+            matches!(replayed.status, ReplayStatus::ReplaySucceeded),
+            "{replayed}"
+        );
+        (output, waits, events, emitted)
+    }
+
+    /// The failing test of issue #3028. Under `Shadow` the timeout of the
+    /// first call counts one `Unknown{Timeout}`, and the next call counts
+    /// one would-be gate and no pivot Ask. The assumed approval opens unit
+    /// 2. Nothing parks, and no reconcile runs. The metrics hold the same
+    /// counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shadow_timeout_counts_one_unknown_and_one_would_be_gate() {
+        let (output, waits, events, emitted) = run(RevMode::Shadow, Some(RevMode::Shadow)).await;
+        let counted = &output["reversibility"];
+        assert_eq!(counted["unknown"], json!({"timeout": 1}), "{counted}");
+        assert_eq!(counted["pending_gates"], json!(1), "{counted}");
+        assert_eq!(counted.get("pivot_asks"), None, "{counted}");
+        assert_eq!(counted["units"], json!(2), "{counted}");
+        assert_eq!(waits, 0, "Shadow parks no call");
+        let names = scheduled(&events);
+        assert!(
+            !names.iter().any(|name| name == "agent_tool_reconcile"),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name == "agent_approval_notice"),
+            "{names:?}"
+        );
+        assert_eq!(emitted.take(), series(counted), "{counted}");
+    }
+
+    /// Issue #3028. The same script with no opt-in, and with an opt-in
+    /// under a ceiling of `Off`, counts nothing and emits nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn off_adds_no_counter() {
+        for (ceiling, opt_in) in [
+            (RevMode::Shadow, None),
+            (RevMode::Off, Some(RevMode::Shadow)),
+        ] {
+            let (output, waits, _, emitted) = run(ceiling, opt_in).await;
+            assert!(output.get("reversibility").is_none(), "{output}");
+            assert_eq!(waits, 0);
+            assert!(emitted.take().is_empty());
+        }
+    }
+
+    /// Issue #3028. The counts mean the same under `Enforce`. The second
+    /// call parks for the pending gate and the pivot rule. It counts one
+    /// pending gate, and the approval opens unit 2.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn enforce_counts_the_same_gates() {
+        let (output, waits, _, _) = run(RevMode::Enforce, Some(RevMode::Enforce)).await;
+        let counted = &output["reversibility"];
+        assert_eq!(counted["unknown"], json!({"timeout": 1}), "{counted}");
+        assert_eq!(counted["pending_gates"], json!(1), "{counted}");
+        assert_eq!(counted.get("pivot_asks"), None, "{counted}");
+        assert_eq!(counted["units"], json!(2), "{counted}");
+        assert_eq!(waits, 1, "{counted}");
     }
 }

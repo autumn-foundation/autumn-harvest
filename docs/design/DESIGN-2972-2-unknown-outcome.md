@@ -744,6 +744,40 @@ The model reads one merged result per call id:
   `tests/agent_reversibility_postgres.rs`, which lists a pending run on
   Postgres.
 
+**As built (#3028).**
+
+- A `Shadow` run that passed the `agent_reversibility_unknown` patch folds
+  a shadow pending set, `Tree.shadow_pending`. It reads the same paths as
+  the `Enforce` state: a call that ran and an interrupted call. The kernel
+  fold runs as `Enforce` would run it, with the same bound of 4.
+- The set never gates a call, drains no signal, writes no search attribute
+  and is not stored. Each run and each durable op starts it empty. No
+  answer reaches it, so it is an upper bound of the `Enforce` state: a
+  reconcile could lift an entry that it keeps.
+- `RevCounters.pending_gates` counts a call when the pending state, or the
+  shadow set, would gate it, and the table, the run rules and the app
+  layers allow it. A probe counts nothing, because its gate refuses.
+- A pivot-rule Ask does not stop that count. The pending gate wins the
+  tie, and the pivot Ask then counts nothing, so the added-load counts
+  stay disjoint. Its text also leads the reason of the notice. Without
+  this rule, a second call of a P tool would never count, because the
+  unknown outcome of the first call commits the unit.
+- `RevCounters.unknown` counts each outcome that the unit fold reads as
+  `Unknown`, by its cause. Under `Enforce` the fold reads the outcome after
+  any reconcile, so a resolved call counts nothing. A derived `Unknown`, or
+  one with no facts, counts as `tool_error`, as its pending entry does.
+  `other` stays 0, because a recorded `UnknownCause::Other` fails the task
+  first (M7).
+- `unclassified_outcomes` keeps its phase 1 rule (#2995).
+- The counts mean the same under `Enforce`. `Off`, and a run that did not
+  pass the patch, count nothing new, so an old history replays to the same
+  report.
+- `samples` maps `pending_gates` to the `pending_gate` events kind, and
+  each cause of `unknown` to `harvest.agent.reversibility.unknown_outcomes`
+  with the label `reason`. The label is the wire name of the cause.
+- The record rows are in `tests/agent_reversibility.rs`, module
+  `shadow_pending`.
+
 `ToolCallRequest.approval` holds the approval signal name. `gated_call`
 holds a `ToolCall`, not a `ToolCallRequest`, and `run_tool` builds the
 request (`workflow.rs:2174-2213`). So `Slot` carries the approval signal
@@ -972,7 +1006,8 @@ unknown state for the peer's effects.
 decides whether the design needs a `ReconcileNotice` through `Delivery`.
 Phase 0 ships `RevCounters.pending_gates` and `unknown`. #3028 fills them
 under `Shadow` and emits `harvest.agent.reversibility.unknown_outcomes`
-(#2982).
+(#2982). The shadow set does not cross ops, so `Shadow` does not count
+the gate that an entry of an earlier op would add under `Enforce`.
 
 **7.** The value of `SAVE_RESERVE`. The plan proposes 60 s and checks it
 against the save latency of the workspace store test.
