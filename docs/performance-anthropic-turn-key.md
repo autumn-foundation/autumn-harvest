@@ -71,3 +71,45 @@ the rest.
 
 `dhat` at T=100: 6,711,392 blocks and 1,758,609,471 bytes in total. Peak
 heap is 2,774,500 bytes.
+
+## Change
+
+A request now keeps one running SHA-256 of its context
+(`KeyPrefix` in `chat.rs`). The state holds the hash of the JSON text
+`[[c0,c1,...` so far. The key of an assistant turn clones that state, adds
+`],` and its visible blocks, then `]`. The serializer writes into the hash
+directly, so no `Value` copy and no `String` is built.
+
+The bytes that go into the hash are the same bytes as before, so each key is
+the same. `the_turn_key_is_stable_across_releases` keeps its pinned key.
+`the_running_key_is_the_hash_of_the_whole_text` checks the running key
+against one hash of `json!([before, visible]).to_string()` for each prefix of
+a context with escapes and non-ASCII text.
+`the_keyed_body_asks_for_the_key_of_each_turn` checks that the keyed body
+asks for the same keys and builds the same body. `request_body` keeps its
+public signature. `ClaudeModel` uses the keyed form.
+
+## After
+
+| Turns | Before `Ir` | After `Ir` | Delta |
+| ----: | ----------: | ---------: | ----: |
+| 50 | 2,526,602,044 | 430,012,422 | -82.98% |
+| 100 | 18,660,325,405 | 1,649,456,772 | -91.16% |
+| 200 | 142,774,100,783 | 6,493,318,743 | -95.45% |
+
+Each doubling of T now multiplies the total by 3.8 to 3.9. The loop is
+quadratic, as the requests themselves are: each request sends the whole
+conversation.
+
+`dhat` at T=100:
+
+| Counter | Before | After | Delta |
+| ------- | -----: | ----: | ----: |
+| Blocks | 6,711,392 | 1,100,193 | -83.61% |
+| Bytes | 1,758,609,471 | 226,954,582 | -87.09% |
+| Peak heap | 2,774,500 | 2,774,500 | 0 |
+
+At T=100, the keyed body is now 53.56% of all `Ir`, and `KeyPrefix::key`
+6.55%. `replayable` is 25.03%. It hashes the whole context once per answer
+for the key of the new turn. The body of the same request already held that
+running hash, so a later change can pass it along. `turn_context` is 12.48%.
