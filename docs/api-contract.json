@@ -4235,6 +4235,108 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/workflows/{id}/agent-answers/reconcile/{signal_name}",
+      "category": "workflow",
+      "read_only": false,
+      "description": "Answer one call of an agent run whose outcome stays unknown (issue #3029). The signal name must start with tool_reconcile:. The agent names each pending call tool_reconcile:{round}:{position}:{call_id}, and its approval notice names the signal. The body must decode as a ReconcileAnswer with a known verdict. The generic signal routes refuse a reserved name with 403, so this route is the only management API route that delivers one. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded ReconcileAnswer, not the raw body. It sets answered_by to the audit actor and overwrites any value that the client sent. The agent reads the answer when it decides the next call of the tool. landed and not_landed lift the entry of the call. clear_all lifts each entry of the tool and its overflow flag. After not_landed or clear_all the next call of the tool still asks once. Each request writes one workflow.agent_answer audit row. Its route_or_command holds the decoded signal name.",
+      "idempotency": "Optional exactly-once delivery, with the Idempotency-Key header or the idempotency_key query param, as on the generic signal route. The route stores the caller key as agent_answer:{len}:{signal_name}:{key}, where len is the byte length of the signal name. So two answers that share a caller key never collide. Each generic signal ingress refuses a key under agent_answer: with 400, so no forger can claim the stored key first.",
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Execution UUID."
+        },
+        {
+          "name": "signal_name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "The signal name of the pending call, such as tool_reconcile:3:0:call_1. The route takes each name under tool_reconcile:. The match is case-sensitive and runs on the decoded segment."
+        },
+        {
+          "name": "Idempotency-Key",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Wins over the idempotency_key query param. A present but empty or non-UTF-8 value is rejected with 400."
+        },
+        {
+          "name": "idempotency_key",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Lower precedence than the Idempotency-Key header."
+        }
+      ],
+      "request_body": {
+        "required": true,
+        "free_form": false,
+        "description": "A ReconcileAnswer. It says whether the pending call took effect.",
+        "fields": [
+          {
+            "name": "verdict",
+            "required": true,
+            "description": "landed, not_landed or clear_all. The route refuses any other verdict with 400."
+          },
+          {
+            "name": "answered_by",
+            "required": false,
+            "description": "Ignored. The route sets it to the audit actor."
+          }
+        ]
+      },
+      "success_response": {
+        "status": 202,
+        "fields": [
+          {
+            "name": "ok",
+            "type": "boolean",
+            "required": true
+          },
+          {
+            "name": "signal_delivered",
+            "type": "boolean",
+            "required": true,
+            "description": "False for a deduplicated retry."
+          },
+          {
+            "name": "routed_execution_id",
+            "type": "string",
+            "description": "Present when the answer landed on another retry attempt. A UUID."
+          }
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "The signal name is not under tool_reconcile: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as a ReconcileAnswer or names an unknown verdict (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
+        },
+        {
+          "status": 401,
+          "description": "Unauthenticated request."
+        },
+        {
+          "status": 403,
+          "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial."
+        },
+        {
+          "status": 404,
+          "description": "Execution not found."
+        },
+        {
+          "status": 413,
+          "description": "The payload exceeds max_signal_payload_bytes."
+        },
+        {
+          "status": 500,
+          "description": "Database error."
+        }
+      ]
+    },
+    {
       "method": "GET",
       "path": "/workflows/{id}/query/{query_name}",
       "category": "workflow",
@@ -13709,6 +13811,114 @@
         {
           "status": 400,
           "description": "The signal name is not under tool_demotion: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as a DemotionClear or names an unknown target kind (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
+        },
+        {
+          "status": 401,
+          "description": "Unauthenticated request."
+        },
+        {
+          "status": 403,
+          "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial."
+        },
+        {
+          "status": 404,
+          "description": "No run for (workflow_name, workflow_id)."
+        },
+        {
+          "status": 413,
+          "description": "The payload exceeds max_signal_payload_bytes."
+        },
+        {
+          "status": 500,
+          "description": "Database error."
+        },
+        {
+          "status": 503,
+          "description": "The business id could not be resolved: an expected shard has no pool in this process, or its connection could not be acquired."
+        }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}",
+      "category": "workflow",
+      "read_only": false,
+      "description": "Answer one pending call of the current run of a business (workflow_name, workflow_id) (issue #3029). A durable agent keeps its pending entries across continue-as-new, so an operator uses this form for it. The route resolves the business id, then delivers as the execution id form does. The signal name must start with tool_reconcile:. The agent names each pending call tool_reconcile:{round}:{position}:{call_id}, and its approval notice names the signal. The body must decode as a ReconcileAnswer with a known verdict. The generic signal routes refuse a reserved name with 403, so this route is the only management API route that delivers one. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded ReconcileAnswer, not the raw body. It sets answered_by to the audit actor and overwrites any value that the client sent. The agent reads the answer when it decides the next call of the tool. landed and not_landed lift the entry of the call. clear_all lifts each entry of the tool and its overflow flag. After not_landed or clear_all the next call of the tool still asks once. Each request writes one workflow.agent_answer audit row. Its route_or_command holds the decoded signal name.",
+      "idempotency": "Optional exactly-once delivery, with the Idempotency-Key header or the idempotency_key query param, as on the generic signal route. The route stores the caller key as agent_answer:{len}:{signal_name}:{key}, where len is the byte length of the signal name. So two answers that share a caller key never collide. Each generic signal ingress refuses a key under agent_answer: with 400, so no forger can claim the stored key first.",
+      "params": [
+        {
+          "name": "workflow_name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Business workflow type name (uniqueness scope is (workflow_name, workflow_id))."
+        },
+        {
+          "name": "workflow_id",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "Business workflow id assigned by the embedder at start."
+        },
+        {
+          "name": "signal_name",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "The signal name of the pending call, such as tool_reconcile:3:0:call_1. The route takes each name under tool_reconcile:. The match is case-sensitive and runs on the decoded segment."
+        },
+        {
+          "name": "Idempotency-Key",
+          "in": "header",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Wins over the idempotency_key query param. A present but empty or non-UTF-8 value is rejected with 400."
+        },
+        {
+          "name": "idempotency_key",
+          "in": "query",
+          "type": "string",
+          "required": false,
+          "description": "Exactly-once delivery key. Lower precedence than the Idempotency-Key header."
+        }
+      ],
+      "request_body": {
+        "required": true,
+        "free_form": false,
+        "description": "A ReconcileAnswer. It says whether the pending call took effect.",
+        "fields": [
+          {
+            "name": "verdict",
+            "required": true,
+            "description": "landed, not_landed or clear_all. The route refuses any other verdict with 400."
+          },
+          {
+            "name": "answered_by",
+            "required": false,
+            "description": "Ignored. The route sets it to the audit actor."
+          }
+        ]
+      },
+      "response_headers": [
+        {
+          "name": "X-Harvest-Execution-Id",
+          "description": "The execution id this call resolved to. Absent when resolution itself failed."
+        }
+      ],
+      "success_response": {
+        "status": 202,
+        "fields": [
+          "execution_id",
+          "ok",
+          "signal_delivered",
+          "routed_execution_id"
+        ],
+        "notes": "signal_delivered is false for a deduplicated retry. routed_execution_id is present only when the answer landed on another retry attempt."
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "The signal name is not under tool_reconcile: (error_code answer_kind_mismatch; a reserved name of another kind is refused too), the payload does not decode as a ReconcileAnswer or names an unknown verdict (error_code undecodable_answer), the idempotency key is empty or not UTF-8, or the payload failed schema validation for this signal. Nothing is delivered."
         },
         {
           "status": 401,

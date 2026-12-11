@@ -83,6 +83,22 @@ impl Fixture {
         })
         .collect()
     }
+
+    /// The business id of the run `exec_id`.
+    async fn workflow_id(&self, exec_id: ExecutionId) -> String {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = diesel::sql_types::Text)]
+            workflow_id: String,
+        }
+        let mut conn = self.conn().await;
+        diesel::sql_query("SELECT workflow_id FROM harvest_workflow_executions WHERE id = $1")
+            .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+            .get_result::<Row>(&mut conn)
+            .await
+            .expect("the run row")
+            .workflow_id
+    }
 }
 
 /// Assert a `400` of an answer route under `code`.
@@ -807,5 +823,302 @@ async fn a_valid_approve_on_the_answer_route_releases_the_parked_call() {
         *writes.lock().expect("the writes lock"),
         vec![json!({"text": "hi"})],
         "the released call ran once"
+    );
+}
+
+/// A reconcile answer payload with a forged actor.
+fn landed() -> Value {
+    json!({"verdict": "landed", "answered_by": "forged"})
+}
+
+/// The reconcile route (issue #3029) needs the answer grant, takes the
+/// `tool_reconcile:` names only and refuses an undecodable answer. It
+/// stamps the audit actor as `answered_by`, over the value that the client
+/// sent. Each request writes one `workflow.agent_answer` row.
+#[tokio::test]
+async fn the_reconcile_route_stamps_the_actor_and_needs_the_grant() {
+    let fixture = Fixture::new().await;
+    let exec_id = fixture.seed_run(SWS_WORKFLOW, "answer-6", "RUNNING").await;
+    let exec = exec_id.to_string();
+    let name = "tool_reconcile:0:0:c1";
+    let mutate = &fixture.callers[0];
+    for uri in [
+        answer_uri(&exec, "reconcile", name),
+        answer_by_id_uri(SWS_WORKFLOW, "answer-6", "reconcile", name),
+    ] {
+        let (status, body) = fixture.send(Call::new(&uri, landed(), mutate)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+    }
+    assert!(
+        fixture
+            .rows(mutate.actor(), OP_WORKFLOW_AGENT_ANSWER)
+            .await
+            .is_empty(),
+        "the scope layer refuses before the handler runs"
+    );
+
+    let admin = &fixture.callers[1];
+    for wrong in ["tool_approval:0:0:c1", "tool_demotion:clear", "order_event"] {
+        let uri = answer_uri(&exec, "reconcile", wrong);
+        let (status, body) = fixture.send(Call::new(&uri, landed(), admin)).await;
+        assert_bad_answer(status, &body, ANSWER_KIND_MISMATCH, "reconcile");
+    }
+    let undecodable = [
+        approve(),
+        json!({}),
+        json!({"verdict": "maybe"}),
+        json!({"verdict": "landed", "answered_by": 7}),
+        json!("landed"),
+    ];
+    for payload in undecodable {
+        let uri = answer_uri(&exec, "reconcile", name);
+        let (status, body) = fixture.send(Call::new(&uri, payload.clone(), admin)).await;
+        assert_bad_answer(status, &body, UNDECODABLE_ANSWER, "reconcile");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("ReconcileAnswer")),
+            "{payload}: {body}"
+        );
+    }
+    assert_eq!(fixture.signals(exec_id).await, vec![], "no signal lands");
+    assert_eq!(
+        fixture.failed_rows(admin.actor()).await.len(),
+        8,
+        "one failed row per refusal"
+    );
+
+    let mut expected = Vec::new();
+    for caller in &fixture.callers[1..] {
+        for (verdict, uri) in [
+            ("landed", answer_uri(&exec, "reconcile", name)),
+            (
+                "clear_all",
+                answer_by_id_uri(SWS_WORKFLOW, "answer-6", "reconcile", name),
+            ),
+        ] {
+            let before = fixture.rows(caller.actor(), OP_WORKFLOW_AGENT_ANSWER).await;
+            let sent = json!({"verdict": verdict, "answered_by": "forged"});
+            let (status, body) = fixture.send(Call::new(&uri, sent, caller)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{uri}: {body}");
+            assert_eq!(body["signal_delivered"], json!(true), "{body}");
+            expected.push(StoredSignal {
+                name: name.to_string(),
+                payload: json!({"verdict": verdict, "answered_by": caller.actor()}),
+                key: None,
+            });
+            let rows = fixture.rows(caller.actor(), OP_WORKFLOW_AGENT_ANSWER).await;
+            assert_eq!(rows.len(), before.len() + 1, "one row per request");
+            let row = rows.first().expect("one row per answer");
+            assert_eq!(row.status, STATUS_SUCCEEDED, "{row:?}");
+            assert!(
+                row.route_or_command
+                    .ends_with(&format!("/agent-answers/reconcile/{name}")),
+                "{row:?}"
+            );
+        }
+    }
+    assert_eq!(fixture.signals(exec_id).await, expected);
+}
+
+/// Whether a list query of the running `agent_loop` runs by the search
+/// attribute `agent_unknown_outcome` finds `exec` (issue #3026).
+async fn pending(fixture: &Fixture, exec: ExecutionId) -> bool {
+    let attrs = json!({ autumn_harvest_agent::UNKNOWN_OUTCOME_ATTR: true });
+    let mut conn = fixture.conn().await;
+    autumn_harvest::execution::list_running_with_search_attrs(
+        &mut conn,
+        "agent_loop",
+        &attrs,
+        None,
+        500,
+    )
+    .await
+    .expect("list the runs by the attribute")
+    .iter()
+    .any(|(found, _)| *found == exec)
+}
+
+/// The next approval wait of `exec` after the wait `previous`.
+async fn next_wait(pg: &PostgresAgents, exec: ExecutionId, previous: Option<&str>) -> String {
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    loop {
+        match agents::wait_run(pg, exec, LIMIT).await.expect("the state") {
+            RunState::WaitingSignal(signal) if Some(signal.as_str()) != previous => return signal,
+            RunState::WaitingSignal(_) | RunState::Running => {}
+            other => panic!("the run should wait for an approval: {other:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the next wait did not come in time"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// The payloads that `exec` received on `signal`, oldest first.
+async fn received(fixture: &Fixture, exec: ExecutionId, signal: &str) -> Vec<Value> {
+    let mut conn = fixture.conn().await;
+    autumn_harvest::store::load_history(&mut conn, exec)
+        .await
+        .expect("the history")
+        .events
+        .into_iter()
+        .filter_map(|event| match event {
+            autumn_harvest::event::WorkflowEvent::SignalReceived {
+                signal_name,
+                payload,
+            } if signal_name == signal => Some(payload),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Approve the wait `signal` of `exec` on the approval route.
+async fn approve_wait(fixture: &Fixture, exec: &str, signal: &str) {
+    let uri = answer_uri(exec, "approval", signal);
+    let (status, body) = fixture
+        .send(Call::new(&uri, approve(), &fixture.callers[1]))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+/// A model reply that calls `send` once, as the call `id`.
+fn send_call(id: &str) -> ChatResponse {
+    ChatResponse {
+        content: vec![ContentPart::ToolCall {
+            id: id.to_string(),
+            name: "send".to_string(),
+            arguments: json!({"to": id}),
+        }],
+        stop_reason: StopReason::ToolUse,
+        usage: TokenUsage::new(3, 0),
+    }
+}
+
+/// An agent under an `Enforce` ceiling. Its model calls `send` four times,
+/// and each call asks. The first run of `send` fails after it may have
+/// acted. Each run counts in `sends`.
+fn flaky_send_harness(sends: Arc<std::sync::atomic::AtomicUsize>) -> AgentHarness {
+    let tool = FnTool::new(
+        "send",
+        "Send a message.",
+        json!({"type": "object"}),
+        move |_input: Value| {
+            let run = sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if run == 0 {
+                    Err(AgentError::new(ErrorKind::Tool, "the connection reset"))
+                } else {
+                    Ok(json!("sent"))
+                }
+            }
+        },
+    )
+    .effect(ToolEffect::Write)
+    .shared();
+    let mut replies: VecDeque<ChatResponse> = ["s1", "s2", "s3", "s4"]
+        .into_iter()
+        .map(send_call)
+        .collect();
+    replies.push_back(ChatResponse {
+        content: vec![ContentPart::Text("sent".to_string())],
+        stop_reason: StopReason::EndTurn,
+        usage: TokenUsage::new(2, 0),
+    });
+    let model = Arc::new(ScriptedModel {
+        replies: Mutex::new(replies),
+    });
+    AgentHarness::new(model)
+        .tool(tool)
+        .policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
+        ))
+        .enforce_ceiling_for_tests()
+}
+
+/// Record section 9 of the phase 2 record, and hub section 5 criterion 3.
+///
+/// Under `Enforce`, a call with an unknown outcome leaves a pending entry.
+/// A forged `tool_reconcile` `Landed` on the generic signal route and on
+/// its by-id form each gets `403`. A `mutate` token gets `403` on the
+/// answer route. The entry stays, so the next call of the tool still asks.
+/// The same `Landed` on the `reconcile` route lifts the entry. Its
+/// recorded payload names the actor in `answered_by`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_reconcile_answer_never_lifts_a_pending_entry() {
+    let fixture = Fixture::new().await;
+    let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let queue = "reconcile-route-agent";
+    let pg = PostgresAgents::single(fixture.pool.clone()).with_queue(queue);
+    let _worker = run_agent_worker(&fixture.pool, queue, flaky_send_harness(Arc::clone(&sends)));
+
+    let mut task = AgentTask::new("Send it four times.");
+    task.reversibility = Some(autumn_harvest_agent::RevMode::Enforce);
+    let exec_id = agents::start(&pg, &task).await.expect("the run starts");
+    let exec = exec_id.to_string();
+    let admin = &fixture.callers[1];
+
+    // The first send fails after it may have acted, so it is `Unknown`.
+    let first = next_wait(&pg, exec_id, None).await;
+    assert!(
+        !pending(&fixture, exec_id).await,
+        "no entry before the call"
+    );
+    approve_wait(&fixture, &exec, &first).await;
+    let second = next_wait(&pg, exec_id, Some(&first)).await;
+    assert!(pending(&fixture, exec_id).await, "the unknown call pends");
+
+    // Each forge is refused, for each caller, and delivers nothing.
+    let answer = "tool_reconcile:0:0:s1";
+    let workflow_id = fixture.workflow_id(exec_id).await;
+    for caller in &fixture.callers {
+        for uri in [
+            format!("/workflows/{exec}/signal/{answer}"),
+            format!("/workflows/by-id/agent_loop/{workflow_id}/signal/{answer}"),
+        ] {
+            let (status, body) = fixture.send(Call::new(&uri, landed(), caller)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+            assert_eq!(body["error_code"], RESERVED_SIGNAL_NAMESPACE, "{body}");
+        }
+    }
+    let uri = answer_uri(&exec, "reconcile", answer);
+    let (status, body) = fixture
+        .send(Call::new(&uri, landed(), &fixture.callers[0]))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    approve_wait(&fixture, &exec, &second).await;
+
+    // The entry stays: the next call still pends.
+    let third = next_wait(&pg, exec_id, Some(&second)).await;
+    assert!(pending(&fixture, exec_id).await, "a forge lifts nothing");
+    let forged = received(&fixture, exec_id, answer).await;
+    assert!(
+        forged.is_empty(),
+        "no forged answer is recorded: {forged:?}"
+    );
+
+    // The answer route lifts it at the next call of the tool.
+    let (status, body) = fixture.send(Call::new(&uri, landed(), admin)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    approve_wait(&fixture, &exec, &third).await;
+    let fourth = next_wait(&pg, exec_id, Some(&third)).await;
+    assert!(!pending(&fixture, exec_id).await, "the answer lifts it");
+    assert_eq!(
+        received(&fixture, exec_id, answer).await,
+        vec![json!({"verdict": "landed", "answered_by": admin.actor()})],
+        "the recorded answer names the actor"
+    );
+    approve_wait(&fixture, &exec, &fourth).await;
+    let RunState::Completed(_) = agents::wait_run(&pg, exec_id, LIMIT)
+        .await
+        .expect("the run state")
+    else {
+        panic!("the run should complete");
+    };
+    assert_eq!(
+        sends.load(std::sync::atomic::Ordering::SeqCst),
+        4,
+        "each approved send ran once"
     );
 }

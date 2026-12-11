@@ -31,7 +31,8 @@ pub const TOOL_AUTHORIZATION_PREFIX: &str = "tool_authorization:";
 ///
 /// [`reconcile_signal`](crate::reversibility::reconcile_signal) builds each
 /// name under it (issue #3024). The workflow drains each such name before
-/// it decides the next call of the tool. No answer route accepts it yet.
+/// it decides the next call of the tool. The `reconcile` route accepts it
+/// (issue #3029).
 pub const TOOL_RECONCILE_PREFIX: &str = "tool_reconcile:";
 
 /// The prefix of an undo request, colon included.
@@ -112,8 +113,8 @@ pub fn is_reserved_workflow_type(workflow_name: &str) -> bool {
 ///
 /// Each kind has one route pair. Its kind segment is a literal, so a custom
 /// role can name the routes of one kind only. Issue #3005 adds the
-/// `demotion` kind. Phase 2 adds a `reconcile` kind, and phase 3 adds an
-/// `undo` kind. A match on this enum then fails to compile until each
+/// `demotion` kind, and issue #3029 adds the `reconcile` kind. Phase 3 adds
+/// an `undo` kind. A match on this enum then fails to compile until each
 /// caller handles the new kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnswerKind {
@@ -126,11 +127,20 @@ pub enum AnswerKind {
     /// An operator clear of one tool demotion (issue #2996). Its payload is
     /// [`crate::reversibility::DemotionClear`].
     Demotion,
+    /// An answer to a call with an unresolved outcome (issue #3029). Its
+    /// payload is [`crate::reversibility::ReconcileAnswer`]. The route
+    /// stamps its audit actor as `answered_by`.
+    Reconcile,
 }
 
 impl AnswerKind {
     /// Every answer kind that has a route today.
-    pub const ALL: [Self; 3] = [Self::Approval, Self::Authorization, Self::Demotion];
+    pub const ALL: [Self; 4] = [
+        Self::Approval,
+        Self::Authorization,
+        Self::Demotion,
+        Self::Reconcile,
+    ];
 
     /// The literal kind segment of the answer routes of this kind.
     #[must_use]
@@ -139,6 +149,7 @@ impl AnswerKind {
             Self::Approval => "approval",
             Self::Authorization => "authorization",
             Self::Demotion => "demotion",
+            Self::Reconcile => "reconcile",
         }
     }
 
@@ -149,6 +160,7 @@ impl AnswerKind {
             Self::Approval => &[TOOL_APPROVAL_PREFIX],
             Self::Authorization => &[TOOL_AUTHORIZATION_PREFIX, UNDO_AUTHORIZATION_PREFIX],
             Self::Demotion => &[TOOL_DEMOTION_PREFIX],
+            Self::Reconcile => &[TOOL_RECONCILE_PREFIX],
         }
     }
 
@@ -174,8 +186,8 @@ impl AnswerKind {
     /// The kind whose answer route accepts `signal_name`, if any.
     ///
     /// Returns `None` for an unreserved name. It also returns `None` for a
-    /// reserved name that no route accepts today: `tool_reconcile:`,
-    /// `tool_undo:` and `undo_request:`.
+    /// reserved name that no route accepts today: `tool_undo:` and
+    /// `undo_request:`.
     #[must_use]
     pub fn for_signal(signal_name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.accepts(signal_name))
@@ -253,7 +265,7 @@ mod tests {
             (TOOL_APPROVAL_PREFIX, Some(AnswerKind::Approval)),
             (TOOL_AUTHORIZATION_PREFIX, Some(AnswerKind::Authorization)),
             (UNDO_AUTHORIZATION_PREFIX, Some(AnswerKind::Authorization)),
-            (TOOL_RECONCILE_PREFIX, None),
+            (TOOL_RECONCILE_PREFIX, Some(AnswerKind::Reconcile)),
             (TOOL_UNDO_PREFIX, None),
             (UNDO_REQUEST_PREFIX, None),
             (TOOL_DEMOTION_PREFIX, Some(AnswerKind::Demotion)),
@@ -277,6 +289,10 @@ mod tests {
         assert!(AnswerKind::Authorization.accepts("undo_authorization:1"));
         assert!(!AnswerKind::Authorization.accepts("tool_approval:1:0:c"));
         assert!(!AnswerKind::Authorization.accepts("tool_reconcile:1"));
+        assert!(AnswerKind::Reconcile.accepts("tool_reconcile:1:0:c"));
+        assert!(!AnswerKind::Reconcile.accepts("tool_approval:1:0:c"));
+        assert!(!AnswerKind::Reconcile.accepts("tool_undo:1"));
+        assert!(!AnswerKind::Approval.accepts("tool_reconcile:1:0:c"));
         assert!(AnswerKind::Demotion.accepts("tool_demotion:clear"));
         assert!(!AnswerKind::Demotion.accepts("tool_approval:1:0:c"));
         assert!(!AnswerKind::Approval.accepts("tool_demotion:clear"));
@@ -304,7 +320,7 @@ mod tests {
             assert_eq!(kind.to_string(), kind.route_segment());
         }
         assert_eq!(AnswerKind::from_route_segment("Approval"), None);
-        assert_eq!(AnswerKind::from_route_segment("reconcile"), None);
+        assert_eq!(AnswerKind::from_route_segment("Reconcile"), None);
         assert_eq!(AnswerKind::from_route_segment("undo"), None);
     }
 

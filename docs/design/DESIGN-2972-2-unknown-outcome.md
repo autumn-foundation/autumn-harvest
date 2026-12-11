@@ -778,6 +778,25 @@ The model reads one merged result per call id:
 - The record rows are in `tests/agent_reversibility.rs`, module
   `shadow_pending`.
 
+**As built (#3029).**
+
+- `AnswerKind::Reconcile` has the route segment `reconcile` and accepts
+  `tool_reconcile:` only. `AGENT_ANSWER_ROUTES` holds eight routes, because
+  #3005 added the two `demotion` routes first.
+- The two routes take `require_admin` as a route layer, on Postgres and on
+  SQLite. They share the checks, the key and the audit row of the other
+  answer routes.
+- The route decodes a `ReconcileAnswer` and stamps `answered_by` with
+  `ReconcileAnswer::answered_by` from the audit actor. It also refuses the
+  catch-all verdict with `400` `undecodable_answer`. The workflow would
+  ignore it, so a refusal tells the sender at once.
+- `harvest agents answer` and the Vantage answer form take the kind
+  `reconcile`.
+- The Postgres rows are in the plugin test
+  `tests/reserved_signal_namespaces/answers.rs`. The SQLite route parity
+  is in `tests/sqlite_plugin/reserved_parity.rs`. The SQLite run that a
+  reconcile answer lifts is in `tests/sqlite_plugin_agent.rs`.
+
 `ToolCallRequest.approval` holds the approval signal name. `gated_call`
 holds a `ToolCall`, not a `ToolCallRequest`, and `run_tool` builds the
 request (`workflow.rs:2174-2213`). So `Slot` carries the approval signal

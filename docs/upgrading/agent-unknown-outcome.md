@@ -440,3 +440,34 @@ until issue #3031.
 **What to do.** Nothing. An app tool that opts in to interrupts with
 `Tool::interruptible` should still make each run safe to cut short.
 
+## 13. The reconcile answer routes — API ADDITION
+
+**What changed.** The management API has two routes for the `reconcile`
+answer kind (issue #3029), on Postgres and on SQLite:
+
+- `POST /workflows/{id}/agent-answers/reconcile/{signal_name}`;
+- `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}`.
+
+They accept a `tool_reconcile:` name only, and a `ReconcileAnswer` body
+with the verdict `landed`, `not_landed` or `clear_all`.
+
+- They need the answer grant, as the other answer routes do. A `mutate`
+  token and the `harvest-operator` role get `403`.
+- The route sets `answered_by` to the audit actor. It overwrites any value
+  that the client sent.
+- Any other verdict gets `400` `undecodable_answer`, and no signal goes in.
+- Each request writes one `workflow.agent_answer` audit row.
+- `harvest agents answer` takes the kind `reconcile`. The workflow detail
+  page of Vantage has an "Answer reconcile" button.
+
+**Who is affected.** An operator who answers a pending entry, and a custom
+role that must answer one. `Enforce` stays refused until issue #3031.
+
+**What to do.** Send each answer to the new route. A custom role that
+answers a pending entry names the two routes, as the upgrade note of the
+[answer routes](agent-answer-routes.md#3-the-answer-grant) shows.
+
+```sh
+harvest agents answer "$EXEC" reconcile tool_reconcile:3:0:call_1 \
+  --payload-json '{"verdict":"landed"}'
+```

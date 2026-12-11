@@ -861,8 +861,15 @@ then needs a person. The gate keys on the tool name only.
   the `pending_gates` count, which shows how often `Enforce` would ask.
 
 `tool_reconcile:` is a reserved prefix, so no generic signal ingress
-delivers it. Until the answer routes of issue #3029 land, an embedder sends
-the answer through the engine.
+delivers it. The `reconcile` answer route delivers it under the answer grant
+(issue #3029), on Postgres and on SQLite. The route sets `answered_by` to
+its audit actor. An embedder can still send the answer through the engine,
+and then sets `answered_by` itself.
+
+```sh
+harvest agents answer "$EXEC" reconcile tool_reconcile:3:0:call_1 \
+  --payload-json '{"verdict":"landed"}'
+```
 
 Build a context with `ToolContext::new`, and set the other fields after it.
 A struct literal breaks each time a field is added.

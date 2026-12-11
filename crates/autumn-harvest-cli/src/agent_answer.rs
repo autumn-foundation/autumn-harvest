@@ -30,15 +30,16 @@ pub const RESERVED_SIGNAL_NAMESPACE: &str = "reserved_signal_namespace";
 
 /// The kinds of the answer routes: each kind is a literal route segment.
 /// They are the route segments of `autumn_harvest_agent::AnswerKind`.
-pub const ANSWER_KINDS: [&str; 3] = ["approval", "authorization", "demotion"];
+pub const ANSWER_KINDS: [&str; 4] = ["approval", "authorization", "demotion", "reconcile"];
 
 /// The arguments of `harvest agents answer`.
 #[derive(Debug, clap::Args)]
 pub struct AnswerArgs {
     /// `<EXEC> <KIND> <SIGNAL_NAME>`, or `<KIND> <SIGNAL_NAME>` with
-    /// `--by-id`. The kind is `approval`, `authorization` or `demotion`.
-    /// The signal name is the name of the wait, such as
-    /// `tool_approval:3:0:call_1`. `harvest agents demotion clear` builds
+    /// `--by-id`. The kind is `approval`, `authorization`, `demotion` or
+    /// `reconcile`. The signal name is the name of the wait, such as
+    /// `tool_approval:3:0:call_1`, or of a pending call, such as
+    /// `tool_reconcile:3:0:call_1`. `harvest agents demotion clear` builds
     /// a checked demotion clear for you.
     #[arg(
         value_names = ["EXEC", "KIND", "SIGNAL_NAME"],
@@ -51,8 +52,9 @@ pub struct AnswerArgs {
     /// changes at continue-as-new, and the business id does not.
     #[arg(long, num_args = 2, value_names = ["WORKFLOW_NAME", "WORKFLOW_ID"])]
     pub by_id: Option<Vec<String>>,
-    /// The answer as inline JSON, such as `{"verdict":"approve"}` or
-    /// `{"outcome":"connected"}`.
+    /// The answer as inline JSON, such as `{"verdict":"approve"}`,
+    /// `{"outcome":"connected"}` or `{"verdict":"landed"}`. The reconcile
+    /// route records the caller as `answered_by`.
     #[arg(long, conflicts_with = "payload_file")]
     pub payload_json: Option<String>,
     /// A file that holds the answer as JSON. Use `-` for stdin.
