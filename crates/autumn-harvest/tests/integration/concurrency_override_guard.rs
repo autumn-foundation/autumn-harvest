@@ -36,7 +36,7 @@ const ALLOWED_FILES: [&str; 3] = [
 ///
 /// A line here copies the value and starts no run. A file-level entry would
 /// hide a real read in the same file.
-const ALLOWED_LINES: [(&str, &str); 3] = [
+const ALLOWED_LINES: [(&str, &str); 4] = [
     // The metadata mirror of the completion-trigger path.
     // `target_concurrency` applies the override when a start fires.
     (
@@ -47,6 +47,12 @@ const ALLOWED_LINES: [(&str, &str); 3] = [
     // applies the override for the `effective_limit` next to it.
     (
         "crates/autumn-harvest-plugin/src/api/concurrency.rs",
+        ".and_then(|info| info.concurrency);",
+    ),
+    // The `code_limit` of the SQLite `GET /admin/concurrency`. SQLite stores
+    // no override, so `admin_concurrency_limits` gets `None` for it.
+    (
+        "crates/autumn-harvest-plugin/src/sqlite/admission.rs",
         ".and_then(|info| info.concurrency);",
     ),
     // A unit test of the canary workflow declaration.
