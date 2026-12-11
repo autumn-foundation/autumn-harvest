@@ -1416,26 +1416,35 @@ fn release_waits_for_the_image() {
 
 /// The chart gate runs on every pull request. `helm lint` and the image
 /// contract audit must run in the `lint` job.
+///
+/// The job runs `cargo xtask ci worker-chart`. That command runs
+/// `helm lint --strict` on the chart, then the audit and its self-test.
 #[test]
 fn lint_job_runs_helm_lint_and_the_image_contract() {
     let doc = parse_workflow(CI_WORKFLOW);
     let runs = job_runs(&doc, CI_WORKFLOW, "lint");
-    let lines: Vec<&str> = runs.lines().map(str::trim).collect();
     assert!(
-        lines
-            .iter()
-            .any(|l| l.starts_with("helm lint --strict") && l.contains(CHART)),
-        "the lint job must run `helm lint --strict` on {CHART}"
+        runs.lines()
+            .map(str::trim)
+            .any(|l| l == "cargo xtask ci worker-chart"),
+        "the lint job must run `cargo xtask ci worker-chart`"
     );
-    for line in [
-        format!("{IMAGE_CONTRACT_AUDIT} --self-test"),
-        IMAGE_CONTRACT_AUDIT.to_owned(),
+    let tools = std::fs::read_to_string(repo_root().join("xtask/src/ci/tools.rs"))
+        .expect("xtask/src/ci/tools.rs must exist");
+    for needle in [
+        "[\"lint\", \"--strict\", WORKER_CHART,",
+        "[\"audit\", \"worker-image-contract\", \"--self-test\"]",
+        "[\"audit\", \"worker-image-contract\"]",
     ] {
         assert!(
-            lines.contains(&line.as_str()),
-            "the lint job must run `{line}`"
+            tools.contains(needle),
+            "`cargo xtask ci worker-chart` must run {needle}"
         );
     }
+    assert!(
+        tools.contains(&format!("\"{CHART}\"")),
+        "`cargo xtask ci worker-chart` must lint {CHART}"
+    );
 }
 
 /// The image contract decides each fixture as expected. The full audit needs

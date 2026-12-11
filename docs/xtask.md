@@ -81,6 +81,23 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask ci coverage` | `xtask/src/ci/coverage/mod.rs` | `.github/ci/coverage.py` |
 | `cargo xtask ci pull-test-images` | `xtask/src/ci/pull_test_images.rs` | `.github/ci/pull-test-images.sh` |
 | `cargo xtask ci run-suites` | `xtask/src/ci/run_suites.rs` | `.github/ci/run-suites.sh` |
+| `cargo xtask ci changes` | `xtask/src/ci/changes.rs` | the `changes` filter step of `ci.yml` |
+| `cargo xtask ci runner free-disk` | `xtask/src/ci/runner.rs` | the free-disk steps of `ci.yml` (Linux and Windows) |
+| `cargo xtask ci runner prune-test-binaries` | `xtask/src/ci/runner.rs` | the `find -delete` steps of `ci.yml` |
+| `cargo xtask ci runner allow-userns` | `xtask/src/ci/runner.rs` | the `sysctl` step of `ci.yml` |
+| `cargo xtask ci runner apt-install` | `xtask/src/ci/runner.rs` | the `apt-get` steps of `ci.yml` |
+| `cargo xtask ci runner kache-no-executables` | `xtask/src/ci/runner.rs` | the `GITHUB_ENV` steps of `ci.yml` |
+| `cargo xtask ci promtool` | `xtask/src/ci/tools.rs` | the promtool step of `ci.yml` |
+| `cargo xtask ci worker-chart` | `xtask/src/ci/tools.rs` | the helm lint and image contract step of `ci.yml` |
+| `cargo xtask ci openapi-validate` | `xtask/src/ci/tools.rs` | the OpenAPI validator step of `ci.yml` |
+| `cargo xtask ci smoke quickstart` | `xtask/src/ci/smoke.rs` | the README quickstart step of `ci.yml` |
+| `cargo xtask ci smoke scaffold` | `xtask/src/ci/smoke.rs` | the scaffold run step of `ci.yml` |
+| `cargo xtask ci smoke openapi-client` | `xtask/src/ci/smoke.rs` | the typed client step of `ci.yml` |
+| `cargo xtask ci demo` | `xtask/src/ci/demo.rs` | the offline demo steps of `ci.yml` |
+| `cargo xtask ci comment-hygiene` | `xtask/src/ci/gates.rs` | the comment hygiene step of `ci.yml` |
+| `cargo xtask ci schema-gate` | `xtask/src/ci/gates.rs` | the issue #794 schema gate step of `ci.yml` |
+| `cargo xtask ci jobs-passed` | `xtask/src/ci/gates.rs` | the `lint-compile` verdict step of `ci.yml` |
+| `cargo xtask ci expect-tests` | `xtask/src/ci/gates.rs` | the `tee`/`grep` doctest step of `ci.yml` |
 
 ## Example and doc guards
 

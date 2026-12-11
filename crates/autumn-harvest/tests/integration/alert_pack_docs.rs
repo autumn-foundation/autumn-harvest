@@ -1655,26 +1655,35 @@ fn the_backlog_rule_file_matches_the_starter_pack() {
         rule["severity"].as_str()
     );
 
+    // The lint job runs `cargo xtask ci promtool`, unconditionally. The
+    // command checks and tests each rule file of its `PROMTOOL_RULES`.
     let ci: serde_yaml::Value = serde_yaml::from_str(&read_doc(".github/workflows/ci.yml"))
         .expect("ci.yml must be valid YAML");
     let steps = ci["jobs"]["lint"]["steps"]
         .as_sequence()
         .expect("ci.yml must have a lint job with steps");
-    for required in [
-        format!("check rules {RULES}"),
-        format!("test rules {TESTS}"),
-    ] {
-        let step = steps
-            .iter()
-            .find(|step| {
-                step["run"]
-                    .as_str()
-                    .is_some_and(|run| run.contains(&required))
-            })
-            .unwrap_or_else(|| panic!("no lint step runs {required:?}"));
+    let step = steps
+        .iter()
+        .find(|step| {
+            step["run"]
+                .as_str()
+                .is_some_and(|run| run.trim() == "cargo xtask ci promtool")
+        })
+        .expect("no lint step runs `cargo xtask ci promtool`");
+    assert!(
+        step.get("if").is_none(),
+        "the lint step that runs promtool must not be conditional"
+    );
+    let tools = read_doc("xtask/src/ci/tools.rs");
+    let pairs = tools
+        .split("pub const PROMTOOL_RULES")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("xtask/src/ci/tools.rs must list PROMTOOL_RULES");
+    for required in [RULES, TESTS] {
         assert!(
-            step.get("if").is_none(),
-            "the lint step that runs {required:?} must not be conditional"
+            pairs.contains(&format!("\"{required}\"")),
+            "`cargo xtask ci promtool` must check {required}"
         );
     }
 }

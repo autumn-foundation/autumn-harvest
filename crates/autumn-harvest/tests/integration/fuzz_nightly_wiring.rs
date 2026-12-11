@@ -232,10 +232,15 @@ fn the_manual_smoke_job_uses_the_pinned_nightly() {
         !unpinned,
         "the `fuzz-smoke` job must fuzz with `+${{FUZZ_TOOLCHAIN}}`, not `+nightly`"
     );
+    // `cargo xtask dev fuzz-smoke` reads `FUZZ_TOOLCHAIN` and runs
+    // `cargo +<toolchain> fuzz run` on each target.
     let fuzzes = steps(job)
         .iter()
-        .any(|s| str_at(s, &["run"]).contains("cargo \"+${FUZZ_TOOLCHAIN}\" fuzz run"));
-    assert!(fuzzes, "the `fuzz-smoke` job must run `cargo fuzz`");
+        .any(|s| str_at(s, &["run"]).trim() == "cargo xtask dev fuzz-smoke");
+    assert!(
+        fuzzes,
+        "the `fuzz-smoke` job must run `cargo xtask dev fuzz-smoke`"
+    );
 }
 
 #[test]
