@@ -314,6 +314,27 @@ impl SqliteReader {
         list(&self.conn, filter)
     }
 
+    /// The newest state snapshot of the entity key `(workflow_name,
+    /// workflow_id)`, from the projection (issue #2259). `None` when the
+    /// key recorded no snapshot since the projection exists, or on a file
+    /// that no runtime of this version opened yet. The caller then reads the
+    /// history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails, and
+    /// [`SqliteError::Json`] if a stored snapshot is not JSON.
+    pub fn entity_state(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> SqliteResult<Option<crate::EntityStateRow>> {
+        if !crate::entity_state::exists(&self.conn)? {
+            return Ok(None);
+        }
+        crate::entity_state::read(&self.conn, workflow_name, workflow_id)
+    }
+
     /// Call `visit` once for each row of one page, newest first.
     ///
     /// Each row carries its payloads. Only one row is in memory at a time.

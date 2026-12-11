@@ -47,7 +47,43 @@ fn hex(bytes: &[u8]) -> String {
 struct ScopeFile {
     blocks: Vec<MemoryBlock>,
     /// Each applied key, with its error if the edit failed.
-    applied: BTreeMap<String, Option<String>>,
+    applied: BTreeMap<String, Option<AppliedError>>,
+}
+
+/// The error of a failed edit, as the file keeps it.
+///
+/// A retry of the key returns it with its kind, as the built-in stores do.
+/// A file from before issue #3012 holds the message only. That message,
+/// and a kind that this build does not know, read as `Tool`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum AppliedError {
+    Kinded { kind: String, message: String },
+    Message(String),
+}
+
+impl AppliedError {
+    fn of(err: &AgentError) -> Self {
+        let kind = serde_json::to_value(err.kind())
+            .ok()
+            .and_then(|kind| kind.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        Self::Kinded {
+            kind,
+            message: err.message().to_owned(),
+        }
+    }
+
+    fn to_error(&self) -> AgentError {
+        match self {
+            Self::Kinded { kind, message } => {
+                let kind =
+                    serde_json::from_value(Value::String(kind.clone())).unwrap_or(ErrorKind::Tool);
+                AgentError::new(kind, message.clone())
+            }
+            Self::Message(message) => AgentError::new(ErrorKind::Tool, message.clone()),
+        }
+    }
 }
 
 /// A [`MemoryStore`] with one JSON file per scope.
@@ -116,7 +152,7 @@ impl FileMemoryStore {
                 .ok_or_else(|| tool_error(&format!("no memory block named {:?}", op.block())))
         };
         match file.applied.get(key.as_str()) {
-            Some(Some(error)) => return Err(tool_error(error)),
+            Some(Some(error)) => return Err(error.to_error()),
             Some(None) => return current(&file),
             None => {}
         }
@@ -135,7 +171,7 @@ impl FileMemoryStore {
             );
         file.applied.insert(
             key.as_str().to_string(),
-            result.as_ref().err().map(|e| e.message().to_string()),
+            result.as_ref().err().map(AppliedError::of),
         );
         let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|e| AgentError::new(ErrorKind::Decode, format!("memory file: {e}")))?;
@@ -925,6 +961,23 @@ mod tests {
         // The retry of `k` returns the stored error, not a new success.
         let retry = store.apply(&scope, remove, &EditKey::new("k")).await;
         assert_eq!(retry.unwrap_err(), first.unwrap_err());
+    }
+
+    #[test]
+    fn an_applied_error_keeps_its_kind_and_an_older_file_reads_as_tool() {
+        let err = AgentError::refused("no entry in \"memory\" contains \"tea\"");
+        let stored = serde_json::to_value(AppliedError::of(&err)).unwrap();
+        let back: AppliedError = serde_json::from_value(stored).unwrap();
+        assert_eq!(back.to_error(), err);
+        // A file from before issue #3012 holds the message only.
+        let older: AppliedError = serde_json::from_value(serde_json::json!("no entry")).unwrap();
+        assert_eq!(older.to_error().kind(), ErrorKind::Tool);
+        // A kind from a newer build reads as `Tool` too.
+        let newer: AppliedError = serde_json::from_value(
+            serde_json::json!({"kind": "kind_from_a_newer_build", "message": "m"}),
+        )
+        .unwrap();
+        assert_eq!(newer.to_error().kind(), ErrorKind::Tool);
     }
 
     fn report(lab: &Lab, segment: u32) -> Report {

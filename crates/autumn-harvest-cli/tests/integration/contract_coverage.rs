@@ -427,6 +427,17 @@ fn agents_answer_is_covered() {
             "--payload-json",
             r#"{"target":{"kind":"native","tool":"send","violations":1}}"#,
         ][..],
+        &[
+            "agents",
+            "answer",
+            "--by-id",
+            "agent",
+            "support/ada",
+            "reconcile",
+            "tool_reconcile:0:0:c1",
+            "--payload-json",
+            r#"{"verdict":"landed"}"#,
+        ][..],
     ] {
         assert_covered(args);
     }

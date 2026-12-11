@@ -5865,16 +5865,12 @@ async fn answer_form_answers_an_approval_for_an_admin_session() {
         html.contains(&format!(r#"action="{exec_id}/agent-answers/approval""#)),
         "an admin sees the answer form: {html}"
     );
-    assert!(
-        html.contains(&format!(
-            r#"formaction="{exec_id}/agent-answers/authorization""#
-        )),
-        "the form has a button for each kind: {html}"
-    );
-    assert!(
-        html.contains(&format!(r#"formaction="{exec_id}/agent-answers/demotion""#)),
-        "the form has a button for each kind: {html}"
-    );
+    for kind in ["authorization", "demotion", "reconcile"] {
+        assert!(
+            html.contains(&format!(r#"formaction="{exec_id}/agent-answers/{kind}""#)),
+            "the form has a button for each kind: {html}"
+        );
+    }
 
     // A name of the other kind gets the kind check of the API route.
     let (status, _, html) = post_form_as(

@@ -24,8 +24,11 @@ pub const PURGE_BATCH: u32 = 256;
 
 /// The tables that hold rows of a run. Each has an index that leads with
 /// `exec_id`. The execution row goes last.
-const RUN_TABLES: [&str; 9] = [
+const RUN_TABLES: [&str; 10] = [
     "harvest_events",
+    // The projection row of a key goes with its run, as the Postgres
+    // foreign key removes it (issue #2259).
+    "harvest_entity_state",
     "harvest_tasks",
     "harvest_timers",
     "harvest_signals",
@@ -316,6 +319,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(schema::SCHEMA).unwrap();
         schema::migrate(&conn).unwrap();
+        conn.execute_batch(crate::entity_state::PROJECTION).unwrap();
 
         let candidates = plan(
             &conn,

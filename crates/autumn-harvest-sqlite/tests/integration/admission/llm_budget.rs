@@ -179,3 +179,18 @@ async fn a_run_budget_ignores_an_oversized_tenant_key() {
         "a policy that uses the key still bounds it: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn a_context_body_sees_the_run_budget() {
+    let (mut rt, _clock) = runtime(&[run_budget_info()]);
+    rt.register_activity_with_context(&llm_step_info(), |ctx, input| {
+        Box::pin(async move {
+            ctx.check_llm_budget().await?;
+            ctx.record_llm_call(LlmCall::new("model", 5, 6).with_cost_usd_micros(3))?;
+            Ok(input)
+        })
+    });
+    let (exec, output) = run(&mut rt, "run_budget", "acme", 5).await;
+    assert_eq!(output, json!({ "ran": 2, "resource": "run_llm_tokens" }));
+    assert_replays(&rt, exec, &[run_budget_info()]).await;
+}

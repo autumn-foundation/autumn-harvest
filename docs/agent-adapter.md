@@ -161,7 +161,7 @@ Section 2 shows how `FnTool::shared` makes a tool such as `lookup`.
 
 `workflows()` returns `agent_loop`, `agent_heartbeat` and the durable
 `agent` (section 15). `activities()` returns `agent_model_turn`,
-`agent_tool_call`, `agent_memory_snapshot`, `agent_deliver`,
+`agent_tool_call`, `agent_tool_reconcile` (section 5), `agent_memory_snapshot`, `agent_deliver`,
 `agent_approval_notice` (section 5), `agent_authorization_notice`
 (section 5), `agent_precheck`,
 `agent_discover_peers`, `agent_profile`, `agent_profile_overlay`
@@ -305,7 +305,10 @@ a worker. Otherwise the adapter ends a run that the store could carry.
   retryable failure.
 - `tool_timeout(d)` — the time budget of one tool call. The default is
   9 minutes, below the 10-minute `start_to_close`. A call over it is an
-  error result that the model reads.
+  error result that the model reads. The deadline of the attempt, less the
+  one-minute `SAVE_RESERVE`, can end the call sooner (issue #3018). A
+  timed-out call that is not confined, and is not a trusted read, is an
+  unknown outcome: the model reads `outcome_unknown`.
 - `policy_timeout(d)` — the time budget of the policy for all calls of one
   turn. The default is one minute. A call with no decision when the budget
   ends is denied, and the decision is recorded.
@@ -713,15 +716,185 @@ and the deadline of its attempt:
 
 - `ToolContext::cancel` fires when the activity is cancelled or its run is
   terminated. A tool that runs for long stops on it.
-- `ToolContext::deadline` is the end of the attempt, and
-  `ToolContext::time_left` reads the time left.
+- `ToolContext::deadline` is the end of the attempt less
+  `harness::SAVE_RESERVE`, or sooner by the tool time budget (issue
+  #3018). `ToolContext::time_left` reads the time left.
 
 `SandboxTool` passes both to the sandbox runtime, as the engine sandbox
 activity does. A cancelled run stops with its cleanup grace. A run that
 cannot finish before the deadline is refused before it starts.
 
-The SQLite backend runs the tool call in a closure with no activity context.
-There the token never fires, and the call has no deadline.
+On the SQLite backend, `sqlite::register` puts the harness in the shared
+state of the runtime, and the runtime runs the `#[activity]` body of the
+tool call with a context (issue #3020). The deadline is the
+`start_to_close` of `agent_tool_call` from the claim. A runtime whose
+shared state the app holds runs the call in a closure with no activity
+context instead. There the token of the activity never fires. The call
+takes the same bound as its deadline, counted from the start of the body,
+because SQLite checks that bound after the body ends.
+
+### The in-activity timeout of a tool call (issue #3018)
+
+The harness keeps the call inside `start_to_close`, so a slow tool never
+fails the run:
+
+- The open of the workspace and the execute end at the deadline of the
+  attempt less `SAVE_RESERVE`, one minute. A deadline shorter than four
+  reserves keeps a quarter of the time left instead.
+- The save ends five seconds before the deadline. A store that does not
+  answer is a failed save. A confined tool runs again. Any other tool
+  returns its output with the not-saved note (issue #3019).
+- At the end of its budget the call gets its own cancellation on
+  `ToolContext::cancel`. It then gets a grace of at most 10 seconds to stop,
+  and the harness drops it. A result inside the grace is dropped as well.
+- The call ends as an outcome, not as an activity error, so Harvest never
+  runs it again. A confined tool or a trusted read is `NoEffect`, and its
+  head does not move. Any other tool is `Unknown` with the cause `timeout`.
+  The model reads
+  `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this."}`.
+
+This applies in every mode. A run that does not opt in records the kind
+on the timed-out outcome too, because a fault changes the outcome anyway.
+The model can still call the tool again under a new call id. Only the
+`Enforce` pending gate of a later step asks before that call.
+
+### A re-dispatch of a tool call (issue #3020)
+
+A crash, an orphan reclaim, a lease giveback or a DLQ redrive can start a
+tool call again. `agent_tool_call` passes `ActivityContext::earlier_starts`
+to `AgentHarness::tool_call_with_starts`. A call with an earlier start
+runs only when a repeat is safe:
+
+- the tool is confined, such as the microVM sandbox with no network;
+- the tool is a trusted read, a `ReadOnly` built-in on the fixed list; or
+- the tool declares `idempotent()`.
+
+Any other call does not run, because its earlier start may have acted. It
+is `Unknown` with the cause `rerun`, and the model reads the
+`outcome_unknown` text above. The guard runs after the harness checks and
+before the open of the workspace. This applies in every mode. A harness
+check that refuses a call with an earlier start gives the same outcome,
+unless the tool is confined or a trusted read. The earlier start may have
+acted on a worker with another build.
+
+`ToolContext::attempt` is `earlier_starts + 1`. A tool that runs again
+reads 2 or more, and can look up its earlier effect by its key. A run after
+a connect wait is a new activity, so it reads 1.
+
+An app that relied on at-least-once tool runs sets
+`AgentHarness::rerun_in_doubt(true)`. The guard then stays off, and a write
+can run twice.
+
+### What the model reads after a fault (phase 2)
+
+A fault never fails the run, and Harvest never runs the call again on its
+own. The call ends as an outcome, in every mode, and the model reads one
+result per call id:
+
+| Fault | Kind | The model reads |
+|---|---|---|
+| A timeout of a tool that is neither confined nor a trusted read (issue #3018) | `unknown`, cause `timeout` | the `outcome_unknown` text of [the in-activity timeout](#the-in-activity-timeout-of-a-tool-call-issue-3018) |
+| A timeout of a confined tool or a trusted read | `no_effect` | "the tool did not finish within" its budget |
+| A re-dispatch that the guard refuses (issue #3020) | `unknown`, cause `rerun` | the same `outcome_unknown` text |
+| A failed save after the tool ran (issue #3019) | `effect` | the tool output, led by `harness::NOT_SAVED_NOTE`: "[workspace] The file changes of this call were not saved; the workspace is as before the call." |
+| An interrupt of a started `interruptible` call (issue #3027) | `unknown`, cause `interrupted` | "the call was cancelled: a person interrupted this op" |
+
+`reversibility::OUTCOME_UNKNOWN` holds the error code `outcome_unknown`.
+Under `Enforce` the reconcile below can replace the text of a call in
+doubt. An interrupted call runs no reconcile.
+
+### The reconcile of an unknown outcome (issue #3023)
+
+Under `Enforce`, a run that passed the `agent_reversibility_unknown` patch
+asks the tool whether a call in doubt landed. A call whose outcome is
+`Unknown` and reconcilable runs the activity `agent_tool_reconcile` inline,
+in the slot of the call. Under `Off` and `Shadow` no reconcile runs.
+
+- The activity repeats the harness checks: the mandate, the tool name, the
+  probe effects, the read-only rule, the effect set, the labels and the
+  bound. A failed check and a tool whose `reconciles()` is false leave the
+  call unresolved, and the tool is not asked.
+- It calls `Tool::reconcile` with the key of the call and
+  `ToolContext::attempt` equal to the recorded attempt plus one. The
+  reconcile gets no workspace and no capture.
+- Its attributes are `start_to_close` 2 minutes, `schedule_to_close` 10
+  minutes and an exponential retry. A retryable `ErrorKind`, and a
+  reconcile past its budget, are retryable activity errors.
+  `schedule_to_close` ends the retries, also while no worker runs.
+- An activity error, a timeout, an input over the caps, an undecodable
+  result and a kind other than `effect` or `no_effect` leave the call
+  unresolved. None of them fails the run.
+
+The model reads one result per call id:
+
+| Reconcile | Kind | The model reads |
+|---|---|---|
+| `Landed` | `Effect` | the output of the reconcile, cut like any result; no head moves |
+| `NotLanded` | `NoEffect` | `{"error":"the call did not take effect (confirmed by a readback); you may call it again"}` |
+| `Unknowable`, an error, or not reconcilable | `Unknown` | `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this. A person must confirm. The next <tool> call needs approval."}` |
+
+An outcome whose kind the workflow derived, because the activity recorded
+none, keeps its text. A derived `Unknown` is never reconcilable.
+
+### The pending gate (issue #3024)
+
+Under `Enforce`, in a run that passed the patch, a call whose outcome stays
+`Unknown` gates the next call of the same tool. The model can call a
+timed-out tool again under a new call id, with other arguments. That call
+then needs a person. The gate keys on the tool name only.
+
+- Each unresolved call keeps one entry under its tool, at most 4 per tool.
+  A fifth sets a sticky overflow flag instead.
+- Each entry has its own signal, `reconcile_signal(round, position,
+  call_id)`, which gives `tool_reconcile:{round}:{position}:{call_id}`.
+  The notice of the gated call names it in its reason.
+- Answer it with a `ReconcileAnswer`, such as
+  `{"verdict": "landed", "answered_by": "ops"}`. The verdict is `landed`,
+  `not_landed` or `clear_all`.
+- Before it decides the next call of the tool, the workflow drains the
+  signal of each entry. `landed` and `not_landed` lift their own entry. An
+  unreadable payload or an unknown verdict lifts nothing.
+- `clear_all` lifts each entry of the tool and the overflow flag. Send it
+  on any entry signal, or on the signal that the overflow reason names.
+  Only `clear_all` lifts the overflow flag.
+- A person applies no fence. So after `not_landed` or `clear_all`, the next
+  call of the tool still asks once. The model never reads `NoEffect` for
+  the call in doubt.
+- When an entry remains, a Deny stays a Deny, and an Allow or an Ask asks.
+  A probe refuses the call at once.
+- An approval releases one call. It never lifts an entry. It clears only
+  the ask-once state.
+- An interrupted `interruptible` call adds an entry too, with the cause
+  `interrupted` (issue #3027). The workflow runs no reconcile for it.
+- A durable agent keeps the pending state of each tool in
+  `AgentState.unresolved` (issue #3025). It crosses ops and
+  continue-as-new, and no control op clears it. Only an op under `Enforce`
+  that passed the patch reads or changes it.
+- While the pending map holds a tool, the run carries the search attribute
+  `agent_unknown_outcome` (`UNKNOWN_OUTCOME_ATTR`, issue #3026). A list
+  query by it finds each run that waits for an answer, on both backends.
+  The key goes when the map is empty. An overflow flag keeps it until
+  `clear_all`, and an ask-once state keeps it until the next approval. A
+  durable agent sets it again at each op, so it crosses continue-as-new.
+  Do not roll a worker back below phase 2 while a run carries it: an older
+  worker drops `AgentState.unresolved`, and the gate lifts with no answer.
+  The [upgrade guide](upgrading/agent-unknown-outcome.md#no-rollback-below-phase-2-while-agent_unknown_outcome-is-set)
+  says how to clear each run first.
+- Under `Shadow`, in a run that passed the patch, the workflow folds a
+  shadow pending set (issue #3028). It never gates, drains no signal and
+  is not stored, so each run and each op starts it empty. It only feeds
+  the `pending_gates` count, which shows how often `Enforce` would ask.
+
+`tool_reconcile:` is a reserved prefix, so no generic signal ingress
+delivers it. The `reconcile` answer route delivers it under the answer grant
+(issue #3029), on Postgres and on SQLite. The route sets `answered_by` to
+its audit actor. An embedder can still send the answer through the engine,
+and then sets `answered_by` itself.
+
+```sh
+harvest agents answer "$EXEC" reconcile tool_reconcile:3:0:call_1 \
+  --payload-json '{"verdict":"landed"}'
+```
 
 Build a context with `ToolContext::new`, and set the other fields after it.
 A struct literal breaks each time a field is added.
@@ -732,17 +905,42 @@ A struct literal breaks each time a field is added.
 |---|---|
 | Nothing | Nothing runs again. |
 | A model call | That one call is sent again. Providers take no idempotency key. |
-| A tool call | That one call runs again. Use `ToolContext::run_id`, `step` and `call_id` as an idempotency key. |
+| A tool call | That one call starts again. It runs only when its tool is confined, a trusted read or idempotent, and reads `ToolContext::attempt` 2. Any other call reads `outcome_unknown` (issue #3020). Use `ToolContext::run_id`, `step` and `call_id` as an idempotency key. |
 | An approval wait | The wait resumes. Its deadline is durable. |
 
-Two tests prove the model-call and tool-call rows. Each one runs its own
-binary as a child, which calls `abort` in the middle of the loop. The parent
-opens the same database and finishes the run. A log that both processes write
-shows what ran in each process.
+The tool-call row rests on `ActivityContext::earlier_starts`, the number
+of earlier starts of the activity whose body may have run. It is at least
+`attempt - 1`:
+
+- On Postgres it also counts the starts before a DLQ redrive, read from
+  the history of the run.
+- On SQLite it adds the reclaims of the task, so a crash or a dropped drive
+  counts too.
+
+The same guard covers an orphan reclaim, a lease giveback and a DLQ redrive,
+on both backends and in every mode.
+[A re-dispatch of a tool call](#a-re-dispatch-of-a-tool-call-issue-3020)
+gives the rule. A call with an earlier start reads `ToolContext::attempt`
+as `earlier_starts + 1`. A call that the guard refuses reads
+`outcome_unknown`. `AgentHarness::rerun_in_doubt` turns the guard off for an
+app that needs at-least-once runs. Then a write can run twice.
+
+A crash inside `agent_tool_reconcile` runs that reconcile again. The
+reconcile only looks up the call by its key, so `Tool::reconcile` must be
+safe to repeat.
+
+The tests of `tests/crash_resume.rs` prove the model-call and tool-call rows.
+Each one runs its own binary as a child, which calls `abort` in the middle of
+the loop. The parent opens the same database and finishes the run. A log that
+both processes write shows what ran in each process.
 
 - `crash_mid_loop_resumes_without_rerunning_completed_calls` aborts inside the
-  second tool call. In the parent, only that tool call and the last model call
-  run.
+  second tool call, under `rerun_in_doubt(true)`. In the parent, only that
+  tool call and the last model call run.
+- `a_write_cut_off_by_a_crash_does_not_run_again` aborts inside a plain
+  write. In the parent, only the last model call runs, and the model reads
+  `outcome_unknown`. `an_idempotent_write_runs_again_at_attempt_two` runs the
+  call again.
 - `crash_inside_a_model_call_resends_only_that_call` aborts inside the second
   model call. In the parent, only that model call and what follows it run.
 
@@ -783,6 +981,12 @@ over its time budget. Every other kind fails the model call at once. Your
 `AgentModel` picks the kind, so map a provider timeout, 5xx or overload to
 `Unavailable`. A tool call runs once, and a tool error is a result that the model
 reads.
+
+A tool that checks its input before it acts, and refuses it, returns
+`AgentError::refused`. Its kind, `ErrorKind::Refused`, says that nothing
+changed. It is not retryable. The built-in tools return it for an argument
+error (issue #3012). Return `ErrorKind::Tool` from a call that may have
+acted.
 
 The run fails when a model call fails for good: a non-retryable kind, for
 example a rejected API key, or four failed attempts.
@@ -1453,6 +1657,7 @@ change.
 |---|---|
 | `agent_model_turn` | The candidate model answers under the overlay profile, then the candidate policy decides. These are the only live calls. The response cache is skipped, so every turn asks the candidate. |
 | `agent_tool_call` | The recorded outcome of the same call, or an error stub. No tool runs. |
+| `agent_tool_reconcile` | An error stub, so the call stays unresolved. No tool runs. |
 | `agent_memory_snapshot` | The recorded snapshot, or an empty one. |
 | `agent_deliver` | A stub. No report leaves the harness. |
 | `agent_approval_notice` | A stub. No notice leaves the harness. |
@@ -1568,6 +1773,7 @@ fork names the source. A worker that holds the same tools runs the fork.
 | Part | In a live probe |
 |---|---|
 | `agent_tool_call` | Runs a tool only when its effect is in the set. Any other tool gets `{"error": "probe_effect_refused", "effect": ...}`, and `Tool::execute` does not run. The check is in the activity, so a permissive policy cannot bypass it. |
+| `agent_tool_reconcile` | Repeats the effect check. A tool outside the set is not asked, and its call stays unresolved. |
 | The `memory` tool | Refused. A note would show in each later run of the scope. |
 | The policy | Runs as in the source. Nobody answers a probe, so the approval wait is one second. A gated call times out to a deny. |
 | `agent_deliver` | Never runs. The probe input also sets `deliver` to `false`. |
@@ -2073,8 +2279,8 @@ the [module guide](architecture.md).
 **Search attributes.** Each op upserts `agent_kind`, `agent_status`
 (`running`, `waiting_approval`, `idle`, `paused` or `parked`),
 `agent_last_active_at`, `agent_next_wake_at`, `agent_wake_reason`,
-`agent_tenant`, `agent_mesh`, `agent_tokens_used` and
-`agent_profile_version`. Times are epoch milliseconds. The `filter` grammar of `GET /workflows` lists by them. The
+`agent_tenant`, `agent_mesh`, `agent_tokens_used`,
+`agent_profile_version` and `agent_unknown_outcome`. Times are epoch milliseconds. The `filter` grammar of `GET /workflows` lists by them. The
 index `idx_harvest_we_agent_wake` serves a range on `agent_next_wake_at`,
 so a list of the agents due to wake reads only those agents.
 
@@ -2518,9 +2724,16 @@ fn coder(
   that changes them returns an error, and the head stays.
 - **Run again on a store failure.** The tool-call activity runs once. A
   workspace store that times out or fails with a retryable error is the one
-  exception: the workflow runs the call again from the same head, up to
-  three times. Only a tool that opts in touches the store. Its effect must
-  stay inside the workspace, or be safe to repeat.
+  exception. A failed open runs the call again from the same head, up to
+  three times, because the tool never ran. A failed save after the tool ran
+  runs it again only for a confined tool, such as a microVM sandbox with no
+  network (issue #3019). Its only effect was the dropped change.
+- **Not saved.** A failed save after any other tool does not run it again,
+  because the tool may have acted outside the workspace. The call returns
+  the tool output, led by `harness::NOT_SAVED_NOTE`: "[workspace] The file
+  changes of this call were not saved; the workspace is as before the
+  call." The head stays, and the outcome kind is `effect` in every mode.
+  A blob that the failed save wrote stays until a later op moves the head.
 - **Fenced.** A reference becomes the head only when history records the
   result that names it. A stale attempt can write a blob, but no recorded
   result names it, so it never becomes the head.
@@ -4237,9 +4450,10 @@ model and the plan of each phase.
 Phase 0 ships the types, the built-in declarations, a startup lint and a
 pure gate kernel. It changes no runtime behaviour. Phase 1 adds the
 `Shadow` mode, which only counts what a gate would do. A run that does not
-opt in still records the same bytes as before. The `Enforce` mode comes in
-phase 2. [Shadow mode](#shadow-mode-phase-1) below tells an operator how to
-opt in safely.
+opt in still records the same bytes as before. Phase 2 adds outcome kinds
+and allows the `Enforce` mode (issue #3031).
+[Shadow mode](#shadow-mode-phase-1) below tells an operator how to opt in
+safely. [Enforce mode](#enforce-mode-phase-2) says when to turn it on.
 
 **Declare a tool.** `Tool` has new provided methods. A tool that
 overrides none of them keeps its behaviour and reads as `Irreversible`.
@@ -4252,6 +4466,22 @@ overrides none of them keeps its behaviour and reads as `Irreversible`.
   counts only together with `idempotent()`. The default is `false`.
 - `confinement()` and `builtin()` return sealed values. Only a built-in
   tool of this crate can build one, so an app tool returns `None`.
+- `reconciles()` and `reconcile(input, capture, ctx)` (phase 2) find out
+  whether a call with an unknown outcome landed. The result is a
+  `Reconciled`: `Landed`, `NotLanded` or `Unknowable`. `reconciles()`
+  defaults to `idempotent()`. The default `reconcile` runs an idempotent
+  call again under the same key and returns `Landed` with its output. For
+  any other tool it returns `Unknowable`. Return `Reconciled::not_landed()`
+  only after a strongly consistent lookup by the key found nothing, and the
+  reconcile itself applied a fence. `capture` is `None` until phase 3.
+
+`ToolContext` has two phase 2 fields. `attempt` is the run of the call
+under its key, from 1. `approval` names the approval signal that released
+the call, if any. `ToolContext::new` sets 1 and `None`. The harness sets
+`approval` after an `Approve` or an `Edit`, only in a run that opts in with
+a mode other than `Off` (issue #3021). Such a run records the
+`agent_reversibility_unknown` patch after its mode. Any other run keeps its
+old request bytes, so its tool reads `None`.
 
 `FnTool` has a setter for each plain value. The lint below reads them:
 
@@ -4328,11 +4558,11 @@ agent kind before any behaviour changes. The
 [gate of the phase 1 record](design/DESIGN-2972-1-shadow.md#10-gate-and-what-it-ships)
 lists what phase 1 ships.
 
-**`Shadow` only.** `AgentHarness::reversibility_ceiling` refuses
-`Enforce` with `CeilingRefused::EnforceNotYet` until phase 2 ships,
-because outcome kinds first exist there. It always refuses `Unknown`. The
-code paths of `Enforce` exist in phase 1, and unit tests cover them. No
-run can reach them.
+**The ceilings.** `AgentHarness::reversibility_ceiling` accepts `Off`,
+`Shadow` and `Enforce`. Phase 1 refused `Enforce`, because outcome kinds
+first exist in phase 2. Issue #3031 lifted that refusal when the phase 2
+gate closed. The builder always refuses `Unknown` with
+`CeilingRefused::Unknown`.
 
 **The opt-in and the ceiling.** Two settings decide the mode of a run:
 
@@ -4406,7 +4636,8 @@ lists each field that an old worker drops, and why each drop fails safe.
 On SQLite, `sqlite::register` adds the harness to the shared state of the
 runtime, so the workflow can read the ceiling. Call
 `SqliteRuntime::set_shared_state` before `register`, never after. A later
-call replaces the map, and the ceiling then reads `Off`.
+call replaces the map, and the ceiling then reads `Off`. The tool calls
+still run, because their activity holds the harness itself.
 
 **The table.** The model-turn activity records the class of each call in
 `ModelTurn.classes`. It then applies the
@@ -4421,6 +4652,41 @@ stricter than the app layers. A call that the workflow runs itself, such as
 The tool-call activity computes the class of the call again, from the live
 tool. It records that class in `ToolOutcome.class`. A class above the
 bound of the turn is a violation. Under `Shadow` the call still runs.
+
+From phase 2 the activity also records `ToolOutcome.kind`: `no_effect`,
+`effect`, `unknown` or `awaiting_authorization`. An `unknown` kind carries
+`ToolOutcome.unknown` with its cause. A refusal of the harness, a failure
+of a confined tool or a trusted read, and `ErrorKind::Refused` from a
+compiled-in tool are `no_effect`. Any other tool error is `unknown`, because
+the tool may have acted first. A run that does not opt in records a kind
+only on a fault path: a timeout, a failed save or a refused re-run.
+
+A run that passed the `agent_reversibility_unknown` patch folds each call
+into its unit by that kind (issue #3022). A `no_effect` or
+`awaiting_authorization` call changes nothing. An `unknown` call is P for a
+shared tool. An outcome with no kind reads as `unknown` when it is an
+error, and as `effect` otherwise. A kind that the binary does not know
+fails the workflow task, so a newer worker can run it.
+
+The workflow gives a kind to each outcome that it makes itself, in such a
+run only (issue #3027):
+
+- A policy Deny, a rejection, an approval timeout, an unreadable decision,
+  a probe refusal and an interrupted approval wait are `no_effect`. So are
+  a refused authorization and an interrupted connect wait, because the
+  tool asks before it acts.
+- A tool that the workflow runs is `effect` when it acts, and `no_effect`
+  when it refuses. An inline delegation whose child does not complete, and
+  a sweep whose child fails, are `unknown`. A durable-peer Ask is `effect`
+  once its message is out.
+- An interrupt that cancels a started `interruptible` call gives
+  `unknown` with the cause `interrupted` (P4). It is never reconcilable,
+  because the tool can still be running. When the turn recorded the call
+  as confined or as a trusted read, it is `no_effect`. Under `Enforce` the
+  call adds a pending entry, so the next call of the tool asks.
+
+No history records an outcome that the workflow made, so these kinds move
+only the unit fold and the pending gate.
 
 **`attended` and waivers.** Two modifiers lower a table Ask to Allow. They
 never lower a Deny, and the pivot rule ignores them.
@@ -4492,6 +4758,50 @@ batch that may do more than read counts as one opaque step. Under
 `Enforce` the activity denies the call with the reason
 `reversibility::SPECULATIVE`, and a draw keeps only `ReadOnly` effects.
 
+### Enforce mode (phase 2)
+
+Under `Enforce` the gates act. The table layer, the pivot rule, the
+pending gate, the reconcile, the fan-out bound of 1 and the speculative
+rule each change a decision. A turn with no `classes` is denied with
+"call the tool again". The
+[gate of the phase 2 record](design/DESIGN-2972-2-unknown-outcome.md#10-gate-and-what-it-ships)
+lists what phase 2 ships.
+
+- The ceiling still defaults to `Off`. Raise it to `Shadow` or `Enforce`
+  only after the workers of the previous release drain, and register
+  `agent_tool_reconcile` on each worker first. An opted-in run then records
+  the `agent_reversibility_unknown` patch, which an older worker does not
+  know. The
+  [drain order](upgrading/agent-unknown-outcome.md#drain-before-the-opt-in-or-a-ceiling-above-off)
+  of the upgrade guide gives each step.
+- A rollback below phase 2 is unsupported while any run carries the search
+  attribute `agent_unknown_outcome`. An older worker drops
+  `AgentState.unresolved`, so the pending gate lifts with no answer. The
+  [rollback limit](upgrading/agent-unknown-outcome.md#no-rollback-below-phase-2-while-agent_unknown_outcome-is-set)
+  says how to clear each run first.
+- Turn `Enforce` on per task or per profile, and only from shadow data.
+  The counters of [Counters and metrics](#counters-and-metrics) give the
+  added approval load of an agent kind.
+- The clamp stays until phase 3. A class whose basis is not
+  `HarnessVerified` reads as `Irreversible`, whatever the tool declares. So
+  an app tool that declares `Clean` still asks under the table.
+- A tool-call or model-turn activity that reads a request mode that it
+  does not know acts as `Enforce`, the strictest mode that it implements.
+
+```rust
+use std::error::Error;
+use std::sync::Arc;
+
+use autumn_harvest_agent::{AgentHarness, AgentModel, AgentTask, RevMode};
+
+fn enforce(model: Arc<dyn AgentModel>) -> Result<(AgentHarness, AgentTask), Box<dyn Error>> {
+    let harness = AgentHarness::new(model).reversibility_ceiling(RevMode::Enforce)?;
+    let mut task = AgentTask::new("Send the weekly report.");
+    task.reversibility = Some(RevMode::Enforce);
+    Ok((harness, task))
+}
+```
+
 ### Counters and metrics
 
 `AgentReport.reversibility` holds the counters of the whole run tree, the
@@ -4504,8 +4814,13 @@ first op whose mode is not `Off`, and an `Off` op after it adds nothing.
 - each call, by scope, declared class and basis, in `calls`, and its
   attended subset in `attended_calls`;
 - the load that the reversibility terms add over the app layers, in
-  `would_ask`, `would_deny`, `pivot_asks`, `speculative_refusals` and
-  `receiver_refusals`. A call adds to one of them at most;
+  `would_ask`, `would_deny`, `pivot_asks`, `speculative_refusals`,
+  `receiver_refusals` and `pending_gates`. A call adds to one of them at
+  most. When the pending gate and the pivot rule both ask, the call counts
+  in `pending_gates` (issue #3028);
+- the outcomes whose kind is `Unknown`, by cause, in `unknown` (issue
+  #3028). Only a run that passed the `agent_reversibility_unknown` patch
+  counts them;
 - `units`, `opaque_steps`, `violations`, `unclassified_turns`,
   `unclassified_outcomes`, `shadow_starts` and `demotions_cleared`.
 
@@ -4516,8 +4831,10 @@ and the rule of the added load. A count is skipped when it is zero, so a
 
 The workflow emits the counters as the `harvest.agent.reversibility.calls`,
 `harvest.agent.reversibility.would_ask`,
-`harvest.agent.reversibility.would_deny` and
-`harvest.agent.reversibility.events` counters. The `mode` label is
+`harvest.agent.reversibility.would_deny`,
+`harvest.agent.reversibility.events` and
+`harvest.agent.reversibility.unknown_outcomes` counters. The last one has
+the label `reason`, the cause of the outcome. The `mode` label is
 `shadow` or `enforce`. No label holds a tool name, an agent kind or a run
 id. `agent_loop` emits once at the end of its run. A durable op emits when
 it opens and before it folds. The durable replay check gates each emit, so a replay

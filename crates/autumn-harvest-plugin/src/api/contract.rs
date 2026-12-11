@@ -80,6 +80,10 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
             "POST",
             "/workflows/{id}/agent-answers/demotion/{signal_name}",
         ),
+        (
+            "POST",
+            "/workflows/{id}/agent-answers/reconcile/{signal_name}",
+        ),
         ("GET", "/workflows/{id}/queries"),
         ("GET", "/workflows/{id}/query/{query_name}"),
         ("POST", "/workflows/{id}/query/{query_name}"),
@@ -121,6 +125,10 @@ pub const fn management_api_routes() -> &'static [(&'static str, &'static str)] 
         (
             "POST",
             "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}",
+        ),
+        (
+            "POST",
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}",
         ),
         (
             "GET",
@@ -497,6 +505,11 @@ pub const fn management_api_request_fields()
         ),
         (
             "POST",
+            "/workflows/{id}/agent-answers/reconcile/{signal_name}",
+            Some(&["verdict", "answered_by"]),
+        ),
+        (
+            "POST",
             "/workflows/{id}/query/{query_name}",
             Some(&["args"]),
         ),
@@ -522,6 +535,11 @@ pub const fn management_api_request_fields()
             "POST",
             "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}",
             Some(&["target", "cleared_by", "reason"]),
+        ),
+        (
+            "POST",
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}",
+            Some(&["verdict", "answered_by"]),
         ),
         (
             "POST",
@@ -1433,6 +1451,11 @@ pub const fn management_api_response_fields()
             "/workflows/{id}/agent-answers/demotion/{signal_name}",
             Some(&["ok", "signal_delivered", "routed_execution_id"]),
         ),
+        (
+            "POST",
+            "/workflows/{id}/agent-answers/reconcile/{signal_name}",
+            Some(&["ok", "signal_delivered", "routed_execution_id"]),
+        ),
         ("GET", "/workflows/{id}/queries", None), // Vec<String> query names
         ("GET", "/workflows/{id}/query/{query_name}", None), // opaque handler return
         (
@@ -1498,6 +1521,16 @@ pub const fn management_api_response_fields()
         (
             "POST",
             "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}",
+            Some(&[
+                "execution_id",
+                "ok",
+                "signal_delivered",
+                "routed_execution_id",
+            ]),
+        ),
+        (
+            "POST",
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}",
             Some(&[
                 "execution_id",
                 "ok",

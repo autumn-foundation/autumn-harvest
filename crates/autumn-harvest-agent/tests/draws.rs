@@ -563,10 +563,14 @@ fn a_run_with_no_draw_records_no_draw_field() {
 /// A draw may dispatch only a trusted `ReadOnly` call or a `HarnessVerified`
 /// `Clean` call that the harness discards. This module holds the `Shadow`
 /// analog of the `draws.rs` row of section 9: each would-be refusal counts,
-/// and each call still runs.
+/// and each call still runs. It also holds the `Enforce` half of the row
+/// (issue #3030): the refused calls do not run.
 mod speculative {
-    use autumn_harvest_agent::reversibility::{RevMode, Reversibility};
-    use autumn_harvest_agent::{agent_model_turn_info, agent_tool_call_info};
+    use autumn_harvest_agent::reversibility::{RevMode, Reversibility, SPECULATIVE};
+    use autumn_harvest_agent::{
+        LOAD_SKILL_TOOL, Probe, SkillText, ToolCallRequest, agent_model_turn_info,
+        agent_tool_call_info,
+    };
 
     use super::*;
 
@@ -697,5 +701,281 @@ mod speculative {
         let turns = rev_inputs(&rt, exec, agent_model_turn_info().name);
         assert!(turns.iter().all(Value::is_null), "{turns:?}");
         replays(histories(&rt, exec)).await;
+    }
+
+    /// The skill that a draw may load. `load_skill` is a trusted read.
+    const SKILL: &str = "Check the order first.";
+
+    /// A model that calls each app tool once and loads a skill, then
+    /// answers.
+    fn model_with_skill() -> Arc<TryFnModel> {
+        TryFnModel::new(|request| {
+            if answered(request) {
+                answer("done", 1)
+            } else {
+                calls(
+                    &[
+                        ("c1", "send", json!({})),
+                        ("c2", "lookup", json!({})),
+                        ("c3", "scratch", json!({})),
+                        ("c4", LOAD_SKILL_TOOL, json!({"name": "refund"})),
+                    ],
+                    1,
+                )
+            }
+        })
+    }
+
+    /// The tools of the draw with an `Enforce` ceiling.
+    fn enforce_harness(ran: &Arc<Mutex<Vec<String>>>) -> AgentHarness {
+        tools(ran)
+            .into_iter()
+            .fold(AgentHarness::new(model_with_skill()), AgentHarness::tool)
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
+    }
+
+    /// An `Enforce` task with the skill `refund` and the effects
+    /// `effects`.
+    fn enforce_task(effects: &[ToolEffect]) -> AgentTask {
+        let mut task =
+            AgentTask::new("act").skill("refund", SkillText::new("Pay a refund.", SKILL));
+        task.reversibility = Some(RevMode::Enforce);
+        task.allowed_effects = Some(effects.iter().copied().collect());
+        task
+    }
+
+    /// The record row under `Enforce` (issue #3030), and phase 1 criterion
+    /// 8.3. A draw that may write gets no call that it cannot discard:
+    ///
+    /// - the activity denies the irreversible `send`;
+    /// - it denies the app read `lookup`, which is no trusted source;
+    /// - it denies `scratch`, an app tool with `uses_workspace()` that
+    ///   declares `Clean`, because an app tool has no `HarnessVerified`
+    ///   basis.
+    ///
+    /// None of them runs, and each counts as a speculative refusal. The
+    /// trusted read `load_skill` still runs. The parent and the draw replay
+    /// strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_enforce_draw_that_may_write_runs_only_what_it_can_discard() {
+        let (_dir, db) = fresh_db();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = runtime(&db, enforce_harness(&ran));
+        let all = [
+            ToolEffect::ReadOnly,
+            ToolEffect::Internal,
+            ToolEffect::Write,
+        ];
+        let (exec, ended) = draw(&mut rt, &enforce_task(&all), &[0]).await;
+        let report = reports(ended).remove(0);
+        assert_eq!(report.stop, AgentStop::Completed);
+        assert_eq!(
+            ran.lock().unwrap().clone(),
+            Vec::<String>::new(),
+            "nothing ran"
+        );
+        let results = common::tool_results(&report);
+        assert_eq!(results.len(), 4, "{results:?}");
+        for refused in &results[..3] {
+            assert!(refused.contains(SPECULATIVE), "{results:?}");
+        }
+        assert!(results[3].contains(SKILL), "{results:?}");
+        let counters = serde_json::to_value(&report.reversibility).unwrap();
+        assert_eq!(counters["speculative_refusals"], json!(3), "{counters}");
+        replays(histories(&rt, exec)).await;
+    }
+
+    /// A draw with the default draw effects still reads under `Enforce`.
+    /// The trusted read `load_skill` runs, and no app tool runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_default_enforce_draw_still_reads() {
+        let (_dir, db) = fresh_db();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = runtime(&db, enforce_harness(&ran));
+        let (exec, ended) = draw(&mut rt, &enforce_task(&[ToolEffect::ReadOnly]), &[0]).await;
+        let report = reports(ended).remove(0);
+        assert_eq!(report.stop, AgentStop::Completed);
+        assert_eq!(
+            ran.lock().unwrap().clone(),
+            Vec::<String>::new(),
+            "nothing ran"
+        );
+        let results = common::tool_results(&report);
+        assert!(results[3].contains(SKILL), "{results:?}");
+        replays(histories(&rt, exec)).await;
+    }
+
+    /// The record row under `Enforce` (issue #3030). A probe that may run
+    /// `Internal` calls denies the app `Internal` tool `scratch`, which
+    /// uses the workspace and declares `Clean`. It denies the app read
+    /// `lookup` too. The trusted read `load_skill` runs. The probe run
+    /// replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_enforce_probe_denies_an_app_internal_tool() {
+        let (_dir, db) = fresh_db();
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = runtime(&db, enforce_harness(&ran));
+        let mut task = enforce_task(&[ToolEffect::ReadOnly, ToolEffect::Internal]);
+        task.probe = Some(Probe::new([ToolEffect::ReadOnly, ToolEffect::Internal]));
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let RunState::Completed(value) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the probe completes");
+        };
+        let report: AgentReport = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            ran.lock().unwrap().clone(),
+            Vec::<String>::new(),
+            "nothing ran"
+        );
+        let results = common::tool_results(&report);
+        assert!(results[1].contains(SPECULATIVE), "{results:?}");
+        assert!(results[2].contains(SPECULATIVE), "{results:?}");
+        assert!(results[3].contains(SKILL), "{results:?}");
+        let replay = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_execution_id(exec)
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(replay.status, ReplayStatus::ReplaySucceeded),
+            "{replay}"
+        );
+    }
+
+    /// A tool-call request of a probe under `Enforce`, for the call `name`
+    /// at `bound` and `scope`, with the workspace of the source.
+    fn probe_request(name: &str, bound: &str, scope: &str) -> ToolCallRequest {
+        serde_json::from_value(json!({
+            "run_id": "probe-1",
+            "step": 0,
+            "call": {"id": "c1", "name": name, "arguments": {}},
+            "read_only": false,
+            "workspace": {"scope": "agent:coder/probe", "head": null, "generation": 1},
+            "probe_effects": ["read_only", "internal"],
+            "rev": {
+                "bound": bound,
+                "scope": scope,
+                "retriable": false,
+                "speculative": true,
+                "mode": "enforce",
+                "vocab": 1,
+            },
+        }))
+        .unwrap()
+    }
+
+    /// The activity half of the record row. In a probe the activity denies
+    /// an app `Internal` tool before it runs, whatever bound the call
+    /// carries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_activity_denies_a_probe_call_of_an_app_internal_tool() {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let harness = enforce_harness(&ran);
+        let outcome = harness
+            .tool_call(probe_request("scratch", "irreversible", "internal"))
+            .await
+            .unwrap();
+        assert!(outcome.is_error, "{outcome:?}");
+        assert!(outcome.content.contains(SPECULATIVE), "{outcome:?}");
+        assert_eq!(ran.lock().unwrap().clone(), Vec::<String>::new());
+    }
+
+    /// The record row under `Enforce` (issue #3030). A probe runs a
+    /// confined microVM sandbox, because it is a `HarnessVerified` `Clean`
+    /// call. The probe discards its files: the call moves no workspace
+    /// head.
+    #[cfg(feature = "sandbox")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_probe_with_a_microvm_sandbox_discards_its_files() {
+        use autumn_harvest::payload_codec::PayloadCodecs;
+        use autumn_harvest_agent::{InMemoryWorkspaceBlobs, WorkspaceStore};
+
+        let (sandbox, runs) = confined::sandbox();
+        let store = WorkspaceStore::new(
+            Arc::new(InMemoryWorkspaceBlobs::default()),
+            PayloadCodecs::default(),
+        );
+        let harness = AgentHarness::new(model_with_skill())
+            .tool(sandbox)
+            .workspace(store)
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling");
+        let mut request = probe_request("run_code", "clean", "internal");
+        request.call.arguments = json!({"runtime": "sh", "code": "true", "outputs": ["out.txt"]});
+        let outcome = harness.tool_call(request).await.unwrap();
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(outcome.workspace, None, "a probe moves no head");
+    }
+
+    /// A confined sandbox fixture: a microVM with no network that writes
+    /// `out.txt`.
+    #[cfg(feature = "sandbox")]
+    mod confined {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use autumn_harvest::sandbox::runtime::BoxFuture;
+        use autumn_harvest::sandbox::{
+            IsolationLevel, OutputFile, RunStatus, SandboxBackend, SandboxError, SandboxJob,
+            SandboxOutcome, SandboxPolicy, SandboxRuntime,
+        };
+        use autumn_harvest_agent::Tool;
+        use autumn_harvest_agent::sandbox::SandboxTool;
+        use tokio_util::sync::CancellationToken;
+
+        /// A microVM with no network that counts its runs.
+        #[derive(Debug, Default)]
+        struct Counts {
+            runs: Arc<AtomicUsize>,
+        }
+
+        impl SandboxBackend for Counts {
+            fn isolation(&self) -> IsolationLevel {
+                IsolationLevel::MicroVm
+            }
+
+            fn supports_network(&self) -> bool {
+                false
+            }
+
+            fn execute(
+                &self,
+                _job: SandboxJob,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<SandboxOutcome, SandboxError>> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(SandboxOutcome {
+                        status: RunStatus::Exited { code: 0 },
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        stdout_bytes: 0,
+                        stderr_bytes: 0,
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        outputs: vec![OutputFile {
+                            path: "out.txt".to_owned(),
+                            content: b"probe".to_vec(),
+                        }],
+                        skipped_outputs: Vec::new(),
+                        duration_ms: 1,
+                        isolation: IsolationLevel::MicroVm,
+                        image: None,
+                    })
+                })
+            }
+        }
+
+        /// A confined sandbox tool, and the count of its runs.
+        pub fn sandbox() -> (Arc<dyn Tool>, Arc<AtomicUsize>) {
+            let backend = Counts::default();
+            let runs = Arc::clone(&backend.runs);
+            let runtime = SandboxRuntime::new(Arc::new(backend), SandboxPolicy::default()).unwrap();
+            let tool = SandboxTool::new(Arc::new(runtime));
+            assert!(tool.confinement().is_some(), "the fixture is confined");
+            (Arc::new(tool), runs)
+        }
     }
 }

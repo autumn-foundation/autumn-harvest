@@ -465,6 +465,8 @@ pub(super) fn render_workflow_detail_live(
                                 button type="submit" formaction={ (exec_id_str) "/agent-answers/authorization" } style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer" { "Answer authorization" }
                                 // Issue #3005: a demotion clear uses the name `tool_demotion:clear`.
                                 button type="submit" formaction={ (exec_id_str) "/agent-answers/demotion" } style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer" { "Clear demotion" }
+                                // Issue #3029: a reconcile answer uses a `tool_reconcile:` name.
+                                button type="submit" formaction={ (exec_id_str) "/agent-answers/reconcile" } style="background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;font-size:12px;cursor:pointer" { "Answer reconcile" }
                             }
                         }
                     }

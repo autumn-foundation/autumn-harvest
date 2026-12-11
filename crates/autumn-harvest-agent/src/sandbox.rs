@@ -182,11 +182,9 @@ impl Tool for SandboxTool {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
         Box::pin(async move {
+            // The input does not decode, so nothing ran (issue #3012).
             let mut request: SandboxRequest = serde_json::from_value(input).map_err(|e| {
-                AgentError::new(
-                    ErrorKind::Tool,
-                    format!("the input is not a valid request: {e}"),
-                )
+                AgentError::refused(format!("the input is not a valid request: {e}"))
             })?;
             if let Some(workspace) = &ctx.workspace {
                 mount(&mut request, workspace);
@@ -828,11 +826,14 @@ mod tests {
             .expect_err("unknown runtime");
         assert_eq!(err.kind(), ErrorKind::Tool);
         assert!(err.message().contains("cobol"));
+        // An input that does not decode never reaches the runtime, so it is
+        // a refusal (issue #3012).
         let err = tool
             .execute(json!({"runtime": "sh", "unknown": 1}), &ctx())
             .await
             .expect_err("unknown field");
-        assert_eq!(err.kind(), ErrorKind::Tool);
+        assert_eq!(err.kind(), ErrorKind::Refused);
+        assert!(err.message().contains("unknown"), "{err}");
     }
 
     #[tokio::test]

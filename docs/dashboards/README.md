@@ -110,6 +110,7 @@ DB op latency, pollers per queue and the per-worker gray-failure signal. The
 each class. A classical rate shows a process that still falls back.
 The **Agent reversibility** row (issue #3009) shows the calls, the would-be
 Asks and Denies, and the other reversibility counts of opted-in agent runs.
+Its last panel (issue #3028) shows the unknown tool-call outcomes by reason.
 Read it before an agent kind moves from `shadow` to `enforce`.
 
 ## Alert ↔ Panel Mapping

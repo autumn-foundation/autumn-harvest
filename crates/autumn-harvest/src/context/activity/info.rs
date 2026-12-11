@@ -126,6 +126,40 @@ impl ActivityContext {
         }
     }
 
+    /// The number of earlier claims of this activity whose handler may have
+    /// started (issue #3015).
+    ///
+    /// It is `0` on a first claim. A tool that must not repeat a write reads
+    /// it before it acts. [`Self::attempt`] alone is not enough for that. A
+    /// dead-letter redrive puts a new row on the queue at attempt 1, and a
+    /// crash re-run on an embedded backend also keeps attempt 1.
+    ///
+    /// The value is `max(attempt() - 1, n)`. `n` is the count that the backend
+    /// found, for example the earlier `ActivityStarted` events of a redriven
+    /// task on Postgres. With no backend count, `n` is `0`.
+    ///
+    /// The count can be too high, never too low. A claim that a worker gave
+    /// back after a start counts, even when the handler did not reach a
+    /// write. A claim released before its start does not count.
+    ///
+    /// ```rust
+    /// use autumn_harvest::context::ActivityContext;
+    ///
+    /// # fn example(ctx: &ActivityContext) {
+    /// if ctx.earlier_starts() > 0 {
+    ///     // An earlier claim may have done the write. Look it up first.
+    /// }
+    /// # }
+    /// ```
+    #[must_use]
+    pub const fn earlier_starts(&self) -> u32 {
+        let from_attempt = self.attempt().saturating_sub(1);
+        match self.earlier_starts {
+            Some(n) if n > from_attempt => n,
+            _ => from_attempt,
+        }
+    }
+
     /// Error string from the most recent failed attempt.
     ///
     /// Returns `None` on the first attempt.  On a retry, contains the

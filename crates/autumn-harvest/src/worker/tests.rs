@@ -17370,3 +17370,38 @@ mod pending_activity_read {
         );
     }
 }
+
+/// Issue #3015: the start count of the full-history branch.
+mod earlier_starts_count {
+    use super::super::activity_start::count_activity_starts;
+    use crate::event::WorkflowEvent;
+    use crate::types::{ActivityExecId, WorkerId};
+
+    fn started(activity_id: ActivityExecId, worker: &str) -> WorkflowEvent {
+        WorkflowEvent::ActivityStarted {
+            activity_id,
+            worker_id: WorkerId::new(worker),
+        }
+    }
+
+    #[test]
+    fn counts_only_the_starts_of_the_activity() {
+        let probe = ActivityExecId::new();
+        let other = ActivityExecId::new();
+        let history = vec![
+            WorkflowEvent::ActivityScheduled {
+                activity_id: probe,
+                name: "charge".to_string(),
+                input: serde_json::json!({}),
+                queue: "q".to_string(),
+            },
+            started(probe, "w-1"),
+            started(other, "w-1"),
+            started(probe, "w-2"),
+        ];
+        assert_eq!(count_activity_starts(&history, probe), 2);
+        assert_eq!(count_activity_starts(&history, other), 1);
+        assert_eq!(count_activity_starts(&history, ActivityExecId::new()), 0);
+        assert_eq!(count_activity_starts(&[], probe), 0);
+    }
+}

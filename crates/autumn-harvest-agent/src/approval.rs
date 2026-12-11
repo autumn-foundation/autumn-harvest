@@ -127,17 +127,19 @@ mod tests {
     }
 
     /// Each answer name builder returns a name in a reserved namespace, so
-    /// no generic signal ingress delivers it (issue #2972). Phases 2 and 3
-    /// add their name builders to this test.
+    /// no generic signal ingress delivers it (issue #2972). Phase 2 adds
+    /// the reconcile name (issue #3029). Phase 3 adds its name builders.
     #[test]
     fn each_answer_name_builder_returns_a_reserved_name() {
         use crate::reserved::{AnswerKind, RESERVED_SIGNAL_PREFIXES, reserved_signal_prefix};
 
         let approval = approval_signal(3, 1, "toolu_9");
         let authorization = crate::authorization::authorization_signal(3, 1, 0, "toolu_9");
+        let reconcile = crate::reversibility::reconcile_signal(3, 1, "toolu_9");
         for (name, kind) in [
             (approval, AnswerKind::Approval),
             (authorization, AnswerKind::Authorization),
+            (reconcile, AnswerKind::Reconcile),
         ] {
             let prefix = reserved_signal_prefix(&name).expect("a reserved name");
             assert!(RESERVED_SIGNAL_PREFIXES.contains(&prefix), "{name}");

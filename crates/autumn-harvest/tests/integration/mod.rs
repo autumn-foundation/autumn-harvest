@@ -12,6 +12,8 @@ mod activity_default_override_db_tests;
 #[cfg(feature = "db")]
 mod activity_default_timeout_tests;
 #[cfg(feature = "db")]
+mod activity_earlier_starts_db_tests;
+#[cfg(feature = "db")]
 mod activity_enqueue_batch_perf;
 mod activity_failure_tests;
 #[cfg(feature = "db")]

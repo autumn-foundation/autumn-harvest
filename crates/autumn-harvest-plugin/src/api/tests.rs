@@ -6894,7 +6894,7 @@ fn requires_admin_scope_matches_the_agent_answer_routes() {
     // Issue #2972: an answer route needs the answer grant. The generic signal
     // routes stay open to a `mutate` caller.
     let post = axum::http::Method::POST;
-    for kind in ["approval", "authorization"] {
+    for kind in ["approval", "authorization", "demotion", "reconcile"] {
         assert!(requires_admin_scope(
             &post,
             &format!("/workflows/x/agent-answers/{kind}/tool_approval%3A0%3A0%3Ac1")
@@ -6904,9 +6904,10 @@ fn requires_admin_scope_matches_the_agent_answer_routes() {
             &format!("/workflows/by-id/agent/a%2Fb/agent-answers/{kind}/n")
         ));
     }
+    // Phase 3 adds the `undo` kind. Until then no route has its segment.
     assert!(!requires_admin_scope(
         &post,
-        "/workflows/x/agent-answers/reconcile/n"
+        "/workflows/x/agent-answers/undo/n"
     ));
     assert!(!requires_admin_scope(
         &post,

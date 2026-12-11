@@ -1116,6 +1116,37 @@ mod tests {
         assert_eq!(newer.to_error().kind(), ErrorKind::Tool);
     }
 
+    #[test]
+    fn a_stored_refusal_round_trips_and_an_older_build_reads_it_as_tool() {
+        let err = AgentError::refused("no entry in \"memory\" contains \"tea\"");
+        let stored = StoredError::of(&err);
+        assert_eq!(stored.kind, "refused");
+        let body = serde_json::to_value(&stored).expect("the stored error");
+        let back: StoredError = serde_json::from_value(body).expect("the stored error");
+        assert_eq!(back.to_error(), err);
+        // A build before issue #3012 does not know the name `refused`. Its
+        // `to_error` then reads `Tool`, as this build does for a name from a
+        // newer build. The test above proves that fallback.
+        let older_kinds = [
+            "config",
+            "authentication",
+            "rate_limited",
+            "provider",
+            "transport",
+            "unavailable",
+            "tool",
+            "budget",
+            "decode",
+            "authorization_required",
+        ];
+        assert!(!older_kinds.contains(&stored.kind.as_str()));
+        for name in older_kinds {
+            let kind: ErrorKind =
+                serde_json::from_value(serde_json::json!(name)).expect("an older kind");
+            assert_ne!(kind, ErrorKind::Refused);
+        }
+    }
+
     #[cfg(feature = "sqlite")]
     fn add(text: &str) -> MemoryOp {
         MemoryOp::Add {

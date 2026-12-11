@@ -853,6 +853,7 @@ mod agent_store;
 pub mod append_only;
 mod auth;
 mod composition;
+mod entity_state;
 mod error;
 mod external_task;
 pub mod fleet_epoch;
@@ -891,6 +892,7 @@ pub use crate::auth::{
     AuditFilter, AuditRow, MAX_AUDIT_PAGE, NewAuditRow, NewDeadLetter, NewToken, SqliteAuthStore,
     StoredToken,
 };
+pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
@@ -914,11 +916,11 @@ pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
     ActivityBody, ActivitySpec, Admission, AdmittedUpdate, BatchAdmission, ConcurrencyUsage,
-    DebounceAdmission, ExecutionOutcome, HeldBatch, HeldDebounce, LedgerActivityBody,
-    MAX_THROTTLE_OVERRIDE_TTL, PassReport, PendingKind, PendingStart, QuotaUsage, RunState,
-    SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRuntime, StartOptions,
-    StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride,
-    UNSUPPORTED_FEATURE_ERROR_TYPE,
+    ContextActivityBody, ContextFn, DebounceAdmission, ExecutionOutcome, HeldBatch, HeldDebounce,
+    LedgerActivityBody, MAX_THROTTLE_OVERRIDE_TTL, PassReport, PendingKind, PendingStart,
+    QuotaUsage, RunState, SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRuntime,
+    StartOptions, StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket,
+    ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
 pub use crate::statement_trace::StatementTrace;

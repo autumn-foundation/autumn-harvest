@@ -703,7 +703,8 @@ wait (issue #2972). The SQLite API follows the Postgres rules of
   `reserved_workflow_type`.
 - A key under `agent_answer:` gets `400` on the signal routes and on
   signal-with-start.
-- The six answer routes deliver an answer or a demotion clear (#3005). Each one takes the Harvest
+- The eight answer routes deliver an answer, a demotion clear (#3005) or
+  a reconcile verdict (#3029). Each one takes the Harvest
   admin gate as a route layer, so it needs the answer grant: the `admin`
   scope or a role that names the route. The by-id form reaches a durable
   agent by its business id.

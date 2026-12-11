@@ -384,15 +384,52 @@ pub enum SwarmError {
     Backend(String),
 }
 
+/// A bad input, a missing main and an unknown item fail before the call
+/// writes, so each is [`ErrorKind::Refused`](crate::ErrorKind::Refused)
+/// (issue #3012). Every other failure is a `Tool` error.
 impl From<SwarmError> for crate::AgentError {
     fn from(err: SwarmError) -> Self {
-        Self::new(crate::ErrorKind::Tool, err.to_string())
+        let kind = match err {
+            SwarmError::Invalid(_) | SwarmError::NoMain(_) | SwarmError::NoItem { .. } => {
+                crate::ErrorKind::Refused
+            }
+            SwarmError::Contended(_) | SwarmError::Workspace(_) | SwarmError::Backend(_) => {
+                crate::ErrorKind::Tool
+            }
+        };
+        Self::new(kind, err.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_check_before_the_write_is_a_refusal() {
+        let item = SwarmError::NoItem {
+            swarm: "pybot".into(),
+            item: "two".into(),
+        };
+        for err in [
+            SwarmError::Invalid("a post needs a key".into()),
+            SwarmError::NoMain("pybot".into()),
+            item,
+        ] {
+            let message = err.to_string();
+            let agent = crate::AgentError::from(err);
+            assert_eq!(agent.kind(), crate::ErrorKind::Refused, "{message}");
+            assert_eq!(agent.message(), message);
+        }
+        for err in [
+            SwarmError::Contended("main".into()),
+            SwarmError::Workspace("gone".into()),
+            SwarmError::Backend("down".into()),
+        ] {
+            let agent = crate::AgentError::from(err);
+            assert_eq!(agent.kind(), crate::ErrorKind::Tool, "{agent}");
+        }
+    }
 
     #[test]
     fn a_swarm_name_follows_the_peer_rules() {

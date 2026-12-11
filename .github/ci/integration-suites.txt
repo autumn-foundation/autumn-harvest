@@ -92,6 +92,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          activity_claim_epoch_tests
 linux        autumn-harvest         integration                      -                          activity_default_floor_tests
 linux        autumn-harvest         integration                      -                          activity_default_timeout_tests
+linux        autumn-harvest         integration                      -                          activity_earlier_starts_db_tests
 linux        autumn-harvest         integration                      -                          activity_enqueue_batch_perf
 linux        autumn-harvest         integration                      -                          activity_history_read_tests
 linux        autumn-harvest         integration                      -                          activity_info_tests
@@ -338,6 +339,7 @@ linux        autumn-harvest         integration                      testing    
 linux        autumn-harvest         integration                      testing                    worker_session_tests
 linux        autumn-harvest         integration                      testing                    workflow_sim_ingest_tests
 linux        autumn-harvest         integration                      wasm-activities            wasm_activities_tests
+linux        autumn-harvest-agent   agent_reversibility_postgres     postgres                   -
 linux        autumn-harvest-agent   agent_stores_postgres            postgres                   -
 linux        autumn-harvest-agent   consolidation_last_pass_perf     postgres                   -
 linux        autumn-harvest-agent   live_probe_postgres              eval,postgres              -

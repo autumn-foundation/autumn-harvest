@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{AgentError, ErrorKind};
+use crate::error::AgentError;
 use crate::harness::{cut_bytes, max_tool_result_bytes};
 use crate::mesh::valid_name;
 use crate::message::ToolDefinition;
@@ -231,10 +231,8 @@ impl Tool for SkillTool {
         _input: serde_json::Value,
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
-        let err = AgentError::new(
-            ErrorKind::Tool,
-            "load_skill reads the tool-call input, not this method",
-        );
+        // The method never acts, so its error is a refusal (issue #3012).
+        let err = AgentError::refused("load_skill reads the tool-call input, not this method");
         Box::pin(std::future::ready(Err(err)))
     }
 

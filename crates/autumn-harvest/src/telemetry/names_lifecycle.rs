@@ -587,8 +587,17 @@ pub const METRIC_AGENT_REVERSIBILITY_WOULD_DENY: &str = "harvest.agent.reversibi
 ///
 /// Labels: `mode` and `kind`. `kind` is one of `start`, `unit_opened`,
 /// `pivot_ask`, `speculative_refusal`, `violation`, `unclassified_turn`,
-/// `unclassified_outcome`, `opaque_step`, `receiver_refusal` and
-/// `demotion_cleared`. A durable op also emits its `start` and
-/// `demotion_cleared` counts when it opens. It is emitted as
-/// [`METRIC_AGENT_REVERSIBILITY_CALLS`] is.
+/// `unclassified_outcome`, `opaque_step`, `receiver_refusal`,
+/// `demotion_cleared` and `pending_gate` (issue #3028). A durable op also
+/// emits its `start` and `demotion_cleared` counts when it opens. It is
+/// emitted as [`METRIC_AGENT_REVERSIBILITY_CALLS`] is.
 pub const METRIC_AGENT_REVERSIBILITY_EVENTS: &str = "harvest.agent.reversibility.events";
+
+/// Counter: the tool-call outcomes of an agent run tree whose kind is
+/// `Unknown` (issue #3028).
+///
+/// Labels: `mode` and `reason`. `reason` is the cause of the unknown
+/// outcome: `timeout`, `tool_error`, `rerun`, `interrupted` or `other`. It
+/// is emitted as [`METRIC_AGENT_REVERSIBILITY_CALLS`] is.
+pub const METRIC_AGENT_REVERSIBILITY_UNKNOWN_OUTCOMES: &str =
+    "harvest.agent.reversibility.unknown_outcomes";

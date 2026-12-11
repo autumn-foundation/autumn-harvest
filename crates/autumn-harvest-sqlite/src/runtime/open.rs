@@ -153,6 +153,8 @@ impl SqliteRuntime {
         )?;
         conn.execute_batch(schema::SCHEMA)?;
         conn.execute_batch(schema::APPEND_ONLY_GUARD)?;
+        // The entity state projection (issue #2259), as on Postgres.
+        conn.execute_batch(crate::entity_state::PROJECTION)?;
         // Bring an existing file up to the current shape (issue #1068). The
         // `CREATE TABLE IF NOT EXISTS` above leaves a pre-existing table with its
         // ORIGINAL columns. This additive, idempotent step adds each column

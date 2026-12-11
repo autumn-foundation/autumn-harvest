@@ -157,8 +157,9 @@ impl MemoryOp {
 ///
 /// # Errors
 ///
-/// Returns a `Tool` error that the model can read. The causes are an empty
-/// entry, an edit that does not fit, or an `old` text with no unique match.
+/// Returns an [`ErrorKind::Refused`] error that the model can read, and
+/// changes nothing (issue #3012). The causes are an empty entry, an edit
+/// that does not fit, or an `old` text with no unique match.
 pub fn apply_op(block: &mut MemoryBlock, op: &MemoryOp) -> Result<(), AgentError> {
     match op {
         MemoryOp::Add { text, .. } => {
@@ -285,13 +286,21 @@ impl MemorySnapshot {
     }
 }
 
+/// Whether a memory edit failed on its input, so that a caller reads it as
+/// a refusal.
+///
+/// The checks of [`apply_op`] give [`ErrorKind::Refused`] (issue #3012).
+/// Before that issue they gave [`ErrorKind::Tool`], and the callers read
+/// `Tool` as a refusal. They still do, for an app store and for an error
+/// that an older build stored with its edit key.
+pub(crate) const fn edit_refused(err: &AgentError) -> bool {
+    matches!(err.kind(), ErrorKind::Refused | ErrorKind::Tool)
+}
+
 fn non_empty(text: &str) -> Result<&str, AgentError> {
     let text = text.trim();
     if text.is_empty() {
-        return Err(AgentError::new(
-            ErrorKind::Tool,
-            "a memory entry must not be empty",
-        ));
+        return Err(AgentError::refused("a memory entry must not be empty"));
     }
     Ok(text)
 }
@@ -305,14 +314,11 @@ fn check_fits(block: &MemoryBlock, replacing: Option<usize>, text: &str) -> Resu
         .saturating_sub(freed)
         .saturating_add(text.chars().count());
     if after > block.limit_chars {
-        return Err(AgentError::new(
-            ErrorKind::Tool,
-            format!(
-                "memory block {:?} is full: this edit needs {after} of {} characters. \
-                 Remove or merge entries first.",
-                block.label, block.limit_chars
-            ),
-        ));
+        return Err(AgentError::refused(format!(
+            "memory block {:?} is full: this edit needs {after} of {} characters. \
+             Remove or merge entries first.",
+            block.label, block.limit_chars
+        )));
     }
     Ok(())
 }
@@ -320,8 +326,7 @@ fn check_fits(block: &MemoryBlock, replacing: Option<usize>, text: &str) -> Resu
 fn find_unique(block: &MemoryBlock, old: &str) -> Result<usize, AgentError> {
     let old = old.trim();
     if old.is_empty() {
-        return Err(AgentError::new(
-            ErrorKind::Tool,
+        return Err(AgentError::refused(
             "give `old`: text from the entry to change",
         ));
     }
@@ -340,18 +345,15 @@ fn find_unique(block: &MemoryBlock, old: &str) -> Result<usize, AgentError> {
     match matches.as_slice() {
         [index] => Ok(*index),
         [index, ..] if same => Ok(*index),
-        [] => Err(AgentError::new(
-            ErrorKind::Tool,
-            format!("no entry in {:?} contains {old:?}", block.label),
-        )),
-        _ => Err(AgentError::new(
-            ErrorKind::Tool,
-            format!(
-                "{} entries in {:?} contain {old:?}: give more text",
-                matches.len(),
-                block.label
-            ),
-        )),
+        [] => Err(AgentError::refused(format!(
+            "no entry in {:?} contains {old:?}",
+            block.label
+        ))),
+        _ => Err(AgentError::refused(format!(
+            "{} entries in {:?} contain {old:?}: give more text",
+            matches.len(),
+            block.label
+        ))),
     }
 }
 
@@ -959,10 +961,9 @@ pub fn apply_to(
 
 fn unknown_block(label: &str, blocks: &[MemoryBlock]) -> AgentError {
     let known: Vec<&str> = blocks.iter().map(|block| block.label.as_str()).collect();
-    AgentError::new(
-        ErrorKind::Tool,
-        format!("no memory block {label:?}; the blocks are {known:?}"),
-    )
+    AgentError::refused(format!(
+        "no memory block {label:?}; the blocks are {known:?}"
+    ))
 }
 
 /// The built-in `memory` tool, bound to one store and one scope.
@@ -1078,9 +1079,8 @@ impl Tool for MemoryTool {
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
         Box::pin(async move {
-            let op: MemoryOp = serde_json::from_value(input).map_err(|err| {
-                AgentError::new(ErrorKind::Tool, format!("not a valid memory edit: {err}"))
-            })?;
+            let op: MemoryOp = serde_json::from_value(input)
+                .map_err(|err| AgentError::refused(format!("not a valid memory edit: {err}")))?;
             let key = EditKey::for_call(ctx);
             let block = self
                 .store

@@ -147,8 +147,8 @@ generic start of `agent_compensation` must not start a compensation
 
 ## 5. Design
 
-Phase 3 adds `ToolCallRequest.precondition`, `undo_intent` and
-`ToolOutcome.undo`. The `entry_digest` of the same request row ships with
+Phase 3 adds `ToolCallRequest.precondition`, `undo_intent`,
+`ToolOutcome.undo` and `ReconcileRequest.capture`. The `entry_digest` of the same request row ships with
 the import adapter of phase 4. The [hub wire table][h13] gives each shape
 and its reader.
 
@@ -166,15 +166,23 @@ Each new method is provided, so no app tool breaks.
 
 The [phase 0 record][p0-api] adds `reversibility()`, `idempotent()`,
 `retriable()` and `confinement()`. The [phase 2 record][p2] adds
-`reconciles()` and `reconcile()`. [M3][hm] gives `reconcile` an optional
-capture, which exists only from phase 3. The [hub Tool API summary][h12]
-lists all of them.
+`reconciles()` and `reconcile()`. [M3][hm] fixes the signature of
+`reconcile` from phase 2 (#3011). The [hub Tool API summary][h12] lists all
+of them.
+
+- Phase 3 fills `Classified` and `UndoToken`, which phase 2 ships opaque. It
+  adds their constructors and serde.
+- It passes the capture in `ReconcileRequest.capture` and moves
+  `Landed.undo` into `ToolOutcome.undo`. It adds `Reconciled` builders such
+  as `with_undo`.
+- A change of the default `reconcile` body is allowed and must be recorded.
+  A change of its signature is not.
 
 Phase 3 adds `precondition: Option<Precondition>`, `effect_key()` and
 `compensation_key()` to `ToolContext`. The [phase 2 record][p2] adds
 `attempt: u32` and `approval: Option<String>`. The `ToolContext` doc asks a
 caller to build it with `::new` plus fields, so a new field breaks no such
-caller (`tool.rs:62-64`). A full struct literal still breaks.
+caller (`tool.rs:64-65`). A full struct literal still breaks.
 
 ### 5.2 Effect keys and legacy keys
 
@@ -215,6 +223,8 @@ the reconcile. This section builds on them.
 pub enum Precondition { IfMatch { version: String }, IfAbsent { name: String },
                         #[serde(other)] Unknown }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Classified { class: Reversibility, basis: Basis,
                         precondition: Option<Precondition>,
                         before: Option<BeforeImage>, fence: Fence,
@@ -223,6 +233,8 @@ pub struct Classified { class: Reversibility, basis: Basis,
 pub enum BeforeImage { Inline { value: Value }, Remote { locator: String },
                        #[serde(other)] Unknown }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct UndoToken { v: u8, key: String, target: TargetRef, inverse: Inverse,
                        before_image_ref: Option<BeforeImageRef>,
                        post_version: Option<String>,
@@ -241,6 +253,15 @@ pub enum CompensationStatus { Restored, AlreadyRestored, Fenced, NotLanded,
                               Refused { code: String }, Unsupported,
                               InDoubt, #[serde(other)] Unknown }
 ```
+
+- Both are filled in place from the phase 2 opaque types (#3011). Neither
+  derives `Hash` or `Default`. Each stays `Send` and `Sync`.
+- `UndoToken` is a struct, not a tagged enum. `v` is its version. A token
+  with an unknown `v` decodes, and `compensate` gives `Unsupported`.
+- Every `UndoToken` field after `v` takes a serde default, so a newer token
+  still decodes.
+- A token from `reconcile` counts as an undo for the outcome role only after
+  the harness checks it as it checks a token from `execute_effect`.
 
 No token, `Classified` or `Executed` field holds a secret. This is the rule
 of `AuthorizationRequest`.
@@ -491,6 +512,9 @@ compensations look up an entry by the legacy key, not by `effect_key()`.
   compensation run holds refs and codes only. A remote before-image expires,
   and a fixed hook discards it.
 - Phase 3 adds the search attribute `agent_compensation_of`.
+- A phase 2 workflow drops a phase 3 `ToolOutcome.undo`, so that call is
+  not compensable. A phase 2 worker refuses a `ReconcileRequest` with a
+  capture. The call stays gated (#3011).
 
 The [hub mode section][h21], the [hub patch ids][h22] and the [hub drain
 precondition][h23] hold the shared rules. The [hub invariant notes][h3] list
@@ -539,7 +563,8 @@ byte-identical histories for a run with no opt-in.
 | File | Case | Phase |
 |---|---|---|
 | `crates/autumn-harvest-agent/src/reversibility/` unit tests | `("r", 2, "3:c")` and `("r:2", 3, "c")` both join naively to `"r:2:3:c"`, and their forward keys differ. `fwd("x#undo")` differs from `undo("x")`. | 3 |
-| same | An unknown `Precondition`, `UndoToken`, `BeforeImageRef` or `Inverse` kind decodes to its catch-all. | 3 |
+| same | An unknown `Precondition`, `BeforeImageRef` or `Inverse` kind decodes to its catch-all. An `UndoToken` with an unknown `v` decodes, and `compensate` gives `Unsupported`. | 3 |
+| same | A tool-written token in `Reconciled::Landed` with a wrong key is refused and does not set the C role (#3011). | 3 |
 | `crates/autumn-harvest-agent/tests/agent_reversibility.rs` | An old fleet without `agent_tool_effect` never runs a request with a precondition. | 3 |
 | same | Capture, a concurrent write, then execute: `If-Match v0` fails, and the outcome is `NoEffect`. | 3 |
 | same | Forward, a concurrent write, then undo: `Conflict`, and the target bytes stay. | 3 |
