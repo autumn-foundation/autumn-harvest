@@ -115,6 +115,9 @@ The [phase 2 record](DESIGN-2972-2-unknown-outcome.md) adds
 `compensate()`. The [hub Tool API summary](DESIGN-2972.md#12-tool-api)
 lists all of them.
 
+Phase 0 ships neither `Classified` nor `UndoToken`. The phase 2 record ships
+both opaque, and the phase 3 record fills them (#3011).
+
 ### 5.3 Wire types this phase ships
 
 Phase 0 ships the wire types and the serde rules of the hub's
@@ -139,6 +142,9 @@ is internally tagged with a catch-all unit variant.
   `Demotion` are `#[non_exhaustive]`, because a later phase adds fields to
   them. A field added later then breaks no struct literal outside the
   crate. `CallClass::new` builds a class, and `Demotion` has a `Default`.
+- Phase 2 ships `Classified`, `UndoToken`, `Reconciled` and
+  `ReconcileRequest` `#[non_exhaustive]` for the same reason (#3011).
+  `Reconciled` is not a wire type, so the enum rule does not bind it.
 - `reversibility::native_key` and `reversibility::mcp_key` build the tool
   key of a waiver and of an `AgentState.demoted` entry. The hub
   wire-shape section fixes the key text.
@@ -351,7 +357,8 @@ the phase 1 code that first reads it:
 
 The [phase 3 record](DESIGN-2972-3-compensation.md) holds the
 key collision cases of the kernel tests. It also holds the catch-all cases
-of `Precondition`, `UndoToken`, `BeforeImageRef` and `Inverse`.
+of `Precondition`, `BeforeImageRef` and `Inverse`, and the case of an
+`UndoToken` with an unknown `v`.
 
 ## 10. Gate and what it ships
 

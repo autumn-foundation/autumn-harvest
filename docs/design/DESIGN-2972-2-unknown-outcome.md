@@ -178,7 +178,38 @@ of every phase.
 | Method | Default | Phase |
 |---|---|---|
 | `fn reconciles(&self) -> bool` | `self.idempotent()` | 2 |
-| `fn reconcile(&self, input, capture: Option<&Classified>, ctx) -> BoxFuture<Result<Reconciled, AgentError>>` | re-execute under the same key when idempotent, else `Unknowable` | 2 |
+| `fn reconcile<'a>(&'a self, input: Value, capture: Option<&'a Classified>, ctx: &'a ToolContext) -> BoxFuture<'a, Result<Reconciled, AgentError>>` | re-execute under the same key when `idempotent()`, mapping `Ok` to `Landed` with `undo: None` and passing `Err` through; else `Unknowable`; never `NotLanded` | 2 |
+
+```rust
+// reversibility::{Classified, UndoToken} in every phase
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Classified {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UndoToken {}
+```
+
+**The reconcile signature (#3011).**
+
+- `Classified` and `UndoToken` are
+  [phase 3 types](DESIGN-2972-3-compensation.md#54-compensation-and-undo-tokens).
+  Phase 2 ships each as an opaque name, so the signature never changes
+  (#3011).
+- Neither has a public field, a constructor or serde. No code outside the
+  crate can build one in phase 2.
+- Each phase 2 reconcile gets `capture: None`. Both types live at
+  `reversibility::{Classified, UndoToken}` in every phase.
+- Each type stays a struct, `#[non_exhaustive]`, `Send` and `Sync`. They
+  never derive `Hash` or `Default`. A test asserts the auto traits.
+- `reconcile` checks `idempotent()`, not `reconciles()`
+  ([M2](DESIGN-2972.md#04-conflicts-resolved-against-the-code)). A failed
+  re-execution proves nothing, `Refused` included, so the default never
+  gives `NotLanded`.
+- Phase 3 can change the default body. The
+  [phase 3 record](DESIGN-2972-3-compensation.md#51-tool-api-phase-3-methods)
+  must record such a change. It never changes the signature.
 
 ### 5.2 ErrorKind::Refused and the ToolContext fields
 
@@ -188,7 +219,9 @@ their argument errors to it in the same change.
 
 `ToolContext` gains `attempt: u32` and `approval: Option<String>` (phase 2).
 Its doc asks a caller to build it with `::new` plus fields, so a new field
-breaks no such caller (`tool.rs:62-64`). A full struct literal still breaks.
+breaks no such caller (`tool.rs:64-65`). A full struct literal still breaks.
+`ToolContext` stays without `#[non_exhaustive]`, so `..ToolContext::new(..)`
+keeps working. The upgrade guide names the full-literal break of each phase.
 Phase 3 adds `precondition`, `effect_key()` and `compensation_key()`. The
 [phase 3 record][p3] holds them.
 
@@ -201,7 +234,8 @@ reconcile context uses the recorded `UnknownOutcome.attempt + 1`.
 
 Phase 2 adds `ToolCallRequest.approval`, which the tool-call activity reads.
 It adds `ToolOutcome.kind` and `ToolOutcome.unknown`, which the workflow
-reads. It adds `AgentState.unresolved`, which the durable agent reads. The
+reads. It adds `AgentState.unresolved`, which the durable agent reads. It
+adds `ReconcileRequest`, the input of `agent_tool_reconcile`. The
 [hub wire table](DESIGN-2972.md#13-wire-shapes) gives each
 shape, its reader and the serde rules.
 
@@ -305,19 +339,47 @@ the call as confined or trusted `ReadOnly`, it is `NoEffect`.
 **Reconcile.**
 
 ```rust
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Reconciled {
-    Landed { output: Value, undo: Option<Box<UndoToken>> },
-    NotLanded,
-    Unknowable { reason: String },   // reason goes to tracing only
+    #[non_exhaustive] Landed { output: Value, undo: Option<Box<UndoToken>> },
+    #[non_exhaustive] NotLanded {},
+    #[non_exhaustive] Unknowable { reason: String },   // reason goes to tracing only
+}
+impl Reconciled {
+    pub fn landed(output: Value) -> Self;                // undo: None
+    pub const fn not_landed() -> Self;
+    pub fn unknowable(reason: impl Into<String>) -> Self;
 }
 ```
+
+- `Reconciled` has no serde and is not a wire type. The activity maps
+  `Landed` to `Effect`, `NotLanded` to `NoEffect` and `Unknowable` to
+  `Unknown`.
+- `Landed.undo` has the type of `ToolOutcome.undo`. Phase 2 drops it, and
+  outside code can only set `None`.
+- Outside code builds a result through the constructors. A later phase can
+  then add evidence to a variant with no break (#3011).
+- Outside code that matches `Reconciled` reads an unknown variant as
+  `Unknowable`. Inside the crate the match stays exhaustive, so the V15
+  merge stays total.
+- The V15 kernel input stays a plain verdict of three values, so the opaque
+  `UndoToken` never reaches Verus.
+- The workflow reads a missing kind, `Other`, an undecodable result, an
+  activity error or a timeout as unresolved.
 
 - `NotLanded` is valid only when the forward call cannot land later. Two
   things must hold. A strongly consistent lookup by key found nothing. The
   reconcile applied a fence ([M4](DESIGN-2972.md#04-conflicts-resolved-against-the-code)). A search returns `Unknowable`.
 - In `run_tool`, after `authorized_call` returns `Unknown` with
-  `reconcilable`, the workflow runs `agent_tool_reconcile(ToolCallRequest,
-  UnknownOutcome)` on the agent queue, inline in the same slot.
+  `reconcilable`, the workflow runs
+  `agent_tool_reconcile(ReconcileRequest { call, unknown })` on the agent
+  queue, inline in the same slot.
+- `ReconcileRequest` has required fields, `deny_unknown_fields` and
+  `#[non_exhaustive]`. It is one argument, because a worker ignores an extra
+  positional argument without error.
+- Phase 3 adds `capture` under `serde(default, skip_serializing_if)`. An
+  older worker then fails the decode, and the call stays unresolved (#3011).
 - Attributes: `start_to_close = "2m"`, `schedule_to_close = "10m"`,
   exponential retry. The engine enforces `schedule_to_close` while workers
   are down.
@@ -492,6 +554,8 @@ a durable fan-out, also gates this phase.
 | same | A reconcile that fails until `schedule_to_close` ends unresolved and does not fail the run. | 2 |
 | same | Five unknown outcomes of one tool, then four answers: the gate stays. Only an operator `ClearAll` lifts it. | 2 |
 | same | A person's `NotLanded` lifts the entry. The next call of that tool still asks once. The model never reads `NoEffect` for that call. | 2 |
+| `crates/autumn-harvest-agent/src/reversibility/` unit tests | A compile-time assertion holds that `Classified` and `UndoToken` are `Send`, `Sync` and `Unpin` (#3011). | 2 |
+| same | `ReconcileRequest` refuses an unknown field, such as a `capture`, so the reconcile stays unresolved (#3011). | 2 |
 | `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs` | A forged `tool_reconcile` `Landed` on the generic signal route and on the by-id signal route each gets `403`. The pending entry stays, and the next call still asks. | 2 |
 | same | The same `Landed` through the `reconcile` answer route lifts the entry. The recorded payload carries `answered_by` from the actor, also when the caller sent another value. | 2 |
 | same | The `reconcile` answer route refuses an undecodable `ReconcileAnswer` with `400`. No signal goes in, and the entry stays. It refuses a `tool_approval:` name with `400`. | 2 |
@@ -518,6 +582,8 @@ a durable fan-out, also gates this phase.
 - Ships: `ToolContext.attempt` and `ToolContext.approval`.
 - Ships: `reconcile`, `agent_tool_reconcile`, the pending gate, its signal
   and its search attribute.
+- Ships: `Reconciled`, `ReconcileRequest`, and the opaque `Classified` and
+  `UndoToken` (#3011).
 - Ships: the `reconcile` answer routes on both backends, with the
   `ReconcileAnswer` decode. The `tool_reconcile` name builder joins the
   prefix test of the
