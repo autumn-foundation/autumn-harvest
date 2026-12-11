@@ -13,6 +13,8 @@ pub mod dst_seeds;
 pub mod fuzz;
 pub mod gates;
 pub mod pull_test_images;
+pub mod release;
+pub mod release_pr;
 pub mod run_suites;
 pub mod runner;
 pub mod smoke;
@@ -67,6 +69,14 @@ pub enum Command {
     /// Build, restore, fuzz or minimize one target of `fuzz-nightly.yml`.
     #[command(subcommand)]
     Fuzz(fuzz::Step),
+    /// Run one unprivileged step of `release.yml`: check the tag, resolve
+    /// the version, build, pack, write an SBOM, or build and test the image.
+    #[command(subcommand)]
+    Release(release::Step),
+    /// Run one check of `release-pr.yml`: the merge equals the head, the
+    /// comment hygiene ratchet, or the schema acknowledgement.
+    #[command(subcommand)]
+    ReleasePr(release_pr::Step),
 }
 
 /// Runs one subcommand of `cargo xtask ci`.
@@ -90,5 +100,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::ExpectTests(args) => gates::expect_tests(&args),
         Command::DstSeeds(plan) => dst_seeds::run(plan),
         Command::Fuzz(step) => fuzz::run(step),
+        Command::Release(step) => release::run(step),
+        Command::ReleasePr(step) => release_pr::run(step),
     }
 }

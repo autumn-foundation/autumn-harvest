@@ -1005,12 +1005,18 @@ fn the_release_pipeline_builds_and_attaches_the_client() {
     let release = repo_file(".github/workflows/release.yml");
     let client = without_comments(job_block(&release, "client"));
     assert!(
-        client.contains("cargo xtask dev build-typescript-client"),
-        "the client job must run `cargo xtask dev build-typescript-client`"
+        client.contains("cargo xtask ci release client"),
+        "the client job must run `cargo xtask ci release client`"
+    );
+    let step = repo_file("xtask/src/ci/release.rs");
+    assert!(
+        step.contains(".args([\"dev\", \"build-typescript-client\"])"),
+        "the release client step must run `cargo xtask dev build-typescript-client`"
     );
     assert!(
-        client.contains("autumn-harvest-client-${version}.tgz"),
-        "the client job must check the tarball name against the version"
+        step.contains("format!(\"autumn-harvest-client-{version}.tgz\")")
+            && step.contains("base == expected"),
+        "the release client step must check the tarball name against the version"
     );
     let job = without_comments(job_block(&release, "release"));
     // Read the list, so a new release gate does not break this test.

@@ -6,7 +6,7 @@
 //! - `cargo xtask ci expect-tests` runs a test command and fails when its
 //!   filter matched no test.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use smop::prelude::*;
@@ -118,9 +118,30 @@ fn schema_check(args: &[&str]) -> Result<()> {
 ///    hand in the same PR, and the diff is empty. The previous revision of
 ///    the artifact is the only signal left.
 pub fn schema_gate() -> Result<ExitCode> {
+    let work = schema_work_dir()?;
+    let current = emit_schema_contract(&work)?;
+    let current_arg = current.to_string_lossy().into_owned();
+    schema_check(&["--require-current", "--current", &current_arg])?;
+
+    let base: String = env::var("BASE_SHA")?;
+    // The matrix checkout is shallow, so fetch just the base commit.
+    let _ = git(&["fetch", "--no-tags", "--depth=1", "origin", &base])
+        .quiet()
+        .success();
+    acknowledge_schema(&base, &current, &work)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The work directory of the schema gate: `RUNNER_TEMP` in Actions.
+pub fn schema_work_dir() -> Result<PathBuf> {
     let work = env::var_opt::<PathBuf>("RUNNER_TEMP")?
         .unwrap_or_else(|| repo_root().join("target").join("schema-gate"));
     std::fs::create_dir_all(&work)?;
+    Ok(work)
+}
+
+/// Writes the current schema contract to `work` and returns its path.
+pub fn emit_schema_contract(work: &Path) -> Result<PathBuf> {
     let current = work.join("schema-current.json");
     let contract = sh::cargo()
         .args([
@@ -140,14 +161,11 @@ pub fn schema_gate() -> Result<ExitCode> {
         .echo()
         .output()?;
     std::fs::write(&current, contract)?;
-    let current_arg = current.to_string_lossy().into_owned();
-    schema_check(&["--require-current", "--current", &current_arg])?;
+    Ok(current)
+}
 
-    let base: String = env::var("BASE_SHA")?;
-    // The matrix checkout is shallow, so fetch just the base commit.
-    let _ = git(&["fetch", "--no-tags", "--depth=1", "origin", &base])
-        .quiet()
-        .success();
+/// Checks that each change of the artifact since `base` is acknowledged.
+pub fn acknowledge_schema(base: &str, current: &Path, work: &Path) -> Result<()> {
     let has = |object: &str| {
         git(&["cat-file", "-e", object])
             .quiet()
@@ -170,14 +188,14 @@ pub fn schema_gate() -> Result<ExitCode> {
             "--baseline",
             &baseline.to_string_lossy(),
             "--current",
-            &current_arg,
+            &current.to_string_lossy(),
             "--acknowledged-in",
             SCHEMA_ARTIFACT,
         ])?;
     } else {
         println!("no artifact at {base}; first introduction, nothing to compare");
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// Whether each result of `needs.*.result` is `success` or `skipped`.

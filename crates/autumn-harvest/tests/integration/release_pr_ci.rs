@@ -21,6 +21,8 @@ use super::ci_run_coverage::{parse_workflow, repo_root, workflow_run_commands};
 
 const CI: &str = ".github/workflows/ci.yml";
 const RELEASE_PR: &str = ".github/workflows/release-pr.yml";
+/// The checks of `release-pr.yml` (`cargo xtask ci release-pr`).
+const RELEASE_PR_MODULE: &str = "xtask/src/ci/release_pr.rs";
 
 /// The branches of one trigger of a workflow.
 fn branches<'a>(doc: &'a Value, event: &str) -> Vec<&'a str> {
@@ -86,53 +88,90 @@ fn release_pr_workflow_runs_on_pull_requests_into_trunk() {
     );
 }
 
+/// Returns the source of `cargo xtask ci release-pr`.
+fn release_pr_module() -> String {
+    std::fs::read_to_string(repo_root().join(RELEASE_PR_MODULE))
+        .unwrap_or_else(|e| panic!("read {RELEASE_PR_MODULE}: {e}"))
+}
+
+/// Asserts that `job` runs `command`, and that the module holds each needle.
+fn assert_step(doc: &Value, job: &str, command: &str, needles: &[&str]) {
+    let runs = job_runs(doc, job);
+    assert!(
+        runs.lines().any(|line| line.trim() == command),
+        "{job} must run `{command}`:\n{runs}"
+    );
+    let module = release_pr_module();
+    for needle in needles {
+        assert!(
+            module.contains(needle),
+            "{RELEASE_PR_MODULE} must hold `{needle}` for {job}"
+        );
+    }
+}
+
 #[test]
 fn release_pr_fails_when_the_merge_differs_from_the_head() {
     let doc = parse_workflow(RELEASE_PR);
-    let runs = job_runs(&doc, "merge-equals-head");
-    for needle in ["HEAD^{tree}", "^{tree}", "exit 1"] {
-        assert!(
-            runs.contains(needle),
-            "the tree check must use `{needle}`:\n{runs}"
-        );
-    }
+    assert_step(
+        &doc,
+        "merge-equals-head",
+        "cargo xtask ci release-pr merge-equals-head",
+        &[
+            "tree(\"HEAD\")?",
+            "tree(&head_sha)?",
+            "format!(\"{commit}^{{tree}}\")",
+            "return Ok(ExitCode::FAILURE);",
+        ],
+    );
 }
 
 #[test]
 fn release_pr_ratchets_comment_hygiene_over_the_whole_release() {
     let doc = parse_workflow(RELEASE_PR);
-    let runs = job_runs(&doc, "comment-hygiene");
-    for needle in [
-        "cargo xtask audit comment-hygiene --self-test",
-        "cargo xtask audit comment-hygiene --base \"$BASE\"",
-        "git merge-base --is-ancestor",
-        // The commit that added the gate. The gate first landed at this
-        // path, and `git log` still finds that commit after the port.
-        "--diff-filter=A --format=%H -1 -- docs/audits/comment-hygiene.py",
-    ] {
-        assert!(
-            runs.contains(needle),
-            "the release ratchet must run `{needle}`:\n{runs}"
-        );
-    }
+    assert_step(
+        &doc,
+        "comment-hygiene",
+        "cargo xtask ci release-pr comment-hygiene",
+        &[
+            ".args([\"audit\", \"comment-hygiene\", \"--self-test\"])",
+            ".args([\"audit\", \"comment-hygiene\", \"--base\", base])",
+            "\"--is-ancestor\",",
+            // The commit that added the gate. The gate first landed at this
+            // path, and `git log` still finds that commit after the port.
+            "\"--diff-filter=A\",\n        \"--format=%H\",\n        \"-1\",",
+            "pub const HYGIENE_GATE_ORIGIN: &str = \"docs/audits/comment-hygiene.py\";",
+        ],
+    );
 }
 
 #[test]
 fn release_pr_checks_schema_acknowledgements_since_trunk() {
     let doc = parse_workflow(RELEASE_PR);
-    let runs = job_runs(&doc, "schema-acknowledgement");
+    assert_step(
+        &doc,
+        "schema-acknowledgement",
+        "cargo xtask ci release-pr schema-acknowledgement",
+        &[
+            "emit_schema_contract(&work)?",
+            "acknowledge_schema(&base, &current, &work)?",
+        ],
+    );
+    let job = serde_yaml::to_string(&doc["jobs"]["schema-acknowledgement"]).unwrap_or_default();
+    assert!(
+        job.contains("pull_request.base.sha"),
+        "the release schema gate must diff against the PR base:\n{job}"
+    );
+    let gates = std::fs::read_to_string(repo_root().join("xtask/src/ci/gates.rs"))
+        .expect("xtask/src/ci/gates.rs is readable");
     for needle in [
-        "--emit-contract",
-        "schema check --baseline",
-        "--acknowledged-in",
-        "pull_request.base.sha",
+        "\"--emit-contract\",",
+        "\"--baseline\",",
+        "\"--acknowledged-in\",",
     ] {
-        let found = runs.contains(needle)
-            || serde_yaml::to_string(&doc["jobs"]["schema-acknowledgement"])
-                .is_ok_and(|job| job.contains(needle));
         assert!(
-            found,
-            "the release schema gate must use `{needle}`:\n{runs}"
+            gates.contains(needle),
+            "the schema gate must use `{needle}`"
         );
     }
 }

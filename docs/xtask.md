@@ -82,7 +82,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask ci pull-test-images` | `xtask/src/ci/pull_test_images.rs` | `.github/ci/pull-test-images.sh` |
 | `cargo xtask ci run-suites` | `xtask/src/ci/run_suites.rs` | `.github/ci/run-suites.sh` |
 | `cargo xtask ci changes` | `xtask/src/ci/changes.rs` | the `changes` filter step of `ci.yml` |
-| `cargo xtask ci runner free-disk` | `xtask/src/ci/runner.rs` | the Linux free-disk steps of `ci.yml` |
+| `cargo xtask ci runner free-disk` | `xtask/src/ci/runner.rs` | the Linux free-disk steps of `ci.yml`, `release.yml` and `release-pr.yml` |
 | `cargo xtask ci runner prune-test-binaries` | `xtask/src/ci/runner.rs` | the `find -delete` steps of `ci.yml` |
 | `cargo xtask ci runner allow-userns` | `xtask/src/ci/runner.rs` | the `sysctl` steps of `ci.yml` and `coverage-nightly.yml` |
 | `cargo xtask ci runner apt-install` | `xtask/src/ci/runner.rs` | the `apt-get` steps of `ci.yml` |
@@ -100,6 +100,8 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask ci expect-tests` | `xtask/src/ci/gates.rs` | the `tee`/`grep` doctest step of `ci.yml` |
 | `cargo xtask ci dst-seeds` | `xtask/src/ci/dst_seeds.rs` | the "Pick the seeds" steps of `dst-nightly.yml` |
 | `cargo xtask ci fuzz` | `xtask/src/ci/fuzz.rs` | the build, restore, fuzz and minimize steps of `fuzz-nightly.yml` |
+| `cargo xtask ci release` | `xtask/src/ci/release.rs` | the unprivileged steps of `release.yml`: tag gate, version, build, archive, SBOM, client and worker image. The sign, publish and release jobs run no repository code, so their steps stay in the workflow |
+| `cargo xtask ci release-pr` | `xtask/src/ci/release_pr.rs` | the merge, comment hygiene and schema checks of `release-pr.yml` |
 
 ## Example and doc guards
 
