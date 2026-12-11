@@ -60,9 +60,20 @@ fn tool_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// The download path of the archive that unpacks into `dest`. Its parent
+/// directory exists on return, so a fresh `RUNNER_TEMP` subdirectory works.
+pub fn archive_path(dest: &Path) -> Result<PathBuf> {
+    let archive = dest.with_extension("tar.gz");
+    if let Some(parent) = archive.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    Ok(archive)
+}
+
 /// Downloads `url`, checks its SHA-256, and unpacks the archive into `dest`.
 pub fn fetch_tar_gz(url: &str, sha256: &str, dest: &Path) -> Result<()> {
-    let archive = dest.with_extension("tar.gz");
+    let archive = archive_path(dest)?;
     println!("$ download {url}");
     http::download(url, &archive)?;
     hash::verify_sha256_file(&archive, sha256)
@@ -167,6 +178,15 @@ pub fn openapi_validate() -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_archive_directory_is_created() {
+        let dir = fs::temp_dir().unwrap();
+        let dest = dir.path().join("fc").join("release");
+        let archive = archive_path(&dest).unwrap();
+        assert_eq!(archive, dir.path().join("fc").join("release.tar.gz"));
+        assert!(archive.parent().unwrap().is_dir());
+    }
 
     #[test]
     fn each_pinned_sha_is_a_sha256() {
