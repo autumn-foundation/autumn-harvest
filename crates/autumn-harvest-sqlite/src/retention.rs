@@ -24,7 +24,7 @@ pub const PURGE_BATCH: u32 = 256;
 
 /// The tables that hold rows of a run. Each has an index that leads with
 /// `exec_id`. The execution row goes last.
-const RUN_TABLES: [&str; 10] = [
+const RUN_TABLES: [&str; 11] = [
     "harvest_events",
     // The projection row of a key goes with its run, as the Postgres
     // foreign key removes it (issue #2259).
