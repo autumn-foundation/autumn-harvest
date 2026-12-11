@@ -100,6 +100,10 @@
 //!   unknown outcome landed, as a [`Reconciled`] (issue #3014). The opaque
 //!   [`Classified`] and [`UndoToken`] keep its signature fixed until phase 3
 //!   fills them (#3011).
+//! - The tool-call activity sets the [`OutcomeKind`] of each outcome of an
+//!   opted-in call (issue #3017). The module `outcome` reads the trusted
+//!   bases from the live class and asks [`kernel::classify_outcome`]. A
+//!   request with no `rev` gets no kind, so its bytes do not change.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -119,6 +123,7 @@ mod lint;
 mod marker;
 pub(crate) mod metrics;
 mod mode;
+pub(crate) mod outcome;
 pub(crate) mod pivot;
 mod reconcile;
 #[cfg(test)]

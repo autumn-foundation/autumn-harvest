@@ -299,6 +299,26 @@ reads the kind from a `CallPath`, with three flags. `confined` and
 compiled-in tool passes `true`, and an imported tool passes `false`.
 `merge` gives basis 5. `may_execute` is the re-run guard of P3.
 
+**As built (#3017).** The tool-call activity sets `kind` on each outcome
+of a request that carries `rev`, and `unknown` when the kind is `Unknown`.
+The module `reversibility::outcome` reads the flags from the live class.
+
+- `confined` is `CallClass.confined`. `read_only_trusted` is a call whose
+  class records scope `ReadOnly` and basis `HarnessVerified`, as the
+  [hub](DESIGN-2972.md#11-two-axes-and-the-call-class) defines a trusted read.
+- `refusal_trusted` is `true` for each tool, because every tool that a
+  harness holds is compiled in. #3060 adds the imported-origin marker.
+- A refusal before the tool resolves records `NoEffect` and no class. A
+  missing skill is a harness refusal. A found skill is `Effect`.
+- The time-out arm is `Timeout`. #3018 adds the bounded grace and the
+  `outcome_unknown` text in every mode.
+- `UnknownOutcome.reconcilable` is `Tool::reconciles`, and never true for
+  an interrupt. `attempt` is `ToolContext::attempt`.
+- The kind and its facts fit the result cap. The content is cut first. A
+  cap too small for them drops the class, then the kind. The kind never
+  changes the error flag, the authorization request or the head, so
+  `Shadow` does not change the run.
+
 **Kinds and the pending fold (#3013).** `fold_pending` moves the pending
 state of one tool. Only an `Unknown` kind under `Enforce` adds an entry.
 The state carries `ask_once`:

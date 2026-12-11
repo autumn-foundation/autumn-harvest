@@ -2128,7 +2128,7 @@ mod tool_call_recheck {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use autumn_harvest_agent::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
-    use autumn_harvest_agent::reversibility::{Basis, CallClass, Reversibility};
+    use autumn_harvest_agent::reversibility::{Basis, CallClass, OutcomeKind, Reversibility};
     use autumn_harvest_agent::{
         AgentError, AgentHarness, ErrorKind, FnTool, ToolCallRequest, ToolEffect, ToolOutcome,
     };
@@ -2226,7 +2226,9 @@ mod tool_call_recheck {
         assert_eq!(outcome.class, Some(live_class()));
         assert_eq!(outcome.residue, []);
         assert_eq!(outcome.irreversible, []);
-        assert_eq!(outcome.kind, None, "phase 1 sets no kind");
+        // Phase 2 sets the kind of an opted-in call (issue #3017).
+        assert_eq!(outcome.kind, Some(OutcomeKind::Effect));
+        assert_eq!(outcome.unknown, None);
     }
 
     /// A request mode that this binary does not know acts as `Shadow`.
@@ -2298,6 +2300,47 @@ mod tool_call_recheck {
         assert!(outcome.is_error, "{outcome:?}");
         assert_eq!(outcome.class, None);
         assert_eq!(runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// The activity half of the record row on refusals (issue #3017).
+    /// `ErrorKind::Refused` from a compiled-in `Write` tool gives `NoEffect`.
+    /// `ErrorKind::Tool` gives `Unknown` with the cause `tool_error`.
+    #[tokio::test]
+    async fn a_compiled_in_refusal_has_no_effect_and_a_tool_error_is_unknown() {
+        for (error, kind) in [
+            (AgentError::refused("no such inbox"), OutcomeKind::NoEffect),
+            (
+                AgentError::new(ErrorKind::Tool, "the relay hung up"),
+                OutcomeKind::Unknown,
+            ),
+        ] {
+            let tool = FnTool::new(EMAIL, "Send an email.", json!({"type": "object"}), {
+                let error = error.clone();
+                move |_| {
+                    let error = error.clone();
+                    async move { Err::<Value, _>(error) }
+                }
+            })
+            .effect(ToolEffect::Write)
+            .shared();
+            let harness = AgentHarness::new(Arc::new(NoModel)).tool(tool);
+            let rev = rev("shadow", "external", "irreversible");
+            let outcome = harness.tool_call(request(EMAIL, Some(rev))).await.unwrap();
+            assert!(outcome.is_error, "{outcome:?}");
+            assert_eq!(outcome.kind, Some(kind), "{error}");
+            let unknown = serde_json::to_value(outcome.unknown).unwrap();
+            if kind == OutcomeKind::Unknown {
+                assert_eq!(
+                    unknown,
+                    json!({"cause": "tool_error", "reconcilable": false, "attempt": 1})
+                );
+            } else {
+                assert_eq!(unknown, Value::Null);
+            }
+            // A request with no `rev` records no kind.
+            let bare = harness.tool_call(request(EMAIL, None)).await.unwrap();
+            assert_eq!((bare.kind, bare.unknown), (None, None));
+        }
     }
 
     /// A request with no `rev` records the same bytes: the request and the

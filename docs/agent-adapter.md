@@ -4440,6 +4440,13 @@ The tool-call activity computes the class of the call again, from the live
 tool. It records that class in `ToolOutcome.class`. A class above the
 bound of the turn is a violation. Under `Shadow` the call still runs.
 
+From phase 2 the activity also records `ToolOutcome.kind`: `no_effect`,
+`effect`, `unknown` or `awaiting_authorization`. An `unknown` kind carries
+`ToolOutcome.unknown` with its cause. A refusal of the harness, a failure
+of a confined tool or a trusted read, and `ErrorKind::Refused` from a
+compiled-in tool are `no_effect`. Any other tool error is `unknown`, because
+the tool may have acted first. A run that does not opt in records no kind.
+
 **`attended` and waivers.** Two modifiers lower a table Ask to Allow. They
 never lower a Deny, and the pivot rule ignores them.
 
