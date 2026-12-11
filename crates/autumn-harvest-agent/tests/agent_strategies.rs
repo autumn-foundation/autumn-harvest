@@ -895,3 +895,55 @@ async fn each_draw_of_a_vote_op_counts_against_the_fan_out() {
     let error = state(&rt, &agent).await.last_error.unwrap_or_default();
     assert!(error.contains("fan_out_exhausted"), "{error}");
 }
+
+// ── Reversibility (issue #3008) ─────────────────────────────────────────────
+
+mod reversibility {
+    use autumn_harvest_agent::reversibility::RevMode;
+    use autumn_harvest_agent::tool::ToolEffect;
+
+    use super::*;
+
+    /// A profile of `KIND` that opts in to `Shadow`.
+    fn shadow_profile() -> AgentProfile {
+        let mut profile = AgentProfile::new(KIND);
+        profile.reversibility = Some(RevMode::Shadow);
+        profile
+    }
+
+    /// Run one best-of-three op under `Shadow` with a policy whose draws
+    /// may have `effects`, and return the counters of the state.
+    async fn counters_of(name: &str, effects: &[ToolEffect]) -> serde_json::Value {
+        let (_dir, db) = fresh_db();
+        let model = by_draw(&["a", "b", "c"], "hello");
+        let mut policy = best_of(3);
+        policy.draw_effects = effects.iter().copied().collect();
+        let harness = harness(model.clone(), shadow_profile(), &policy)
+            .reversibility_ceiling(RevMode::Shadow)
+            .expect("phase 1 allows a Shadow ceiling");
+        let mut rt = runtime(&db, harness);
+        let agent = desk(name);
+        let op = AgentOp::message("Pick a letter.").with_sample(best_of_three());
+        send(&mut rt, &agent, &op).await;
+
+        assert_eq!(draw_calls(&model), 3, "the draws run under Shadow");
+        let state = state(&rt, &agent).await;
+        assert_eq!(state.failures, 0, "{:?}", state.last_error);
+        assert_eq!(state.last_answer.as_deref(), Some("b"));
+        serde_json::to_value(&state.reversibility).unwrap()
+    }
+
+    /// A draw batch that may write is one opaque P step of the op.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shadow_draw_batch_that_may_write_counts_one_opaque_step() {
+        let rev = counters_of("rev-write", &[ToolEffect::ReadOnly, ToolEffect::Write]).await;
+        assert_eq!(rev["opaque_steps"], 1, "{rev}");
+    }
+
+    /// A draw batch that only reads is Local, so it counts no opaque step.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shadow_draw_batch_that_only_reads_counts_no_opaque_step() {
+        let rev = counters_of("rev-read", &[ToolEffect::ReadOnly]).await;
+        assert_eq!(rev["opaque_steps"], serde_json::Value::Null, "{rev}");
+    }
+}

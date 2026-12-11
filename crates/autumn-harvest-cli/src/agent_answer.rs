@@ -30,14 +30,16 @@ pub const RESERVED_SIGNAL_NAMESPACE: &str = "reserved_signal_namespace";
 
 /// The kinds of the answer routes: each kind is a literal route segment.
 /// They are the route segments of `autumn_harvest_agent::AnswerKind`.
-pub const ANSWER_KINDS: [&str; 2] = ["approval", "authorization"];
+pub const ANSWER_KINDS: [&str; 3] = ["approval", "authorization", "demotion"];
 
 /// The arguments of `harvest agents answer`.
 #[derive(Debug, clap::Args)]
 pub struct AnswerArgs {
     /// `<EXEC> <KIND> <SIGNAL_NAME>`, or `<KIND> <SIGNAL_NAME>` with
-    /// `--by-id`. The kind is `approval` or `authorization`. The signal
-    /// name is the name of the wait, such as `tool_approval:3:0:call_1`.
+    /// `--by-id`. The kind is `approval`, `authorization` or `demotion`.
+    /// The signal name is the name of the wait, such as
+    /// `tool_approval:3:0:call_1`. `harvest agents demotion clear` builds
+    /// a checked demotion clear for you.
     #[arg(
         value_names = ["EXEC", "KIND", "SIGNAL_NAME"],
         num_args = 2..=3,

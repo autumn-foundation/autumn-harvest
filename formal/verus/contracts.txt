@@ -219,6 +219,203 @@ pub open spec fn after_event(resets: int, max_resets: int, event: (bool, int), c
 pub open spec fn count_events(resets: int, max_resets: int, events: Seq < (bool, int) >, cap: int, percent: int,) -> int decreases events.len(), { if events.len() == 0 { resets } else { count_events(after_event(resets, max_resets, events [0], cap, percent), max_resets, events.subrange(1, events.len() as int), cap, percent,) } }
 pub proof fn theorem_mixed_resets_never_pass_the_cap(resets: int, max_resets: int, events: Seq < (bool, int) >, cap: int, percent: int,) requires 0 <= resets <= max_resets, ensures resets <= count_events(resets, max_resets, events, cap, percent) <= max_resets, decreases events.len(),
 
+## formal/verus/src/agent_reversibility.rs
+pub enum ToolEffect { ReadOnly, Internal, Write, External, }
+impl Clone for ToolEffect {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for ToolEffect {
+}
+pub enum Reversibility { Clean, Residue, Irreversible, Unknown, }
+impl Clone for Reversibility {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Reversibility {
+}
+pub enum Gate { Allow, Ask, Deny, }
+impl Clone for Gate {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Gate {
+}
+pub struct Cell { pub scope: ToolEffect, pub class: Reversibility, }
+impl Clone for Cell {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Cell {
+}
+pub enum Gated { Known(Cell), Top, }
+impl Clone for Gated {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Gated {
+}
+pub open spec fn spec_class_rank(class: Reversibility) -> u8 { match class { Reversibility::Clean => 0, Reversibility::Residue => 1, Reversibility::Irreversible => 2, Reversibility::Unknown => 3, } }
+pub open spec fn spec_gate_rank(gate: Gate) -> u8 { match gate { Gate::Allow => 0, Gate::Ask => 1, Gate::Deny => 2, } }
+pub open spec fn spec_scope_rank(scope: ToolEffect) -> u8 { match scope { ToolEffect::ReadOnly => 0, ToolEffect::Internal => 1, ToolEffect::Write => 2, ToolEffect::External => 3, } }
+impl Reversibility {
+pub fn rank(self) -> (r: u8) ensures r == spec_class_rank(self),
+}
+impl Gate {
+pub fn rank(self) -> (r: u8) ensures r == spec_gate_rank(self),
+}
+pub fn scope_rank(scope: ToolEffect) -> (r: u8) ensures r == spec_scope_rank(scope),
+pub open spec fn spec_leq(a: Cell, b: Cell) -> bool { spec_scope_rank(a.scope) <= spec_scope_rank(b.scope) && spec_class_rank(a.class) <= spec_class_rank(b.class) }
+pub open spec fn spec_join(a: Cell, b: Cell) -> Cell { Cell { scope: if spec_scope_rank(a.scope) >= spec_scope_rank(b.scope) { a.scope } else { b.scope }, class: if spec_class_rank(a.class) >= spec_class_rank(b.class) { a.class } else { b.class }, } }
+pub fn leq(a: Cell, b: Cell) -> (r: bool) ensures r == spec_leq(a, b),
+pub fn join(a: Cell, b: Cell) -> (r: Cell) ensures r == spec_join(a, b),
+pub open spec fn spec_clamp(class: Reversibility, verified: bool) -> Reversibility { if verified || class == Reversibility::Unknown { class } else { Reversibility::Irreversible } }
+pub fn clamp(class: Reversibility, verified: bool) -> (r: Reversibility) ensures r == spec_clamp(class, verified),
+pub open spec fn spec_gated(scope: ToolEffect, class: Reversibility, verified: bool, registered: bool,) -> Gated { let c = spec_clamp(class, verified); if ! registered || c == Reversibility::Unknown { Gated::Top } else if scope == ToolEffect::ReadOnly && c != Reversibility::Clean { Gated::Known(Cell { scope: ToolEffect::Internal, class: c }) } else { Gated::Known(Cell { scope, class: c }) } }
+pub fn gated(scope: ToolEffect, class: Reversibility, verified: bool, registered: bool) -> (r: Gated) ensures r == spec_gated(scope, class, verified, registered),
+pub open spec fn spec_table(cell: Cell) -> Gate { match cell.class { Reversibility::Clean => if cell.scope == ToolEffect::External { Gate::Ask } else { Gate::Allow }, Reversibility::Residue => if spec_scope_rank(cell.scope) <= 1 { Gate::Allow } else { Gate::Ask }, Reversibility::Irreversible => Gate::Ask, Reversibility::Unknown => Gate::Ask, } }
+pub fn table(cell: Cell) -> (r: Gate) ensures r == spec_table(cell),
+pub open spec fn spec_attendable(gated: Gated) -> bool { match gated { Gated::Known(cell) => cell.class == Reversibility::Clean || cell.class == Reversibility::Residue, Gated::Top => false, } }
+pub open spec fn spec_known(gated: Gated) -> bool { match gated { Gated::Known(_) => true, Gated::Top => false, } }
+pub open spec fn spec_cell_gate(gated: Gated, unwaived: bool, unattended: bool, denied: bool) -> Gate { if denied { Gate::Deny } else { match gated { Gated::Top => Gate::Ask, Gated::Known(cell) => if spec_table(cell) == Gate::Ask && (! unwaived || (! unattended && spec_attendable(gated))) { Gate::Allow } else { spec_table(cell) }, } } }
+pub fn cell_gate(gated: Gated, unwaived: bool, unattended: bool, denied: bool) -> (r: Gate) ensures r == spec_cell_gate(gated, unwaived, unattended, denied),
+pub open spec fn spec_stricter(a: Gate, b: Gate) -> Gate { if spec_gate_rank(a) >= spec_gate_rank(b) { a } else { b } }
+pub fn stricter(a: Gate, b: Gate) -> (r: Gate) ensures r == spec_stricter(a, b),
+pub open spec fn spec_final_gate(cell: Gate, app: Gate, speculative: Gate, pivot: Gate, pending: Gate) -> Gate { spec_stricter(spec_stricter(spec_stricter(spec_stricter(cell, app), speculative), pivot), pending,) }
+pub fn final_gate(cell: Gate, app: Gate, speculative: Gate, pivot: Gate, pending: Gate) -> (r: Gate) ensures r == spec_final_gate(cell, app, speculative, pivot, pending),
+pub open spec fn spec_gate(scope: ToolEffect, class: Reversibility, verified: bool, registered: bool, unwaived: bool, unattended: bool, denied: bool,) -> Gate { spec_cell_gate(spec_gated(scope, class, verified, registered), unwaived, unattended, denied) }
+pub proof fn theorem_the_product_order_is_a_partial_order(a: Cell, b: Cell, c: Cell) ensures spec_leq(a, a), spec_leq(a, b) && spec_leq(b, a) ==> a == b, spec_leq(a, b) && spec_leq(b, c) ==> spec_leq(a, c),
+pub proof fn theorem_the_join_is_the_least_upper_bound(a: Cell, b: Cell, c: Cell) ensures spec_leq(a, spec_join(a, b)), spec_leq(b, spec_join(a, b)), spec_leq(a, c) && spec_leq(b, c) ==> spec_leq(spec_join(a, b), c), spec_join(a, b) == spec_join(b, a),
+pub proof fn theorem_the_product_order_is_not_total() ensures ! spec_leq(Cell { scope: ToolEffect::ReadOnly, class: Reversibility::Irreversible }, Cell { scope: ToolEffect::External, class: Reversibility::Clean },), ! spec_leq(Cell { scope: ToolEffect::External, class: Reversibility::Clean }, Cell { scope: ToolEffect::ReadOnly, class: Reversibility::Irreversible },),
+pub proof fn theorem_the_top_cell_bounds_every_known_cell(a: Cell) requires a.class != Reversibility::Unknown, ensures spec_leq(a, Cell { scope: ToolEffect::External, class: Reversibility::Irreversible }),
+pub proof fn theorem_the_table_is_monotone(a: Cell, b: Cell) requires spec_leq(a, b), ensures spec_gate_rank(spec_table(a)) <= spec_gate_rank(spec_table(b)),
+pub proof fn theorem_the_gate_is_monotone(s1: ToolEffect, c1: Reversibility, v1: bool, r1: bool, u1: bool, a1: bool, d1: bool, s2: ToolEffect, c2: Reversibility, v2: bool, r2: bool, u2: bool, a2: bool, d2: bool,) requires spec_scope_rank(s1) <= spec_scope_rank(s2), spec_class_rank(c1) <= spec_class_rank(c2), v2 ==> v1, r2 ==> r1, u1 ==> u2, a1 ==> a2, d1 ==> d2, ensures spec_gate_rank(spec_gate(s1, c1, v1, r1, u1, a1, d1)) <= spec_gate_rank(spec_gate(s2, c2, v2, r2, u2, a2, d2),),
+pub proof fn theorem_a_waiver_lowers_only_ask_to_allow(gated: Gated, unattended: bool, denied: bool,) ensures spec_cell_gate(gated, false, unattended, denied) == spec_cell_gate(gated, true, unattended, denied,) || (spec_cell_gate(gated, true, unattended, denied) == Gate::Ask && spec_cell_gate(gated, false, unattended, denied,) == Gate::Allow && spec_known(gated)),
+pub proof fn theorem_attended_lowers_only_ask_to_allow_in_two_rows(gated: Gated, unwaived: bool, denied: bool,) ensures spec_cell_gate(gated, unwaived, false, denied) == spec_cell_gate(gated, unwaived, true, denied,) || (spec_cell_gate(gated, unwaived, true, denied) == Gate::Ask && spec_cell_gate(gated, unwaived, false, denied,) == Gate::Allow && spec_attendable(gated)),
+pub proof fn theorem_no_modifier_lowers_deny(gated: Gated, unwaived: bool, unattended: bool, denied: bool,) ensures spec_cell_gate(gated, unwaived, unattended, true) == Gate::Deny, spec_cell_gate(gated, true, true, denied) == Gate::Deny ==> spec_cell_gate(gated, unwaived, unattended, denied,) == Gate::Deny,
+pub proof fn theorem_read_only_above_clean_gates_as_internal(scope: ToolEffect, class: Reversibility, verified: bool, registered: bool,) ensures spec_clamp(class, verified) != Reversibility::Clean ==> spec_gated(ToolEffect::ReadOnly, class, verified, registered,) == spec_gated(ToolEffect::Internal, class, verified, registered), (match spec_gated(scope, class, verified, registered) { Gated::Known(cell) => cell.class != Reversibility::Unknown && (cell.scope != ToolEffect::ReadOnly || cell.class == Reversibility::Clean), Gated::Top => true, }),
+pub proof fn theorem_unknown_gates_as_top(scope: ToolEffect, class: Reversibility, verified: bool, registered: bool, unwaived: bool, unattended: bool, denied: bool,) requires ! registered || class == Reversibility::Unknown, ensures spec_gated(scope, class, verified, registered) == Gated::Top, spec_cell_gate(Gated::Top, unwaived, unattended, denied) == spec_cell_gate(Gated::Known(Cell { scope: ToolEffect::External, class: Reversibility::Irreversible }), true, true, denied,),
+pub proof fn theorem_top_bounds_every_gate(gated: Gated, unwaived: bool, unattended: bool, top_unwaived: bool, top_unattended: bool, denied: bool,) ensures spec_gate_rank(spec_cell_gate(gated, unwaived, unattended, denied)) <= spec_gate_rank(spec_cell_gate(Gated::Top, top_unwaived, top_unattended, denied),),
+pub proof fn theorem_the_final_rule_is_never_laxer_than_a_term(cell: Gate, app: Gate, speculative: Gate, pivot: Gate, pending: Gate,) ensures spec_gate_rank(cell) <= spec_gate_rank(spec_final_gate(cell, app, speculative, pivot, pending)), spec_gate_rank(app) <= spec_gate_rank(spec_final_gate(cell, app, speculative, pivot, pending)), spec_gate_rank(speculative) <= spec_gate_rank(spec_final_gate(cell, app, speculative, pivot, pending),), spec_gate_rank(pivot) <= spec_gate_rank(spec_final_gate(cell, app, speculative, pivot, pending)), spec_gate_rank(pending) <= spec_gate_rank(spec_final_gate(cell, app, speculative, pivot, pending),), ({ let r = spec_final_gate(cell, app, speculative, pivot, pending); r == cell || r == app || r == speculative || r == pivot || r == pending }),
+pub open spec fn spec_inside(class: Reversibility, vocab: u32) -> bool { match class { Reversibility::Clean | Reversibility::Residue => vocab >= 1, Reversibility::Irreversible => true, Reversibility::Unknown => false, } }
+pub fn inside(class: Reversibility, vocab: u32) -> (r: bool) ensures r == spec_inside(class, vocab),
+pub open spec fn spec_emit(class: Reversibility, vocab: u32) -> Reversibility { if spec_inside(class, vocab) { class } else if class == Reversibility::Clean && spec_inside(Reversibility::Residue, vocab) { Reversibility::Residue } else { Reversibility::Irreversible } }
+pub fn emit(class: Reversibility, vocab: u32) -> (r: Reversibility) ensures r == spec_emit(class, vocab),
+pub proof fn theorem_an_emitted_class_is_inside_the_vocab_and_at_least_the_true_class(class: Reversibility, vocab: u32,) ensures spec_emit(class, vocab) != Reversibility::Unknown, spec_inside(spec_emit(class, vocab), vocab), class != Reversibility::Unknown ==> spec_class_rank(class) <= spec_class_rank(spec_emit(class, vocab),), spec_inside(class, vocab) ==> spec_emit(class, vocab) == class, class == Reversibility::Unknown ==> spec_emit(class, vocab) == Reversibility::Irreversible, spec_emit(spec_emit(class, vocab), vocab) == spec_emit(class, vocab),
+pub proof fn theorem_emit_raises_a_class_no_further_than_it_must(class: Reversibility, other: Reversibility, vocab: u32,) requires class != Reversibility::Unknown, other != Reversibility::Unknown, spec_inside(other, vocab), spec_class_rank(class) <= spec_class_rank(other), ensures spec_class_rank(spec_emit(class, vocab)) <= spec_class_rank(other),
+pub proof fn theorem_emit_is_monotone(a: Reversibility, b: Reversibility, vocab: u32) requires spec_class_rank(a) <= spec_class_rank(b), ensures spec_class_rank(spec_emit(a, vocab)) <= spec_class_rank(spec_emit(b, vocab)),
+pub open spec fn spec_exceeds(live: Cell, live_retriable: bool, bound: Cell, bound_retriable: bool,) -> bool { ! spec_leq(live, bound) || (bound_retriable &&! live_retriable) }
+pub fn exceeds(live: Cell, live_retriable: bool, bound: Cell, bound_retriable: bool) -> (r: bool) ensures r == spec_exceeds(live, live_retriable, bound, bound_retriable),
+pub proof fn theorem_a_call_that_passes_the_recheck_stays_within_its_bound(live: Cell, live_retriable: bool, bound: Cell, bound_retriable: bool,) ensures ! spec_exceeds(live, live_retriable, live, live_retriable), ! spec_exceeds(live, live_retriable, bound, bound_retriable) ==> spec_leq(live, bound), ! spec_exceeds(live, live_retriable, bound, bound_retriable) && bound_retriable ==> live_retriable,
+pub proof fn theorem_the_recheck_is_monotone_in_the_live_class(a: Cell, a_retriable: bool, b: Cell, b_retriable: bool, bound: Cell, bound_retriable: bool,) requires spec_leq(a, b), b_retriable ==> a_retriable, spec_exceeds(a, a_retriable, bound, bound_retriable), ensures spec_exceeds(b, b_retriable, bound, bound_retriable),
+pub enum Role { Local, C, R, P, }
+impl Clone for Role {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Role {
+}
+pub enum Phase { Open, Committed, Breached, }
+impl Clone for Phase {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Phase {
+}
+pub enum Landed { Nothing, Effect, Unknown, }
+impl Clone for Landed {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Landed {
+}
+pub struct Ledger { pub seq: u32, pub phase: Phase, pub violations: u32, }
+impl Clone for Ledger {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Ledger {
+}
+pub open spec fn spec_role_rank(role: Role) -> u8 { match role { Role::Local => 0, Role::C => 1, Role::R => 2, Role::P => 3, } }
+pub open spec fn spec_phase_rank(phase: Phase) -> u8 { match phase { Phase::Open => 0, Phase::Committed => 1, Phase::Breached => 2, } }
+pub fn role_rank(role: Role) -> (r: u8) ensures r == spec_role_rank(role),
+pub fn phase_rank(phase: Phase) -> (r: u8) ensures r == spec_phase_rank(phase),
+pub open spec fn spec_trusted_retriable(listed: bool, declared: bool) -> bool { listed && declared }
+pub fn trusted_retriable(listed: bool, declared: bool) -> (r: bool) ensures r == spec_trusted_retriable(listed, declared),
+pub open spec fn spec_local(scope: ToolEffect, verified: bool, confined: bool) -> bool { spec_scope_rank(scope) <= 1 && (confined || verified) }
+pub open spec fn spec_role(scope: ToolEffect, class: Reversibility, verified: bool, confined: bool, retriable: bool,) -> Role { let c = spec_clamp(class, verified); if c == Reversibility::Unknown { Role::P } else if spec_local(scope, verified, confined) { Role::Local } else if c == Reversibility::Clean || c == Reversibility::Residue { Role::C } else if retriable { Role::R } else { Role::P } }
+pub fn role(scope: ToolEffect, class: Reversibility, verified: bool, confined: bool, retriable: bool,) -> (r: Role) ensures r == spec_role(scope, class, verified, confined, retriable),
+pub open spec fn spec_shared(role: Role) -> bool { role != Role::Local }
+pub open spec fn spec_pivotal(role: Role) -> bool { role == Role::P || role == Role::R }
+pub open spec fn spec_pivot_gate(phase: Phase, role: Role) -> Gate { if ! spec_shared(role) || phase == Phase::Open { Gate::Allow } else if phase == Phase::Committed && role == Role::R { Gate::Allow } else { Gate::Ask } }
+pub fn pivot_gate(phase: Phase, role: Role) -> (r: Gate) ensures r == spec_pivot_gate(phase, role),
+pub open spec fn spec_boundary(phase: Phase, role: Role, approved: bool) -> bool { approved && spec_pivot_gate(phase, role) == Gate::Ask }
+pub fn boundary(phase: Phase, role: Role, approved: bool) -> (r: bool) ensures r == spec_boundary(phase, role, approved),
+pub proof fn theorem_an_approval_is_a_boundary_exactly_where_the_pivot_rule_asks(phase: Phase, role: Role, approved: bool,) ensures spec_boundary(phase, role, approved) <==> (approved && spec_pivot_gate(phase, role) == Gate::Ask), ! spec_boundary(phase, role, false), ! spec_boundary(phase, Role::Local, approved), ! spec_boundary(Phase::Open, role, approved), spec_boundary(Phase::Committed, Role::C, true), spec_boundary(Phase::Committed, Role::P, true), ! spec_boundary(Phase::Committed, Role::R, approved), spec_shared(role) ==> spec_boundary(Phase::Breached, role, true),
+pub open spec fn spec_advance(phase: Phase, role: Role) -> Phase { if spec_pivotal(role) && phase == Phase::Open { Phase::Committed } else { phase } }
+pub fn advance(phase: Phase, role: Role) -> (r: Phase) ensures r == spec_advance(phase, role),
+pub open spec fn spec_opened(role: Role) -> Phase { if spec_pivotal(role) { Phase::Committed } else { Phase::Open } }
+pub fn opened(role: Role) -> (r: Phase) ensures r == spec_opened(role),
+pub open spec fn spec_outcome_role(landed: Landed, bound: Role, exec: Role, token: bool, verified: bool,) -> Option < Role > { match landed { Landed::Nothing => None, Landed::Effect => if exec == Role::C &&! token &&! verified { Some(Role::P) } else { Some(exec) }, Landed::Unknown => if bound == Role::Local { Some(Role::Local) } else if bound == Role::C && verified { Some(Role::C) } else { Some(Role::P) }, } }
+pub fn outcome_role(landed: Landed, bound: Role, exec: Role, token: bool, verified: bool) -> (r: Option < Role >) ensures r == spec_outcome_role(landed, bound, exec, token, verified),
+pub open spec fn spec_violated(bound: Role, actual: Role, bound_class: Reversibility, class: Reversibility, undo: bool, unapproved: bool,) -> bool { spec_role_rank(actual) > spec_role_rank(bound) || spec_class_rank(class) > spec_class_rank(bound_class,) || (spec_class_rank(class) < 2 &&! undo) || unapproved }
+pub fn violated(bound: Role, actual: Role, bound_class: Reversibility, class: Reversibility, undo: bool, unapproved: bool,) -> (r: bool) ensures r == spec_violated(bound, actual, bound_class, class, undo, unapproved),
+pub open spec fn spec_violate(phase: Phase) -> Phase { if phase == Phase::Open { Phase::Committed } else { Phase::Breached } }
+pub fn violate(phase: Phase) -> (r: Phase) ensures r == spec_violate(phase),
+pub open spec fn spec_settle(phase: Phase, role: Option < Role >, violation: bool) -> Phase { let moved = match role { Some(r) => spec_advance(phase, r), None => phase, }; if violation { spec_violate(moved) } else { moved } }
+pub fn settle(phase: Phase, role: Option < Role >, violation: bool) -> (r: Phase) ensures r == spec_settle(phase, role, violation),
+pub open spec fn spec_strike(count: u32, violation: bool) -> u32 { if violation && count < u32::MAX { (count + 1) as u32 } else { count } }
+pub fn strike(count: u32, violation: bool) -> (r: u32) ensures r == spec_strike(count, violation),
+pub open spec fn spec_record(ledger: Ledger, role: Option < Role >, violation: bool) -> Ledger { Ledger { seq: ledger.seq, phase: spec_settle(ledger.phase, role, violation), violations: spec_strike(ledger.violations, violation), } }
+pub fn record(ledger: Ledger, role: Option < Role >, violation: bool) -> (r: Ledger) ensures r == spec_record(ledger, role, violation),
+pub open spec fn spec_open_unit(ledger: Ledger, phase: Phase) -> Ledger { Ledger { seq: spec_strike(ledger.seq, true), phase, violations: ledger.violations } }
+pub fn open_unit(ledger: Ledger, phase: Phase) -> (r: Ledger) ensures r == spec_open_unit(ledger, phase),
+pub open spec fn spec_frozen(phase: Phase, shared_steps: u32) -> Phase { if phase == Phase::Open && shared_steps > 0 { Phase::Committed } else { phase } }
+pub fn frozen(phase: Phase, shared_steps: u32) -> (r: Phase) ensures r == spec_frozen(phase, shared_steps),
+pub open spec fn spec_resumed(seed: Option < Phase >) -> Phase { match seed { Some(phase) => phase, None => Phase::Committed, } }
+pub fn resumed(seed: Option < Phase >) -> (r: Phase) ensures r == spec_resumed(seed),
+pub proof fn theorem_a_followup_after_a_pivot_starts_committed(phase: Phase, shared_steps: u32, role: Role,) ensures spec_resumed(None) == Phase::Committed, spec_resumed(Some(phase)) == phase, spec_phase_rank(spec_frozen(phase, shared_steps)) >= spec_phase_rank(phase), shared_steps > 0 ==> spec_phase_rank(spec_frozen(phase, shared_steps)) >= spec_phase_rank(Phase::Committed,), shared_steps == 0 ==> spec_frozen(phase, shared_steps) == phase, spec_gate_rank(spec_pivot_gate(phase, role)) <= spec_gate_rank(spec_pivot_gate(spec_resumed(Some(spec_frozen(phase, shared_steps))), role),), phase != Phase::Breached ==> spec_gate_rank(spec_pivot_gate(phase, role)) <= spec_gate_rank(spec_pivot_gate(spec_resumed(None), role)), shared_steps > 0 && spec_shared(role) && role != Role::R ==> spec_pivot_gate(spec_resumed(Some(spec_frozen(phase, shared_steps))), role,) == Gate::Ask,
+pub open spec fn spec_receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> bool { read_only_mandate && scope == ToolEffect::Internal && role != Role::Local }
+pub fn receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> (r: bool) ensures r == spec_receiver_refuses(read_only_mandate, scope, role),
+pub proof fn theorem_a_durable_peer_ask_commits_its_unit(landed: Landed) requires landed != Landed::Nothing, ensures spec_role(ToolEffect::Internal, Reversibility::Irreversible, false, false, false) == Role::P, spec_outcome_role(landed, Role::P, Role::P, false, false) == Some(Role::P), ! spec_violated(Role::P, Role::P, Reversibility::Irreversible, Reversibility::Irreversible, false, false,), spec_settle(Phase::Open, Some(Role::P), false) == Phase::Committed, spec_pivot_gate(Phase::Committed, Role::P) == Gate::Ask,
+pub proof fn theorem_an_unverified_internal_call_is_never_local(class: Reversibility, retriable: bool,) ensures spec_role(ToolEffect::Internal, class, false, false, retriable) != Role::Local,
+pub proof fn theorem_the_receiver_rule_refuses_exactly_a_shared_internal_call(read_only_mandate: bool, scope: ToolEffect, role: Role, class: Reversibility, retriable: bool,) ensures spec_receiver_refuses(read_only_mandate, scope, role) == (read_only_mandate && scope == ToolEffect::Internal && role != Role::Local), ! spec_receiver_refuses(read_only_mandate, scope, Role::Local), ! spec_receiver_refuses(false, scope, role), spec_receiver_refuses(true, ToolEffect::Internal, spec_role(ToolEffect::Internal, class, false, false, retriable),), spec_receiver_refuses(true, ToolEffect::Internal, spec_role(ToolEffect::Internal, Reversibility::Irreversible, false, false, false),),
+pub open spec fn spec_speculative_refuses(speculative: bool, scope: ToolEffect, class: Reversibility, verified: bool,) -> bool { speculative &&! (verified && spec_scope_rank(scope) <= 1 && class == Reversibility::Clean) }
+pub fn speculative_refuses(speculative: bool, scope: ToolEffect, class: Reversibility, verified: bool,) -> (r: bool) ensures r == spec_speculative_refuses(speculative, scope, class, verified),
+pub proof fn theorem_a_speculative_run_passes_only_a_discarded_call(scope: ToolEffect, class: Reversibility, verified: bool, confined: bool, retriable: bool,) ensures ! spec_speculative_refuses(true, scope, class, verified) ==> (verified && class == Reversibility::Clean && spec_scope_rank(scope) <= 1 && spec_role(scope, class, verified, confined, retriable,) == Role::Local), ! spec_speculative_refuses(false, scope, class, verified),
+pub proof fn theorem_a_speculative_run_refuses_each_call_it_cannot_discard(scope: ToolEffect, class: Reversibility,) ensures spec_speculative_refuses(true, scope, class, false), spec_speculative_refuses(true, ToolEffect::ReadOnly, Reversibility::Clean, false), spec_speculative_refuses(true, ToolEffect::Internal, Reversibility::Clean, false), class != Reversibility::Clean ==> spec_speculative_refuses(true, ToolEffect::ReadOnly, class, true,), spec_speculative_refuses(true, ToolEffect::Write, class, true), spec_speculative_refuses(true, ToolEffect::External, class, true),
+pub proof fn theorem_the_speculative_rule_is_monotone(speculative: bool, a_scope: ToolEffect, a_class: Reversibility, a_verified: bool, b_scope: ToolEffect, b_class: Reversibility, b_verified: bool,) requires spec_speculative_refuses(speculative, a_scope, a_class, a_verified), spec_scope_rank(a_scope) <= spec_scope_rank(b_scope), spec_class_rank(a_class) <= spec_class_rank(b_class), b_verified ==> a_verified, ensures spec_speculative_refuses(speculative, b_scope, b_class, b_verified),
+pub enum RevMode { Off, Shadow, Enforce, Unknown, }
+impl Clone for RevMode {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for RevMode {
+}
+pub open spec fn spec_fan_out_bound(mode: RevMode, bound: u32) -> u32 { match mode { RevMode::Off | RevMode::Shadow => bound, RevMode::Enforce | RevMode::Unknown => if bound < 1 { bound } else { 1 }, } }
+pub fn fan_out_bound(mode: RevMode, bound: u32) -> (r: u32) ensures r == spec_fan_out_bound(mode, bound),
+pub proof fn theorem_enforce_fans_out_to_one_child_at_most(bound: u32) ensures spec_fan_out_bound(RevMode::Enforce, bound) <= 1, spec_fan_out_bound(RevMode::Unknown, bound) <= 1, spec_fan_out_bound(RevMode::Enforce, bound) <= bound, spec_fan_out_bound(RevMode::Unknown, bound) <= bound, spec_fan_out_bound(RevMode::Off, bound) == bound, spec_fan_out_bound(RevMode::Shadow, bound) == bound,
+pub struct UnitStep { pub bound: Role, pub landed: Landed, pub executed: Role, pub token: bool, pub verified: bool, pub bound_class: Reversibility, pub class: Reversibility, pub unapproved: bool, pub flagged: bool, }
+pub open spec fn spec_step_role(step: UnitStep) -> Option < Role > { spec_outcome_role(step.landed, step.bound, step.executed, step.token, step.verified) }
+pub open spec fn spec_step_violation(step: UnitStep) -> bool { step.flagged || match spec_step_role(step) { Some(actual) => spec_violated(step.bound, actual, step.bound_class, step.class, step.token || step.verified, step.unapproved,), None => step.unapproved, } }
+pub open spec fn spec_commits(step: UnitStep) -> bool { spec_step_violation(step) || match spec_step_role(step) { Some(r) => spec_pivotal(r), None => false, } }
+pub open spec fn spec_after(phase: Phase, step: UnitStep) -> Phase { spec_settle(phase, spec_step_role(step), spec_step_violation(step)) }
+pub open spec fn spec_allows(phase: Phase, steps: Seq < UnitStep >) -> bool decreases steps.len(), { if steps.len() == 0 { true } else { spec_pivot_gate(phase, steps [0].bound) == Gate::Allow && spec_allows(spec_after(phase, steps [0]), steps.drop_first(),) } }
+pub open spec fn spec_unit_shape(steps: Seq < UnitStep >) -> bool { forall | i: int, j: int | #! [trigger steps [i], steps [j]] 0 <= i < j < steps.len() && spec_commits(steps [i]) && spec_shared(steps [j].bound) ==> steps [j].bound == Role::R }
+pub open spec fn spec_one_pivot(steps: Seq < UnitStep >) -> bool { forall | i: int, j: int | #! [trigger steps [i], steps [j]] 0 <= i < j < steps.len() && spec_commits(steps [i]) && spec_step_role(steps [j]) == Some(Role::P,) ==> spec_step_violation(steps [j]) }
+pub open spec fn spec_only_r(steps: Seq < UnitStep >) -> bool { forall | j: int | #! [trigger steps [j]] 0 <= j < steps.len() && spec_shared(steps [j].bound) ==> steps [j].bound == Role::R }
+pub open spec fn spec_p_breaks(steps: Seq < UnitStep >) -> bool { forall | j: int | #! [trigger steps [j]] 0 <= j < steps.len() && spec_step_role(steps [j]) == Some(Role::P) ==> spec_step_violation(steps [j],) }
+pub proof fn theorem_a_step_above_its_bound_breaks_it(step: UnitStep, actual: Role) requires spec_step_role(step) == Some(actual), spec_role_rank(actual) > spec_role_rank(step.bound), ensures spec_step_violation(step),
+pub proof fn lemma_a_settled_phase_stays_past_open(phase: Phase, step: UnitStep) ensures phase != Phase::Open ==> spec_after(phase, step) != Phase::Open, spec_commits(step) ==> spec_after(phase, step) != Phase::Open,
+pub proof fn lemma_a_late_p_breaks_its_bound(phase: Phase, step: UnitStep) requires phase != Phase::Open, spec_pivot_gate(phase, step.bound) == Gate::Allow, ensures step.bound == Role::Local || step.bound == Role::R, spec_step_role(step) == Some(Role::P) ==> spec_step_violation(step),
+pub proof fn lemma_allowed_steps_keep_the_shape(phase: Phase, steps: Seq < UnitStep >) requires spec_allows(phase, steps), ensures spec_unit_shape(steps), spec_one_pivot(steps), phase != Phase::Open ==> spec_only_r(steps), phase != Phase::Open ==> spec_p_breaks(steps), decreases steps.len(),
+pub proof fn theorem_a_fresh_unit_matches_the_shape(steps: Seq < UnitStep >) requires spec_allows(Phase::Open, steps), ensures spec_unit_shape(steps), spec_one_pivot(steps),
+pub proof fn theorem_an_approved_unit_matches_the_shape(first: UnitStep, rest: Seq < UnitStep >) requires spec_allows(spec_after(spec_opened(first.bound), first), rest), ensures spec_unit_shape(seq ! [first] + rest), spec_one_pivot(seq ! [first] + rest),
+pub proof fn theorem_an_approval_opens_a_unit_like_a_fresh_step(role: Role) ensures spec_pivot_gate(Phase::Open, role) == Gate::Allow, spec_opened(role) == spec_advance(Phase::Open, role),
+pub proof fn theorem_an_app_retriable_call_is_a_pivot(scope: ToolEffect, class: Reversibility, declared: bool,) ensures spec_role(scope, class, false, false, spec_trusted_retriable(false, declared)) == Role::P, spec_role(scope, Reversibility::Irreversible, false, false, spec_trusted_retriable(false, declared,)) == Role::P,
+pub proof fn theorem_a_call_of_the_widest_scope_is_shared(class: Reversibility, verified: bool, confined: bool, retriable: bool,) ensures spec_shared(spec_role(ToolEffect::External, class, verified, confined, retriable)),
+pub proof fn theorem_a_waived_wide_call_after_a_pivot_asks(class: Reversibility, verified: bool, confined: bool, registered: bool, unattended: bool, denied: bool, app: Gate, speculative: Gate, pending: Gate, phase: Phase,) requires phase != Phase::Open, ensures spec_gate_rank(spec_final_gate(spec_cell_gate(spec_gated(ToolEffect::External, class, verified, registered), false, unattended, denied,), app, speculative, spec_pivot_gate(phase, spec_role(ToolEffect::External, class, verified, confined, false),), pending,),) >= 1,
+pub proof fn theorem_a_violation_only_raises_the_phase(phase: Phase, role: Option < Role >, violation: bool,) ensures spec_phase_rank(spec_violate(phase)) >= spec_phase_rank(phase), phase != Phase::Breached ==> spec_phase_rank(spec_violate(phase)) > spec_phase_rank(phase), spec_phase_rank(spec_settle(phase, role, violation)) >= spec_phase_rank(phase), violation ==> spec_phase_rank(spec_settle(phase, role, violation)) >= spec_phase_rank(spec_violate(phase),),
+pub proof fn theorem_the_pivot_rule_is_monotone_in_the_phase(a: Phase, b: Phase, role: Role) requires spec_phase_rank(a) <= spec_phase_rank(b), ensures spec_gate_rank(spec_pivot_gate(a, role)) <= spec_gate_rank(spec_pivot_gate(b, role)),
+pub proof fn theorem_breached_asks_until_a_boundary(steps: Seq < UnitStep >) requires spec_allows(Phase::Breached, steps), ensures forall | j: int | #! [trigger steps [j]] 0 <= j < steps.len() ==>! spec_shared(steps [j].bound), decreases steps.len(),
+pub enum UnitEvent { Step { role: Option < Role >, violation: bool }, Boundary { phase: Phase }, }
+pub open spec fn spec_apply(ledger: Ledger, event: UnitEvent) -> Ledger { match event { UnitEvent::Step { role, violation } => spec_record(ledger, role, violation), UnitEvent::Boundary { phase } => spec_open_unit(ledger, phase), } }
+pub open spec fn spec_replay(ledger: Ledger, events: Seq < UnitEvent >) -> Ledger decreases events.len(), { if events.len() == 0 { ledger } else { spec_replay(spec_apply(ledger, events [0]), events.drop_first()) } }
+pub open spec fn spec_strikes(events: Seq < UnitEvent >) -> int decreases events.len(), { if events.len() == 0 { 0 } else { let here = match events [0] { UnitEvent::Step { role: _, violation } => if violation { 1int } else { 0int }, UnitEvent::Boundary { phase: _ } => 0int, }; here + spec_strikes(events.drop_first()) } }
+pub open spec fn spec_capped(count: int, strikes: int) -> int { if count + strikes >= u32::MAX as int { u32::MAX as int } else { count + strikes } }
+pub proof fn theorem_a_strike_never_lowers_a_count(count: u32, violation: bool) ensures spec_strike(count, violation) >= count, spec_strike(count, violation) as int == spec_capped(count as int, if violation { 1int } else { 0int },),
+pub proof fn theorem_the_count_crosses_every_boundary(ledger: Ledger, events: Seq < UnitEvent >) ensures spec_strikes(events) >= 0, spec_replay(ledger, events).violations as int == spec_capped(ledger.violations as int, spec_strikes(events),), spec_replay(ledger, events).violations >= ledger.violations, decreases events.len(),
+
 ## formal/verus/src/agent_sampling.rs
 pub const MAX_PARALLEL_CHILDREN: u32 = 16;
 pub const MAX_ANSWER_RETRIES: u32 = 16;

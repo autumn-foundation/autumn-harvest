@@ -63,7 +63,15 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         )
         .route(
             "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}",
-            post(authorization_by_id).route_layer(admin),
+            post(authorization_by_id).route_layer(admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/agent-answers/demotion/{signal_name}",
+            post(demotion).route_layer(admin.clone()),
+        )
+        .route(
+            "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}",
+            post(demotion_by_id).route_layer(admin),
         )
 }
 
@@ -206,14 +214,55 @@ async fn authorization_by_id(
     answer(&state, request).await
 }
 
+/// `POST /workflows/{id}/agent-answers/demotion/{signal_name}`.
+async fn demotion(
+    State(state): State<ApiState>,
+    Path(AnswerParams { id, signal_name }): Path<AnswerParams>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request = Request {
+        kind: AnswerKind::Demotion,
+        target: Target::Execution(id),
+        signal_name,
+        raw_query,
+        headers,
+        body,
+    };
+    answer(&state, request).await
+}
+
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}`.
+async fn demotion_by_id(
+    State(state): State<ApiState>,
+    Path(params): Path<ByIdAnswerParams>,
+    RawQuery(raw_query): RawQuery,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request = Request {
+        kind: AnswerKind::Demotion,
+        target: Target::BusinessId {
+            workflow_name: params.workflow_name,
+            workflow_id: params.workflow_id,
+        },
+        signal_name: params.signal_name,
+        raw_query,
+        headers,
+        body,
+    };
+    answer(&state, request).await
+}
+
 /// The payload of `kind` in its decoded form, or the `400` of a body that
-/// is not an answer of `kind`.
-fn decode_body(kind: AnswerKind, body: &Bytes) -> Result<Value, Box<Response>> {
+/// is not an answer of `kind`. A demotion clear records `actor`.
+fn decode_body(kind: AnswerKind, body: &Bytes, actor: &str) -> Result<Value, Box<Response>> {
     let payload: Value = serde_json::from_slice(body).map_err(|error| {
         let message = format!("the body is not JSON: {error}");
         Box::new(bad_answer(kind, UNDECODABLE_ANSWER, &message))
     })?;
-    decode_answer_payload(kind, payload)
+    decode_answer_payload(kind, payload, actor)
 }
 
 /// Write the one audit row of a request that reached the delivery.
@@ -276,7 +325,7 @@ async fn answer(state: &ApiState, request: Request) -> Response {
             return error.into_response();
         }
     };
-    let payload = match decode_body(kind, &body) {
+    let payload = match decode_body(kind, &body, &caller.actor) {
         Ok(payload) => payload,
         Err(response) => {
             audit_refusal(&state.flags, &audit, UNDECODABLE_ANSWER).await;

@@ -85,8 +85,8 @@ impl ClaudeModel {
 
     /// The JSON body of one request, with the raw turns replayed.
     fn body(&self, request: &ChatRequest) -> Value {
-        chat::request_body(request, &self.model, self.fallbacks, |before, visible| {
-            self.turns.get(before, visible)
+        chat::request_body_keyed(request, &self.model, self.fallbacks, |key| {
+            self.turns.get_key(key)
         })
     }
 

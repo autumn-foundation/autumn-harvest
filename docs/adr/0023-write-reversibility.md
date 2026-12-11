@@ -2,7 +2,9 @@
 
 ## Status
 
-Proposed. The tracking issue is not filed yet.
+Proposed. The tracking issue is #2972. Phase 0 has landed. It ships the
+types, the built-in declarations, the startup lint and the pure kernel, and it
+changes no runtime behaviour.
 
 ## Context
 
@@ -171,3 +173,5 @@ authorization proofs of [ADR 0022](0022-end-user-authorization.md).
   [phase 5](../design/DESIGN-2972-5-ledger-export.md). The
   hub holds the shared model and the phase index. Each phase record holds
   the proof targets and the tests of its phase.
+- [Section 29 of the agent guide](../agent-adapter.md#29-reversibility-of-agent-writes-issue-2972)
+  shows an app author what to declare.

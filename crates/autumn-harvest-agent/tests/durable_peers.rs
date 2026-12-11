@@ -1880,3 +1880,276 @@ async fn a_durable_peer_runs_the_mandate_checks_before_its_own() {
         Some(Refusal::PeerUnavailable)
     );
 }
+
+/// The durable-peer roles of issue #3007: section 5.4 of
+/// `docs/design/DESIGN-2972-1-shadow.md` and its `durable_peers.rs` test
+/// row. #3030 owns the `Enforce` half of the row.
+mod reversibility {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::mesh::DELEGATE_TOOL;
+    use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentId, AgentOp, AgentProfile, AgentState, FnTool, Mandate, Peer, RevMode,
+        Tool, ToolEffect, agent_info, sqlite,
+    };
+    use autumn_harvest_sqlite::SqliteRuntime;
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::{Value, json};
+
+    use super::{FnModel, call, from_peer, research, start, state, text, tool_results, triage};
+    use crate::common::{Recorder, recorded_tool, runtime};
+
+    /// An app email tool. It declares `Irreversible` at `External`, so its
+    /// role is P.
+    fn email() -> Arc<dyn Tool> {
+        FnTool::new(
+            "email",
+            "Send an email.",
+            json!({"type": "object"}),
+            |_| async { Ok(json!("sent")) },
+        )
+        .effect(ToolEffect::External)
+        .reversibility(Reversibility::Irreversible)
+        .shared()
+    }
+
+    /// A waiver of the email cell for a message op. The table then allows
+    /// each email, so the pivot rule is the only term that asks.
+    fn waiver() -> Waiver {
+        serde_json::from_value(json!({
+            "kind": "native",
+            "tool": "email",
+            "scope": "external",
+            "class": "irreversible",
+            "sources": [WaiverSource::Run],
+            "expires_at": null,
+        }))
+        .unwrap()
+    }
+
+    /// Triage asks the researcher, then sends an email, then answers. The
+    /// researcher runs the app `Internal` tool `lookup`, then answers.
+    fn model() -> Arc<FnModel> {
+        FnModel::new(|request| {
+            let results = tool_results(request);
+            if from_peer(request) {
+                return if results.is_empty() {
+                    call("l1", "lookup", json!({}))
+                } else {
+                    text("found")
+                };
+            }
+            match results.len() {
+                0 => call(
+                    "d1",
+                    DELEGATE_TOOL,
+                    json!({"agent": "researcher", "task": "look it up"}),
+                ),
+                1 => call("e1", "email", json!({})),
+                _ => text("done"),
+            }
+        })
+    }
+
+    /// Who opts in, and how triage reaches the researcher.
+    #[derive(Clone, Copy)]
+    struct Setup {
+        /// The peer of triage is read-only, so the researcher receives a
+        /// read-only mandate.
+        read_only: bool,
+        /// Triage opts in to `Shadow`.
+        sender: bool,
+        /// The researcher opts in to `Shadow`.
+        receiver: bool,
+    }
+
+    fn harness(model: Arc<FnModel>, setup: Setup, recorder: &Arc<Recorder>) -> AgentHarness {
+        let mut peer = Peer::agent("researcher", "Finds facts.", &research())
+            .reply_timeout(Duration::from_secs(60));
+        if setup.read_only {
+            peer = peer.read_only();
+        }
+        let mut sender =
+            AgentProfile::new("triage").mandate(Mandate::new("triage").peers(["researcher"]));
+        sender.waivers = vec![waiver()];
+        if setup.sender {
+            sender.reversibility = Some(RevMode::Shadow);
+        }
+        let mut receiver = AgentProfile::new("research").mandate(Mandate::new("researcher"));
+        if setup.receiver {
+            receiver.reversibility = Some(RevMode::Shadow);
+        }
+        AgentHarness::new(model)
+            .tool(email())
+            .tool(recorded_tool("lookup", ToolEffect::Internal, recorder))
+            .peer(peer)
+            .agent(sender)
+            .agent(receiver)
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap()
+    }
+
+    /// The counters of `state` on the wire.
+    fn counters(state: &AgentState) -> Value {
+        serde_json::to_value(&state.reversibility).unwrap()
+    }
+
+    /// The history of each run of `agent`, oldest first.
+    fn histories(rt: &SqliteRuntime, agent: &AgentId) -> Vec<Vec<WorkflowEvent>> {
+        let filter = autumn_harvest_sqlite::ExecutionFilter::new()
+            .workflow_name("agent")
+            .workflow_id(agent.as_str());
+        let mut runs: Vec<_> = rt
+            .list_executions(&filter)
+            .unwrap()
+            .executions
+            .iter()
+            .filter_map(autumn_harvest_sqlite::ExecutionSummary::execution_id)
+            .collect();
+        runs.reverse();
+        runs.into_iter()
+            .map(|exec| rt.load_history(exec).unwrap())
+            .collect()
+    }
+
+    /// End `agent`, then replay each of its runs strictly under the harness
+    /// of `setup`. Only an ended run replays to its end.
+    async fn replays(rt: &mut SqliteRuntime, agent: &AgentId, setup: Setup) {
+        sqlite::delete(rt, agent, None).unwrap();
+        sqlite::drive(rt, agent).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        for events in histories(rt, agent) {
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_info()])
+                .with_state(harness(model(), setup, &recorder))
+                .with_workflow_id(agent.as_str())
+                .replay_from_events(events)
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+    }
+
+    /// The `Shadow` analog of the record row: an Ask to a durable peer,
+    /// read-only or not, commits the unit at the send. The reply times out,
+    /// and the Ask still counts. So the email after it is a second pivot,
+    /// and counts one would-be Ask.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ask_commits_its_unit_at_the_send_also_on_a_reply_timeout() {
+        for read_only in [false, true] {
+            let (_dir, db) = super::fresh_db();
+            let recorder = Arc::new(Recorder::default());
+            let setup = Setup {
+                read_only,
+                sender: true,
+                receiver: false,
+            };
+            let mut rt = runtime(&db, harness(model(), setup, &recorder));
+            start(&mut rt, &research()).await;
+            sqlite::send(&mut rt, &triage(), &AgentOp::message("go"), None).unwrap();
+            sqlite::drive(&mut rt, &triage()).await.unwrap();
+            // The researcher does not run. The deadline passes.
+            let exec = sqlite::current_run(&rt, &triage()).unwrap().unwrap();
+            let later = Timestamp::now() + SignedDuration::from_secs(120);
+            rt.run_until_blocked_as_of(exec, later).await.unwrap();
+
+            let ended = state(&rt, &triage()).await;
+            assert_eq!(ended.last_answer.as_deref(), Some("done"));
+            let rev = counters(&ended);
+            assert_eq!(
+                rev["opaque_steps"],
+                json!(1),
+                "read_only = {read_only}: {rev}"
+            );
+            assert_eq!(
+                rev["pivot_asks"],
+                json!(1),
+                "read_only = {read_only}: {rev}"
+            );
+            assert_eq!(rev["units"], json!(2), "read_only = {read_only}: {rev}");
+            assert_eq!(rev["violations"], Value::Null, "{rev}");
+            replays(&mut rt, &triage(), setup).await;
+        }
+    }
+
+    /// A send that the receiver never gets lands nothing. So the email
+    /// after it is the first pivot of the unit, and asks nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_send_does_not_commit_its_unit() {
+        let (_dir, db) = super::fresh_db();
+        let recorder = Arc::new(Recorder::default());
+        let setup = Setup {
+            read_only: false,
+            sender: true,
+            receiver: false,
+        };
+        // The researcher has no run, so the send is refused.
+        let mut rt = runtime(&db, harness(model(), setup, &recorder));
+        sqlite::send(&mut rt, &triage(), &AgentOp::message("go"), None).unwrap();
+        sqlite::drive(&mut rt, &triage()).await.unwrap();
+
+        let ended = state(&rt, &triage()).await;
+        assert_eq!(ended.last_answer.as_deref(), Some("done"));
+        let rev = counters(&ended);
+        assert_eq!(rev["opaque_steps"], Value::Null, "{rev}");
+        assert_eq!(rev["pivot_asks"], Value::Null, "{rev}");
+        assert_eq!(rev["units"], json!(1), "{rev}");
+        replays(&mut rt, &triage(), setup).await;
+    }
+
+    /// A receiver with a read-only mandate under `Shadow` runs an app
+    /// `Internal` tool and counts one receiver refusal. A receiver with a
+    /// writable mandate counts none. A receiver with no opt-in records no
+    /// counters.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_read_only_receiver_counts_its_refusals_under_shadow() {
+        for (read_only, receiver, want) in [
+            (true, true, json!(1)),
+            (false, true, Value::Null),
+            (true, false, Value::Null),
+        ] {
+            let (_dir, db) = super::fresh_db();
+            let recorder = Arc::new(Recorder::default());
+            let setup = Setup {
+                read_only,
+                sender: false,
+                receiver,
+            };
+            let mut rt = runtime(&db, harness(model(), setup, &recorder));
+            start(&mut rt, &research()).await;
+            sqlite::send(&mut rt, &triage(), &AgentOp::message("go"), None).unwrap();
+            sqlite::drive(&mut rt, &triage()).await.unwrap();
+            sqlite::drive(&mut rt, &research()).await.unwrap();
+            sqlite::drive(&mut rt, &triage()).await.unwrap();
+
+            let label = format!("read_only = {read_only}, receiver = {receiver}");
+            assert_eq!(recorder.runs().len(), 1, "{label}: the tool runs");
+            let received = state(&rt, &research()).await;
+            let rev = counters(&received);
+            if receiver {
+                assert_eq!(rev["receiver_refusals"], want, "{label}: {rev}");
+                // The refusal is the strictest added term, so the table
+                // Ask of the same call counts only when it is not refused.
+                let asks = if read_only {
+                    Value::Null
+                } else {
+                    json!({"internal_irreversible": 1})
+                };
+                assert_eq!(rev["would_ask"], asks, "{label}: {rev}");
+            } else {
+                assert_eq!(rev, Value::Null, "{label}: no counters");
+            }
+            assert_eq!(
+                state(&rt, &triage()).await.last_answer.as_deref(),
+                Some("done")
+            );
+            replays(&mut rt, &research(), setup).await;
+        }
+    }
+}

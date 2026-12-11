@@ -106,6 +106,7 @@ fn agent_loop_history(filler: Filler) -> Vec<WorkflowEvent> {
             prefix: None,
             remember: false,
             draw: None,
+            rev: None,
         };
         let call = ToolCall {
             id: format!("call-{turn}"),
@@ -137,6 +138,8 @@ fn agent_loop_history(filler: Filler) -> Vec<WorkflowEvent> {
             releases: Vec::new(),
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         };
         events.push(WorkflowEvent::ActivityCompleted {
             activity_id: model_id,

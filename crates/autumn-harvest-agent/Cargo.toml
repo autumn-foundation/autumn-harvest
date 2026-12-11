@@ -371,6 +371,14 @@ test = true
 name = "agent_model_turn_profile"
 harness = false
 
+# Deterministic instruction-count harness for `ClaudeModel::chat` over one
+# tool loop with thinking blocks. Drive it under valgrind. See
+# `benches/anthropic_tool_loop_profile.rs`.
+[[bench]]
+name = "anthropic_tool_loop_profile"
+harness = false
+required-features = ["anthropic"]
+
 # Deterministic instruction-count harness for the replay of a recorded
 # `agent_loop` run, the workflow side of the loop (issue #1973). See
 # `benches/agent_loop_replay_profile.rs`.

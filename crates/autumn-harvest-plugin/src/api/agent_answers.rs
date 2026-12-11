@@ -39,7 +39,7 @@ use super::state::HarvestApiState;
 use super::workflow_bodies::SignalQuery;
 use autumn_harvest::audit::OP_WORKFLOW_AGENT_ANSWER;
 use autumn_harvest::types::ExecutionId;
-use autumn_harvest_agent::{AnswerKind, Approval, AuthorizationAnswer};
+use autumn_harvest_agent::{AnswerKind, Approval, AuthorizationAnswer, ClearTarget, DemotionClear};
 use autumn_web::error::AutumnError;
 use autumn_web::reexports::axum;
 use axum::extract::{Path, Query};
@@ -226,6 +226,55 @@ pub(super) async fn answer_authorization_by_id(
     answer_route_request(&api_state, request, &headers).await
 }
 
+/// `POST /workflows/{id}/agent-answers/demotion/{signal_name}`.
+///
+/// It delivers a [`DemotionClear`] under the `tool_demotion:clear` name.
+/// The route stamps its audit actor as `cleared_by`.
+pub(super) async fn answer_demotion(
+    Extension(api_state): Extension<HarvestApiState>,
+    Path((id, signal_name)): Path<(String, String)>,
+    Query(query): Query<SignalQuery>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let target = AnswerTarget::Execution(id);
+    let request = api_request(
+        AnswerKind::Demotion,
+        target,
+        signal_name,
+        query,
+        &headers,
+        payload,
+    );
+    answer_route_request(&api_state, request, &headers).await
+}
+
+/// `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}`.
+///
+/// The by-id form of [`answer_demotion`]. A durable agent keeps its
+/// demotions across continue-as-new, so this is the form an operator uses.
+pub(super) async fn answer_demotion_by_id(
+    Extension(api_state): Extension<HarvestApiState>,
+    Path((workflow_name, workflow_id, signal_name)): Path<(String, String, String)>,
+    Query(query): Query<SignalQuery>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    let target = AnswerTarget::BusinessId {
+        workflow_name,
+        workflow_id,
+    };
+    let request = api_request(
+        AnswerKind::Demotion,
+        target,
+        signal_name,
+        query,
+        &headers,
+        payload,
+    );
+    answer_route_request(&api_state, request, &headers).await
+}
+
 /// The route of an audit row: the template, with the decoded signal name.
 ///
 /// `NewAuditRecord` has no field for a signal name. So the name takes the
@@ -237,14 +286,30 @@ pub fn audited_route(template: &str, signal_name: &str) -> String {
 /// The payload of `kind`, decoded and encoded again.
 ///
 /// The route delivers the encoded form. So the agent reads exactly the
-/// value that the route checked.
-fn decode_answer(kind: AnswerKind, payload: Value) -> Result<Value, String> {
+/// value that the route checked. A demotion clear gets `actor` as its
+/// `cleared_by`, over any value that the client sent.
+fn decode_answer(kind: AnswerKind, payload: Value, actor: &str) -> Result<Value, String> {
     match kind {
         AnswerKind::Approval => canonical::<Approval>(payload, "Approval"),
         AnswerKind::Authorization => {
             canonical::<AuthorizationAnswer>(payload, "AuthorizationAnswer")
         }
+        AnswerKind::Demotion => decode_clear(payload, actor),
     }
+}
+
+/// A [`DemotionClear`] stamped with `actor`, encoded again.
+///
+/// A target kind that this binary does not know clears nothing in the
+/// workflow. The route refuses it, so the operator learns that at once.
+fn decode_clear(payload: Value, actor: &str) -> Result<Value, String> {
+    let clear: DemotionClear = serde_json::from_value(payload)
+        .map_err(|error| format!("the payload is not a DemotionClear: {error}"))?;
+    if clear.target == ClearTarget::Unknown {
+        return Err("the payload is not a DemotionClear: its target kind is unknown".to_owned());
+    }
+    serde_json::to_value(clear.cleared_by(actor))
+        .map_err(|error| format!("the payload is not a DemotionClear: {error}"))
 }
 
 fn canonical<T: DeserializeOwned + Serialize>(
@@ -304,8 +369,14 @@ pub fn refuse_answer_kind(kind: AnswerKind, signal_name: &str) -> Option<Respons
 
 /// The payload of `kind` in its decoded form, or the `400` of an
 /// undecodable payload. Both backends deliver the decoded form.
-pub fn decode_answer_payload(kind: AnswerKind, payload: Value) -> Result<Value, Box<Response>> {
-    decode_answer(kind, payload)
+///
+/// `actor` is the audit actor of the request. A demotion clear records it.
+pub fn decode_answer_payload(
+    kind: AnswerKind,
+    payload: Value,
+    actor: &str,
+) -> Result<Value, Box<Response>> {
+    decode_answer(kind, payload, actor)
         .map_err(|message| Box::new(bad_answer(kind, UNDECODABLE_ANSWER, &message)))
 }
 
@@ -462,7 +533,7 @@ async fn answer(
         return error.into_response();
     }
     let decoded = match payload {
-        Ok(payload) => decode_answer_payload(kind, payload),
+        Ok(payload) => decode_answer_payload(kind, payload, actor),
         Err(message) => Err(Box::new(bad_answer(kind, UNDECODABLE_ANSWER, &message))),
     };
     let payload = match decoded {
@@ -526,31 +597,54 @@ mod tests {
         let approve = json!({"verdict": "approve"});
         let connected = json!({"outcome": "connected"});
         assert_eq!(
-            decode_answer(AnswerKind::Approval, approve.clone()),
+            decode_answer(AnswerKind::Approval, approve.clone(), "ops"),
             Ok(approve.clone())
         );
         assert_eq!(
-            decode_answer(AnswerKind::Authorization, connected.clone()),
+            decode_answer(AnswerKind::Authorization, connected.clone(), "ops"),
             Ok(connected.clone())
         );
-        assert!(decode_answer(AnswerKind::Approval, connected).is_err());
-        assert!(decode_answer(AnswerKind::Authorization, approve).is_err());
-        assert!(decode_answer(AnswerKind::Approval, json!({})).is_err());
-        assert!(decode_answer(AnswerKind::Approval, json!("approve")).is_err());
+        assert!(decode_answer(AnswerKind::Approval, connected, "ops").is_err());
+        assert!(decode_answer(AnswerKind::Authorization, approve, "ops").is_err());
+        assert!(decode_answer(AnswerKind::Approval, json!({}), "ops").is_err());
+        assert!(decode_answer(AnswerKind::Approval, json!("approve"), "ops").is_err());
     }
 
     #[test]
     fn a_payload_is_delivered_in_its_decoded_form() {
         let sent = json!({"verdict": "reject", "reason": "no", "extra": 1});
         assert_eq!(
-            decode_answer(AnswerKind::Approval, sent),
+            decode_answer(AnswerKind::Approval, sent, "ops"),
             Ok(json!({"verdict": "reject", "reason": "no"}))
         );
         let sent = json!({"outcome": "declined"});
         assert_eq!(
-            decode_answer(AnswerKind::Authorization, sent),
+            decode_answer(AnswerKind::Authorization, sent, "ops"),
             Ok(json!({"outcome": "declined", "reason": ""}))
         );
+    }
+
+    #[test]
+    fn a_demotion_clear_records_the_audit_actor() {
+        let sent = json!({
+            "target": {"kind": "native", "tool": "send", "violations": 2},
+            "cleared_by": "forged",
+            "reason": "checked",
+        });
+        assert_eq!(
+            decode_answer(AnswerKind::Demotion, sent, "ops"),
+            Ok(json!({
+                "target": {"kind": "native", "tool": "send", "violations": 2},
+                "cleared_by": "ops",
+                "reason": "checked",
+            }))
+        );
+        let unknown = json!({"target": {"kind": "all"}});
+        assert!(decode_answer(AnswerKind::Demotion, unknown, "ops").is_err());
+        let wildcard = json!({"target": {"kind": "native", "tool": "send"}});
+        assert!(decode_answer(AnswerKind::Demotion, wildcard, "ops").is_err());
+        let approve = json!({"verdict": "approve"});
+        assert!(decode_answer(AnswerKind::Demotion, approve, "ops").is_err());
     }
 
     #[test]

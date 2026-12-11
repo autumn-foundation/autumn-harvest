@@ -43,10 +43,11 @@ New route families added in **0.5.0** (all in the contract; each has a CLI verb)
 - `GET /agents/{kind}/profile`, `.../versions`, `.../versions/{version}`, `.../diff` and `POST .../activate`, `.../rollback` — agent profile overlays (#2374).
 - `GET` and `PUT /agents/{kind}/profile/policy`, `POST .../policy/reset` and `GET .../policy/changes` — the refine policy of an agent kind (#2394).
 - `GET /dags/{dag_name}/runs/{run_exec_id}` — DAG run graph view (#690).
-- `POST /workflows/{id}/agent-answers/approval/{signal_name}` and
-  `.../authorization/{signal_name}`, plus their by-id forms — the answer of
-  an agent wait. They need the answer grant. See
-  [Agent answers](#agent-answers-issue-2972) (#2972).
+- `POST /workflows/{id}/agent-answers/approval/{signal_name}`,
+  `.../authorization/{signal_name}` and `.../demotion/{signal_name}`, plus
+  their by-id forms — the answer of an agent wait, and the clear of a tool
+  demotion. They need the answer grant. See
+  [Agent answers](#agent-answers-issue-2972) (#2972, #3005).
 
 ## Authorization: token scopes and the authorizer hook
 
@@ -57,7 +58,7 @@ for the full model.
 - **Token scopes** (issue #942, #1803). A `read` token gets `403` on every
   mutation. A `mutate` token gets `403` on `POST /admin/tokens` and
   `DELETE /admin/tokens/{id}`. Only an `admin` token mints or revokes tokens.
-  A `mutate` token also gets `403` on the four
+  A `mutate` token also gets `403` on the six
   [agent answer routes](#agent-answers-issue-2972) (issue #2972).
 - **Authorizer hook** (issue #1803). An embedder policy that sees the
   principal, route class, tenant key and shard of each request. It can only
@@ -357,6 +358,7 @@ All routes are prefixed `P = /workflows/by-id/{workflow_name}/{workflow_id}`:
 | `POST` | `P/signal/{signal_name}` | `POST /workflows/{id}/signal/{signal_name}` | audited |
 | `POST` | `P/agent-answers/approval/{signal_name}` | `POST /workflows/{id}/agent-answers/approval/{signal_name}` | **answer grant** |
 | `POST` | `P/agent-answers/authorization/{signal_name}` | `POST /workflows/{id}/agent-answers/authorization/{signal_name}` | **answer grant** |
+| `POST` | `P/agent-answers/demotion/{signal_name}` | `POST /workflows/{id}/agent-answers/demotion/{signal_name}` | **answer grant** |
 | `GET`  | `P/query/{query_name}` | `GET /workflows/{id}/query/{query_name}` | read-only |
 | `POST` | `P/query/{query_name}` | `POST /workflows/{id}/query/{query_name}` | read-only |
 | `POST` | `P/cancel` | `POST /workflows/{id}/cancel` | **admin** |
@@ -1101,6 +1103,7 @@ kind has two routes, and the kind is a literal path segment:
 |---|---|---|---|
 | `approval` | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}` | `tool_approval:` | `Approval`: `{"verdict":"approve"}`, `{"verdict":"edit","arguments":{..}}` or `{"verdict":"reject","reason":".."}` |
 | `authorization` | `POST /workflows/{id}/agent-answers/authorization/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}` | `tool_authorization:`, `undo_authorization:` | `AuthorizationAnswer`: `{"outcome":"connected"}` or `{"outcome":"declined","reason":".."}` |
+| `demotion` | `POST /workflows/{id}/agent-answers/demotion/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}` | `tool_demotion:` | `DemotionClear`: `{"target":{"kind":"native","tool":"send","violations":2},"reason":".."}` |
 
 **The grant.** Each route is `Mutating`, is in `audit::ADMIN_SCOPE_ROUTES`
 and takes `require_admin` as a route layer. The answer grant is the `admin`
@@ -1147,7 +1150,31 @@ harvest agents answer <exec-id> approval tool_approval:0:1:write_1 \
 ```
 
 `harvest workflow signal` with a reserved name prints the `403` and names
-this command. The SQLite API serves the same four routes.
+this command. The SQLite API serves the same six routes.
+
+**Demotion clears (issue #3005).** A tool whose live class is above its
+declared bound gets a demotion entry in the state of its durable agent. The
+gate then reads each call of the tool at the top cell, and a waiver of the
+tool matches nothing. The `demotion` kind clears one entry. The agent
+drains the one name `tool_demotion:clear` at the start of each work op. It
+applies a clear only in an op whose reversibility mode is not `off`.
+
+- The `target` names one exact entry: `native` with `tool`, or `mcp` with
+  `server`, `tool` and `entry_digest`. There is no wildcard.
+- The `violations` of the target must equal the count of the entry. So a
+  clear sent for an old demotion cannot erase a fresh violation.
+- The route sets `cleared_by` to the audit actor. It overwrites any value
+  that the client sent.
+- The route refuses an unknown target kind with `400`
+  `undecodable_answer`. The agent clears nothing for a missing entry or a
+  stale count. It sets `last_error`, so `harvest agents describe` shows it.
+
+```bash
+harvest agents demotion clear support/ada --tool send --reason "fixed in 1.4"
+```
+
+The command reads the state, then sends one checked clear with the count
+that it read. `--all` sends one checked clear for each entry.
 
 ## Schedule herd forecast
 

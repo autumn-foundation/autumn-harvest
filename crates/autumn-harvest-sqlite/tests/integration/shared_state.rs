@@ -118,3 +118,39 @@ async fn the_default_state_is_empty() {
         json!({ "workflow": "none", "remote": "none", "local": "none" })
     );
 }
+
+#[derive(Debug)]
+struct Other(u32);
+
+/// An insert adds one value and keeps every other value (issue #2997).
+#[tokio::test]
+async fn an_insert_keeps_the_other_values() {
+    let mut rt = runtime(Some("hive"));
+    rt.insert_shared_state(Other(7)).unwrap();
+    rt.insert_shared_state(Tag("comb")).unwrap();
+    let exec = rt.start_workflow("tagged", json!(1)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    rt.send_signal(exec, "go", json!(null)).unwrap();
+    let RunState::Completed(output) = rt.run_until_blocked(exec).await.unwrap() else {
+        panic!("the run completes after the signal");
+    };
+    assert_eq!(
+        output,
+        json!({ "workflow": "comb", "remote": "comb", "local": "comb" })
+    );
+}
+
+/// A map that the app still holds cannot change, so the insert gives the
+/// value back.
+#[test]
+fn an_insert_into_a_held_map_gives_the_value_back() {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    let held: autumn_harvest::context::SharedState = Arc::new(HashMap::new());
+    rt.set_shared_state(Arc::clone(&held));
+    let Err(Other(n)) = rt.insert_shared_state(Other(7)) else {
+        panic!("a held map refuses the insert");
+    };
+    assert_eq!(n, 7);
+    drop(held);
+    assert!(rt.insert_shared_state(Other(8)).is_ok());
+}

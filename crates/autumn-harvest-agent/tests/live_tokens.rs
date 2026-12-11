@@ -243,6 +243,7 @@ fn request(stream: bool) -> ModelTurnRequest {
         remember: false,
         model: None,
         draw: None,
+        rev: None,
     }
 }
 
@@ -390,6 +391,8 @@ fn turn(text: &str, call: bool) -> ModelTurn {
         releases: Vec::new(),
         oversized: false,
         interruptible: Vec::new(),
+        classes: Vec::new(),
+        waived: Vec::new(),
     }
 }
 

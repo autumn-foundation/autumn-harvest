@@ -310,6 +310,7 @@ impl Conversation {
             remember: shape != Shape::Full,
             model: None,
             draw: None,
+            rev: None,
         }
     }
 

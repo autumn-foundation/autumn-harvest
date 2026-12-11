@@ -218,6 +218,11 @@ pub enum CliError {
     #[error("`agents erase` has no single API request")]
     AgentEraseIsMultiStep,
 
+    /// `agents demotion clear` reads the state first, so it has no single
+    /// request (issue #3005).
+    #[error("`agents demotion clear` has no single API request")]
+    AgentDemotionClearIsMultiStep,
+
     /// `agents profile activate` with no `--expected` reads the active
     /// version first, so it has no single request (issue #2374).
     #[error("`agents profile activate` with no --expected has no single API request")]

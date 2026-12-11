@@ -112,8 +112,8 @@ These hub rows bind this phase:
   `start_to_close` timeout fails the run, so the in-activity budget fires
   first.
 - [K3](DESIGN-2972.md#03-corrections-to-the-report): an
-  outcome with no kind gets a derived kind only under a recorded `Enforce`
-  mode.
+  outcome with no kind gets a derived landing only under a recorded mode
+  other than `Off`. Under `Shadow` it moves counters only (#2995).
 - [K4](DESIGN-2972.md#03-corrections-to-the-report): the
   activity decides the save-side re-run, and `call_tool` does not change.
 - [K11](DESIGN-2972.md#03-corrections-to-the-report): one
@@ -418,13 +418,16 @@ first exist here. Phase 1 refuses an `Enforce` ceiling. The
 that read the mode, and the behaviour of each mode.
 
 The `agent_reversibility_unknown` patch gates the reconcile activity, the
-pending gate and the outcome mapping. The
+pending gate and the outcome mapping. An outcome with no kind keeps the
+rule of the
+[phase 1 record](DESIGN-2972-1-shadow.md#53-unit-state-the-fan-out-bound-and-the-follow-up-seed).
+An `Effect` with no class is `Unknown`. The
 [hub patch ids](DESIGN-2972.md#22-patch-ids) list every
 patch and its phase.
 
 The [hub drain precondition](DESIGN-2972.md#23-drain-precondition-and-old-workers)
 lists what each old worker drops. It also maps an outcome with no kind under
-`Enforce`. A rollback below phase 2 drops `AgentState.unresolved`.
+`Shadow` and `Enforce`. A rollback below phase 2 drops `AgentState.unresolved`.
 [Section 5.5](#55-unknown-outcome-and-reconcile) says why that rollback is
 unsupported while any run has `agent_unknown_outcome` set.
 
@@ -565,6 +568,9 @@ unknown state for the peer's effects.
 
 **6.** No notice goes out when the workflow makes an entry. Shadow data
 decides whether the design needs a `ReconcileNotice` through `Delivery`.
+Phase 0 ships `RevCounters.pending_gates` and `unknown`. #3028 fills them
+under `Shadow` and emits `harvest.agent.reversibility.unknown_outcomes`
+(#2982).
 
 **7.** The value of `SAVE_RESERVE`. The plan proposes 60 s and checks it
 against the save latency of the workspace store test.

@@ -418,6 +418,8 @@ fn turn(text: &str) -> Value {
         oversized: false,
         interruptible: Vec::new(),
         cost_usd_micros: None,
+        classes: Vec::new(),
+        waived: Vec::new(),
     })
     .unwrap()
 }

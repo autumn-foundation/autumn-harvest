@@ -76,9 +76,20 @@ use crate::message::{
     ChatMessage, ChatRole, ContentPart, RunId, StopReason, TokenUsage, ToolCall, ToolDefinition,
 };
 use crate::policy::ToolDecision;
-use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepReport};
+use crate::reversibility::kernel::{self, Gate};
+use crate::reversibility::landing::{Reached, fold_v1};
+use crate::reversibility::metrics;
+use crate::reversibility::pivot::{UnitState, pivot_load};
+use crate::reversibility::{
+    Bound, CallClass, Case, Demotion, Modifiers, NO_DECISION, Own, RevCounters, RevMode, RevRun,
+    RevTurn, Role, RunRules, SPECULATIVE, Waiver, WaiverSource, bounds, demote, is_demoted,
+    mandate_waivers, native_key, read_mode, read_turn, rev_call, run_rule, segment_waivers,
+    table_term, workflow_run,
+};
+use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
 use crate::sweep_tool::{self, SWEEP_TOOL, SweepTool};
+use crate::tool::ToolEffect;
 use crate::transcript::{PREFIX_MISSING, PrefixRef, Sent, TRANSCRIPT_DELTA_PATCH};
 use crate::types::{
     AgentReport, AgentStop, AgentTask, MAX_PARALLEL_CHILDREN, ModelTurn, ModelTurnRequest,
@@ -202,6 +213,10 @@ pub(crate) struct Progress {
     pub(crate) delegated_steps: u32,
     /// Tool calls of every agent under this one.
     pub(crate) delegated_tool_calls: u32,
+    /// The reversibility counters of the fan-out children under this run,
+    /// from their reports (issue #2998). An inline child counts in the
+    /// shared tree, so only its own fan-out children count here.
+    pub(crate) delegated_rev: RevCounters,
     pub(crate) last_text: String,
     /// The text of the turn that ended the segment with no tool calls. It is
     /// `None` when the segment ended any other way.
@@ -317,6 +332,7 @@ impl Progress {
             tool_calls: 0,
             delegated_steps: 0,
             delegated_tool_calls: 0,
+            delegated_rev: RevCounters::default(),
             last_text: String::new(),
             answer: None,
             tracker: LoopTracker::default(),
@@ -382,6 +398,26 @@ impl Progress {
             resets: self.reset.count,
             answer_rejections: self.rejections.clone(),
             parked_until_ms: self.parked_until,
+            reversibility: self.rev_total(tree).map(Box::new),
+        }
+    }
+
+    /// The reversibility counters of the run tree: the tree and the
+    /// fan-out children under this run (issue #2998). `None` when the
+    /// effective mode is `Off`.
+    pub(crate) fn rev_total(&self, tree: &Tree) -> Option<RevCounters> {
+        tree.mode.is_on().then(|| {
+            let mut total = tree.rev;
+            total.merge(&self.delegated_rev);
+            total
+        })
+    }
+
+    /// Add the reversibility counters of a child under this run. A child
+    /// with no counters ran with the mode `Off`.
+    pub(crate) const fn merge_rev(&mut self, child: Option<&RevCounters>) {
+        if let Some(child) = child {
+            self.delegated_rev.merge(child);
         }
     }
 
@@ -425,6 +461,26 @@ pub(crate) struct Tree {
     pub(crate) records: Vec<DelegationRecord>,
     /// The sender side of durable peer messages (issue #2269).
     pub(crate) outbox: Outbox,
+    /// The reversibility mode and vocab that the run, or the op, read at
+    /// its start (issue #2997). Inline children share it. Each segment task
+    /// carries the mode when it is not `Off`, so a child task takes it.
+    pub(crate) mode: RevRun,
+    /// The reversibility counters of this tree (issue #2998). Each run and
+    /// each durable op starts them empty. Inline children count here. Each
+    /// count is rebuilt from history on replay, and none is recorded.
+    pub(crate) rev: RevCounters,
+    /// The current unit of the tree under the pivot rule (issue #3002).
+    /// Inline children share it, so each child call is a step of the parent
+    /// unit. A run with the mode `Off` never reads it.
+    pub(crate) unit: UnitState,
+    /// The demotion of each tool that broke its bound, by the tool key of a
+    /// waiver (issue #3005). The gate reads a demoted tool at the top cell.
+    /// An `agent_loop` run starts it empty. A durable op starts it from the
+    /// state, so it crosses units, ops and continue-as-new.
+    pub(crate) demoted: BTreeMap<String, Demotion>,
+    /// The cumulative violation count (issue #3005). A unit boundary keeps
+    /// it. A durable op starts it from the state. It saturates.
+    pub(crate) violations: u32,
 }
 
 /// The sender side of durable peer messages (issue #2269).
@@ -593,7 +649,67 @@ fn next_request(
         skills: !task.skills.is_empty(),
         allowed_effects: task.allowed_effects.clone(),
         draw: task.draw.as_ref().map(|draw| draw.id),
+        rev: rev_turn(run, tree.mode),
     }
+}
+
+/// The reversibility input of a model turn: `None` when the mode is `Off`,
+/// so a run with no opt-in keeps its request bytes (issue #2999).
+///
+/// The task holds the waivers of its segment source. The turn sends those
+/// that name a tool of the mandate of the run (issue #3001). A draw or a
+/// probe is speculative. Under `Enforce` the activity then refuses each
+/// call that the harness does not discard (V10, issue #3008).
+fn rev_turn(run: Run<'_>, mode: RevRun) -> Option<RevTurn> {
+    let task = run.task;
+    mode.is_on().then(|| RevTurn {
+        mode: mode.mode,
+        vocab: mode.vocab,
+        attended: task.attended,
+        waivers: mandate_waivers(
+            task.waivers.as_ref(),
+            run.agent.and_then(|agent| agent.mandate.tools.as_ref()),
+        ),
+        speculative: speculative(task),
+    })
+}
+
+/// The source of a segment: a [`ReportSource::Followup`] when a follow-up
+/// woke it, else the source of the run.
+const fn segment_source(woken: bool, source: ReportSource) -> ReportSource {
+    if woken {
+        ReportSource::Followup
+    } else {
+        source
+    }
+}
+
+/// The gate fields of one segment of `task`: `attended` and the waivers
+/// (issue #3001).
+///
+/// An `Off` run keeps the defaults, so its task bytes do not change. A
+/// follow-up segment is not attended, because no person is present when it
+/// wakes. The waivers are those whose sources hold `source`. The workflow
+/// reads no clock here. The activity decides expiry.
+fn segment_gate(
+    task: &AgentTask,
+    mode: RevRun,
+    woken: bool,
+    source: ReportSource,
+) -> (bool, Box<[Waiver]>) {
+    if mode.is_on() {
+        let waivers = segment_waivers(task.waivers.as_ref(), WaiverSource::from(source));
+        (task.attended && !woken, waivers)
+    } else {
+        (false, Box::default())
+    }
+}
+
+/// Whether the run of `task` is speculative: a draw or a probe. The
+/// speculative rule then limits it to calls that it can discard (V10,
+/// issue #3008).
+const fn speculative(task: &AgentTask) -> bool {
+    task.draw.is_some() || task.probe.is_some()
 }
 
 /// The agent loop.
@@ -637,11 +753,8 @@ pub(crate) async fn drive(
     source: ReportSource,
 ) -> Result<(AgentReport, u32), String> {
     // A draw with a root has the run id `{root}:s{n}` (issue #2440).
-    let draw_run_id = match &task.draw {
-        Some(draw) => draw.run_id()?,
-        None => None,
-    };
-    let run_id = match (draw_run_id, task.run_id_source) {
+    let draw_run_id = task.draw.as_ref().map(Draw::run_id).transpose()?;
+    let run_id = match (draw_run_id.flatten(), task.run_id_source) {
         (Some(draw), _) => draw,
         (None, RunIdSource::ExecutionId) => ctx.execution_id().to_string(),
         // A run recorded before the change keeps its recorded run id.
@@ -663,9 +776,24 @@ pub(crate) async fn drive(
     {
         tracing::warn!(error = %err, "the mesh search attribute was not set");
     }
-    let mut tree = root_tree(ctx, task, &progress.run_id);
+    let mut tree = root_tree(ctx, task, &progress.run_id, root_mode(ctx, task)?);
+    let result = Box::pin(drive_tree(ctx, task, source, &mut progress, &mut tree)).await;
+    // The tree ends at each exit, an error included (issue #3009). Each
+    // fan-out child emits its own tree.
+    metrics::emit(ctx, tree.mode.mode, &tree.rev);
+    result
+}
+
+/// Run every segment of `task` in `tree`, as [`drive`] describes.
+async fn drive_tree(
+    ctx: &WorkflowContext,
+    task: &AgentTask,
+    source: ReportSource,
+    progress: &mut Progress,
+    tree: &mut Tree,
+) -> Result<(AgentReport, u32), String> {
     let agent = root_member(ctx, task).await?;
-    if let Some(failed) = Box::pin(admit_check(ctx, task, &mut progress, &tree)).await? {
+    if let Some(failed) = Box::pin(admit_check(ctx, task, progress, tree)).await? {
         return Ok((failed, 0));
     }
     let mut input = task.input.as_str();
@@ -683,10 +811,15 @@ pub(crate) async fn drive(
                 && !task
                     .followups
                     .is_some_and(|settings| settings.allow_actions));
+        let segment_source = segment_source(woken, source);
+        let (attended, waivers) = segment_gate(task, tree.mode, woken, segment_source);
         let segment = AgentTask {
             read_only,
             unattended: task.unattended || woken,
             history: Vec::new(),
+            reversibility: tree.mode.task_value(),
+            attended,
+            waivers,
             ..task.clone()
         };
         let run = Run {
@@ -694,22 +827,18 @@ pub(crate) async fn drive(
             agent: agent.as_ref(),
             live: false,
         };
-        let stop = match boxed_run_segment(ctx, run, &mut progress, &mut tree, input).await {
+        let stop = match boxed_run_segment(ctx, run, progress, tree, input).await {
             Ok(stop) => stop,
             Err(error) if task.report_failure => {
-                return Ok((progress.failure(error, &tree), delivered));
+                return Ok((progress.failure(error, tree), delivered));
             }
             Err(error) => return Err(error),
         };
-        let mut report = progress.report(stop, &tree);
+        let mut report = progress.report(stop, tree);
         // A probe sends no report (issue #2378). Its answer is for the
         // operator, not for a person.
         if task.deliver && task.probe.is_none() {
-            let source = if woken {
-                ReportSource::Followup
-            } else {
-                source
-            };
+            let source = segment_source;
             let answer = progress.delivered_text(&report.text);
             if let Some(text) = report_text(source, stop, answer) {
                 let sent = Report {
@@ -749,8 +878,32 @@ pub(crate) async fn drive(
     }
 }
 
-/// The tree of an `agent_loop` run: its root and the labels of the task.
-fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str) -> Tree {
+/// The reversibility ceiling of the harness of this worker, or `Off`
+/// without a harness. Only the mode side effect calls it, so replay never
+/// reads it.
+pub(crate) fn rev_ceiling(ctx: &WorkflowContext) -> RevMode {
+    ctx.state::<AgentHarness>()
+        .map_or(RevMode::Off, AgentHarness::rev_ceiling)
+}
+
+/// Read the reversibility mode at the start of an `agent_loop` run (issue
+/// #2997).
+///
+/// A fan-out child and a draw take the mode of their parent as the opt-in.
+/// They ask no value patch, so they use vocab 1. A root asks the value
+/// patches after the mode.
+fn root_mode(ctx: &WorkflowContext, task: &AgentTask) -> Result<RevRun, String> {
+    let child = task.draw.is_some() || task.mandate.as_ref().is_some_and(|m| m.depth() > 0);
+    read_mode(ctx, task.reversibility, || rev_ceiling(ctx), child)
+}
+
+/// The tree of an `agent_loop` run: its root, the labels of the task and
+/// the mode that the run read. It opens the first unit of the run.
+fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun) -> Tree {
+    // The run opens one unit at its start (hub section 1.5).
+    let mut rev = RevCounters::default();
+    rev.add_start(mode.mode);
+    let unit = UnitState::first(mode, &mut rev);
     Tree {
         root: run_id.to_owned(),
         rounds: 0,
@@ -770,6 +923,11 @@ fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str) -> Tree {
             sent: BTreeMap::new(),
             mesh: None,
         },
+        mode,
+        rev,
+        unit,
+        demoted: BTreeMap::new(),
+        violations: 0,
     }
 }
 
@@ -1007,14 +1165,7 @@ pub(crate) async fn run_segment(
             return Ok(AgentStop::StepsExhausted);
         }
 
-        let slot = Slot {
-            step: progress.steps,
-            round: tree.rounds,
-            position: 0,
-            labels: None,
-            releases: None,
-            interruptible: false,
-        };
+        let slot = Slot::round(progress.steps, tree.rounds);
         progress.steps = progress.steps.saturating_add(1);
         tree.rounds = tree.rounds.saturating_add(1);
         let narration = progress.last_text.clone();
@@ -1697,9 +1848,31 @@ struct Slot<'a> {
     releases: Option<&'a Released>,
     /// An interrupt may cancel the call once it started (issue #2265).
     interruptible: bool,
+    /// The class that the turn recorded for the call. `None` when the turn
+    /// recorded no classes. The tool-call request carries it as the bound
+    /// (issue #3000).
+    class: Option<&'a CallClass>,
+    /// The bound that the pivot rule reads (issue #3002). `None` when the
+    /// mode is `Off`.
+    bound: Option<&'a Bound>,
 }
 
 impl Slot<'_> {
+    /// The slot of a round at `step` of the segment and `round` of the
+    /// tree. `act` fills the facts of each call.
+    const fn round(step: u32, round: u32) -> Self {
+        Self {
+            step,
+            round,
+            position: 0,
+            labels: None,
+            releases: None,
+            interruptible: false,
+            class: None,
+            bound: None,
+        }
+    }
+
     /// Add the recorded labels of the call to the tree. The decision lets
     /// the call run, so its labels count.
     fn exercise(self, tree: &mut Tree) {
@@ -1798,8 +1971,19 @@ async fn run_round(
     calls: Vec<ToolCall>,
 ) -> Result<RoundEnd, String> {
     let task = run.task;
+    let (gated, bounds) = gate_turn(run, tree, turn, &calls);
+    let decisions = gated.as_deref().unwrap_or(&turn.decisions);
+    let round = Round {
+        turn,
+        decisions,
+        calls: &calls,
+        bounds: &bounds,
+    };
     let mut budget = round_budget(run, progress, tree, turn, &calls);
-    let plan = round_plan(&calls, &turn.decisions, run.agent, task.parallel_children);
+    // Under `Enforce` each delegation runs inline, so the pivot rule sees
+    // each child call (issue #3006). The recorded mode gates it.
+    let parallel = kernel::fan_out_bound(tree.mode.mode, task.parallel_children);
+    let plan = round_plan(&calls, decisions, run.agent, parallel);
     let mut results = Vec::with_capacity(calls.len());
     let mut full = false;
     let mut looped = false;
@@ -1861,10 +2045,8 @@ async fn run_round(
                     .collect::<BTreeSet<_>>()
             });
             let before = tree.records.len();
-            let (outcome, rest) = act(
-                ctx, run, progress, tree, slot, turn, &calls, position, batch,
-            )
-            .await?;
+            let (outcome, rest) =
+                act(ctx, run, progress, tree, slot, round, position, batch).await?;
             if let Some(&Step::Alone(reason)) = plan.get(position) {
                 note_serial(ctx, tree, before, call, reason);
             }
@@ -1900,6 +2082,113 @@ async fn run_round(
     })
 }
 
+/// Read the reversibility record of `turn` before its round (issues #2998
+/// and #2999).
+///
+/// Each call counts at decision time, whether it runs or not, as a
+/// would-be gate counts. A call counts in `calls`, and in `would_ask` or
+/// `would_deny` when the table is stricter than the app layers. A turn
+/// with no classes counts as unclassified. An `Off` run counts nothing.
+///
+/// Returns the decisions under `Enforce`. They add the table term of each
+/// call that the workflow runs itself. They deny each call of a turn with
+/// no classes. Under `Shadow` it returns `None`, so the recorded decisions
+/// stand.
+///
+/// Also returns the bound of each call, which the pivot rule reads (issue
+/// #3002). An `Off` run gets no bound.
+///
+/// A call of a demoted tool reads at [`demoted_class`], as a call that the
+/// workflow gates itself (issue #3005). The activity did not know the
+/// demotion, so under `Enforce` the workflow adds its table term. Its
+/// recorded waiver index lowers nothing. The run rules still read the class
+/// before the demotion, so a demotion lowers no refusal.
+///
+/// [`demoted_class`]: crate::reversibility::demoted_class
+fn gate_turn(
+    run: Run<'_>,
+    tree: &mut Tree,
+    turn: &ModelTurn,
+    calls: &[ToolCall],
+) -> (Option<Vec<ToolDecision>>, Vec<Bound>) {
+    if !tree.mode.is_on() {
+        return (None, Vec::new());
+    }
+    let own: Vec<Own> = calls
+        .iter()
+        .map(|call| Own {
+            class: workflow_class(run, tree.mode.mode, call),
+            demoted: is_demoted(&tree.demoted, &native_key(&call.name)),
+        })
+        .collect();
+    let attended = run.task.attended;
+    let rules = RunRules {
+        read_only_mandate: read_only_mandate(run.task),
+        speculative: speculative(run.task),
+    };
+    let decisions = read_turn(tree.mode, turn, &own, attended, rules, &mut tree.rev);
+    (decisions, bounds(tree.mode, turn, &own, attended, rules))
+}
+
+/// The signal of the receiver rule: the `read_only` flag of the task
+/// mandate (issue #3007).
+///
+/// A peer segment takes the inbound mandate, and child tasks carry it. The
+/// flag `task.read_only` is not the signal, because a heartbeat and a
+/// follow-up set it too. They still run the memory tool.
+fn read_only_mandate(task: &AgentTask) -> bool {
+    task.mandate
+        .as_ref()
+        .is_some_and(|mandate| mandate.read_only)
+}
+
+/// The class of a call that the workflow runs itself, or `None` for any
+/// other call (issue #2991).
+///
+/// The activity sees such a tool only through a generic stand-in, so the
+/// workflow reads its class from [`WorkflowRun::class`]. A `delegate` call
+/// is durable when its peer names a durable agent.
+///
+/// - No class row reads the read-only flag of the outbound mandate after
+///   issue #2994, so the case passes `false`. A durable `delegate` is P in
+///   every case (issue #3007). [`decide`] reads the class of each call
+///   again after an `Edit`.
+/// - The draw effects of a `sweep` come from the policy that the child
+///   reads, met with the effects of the task. So the effects of the task
+///   bound them. A task with no effect set reads as effects wider than
+///   `ReadOnly`, which fails closed (issue #3008).
+///
+/// [`WorkflowRun::class`]: crate::reversibility::WorkflowRun::class
+fn workflow_class(run: Run<'_>, mode: RevMode, call: &ToolCall) -> Option<CallClass> {
+    let durable = call.name == DELEGATE_TOOL
+        && run.agent.is_some_and(|agent| {
+            delegate_args(&call.arguments)
+                .and_then(|args| agent.peers.iter().find(|peer| peer.name == args.agent))
+                .is_some_and(|peer| peer.agent.is_some())
+        });
+    let tool = workflow_run(run.task, &call.name, durable)?;
+    Some(tool.class(Case {
+        mode,
+        read_only_mandate: false,
+        draw_effects: run.task.allowed_effects.as_ref(),
+    }))
+}
+
+/// The recorded turn of a round, with the decisions that the round acts
+/// on.
+#[derive(Clone, Copy)]
+struct Round<'a> {
+    /// The recorded turn.
+    turn: &'a ModelTurn,
+    /// The decision of each call. It is the recorded list, unless
+    /// [`gate_turn`] changed it under `Enforce`.
+    decisions: &'a [ToolDecision],
+    /// The calls of the turn.
+    calls: &'a [ToolCall],
+    /// The bound of each call. It is empty when the mode is `Off`.
+    bounds: &'a [Bound],
+}
+
 /// Run the call at `position`, or the fan-out `batch` that starts there.
 ///
 /// Returns the outcome of the call, and the outcomes of the rest of the
@@ -1911,11 +2200,16 @@ async fn act(
     progress: &mut Progress,
     tree: &mut Tree,
     slot: Slot<'_>,
-    turn: &ModelTurn,
-    calls: &[ToolCall],
+    round: Round<'_>,
     position: usize,
     batch: Option<std::ops::Range<usize>>,
 ) -> Result<(ToolOutcome, VecDeque<ToolOutcome>), String> {
+    let Round {
+        turn,
+        decisions,
+        calls,
+        bounds,
+    } = round;
     if let (Some(span), Some(agent)) = (batch, run.agent) {
         for at in span.clone() {
             Slot {
@@ -1925,8 +2219,11 @@ async fn act(
             }
             .exercise(tree);
         }
+        // Each sibling is an opaque step of the parent unit (issue #3006).
+        // With the mode `Off` no call has a bound, so none counts.
+        let opaque = bounds.get(span.clone()).unwrap_or_default();
         let mut outcomes: VecDeque<ToolOutcome> =
-            fan_out(ctx, run, agent, progress, tree, &calls[span])
+            fan_out(ctx, run, agent, progress, tree, &calls[span], opaque)
                 .await?
                 .into();
         let first = outcomes
@@ -1936,23 +2233,37 @@ async fn act(
     }
     // A recorded turn always holds one decision per call. A missing one
     // denies the call rather than guess.
-    let decision = turn
-        .decisions
+    let decision = decisions
         .get(position)
         .cloned()
         .unwrap_or_else(|| ToolDecision::Deny {
-            reason: "no recorded decision".to_owned(),
+            reason: NO_DECISION.to_owned(),
         });
     let at = Slot {
         position,
         labels: turn.labels.get(position),
         releases: turn.releases.get(position),
         interruptible: turn.interruptible.get(position).copied().unwrap_or(false),
+        class: recorded_class_at(turn, calls.len(), position),
+        bound: bounds.get(position),
         ..slot
     };
     let call = calls[position].clone();
     let outcome = decide(ctx, run, progress, tree, at, call, decision).await?;
     Ok((outcome, VecDeque::new()))
+}
+
+/// The class that `turn` recorded for the call at `position`.
+///
+/// A turn records one class for each call, or none. A list of another
+/// length is unclassified, as [`gate_turn`] reads it, so no call takes a
+/// bound from it.
+fn recorded_class_at(turn: &ModelTurn, calls: usize, position: usize) -> Option<&CallClass> {
+    if turn.classes.len() == calls {
+        turn.classes.get(position)
+    } else {
+        None
+    }
 }
 
 /// The union of the recorded labels of the calls in `span`, or `None` when
@@ -2141,7 +2452,8 @@ const NOT_RUN_STALE: &str = "the call did not run: a delegation earlier in this 
 /// Act on one recorded policy decision.
 ///
 /// The recorded flow labels of the call join the tree labels when the
-/// decision lets the call run.
+/// decision lets the call run. Under `Enforce` the pivot rule can park
+/// the call first (issue #3003).
 async fn decide(
     ctx: &WorkflowContext,
     run: Run<'_>,
@@ -2151,10 +2463,13 @@ async fn decide(
     call: ToolCall,
     decision: ToolDecision,
 ) -> Result<ToolOutcome, String> {
-    match decision {
+    match park(tree, slot, decision) {
         ToolDecision::Allow => {
             slot.exercise(tree);
-            run_tool(ctx, run, progress, tree, slot, call).await
+            let step = UnitStep::start(tree, slot, &call.name, false);
+            let (outcome, path) = run_tool(ctx, run, progress, tree, slot, call).await?;
+            UnitStep::finish(step, tree, path.reached(&outcome));
+            Ok(outcome)
         }
         ToolDecision::Deny { reason } => {
             Ok(ToolOutcome::error(&format!("denied by policy: {reason}")))
@@ -2163,6 +2478,31 @@ async fn decide(
             gated_call(ctx, run, progress, tree, slot, call, reason).await
         }
     }
+}
+
+/// The decision of a call after the pivot rule (issue #3003).
+///
+/// Under `Enforce` a pivot-rule Ask parks the call with the boundary text
+/// of hub section 1.5. The Ask counts in `pivot_asks` here, when it is
+/// the only term that asks. The approval then adds no second count. A
+/// tree under `Shadow`, or with the mode `Off`, keeps the decision.
+fn park(tree: &mut Tree, slot: Slot<'_>, decision: ToolDecision) -> ToolDecision {
+    let Some(bound) = slot.bound else {
+        return decision;
+    };
+    if tree.unit.shadow {
+        return decision;
+    }
+    let gate = tree.unit.gate(bound.class.as_ref());
+    let recorded = match decision {
+        ToolDecision::Allow => Gate::Allow,
+        ToolDecision::RequireApproval { .. } => Gate::Ask,
+        ToolDecision::Deny { .. } => Gate::Deny,
+    };
+    if !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
+        tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
+    }
+    tree.unit.park(gate, decision)
 }
 
 /// Wait for a decision on one gated call, then run it or refuse it.
@@ -2202,15 +2542,11 @@ async fn gated_call(
     };
     match decision {
         Decision::Decided(Approval::Approve) => {
-            slot.exercise(tree);
-            slot.release(tree);
-            run_tool(ctx, run, progress, tree, slot, call).await
+            approved_call(ctx, run, progress, tree, slot, call).await
         }
         Decision::Decided(Approval::Edit { arguments }) => {
             call.arguments = arguments;
-            slot.exercise(tree);
-            slot.release(tree);
-            run_tool(ctx, run, progress, tree, slot, call).await
+            approved_call(ctx, run, progress, tree, slot, call).await
         }
         Decision::Decided(Approval::Reject { reason }) => Ok(ToolOutcome::error(&format!(
             "a reviewer rejected this call: {reason}"
@@ -2222,6 +2558,203 @@ async fn gated_call(
             "denied: no approval arrived within {}s",
             task.approval_timeout_secs
         ))),
+    }
+}
+
+/// Run a call that a person approved. The approval releases the flow
+/// rules that the call tripped. An approval of a pivot-rule Ask opens the
+/// next unit (issue #3002). An `Edit` is such an approval too (issue
+/// #3003).
+///
+/// An `Edit` can change the peer of a `delegate`, so the workflow reads the
+/// bound of the edited call again (issue #3007). The receiver rule then
+/// reads the new bound too. A harness tool keeps its bound, because its
+/// class follows the tool name, and an `Edit` cannot change the name.
+async fn approved_call(
+    ctx: &WorkflowContext,
+    run: Run<'_>,
+    progress: &mut Progress,
+    tree: &mut Tree,
+    slot: Slot<'_>,
+    call: ToolCall,
+) -> Result<ToolOutcome, String> {
+    let edited = slot
+        .bound
+        .and_then(|bound| edited_bound(run, tree, bound, &call));
+    let slot = edited.as_ref().map_or(slot, |(bound, _)| Slot {
+        bound: Some(bound),
+        ..slot
+    });
+    // An edited bound is refused only when the decision before the `Edit`
+    // was not, so the call counts one refusal at most.
+    if let Some(reason) = edited.as_ref().and_then(|(_, refusal)| *refusal) {
+        if !tree.unit.shadow {
+            return Ok(ToolOutcome::error(&format!("denied by policy: {reason}")));
+        }
+        let count = if reason == SPECULATIVE {
+            &mut tree.rev.speculative_refusals
+        } else {
+            &mut tree.rev.receiver_refusals
+        };
+        *count = count.saturating_add(1);
+    }
+    slot.exercise(tree);
+    slot.release(tree);
+    let step = UnitStep::start(tree, slot, &call.name, true);
+    let (outcome, path) = run_tool(ctx, run, progress, tree, slot, call).await?;
+    UnitStep::finish(step, tree, path.reached(&outcome));
+    Ok(outcome)
+}
+
+/// The bound of a workflow-run call that a person edited, or `None` when
+/// the bound stays (issue #3007). The bound comes with the reason of a new
+/// refusal of a run rule.
+///
+/// - Only a workflow-run tool can change its class with its arguments.
+/// - An edited bound takes no waiver, because the turn matched none for a
+///   tool that the workflow runs.
+/// - A demoted tool keeps its demoted bound and table term. The run rules
+///   still read its edited class, so an `Edit` cannot escape the receiver
+///   rule (issue #3005).
+/// - A new refusal is set only when the old bound had none, so a call
+///   counts one refusal at most. A draw or a probe reads the speculative
+///   rule before the receiver rule (issue #3008).
+fn edited_bound(
+    run: Run<'_>,
+    tree: &Tree,
+    bound: &Bound,
+    call: &ToolCall,
+) -> Option<(Bound, Option<&'static str>)> {
+    let demoted = is_demoted(&tree.demoted, &native_key(&call.name));
+    let class = workflow_class(run, tree.mode.mode, call)?;
+    if !demoted && bound.class.as_ref() == Some(&class) {
+        return None;
+    }
+    let rules = RunRules {
+        read_only_mandate: read_only_mandate(run.task),
+        speculative: speculative(run.task),
+    };
+    let refusal = run_rule(rules, &class, demoted).filter(|_| !bound.refused);
+    if demoted {
+        let refused = Bound {
+            refused: true,
+            ..bound.clone()
+        };
+        return refusal.map(|reason| (refused, Some(reason)));
+    }
+    let modifiers = Modifiers {
+        waived: false,
+        attended: run.task.attended,
+    };
+    let edited = Bound {
+        table: table_term(&class, modifiers),
+        refused: refusal.is_some(),
+        class: Some(class),
+    };
+    Some((edited, refusal))
+}
+
+/// One call as a step of the unit of its run tree (issue #3002).
+///
+/// The gate reads the bound role of the call, but the phase moves on its
+/// outcome role (hub section 1.5).
+struct UnitStep<'a> {
+    /// The class that the gate read.
+    bound: Option<&'a CallClass>,
+    /// The call ran past a pivot-rule Ask with no approval.
+    unapproved: bool,
+    /// The tool key of the call. A violation demotes it (issue #3005).
+    key: String,
+}
+
+impl<'a> UnitStep<'a> {
+    /// Start a call that its decision lets run. `None` when the mode is
+    /// `Off`, so nothing moves.
+    ///
+    /// A pivot-rule Ask counts in `pivot_asks` when it is the only term
+    /// that asks. A call that a person approved had an Ask before, so it
+    /// adds no load here. Under `Enforce` [`park`] counted that Ask. Under
+    /// `Shadow` the run treats the Ask as approved.
+    fn start(tree: &mut Tree, slot: Slot<'a>, tool: &str, approved: bool) -> Option<Self> {
+        let bound = slot.bound?;
+        let gate = tree.unit.gate(bound.class.as_ref());
+        let recorded = if approved { Gate::Ask } else { Gate::Allow };
+        // A call that a run rule refused counted there. Under `Shadow` it
+        // runs, but its pivot Ask adds no second load.
+        if !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
+            tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
+        }
+        let unapproved = tree.unit.dispatch(gate, approved, &mut tree.rev);
+        Some(Self {
+            bound: bound.class.as_ref(),
+            unapproved,
+            key: native_key(tool),
+        })
+    }
+
+    /// Fold the outcome of the call into the current unit. An inline
+    /// delegation runs its child calls in between, on the same unit.
+    ///
+    /// A violation raises the phase and adds to the counts of the unit and
+    /// the tree. It also demotes the tool, so later turns gate it at the
+    /// top cell (issue #3005). Calls later in the same turn keep the bound
+    /// that the gate read at the start of the round.
+    fn finish(step: Option<Self>, tree: &mut Tree, reached: Reached<'_>) {
+        if let Some(step) = step {
+            let (role, violation) = fold_v1(step.bound, &reached, step.unapproved);
+            // A sent durable-peer Ask is one opaque step (issue #3007), and so
+            // is a started sweep whose draws may do more than read (issue
+            // #3008). A Local sweep is no opaque P step.
+            if matches!(reached, Reached::Sent) && role == Some(Role::P) {
+                tree.rev.opaque_steps = tree.rev.opaque_steps.saturating_add(1);
+            }
+            // A ran outcome with no class comes from an old worker that
+            // dropped `rev`, a mandate refusal or an unknown tool (#2995).
+            if matches!(reached, Reached::Ran(outcome) if outcome.class.is_none()) {
+                tree.rev.unclassified_outcomes = tree.rev.unclassified_outcomes.saturating_add(1);
+            }
+            tree.unit.settle(role, violation, &mut tree.rev);
+            if violation {
+                tree.violations = kernel::strike(tree.violations, true);
+                demote(&mut tree.demoted, step.key);
+            }
+        }
+    }
+}
+
+/// The path that a dispatched call took. The landing of the call reads it
+/// (issue #2995), because a refusal and a tool error look the same on the
+/// wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Path {
+    /// The tool-call activity ran the call.
+    Ran,
+    /// The workflow ran a tool of its own.
+    Own,
+    /// The call ended on an authorization ask.
+    Asked,
+    /// An interrupt won the race against the call.
+    Interrupted,
+    /// The message of a durable-peer Ask went out (issue #3007), or a sweep
+    /// started its child (issue #3008). The reply does not change the
+    /// landing.
+    Sent,
+    /// The workflow refused a tool of its own before it acted: a refused
+    /// delegation or a refused peer send.
+    NotRun,
+}
+
+impl Path {
+    /// The landing input of the call that ended with `outcome`.
+    const fn reached(self, outcome: &ToolOutcome) -> Reached<'_> {
+        match self {
+            Self::Ran => Reached::Ran(outcome),
+            Self::Own => Reached::Own(outcome),
+            Self::Asked => Reached::Asked,
+            Self::Interrupted => Reached::Interrupted,
+            Self::Sent => Reached::Sent,
+            Self::NotRun => Reached::NotRun,
+        }
     }
 }
 
@@ -2306,7 +2839,7 @@ async fn live_decision(
     })
 }
 
-/// Run one tool call.
+/// Run one tool call. Returns its outcome and the path that it took.
 ///
 /// The follow-up tool, the notes tool and the delegate tool run in the
 /// workflow. Every other call is a durable activity.
@@ -2317,7 +2850,8 @@ async fn run_tool(
     tree: &mut Tree,
     slot: Slot<'_>,
     call: ToolCall,
-) -> Result<ToolOutcome, String> {
+) -> Result<(ToolOutcome, Path), String> {
+    let own = |outcome: ToolOutcome| (outcome, Path::Own);
     let task = run.task;
     if let Some(settings) = task.followups.filter(|_| call.name == FOLLOWUP_TOOL) {
         let planned = followup::plan(
@@ -2327,7 +2861,7 @@ async fn run_tool(
             progress.followup.is_some(),
             progress.final_turn_rules,
         );
-        return Ok(match planned {
+        return Ok(own(match planned {
             Ok(planned) => {
                 let outcome = ToolOutcome::ok(
                     serde_json::json!({
@@ -2340,13 +2874,13 @@ async fn run_tool(
                 outcome
             }
             Err(reason) => ToolOutcome::error(&reason),
-        });
+        }));
     }
     if let Some(settings) = task
         .context_reset
         .filter(|_| call.name == SAVE_PROGRESS_TOOL)
     {
-        return Ok(save_notes(&settings, progress, tree, &call));
+        return Ok(own(save_notes(&settings, progress, tree, &call)));
     }
     if let Some(settings) = task.sweep.as_deref().filter(|_| call.name == SWEEP_TOOL) {
         // The sweep future holds a whole child result, so it goes on the
@@ -2362,11 +2896,11 @@ async fn run_tool(
         // The tool is not offered to a segment that may not write memory. A
         // call to it anyway gets an error, so no policy can let it through.
         if !task.memory_writable() {
-            return Ok(ToolOutcome::error(
+            return Ok(own(ToolOutcome::error(
                 "the memory is read-only in this segment",
-            ));
+            )));
         }
-        return Ok(state_memory_edit(blocks, &call, &tree.exercised));
+        return Ok(own(state_memory_edit(blocks, &call, &tree.exercised)));
     }
     // Under a mandate, the workflow owns the name `delegate`, even with no
     // peer to ask. Such a call gets a named refusal.
@@ -2398,6 +2932,8 @@ async fn run_tool(
         probe_effects: task.probe.map(crate::types::Probe::effects),
         principal: task.principal.clone(),
         authorization_waits: 0,
+        rev: rev_call(tree.mode, slot.class, speculative(task)),
+        approval: None,
     };
     if wants_skill {
         request.skill = Some(skill::lookup(
@@ -2412,24 +2948,27 @@ async fn run_tool(
 /// Run one tool-call activity. A call that asks for an authorization waits,
 /// then runs again (issue #2954). The kernel bounds the runs, so the loop
 /// ends.
+///
+/// Returns the outcome and its path. A call that ends on an authorization
+/// ask took [`Path::Asked`], because the tool asks before it acts.
 async fn authorized_call(
     ctx: &WorkflowContext,
     run: Run<'_>,
     progress: &mut Progress,
     slot: Slot<'_>,
     mut request: ToolCallRequest,
-) -> Result<ToolOutcome, String> {
+) -> Result<(ToolOutcome, Path), String> {
     let task = run.task;
     let can_wait = task.probe.is_none() && !task.unattended;
     loop {
-        let outcome = dispatch(ctx, run, progress, slot, request.clone()).await?;
+        let (outcome, path) = dispatch(ctx, run, progress, slot, request.clone()).await?;
         let Some(asked) = outcome.authorization.clone() else {
-            return Ok(outcome);
+            return Ok((outcome, path));
         };
         // A history from before the gate read the outcome as a plain
         // error. Its replay keeps that branch.
         if !authorization_gate(ctx)? {
-            return Ok(outcome);
+            return Ok((outcome, Path::Asked));
         }
         let waits = request.authorization_waits;
         if authorization::ask_step(waits, can_wait) == AskStep::Refuse {
@@ -2438,7 +2977,7 @@ async fn authorized_call(
             } else {
                 "this run cannot wait for the user to connect the account".to_owned()
             };
-            return Ok(authorization_refused(&asked, &why));
+            return Ok((authorization_refused(&asked, &why), Path::Asked));
         }
         let wait = Wait {
             slot,
@@ -2449,11 +2988,13 @@ async fn authorized_call(
         let (end, why) = await_authorization(ctx, run, progress, wait).await?;
         if end == WaitEnd::Interrupted {
             progress.interrupted = true;
-            return Ok(ToolOutcome::error(INTERRUPTED_AUTHORIZATION));
+            return Ok((ToolOutcome::error(INTERRUPTED_AUTHORIZATION), Path::Asked));
         }
         match authorization::resume_step(end) {
             ResumeStep::Retry => request.authorization_waits = waits.saturating_add(1),
-            ResumeStep::Refuse => return Ok(authorization_refused(&asked, &why)),
+            ResumeStep::Refuse => {
+                return Ok((authorization_refused(&asked, &why), Path::Asked));
+            }
         }
     }
 }
@@ -2468,7 +3009,7 @@ async fn dispatch(
     progress: &mut Progress,
     slot: Slot<'_>,
     request: ToolCallRequest,
-) -> Result<ToolOutcome, String> {
+) -> Result<(ToolOutcome, Path), String> {
     if run.live && slot.interruptible {
         let winner = ctx
             .race()
@@ -2479,13 +3020,13 @@ async fn dispatch(
             .map_err(|e| e.to_string())?;
         if winner.index == 0 {
             let outcome = winner.decode().map_err(|e| e.to_string())?;
-            return Ok(adopt_workspace(progress, outcome));
+            return Ok((adopt_workspace(progress, outcome), Path::Ran));
         }
         progress.interrupted = true;
-        return Ok(ToolOutcome::error(INTERRUPTED_CALL));
+        return Ok((ToolOutcome::error(INTERRUPTED_CALL), Path::Interrupted));
     }
     let outcome = call_tool(ctx, request).await?;
-    Ok(adopt_workspace(progress, outcome))
+    Ok((adopt_workspace(progress, outcome), Path::Ran))
 }
 
 /// One connect wait of one call (issue #2954).
@@ -2778,6 +3319,11 @@ fn nested_units(records: &[DelegationRecord]) -> u32 {
 /// sees nothing else of the parent. Its model calls and tool calls are
 /// activities of this workflow, so replay sends none of them again. Only
 /// its final answer returns, as the tool result.
+///
+/// Returns the outcome and its path. A refusal before any child runs or any
+/// message goes out took [`Path::NotRun`]. A durable peer took
+/// [`Path::Sent`] once its message went out, and an inline peer took
+/// [`Path::Own`].
 async fn delegate(
     ctx: &WorkflowContext,
     run: Run<'_>,
@@ -2785,7 +3331,7 @@ async fn delegate(
     progress: &mut Progress,
     tree: &mut Tree,
     call: &ToolCall,
-) -> Result<ToolOutcome, String> {
+) -> Result<(ToolOutcome, Path), String> {
     let task = run.task;
     let admitted = sampled_args(ctx, &call.arguments)
         .ok_or((Refusal::InvalidArguments, String::new()))
@@ -2796,7 +3342,10 @@ async fn delegate(
         });
     let (child, child_input, sample) = match admitted {
         Ok(admitted) => admitted,
-        Err((refusal, name)) => return Ok(refuse_delegation(agent, tree, refusal, &name)),
+        Err((refusal, name)) => {
+            let refused = refuse_delegation(agent, tree, refusal, &name);
+            return Ok((refused, Path::NotRun));
+        }
     };
     let Admitted {
         mandate,
@@ -2814,7 +3363,8 @@ async fn delegate(
     // its draws.
     if sample.is_some() {
         let refusal = Refusal::StrategyNeedsDurablePeer;
-        return Ok(refuse_delegation(agent, tree, refusal, &peer.name));
+        let refused = refuse_delegation(agent, tree, refusal, &peer.name);
+        return Ok((refused, Path::NotRun));
     }
     tree.delegations = tree.delegations.saturating_add(1);
     let run_id = format!("{}:d{}", tree.root, tree.delegations);
@@ -2828,6 +3378,9 @@ async fn delegate(
         live: run.live,
     };
     let ended = boxed_run_segment(ctx, child_run, &mut child, tree, &child_task.input).await;
+    // The child counted its own calls in the shared tree. Its fan-out
+    // children counted in their reports, and a failed child keeps them.
+    progress.merge_rev(Some(&child.delegated_rev));
     // A failed child paid for its turns, so the parent counts them.
     if ended.is_err() {
         progress.usage = progress.usage.saturating_add(child.usage);
@@ -2865,12 +3418,18 @@ async fn delegate(
     });
     AnswerRoom::of(ctx, task).put(tree, peer, &mut outcome, &child.last_text);
     let outcome = outcome.to_string();
-    Ok(ToolOutcome {
+    let outcome = ToolOutcome {
         content: outcome,
         is_error: stop != AgentStop::Completed,
         workspace: None,
         authorization: None,
-    })
+        class: None,
+        residue: Vec::new(),
+        irreversible: Vec::new(),
+        kind: None,
+        unknown: None,
+    };
+    Ok((outcome, Path::Own))
 }
 
 /// Run one `sweep` call as an `agent_sweep` child (issue #2716).
@@ -2879,6 +3438,12 @@ async fn delegate(
 /// counts the usage and the cost of the sweep tree, and takes the labels of
 /// the setting. A sweep that fails in the engine gives an error result, so
 /// the run goes on.
+///
+/// The path is [`Path::NotRun`] for a refusal, which starts no child. A
+/// sweep that started its child is one opaque step of the unit, as a sent
+/// durable-peer Ask is (issue #3008). Each item carries the mode of the run
+/// to its draws. Under `Enforce` each draw only reads, so the sweep is
+/// Local.
 async fn sweep(
     ctx: &WorkflowContext,
     task: &AgentTask,
@@ -2886,24 +3451,23 @@ async fn sweep(
     tree: &mut Tree,
     settings: &SweepTool,
     call: &ToolCall,
-) -> Result<ToolOutcome, String> {
+) -> Result<(ToolOutcome, Path), String> {
+    let refused = |reason: &str| Ok((ToolOutcome::error(reason), Path::NotRun));
     // A probe runs no child. A draw never gets the tool, so this is a second
     // fence.
     if task.probe.is_some() || task.draw.is_some() {
-        return Ok(ToolOutcome::error(
-            "sweep does not run in a probe or a draw",
-        ));
+        return refused("sweep does not run in a probe or a draw");
     }
     let mut planned = match sweep_tool::plan(&call.arguments, settings) {
         Ok(planned) => planned,
-        Err(reason) => return Ok(ToolOutcome::error(&reason)),
+        Err(reason) => return refused(&reason),
     };
     // The sweep takes at most the tokens that the parent has left, as a
     // delegated child does. A zero cap would still let an item make one
     // model call, so it starts no child.
     let ceiling = sweep_tool::ceiling(settings, task.max_total_tokens, progress.usage.total());
     if ceiling == 0 {
-        return Ok(ToolOutcome::error("the run has no token left for a sweep"));
+        return refused("the run has no token left for a sweep");
     }
     planned.input.max_total_tokens = Some(ceiling);
     // Each draw starts with the labels of the parent, as a delegated child
@@ -2916,10 +3480,9 @@ async fn sweep(
         .input
         .allowed_effects
         .clone_from(&task.allowed_effects);
+    speculative_sweep(&mut planned.input, tree.mode);
     if crate::bounds::exceeds_activity_input(&planned.input) {
-        return Ok(ToolOutcome::error(
-            "the sweep items are too large for one call; split the list",
-        ));
+        return refused("the sweep items are too large for one call; split the list");
     }
     let value = serde_json::to_value(&planned.input).map_err(|err| err.to_string())?;
     let ended = ctx
@@ -2940,7 +3503,8 @@ async fn sweep(
         Ok(report) => report,
         Err(error) => {
             let error = crate::harness::truncate(&error, MAX_SWEEP_REASON_BYTES);
-            return Ok(ToolOutcome::error(&format!("the sweep failed: {error}")));
+            let outcome = ToolOutcome::error(&format!("the sweep failed: {error}"));
+            return Ok((outcome, Path::Sent));
         }
     };
     // The labels that the items exercised join the run, as the labels of a
@@ -2952,7 +3516,27 @@ async fn sweep(
     progress.add_cost(report.totals.cost_usd_micros);
     let result = sweep_tool::result_of(&planned.labels, &report, ceiling);
     let content = serde_json::to_string(&result).map_err(|err| err.to_string())?;
-    Ok(ToolOutcome::ok(content))
+    Ok((ToolOutcome::ok(content), Path::Sent))
+}
+
+/// Give the sweep `input` the speculative rule of a run in `mode` (issue
+/// #3008).
+///
+/// - An opted-in run passes its mode, so each item gives it to its draws.
+///   An `Off` run passes none, so the child input keeps its bytes.
+/// - Under `Enforce` each draw keeps only the `ReadOnly` effect and is
+///   read-only. A worker that predates the speculative rule then still
+///   refuses each write. The `sweep` row of `Enforce` is Local on this
+///   clamp.
+fn speculative_sweep(input: &mut SweepInput, mode: RevRun) {
+    input.reversibility = mode.task_value();
+    if mode.mode == RevMode::Enforce {
+        input.read_only = true;
+        let effects = input
+            .allowed_effects
+            .get_or_insert_with(|| ToolEffect::ALL.into());
+        effects.retain(|effect| *effect == ToolEffect::ReadOnly);
+    }
 }
 
 /// The room for one delegation answer in the next request of the parent
@@ -3113,6 +3697,11 @@ struct Sibling<'a> {
 /// A failed child fails the batch. The reports of the other children still
 /// join the parent first. The batch returns the first error in input order.
 ///
+/// `bounds` holds the bound of each call, or nothing when the mode is
+/// `Off`. With a bound, each sibling that starts counts as one opaque P
+/// step of the parent unit (issue #3006). Under `Enforce` the fan-out
+/// bound is 1, so no batch runs there.
+///
 /// Returns one outcome per call, in order.
 async fn fan_out(
     ctx: &WorkflowContext,
@@ -3121,6 +3710,7 @@ async fn fan_out(
     progress: &mut Progress,
     tree: &mut Tree,
     calls: &[ToolCall],
+    bounds: &[Bound],
 ) -> Result<Vec<ToolOutcome>, String> {
     let task = run.task;
     let mut outcomes: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
@@ -3196,6 +3786,14 @@ async fn fan_out(
             child.waiting.push(tree.outbox.self_id.clone());
         }
         children.push((sibling.position, sibling.peer, child));
+    }
+    // Each sibling that starts is one opaque P step of the parent unit, in
+    // input order (issue #3006). A refused sibling did not run, so it is
+    // no step.
+    for (position, _, _) in &children {
+        if let Some(bound) = bounds.get(*position) {
+            tree.unit.opaque(bound.table, &mut tree.rev);
+        }
     }
     // The engine fan-out records the children in order and waits for all
     // of them, so the result order never depends on completion order.
@@ -3277,6 +3875,7 @@ fn merge_child(
 ) -> ToolOutcome {
     progress.usage = progress.usage.saturating_add(report.usage);
     progress.add_cost(report.cost_usd_micros);
+    progress.merge_rev(report.reversibility.as_deref());
     progress.delegated_steps = progress.delegated_steps.saturating_add(report.steps_used);
     progress.delegated_tool_calls = progress
         .delegated_tool_calls
@@ -3314,6 +3913,11 @@ fn merge_child(
         is_error: report.stop != AgentStop::Completed,
         workspace: None,
         authorization: None,
+        class: None,
+        residue: Vec::new(),
+        irreversible: Vec::new(),
+        kind: None,
+        unknown: None,
     }
 }
 
@@ -3322,6 +3926,10 @@ fn merge_child(
 /// The send is recorded with the key `<from>:<seq>`, so replay does not send
 /// it again. The reply is a durable promise. The caller races it against the
 /// reply deadline, and a durable agent also races it against an interrupt.
+///
+/// The call takes [`Path::Sent`] once the message is out. The peer can then
+/// pivot in its own workflow and never reply, so the Ask counts as P at the
+/// send (issue #3007). A refusal before the send takes [`Path::NotRun`].
 async fn durable_peer(
     ctx: &WorkflowContext,
     run: Run<'_>,
@@ -3330,27 +3938,28 @@ async fn durable_peer(
     tree: &mut Tree,
     peer: &Peer,
     ask: Ask,
-) -> Result<ToolOutcome, String> {
+) -> Result<(ToolOutcome, Path), String> {
+    let not_run = |outcome: ToolOutcome| Ok((outcome, Path::NotRun));
     let target = peer.agent.as_deref().and_then(|id| AgentId::parse(id).ok());
     let Some(target) = target else {
-        return Ok(refuse(agent, tree, Refusal::PeerUnavailable, &peer.name));
+        return not_run(refuse(agent, tree, Refusal::PeerUnavailable, &peer.name));
     };
     // A durable peer runs its own op with its own effects. A mandate cannot
     // carry an effect set, so a narrowed run never asks one (issue #2439).
     // A probe never asks one for the same reason (issue #2378).
     if run.task.allowed_effects.is_some() || run.task.probe.is_some() {
-        return Ok(refuse(agent, tree, Refusal::NotPermitted, &peer.name));
+        return not_run(refuse(agent, tree, Refusal::NotPermitted, &peer.name));
     }
     let target_id = target.as_str();
     if target_id == tree.outbox.self_id || tree.outbox.waiting.iter().any(|id| id == target_id) {
-        return Ok(refuse(agent, tree, Refusal::Deadlock, &peer.name));
+        return not_run(refuse(agent, tree, Refusal::Deadlock, &peer.name));
     }
     let mut mandate = match agent
         .mandate
         .outbound(peer, tree.delegations, &tree.exercised)
     {
         Ok(mandate) => mandate,
-        Err(refusal) => return Ok(refuse(agent, tree, refusal, &peer.name)),
+        Err(refusal) => return not_run(refuse(agent, tree, refusal, &peer.name)),
     };
     // A read-only segment sends a read-only mandate, as an inline child
     // inherits it (issue #2319).
@@ -3368,7 +3977,7 @@ async fn durable_peer(
             );
             match admitted {
                 Ok(units) => units,
-                Err(refusal) => return Ok(refuse(agent, tree, refusal, &peer.name)),
+                Err(refusal) => return not_run(refuse(agent, tree, refusal, &peer.name)),
             }
         }
         None => 0,
@@ -3405,7 +4014,7 @@ async fn durable_peer(
         // runs no draw, and its record keeps no unit.
         Ok(()) => tree.delegations = tree.delegations.saturating_add(draws),
         Err(HarvestError::ExternalSignalFailed { .. }) => {
-            return Ok(refuse(agent, tree, Refusal::PeerUnavailable, &peer.name));
+            return not_run(refuse(agent, tree, Refusal::PeerUnavailable, &peer.name));
         }
         Err(other) => return Err(other.to_string()),
     }
@@ -3432,7 +4041,7 @@ async fn durable_peer(
         key,
         verdict_text,
     };
-    Ok(peer_outcome(room, tree, peer, sent, outcome))
+    Ok((peer_outcome(room, tree, peer, sent, outcome), Path::Sent))
 }
 
 /// What a `delegate` call asks a durable peer.
@@ -3562,6 +4171,11 @@ fn peer_outcome(
                     is_error: reply.stop != Some(AgentStop::Completed),
                     workspace: None,
                     authorization: None,
+                    class: None,
+                    residue: Vec::new(),
+                    irreversible: Vec::new(),
+                    kind: None,
+                    unknown: None,
                 }
             }
         }
@@ -3593,6 +4207,11 @@ fn peer_outcome(
                     is_error: true,
                     workspace: None,
                     authorization: None,
+                    class: None,
+                    residue: Vec::new(),
+                    irreversible: Vec::new(),
+                    kind: None,
+                    unknown: None,
                 }
             } else {
                 ToolOutcome::error(&missing.legacy(&peer.name))
@@ -3712,6 +4331,7 @@ fn child_task(
     mandate: Mandate,
     max_total_tokens: Option<u32>,
 ) -> AgentTask {
+    let opted = task.reversibility.is_some_and(|mode| mode != RevMode::Off);
     AgentTask {
         input,
         system: peer.system.clone(),
@@ -3774,6 +4394,19 @@ fn child_task(
         // A child acts for the end user of its parent (issue #2954).
         principal: task.principal.clone(),
         authorization_timeout_secs: task.authorization_timeout_secs,
+        // A child takes the mode of its parent only when it is not `Off`
+        // (issue #2997). The parent task holds the effective mode. So a run
+        // with no opt-in keeps the old child input bytes. `attended` and
+        // the waivers follow the same rule (issue #3001). The waivers are
+        // those of the segment source. The model turn of the child keeps
+        // those for a tool of the child mandate.
+        attended: opted && task.attended,
+        reversibility: task.reversibility.filter(|_| opted),
+        waivers: if opted {
+            task.waivers.clone()
+        } else {
+            Box::default()
+        },
     }
 }
 
@@ -3834,6 +4467,11 @@ fn refused(refusal: Refusal, peer: &str) -> ToolOutcome {
         is_error: true,
         workspace: None,
         authorization: None,
+        class: None,
+        residue: Vec::new(),
+        irreversible: Vec::new(),
+        kind: None,
+        unknown: None,
     }
 }
 
@@ -4245,8 +4883,154 @@ pub fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reversibility::{RECEIVER_READ_ONLY, UNCLASSIFIED};
     use proptest::prelude::*;
     use serde_json::json;
+
+    /// The parents of [`child_task_input_bytes_unchanged_without_opt_in`].
+    /// None opts in, though the second sets every reversibility field but
+    /// the mode.
+    fn parents_without_opt_in() -> [AgentTask; 2] {
+        let parent = AgentTask::new("plan the trip")
+            .session(crate::SessionId::new("support/acct-1"))
+            .tenant("acme")
+            .model("big")
+            .stream()
+            .parallel_children(4)
+            .unattended()
+            .principal(crate::Principal::end_user("u-1"))
+            .authorization_timeout(Duration::from_secs(90));
+        let waived = AgentTask {
+            attended: true,
+            reversibility: Some(crate::RevMode::Off),
+            waivers: Box::new([crate::Waiver::Native {
+                tool: "search".to_owned(),
+                scope: crate::ToolEffect::ReadOnly,
+                class: crate::Reversibility::Clean,
+                sources: BTreeSet::from([crate::WaiverSource::Run]),
+                expires_at: None,
+            }]),
+            ..parent.clone()
+        };
+        [parent, waived]
+    }
+
+    /// Hub section 5, criterion 1, the task share (issue #2989). A run with
+    /// no opt-in starts each child with the bytes of a pinned input. The
+    /// fixture holds the bytes that `trunk-dev` at `ac29833` gives for the
+    /// first parent, before any reversibility field existed.
+    #[test]
+    fn child_task_input_bytes_unchanged_without_opt_in() {
+        const PINNED: &str = include_str!("../tests/fixtures/child_task_input_2989.json");
+        let peer = Peer::new("researcher", "Finds facts.").model("small");
+        for parent in parents_without_opt_in() {
+            let mandate = Mandate::new("planner").peers(["researcher"]);
+            let child = child_task(&parent, &peer, "find it".into(), mandate, Some(500));
+            let bytes = serde_json::to_string(&child).expect("the child task encodes");
+            assert_eq!(bytes, PINNED.trim_end());
+        }
+    }
+
+    /// A native waiver of `tool` for the sources `sources`.
+    fn waiver_of(tool: &str, sources: &[crate::WaiverSource]) -> crate::Waiver {
+        crate::Waiver::Native {
+            tool: tool.to_owned(),
+            scope: crate::ToolEffect::External,
+            class: crate::Reversibility::Irreversible,
+            sources: sources.iter().copied().collect(),
+            expires_at: None,
+        }
+    }
+
+    /// A child takes the mode, `attended` and the waivers of its parent
+    /// only when the mode is not `Off` (issues #2997 and #3001). It copies
+    /// the waivers unfiltered.
+    #[test]
+    fn a_child_takes_the_gate_fields_only_when_the_mode_is_on() {
+        let peer = Peer::new("researcher", "Finds facts.");
+        let waivers: Box<[crate::Waiver]> = Box::new([
+            waiver_of("email", &[crate::WaiverSource::Run]),
+            waiver_of("post", &[crate::WaiverSource::Heartbeat]),
+        ]);
+        for mode in [RevMode::Shadow, RevMode::Enforce] {
+            let parent = AgentTask {
+                reversibility: Some(mode),
+                attended: true,
+                waivers: waivers.clone(),
+                ..AgentTask::new("go")
+            };
+            let mandate = Mandate::new("planner").peers(["researcher"]);
+            let child = child_task(&parent, &peer, "find it".into(), mandate, None);
+            assert_eq!(child.reversibility, Some(mode));
+            assert!(child.attended);
+            assert_eq!(child.waivers, waivers);
+        }
+        for off in [None, Some(RevMode::Off)] {
+            let parent = AgentTask {
+                reversibility: off,
+                attended: true,
+                waivers: waivers.clone(),
+                ..AgentTask::new("go")
+            };
+            let mandate = Mandate::new("planner").peers(["researcher"]);
+            let child = child_task(&parent, &peer, "find it".into(), mandate, None);
+            assert_eq!(child.reversibility, None);
+            assert!(!child.attended && child.waivers.is_empty());
+        }
+    }
+
+    /// Section 5.2 of the phase 1 record (issue #3001). A segment that is
+    /// not `Off` keeps the waivers of its source. A follow-up segment is
+    /// not attended. An `Off` segment keeps the defaults.
+    #[test]
+    fn a_segment_takes_the_waivers_of_its_source() {
+        let email = waiver_of("email", &[crate::WaiverSource::Run]);
+        let post = waiver_of("post", &[crate::WaiverSource::Followup]);
+        let task = AgentTask {
+            attended: true,
+            waivers: Box::new([email.clone(), post.clone()]),
+            ..AgentTask::new("go")
+        };
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: 1,
+        };
+        let (attended, waivers) = segment_gate(&task, shadow, false, ReportSource::Run);
+        assert!(attended);
+        assert_eq!(&*waivers, [email]);
+        let (attended, waivers) = segment_gate(&task, shadow, true, ReportSource::Followup);
+        assert!(!attended, "no person is present when a follow-up wakes");
+        assert_eq!(&*waivers, [post]);
+        let (attended, waivers) = segment_gate(&task, RevRun::OFF, false, ReportSource::Run);
+        assert!(!attended && waivers.is_empty());
+    }
+
+    /// The model turn sends only the waivers for a tool of the mandate of
+    /// the run, and none when the mode is `Off` (issue #3001).
+    #[test]
+    fn a_turn_sends_the_waivers_of_its_mandate() {
+        let email = waiver_of("email", &[crate::WaiverSource::Run]);
+        let post = waiver_of("post", &[crate::WaiverSource::Run]);
+        let task = AgentTask {
+            attended: true,
+            waivers: Box::new([email.clone(), post]),
+            ..AgentTask::new("go")
+        };
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: 1,
+        };
+        let member = Member::bare(Mandate::new("clerk").tools(["email"]));
+        let run = Run {
+            task: &task,
+            agent: Some(&member),
+            live: false,
+        };
+        let rev = rev_turn(run, shadow).expect("a Shadow turn sends rev");
+        assert!(rev.attended);
+        assert_eq!(&*rev.waivers, [email]);
+        assert_eq!(rev_turn(run, RevRun::OFF), None);
+    }
 
     #[test]
     fn a_delegated_child_acts_for_the_end_user_of_its_parent() {
@@ -4447,6 +5231,32 @@ mod tests {
             prop_assert_eq!(plan.len(), calls.len());
             prop_assert_eq!(leads, old_batches(&calls, &decisions, agent, bound));
         }
+
+        /// Issue #3006. Under `Enforce` the plan batches nothing and names
+        /// no `SerialReason`, so each delegation runs inline. Under `Off`
+        /// and `Shadow` the plan is the plan of the task bound.
+        #[test]
+        fn under_enforce_the_round_plan_runs_each_delegation_inline(
+            calls in prop::collection::vec(call(), 0..12),
+            decisions in prop::collection::vec(decision(), 0..12),
+            bound in 0u32..20,
+        ) {
+            let agent = Member {
+                mandate: Mandate::new("root"),
+                peers: vec![Peer::new("inline", "Inline.")],
+                sample_schema: false,
+            };
+            let enforced = kernel::fan_out_bound(RevMode::Enforce, bound);
+            let plan = round_plan(&calls, &decisions, Some(&agent), enforced);
+            prop_assert!(plan.iter().all(|step| *step == Step::Skip));
+            for mode in [RevMode::Off, RevMode::Shadow] {
+                let parallel = kernel::fan_out_bound(mode, bound);
+                prop_assert_eq!(
+                    round_plan(&calls, &decisions, Some(&agent), parallel),
+                    round_plan(&calls, &decisions, Some(&agent), bound)
+                );
+            }
+        }
     }
 
     // Issue #2481: a peer lookup recorded before the limit has no
@@ -4585,6 +5395,11 @@ mod tests {
             released: Released::new(),
             records: Vec::new(),
             outbox: Outbox::default(),
+            mode: RevRun::OFF,
+            rev: RevCounters::default(),
+            unit: UnitState::first(RevRun::OFF, &mut RevCounters::default()),
+            demoted: BTreeMap::new(),
+            violations: 0,
         };
         let ask = ToolDecision::RequireApproval {
             reason: "ask".into(),
@@ -4603,6 +5418,8 @@ mod tests {
             releases: vec![rule(&["x"]), rule(&["denied"]), rule(&["y"])],
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         };
         let (exercised, released) = flow_after(&tree, &turn);
         assert_eq!(
@@ -4639,6 +5456,820 @@ mod tests {
         );
     }
 
+    /// The mode of an opted-in run under a `Shadow` ceiling.
+    const SHADOW: RevRun = RevRun {
+        mode: RevMode::Shadow,
+        vocab: 1,
+    };
+
+    /// Counters that hold only `units`.
+    fn units(units: u64) -> RevCounters {
+        RevCounters {
+            units,
+            ..RevCounters::default()
+        }
+    }
+
+    /// Issue #3002. A call steps the unit of its tree. The pivot rule reads
+    /// the bound, and the phase moves on the landing of the path. A call
+    /// that ended on an authorization ask changes nothing. An interrupted
+    /// call lands `Unknown`, so a P bound stays P. A slot with no bound is
+    /// a run with the mode `Off`, and nothing moves.
+    #[test]
+    fn a_call_steps_the_unit_of_its_tree() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let email = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = Bound {
+            class: Some(email.clone()),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        tree.unit = UnitState::first(SHADOW, &mut tree.rev);
+        let mut outcome = ToolOutcome::ok("sent");
+        outcome.class = Some(email);
+
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Asked.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Open));
+
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
+        assert_eq!(tree.rev.pivot_asks, 0);
+
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Interrupted.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (2, Phase::Committed));
+        assert_eq!((tree.rev.pivot_asks, tree.rev.units), (1, 2));
+
+        // A person approved the call, so its recorded Ask was app load.
+        let step = UnitStep::start(&mut tree, slot, "email", true);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.rev.pivot_asks, tree.rev.units), (1, 3));
+
+        let before = tree.unit;
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false);
+        assert!(step.is_none());
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!(tree.unit, before);
+    }
+
+    /// Record section 5.3 (#2995). A ran outcome with no class counts in
+    /// `unclassified_outcomes`: an old worker that dropped `rev`, a mandate
+    /// refusal or an unknown tool. It lands `Unknown`, so a P bound commits
+    /// the unit. A ran outcome with a class, a call that did not run and a
+    /// run with the mode `Off` count nothing.
+    #[test]
+    fn a_ran_outcome_with_no_class_counts_as_unclassified() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let email = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = Bound {
+            class: Some(email.clone()),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        tree.unit = UnitState::first(SHADOW, &mut tree.rev);
+        let dropped = ToolOutcome::ok("sent");
+        let mut classed = ToolOutcome::ok("sent");
+        classed.class = Some(email);
+
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Asked.reached(&dropped));
+        assert_eq!(tree.rev.unclassified_outcomes, 0);
+
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&dropped));
+        assert_eq!(tree.rev.unclassified_outcomes, 1);
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
+
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&classed));
+        assert_eq!(tree.rev.unclassified_outcomes, 1);
+
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&dropped));
+        assert_eq!(tree.rev.unclassified_outcomes, 1);
+    }
+
+    /// Issue #3003. Under `Enforce` the workflow parks a pivot-rule Ask
+    /// with the boundary text and counts it once in `pivot_asks`. The
+    /// approval opens the next unit, and adds no second count. An app Ask
+    /// carries the boundary text too, but adds no pivot load.
+    #[test]
+    fn under_enforce_a_pivot_ask_parks_and_its_approval_opens_the_next_unit() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        const ENFORCE: RevRun = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+        };
+        let email = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = Bound {
+            class: Some(email.clone()),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = ENFORCE;
+        tree.unit = UnitState::first(ENFORCE, &mut tree.rev);
+        let mut outcome = ToolOutcome::ok("sent");
+        outcome.class = Some(email);
+
+        assert_eq!(
+            park(&mut tree, slot, ToolDecision::Allow),
+            ToolDecision::Allow
+        );
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
+
+        let ToolDecision::RequireApproval { reason } = park(&mut tree, slot, ToolDecision::Allow)
+        else {
+            panic!("the second pivot parks");
+        };
+        assert!(reason.starts_with("point of no return: approving ends unit 1"));
+        assert_eq!(tree.rev.pivot_asks, 1);
+        // `Approve` and `Edit` both run the call through `approved_call`.
+        let step = UnitStep::start(&mut tree, slot, "email", true);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (2, Phase::Committed));
+        assert_eq!(
+            (tree.rev.pivot_asks, tree.rev.units, tree.rev.violations),
+            (1, 2, 0)
+        );
+
+        let app = ToolDecision::RequireApproval {
+            reason: "the app asks".to_owned(),
+        };
+        let ToolDecision::RequireApproval { reason } = park(&mut tree, slot, app) else {
+            panic!("an app Ask stays an Ask");
+        };
+        assert!(reason.starts_with("point of no return: approving ends unit 2"));
+        assert!(reason.ends_with("; the app asks"));
+        assert_eq!(tree.rev.pivot_asks, 1, "the app layer asked already");
+
+        // A slot with no bound is a run with the mode `Off`.
+        assert_eq!(
+            park(&mut tree, Slot::round(0, 0), ToolDecision::Allow),
+            ToolDecision::Allow
+        );
+    }
+
+    /// Issue #3003. A person edits a Local call that an app policy asked
+    /// for. The approval is no boundary, so the unit stays.
+    #[test]
+    fn an_edit_to_a_local_call_is_no_boundary() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        const ENFORCE: RevRun = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+        };
+        let local = CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        let bound = Bound {
+            class: Some(local.clone()),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = ENFORCE;
+        tree.unit = UnitState::first(ENFORCE, &mut tree.rev);
+        tree.unit.phase = Phase::Committed;
+        let app = ToolDecision::RequireApproval {
+            reason: "the app asks".to_owned(),
+        };
+        assert_eq!(park(&mut tree, slot, app.clone()), app);
+        let mut outcome = ToolOutcome::ok("noted");
+        outcome.class = Some(local);
+        let step = UnitStep::start(&mut tree, slot, "email", true);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
+        assert_eq!((tree.rev.units, tree.rev.pivot_asks), (1, 0));
+    }
+
+    /// Issue #3005. A live class above its bound breaks it. The violation
+    /// demotes the tool, adds to the cumulative count and raises the
+    /// phase. A Local call keeps its role, so the first violation commits
+    /// the unit and the second breaches it. A slot with no bound is a run
+    /// that is `Off`, and nothing moves.
+    #[test]
+    fn a_violation_demotes_the_tool_and_raises_the_phase() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Demotion, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let read = CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        let bound = Bound {
+            class: Some(read),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        tree.unit = UnitState::first(SHADOW, &mut tree.rev);
+        let mut outcome = ToolOutcome::ok("noted");
+        outcome.class = Some(CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        ));
+        let entry = |violations: u32| {
+            BTreeMap::from([(
+                "native:notes".to_owned(),
+                Demotion {
+                    violations,
+                    cleared: 0,
+                },
+            )])
+        };
+
+        let step = UnitStep::start(&mut tree, slot, "notes", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
+        assert_eq!(tree.demoted, entry(1));
+        assert_eq!((tree.violations, tree.rev.violations), (1, 1));
+
+        let step = UnitStep::start(&mut tree, slot, "notes", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Breached));
+        assert_eq!(tree.demoted, entry(2));
+        assert_eq!((tree.violations, tree.rev.violations), (2, 2));
+
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "notes", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!(tree.demoted, entry(2));
+        assert_eq!(tree.violations, 2);
+    }
+
+    /// Issue #3005, record row 7. An app tool records `Declared`, so its
+    /// bound role is P. Its first violation moves the unit from `Open`
+    /// past `Committed` to `Breached`, and demotes the tool.
+    #[test]
+    fn an_app_tool_breaches_the_unit_at_its_first_violation() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Demotion, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let bound = Bound {
+            class: Some(CallClass::new(
+                ToolEffect::Write,
+                Reversibility::Irreversible,
+                Basis::Declared,
+            )),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        tree.unit = UnitState::first(SHADOW, &mut tree.rev);
+        assert_eq!(tree.unit.phase, Phase::Open);
+        let mut outcome = ToolOutcome::ok("sent");
+        outcome.class = Some(CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        ));
+        let step = UnitStep::start(&mut tree, slot, "send", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+        assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Breached));
+        assert_eq!(
+            tree.demoted,
+            BTreeMap::from([(
+                "native:send".to_owned(),
+                Demotion {
+                    violations: 1,
+                    cleared: 0
+                }
+            )])
+        );
+        assert_eq!((tree.violations, tree.rev.violations), (1, 1));
+    }
+
+    /// Issue #3005. The gate reads a demoted tool at the top cell. Its
+    /// waiver matches nothing, so its call counts a would-be Ask at
+    /// `(External, Irreversible)`. Under `Enforce` the workflow adds that
+    /// Ask itself, because the activity did not know the demotion.
+    #[test]
+    fn a_demoted_tool_gates_at_the_top_cell_and_loses_its_waiver() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, CallClass, Demotion, Reversibility, demoted_class};
+        use crate::tool::ToolEffect;
+        fn run(task: &AgentTask) -> Run<'_> {
+            Run {
+                task,
+                agent: None,
+                live: false,
+            }
+        }
+        let calls = vec![ToolCall {
+            id: "c0".into(),
+            name: "send".into(),
+            arguments: json!({}),
+        }];
+        let write = CallClass::new(
+            ToolEffect::Write,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let turn = ModelTurn {
+            decisions: vec![ToolDecision::Allow],
+            classes: vec![write.clone()],
+            waived: vec![0],
+            ..ModelTurn::reply(Vec::new(), StopReason::ToolUse, TokenUsage::default())
+        };
+        let task = AgentTask::new("x");
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        let (_, bounds) = gate_turn(run(&task), &mut tree, &turn, &calls);
+        assert_eq!(bounds[0].class.as_ref(), Some(&write));
+        assert_eq!(bounds[0].table, Gate::Allow, "the waiver lowers the cell");
+        assert!(tree.rev.would_ask.is_empty(), "nothing asks");
+
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        tree.demoted.insert(
+            "native:send".to_owned(),
+            Demotion {
+                violations: 1,
+                cleared: 0,
+            },
+        );
+        let (decisions, bounds) = gate_turn(run(&task), &mut tree, &turn, &calls);
+        assert_eq!(decisions, None);
+        assert_eq!(bounds[0].class, Some(demoted_class(Some(&write))));
+        assert_eq!(
+            bounds[0].table,
+            Gate::Ask,
+            "a demoted key matches no waiver"
+        );
+        assert_eq!(
+            serde_json::to_value(tree.rev.would_ask).unwrap(),
+            json!({"external_irreversible": 1})
+        );
+
+        let mut tree = bare_tree();
+        tree.mode = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+        };
+        tree.demoted.insert(
+            "native:send".to_owned(),
+            Demotion {
+                violations: 1,
+                cleared: 0,
+            },
+        );
+        let (decisions, _) = gate_turn(run(&task), &mut tree, &turn, &calls);
+        let decisions = decisions.expect("Enforce returns the decisions");
+        assert!(
+            matches!(&decisions[0], ToolDecision::RequireApproval { reason }
+                if reason.contains("external call of class irreversible")),
+            "{decisions:?}"
+        );
+    }
+
+    /// Issues #3005 and #3007. A demotion only raises the gate. The
+    /// receiver rule reads the recorded scope, so a demoted `Internal` tool
+    /// keeps its refusal in a read-only receiver. A demoted tool in a turn
+    /// with no classes keeps the unclassified Deny.
+    #[test]
+    fn a_demotion_keeps_the_receiver_rule_and_the_unclassified_deny() {
+        use crate::reversibility::{Basis, CallClass, Demotion, Reversibility};
+        use crate::tool::ToolEffect;
+        fn run(task: &AgentTask) -> Run<'_> {
+            Run {
+                task,
+                agent: None,
+                live: false,
+            }
+        }
+        let calls = vec![ToolCall {
+            id: "c0".into(),
+            name: "notes".into(),
+            arguments: json!({}),
+        }];
+        let notes = CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let turn = ModelTurn {
+            decisions: vec![ToolDecision::Allow],
+            classes: vec![notes],
+            ..ModelTurn::reply(Vec::new(), StopReason::ToolUse, TokenUsage::default())
+        };
+        let mut mandate = Mandate::new("receiver");
+        mandate.read_only = true;
+        let receiver = AgentTask::new("ask").mandate(mandate);
+        let enforce = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+        };
+        let demoted = |mode| {
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            tree.demoted.insert(
+                "native:notes".to_owned(),
+                Demotion {
+                    violations: 1,
+                    cleared: 0,
+                },
+            );
+            tree
+        };
+
+        let mut tree = demoted(enforce);
+        let (decisions, bounds) = gate_turn(run(&receiver), &mut tree, &turn, &calls);
+        assert_eq!(
+            decisions,
+            Some(vec![ToolDecision::Deny {
+                reason: RECEIVER_READ_ONLY.to_owned()
+            }])
+        );
+        assert!(bounds[0].refused, "the pivot rule adds no load");
+
+        let mut tree = demoted(SHADOW);
+        let (decisions, _) = gate_turn(run(&receiver), &mut tree, &turn, &calls);
+        assert_eq!(decisions, None);
+        assert_eq!(tree.rev.receiver_refusals, 1);
+        assert!(tree.rev.would_ask.is_empty(), "the refusal is stricter");
+
+        // A turn with no classes: the demoted call is denied as each other
+        // call is, and its bound has no class.
+        let unclassified = ModelTurn {
+            classes: Vec::new(),
+            ..turn
+        };
+        let task = AgentTask::new("x");
+        let mut tree = demoted(enforce);
+        let (decisions, bounds) = gate_turn(run(&task), &mut tree, &unclassified, &calls);
+        assert_eq!(
+            decisions,
+            Some(vec![ToolDecision::Deny {
+                reason: UNCLASSIFIED.to_owned()
+            }])
+        );
+        assert_eq!(bounds[0].class, None);
+    }
+
+    /// Issue #3007. The receiver rule reads the `read_only` flag of the
+    /// task mandate. A heartbeat tick and a read-only draw set only
+    /// `task.read_only`, so each still runs the memory tool. A run with a
+    /// read-only mandate refuses each `Internal` call that is not Local.
+    #[test]
+    fn the_receiver_rule_reads_the_mandate_and_not_the_read_only_flag() {
+        use crate::reversibility::{Basis, CallClass, Reversibility};
+        use crate::tool::ToolEffect;
+        fn run(task: &AgentTask) -> Run<'_> {
+            Run {
+                task,
+                agent: None,
+                live: false,
+            }
+        }
+        let call = |id: &str, name: &str| ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: json!({}),
+        };
+        let calls = vec![call("c0", "lookup"), call("c1", MEMORY_TOOL)];
+        let lookup = CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let memory = CallClass {
+            retriable: true,
+            ..CallClass::new(
+                ToolEffect::Internal,
+                Reversibility::Residue,
+                Basis::Declared,
+            )
+        };
+        let turn = ModelTurn {
+            decisions: vec![ToolDecision::Allow, ToolDecision::Allow],
+            classes: vec![lookup, memory],
+            ..ModelTurn::reply(Vec::new(), StopReason::ToolUse, TokenUsage::default())
+        };
+        let enforce = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+        };
+        let denied = |decision: &ToolDecision| matches!(decision, ToolDecision::Deny { reason } if reason == RECEIVER_READ_ONLY);
+
+        // A heartbeat tick and a read-only draw: `task.read_only` only.
+        let tick = AgentTask::new("tick").read_only();
+        let draw = AgentTask::new("draw")
+            .read_only()
+            .mandate(Mandate::new("drawer"));
+        for task in [&tick, &draw] {
+            let mut tree = bare_tree();
+            tree.mode = enforce;
+            let (decisions, bounds) = gate_turn(run(task), &mut tree, &turn, &calls);
+            let decisions = decisions.expect("Enforce returns the decisions");
+            assert!(!decisions.iter().any(denied), "{decisions:?}");
+            assert!(bounds.iter().all(|bound| !bound.refused));
+            assert_eq!(tree.rev.receiver_refusals, 0);
+        }
+
+        // A receiver with a read-only mandate.
+        let mut mandate = Mandate::new("receiver");
+        mandate.read_only = true;
+        let receiver = AgentTask::new("ask").mandate(mandate);
+        let mut tree = bare_tree();
+        tree.mode = enforce;
+        let (decisions, _) = gate_turn(run(&receiver), &mut tree, &turn, &calls);
+        let decisions = decisions.expect("Enforce returns the decisions");
+        assert!(decisions.iter().all(denied), "{decisions:?}");
+
+        // Under `Shadow` nothing changes, and each refusal counts once. The
+        // refusal wins over the table Ask of the same call.
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        let (decisions, bounds) = gate_turn(run(&receiver), &mut tree, &turn, &calls);
+        assert_eq!(decisions, None);
+        assert!(bounds.iter().all(|bound| bound.refused));
+        assert_eq!(tree.rev.receiver_refusals, 2);
+        assert!(tree.rev.would_ask.is_empty(), "the refusal is stricter");
+
+        // An app Deny adds no load of the rule.
+        let app_denies = ModelTurn {
+            decisions: vec![
+                ToolDecision::Deny {
+                    reason: "no".into(),
+                },
+                ToolDecision::Allow,
+            ],
+            ..turn
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        gate_turn(run(&receiver), &mut tree, &app_denies, &calls);
+        assert_eq!(tree.rev.receiver_refusals, 1);
+    }
+
+    /// Issue #3007. An `Edit` that changes the peer of a `delegate` changes
+    /// its bound. An inline Ask is Local, and a durable Ask is P. A receiver
+    /// with a read-only mandate refuses the edited durable Ask.
+    #[test]
+    fn an_edit_reads_the_bound_of_a_delegate_again() {
+        use crate::reversibility::kernel::{Gate, role_of};
+        use crate::reversibility::{Role, WorkflowRun};
+        let id = crate::agent::AgentId::new("peer", "p1").unwrap();
+        let agent = Member {
+            mandate: Mandate::new("root"),
+            peers: vec![
+                Peer::new("inline", "Inline."),
+                Peer::agent("durable", "Durable.", &id),
+            ],
+            sample_schema: false,
+        };
+        let ask = |peer: &str| ToolCall {
+            id: "d".into(),
+            name: DELEGATE_TOOL.into(),
+            arguments: json!({"agent": peer, "task": "t"}),
+        };
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        for read_only in [false, true] {
+            let mut mandate = Mandate::new("root");
+            mandate.read_only = read_only;
+            let task = AgentTask::new("x").mandate(mandate);
+            let run = Run {
+                task: &task,
+                agent: Some(&agent),
+                live: false,
+            };
+            let inline = workflow_class(run, RevMode::Shadow, &ask("inline")).unwrap();
+            assert_eq!(role_of(Some(&inline)), Role::Local);
+            let before = Bound {
+                class: Some(inline),
+                table: Gate::Allow,
+                refused: false,
+            };
+            assert_eq!(edited_bound(run, &tree, &before, &ask("inline")), None);
+            let (edited, reason) = edited_bound(run, &tree, &before, &ask("durable")).unwrap();
+            assert_eq!(reason, read_only.then_some(RECEIVER_READ_ONLY));
+            let durable = WorkflowRun::DurableDelegate.class(Case {
+                mode: RevMode::Shadow,
+                read_only_mandate: false,
+                draw_effects: None,
+            });
+            assert_eq!(edited.class.as_ref(), Some(&durable));
+            assert_eq!(role_of(edited.class.as_ref()), Role::P);
+            assert_eq!(edited.table, Gate::Ask);
+            assert_eq!(edited.refused, read_only, "read_only = {read_only}");
+            // A refused bound before the `Edit` counted already.
+            let refused = Bound {
+                refused: true,
+                ..before.clone()
+            };
+            let (again, reason) = edited_bound(run, &tree, &refused, &ask("durable")).unwrap();
+            assert!(!again.refused);
+            assert_eq!(reason, None);
+
+            // A demoted `delegate` keeps its demoted bound. An `Edit` to a
+            // durable peer still meets the receiver rule (issue #3005).
+            let mut demoted = bare_tree();
+            demoted.mode = SHADOW;
+            demoted.demoted.insert(
+                native_key(DELEGATE_TOOL),
+                Demotion {
+                    violations: 1,
+                    cleared: 0,
+                },
+            );
+            let top = Bound {
+                class: Some(crate::reversibility::demoted_class(before.class.as_ref())),
+                table: Gate::Ask,
+                refused: false,
+            };
+            let edited = edited_bound(run, &demoted, &top, &ask("durable"));
+            let want = Bound {
+                refused: true,
+                ..top.clone()
+            };
+            assert_eq!(
+                edited,
+                read_only.then_some((want, Some(RECEIVER_READ_ONLY)))
+            );
+        }
+    }
+
+    /// Issue #2998. The report holds the counters of the tree and of the
+    /// fan-out children, and only when the mode is not `Off`.
+    #[test]
+    fn the_report_holds_the_counters_of_the_whole_tree_when_the_mode_is_on() {
+        let mut progress = Progress::new("r".into(), Vec::new());
+        let mut tree = bare_tree();
+        let report = progress.report(AgentStop::Completed, &tree);
+        assert_eq!(report.reversibility, None);
+        assert!(
+            serde_json::to_value(&report)
+                .unwrap()
+                .get("reversibility")
+                .is_none()
+        );
+
+        tree.mode = SHADOW;
+        let report = progress.report(AgentStop::Completed, &tree);
+        assert_eq!(report.reversibility, Some(Box::default()));
+
+        tree.rev = units(1);
+        progress.merge_rev(Some(&units(2)));
+        progress.merge_rev(None);
+        progress.merge_rev(Some(&units(4)));
+        let report = progress.failure("boom".into(), &tree);
+        assert_eq!(report.reversibility, Some(Box::new(units(7))));
+    }
+
+    /// Issues #2998 and #2999. Each recorded call class counts once, keyed
+    /// on its declared class, and only when the mode is not `Off`. A call
+    /// whose table cell asks while the app allows counts as a would-be Ask
+    /// at its gate cell. `attended` does not lower an `Irreversible` cell.
+    #[test]
+    fn each_recorded_call_class_counts_when_the_mode_is_on() {
+        use crate::reversibility::{Basis, CallClass, Reversibility};
+        use crate::tool::ToolEffect;
+        fn run(task: &AgentTask) -> Run<'_> {
+            Run {
+                task,
+                agent: None,
+                live: false,
+            }
+        }
+        let calls = vec![
+            ToolCall {
+                id: "c0".into(),
+                name: "read".into(),
+                arguments: json!({}),
+            },
+            ToolCall {
+                id: "c1".into(),
+                name: "send".into(),
+                arguments: json!({}),
+            },
+        ];
+        let turn = ModelTurn {
+            decisions: vec![ToolDecision::Allow, ToolDecision::Allow],
+            classes: vec![
+                CallClass::new(
+                    ToolEffect::ReadOnly,
+                    Reversibility::Clean,
+                    Basis::HarnessVerified,
+                ),
+                CallClass::new(
+                    ToolEffect::External,
+                    Reversibility::Irreversible,
+                    Basis::Declared,
+                ),
+            ],
+            ..ModelTurn::reply(Vec::new(), StopReason::ToolUse, TokenUsage::default())
+        };
+        let mut task = AgentTask::new("x");
+        let mut tree = bare_tree();
+        assert_eq!(
+            gate_turn(run(&task), &mut tree, &turn, &calls),
+            (None, Vec::new())
+        );
+        assert!(tree.rev.is_empty(), "an Off run counts nothing");
+
+        tree.mode = SHADOW;
+        task.attended = true;
+        let (decisions, bounds) = gate_turn(run(&task), &mut tree, &turn, &calls);
+        assert_eq!(decisions, None);
+        let read: Vec<_> = bounds.iter().map(|bound| bound.class.as_ref()).collect();
+        assert_eq!(read, [turn.classes.first(), turn.classes.get(1)]);
+        assert_eq!(
+            serde_json::to_value(tree.rev).unwrap(),
+            json!({
+                "calls": {
+                    "harness_verified": {"read_only_clean": 1},
+                    "declared": {"external_irreversible": 1},
+                },
+                "attended_calls": {
+                    "harness_verified": {"read_only_clean": 1},
+                    "declared": {"external_irreversible": 1},
+                },
+                "would_ask": {"external_irreversible": 1},
+            })
+        );
+    }
+
+    /// Issue #2999. A request carries the reversibility input only when the
+    /// mode is not `Off`, so a run with no opt-in keeps its request bytes.
+    #[test]
+    fn a_model_turn_carries_the_mode_only_when_it_is_on() {
+        fn run(task: &AgentTask) -> Run<'_> {
+            Run {
+                task,
+                agent: None,
+                live: false,
+            }
+        }
+        let mut task = AgentTask::new("x");
+        assert_eq!(rev_turn(run(&task), RevRun::OFF), None);
+        task.attended = true;
+        let rev = rev_turn(run(&task), SHADOW).expect("a Shadow run sends its mode");
+        assert_eq!(rev.mode, RevMode::Shadow);
+        assert_eq!(rev.vocab, 1);
+        assert!(rev.attended);
+        assert!(rev.waivers.is_empty());
+        assert!(!rev.speculative);
+    }
+
     /// A tree with no labels, for a reset test.
     fn bare_tree() -> Tree {
         Tree {
@@ -4649,6 +6280,11 @@ mod tests {
             released: Released::new(),
             records: Vec::new(),
             outbox: Outbox::default(),
+            mode: RevRun::OFF,
+            rev: RevCounters::default(),
+            unit: UnitState::first(RevRun::OFF, &mut RevCounters::default()),
+            demoted: BTreeMap::new(),
+            violations: 0,
         }
     }
 

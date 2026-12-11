@@ -53,6 +53,7 @@ use crate::mesh_control::{MESH_ATTR, MeshPause, MeshSpend, Spend};
 use crate::model::BoxFuture;
 use crate::refine::agent_refine_propose_info;
 use crate::refine::propose::run_stage_metered;
+use crate::reversibility::RevMode;
 use crate::sampling::{
     DRAWS_WORKFLOW_NAME, DrawsInput, SAMPLE_WORKFLOW_NAME, SWEEP_WORKFLOW_NAME, SampleInput,
     SweepInput, SweepPage, VoteKeyRequest, agent_draws_info, agent_sample_info,
@@ -71,7 +72,20 @@ use crate::workflow::{
 ///
 /// Call it once per runtime, before the first drive. A runtime that reopens a
 /// database must register again before it resumes a run.
+///
+/// It also adds the harness to the shared state of the runtime, so the
+/// workflow reads the reversibility ceiling (issue #2997). Call
+/// `SqliteRuntime::set_shared_state` before it, never after, because that
+/// call replaces the whole map. A runtime whose map the app still holds
+/// keeps the ceiling `Off`, and the call logs a warning.
 pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
+    let ceiling = harness.rev_ceiling();
+    if rt.insert_shared_state((*harness).clone()).is_err() && ceiling != RevMode::Off {
+        tracing::warn!(
+            ?ceiling,
+            "the app holds the shared state of the runtime, so the reversibility ceiling stays off"
+        );
+    }
     rt.register_workflow(&agent_loop_info());
     rt.register_workflow(&agent_heartbeat_info());
     rt.register_workflow(&agent_info());
@@ -709,6 +723,35 @@ pub fn delete(
     idempotency_key: Option<&str>,
 ) -> SqliteResult<SignalWithStartOutcome> {
     signal(rt, id, Agent::delete_payload(), idempotency_key)
+}
+
+/// Send an operator clear of one tool demotion to the durable agent `id`
+/// (issue #2996).
+///
+/// The clear names one exact entry of `AgentState.demoted` and the count
+/// that the operator read. The next work op of the agent applies it, and
+/// only when its mode is not `Off`. A clear that removes nothing sets
+/// `last_error`. This helper is for an embedder that owns the runtime. The
+/// management API sends the same signal on its `demotion` answer route.
+///
+/// # Errors
+///
+/// Returns an error when the agent has no running execution, or when the
+/// runtime cannot record the signal.
+pub fn clear_demotion(
+    rt: &mut SqliteRuntime,
+    id: &AgentId,
+    clear: &crate::reversibility::DemotionClear,
+) -> SqliteResult<()> {
+    let payload = serde_json::to_value(clear)?;
+    rt.send_signal_by_workflow_id(
+        AGENT_WORKFLOW_NAME,
+        id.as_str(),
+        crate::reversibility::SIGNAL_DEMOTION_CLEAR,
+        payload,
+        None,
+    )
+    .map(|_delivery| ())
 }
 
 /// Stage one entity message for the agent `id`.

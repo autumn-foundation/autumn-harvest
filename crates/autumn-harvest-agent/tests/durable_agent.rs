@@ -750,3 +750,223 @@ async fn a_crash_inside_a_model_call_reruns_only_that_call() {
         "only the call in flight at the crash runs again"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The follow-up seed of the reversibility unit (issue #3004).
+// ---------------------------------------------------------------------------
+
+/// The reversibility types of the seed tests.
+mod seed {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentId, AgentOp, AgentProfile, AgentState, FnTool, Followups, RevMode, Tool,
+        ToolEffect, agent_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::{Value, json};
+
+    use crate::common::{Reply, ScriptedModel, answer, calls, runtime};
+
+    /// An app email tool. It declares `Irreversible` at `External`, so its
+    /// role is P.
+    fn email() -> Arc<dyn Tool> {
+        FnTool::new(
+            "email",
+            "Send an email.",
+            json!({"type": "object"}),
+            |_| async { Ok(json!("sent")) },
+        )
+        .effect(ToolEffect::External)
+        .reversibility(Reversibility::Irreversible)
+        .shared()
+    }
+
+    /// A waiver of the email cell for a message op and a follow-up op. So
+    /// the table allows each email, and the pivot rule is the only term
+    /// that asks.
+    fn waiver() -> Waiver {
+        serde_json::from_value(json!({
+            "kind": "native",
+            "tool": "email",
+            "scope": "external",
+            "class": "irreversible",
+            "sources": [WaiverSource::Run, WaiverSource::Followup],
+            "expires_at": null,
+        }))
+        .unwrap()
+    }
+
+    /// A profile with follow-ups that may act, and the email waiver. `opted` opts in to
+    /// `Shadow`. `one_op` ends each run after one op.
+    fn profile(opted: bool, one_op: bool) -> AgentProfile {
+        let followups = Followups::new(Duration::from_secs(3_600)).allow_actions();
+        let mut profile = AgentProfile::new("support").followups(followups);
+        if one_op {
+            profile = profile.max_ops_per_run(1);
+        }
+        if opted {
+            profile.reversibility = Some(RevMode::Shadow);
+        }
+        profile.waivers = vec![waiver()];
+        profile
+    }
+
+    /// A `Shadow` harness with the email tool and `replies`.
+    fn harness(replies: Vec<Reply>, profile: AgentProfile) -> AgentHarness {
+        AgentHarness::new(ScriptedModel::new(replies))
+            .tool(email())
+            .agent(profile)
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap()
+    }
+
+    fn send_email(id: &str) -> Reply {
+        calls(&[(id, "email", json!({}))], 1)
+    }
+
+    fn book() -> Reply {
+        calls(
+            &[(
+                "f",
+                "schedule_followup",
+                json!({"prompt": "check again", "delay_minutes": 1}),
+            )],
+            1,
+        )
+    }
+
+    fn agent() -> AgentId {
+        AgentId::new("support", "seed-1").unwrap()
+    }
+
+    /// Drive the agent at `at`, through each checkpoint.
+    async fn drive_at(rt: &mut SqliteRuntime, at: Timestamp) {
+        let mut exec = sqlite::current_run(rt, &agent()).unwrap().unwrap();
+        while let RunState::ContinuedAsNew(next) =
+            rt.run_until_blocked_as_of(exec, at).await.unwrap()
+        {
+            exec = next;
+        }
+    }
+
+    /// The seed of `state` on the wire.
+    fn seed_of(state: &AgentState) -> Value {
+        serde_json::to_value(state.followup_unit).unwrap()
+    }
+
+    /// The `pivot_asks` count of the counters of `state`.
+    fn pivot_asks(state: &AgentState) -> Value {
+        serde_json::to_value(&state.reversibility).unwrap()["pivot_asks"].clone()
+    }
+
+    /// Record row 14 and criterion 8.2, the failing test of the ticket.
+    /// Op A sends an email, which commits its unit, and books a follow-up.
+    /// Op B runs. The follow-up continues the unit of op A, so its email
+    /// is a second pivot. Under `Shadow` it runs and counts one would-be
+    /// Ask. With one op per run the seed crosses two continue-as-new.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_followup_after_a_pivot_starts_committed() {
+        for one_op in [false, true] {
+            let (_dir, db) = super::fresh_db();
+            let replies = vec![
+                send_email("e1"),
+                book(),
+                answer("booked", 1),
+                answer("hi", 1),
+                send_email("e2"),
+                answer("checked", 1),
+            ];
+            let mut rt = runtime(&db, harness(replies, profile(true, one_op)));
+            let start = Timestamp::now();
+            sqlite::send(&mut rt, &agent(), &AgentOp::message("send it"), None).unwrap();
+            drive_at(&mut rt, start).await;
+            let booked = super::state(&rt, &agent()).await;
+            assert_eq!(booked.last_answer.as_deref(), Some("booked"));
+            assert_eq!(
+                seed_of(&booked),
+                json!({"seq": 1, "phase": "committed"}),
+                "one_op = {one_op}"
+            );
+
+            sqlite::send(&mut rt, &agent(), &AgentOp::message("hello"), None).unwrap();
+            drive_at(&mut rt, start + SignedDuration::from_secs(10)).await;
+            let between = super::state(&rt, &agent()).await;
+            assert_eq!(between.last_answer.as_deref(), Some("hi"));
+            assert_eq!(seed_of(&between), seed_of(&booked), "op B keeps the seed");
+
+            drive_at(&mut rt, start + SignedDuration::from_mins(5)).await;
+            let ran = super::state(&rt, &agent()).await;
+            assert_eq!(ran.chain, 1, "the follow-up ran");
+            assert_eq!(ran.last_answer.as_deref(), Some("checked"));
+            assert_eq!(pivot_asks(&ran), json!(1), "one_op = {one_op}");
+            assert_eq!(ran.followup_unit, None, "the follow-up took its seed");
+            // The seed is a state value, so each run replays strictly.
+            sqlite::delete(&mut rt, &agent(), None).unwrap();
+            drive_at(&mut rt, start + SignedDuration::from_mins(5)).await;
+            for events in super::agent_history(&rt, &agent()) {
+                let report = WorkflowReplayer::new()
+                    .register(vec![agent_info()])
+                    .with_state(harness(Vec::new(), profile(true, one_op)))
+                    .with_workflow_id(agent().as_str())
+                    .replay_from_events(events)
+                    .await;
+                assert!(
+                    matches!(report.status, ReplayStatus::ReplaySucceeded),
+                    "{report}"
+                );
+            }
+        }
+    }
+
+    /// Run op A under `first`, which books a follow-up with no shared
+    /// step, then the follow-up under a `Shadow` profile. Each op ends its
+    /// run, so the follow-up reads the new profile. Returns the state
+    /// after op A and after the follow-up.
+    async fn followup_after(first: AgentProfile, path: &Path) -> (AgentState, AgentState) {
+        let mut rt = runtime(path, harness(vec![book(), answer("booked", 1)], first));
+        let start = Timestamp::now();
+        sqlite::send(&mut rt, &agent(), &AgentOp::message("check later"), None).unwrap();
+        let exec = sqlite::current_run(&rt, &agent()).unwrap().unwrap();
+        let next = match rt.run_until_blocked_as_of(exec, start).await.unwrap() {
+            RunState::ContinuedAsNew(next) => next,
+            other => panic!("op A ends its run, got {other:?}"),
+        };
+        // A new process with the `Shadow` profile runs the next run.
+        drop(rt);
+        let replies = vec![send_email("e1"), answer("checked", 1)];
+        let mut rt = runtime(path, harness(replies, profile(true, true)));
+        let waits = rt.run_until_blocked_as_of(next, start).await.unwrap();
+        assert!(matches!(waits, RunState::WaitingSignal(_)), "{waits:?}");
+        let booked = super::state(&rt, &agent()).await;
+        drive_at(&mut rt, start + SignedDuration::from_mins(5)).await;
+        let ran = super::state(&rt, &agent()).await;
+        assert_eq!(ran.last_answer.as_deref(), Some("checked"));
+        (booked, ran)
+    }
+
+    /// Record row 14 and R16. An op with no opt-in, or an old worker,
+    /// leaves no seed. The follow-up then starts `Committed`, so its first
+    /// email already asks. An `Open` seed lets the same email run as the
+    /// first pivot of the unit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_followup_with_no_seed_starts_committed() {
+        let (_dir, db) = super::fresh_db();
+        let (booked, ran) = followup_after(profile(false, true), &db).await;
+        assert_eq!(
+            booked.followup_unit, None,
+            "an op with no opt-in writes no seed"
+        );
+        assert_eq!(pivot_asks(&ran), json!(1));
+
+        let (_dir, db) = super::fresh_db();
+        let (booked, ran) = followup_after(profile(true, true), &db).await;
+        assert_eq!(seed_of(&booked), json!({"seq": 1, "phase": "open"}));
+        assert_eq!(pivot_asks(&ran), Value::Null, "an open seed asks nothing");
+    }
+}

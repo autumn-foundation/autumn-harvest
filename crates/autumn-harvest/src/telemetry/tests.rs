@@ -1780,3 +1780,30 @@ fn the_tls_key_exchange_counter_has_a_stable_name_and_a_noop_default() {
     assert_eq!(METRIC_LABEL_CLASS, "class");
     NoOpMetrics.record_tls_key_exchanges(1, 2, 3);
 }
+
+#[test]
+fn the_agent_reversibility_counters_have_stable_names_and_noop_defaults() {
+    // Issue #3009: dashboards and the design record read these names.
+    assert_eq!(
+        METRIC_AGENT_REVERSIBILITY_CALLS,
+        "harvest.agent.reversibility.calls"
+    );
+    assert_eq!(
+        METRIC_AGENT_REVERSIBILITY_WOULD_ASK,
+        "harvest.agent.reversibility.would_ask"
+    );
+    assert_eq!(
+        METRIC_AGENT_REVERSIBILITY_WOULD_DENY,
+        "harvest.agent.reversibility.would_deny"
+    );
+    assert_eq!(
+        METRIC_AGENT_REVERSIBILITY_EVENTS,
+        "harvest.agent.reversibility.events"
+    );
+    assert_eq!(METRIC_LABEL_MODE, "mode");
+    assert_eq!(METRIC_LABEL_BASIS, "basis");
+    NoOpMetrics.record_agent_reversibility_calls("shadow", "write", "clean", "declared", 1);
+    NoOpMetrics.record_agent_reversibility_would_ask("shadow", "write", "residue", 1);
+    NoOpMetrics.record_agent_reversibility_would_deny("shadow", "external", "clean", 1);
+    NoOpMetrics.record_agent_reversibility_event("shadow", "start", 1);
+}

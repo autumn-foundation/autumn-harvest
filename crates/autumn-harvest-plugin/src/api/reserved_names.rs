@@ -114,6 +114,12 @@ pub const fn answer_route(kind: AnswerKind, form: AnswerRouteForm) -> &'static s
         (AnswerKind::Authorization, AnswerRouteForm::BusinessId) => {
             "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}"
         }
+        (AnswerKind::Demotion, AnswerRouteForm::Execution) => {
+            "POST /workflows/{id}/agent-answers/demotion/{signal_name}"
+        }
+        (AnswerKind::Demotion, AnswerRouteForm::BusinessId) => {
+            "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}"
+        }
     }
 }
 

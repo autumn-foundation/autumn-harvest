@@ -5871,6 +5871,10 @@ async fn answer_form_answers_an_approval_for_an_admin_session() {
         )),
         "the form has a button for each kind: {html}"
     );
+    assert!(
+        html.contains(&format!(r#"formaction="{exec_id}/agent-answers/demotion""#)),
+        "the form has a button for each kind: {html}"
+    );
 
     // A name of the other kind gets the kind check of the API route.
     let (status, _, html) = post_form_as(

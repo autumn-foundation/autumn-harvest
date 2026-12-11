@@ -61,17 +61,24 @@ use crate::context_reset::{ContextReset, ProgressNotes};
 use crate::delivery::{Report, ReportSource, is_silent, report_text};
 use crate::episode::{Appended, ConsolidationTrigger, Episode, EpisodeReset, EpisodeSettings};
 use crate::flow::Released;
-use crate::followup::{Followups, WAKE_MESSAGE};
+use crate::followup::{Followups, Planned, WAKE_MESSAGE};
 use crate::heartbeat::{DEFAULT_HEARTBEAT_PROMPT, HeartbeatTask};
 use crate::loop_guard::LoopGuard;
 use crate::memory::{EditKey, MemoryScope, READ_ONLY_SNAPSHOT_PATCH, SnapshotAccess};
 use crate::mesh::{Mandate, Refusal};
 use crate::message::{ChatMessage, ChatRole, RunId, SessionId};
+use crate::reversibility::metrics;
+use crate::reversibility::pivot::UnitState;
+use crate::reversibility::{
+    Demotion, RevCounters, RevMode, RevRun, SIGNAL_DEMOTION_CLEAR, UnitSeed, Waiver, WaiverSource,
+    apply_clear_payload, read_mode, segment_waivers,
+};
 use crate::sampling::{OpSample, SampleFailure, sample_task};
 use crate::skill::SkillText;
 use crate::types::{AgentStop, AgentTask, DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MAX_STEPS};
 use crate::workflow::{
     Member, Outbox, Progress, Run, SteerBook, Tree, boxed_run_segment, deliver, discover, harness,
+    rev_ceiling,
 };
 use crate::workspace::{WorkspaceMount, WorkspaceRef};
 use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES;
@@ -823,6 +830,16 @@ pub struct AgentProfile {
     /// [`episode`](crate::episode).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episodes: Option<EpisodeSettings>,
+    /// The reversibility mode of the agents of the kind (issue #2989).
+    /// `None` is `Off`. Phase 1 of issue #2972 first reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversibility: Option<RevMode>,
+    /// The operator waivers of the agents of the kind (issue #2981). No
+    /// overlay, op or refine decision can set them. An op that is not
+    /// `Off` takes the waivers of its source (issue #3001). A registered
+    /// profile also lets the harness honour them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waivers: Vec<Waiver>,
 }
 
 const fn default_max_steps() -> u32 {
@@ -874,6 +891,8 @@ impl AgentProfile {
             tool_guidance: BTreeMap::new(),
             skills: BTreeMap::new(),
             episodes: None,
+            reversibility: None,
+            waivers: Vec::new(),
         }
     }
 
@@ -1069,7 +1088,7 @@ impl AgentProfile {
         let (unattended, actions) = match mode {
             Mode::Attended(_) => (false, true),
             Mode::Heartbeat(beat) => (true, beat.allow_actions),
-            Mode::Followup => (
+            Mode::Followup(_) => (
                 true,
                 self.followups
                     .is_some_and(|settings| settings.allow_actions),
@@ -1131,6 +1150,19 @@ impl AgentProfile {
     }
 }
 
+/// Set the gate fields of the segment task of an op (issue #3001).
+///
+/// Only an op that is not `Off` sets them, so an op with no opt-in keeps
+/// its task bytes. A message from a person is attended. The task takes the
+/// profile waivers whose sources hold the source of the op. So a peer
+/// segment gets a waiver only when its sources hold `peer`.
+fn gate_task(task: &mut AgentTask, waivers: &[Waiver], mode: Mode<'_>, rev: RevRun) {
+    if rev.is_on() {
+        task.attended = matches!(mode, Mode::Attended(_));
+        task.waivers = segment_waivers(waivers, WaiverSource::from(mode.source()));
+    }
+}
+
 /// Who started a segment.
 #[derive(Debug, Clone, Copy)]
 enum Mode<'a> {
@@ -1139,8 +1171,9 @@ enum Mode<'a> {
     Attended(Option<&'a Principal>),
     /// A heartbeat tick.
     Heartbeat(&'a AgentHeartbeat),
-    /// A booked follow-up.
-    Followup,
+    /// A booked follow-up, with the seed of the unit that it continues
+    /// (issue #3004). `None` is a missing seed.
+    Followup(Option<UnitSeed>),
     /// A message from another agent. No person is present.
     Peer,
 }
@@ -1150,7 +1183,7 @@ impl Mode<'_> {
         match self {
             Self::Attended(_) => ReportSource::Run,
             Self::Heartbeat(_) => ReportSource::Heartbeat,
-            Self::Followup => ReportSource::Followup,
+            Self::Followup(_) => ReportSource::Followup,
             Self::Peer => ReportSource::Peer,
         }
     }
@@ -1230,7 +1263,9 @@ pub struct AgentState {
     pub held: VecDeque<AgentOp>,
     /// Ops that failed.
     pub failures: u64,
-    /// The error of the last failed op, cut to [`MAX_ERROR_BYTES`].
+    /// The error of the last failed op, cut to [`MAX_ERROR_BYTES`]. A
+    /// refused operator clear of a demotion sets it too, with no failed op
+    /// (issue #2996).
     pub last_error: Option<String>,
     /// How the last segment ended.
     pub last_stop: Option<AgentStop>,
@@ -1309,6 +1344,35 @@ pub struct AgentState {
     /// #2454). `ConsolidationTrigger::Every` reads it.
     #[serde(skip_serializing_if = "is_zero_u32")]
     pub appends_since_pass: u32,
+    /// The unit that the booked follow-up continues (issue #2989). A
+    /// booking of an op that is not `Off` writes it, and the follow-up op
+    /// takes it (issue #3004). A missing seed starts the follow-up
+    /// `Committed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub followup_unit: Option<UnitSeed>,
+    /// The demotion of each tool that lied about its class, by the tool
+    /// key of a waiver (issue #2989). It crosses units, ops and
+    /// continue-as-new. A violation adds to an entry, and only an operator
+    /// clear ends a demotion (issue #3005). A clear keeps the entry. An op that is `Off` neither reads
+    /// nor writes it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub demoted: BTreeMap<String, Demotion>,
+    /// The cumulative count of violations of the agent (issue #2989). It
+    /// saturates. It crosses units, ops and continue-as-new.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub violations: u32,
+    /// The operator clears of a demotion that wait for an op whose mode is
+    /// not `Off` (issue #3005). Each op drains the clear signal into this
+    /// list. A run does not pass a signal that it read to the next run at
+    /// continue-as-new, so the list carries it. Each entry is the payload
+    /// as it arrived.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_clears: Vec<serde_json::Value>,
+    /// The cumulative reversibility counters of this life of the agent
+    /// (issue #2989). `None` until the first op whose effective mode is not
+    /// `Off`. It never holds the mode. The box keeps the state small.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reversibility: Option<Box<RevCounters>>,
     /// Set by a good `Control::ReloadProfile`. The entity loop clears it and
     /// takes a checkpoint after the op, so no snapshot holds it.
     #[serde(skip)]
@@ -1603,6 +1667,12 @@ impl AgentRun<'_> {
     async fn handle(&self, mut state: AgentState, op: AgentOp) -> Result<AgentState, String> {
         if state.incarnation.is_empty() {
             state.incarnation = self.ctx.new_uuid().to_string();
+        }
+        // An operator clear waits in the state for the next op that is not
+        // `Off`, so the checkpoint after this op keeps it (issue #3005).
+        match self.ctx.drain_signals_raw(SIGNAL_DEMOTION_CLEAR) {
+            Ok(clears) => state.pending_clears.extend(clears),
+            Err(err) => fail(&mut state, &err.to_string()),
         }
         // One recorded clock read per op. Replay reads the same time.
         let now = self.ctx.system_now().as_millisecond();
@@ -2302,7 +2372,11 @@ impl AgentRun<'_> {
                     return state;
                 }
                 state.chain = state.chain.saturating_add(1);
-                self.segment(state, WAKE_MESSAGE, Mode::Followup).await
+                // The follow-up continues the unit that booked it, so it
+                // takes the seed. An op that is `Off` reads none.
+                let seed = state.followup_unit.take();
+                self.segment(state, WAKE_MESSAGE, Mode::Followup(seed))
+                    .await
             }
             AgentOp::Control(_) | AgentOp::Unpark => state,
         }
@@ -2461,13 +2535,19 @@ impl AgentRun<'_> {
         self.boxed_run_segment_as(state, input, mode, None).await.0
     }
 
-    /// Start one op: check the run, drain the stale interrupts, read the op
-    /// profile, and build the task of its segment (issue #2372).
+    /// Start one op (issues #2372 and #2997). It checks the run, drains the
+    /// stale interrupts and reads the op profile. Then it reads the
+    /// reversibility mode and builds the task of its segment.
     ///
     /// Without a store, the order is the old one. With a store, an
     /// interrupt that arrives during the read stops the op. The op profile
     /// drops on return, so the op future holds no profile across the
     /// segment.
+    ///
+    /// Each op reads the mode of the profile again. So an op that starts
+    /// after the deploy tracks the mode. An op in flight at the deploy
+    /// stays `Off`. The task carries the effective mode when it is not
+    /// `Off`.
     ///
     /// `Err(Some)` is a refusal of a peer message. It changes no state,
     /// though with a store the drain and the op read are in history.
@@ -2478,7 +2558,7 @@ impl AgentRun<'_> {
         input: &str,
         mode: Mode<'_>,
         peer: Option<&PeerSegment<'_>>,
-    ) -> Result<AgentTask, Option<Refusal>> {
+    ) -> Result<(AgentTask, RevRun), Option<Refusal>> {
         // The sender cannot see the model of this agent, so the receiver
         // checks it against the mandate that it accepts (issue #2271).
         // Without a store, the run profile names the model, so the check
@@ -2517,7 +2597,27 @@ impl AgentRun<'_> {
         }
         // Only an op that runs moves the version. A failed read keeps it.
         state.profile_version = version;
-        Ok(op.segment_task(id, input, mode))
+        let rev = match read_mode(self.ctx, op.reversibility, || rev_ceiling(self.ctx), false) {
+            Ok(rev) => rev,
+            Err(err) => return Err(failed(state, &err)),
+        };
+        // An op that is not `Off` sets the counters, also when it fails
+        // before its tree folds (issue #2998).
+        if rev.is_on() {
+            // The op start counts before its tree exists, so the op emits
+            // it here (issue #3009).
+            let mut opened = RevCounters::default();
+            opened.add_start(rev.mode);
+            // The operator clears apply before the tree reads the map
+            // (issue #2996). A clear sent under `Off` waits.
+            apply_clears(state, &mut opened);
+            add_counters(&mut state.reversibility, &opened);
+            metrics::emit(self.ctx, rev.mode, &opened);
+        }
+        let mut task = op.segment_task(id, input, mode);
+        task.reversibility = rev.task_value();
+        gate_task(&mut task, &op.waivers, mode, rev);
+        Ok((task, rev))
     }
 
     /// Run one segment, as [`Self::segment`] does. A peer message passes
@@ -2533,8 +2633,8 @@ impl AgentRun<'_> {
         mode: Mode<'_>,
         peer: Option<PeerSegment<'_>>,
     ) -> SegmentEnd {
-        let mut task = match self.open_op(&mut state, input, mode, peer.as_ref()).await {
-            Ok(task) => task,
+        let (mut task, rev) = match self.open_op(&mut state, input, mode, peer.as_ref()).await {
+            Ok(opened) => opened,
             Err(Some(refusal)) => return (state, Err(refusal)),
             Err(None) => return (state, Ok(None)),
         };
@@ -2576,7 +2676,8 @@ impl AgentRun<'_> {
         let waiting = peer
             .as_ref()
             .map_or_else(Vec::new, |peer| peer.waiting.to_vec());
-        let mut tree = segment_tree(&mut state, id, profile, run_id.clone(), waiting);
+        let op = (mode, rev);
+        let mut tree = segment_tree(&mut state, id, profile, run_id.clone(), waiting, op);
         if task.memory_in_state {
             let access = memory_access(self.ctx, task.memory_writable());
             progress.memory = Some(open_memory(&mut state, &mut task, &mut tree, access));
@@ -2590,7 +2691,9 @@ impl AgentRun<'_> {
             live: true,
         };
         let result = boxed_run_segment(self.ctx, run, &mut progress, &mut tree, input).await;
-        fold_segment(&mut state, &mut progress, tree);
+        // The tree of the op ends here, a failed op included (issue #3009).
+        metrics::emit(self.ctx, tree.mode.mode, &tree.rev);
+        let seed = fold_segment(&mut state, &mut progress, tree);
         let refused = refused_untouched(&state, rounds);
         if state.workspace != head {
             self.retain_workspace(&mut state).await;
@@ -2610,15 +2713,11 @@ impl AgentRun<'_> {
                 }
                 state.last_stop = Some(stop);
                 state.last_answer = Some(answer.clone());
-                // A follow-up runs only after a completed segment. Its delay
-                // counts from the segment end, so it is never due at once.
+                // A follow-up runs only after a completed segment.
                 if let Some(planned) = progress.followup.take()
                     && stop == AgentStop::Completed
                 {
-                    let delay =
-                        i64::try_from(planned.delay_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
-                    let ended = self.ctx.system_now().as_millisecond();
-                    state.followup_due_ms = Some(ended.saturating_add(delay));
+                    self.book(&mut state, &planned, seed);
                 }
                 if task.deliver {
                     let sent = Sent {
@@ -2646,6 +2745,18 @@ impl AgentRun<'_> {
         (state, Ok(outcome))
     }
 
+    /// Book the follow-up that a completed segment planned.
+    ///
+    /// Its delay counts from the segment end, so it is never due at once.
+    /// The follow-up continues the unit of the op, so the booking writes
+    /// `seed` over the seed of an earlier booking (issue #3004).
+    fn book(&self, state: &mut AgentState, planned: &Planned, seed: Option<UnitSeed>) {
+        let delay = i64::try_from(planned.delay_secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+        let ended = self.ctx.system_now().as_millisecond();
+        state.followup_due_ms = Some(ended.saturating_add(delay));
+        state.followup_unit = seed;
+    }
+
     /// Run one op with a strategy, and fold the selected draw into
     /// `state`.
     ///
@@ -2666,8 +2777,9 @@ impl AgentRun<'_> {
         mode: Mode<'_>,
         peer: Option<PeerSegment<'_>>,
     ) -> SegmentEnd {
-        let mut task = match self.open_op(&mut state, input, mode, peer.as_ref()).await {
-            Ok(task) => task,
+        // A draw takes the mode from the task, so the op needs no tree.
+        let (mut task, rev) = match self.open_op(&mut state, input, mode, peer.as_ref()).await {
+            Ok(opened) => opened,
             Err(Some(refusal)) => return (state, Err(refusal)),
             Err(None) => return (state, Ok(None)),
         };
@@ -2697,7 +2809,17 @@ impl AgentRun<'_> {
             fail(&mut state, &reason);
             return (state, Ok(None));
         }
-        let report = match sample_task(self.ctx, id.kind(), sample, &task, true).await {
+        // Under `Shadow` the batch of draws is one opaque step of the op
+        // (issue #3008). An `Off` op counts nothing. The op has no tree, so
+        // it emits the step once the draws end (issue #3009).
+        let mut opaque = RevCounters::default();
+        let counters = rev.is_on().then_some(&mut opaque);
+        let sampled = sample_task(self.ctx, id.kind(), sample, &task, true, counters).await;
+        if rev.is_on() {
+            add_counters(&mut state.reversibility, &opaque);
+            metrics::emit(self.ctx, rev.mode, &opaque);
+        }
+        let report = match sampled {
             Ok(report) => report,
             Err(SampleFailure::Refused(crate::sampling::Refusal::Mandate { mandate }))
                 if peer.is_some() =>
@@ -2918,15 +3040,28 @@ fn selected_turn(
     })
 }
 
-/// The run tree of one segment of the agent `id`: the labels of the agent,
-/// its rounds and its outbound peer numbers.
+/// The run tree of one segment of the agent `id`. It holds the labels of
+/// the agent, its rounds, its outbound peer numbers and the mode that the
+/// op read.
+///
+/// `op` is who started the op, and the mode that the op read. A message,
+/// a peer message and a tick each open a fresh unit. A follow-up continues
+/// the unit of its seed and opens none (issue #3004).
 fn segment_tree(
     state: &mut AgentState,
     id: &AgentId,
     profile: &AgentProfile,
     run_id: String,
     waiting: Vec<String>,
+    op: (Mode<'_>, RevRun),
 ) -> Tree {
+    // Each op counts from zero, and `fold_segment` adds its total.
+    let (source, mode) = op;
+    let mut rev = RevCounters::default();
+    let unit = match source {
+        Mode::Followup(seed) => UnitState::resume(mode, seed.as_ref()),
+        Mode::Attended(_) | Mode::Heartbeat(_) | Mode::Peer => UnitState::first(mode, &mut rev),
+    };
     Tree {
         root: run_id,
         rounds: state.rounds,
@@ -2947,6 +3082,17 @@ fn segment_tree(
             sent: std::mem::take(&mut state.outbound_seq),
             mesh: profile.mesh.clone(),
         },
+        mode,
+        rev,
+        unit,
+        // The demotions and the cumulative count cross ops and
+        // continue-as-new (issue #3005). An op that is `Off` reads neither.
+        demoted: if mode.is_on() {
+            state.demoted.clone()
+        } else {
+            BTreeMap::new()
+        },
+        violations: if mode.is_on() { state.violations } else { 0 },
     }
 }
 
@@ -2954,7 +3100,21 @@ fn segment_tree(
 ///
 /// A failed op keeps what its tools and turns did to the labels, the tokens
 /// and the memory. Only the transcript stays as it was.
-fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) {
+///
+/// Returns the seed of the unit of the op, which a booking writes (issue
+/// #3004). An op that is `Off` gives no seed.
+fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> Option<UnitSeed> {
+    let seed = tree.mode.is_on().then(|| tree.unit.seed());
+    // The counters of the op cross ops and continue-as-new (issue #2998).
+    if let Some(total) = progress.rev_total(&tree) {
+        add_counters(&mut state.reversibility, &total);
+    }
+    // So do the demotions and the cumulative count (issue #3005). An op
+    // only adds to them, so an op that is `Off` keeps them as they were.
+    if tree.mode.is_on() {
+        state.demoted = tree.demoted;
+        state.violations = tree.violations;
+    }
     state.steer = progress.steer.take().unwrap_or_default();
     state.sent = progress.sent.take();
     // A memory edit is part of the op, so it commits with the snapshot.
@@ -2977,6 +3137,7 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) {
     state.tokens_used = state
         .tokens_used
         .saturating_add(u64::from(progress.usage.total()));
+    seed
 }
 
 /// Keep the transcript and the notes of a segment of `task` that ended.
@@ -3097,6 +3258,36 @@ fn pass_problem(report: &ConsolidationReport) -> Option<String> {
         )),
         stop => Some(format!("the consolidation pass ended as {stop:?}")),
     }
+}
+
+/// Apply each operator clear of a demotion that waits (issue #2996).
+///
+/// An op whose mode is not `Off` calls it before it builds its tree, so
+/// the gate of the op sees the cleared map. Each clear clears one exact
+/// entry with a matching count, and counts in `demotions_cleared`.
+///
+/// A clear that clears nothing keeps the map and sets `last_error`, so
+/// `describe` shows it. It counts no failed op, because the op still runs.
+/// A peer reply reports an error only when `failures` grows, so the sender
+/// of a completed op reads no clear refusal.
+fn apply_clears(state: &mut AgentState, opened: &mut RevCounters) {
+    for payload in std::mem::take(&mut state.pending_clears) {
+        match apply_clear_payload(&mut state.demoted, payload) {
+            Ok(()) => {
+                opened.demotions_cleared = opened.demotions_cleared.saturating_add(1);
+            }
+            Err(refused) => state.last_error = Some(cut(&format!("{refused}"), MAX_ERROR_BYTES)),
+        }
+    }
+}
+
+/// Add `add` to the cumulative counters of an agent, which start at zero.
+///
+/// The counters live in a `Box`. A `Box` deref in this body would be a raw
+/// pointer that `harvest-verify` cannot read, so the `AsMut` call of std
+/// reaches the counters instead.
+fn add_counters(counters: &mut Option<Box<RevCounters>>, add: &RevCounters) {
+    AsMut::<RevCounters>::as_mut(counters.get_or_insert_default()).merge(add);
 }
 
 /// Count a failed op and keep its error.
@@ -3320,6 +3511,202 @@ mod tests {
         assert_eq!(wake_time(CHRONO_MAX_MS + 1), None);
         assert_eq!(wake_time(CHRONO_MIN_MS - 1), None);
         assert_eq!(wake_time(i64::MAX), None);
+    }
+
+    /// Issue #2998. `AgentState.reversibility` holds the counters of the
+    /// current life. Each op that is not `Off` adds its total, a failed op
+    /// included, and continue-as-new carries the sum. An `Off` op adds
+    /// nothing and keeps `None`. Each op opens its own unit (issue #3002).
+    #[test]
+    fn the_state_counters_cross_ops_and_continue_as_new() {
+        use crate::reversibility::RevCounters;
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: 1,
+        };
+        let id = AgentId::new("support", "acct-1").unwrap();
+        let profile = AgentProfile::new("support");
+        let op = |state: &mut AgentState, mode: RevRun, units: u64, delegated: u64| {
+            let op = (Mode::Attended(None), mode);
+            let mut tree = segment_tree(state, &id, &profile, "r".into(), Vec::new(), op);
+            let own_unit = RevCounters {
+                units: u64::from(mode.is_on()),
+                ..RevCounters::default()
+            };
+            assert_eq!(tree.rev, own_unit, "each op counts only its own unit");
+            tree.rev.units = units;
+            let mut progress = Progress::new("r".into(), Vec::new());
+            progress.merge_rev(Some(&RevCounters {
+                units: delegated,
+                ..RevCounters::default()
+            }));
+            fold_segment(state, &mut progress, tree);
+        };
+        let counted = |units: u64| {
+            Some(Box::new(RevCounters {
+                units,
+                ..RevCounters::default()
+            }))
+        };
+
+        let mut state = AgentState::default();
+        op(&mut state, RevRun::OFF, 0, 0);
+        assert_eq!(state.reversibility, None);
+
+        op(&mut state, shadow, 1, 2);
+        assert_eq!(state.reversibility, counted(3));
+        op(&mut state, shadow, 4, 0);
+        assert_eq!(state.reversibility, counted(7));
+        // An `Off` op keeps the counts of the earlier ops.
+        op(&mut state, RevRun::OFF, 0, 0);
+        assert_eq!(state.reversibility, counted(7));
+
+        // Continue-as-new carries the state as its input.
+        let wire = serde_json::to_value(&state).unwrap();
+        assert_eq!(wire["reversibility"], serde_json::json!({"units": 7}));
+        let mut carried: AgentState = serde_json::from_value(wire).unwrap();
+        assert_eq!(carried.reversibility, counted(7));
+        op(&mut carried, shadow, 1, 0);
+        assert_eq!(carried.reversibility, counted(8));
+
+        // An op that is not `Off` and counts nothing still sets the field.
+        let mut fresh = AgentState::default();
+        op(&mut fresh, shadow, 0, 0);
+        assert_eq!(fresh.reversibility, Some(Box::default()));
+    }
+
+    /// Issue #3004. A follow-up op continues the unit of its seed and
+    /// counts no unit. A missing seed starts `Committed`. Each other op
+    /// opens a fresh unit. An op that is `Off` reads no seed.
+    #[test]
+    fn a_followup_op_continues_the_unit_of_its_seed() {
+        use crate::reversibility::{Phase, SeedPhase};
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: 1,
+        };
+        let id = AgentId::new("support", "acct-1").unwrap();
+        let profile = AgentProfile::new("support");
+        let beat = AgentHeartbeat::every(std::time::Duration::from_secs(60));
+        let tree = |mode: Mode<'_>, run: RevRun| {
+            let mut state = AgentState::default();
+            segment_tree(
+                &mut state,
+                &id,
+                &profile,
+                "r".into(),
+                Vec::new(),
+                (mode, run),
+            )
+        };
+        let seed = UnitSeed {
+            seq: 4,
+            phase: SeedPhase::Committed,
+        };
+        let continued = tree(Mode::Followup(Some(seed)), shadow);
+        assert_eq!(
+            (continued.unit.seq, continued.unit.phase),
+            (4, Phase::Committed)
+        );
+        assert_eq!(continued.rev.units, 0, "a follow-up opens no unit");
+        let dropped = tree(Mode::Followup(None), shadow);
+        assert_eq!(
+            (dropped.unit.seq, dropped.unit.phase),
+            (1, Phase::Committed)
+        );
+        let off = tree(Mode::Followup(Some(seed)), RevRun::OFF);
+        assert_eq!((off.unit.seq, off.unit.phase), (1, Phase::Open));
+        for fresh in [Mode::Attended(None), Mode::Heartbeat(&beat), Mode::Peer] {
+            let opened = tree(fresh, shadow);
+            assert_eq!((opened.unit.seq, opened.unit.phase), (1, Phase::Open));
+            assert_eq!(opened.rev.units, 1, "{fresh:?}");
+        }
+    }
+
+    /// Issue #3005. An op that is not `Off` starts its tree from the
+    /// demotions and the cumulative count of the state, and writes them
+    /// back. An `Off` op reads neither and keeps both. Continue-as-new
+    /// carries them as its input.
+    #[test]
+    fn the_demotions_cross_ops_and_continue_as_new() {
+        use crate::reversibility::demote;
+        let shadow = RevRun {
+            mode: RevMode::Shadow,
+            vocab: 1,
+        };
+        let id = AgentId::new("support", "acct-1").unwrap();
+        let profile = AgentProfile::new("support");
+        let op = |state: &mut AgentState, mode: RevRun, violate: bool| {
+            let op = (Mode::Attended(None), mode);
+            let mut tree = segment_tree(state, &id, &profile, "r".into(), Vec::new(), op);
+            if mode.is_on() {
+                assert_eq!(tree.demoted, state.demoted, "the op reads the state");
+                assert_eq!(tree.violations, state.violations);
+            } else {
+                assert!(tree.demoted.is_empty(), "an Off op reads nothing");
+                assert_eq!(tree.violations, 0);
+            }
+            if violate {
+                demote(&mut tree.demoted, native_key_of("send"));
+                tree.violations = tree.violations.saturating_add(1);
+            }
+            let mut progress = Progress::new("r".into(), Vec::new());
+            fold_segment(state, &mut progress, tree);
+        };
+        let mut state = AgentState::default();
+        op(&mut state, shadow, true);
+        op(&mut state, shadow, true);
+        let expected = serde_json::json!({"native:send": {"violations": 2}});
+        assert_eq!(serde_json::to_value(&state.demoted).unwrap(), expected);
+        assert_eq!(state.violations, 2);
+        op(&mut state, RevRun::OFF, true);
+        assert_eq!(serde_json::to_value(&state.demoted).unwrap(), expected);
+        assert_eq!(state.violations, 2, "an Off op keeps the count");
+
+        let wire = serde_json::to_value(&state).unwrap();
+        assert_eq!(wire["demoted"], expected);
+        assert_eq!(wire["violations"], serde_json::json!(2));
+        let next: AgentState = serde_json::from_value(wire).unwrap();
+        assert_eq!(next.demoted, state.demoted);
+        assert_eq!(next.violations, 2);
+    }
+
+    /// The tool key of a native tool.
+    fn native_key_of(tool: &str) -> String {
+        crate::reversibility::native_key(tool)
+    }
+
+    /// Issue #3005. The integration test `no_control_op_changes_the_demotions`
+    /// sends each `Control` variant to a running agent and checks that the
+    /// demotions stay. This test names each variant once in an exhaustive
+    /// match. So a new variant fails to compile here, and its author adds it
+    /// to the list of that test too.
+    #[test]
+    fn every_control_variant_is_named_once() {
+        fn name(control: &Control) -> &'static str {
+            match control {
+                Control::Pause { .. } => "pause",
+                Control::Resume => "resume",
+                Control::ResetMemory => "reset_memory",
+                Control::ClearTranscript => "clear_transcript",
+                Control::ResetWorkspace => "reset_workspace",
+                Control::SetHeartbeat { .. } => "set_heartbeat",
+                Control::ReloadProfile => "reload_profile",
+            }
+        }
+        let every = [
+            Control::Pause { reason: None },
+            Control::Resume,
+            Control::ResetMemory,
+            Control::ClearTranscript,
+            Control::ResetWorkspace,
+            Control::SetHeartbeat {
+                setting: HeartbeatSetting::Off,
+            },
+            Control::ReloadProfile,
+        ];
+        let names: BTreeSet<&str> = every.iter().map(name).collect();
+        assert_eq!(names.len(), every.len(), "each variant is named once");
     }
 
     #[test]

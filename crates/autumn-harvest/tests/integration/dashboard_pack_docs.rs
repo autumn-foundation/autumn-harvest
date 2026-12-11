@@ -153,6 +153,11 @@ const DASHBOARD_PROMETHEUS_SERIES: &[&str] = &[
     "harvest_api_rate_limited_total",
     // TLS key exchange classes (issue #2920).
     "harvest_tls_key_exchange_total",
+    // Agent reversibility counters (issue #3009).
+    "harvest_agent_reversibility_calls_total",
+    "harvest_agent_reversibility_would_ask_total",
+    "harvest_agent_reversibility_would_deny_total",
+    "harvest_agent_reversibility_events_total",
     "harvest_codec_reencrypted_total",
     "harvest_rate_limit_throttled_total",
     "harvest_webhook_received_total",
@@ -491,6 +496,19 @@ const SERIES_LABELS: &[(&str, &[&str])] = &[
     ("harvest_build_ramp_aborted", &["queue", "reason"]),
     ("harvest_api_rate_limited", &["route_class", "client_kind"]),
     ("harvest_tls_key_exchange", &["class"]),
+    (
+        "harvest_agent_reversibility_calls",
+        &["mode", "scope", "class", "basis"],
+    ),
+    (
+        "harvest_agent_reversibility_would_ask",
+        &["mode", "scope", "class"],
+    ),
+    (
+        "harvest_agent_reversibility_would_deny",
+        &["mode", "scope", "class"],
+    ),
+    ("harvest_agent_reversibility_events", &["mode", "kind"]),
     ("harvest_codec_reencrypted", &["shard"]),
     (
         "harvest_payload_bytes",

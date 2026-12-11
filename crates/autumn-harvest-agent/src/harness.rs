@@ -34,6 +34,10 @@ use crate::policy::{
 };
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
+use crate::reversibility::{
+    CallClass, CeilingRefused, Modifiers, RevMode, RevTurn, Waiver, WaiverRefused, check_ceiling,
+    check_waiver, recheck, recorded_class, waived, with_run_rules, with_table,
+};
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
     SweepItemStore, SweepPage,
@@ -171,6 +175,12 @@ pub struct AgentHarness {
     answer_keys: BTreeMap<String, Arc<dyn AnswerKeyFn>>,
     score_timeout: Duration,
     overlays: Option<Arc<dyn ProfileOverlayStore>>,
+    /// The highest reversibility mode that a run of this worker may use
+    /// (issue #2997). It is `Off` unless the app raises it.
+    reversibility_ceiling: RevMode,
+    /// The app-level operator waivers (issue #3001). A task waiver counts
+    /// only when this list or a registered profile holds an equal one.
+    waivers: Vec<Waiver>,
 }
 
 impl AgentHarness {
@@ -198,6 +208,8 @@ impl AgentHarness {
             answer_keys: BTreeMap::new(),
             score_timeout: DEFAULT_SCORE_TIMEOUT,
             overlays: None,
+            reversibility_ceiling: RevMode::Off,
+            waivers: Vec::new(),
             tools: Vec::new(),
             policy: Arc::new(AllowAll),
             temperature: None,
@@ -221,13 +233,74 @@ impl AgentHarness {
         }
     }
 
+    /// Set the reversibility ceiling of the worker (issue #2997).
+    ///
+    /// A run that opts in takes the lower rank of its opt-in and the
+    /// ceiling, at run start and at each durable op start. The default is
+    /// `Off`. Raise it only after the workers of the previous release
+    /// drain, because an opted-in run then records a new patch marker.
+    ///
+    /// # Errors
+    ///
+    /// Refuses `Enforce` until phase 2 of issue #2972 lands (issue #3031),
+    /// because outcome kinds first exist there. Refuses `Unknown` always.
+    pub fn reversibility_ceiling(mut self, mode: RevMode) -> Result<Self, CeilingRefused> {
+        self.reversibility_ceiling = check_ceiling(mode)?;
+        Ok(self)
+    }
+
+    /// The reversibility ceiling of the worker. It is never `Unknown`.
+    pub(crate) const fn rev_ceiling(&self) -> RevMode {
+        self.reversibility_ceiling
+    }
+
+    /// Add one app-level operator waiver (issue #3001).
+    ///
+    /// `agent_loop` and `agent_heartbeat` are generic starts, so any client
+    /// can put a waiver in a task. The model-turn activity honours a task
+    /// waiver only when the harness holds an equal one, from this list or
+    /// from a profile of [`agent`](Self::agent).
+    ///
+    /// # Errors
+    ///
+    /// Refuses a waiver with no source and a waiver of a kind that this
+    /// binary does not know, because neither can lower a cell.
+    pub fn waiver(mut self, waiver: Waiver) -> Result<Self, WaiverRefused> {
+        check_waiver(&waiver)?;
+        self.waivers.push(waiver);
+        Ok(self)
+    }
+
+    /// Whether the operator gave this harness `waiver`, in the app-level
+    /// list or in a registered profile.
+    fn holds_waiver(&self, waiver: &Waiver) -> bool {
+        self.waivers.contains(waiver)
+            || self
+                .profiles
+                .iter()
+                .any(|profile| profile.waivers.contains(waiver))
+    }
+
+    /// The waivers of `rev` that this harness holds. See
+    /// [`waiver`](Self::waiver).
+    fn held_waivers(&self, rev: &RevTurn) -> Vec<Waiver> {
+        rev.waivers
+            .iter()
+            .filter(|waiver| self.holds_waiver(waiver))
+            .cloned()
+            .collect()
+    }
+
     /// Add one tool.
     ///
     /// The harness never shows a tool named [`LOAD_SKILL_TOOL`], and logs a
-    /// warning for it.
+    /// warning for it. It also logs each finding of the reversibility lint
+    /// ([`lint_tool`](crate::reversibility::lint_tool), issue #2992). The
+    /// lint changes no behaviour.
     #[must_use]
     pub fn tool(mut self, tool: Arc<dyn Tool>) -> Self {
         warn_reserved(tool.as_ref());
+        crate::reversibility::log_lint(tool.as_ref());
         self.tools.push(tool);
         self
     }
@@ -827,8 +900,11 @@ impl AgentHarness {
     /// not hold the prefix. The workflow then sends the full form.
     async fn window(&self, request: &mut ModelTurnRequest) -> Result<Vec<ChatMessage>, String> {
         let added = std::mem::take(&mut request.messages);
+        // A chain digest of the prefix and the added messages equals the
+        // digest of the whole window, so one hash pass is enough.
+        // The digest reads the added messages before the window takes them.
         let (digest, window) = match &request.prefix {
-            None => (None, added.clone()),
+            None => (request.remember.then(|| chain(None, &added)), added),
             Some(prefix) => {
                 // The digest check makes a changed window a miss, so a
                 // shared store cannot put words into a turn.
@@ -847,18 +923,15 @@ impl AgentHarness {
                             )
                             .into_error_payload()
                         })?;
+                let digest = request
+                    .remember
+                    .then(|| chain(Some(&prefix.digest), &added));
                 let mut window = held;
-                window.extend(added.iter().cloned());
-                (Some(prefix.digest.as_str()), window)
+                window.extend(added);
+                (digest, window)
             }
         };
-        if request.remember {
-            // A chain digest of the prefix and the added messages equals the
-            // digest of the whole window, so one hash pass is enough.
-            let digest = digest.map_or_else(
-                || chain(None, &window),
-                |prefix| chain(Some(prefix), &added),
-            );
+        if let Some(digest) = digest {
             let owner = WindowOwner::new(&request.run_id, request.session_id.as_ref());
             if tokio::time::timeout(
                 self.hook_timeout,
@@ -1209,16 +1282,9 @@ impl AgentHarness {
                 .then(|| priced(client.as_ref(), &response.usage))
                 .flatten();
             let mut turn = ModelTurn {
-                cost_usd_micros,
-                content,
-                stop: response.stop_reason,
-                usage: response.usage,
-                decisions: Vec::new(),
                 cache_hit,
-                labels: Vec::new(),
-                releases: Vec::new(),
-                oversized: false,
-                interruptible: Vec::new(),
+                cost_usd_micros,
+                ..ModelTurn::reply(content, response.stop_reason, response.usage)
             };
             let info = RunInfo {
                 run_id: RunId::new(request.run_id.clone()),
@@ -1238,6 +1304,8 @@ impl AgentHarness {
                     exercised: &request.flow_labels,
                     released: &request.flow_released,
                     allowed_effects: request.allowed_effects.as_ref(),
+                    rev: request.rev.as_ref(),
+                    now,
                 },
                 &mut policy_budget,
             )
@@ -1324,6 +1392,10 @@ impl AgentHarness {
 
     /// Ask the policy about each tool call of `turn`, in order.
     ///
+    /// A request that carries `rev` also records the class of each call in
+    /// `turn.classes`, and adds the reversibility table as the last layer
+    /// (issue #2999). Under `Shadow` the layer changes no decision.
+    ///
     /// One deadline bounds the whole decision phase. A per-call budget would
     /// let many stalled calls add up past `start_to_close`. The phase spends
     /// from `budget` and leaves the rest in it for a second pass. A stalled
@@ -1342,7 +1414,12 @@ impl AgentHarness {
             exercised,
             released,
             allowed_effects,
+            rev,
+            now,
         } = scope;
+        // The waivers that the operator gave this harness. A task waiver
+        // that no operator gave lowers nothing (issue #3001).
+        let held = rev.map(|rev| self.held_waivers(rev)).unwrap_or_default();
         let started = tokio::time::Instant::now();
         let deadline = started + *budget;
         // The effect rules and the read-only rules go first. Their deny ends
@@ -1373,6 +1450,14 @@ impl AgentHarness {
             if can_release {
                 turn.releases.push(Released::new());
             }
+            // Each call records its class, a denied call included, so the
+            // list stays parallel to the decisions.
+            let class = rev.map(|rev| {
+                let tool = self.visible(builtins).find(|tool| tool.name() == call.name);
+                let class = recorded_class(tool, rev.vocab);
+                turn.classes.push(class.clone());
+                (rev, class, tool.is_some_and(stand_in), tool.is_some())
+            });
             if !permits(builtins, allowed, &call.name) {
                 turn.decisions.push(ToolDecision::Deny {
                     reason: format!("the tool {:?} is not in this agent's mandate", call.name),
@@ -1409,6 +1494,16 @@ impl AgentHarness {
                     }
                 }
                 turn.labels.push(labels);
+            }
+            // The workflow gates a tool that it runs itself by its own
+            // class, so the table skips its stand-in.
+            if let Some((rev, class, false, registered)) = &class {
+                let table = Table {
+                    rev,
+                    waivers: &held,
+                    now,
+                };
+                decision = table.layer(turn, &call.name, class, *registered, decision);
             }
             turn.decisions.push(decision);
         }
@@ -1602,7 +1697,6 @@ impl AgentHarness {
         cancel: CancellationToken,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<ToolOutcome, String> {
-        let call = request.call;
         let mut builtins = self.builtins_labelled(
             request.memory_scope.as_ref(),
             std::iter::empty(),
@@ -1611,20 +1705,46 @@ impl AgentHarness {
         if request.skill.is_some() {
             builtins.push(Arc::new(SkillTool));
         }
+        let name = &request.call.name;
         // A second check of the mandate. The decision and the call can run on
         // workers with different tool lists.
-        if !permits(&builtins, request.allowed_tools.as_ref(), &call.name) {
-            return Ok(self.error_outcome(&format!(
-                "the tool {:?} is not in this agent's mandate",
-                call.name
-            )));
+        if !permits(&builtins, request.allowed_tools.as_ref(), name) {
+            return Ok(
+                self.error_outcome(&format!("the tool {name:?} is not in this agent's mandate"))
+            );
         }
-        let Some(tool) = self
-            .visible(&builtins)
-            .find(|tool| tool.name() == call.name)
-        else {
-            return Ok(self.error_outcome(&format!("unknown tool {:?}", call.name)));
+        let Some(tool) = self.visible(&builtins).find(|tool| tool.name() == name) else {
+            return Ok(self.error_outcome(&format!("unknown tool {name:?}")));
         };
+        // An opted-in call records the live class on each outcome once the
+        // tool resolves, a refusal and an error included (issue #3000). It
+        // uses the clamps of the model-turn activity.
+        let live = request
+            .rev
+            .as_ref()
+            .map(|rev| recorded_class(Some(tool), rev.vocab));
+        let mut outcome = self
+            .resolved_call(tool, live.as_ref(), request, cancel, deadline)
+            .await?;
+        outcome.class = live;
+        fit_classified(&mut outcome, self.max_result_bytes);
+        Ok(outcome)
+    }
+
+    /// Run one call whose tool resolved to `tool`. `live` is the live class
+    /// of an opted-in call.
+    ///
+    /// The second checks of the decision run first. The reversibility
+    /// re-check runs last, before `execute` (issue #3000).
+    async fn resolved_call(
+        &self,
+        tool: &dyn Tool,
+        live: Option<&CallClass>,
+        request: ToolCallRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ToolOutcome, String> {
+        let call = request.call;
         // A live probe runs only its effects (issue #2378). The check is in
         // the activity, so no policy decision can change it.
         if let Some(effects) = &request.probe_effects
@@ -1653,6 +1773,17 @@ impl AgentHarness {
         {
             return Ok(self
                 .error_outcome("the tool labels changed after the decision; call the tool again"));
+        }
+        // The decision read the bound on another worker. Under `Enforce` a
+        // live class above it does not run. Under `Shadow` the call runs,
+        // and its outcome records the excess.
+        if let Some(refusal) = request
+            .rev
+            .as_ref()
+            .zip(live)
+            .and_then(|(rev, live)| recheck(rev, live))
+        {
+            return Ok(self.error_outcome(refusal));
         }
         // A built-in wins a name clash, so this is the skill tool.
         if let Some(lookup) = request.skill.filter(|_| tool.name() == LOAD_SKILL_TOOL) {
@@ -2108,6 +2239,55 @@ struct Scope<'a> {
     released: &'a Released,
     /// The tool effects that the run may run. `None` allows each effect.
     allowed_effects: Option<&'a BTreeSet<ToolEffect>>,
+    /// The reversibility input of an opted-in turn (issue #2999).
+    rev: Option<&'a RevTurn>,
+    /// The clock of the activity. It decides waiver expiry once per turn
+    /// (issue #3001).
+    now: Timestamp,
+}
+
+/// The input of the table layer of one turn (issues #2999 and #3001).
+struct Table<'a> {
+    /// The reversibility input of the turn.
+    rev: &'a RevTurn,
+    /// The waivers of the turn that the harness holds.
+    waivers: &'a [Waiver],
+    /// The clock of the activity.
+    now: Timestamp,
+}
+
+impl Table<'_> {
+    /// The decision of a call to `tool` of class `class` after the table
+    /// layer and the speculative rule (issue #3008). The app layers decided
+    /// `app`.
+    ///
+    /// When a live waiver lowers the cell, the index of the call joins
+    /// `turn.waived`. The workflow reads that index back, so it computes
+    /// the same table term on replay.
+    fn layer(
+        &self,
+        turn: &mut ModelTurn,
+        tool: &str,
+        class: &CallClass,
+        registered: bool,
+        app: ToolDecision,
+    ) -> ToolDecision {
+        let attended = self.rev.attended;
+        let index = u32::try_from(turn.decisions.len());
+        // An index that does not fit cannot be recorded, so it lowers
+        // nothing.
+        let lowered =
+            index.is_ok() && waived(tool, class, registered, self.waivers, attended, self.now);
+        if let (true, Ok(index)) = (lowered, index) {
+            turn.waived.push(index);
+        }
+        let modifiers = Modifiers {
+            waived: lowered,
+            attended,
+        };
+        let decision = with_table(self.rev.mode, app, class, modifiers);
+        with_run_rules(self.rev.mode, decision, class, self.rev.speculative)
+    }
 }
 
 /// The definition of `tool` that the model sees. Guidance replaces the
@@ -2157,7 +2337,7 @@ fn permits(builtins: &[Arc<dyn Tool>], allowed: Option<&BTreeSet<String>>, name:
 
 /// The stricter of two decisions: a deny, then an approval, then an allow.
 /// Two approvals keep the first reason.
-fn strictest(first: ToolDecision, second: ToolDecision) -> ToolDecision {
+pub(crate) fn strictest(first: ToolDecision, second: ToolDecision) -> ToolDecision {
     match (&first, &second) {
         (ToolDecision::Deny { .. }, _) => first,
         (_, ToolDecision::Deny { .. }) => second,
@@ -2188,10 +2368,18 @@ impl CacheTenant {
     }
 }
 
+/// Whether `tool` is the stand-in of a tool that the workflow runs itself.
+fn stand_in(tool: &dyn Tool) -> bool {
+    let any: &dyn std::any::Any = tool;
+    any.is::<WorkflowTool>()
+}
+
 /// A tool that the workflow runs itself, such as `schedule_followup`.
 ///
 /// The policy sees it as a known tool with the `Internal` effect. The harness
-/// never runs it.
+/// never runs it. Its reversibility class comes from the static table
+/// [`WORKFLOW_TOOLS`](crate::reversibility::WORKFLOW_TOOLS), keyed by name
+/// and task setting (issue #2991). So this stand-in declares nothing more.
 #[derive(Debug)]
 struct WorkflowTool(ToolDefinition);
 
@@ -2345,6 +2533,39 @@ fn fit_result(text: String, cap: u64) -> String {
     cut_bytes(text, max_tool_result_bytes(cap))
 }
 
+/// Fit an outcome that carries its live class under `cap` (issue #3000).
+///
+/// The share of [`max_tool_result_bytes`] reserves only the envelope of an
+/// outcome with no class. So an outcome that fits keeps its bytes.
+/// Otherwise the content is cut by the excess until the outcome fits. Without
+/// this cut the engine rejects the result, and `Shadow` changes the run.
+///
+/// A cap too small for the class drops the class. The outcome then counts as
+/// unclassified, which is the stricter reading. It fits, because its content
+/// fit before the class was added.
+fn fit_classified(outcome: &mut ToolOutcome, cap: u64) {
+    if cap == 0 || outcome.class.is_none() {
+        return;
+    }
+    loop {
+        let excess = crate::bounds::json_len(outcome).saturating_sub(cap);
+        if excess == 0 {
+            return;
+        }
+        if outcome.content.len() <= TRUNCATED.len() {
+            outcome.class = None;
+            return;
+        }
+        // Each cut byte removes at least one encoded byte, so each pass
+        // shortens the content.
+        let keep = outcome
+            .content
+            .len()
+            .saturating_sub(usize::try_from(excess).unwrap_or(usize::MAX));
+        outcome.content = cut_bytes(std::mem::take(&mut outcome.content), keep);
+    }
+}
+
 /// The error of an authorization request whose outcome passes the result
 /// cap (issue #2954).
 const AUTHORIZATION_TOO_LARGE: &str =
@@ -2440,6 +2661,7 @@ mod tests {
     use super::*;
     use crate::bounds::json_len;
     use crate::error::ErrorKind;
+    use crate::reversibility::{Basis, Reversibility};
 
     #[test]
     fn retryable_kinds_are_marked_retryable() {
@@ -2475,12 +2697,71 @@ mod tests {
         assert!(fit_result("x".repeat(100), 300).ends_with(TRUNCATED));
     }
 
+    /// An opted-in outcome also carries its class. The class must not push
+    /// a fitted outcome over the cap, or the engine rejects the result and
+    /// `Shadow` changes the run (issue #3000).
+    #[test]
+    fn a_classified_outcome_fits_the_result_cap() {
+        let mut class = CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Irreversible,
+            Basis::HarnessVerified,
+        );
+        class.declared = Some(Reversibility::Residue);
+        for cap in [512, 4096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+            let max = max_tool_result_bytes(cap);
+            for unit in ["x", "\u{0}", "é", "\""] {
+                for len in [max - 1, max, max + 1, 2 * max] {
+                    let text: String = unit.repeat(len).chars().take(len).collect();
+                    let mut outcome = ToolOutcome::ok(fit_result(text, cap));
+                    outcome.class = Some(class.clone());
+                    fit_classified(&mut outcome, cap);
+                    assert!(json_len(&outcome) <= cap, "{cap} {unit:?} {len}");
+                    assert_eq!(outcome.class.as_ref(), Some(&class), "{cap} {unit:?}");
+                }
+            }
+        }
+        // An outcome that fits keeps its content.
+        let mut short = ToolOutcome::ok("short".to_owned());
+        short.class = Some(class.clone());
+        let before = short.clone();
+        fit_classified(&mut short, 512);
+        assert_eq!(short, before);
+        // A cap too small for the class drops it. The outcome then counts as
+        // unclassified, which is the stricter reading.
+        let mut tiny = ToolOutcome::ok("x".repeat(40));
+        tiny.class = Some(class);
+        fit_classified(&mut tiny, 96);
+        assert!(json_len(&tiny) <= 96);
+        assert_eq!(tiny.class, None);
+    }
+
     #[test]
     fn a_zero_result_cap_is_no_cap() {
         // The engine reads a result cap of zero as no cap.
         assert_eq!(max_tool_result_bytes(0), usize::MAX);
         let text = "x".repeat(10_000);
         assert_eq!(fit_result(text.clone(), 0), text);
+    }
+
+    /// Phase 1 allows a ceiling of `Off` or `Shadow` only (issue #2997).
+    #[test]
+    fn the_harness_refuses_an_enforce_ceiling() {
+        let harness = || AgentHarness::new(Arc::new(NoModel));
+        assert_eq!(harness().rev_ceiling(), RevMode::Off, "the default");
+        for allowed in [RevMode::Off, RevMode::Shadow] {
+            let set = harness().reversibility_ceiling(allowed).unwrap();
+            assert_eq!(set.rev_ceiling(), allowed);
+        }
+        let refused = harness()
+            .reversibility_ceiling(RevMode::Enforce)
+            .unwrap_err();
+        assert_eq!(refused, CeilingRefused::EnforceNotYet);
+        assert!(refused.to_string().contains("phase 2"), "{refused}");
+        let refused = harness()
+            .reversibility_ceiling(RevMode::Unknown)
+            .unwrap_err();
+        assert_eq!(refused, CeilingRefused::Unknown);
     }
 
     #[test]
@@ -2506,6 +2787,8 @@ mod tests {
             releases: Vec::new(),
             oversized: false,
             interruptible: Vec::new(),
+            classes: Vec::new(),
+            waived: Vec::new(),
         }
     }
 

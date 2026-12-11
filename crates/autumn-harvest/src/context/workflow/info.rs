@@ -532,6 +532,24 @@ impl WorkflowContext {
         crate::telemetry::UserMetrics::new(&*self.metrics, self.is_replaying())
     }
 
+    /// Obtain the handle for the agent reversibility counters (issue #3009).
+    ///
+    /// The agent crate emits them once at the end of each run tree. The
+    /// handle sends nothing while the cycle replays. Its check is the
+    /// durable one of
+    /// [`publish_durable_progress`](Self::publish_durable_progress), so a
+    /// signal that waits at the cursor does not count as replay. With
+    /// telemetry off it reads no replay position.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal matcher mutex is poisoned.
+    #[must_use]
+    pub fn agent_reversibility_metrics(&self) -> crate::telemetry::AgentReversibilityMetrics<'_> {
+        let suppressed = !self.metrics.is_enabled() || self.durable_replay_suppresses();
+        crate::telemetry::AgentReversibilityMetrics::new(&*self.metrics, suppressed)
+    }
+
     /// Return the value of the named context header, or `None` if not set.
     ///
     /// Returns `None` (never panics) when `key` was never attached, including

@@ -1,0 +1,384 @@
+//! Reversibility of agent writes: the second axis beside [`ToolEffect`].
+//!
+//! [`ToolEffect`](crate::tool::ToolEffect) measures who can see a change.
+//! [`Reversibility`] says whether the harness can take the change back. The
+//! two form a product order with top `(External, Irreversible)`.
+//!
+//! Phase 0 of issue #2972 shipped these types. Phase 1 reads them in the
+//! model turn, the tool-call activity and the run tree under `Shadow`.
+//! `docs/design/DESIGN-2972.md` holds the model, and
+//! `docs/adr/0023-write-reversibility.md` records the decision.
+//!
+//! - [`Reversibility`], [`Basis`], [`CallClass`] and [`Residue`] go on the
+//!   wire. Each enum has a catch-all `Unknown` variant, and `Unknown` ranks
+//!   as top.
+//! - [`Confined`] and [`Builtin`] are sealed. Code outside this crate cannot
+//!   build them. [`Tool::confinement`] and [`Tool::builtin`] return them.
+//! - [`declared_class`] derives the [`CallClass`] that a tool declares. The
+//!   fixed lists [`HARNESS_VERIFIED`], [`TRUSTED_RETRIABLE`] and
+//!   [`LOCAL_BY_NAME`] name trusted built-ins. An entry needs the sealed
+//!   marker and the name.
+//! - [`WORKFLOW_TOOLS`] keys each tool that the workflow runs itself by its
+//!   name and its [`TaskSetting`]. [`WorkflowRun::class`] gives its class
+//!   from a static table, because the harness sees it only through a
+//!   generic stand-in.
+//! - [`lint_tool`] and [`startup_lint`] list each undeclared, clamped or
+//!   unsafe retriable app tool. The harness logs each finding when it
+//!   registers a tool, and changes no behaviour.
+//! - [`Role`] and [`Phase`] stay free of serde. The pure kernel reads them.
+//! - [`kernel`] holds the pure gate: the product order, the clamp, the
+//!   policy table, its modifiers and the final rule. It also holds the unit
+//!   rules: the roles, the phase machine, the outcome step and the
+//!   violation step. Verus proves both.
+//! - [`RevMode`], [`RevCall`], [`IrreversibleEffect`], [`OutcomeKind`],
+//!   [`UnknownOutcome`] and [`UnknownCause`] go on the call and outcome
+//!   payloads. An unset field is omitted, so an old payload keeps its bytes.
+//! - [`RevTurn`], [`Waiver`], [`WaiverSource`], [`UnitSeed`], [`SeedPhase`],
+//!   [`Demotion`] and [`RevCounters`] go on the model-turn request, the task,
+//!   the profile, the state and the report. They follow the same rule.
+//! - Phase 1 reads the mode once at run start and once at each durable op
+//!   start, behind the `agent_reversibility` patch (issue #2997).
+//!   [`effective`] takes the lower rank of the opt-in and the harness
+//!   ceiling. The harness refuses a ceiling above `Shadow` with
+//!   [`CeilingRefused`].
+//! - Phase 1 carries [`RevCounters`] in the run tree, the report and the
+//!   state of a durable agent (issue #2998). Each recorded call class
+//!   counts at its declared cell and basis. A run that is `Off` counts
+//!   nothing and reports `None`.
+//! - Phase 1 records the class of each call of an opted-in model turn and
+//!   adds the policy table as its own `Strictest` layer (issue #2999). Under
+//!   `Shadow` no decision changes, and the workflow counts each would-be
+//!   Ask or Deny. The kernel clamp `emit` keeps each class inside the vocab.
+//! - Phase 1 sends [`RevCall`] on each tool call of an opted-in run (issue
+//!   #3000). The tool-call activity records the live class on the outcome.
+//!   Under `Enforce` it refuses a live class above the bound with
+//!   [`EXCEEDS_BOUND`]. Under `Shadow` the call runs, and the outcome shows
+//!   the excess.
+//! - Phase 1 applies the table modifiers `attended` and the operator
+//!   waivers (issue #3001). The workflow keeps the waivers of each segment
+//!   with [`segment_waivers`] and [`mandate_waivers`]. The model-turn
+//!   activity decides liveness with [`waiver_live`] on its own clock. It
+//!   honours only a waiver that the harness holds.
+//! - Phase 1 keeps the unit of the pivot rule in the run tree (issue
+//!   #3002). The module `pivot` holds the unit state. The module `landing`
+//!   folds each call by the path that it took. Under `Shadow` the run
+//!   treats a pivot-rule Ask as approved, counts it and opens the next
+//!   unit.
+//! - Under `Enforce` the workflow parks a pivot-rule Ask with the boundary
+//!   text of `pivot::boundary_text` (issue #3003). Any approval, an `Edit`
+//!   included, opens the next unit. [`kernel::boundary`] decides it.
+//! - Each durable op opens a fresh unit, but a follow-up op continues the
+//!   unit that booked it (issue #3004). A booking writes a [`UnitSeed`]
+//!   with the phase that [`kernel::frozen`] gives. A missing seed starts
+//!   the follow-up `Committed` by [`kernel::resumed`].
+//! - A live class above the bound of its step is a violation (issue
+//!   #3005). It raises the phase and demotes the tool. The gate reads a
+//!   demoted tool at the top cell until a [`DemotionClear`] of the
+//!   operator clears its entry.
+//! - Under `Enforce` the fan-out bound of a round is 1, by
+//!   [`kernel::fan_out_bound`], so each delegation runs inline (issue
+//!   #3006). Under `Shadow` each sibling counts as one opaque P step of
+//!   the parent unit.
+//! - A durable-peer Ask is one opaque P step in every mode (issue #3007).
+//!   It folds once, when its message goes out, and its reply folds as not
+//!   run. A run with a read-only mandate refuses each `Internal` call that
+//!   is not Local, by [`kernel::receiver_refuses`]. Under `Enforce` the
+//!   workflow denies the call with [`RECEIVER_READ_ONLY`]. Under `Shadow`
+//!   it counts the call in `receiver_refusals`.
+//! - A draw or a probe is speculative (issue #3008). It may dispatch only
+//!   a call that the harness discards, by [`kernel::speculative_refuses`].
+//!   Under `Enforce` the activity denies each other call with
+//!   [`SPECULATIVE`], and a draw keeps only the `ReadOnly` effect. Under
+//!   `Shadow` the workflow counts each such call in
+//!   `speculative_refusals`. A `sweep` call or a draw batch that may write
+//!   is one opaque P step.
+//! - Workflow code emits the counters as the `harvest.agent.reversibility.*`
+//!   metrics, once at the end of each run tree (issue #3009). The durable
+//!   replay check gates the emit, so a replay sends nothing. A run that is
+//!   `Off` emits nothing. The module `metrics` holds the projection.
+//!
+//! [`ToolEffect`]: crate::tool::ToolEffect
+//! [`Tool::confinement`]: crate::tool::Tool::confinement
+//! [`Tool::builtin`]: crate::tool::Tool::builtin
+
+mod builtin;
+mod call;
+#[cfg(test)]
+mod carrier_tests;
+mod class;
+mod counters;
+mod demotion;
+pub mod kernel;
+pub(crate) mod landing;
+mod lint;
+mod marker;
+pub(crate) mod metrics;
+mod mode;
+pub(crate) mod pivot;
+mod turn;
+mod unit;
+mod waiver;
+mod wire;
+mod workflow_run;
+
+pub use builtin::{
+    Entry, HARNESS_VERIFIED, LOCAL_BY_NAME, TRUSTED_RETRIABLE, declared_class, local_by_name,
+};
+pub use call::{EXCEEDS_BOUND, UNREADABLE_BOUND};
+pub(crate) use call::{recheck, rev_call};
+pub use class::{Basis, CallClass, Residue, Reversibility};
+pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
+pub use demotion::{
+    ClearRefused, ClearTarget, DemotionClear, SIGNAL_DEMOTION_CLEAR, apply_clear,
+    apply_clear_payload, is_demoted,
+};
+pub(crate) use demotion::{demote, demoted_class};
+pub(crate) use lint::log_lint;
+pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
+pub use marker::{Builtin, Confined};
+pub use mode::{CeilingRefused, effective};
+pub(crate) use mode::{RevRun, check_ceiling, read_mode};
+#[cfg(test)]
+pub(crate) use turn::UNCLASSIFIED;
+pub(crate) use turn::{
+    Bound, Modifiers, NO_DECISION, Own, RunRules, bounds, read_turn, recorded_class, run_rule,
+    table_term, waived, with_run_rules, with_table,
+};
+pub use turn::{RECEIVER_READ_ONLY, SPECULATIVE};
+pub use unit::{Phase, Role};
+pub use waiver::{
+    Waiver, WaiverRefused, WaiverSource, check_waiver, mandate_waivers, mcp_key, native_key,
+    segment_waivers, waiver_live,
+};
+pub use wire::{
+    Demotion, IrreversibleEffect, OutcomeKind, RevCall, RevMode, RevTurn, SeedPhase, UnitSeed,
+    UnknownCause, UnknownOutcome,
+};
+pub use workflow_run::{
+    Case, TaskSetting, WORKFLOW_TOOLS, WorkflowRun, read_only_draws, workflow_run,
+};
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{Basis, CallClass, Residue, Reversibility};
+    use crate::tool::ToolEffect;
+
+    fn decode<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+        serde_json::from_value(value).expect("the value decodes")
+    }
+
+    fn encode<T: serde::Serialize>(value: &T) -> serde_json::Value {
+        serde_json::to_value(value).expect("the value encodes")
+    }
+
+    fn every_basis() -> [Basis; 5] {
+        [
+            Basis::HarnessVerified,
+            Basis::CapabilityDerived,
+            Basis::Probed {
+                evidence: "probe.v1".to_owned(),
+            },
+            Basis::Declared,
+            Basis::Unknown,
+        ]
+    }
+
+    fn every_residue() -> [Residue; 6] {
+        let code = || "swarm.lease".to_owned();
+        [
+            Residue::Observation { code: code() },
+            Residue::Interleaving { code: code() },
+            Residue::Capture { code: code() },
+            Residue::Capability { code: code() },
+            Residue::SideChannel { code: code() },
+            Residue::Unknown,
+        ]
+    }
+
+    fn sample_class() -> CallClass {
+        CallClass {
+            scope: ToolEffect::Write,
+            class: Reversibility::Irreversible,
+            basis: Basis::Declared,
+            retriable: false,
+            confined: false,
+            declared: None,
+        }
+    }
+
+    #[test]
+    fn unknown_values_decode_to_their_catch_all() {
+        let class: Reversibility = decode(json!("future_x"));
+        assert_eq!(class, Reversibility::Unknown);
+
+        let basis: Basis = decode(json!({"kind": "future_kind"}));
+        assert_eq!(basis, Basis::Unknown);
+        let basis: Basis = decode(json!({"kind": "future_kind", "evidence": "x"}));
+        assert_eq!(basis, Basis::Unknown);
+
+        let residue: Residue = decode(json!({"kind": "future_kind"}));
+        assert_eq!(residue, Residue::Unknown);
+        let residue: Residue = decode(json!({"kind": "future_kind", "code": "x"}));
+        assert_eq!(residue, Residue::Unknown);
+
+        let call: CallClass = decode(json!({
+            "scope": "write",
+            "class": "future_x",
+            "basis": {"kind": "future_kind"},
+            "retriable": false,
+            "confined": false,
+            "declared": "future_y",
+        }));
+        assert_eq!(call.class, Reversibility::Unknown);
+        assert_eq!(call.basis, Basis::Unknown);
+        assert_eq!(call.declared, Some(Reversibility::Unknown));
+    }
+
+    #[test]
+    fn a_missing_kind_or_code_fails_the_decode() {
+        assert!(serde_json::from_value::<Basis>(json!({})).is_err());
+        assert!(serde_json::from_value::<Residue>(json!({"code": "x"})).is_err());
+        assert!(serde_json::from_value::<Residue>(json!({"kind": "capture"})).is_err());
+        let probed = json!({"kind": "probed"});
+        assert!(serde_json::from_value::<Basis>(probed).is_err());
+    }
+
+    #[test]
+    fn the_class_order_puts_unknown_on_top() {
+        let ranks = [
+            Reversibility::Clean,
+            Reversibility::Residue,
+            Reversibility::Irreversible,
+            Reversibility::Unknown,
+        ]
+        .map(Reversibility::rank);
+        assert_eq!(ranks, [0, 1, 2, 3]);
+        let known = Reversibility::KNOWN.map(Reversibility::rank);
+        assert!(known.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            known
+                .iter()
+                .all(|rank| *rank < Reversibility::Unknown.rank())
+        );
+    }
+
+    #[test]
+    fn the_basis_trust_order_puts_unknown_last() {
+        let ranks = every_basis().map(|basis| basis.trust_rank());
+        assert_eq!(ranks, [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn known_values_round_trip_in_their_wire_shape() {
+        for (class, name) in
+            Reversibility::KNOWN
+                .into_iter()
+                .zip(["clean", "residue", "irreversible"])
+        {
+            assert_eq!(encode(&class), json!(name));
+            assert_eq!(class.as_str(), name);
+            assert_eq!(decode::<Reversibility>(json!(name)), class);
+        }
+
+        let names = [
+            "harness_verified",
+            "capability_derived",
+            "probed",
+            "declared",
+            "unknown",
+        ];
+        for (basis, name) in every_basis().into_iter().zip(names) {
+            let wire = encode(&basis);
+            assert_eq!(wire["kind"], json!(name));
+            assert_eq!(decode::<Basis>(wire), basis);
+        }
+        let probed = Basis::Probed {
+            evidence: "probe.v1".to_owned(),
+        };
+        assert_eq!(
+            encode(&probed),
+            json!({"kind": "probed", "evidence": "probe.v1"}),
+        );
+
+        let names = [
+            "observation",
+            "interleaving",
+            "capture",
+            "capability",
+            "side_channel",
+            "unknown",
+        ];
+        for (residue, name) in every_residue().into_iter().zip(names) {
+            let wire = encode(&residue);
+            assert_eq!(wire["kind"], json!(name));
+            assert_eq!(decode::<Residue>(wire), residue);
+        }
+        let side = Residue::SideChannel {
+            code: "swarm.lease".to_owned(),
+        };
+        assert_eq!(
+            encode(&side),
+            json!({"kind": "side_channel", "code": "swarm.lease"}),
+        );
+    }
+
+    #[test]
+    fn a_residue_exposes_its_fixed_code() {
+        for residue in every_residue() {
+            let expected = (residue != Residue::Unknown).then_some("swarm.lease");
+            assert_eq!(residue.code(), expected);
+        }
+    }
+
+    #[test]
+    fn a_call_class_omits_an_unset_declared_class() {
+        let class = sample_class();
+        let wire = encode(&class);
+        assert_eq!(
+            wire,
+            json!({
+                "scope": "write",
+                "class": "irreversible",
+                "basis": {"kind": "declared"},
+                "retriable": false,
+                "confined": false,
+            }),
+        );
+        assert_eq!(decode::<CallClass>(wire), class);
+
+        let declared = CallClass {
+            declared: Some(Reversibility::Clean),
+            ..sample_class()
+        };
+        let wire = encode(&declared);
+        assert_eq!(wire["declared"], json!("clean"));
+        assert_eq!(decode::<CallClass>(wire), declared);
+    }
+
+    #[test]
+    fn a_call_class_with_no_retriable_reads_as_not_retriable() {
+        let call: CallClass = decode(json!({
+            "scope": "internal",
+            "class": "clean",
+            "basis": {"kind": "harness_verified"},
+            "confined": true,
+        }));
+        assert!(!call.retriable);
+        assert_eq!(call.declared, None);
+        assert_eq!(call.scope, ToolEffect::Internal);
+    }
+
+    #[test]
+    fn a_call_class_keeps_the_strict_scope() {
+        let wire = json!({
+            "scope": "future_scope",
+            "class": "clean",
+            "basis": {"kind": "declared"},
+            "retriable": false,
+            "confined": false,
+        });
+        assert!(serde_json::from_value::<CallClass>(wire).is_err());
+    }
+}

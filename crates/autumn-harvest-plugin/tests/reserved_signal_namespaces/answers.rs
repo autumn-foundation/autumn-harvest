@@ -113,6 +113,7 @@ async fn the_approval_route_refuses_a_wrong_name_and_an_undecodable_payload() {
         "tool_reconcile:0:c1",
         "tool_undo:0:c1",
         "undo_request:0:c1",
+        "tool_demotion:clear",
     ];
     for name in wrong_names {
         let before = fixture.failed_rows(admin.actor()).await.len();
@@ -238,6 +239,100 @@ async fn the_answer_routes_need_the_answer_grant() {
         }
         let rows = fixture.rows(caller.actor(), OP_WORKFLOW_AGENT_ANSWER).await;
         assert_eq!(rows.len(), cases.len(), "one row per request: {rows:?}");
+    }
+    assert_eq!(fixture.signals(exec_id).await, expected);
+}
+
+/// A demotion clear payload for the native tool `send`.
+fn clear(violations: u32) -> Value {
+    json!({
+        "target": {"kind": "native", "tool": "send", "violations": violations},
+        "cleared_by": "forged",
+        "reason": "the tool was fixed",
+    })
+}
+
+/// The demotion route (issue #3005) needs the answer grant, takes the
+/// `tool_demotion:` names only and refuses an undecodable clear. It stamps
+/// the audit actor as `cleared_by`, over the value that the client sent.
+/// Each request writes one `workflow.agent_answer` row.
+#[tokio::test]
+async fn the_demotion_route_stamps_the_actor_and_needs_the_grant() {
+    let fixture = Fixture::new().await;
+    let exec_id = fixture.seed_run(SWS_WORKFLOW, "answer-5", "RUNNING").await;
+    let exec = exec_id.to_string();
+    let name = "tool_demotion:clear";
+    let mutate = &fixture.callers[0];
+    for uri in [
+        answer_uri(&exec, "demotion", name),
+        answer_by_id_uri(SWS_WORKFLOW, "answer-5", "demotion", name),
+    ] {
+        let (status, body) = fixture.send(Call::new(&uri, clear(1), mutate)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+    }
+    assert!(
+        fixture
+            .rows(mutate.actor(), OP_WORKFLOW_AGENT_ANSWER)
+            .await
+            .is_empty(),
+        "the scope layer refuses before the handler runs"
+    );
+
+    let admin = &fixture.callers[1];
+    let uri = answer_uri(&exec, "demotion", "tool_approval:0:0:c1");
+    let (status, body) = fixture.send(Call::new(&uri, clear(1), admin)).await;
+    assert_bad_answer(status, &body, ANSWER_KIND_MISMATCH, "demotion");
+    let undecodable = [
+        approve(),
+        json!({}),
+        json!({"target": {"kind": "all"}}),
+        json!({"target": {"kind": "native", "tool": "send"}}),
+    ];
+    for payload in undecodable {
+        let uri = answer_uri(&exec, "demotion", name);
+        let (status, body) = fixture.send(Call::new(&uri, payload.clone(), admin)).await;
+        assert_bad_answer(status, &body, UNDECODABLE_ANSWER, "demotion");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|m| m.contains("DemotionClear")),
+            "{payload}: {body}"
+        );
+    }
+    assert_eq!(fixture.signals(exec_id).await, vec![], "no signal lands");
+    assert_eq!(
+        fixture.failed_rows(admin.actor()).await.len(),
+        5,
+        "one failed row per refusal"
+    );
+
+    let mut expected = Vec::new();
+    for caller in &fixture.callers[1..] {
+        for uri in [
+            answer_uri(&exec, "demotion", name),
+            answer_by_id_uri(SWS_WORKFLOW, "answer-5", "demotion", name),
+        ] {
+            let before = fixture.rows(caller.actor(), OP_WORKFLOW_AGENT_ANSWER).await;
+            let (status, body) = fixture.send(Call::new(&uri, clear(2), caller)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{uri}: {body}");
+            assert_eq!(body["signal_delivered"], json!(true), "{body}");
+            let mut payload = clear(2);
+            payload["cleared_by"] = json!(caller.actor());
+            expected.push(StoredSignal {
+                name: name.to_string(),
+                payload,
+                key: None,
+            });
+            let rows = fixture.rows(caller.actor(), OP_WORKFLOW_AGENT_ANSWER).await;
+            assert_eq!(rows.len(), before.len() + 1, "one row per request");
+            let row = rows.first().expect("one row per answer");
+            assert_eq!(row.status, STATUS_SUCCEEDED, "{row:?}");
+            assert!(
+                row.route_or_command
+                    .ends_with("/agent-answers/demotion/tool_demotion:clear"),
+                "{row:?}"
+            );
+        }
     }
     assert_eq!(fixture.signals(exec_id).await, expected);
 }

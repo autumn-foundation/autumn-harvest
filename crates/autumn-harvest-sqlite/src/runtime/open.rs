@@ -222,6 +222,7 @@ impl SqliteRuntime {
             local_activities: HashSet::new(),
             claim_sync,
             history_cache: HistoryCache::new(DEFAULT_HISTORY_CACHE_BYTES),
+            metrics: std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics),
         })
     }
 
@@ -314,6 +315,42 @@ impl SqliteRuntime {
     /// empty, so `ctx.state::<T>()` returns `None`.
     pub fn set_shared_state(&mut self, state: SharedState) {
         self.shared_state = state;
+    }
+
+    /// Set the metrics recorder of workflow code (issue #3009).
+    ///
+    /// `ctx.metrics()` in a workflow and the engine counters that workflow
+    /// code emits, such as `harvest.agent.reversibility.*`, go to it. Both
+    /// skip a replayed cycle. The default recorder drops every sample.
+    /// Activities, queries and update replays still record nothing.
+    pub fn set_metrics(
+        &mut self,
+        metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    ) {
+        self.metrics = metrics;
+    }
+
+    /// Add `value` to the app state that `ctx.state::<T>()` returns (issue
+    /// #2997). It keeps every other value and replaces a value of type `T`.
+    ///
+    /// A library that registers against a runtime uses it, so it never
+    /// drops the state of the app. A later
+    /// [`set_shared_state`](Self::set_shared_state) replaces the whole map.
+    ///
+    /// # Errors
+    ///
+    /// Gives `value` back when another owner still holds the map, for
+    /// example a clone that the app kept after `set_shared_state`. The map
+    /// then cannot change.
+    pub fn insert_shared_state<T: std::any::Any + Send + Sync>(
+        &mut self,
+        value: T,
+    ) -> Result<(), T> {
+        let Some(map) = std::sync::Arc::get_mut(&mut self.shared_state) else {
+            return Err(value);
+        };
+        map.insert(std::any::TypeId::of::<T>(), Box::new(value));
+        Ok(())
     }
 
     /// The event cap per run (issue #2023). `None` is unlimited.
