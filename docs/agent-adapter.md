@@ -4521,6 +4521,13 @@ of a confined tool or a trusted read, and `ErrorKind::Refused` from a
 compiled-in tool are `no_effect`. Any other tool error is `unknown`, because
 the tool may have acted first. A run that does not opt in records no kind.
 
+A run that passed the `agent_reversibility_unknown` patch folds each call
+into its unit by that kind (issue #3022). A `no_effect` or
+`awaiting_authorization` call changes nothing. An `unknown` call is P for a
+shared tool. An outcome with no kind reads as `unknown` when it is an
+error, and as `effect` otherwise. A kind that the binary does not know
+fails the workflow task, so a newer worker can run it.
+
 **`attended` and waivers.** Two modifiers lower a table Ask to Allow. They
 never lower a Deny, and the pivot rule ignores them.
 

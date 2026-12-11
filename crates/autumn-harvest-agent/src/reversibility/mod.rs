@@ -104,6 +104,10 @@
 //!   opted-in call (issue #3017). The module `outcome` reads the trusted
 //!   bases from the live class and asks [`kernel::classify_outcome`]. A
 //!   request with no `rev` gets no kind, so its bytes do not change.
+//! - A run that passed the `agent_reversibility_unknown` patch folds each
+//!   call by its recorded kind (issue #3022). The module `landing` reads
+//!   the kind, maps a missing kind by `is_error`, and fails the workflow
+//!   task on a catch-all value (hub M7).
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement

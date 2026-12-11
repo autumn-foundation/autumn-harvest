@@ -276,3 +276,37 @@ app that needs the old at-least-once runs for every tool sets
 `AgentHarness::rerun_in_doubt(true)`. The guard then stays off, and a
 write can run twice. On SQLite, call `set_shared_state` before
 `sqlite::register`.
+
+## 8. The workflow reads the outcome kind — BEHAVIOUR CHANGE
+
+**What changed.** A run that passed the `agent_reversibility_unknown`
+patch of section 6 now folds each tool call by its recorded
+`ToolOutcome.kind` (issue #3022). Before, the workflow read every error as
+an unknown outcome.
+
+- `no_effect` and `awaiting_authorization` change nothing in the unit of
+  the pivot rule. So a refusal, a refused input and a failure of a
+  confined tool no longer commit a unit, and the activity refusal of a
+  class above its bound is no violation.
+- `effect` takes the role of its live class. An `effect` with no class
+  reads as `unknown`.
+- `unknown` is P for a shared call. A Local call stays Local.
+- An outcome with no kind, from an older worker or a result cap that
+  dropped it, reads as `unknown` when it is an error, and as `effect`
+  otherwise.
+- A kind or an unknown-outcome cause that the binary does not know fails
+  the workflow task. The engine dispatches the task again, up to
+  `workflow_panic_max_attempts`, so a newer worker can run it.
+
+A run with no opt-in, a run under the mode `Off` and a run that read its
+mode before section 6 keep the rule of phase 1. Their histories replay
+strictly.
+
+**Who is affected.** An app that sets the reversibility opt-in under a
+`Shadow` ceiling. Its `AgentReport.reversibility` counters and its
+`harvest.agent.reversibility.*` metrics can show fewer units, pivot asks
+and violations, because a call that changed nothing no longer counts.
+
+**What to do.** Nothing for a fleet on one release. Drain the workers of
+an older release before you raise the ceiling, as section 6 says. A worker
+that sends an unknown kind then always meets a worker that knows it.

@@ -13,7 +13,7 @@
 //!   [`UnitState::dispatch`] opens the next unit when a person approves
 //!   that Ask. Under `Shadow` the run treats each such Ask as approved.
 //! - [`UnitState::settle`] moves the phase on the outcome role and the
-//!   violation that [`fold_v1`](super::landing::fold_v1) gives.
+//!   violation that [`fold`](super::landing::fold) gives.
 //!
 //! Nothing here is recorded. The workflow rebuilds the state from the
 //! recorded classes and outcomes on replay. A run with the mode `Off`
@@ -163,7 +163,7 @@ impl UnitState {
 
     /// Move the unit on the outcome of a call.
     ///
-    /// `role` and `violation` come from `fold_v1`. The phase moves by
+    /// `role` and `violation` come from `fold`. The phase moves by
     /// [`kernel::settle`], so it never goes down. A shared role adds a
     /// step. A violation adds one to the count of the unit and to the
     /// observational `rev.violations`, which no gate reads.

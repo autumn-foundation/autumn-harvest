@@ -114,8 +114,9 @@ impl IrreversibleEffect {
 
 /// Whether a tool call took effect, as the call reports it.
 ///
-/// Phase 2 of issue #2972 first produces it. `Other` is the catch-all, and
-/// the workflow reads it as an unknown outcome.
+/// Phase 2 of issue #2972 first produces it. `Other` is the catch-all. A
+/// workflow that reads it fails the workflow task through the
+/// contained-panic path, so a newer worker can run it (hub M7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeKind {
@@ -160,7 +161,8 @@ pub enum UnknownCause {
     Rerun,
     /// An interrupt cancelled the call while it ran.
     Interrupted,
-    /// A cause that this binary does not know.
+    /// A cause that this binary does not know. A workflow that reads it
+    /// on an `Unknown` kind fails the workflow task (hub M7).
     #[serde(other)]
     Other,
 }

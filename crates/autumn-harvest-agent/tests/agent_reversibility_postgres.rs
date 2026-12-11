@@ -276,8 +276,8 @@ async fn start_and_quarantine(
         .expect("the quarantine writes a dead letter")
 }
 
-/// The record row of issue #3020. A tool call that a dead worker started,
-/// then a quarantine at threshold 1 and a redrive: the redriven call sees
+/// The record row of issue #3020. A dead worker starts a tool call. A
+/// quarantine at threshold 1 and a redrive follow. The redriven call sees
 /// the earlier start and does not run the tool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_redriven_write_does_not_run_again() {

@@ -3631,6 +3631,159 @@ mod units {
     }
 }
 
+/// The workflow reads the recorded outcome kind (issue #3022).
+///
+/// A run that passed the `agent_reversibility_unknown` patch folds each
+/// call by its recorded kind. An `Unknown` outcome is P. A `NoEffect`
+/// refusal lands nothing, where phase 1 read every error as `Unknown`.
+#[cfg(feature = "sqlite")]
+mod outcome_kinds {
+    use std::sync::Arc;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::Reversibility;
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, ChatRequest, ContentPart, ErrorKind, FnTool, RevMode,
+        Tool, ToolEffect, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use crate::common::{Reply, TryFnModel, answer, calls, runtime};
+
+    /// An app tool with `uses_workspace()` that declares `Clean` at
+    /// `Write`. It fails each call with an error of `kind`.
+    fn workspace_tool(name: &str, kind: ErrorKind) -> Arc<dyn Tool> {
+        FnTool::new(
+            name,
+            "Edits files.",
+            json!({"type": "object"}),
+            move |_| async move { Err::<Value, _>(AgentError::new(kind, "the edit failed")) },
+        )
+        .effect(ToolEffect::Write)
+        .reversibility(Reversibility::Clean)
+        .uses_workspace()
+        .shared()
+    }
+
+    /// An app email tool. It declares `Irreversible` at `External`, so it
+    /// is P.
+    fn email() -> Arc<dyn Tool> {
+        FnTool::new(
+            "email",
+            "Send an email.",
+            json!({"type": "object"}),
+            |_| async { Ok(json!("sent")) },
+        )
+        .effect(ToolEffect::External)
+        .reversibility(Reversibility::Irreversible)
+        .shared()
+    }
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A model that calls `first`, then `email`, one call per turn, then
+    /// answers.
+    fn model(first: &'static str) -> Arc<TryFnModel> {
+        TryFnModel::new(move |request| -> Reply {
+            match results(request) {
+                0 => calls(&[("w1", first, json!({}))], 1),
+                1 => calls(&[("e1", "email", json!({}))], 1),
+                _ => answer("done", 1),
+            }
+        })
+    }
+
+    /// A `Shadow` harness whose `edit` tool fails with a tool error and
+    /// whose `check` tool refuses its input.
+    fn harness(first: &'static str) -> AgentHarness {
+        AgentHarness::new(model(first))
+            .tool(workspace_tool("edit", ErrorKind::Tool))
+            .tool(workspace_tool("check", ErrorKind::Refused))
+            .tool(email())
+            .reversibility_ceiling(RevMode::Shadow)
+            .unwrap()
+    }
+
+    /// The recorded kind of each tool-call outcome in `events`.
+    fn kinds(events: &[WorkflowEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityCompleted { output, .. }
+                    if output.get("is_error").is_some() =>
+                {
+                    Some(output["kind"].clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Run `first`, then `email`, under `Shadow` to the end. Returns the
+    /// counters of the report and the recorded kinds, after a strict
+    /// replay of the history.
+    async fn run(first: &'static str) -> (Value, Vec<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(first));
+        let mut task = AgentTask::new("go");
+        task.reversibility = Some(RevMode::Shadow);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let RunState::Completed(output) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("a Shadow run parks no call");
+        };
+        let events: Vec<WorkflowEvent> = rt.load_history(exec).unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                WorkflowEvent::MarkerRecorded { name, .. } if name == "patch:agent_reversibility_unknown"
+            )),
+            "the run passed the phase 2 patch"
+        );
+        let recorded = kinds(&events);
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(first))
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+        (output["reversibility"].clone(), recorded)
+    }
+
+    /// Record row of issue #3022, the failing test of the ticket. An app
+    /// tool with `uses_workspace()` that declares `Clean` meets an
+    /// `Unknown` outcome. Its role is P, so it commits the unit. The email
+    /// after it then meets a pivot Ask, and the approval that `Shadow`
+    /// assumes opens unit 2.
+    ///
+    /// The same tool with a `Refused` error records `NoEffect`. It lands
+    /// nothing, so the email is the first pivot of the unit, and the run
+    /// keeps one unit. Phase 1 read that error as `Unknown`, which opened
+    /// a second unit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unknown_outcome_of_a_clean_workspace_tool_is_p() {
+        let (counted, recorded) = run("edit").await;
+        assert_eq!(recorded, [json!("unknown"), json!("effect")]);
+        assert_eq!(counted["units"], json!(2), "{counted}");
+        let (counted, recorded) = run("check").await;
+        assert_eq!(recorded, [json!("no_effect"), json!("effect")]);
+        assert_eq!(counted["units"], json!(1), "{counted}");
+    }
+}
+
 /// The units of the ops of a durable agent (issue #3004), `Shadow` half.
 ///
 /// A message, a peer message and a tick each open a fresh unit. A steer

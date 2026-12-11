@@ -638,6 +638,29 @@ unsupported while any run has `agent_unknown_outcome` set.
   patch. Two of them opt in to `Shadow`. Each one replays strictly on a
   worker with a `Shadow` or an `Enforce` ceiling.
 
+**As built (#3022).**
+
+- `reversibility::landing::read_kind` is the one read of a recorded kind
+  in workflow code. It returns `None` when the mode is `Off` or the run
+  did not pass `RevRun.unknown_outcome`. The caller then keeps
+  `landed_v1`, so a run that crossed the deploy keeps the phase 1 mapping.
+- An outcome with no kind maps to `Unknown` when `is_error`, and to
+  `Effect` otherwise, under `Shadow` and `Enforce` (K3). The read writes
+  no kind back and keeps no facts, so a derived `Unknown` is not
+  reconcilable. `ReadKind.derived` marks it, so a later reader can count
+  it under `Shadow` only.
+- `landing::landed` maps the read kind as the phase 1 record says.
+  `NoEffect` and `AwaitingAuthorization` give `Nothing`. `Effect` with a
+  class gives `Effect`, and with no class gives `Unknown`. `Unknown` gives
+  `Unknown`, which the unit fold reads as P.
+- `landing::fold` takes the run, and `UnitStep::finish` passes
+  `Tree.mode`. A workflow-run tool keeps its bound as its class.
+- `OutcomeKind::Other`, and `UnknownCause::Other` on an `Unknown` kind,
+  fail the workflow task through `mode::contained_panic` (M7). Facts on
+  another kind are not read, so they never fail a task.
+- Under the patch the `Enforce` refusal of a class above its bound is
+  `NoEffect`. It lands nothing and is no violation.
+
 ## 7. Verus proof targets
 
 The proofs go in `formal/verus/src/agent_reversibility.rs`. The kernel

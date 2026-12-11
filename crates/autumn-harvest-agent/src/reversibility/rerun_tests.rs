@@ -359,7 +359,7 @@ async fn a_harness_refusal_wins_over_the_guard() {
 }
 
 /// The outcome of a refused re-run fits a small result cap, and keeps its
-/// kind (lesson of phase 1: a new field must fit under the cap).
+/// kind. A lesson of phase 1 is that a new field must fit under the cap.
 #[tokio::test]
 async fn a_refused_rerun_fits_a_small_cap() {
     for cap in [512_u64, 1024, 2048] {

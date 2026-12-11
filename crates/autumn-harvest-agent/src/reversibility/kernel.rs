@@ -391,11 +391,12 @@ pub const fn exceeds(live: Cell, live_retriable: bool, bound: Cell, bound_retria
 ///
 /// - `NoEffect` and `AwaitingAuthorization` are [`Landed::Nothing`].
 /// - `Effect` is [`Landed::Effect`].
-/// - `Unknown`, an interrupted shared call and the catch-all kind are
-///   [`Landed::Unknown`].
-/// - Each phase 1 outcome has no kind, so `landing::landed_v1` reads the
-///   path of the call. It maps an error, or a ran outcome with no class, to
-///   [`Landed::Unknown`]. A ran outcome with a class is [`Landed::Effect`].
+/// - `Unknown` and an interrupted shared call are [`Landed::Unknown`]. The
+///   workflow fails its task on the catch-all kind before it lands.
+/// - A run without the phase 2 patch reads no kind, so `landing::landed_v1`
+///   reads the path of the call. It maps an error, or a ran outcome with no
+///   class, to [`Landed::Unknown`]. A ran outcome with a class is
+///   [`Landed::Effect`]. `landing::landed` reads the kind (issue #3022).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Landed {
     /// The call changed nothing.

@@ -77,7 +77,7 @@ use crate::message::{
 };
 use crate::policy::ToolDecision;
 use crate::reversibility::kernel::{self, Gate};
-use crate::reversibility::landing::{Reached, fold_v1};
+use crate::reversibility::landing::{Reached, fold};
 use crate::reversibility::metrics;
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
@@ -2710,9 +2710,12 @@ impl<'a> UnitStep<'a> {
     /// the tree. It also demotes the tool, so later turns gate it at the
     /// top cell (issue #3005). Calls later in the same turn keep the bound
     /// that the gate read at the start of the round.
+    ///
+    /// A run that passed the phase 2 patch folds the recorded kind of the
+    /// outcome (issue #3022). Any other run keeps the landing of phase 1.
     fn finish(step: Option<Self>, tree: &mut Tree, reached: Reached<'_>) {
         if let Some(step) = step {
-            let (role, violation) = fold_v1(step.bound, &reached, step.unapproved);
+            let (role, violation) = fold(step.bound, &reached, step.unapproved, tree.mode);
             // A sent durable-peer Ask is one opaque step (issue #3007), and so
             // is a started sweep whose draws may do more than read (issue
             // #3008). A Local sweep is no opaque P step.
@@ -5604,6 +5607,83 @@ mod tests {
         let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&dropped));
         assert_eq!(tree.rev.unclassified_outcomes, 1);
+    }
+
+    /// Issue #3022. A run that passed the phase 2 patch folds the recorded
+    /// kind. A `NoEffect` error keeps the unit `Open`, where a run without
+    /// the patch reads it as `Unknown` and commits. An `Unknown` kind
+    /// commits in both.
+    #[test]
+    fn a_patched_run_folds_the_recorded_kind() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, OutcomeKind, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let email = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = Bound {
+            class: Some(email.clone()),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut refused = ToolOutcome::error("refused");
+        refused.class = Some(email.clone());
+        refused.kind = Some(OutcomeKind::NoEffect);
+        let mut unknown = ToolOutcome::error("timed out");
+        unknown.class = Some(email);
+        unknown.kind = Some(OutcomeKind::Unknown);
+        for (patched, outcome, phase) in [
+            (true, &refused, Phase::Open),
+            (false, &refused, Phase::Committed),
+            (true, &unknown, Phase::Committed),
+            (false, &unknown, Phase::Committed),
+        ] {
+            let mode = RevRun {
+                unknown_outcome: patched,
+                ..SHADOW
+            };
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            tree.unit = UnitState::first(mode, &mut tree.rev);
+            let step = UnitStep::start(&mut tree, slot, "email", false);
+            UnitStep::finish(step, &mut tree, Path::Ran.reached(outcome));
+            assert_eq!(tree.unit.phase, phase, "{patched} {:?}", outcome.kind);
+        }
+    }
+
+    /// Hub M7. A run that passed the phase 2 patch fails the workflow task
+    /// on a recorded catch-all kind.
+    #[test]
+    #[should_panic(expected = "does not know")]
+    fn a_patched_run_fails_the_task_on_a_catch_all_kind() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Bound, OutcomeKind};
+        let bound = Bound {
+            class: None,
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mode = RevRun {
+            unknown_outcome: true,
+            ..SHADOW
+        };
+        let mut tree = bare_tree();
+        tree.mode = mode;
+        tree.unit = UnitState::first(mode, &mut tree.rev);
+        let mut outcome = ToolOutcome::ok("sent");
+        outcome.kind = Some(OutcomeKind::Other);
+        let step = UnitStep::start(&mut tree, slot, "email", false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
     }
 
     /// Issue #3003. Under `Enforce` the workflow parks a pivot-rule Ask
