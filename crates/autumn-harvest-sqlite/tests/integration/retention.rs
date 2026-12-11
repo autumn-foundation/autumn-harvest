@@ -26,6 +26,15 @@ async fn busy(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// Opens a worker session and leaves it open, so the run end breaks it.
+#[workflow]
+async fn holds_a_session(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+    ctx.create_session(SessionOptions::new("default"))
+        .await
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
 #[workflow]
 async fn echo(_ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
     Ok(n)
@@ -47,6 +56,7 @@ fn runtime(path: &std::path::Path) -> SqliteRuntime {
     let mut rt = SqliteRuntime::open(path).unwrap();
     rt.register_workflow(&busy_info());
     rt.register_workflow(&echo_info());
+    rt.register_workflow(&holds_a_session_info());
     rt.register_activity_raw("work", ActivitySpec::new(1, Ok));
     rt
 }
@@ -242,4 +252,29 @@ async fn purge_removes_more_runs_than_one_batch() {
 
     assert_eq!(purge_two_hours_on(&mut rt), 600);
     assert_eq!(purge_two_hours_on(&mut rt), 0);
+}
+
+// A purge removes the session rows of a run with the run.
+#[tokio::test]
+async fn purge_removes_the_sessions_of_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("harvest.sqlite3");
+    let mut rt = runtime(&path);
+    let exec = rt.start_workflow("holds_a_session", json!(0)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    let sessions = |path: &std::path::Path| -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM harvest_sessions WHERE exec_id = ?1",
+                [exec.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(sessions(&path), 1, "the run holds a session row");
+
+    assert_eq!(purge_two_hours_on(&mut rt), 1);
+    assert_eq!(sessions(&path), 0, "the purge removes the session row");
 }
