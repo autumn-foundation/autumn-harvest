@@ -372,3 +372,38 @@ issue #3031, so no production agent holds an entry yet.
 `#[non_exhaustive]`. A worker of an older release drops the field at the
 next checkpoint, so the entries are lost. Do not roll a worker back below
 this release while an agent holds an entry.
+
+## 11. The search attribute `agent_unknown_outcome` — API ADDITION
+
+**What changed.** A run whose pending map holds a tool carries the search
+attribute `agent_unknown_outcome`, with the value `true` (issue #3026).
+The constant is `UNKNOWN_OUTCOME_ATTR`, beside `AUTHORIZATION_ATTR`.
+
+- The workflow sets it when the map gains its first tool. It removes the
+  key when the map becomes empty.
+- An overflow flag keeps a tool in the map, so it keeps the attribute until
+  a `clear_all` answer. A `not_landed` or `clear_all` answer leaves an
+  ask-once state. The attribute then stays until the approval of the next
+  call of the tool.
+- A durable agent sets it again from its state at the start and the end of
+  each op. So each run after a continue-as-new carries it while an entry
+  stays.
+- The upsert appends no event, and replay sends none. A run that never
+  holds an entry writes no attribute.
+
+**Who is affected.** Nobody needs to act. `Enforce` stays refused until
+issue #3031, so no production run carries the attribute yet.
+
+**What to do.** List the runs that hold an entry before a rollback below
+this release. A worker of an older release drops `AgentState.unresolved`
+(section 10), and workflow code cannot read its own search attributes, so
+the run cannot detect the loss.
+
+- Postgres: `list_running_with_search_attrs` with
+  `{"agent_unknown_outcome": true}`, once for `agent_loop` and once for
+  `agent`.
+- SQLite: `list_executions` with
+  `ExecutionFilter::new().state("RUNNING").search_attribute("agent_unknown_outcome", json!(true))`.
+- The management API: `GET /workflows?state=RUNNING&filter=attrs.agent_unknown_outcome = true`.
+
+Answer each entry, or send `clear_all`, before the rollback.

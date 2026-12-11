@@ -84,9 +84,9 @@ use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
     Bound, CallClass, Case, Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own,
     ReconcileRequest, RevCounters, RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE,
-    UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds, demote, found, is_demoted,
-    mandate_waivers, merged, native_key, read_mode, read_turn, reconcile_signal, rev_call,
-    run_rule, segment_waivers, table_term, workflow_run,
+    UNKNOWN_OUTCOME_ATTR, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds,
+    demote, found, is_demoted, mandate_waivers, merged, native_key, read_mode, read_turn,
+    reconcile_signal, rev_call, run_rule, segment_waivers, table_term, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -2557,6 +2557,9 @@ fn pending_gate(
             pending::answer(&mut tree.unresolved, tool, &name, payload);
         }
     }
+    // The map held this tool, so an answer that empties it clears the
+    // attribute (issue #3026).
+    mark_unresolved(ctx, true, &tree.unresolved);
     let probe = run.task.probe.is_some();
     Ok(pending_decision(
         decision,
@@ -2613,7 +2616,9 @@ async fn gated_call(
         decision,
         Decision::Decided(Approval::Approve | Approval::Edit { .. })
     ) {
+        let held = !tree.unresolved.is_empty();
         pending::approve(&mut tree.unresolved, &call.name);
+        mark_unresolved(ctx, held, &tree.unresolved);
     }
     match decision {
         Decision::Decided(Approval::Approve) => {
@@ -3039,8 +3044,33 @@ async fn run_tool(
         step: request.step,
     };
     let outcome = settle_unknown(ctx, task, tree.mode, request, outcome).await?;
+    let held = !tree.unresolved.is_empty();
     note_unresolved(tree, slot, call, &outcome);
+    mark_unresolved(ctx, held, &tree.unresolved);
     Ok((outcome, path))
+}
+
+/// Keep the search attribute [`UNKNOWN_OUTCOME_ATTR`] in step with the
+/// pending map of a tree (issue #3026).
+///
+/// `held` says whether the map held a tool before the change. The workflow
+/// writes the attribute only when that changes. It sets it when the map
+/// gains its first tool, and removes it when the map becomes empty. An
+/// overflow flag or an ask-once state keeps a tool in the map, so it keeps
+/// the attribute.
+///
+/// The upsert appends no event, and replay sends none. So a run that never
+/// holds an entry records the same bytes as before. A failure writes a
+/// warning and never fails the run.
+fn mark_unresolved(ctx: &WorkflowContext, held: bool, map: &Unresolveds) {
+    let value = pending::marker(map);
+    if held == value.is_some() {
+        return;
+    }
+    let mark = [(UNKNOWN_OUTCOME_ATTR.to_owned(), value)];
+    if let Err(err) = ctx.upsert_search_attrs(mark) {
+        tracing::warn!(error = %err, "the unknown outcome mark was not set");
+    }
 }
 
 /// The facts of a dispatched call that its pending entry keeps.

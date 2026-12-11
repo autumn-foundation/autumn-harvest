@@ -847,6 +847,12 @@ then needs a person. The gate keys on the tool name only.
   `AgentState.unresolved` (issue #3025). It crosses ops and
   continue-as-new, and no control op clears it. Only an op under `Enforce`
   that passed the patch reads or changes it.
+- While the pending map holds a tool, the run carries the search attribute
+  `agent_unknown_outcome` (`UNKNOWN_OUTCOME_ATTR`, issue #3026). A list
+  query by it finds each run that waits for an answer, on both backends.
+  The key goes when the map is empty. An overflow flag keeps it until
+  `clear_all`, and an ask-once state keeps it until the next approval. A
+  durable agent sets it again at each op, so it crosses continue-as-new.
 
 `tool_reconcile:` is a reserved prefix, so no generic signal ingress
 delivers it. Until the answer routes of issue #3029 land, an embedder sends
@@ -2214,8 +2220,8 @@ the [module guide](architecture.md).
 **Search attributes.** Each op upserts `agent_kind`, `agent_status`
 (`running`, `waiting_approval`, `idle`, `paused` or `parked`),
 `agent_last_active_at`, `agent_next_wake_at`, `agent_wake_reason`,
-`agent_tenant`, `agent_mesh`, `agent_tokens_used` and
-`agent_profile_version`. Times are epoch milliseconds. The `filter` grammar of `GET /workflows` lists by them. The
+`agent_tenant`, `agent_mesh`, `agent_tokens_used`,
+`agent_profile_version` and `agent_unknown_outcome`. Times are epoch milliseconds. The `filter` grammar of `GET /workflows` lists by them. The
 index `idx_harvest_we_agent_wake` serves a range on `agent_next_wake_at`,
 so a list of the agents due to wake reads only those agents.
 

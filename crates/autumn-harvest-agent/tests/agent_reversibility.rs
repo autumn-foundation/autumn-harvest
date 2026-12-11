@@ -4957,10 +4957,10 @@ mod pending_gate {
     use autumn_harvest_agent::reversibility::{Classified, OUTCOME_UNKNOWN};
     use autumn_harvest_agent::{
         AgentError, AgentHarness, AgentTask, Approval, ChatRequest, ContentPart, ErrorKind,
-        Reconciled, RevMode, Rule, Tool, ToolContext, ToolEffect, ToolRules, agent_loop_info,
-        sqlite,
+        Reconciled, RevMode, Rule, Tool, ToolContext, ToolEffect, ToolRules, UNKNOWN_OUTCOME_ATTR,
+        agent_loop_info, sqlite,
     };
-    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use autumn_harvest_sqlite::{ExecutionFilter, RunState, SqliteRuntime};
     use serde_json::{Value, json};
 
     use super::tool_timeout::{SEND, Sleeper};
@@ -5401,6 +5401,155 @@ mod pending_gate {
         )
         .await;
     }
+
+    /// Whether a list query by the search attribute `agent_unknown_outcome`
+    /// finds `exec` (issue #3026).
+    pub fn listed(rt: &SqliteRuntime, exec: ExecutionId) -> bool {
+        let filter = ExecutionFilter::new().search_attribute(UNKNOWN_OUTCOME_ATTR, json!(true));
+        rt.list_executions(&filter)
+            .unwrap()
+            .executions
+            .iter()
+            .any(|row| row.execution_id() == Some(exec))
+    }
+
+    /// The failing test of issue #3026. A run with a pending entry carries
+    /// the search attribute, so a list query finds it. The `landed` answer
+    /// lifts the last entry, and the next call of the tool clears the
+    /// attribute. Each wait reads the attribute that the cycle before it
+    /// wrote.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pending_run_carries_the_attribute_until_the_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Flaky::failing(1);
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(Arc::clone(&tool) as Arc<dyn Tool>, 3),
+        );
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(RevMode::Enforce);
+        task.max_steps = 16;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let mut seen = Vec::new();
+        let (state, waits) = drive(&mut rt, exec, |rt, id, _| {
+            seen.push((id.to_owned(), listed(rt, exec)));
+            if id == "c2" {
+                send(rt, exec, &signal(1), json!({"verdict": "landed"}));
+            }
+            Approval::Approve
+        })
+        .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert!(reason(&waits, "c2").contains(&signal(1)), "{waits:?}");
+        ungated(&waits, "c3");
+        let expected = [("c1", false), ("c2", true), ("c3", false)];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(id, listed)| ((*id).to_owned(), *listed))
+            .collect();
+        assert_eq!(seen, expected, "the attribute follows the pending map");
+        assert!(!listed(&rt, exec), "the ended run does not carry it");
+        replays(
+            rt.load_history(exec).unwrap(),
+            exec,
+            harness(tool.twin(), 3),
+        )
+        .await;
+    }
+
+    /// Issue #3026. Four answers leave only the overflow flag, and the run
+    /// keeps the attribute. A `clear_all` leaves the ask-once state, so the
+    /// next call still asks and the run keeps it. The approval of that call
+    /// empties the map and clears the attribute.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flag_only_run_keeps_the_attribute_until_clear_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Flaky::failing(5);
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(Arc::clone(&tool) as Arc<dyn Tool>, 9),
+        );
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(RevMode::Enforce);
+        task.max_steps = 16;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let rejected = || Approval::Reject {
+            reason: "not yet".to_owned(),
+        };
+        let mut seen = Vec::new();
+        let (state, waits) = drive(&mut rt, exec, |rt, id, _| {
+            seen.push((id.to_owned(), listed(rt, exec)));
+            match id {
+                "c6" => {
+                    for n in 1..=4 {
+                        send(rt, exec, &signal(n), json!({"verdict": "landed"}));
+                    }
+                    rejected()
+                }
+                "c7" => {
+                    send(rt, exec, &signal(5), json!({"verdict": "clear_all"}));
+                    rejected()
+                }
+                _ => Approval::Approve,
+            }
+        })
+        .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let overflow = reason(&waits, "c7");
+        assert!(overflow.contains("ClearAll"), "{overflow}");
+        assert!(!overflow.contains(&signal(1)), "only the flag: {overflow}");
+        assert!(reason(&waits, "c8").contains(ASKS_ONCE), "{waits:?}");
+        let expected: Vec<_> = (1..=9)
+            .map(|n| (format!("c{n}"), (2..=8).contains(&n)))
+            .collect();
+        assert_eq!(seen, expected, "the flag holds the attribute");
+        replays(
+            rt.load_history(exec).unwrap(),
+            exec,
+            harness(tool.twin(), 9),
+        )
+        .await;
+    }
+
+    /// Issue #3026. A run under `Shadow` notes no entry, so it never
+    /// carries the attribute. Neither does a run with no opt-in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_notes_no_entry_never_carries_the_attribute() {
+        for mode in [Some(RevMode::Shadow), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let tool = Flaky::failing(2);
+            let model = TryFnModel::new(move |request| {
+                let done = results(request);
+                if done < 2 {
+                    let id = format!("c{}", done + 1);
+                    calls(&[(id.as_str(), SEND, json!({"to": done}))], 1)
+                } else {
+                    answer("done", 1)
+                }
+            });
+            let build = AgentHarness::new(model)
+                .tool(Arc::clone(&tool) as Arc<dyn Tool>)
+                .policy(Arc::new(
+                    ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
+                ))
+                .reversibility_ceiling(RevMode::Shadow)
+                .unwrap();
+            let mut rt = runtime(&dir.path().join("agent.db"), build);
+            let mut task = AgentTask::new("send it");
+            task.reversibility = mode;
+            task.max_steps = 16;
+            let exec = sqlite::start(&mut rt, &task).unwrap();
+            let mut seen = Vec::new();
+            let (state, _) = drive(&mut rt, exec, |rt, _, _| {
+                seen.push(listed(rt, exec));
+                Approval::Approve
+            })
+            .await;
+            assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+            assert_eq!(seen, [false, false], "{mode:?}");
+            assert!(!listed(&rt, exec), "{mode:?}");
+        }
+    }
 }
 
 /// The pending entries of a durable agent (issue #3025).
@@ -5428,7 +5577,7 @@ mod pending_state {
     use jiff::Timestamp;
     use serde_json::{Value, json};
 
-    use super::pending_gate::{NOTICE, notice_reason};
+    use super::pending_gate::{NOTICE, listed, notice_reason};
     use crate::common::{Reply, ScriptedModel, answer, calls, runtime};
 
     /// The name of the tool whose outcome is in doubt.
@@ -5449,6 +5598,8 @@ mod pending_state {
     #[derive(Debug, Default)]
     struct Doubtful {
         runs: AtomicUsize,
+        /// The number of runs that fail. `None` fails each run.
+        fails: Option<usize>,
     }
 
     impl Tool for Doubtful {
@@ -5469,9 +5620,13 @@ mod pending_state {
             _input: Value,
             _ctx: &'a ToolContext,
         ) -> BoxFuture<'a, Result<Value, AgentError>> {
-            self.runs.fetch_add(1, Ordering::SeqCst);
-            let err = AgentError::new(ErrorKind::Tool, "the connection reset");
-            Box::pin(std::future::ready(Err(err)))
+            let run = self.runs.fetch_add(1, Ordering::SeqCst);
+            let result = if self.fails.is_none_or(|fails| run < fails) {
+                Err(AgentError::new(ErrorKind::Tool, "the connection reset"))
+            } else {
+                Ok(json!("sent"))
+            };
+            Box::pin(std::future::ready(result))
         }
 
         fn effect(&self) -> ToolEffect {
@@ -5711,5 +5866,61 @@ mod pending_state {
             }
             replay(workflow_id, &runs, || harness(Vec::new(), Arc::default())).await;
         }
+    }
+
+    /// Issue #3026. A durable agent keeps the search attribute while its
+    /// state holds an entry, and each run after a continue-as-new carries
+    /// it. The `landed` answer lifts the entry at the next call of the
+    /// tool, and the attribute goes. Each run replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_attribute_crosses_continue_as_new_until_the_last_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            calls(&[("c1", SEND, json!({"to": 1}))], 1),
+            answer("tried", 1),
+            calls(&[("d1", SEND, json!({"to": 2}))], 1),
+            answer("sent", 1),
+        ];
+        let tool = Arc::new(Doubtful {
+            fails: Some(1),
+            ..Doubtful::default()
+        });
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(replies, Arc::clone(&tool)),
+        );
+        let agent = AgentId::new("clerk", "c-2").unwrap();
+        let (mut runs, mut waits) = (Vec::new(), Vec::new());
+
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send once"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        let held = state(&rt, &agent).await;
+        let first = held.unresolved[SEND].entries[0].signal.clone();
+        let current = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        assert!(runs.len() >= 2, "the op continues as new: {runs:?}");
+        assert_eq!(runs.last(), Some(&current));
+        assert!(listed(&rt, current), "the run after continue-as-new");
+
+        rt.send_signal(current, &first, json!({"verdict": "landed"}))
+            .unwrap();
+        sqlite::send(&mut rt, &agent, &AgentOp::message("send again"), None).unwrap();
+        drive(&mut rt, &agent, &mut runs, &mut waits).await;
+        assert!(!reason(&waits, "d1").contains(&first), "{waits:?}");
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("sent"));
+        assert!(after.unresolved.is_empty(), "{:?}", after.unresolved);
+        let current = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        assert!(!listed(&rt, current), "the last answer clears it");
+
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let histories: Vec<_> = runs
+            .iter()
+            .map(|exec| (*exec, rt.load_history(*exec).unwrap()))
+            .collect();
+        replay(agent.as_str(), &histories, || {
+            harness(Vec::new(), Arc::default())
+        })
+        .await;
     }
 }

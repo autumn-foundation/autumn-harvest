@@ -1906,6 +1906,12 @@ impl AgentRun<'_> {
                     .profile_version
                     .map(|version| serde_json::json!(format!("{version}"))),
             ),
+            // Each op sets it again from the state, so each run after a
+            // continue-as-new carries it while an entry stays (issue #3026).
+            (
+                crate::reversibility::UNKNOWN_OUTCOME_ATTR,
+                crate::reversibility::pending::marker(&state.unresolved),
+            ),
         ];
         if let Err(err) = self
             .ctx

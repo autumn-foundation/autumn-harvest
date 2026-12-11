@@ -247,6 +247,7 @@ pub use reserved::{
 pub use response_cache::{
     CacheIndex, CacheKey, CacheScope, InMemoryCacheIndex, KeyTenant, ResponseCache,
 };
+pub use reversibility::UNKNOWN_OUTCOME_ATTR;
 pub use reversibility::{
     Basis, Builtin, CallClass, ClearRefused, ClearTarget, Confined, Demotion, DemotionClear,
     IrreversibleEffect, OutcomeKind, ReconcileAnswer, ReconcileRequest, ReconcileVerdict,

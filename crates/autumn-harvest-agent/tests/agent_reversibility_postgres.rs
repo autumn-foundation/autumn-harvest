@@ -18,6 +18,9 @@
 //! run `FAILED`, so no wake finds a parked task. That gap is in the engine,
 //! not in the guard.
 //!
+//! A second test lists a run with a pending entry by the search attribute
+//! `agent_unknown_outcome` (issue #3026).
+//!
 //! The test uses `HARVEST_TEST_DATABASE_URL` when it is set. Point it at a
 //! dedicated database, and pass `--test-threads=1`. The sweep scans the
 //! whole database. Without the variable, the test starts a Postgres
@@ -28,6 +31,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use autumn_harvest::event::WorkflowEvent;
@@ -39,9 +43,12 @@ use autumn_harvest::telemetry::NoOpMetrics;
 use autumn_harvest::worker::{DbPool, Worker, WorkerRuntimeConfig};
 use autumn_harvest::{ExecutionId, HarvestBuilder, ShardId, WorkerConfig, migrate, store};
 use autumn_harvest_agent::postgres::{self, PostgresAgents, RunState};
-use autumn_harvest_agent::reversibility::{OUTCOME_UNKNOWN, OutcomeKind, UnknownCause};
+use autumn_harvest_agent::reversibility::{
+    OUTCOME_UNKNOWN, OutcomeKind, UnknownCause, reconcile_signal,
+};
 use autumn_harvest_agent::{
-    AgentHarness, AgentTask, Approval, Rule, ToolEffect, ToolOutcome, ToolRules,
+    AgentError, AgentHarness, AgentTask, Approval, ErrorKind, FnTool, RevMode, Rule, ToolEffect,
+    ToolOutcome, ToolRules, UNKNOWN_OUTCOME_ATTR,
 };
 use common::{Recorder, ScriptedModel, calls, recorded_tool};
 use diesel::prelude::*;
@@ -370,4 +377,118 @@ async fn settled_tool_call(conn: &mut AsyncPgConnection, exec: ExecutionId) -> T
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// The next approval wait of `exec` after the wait `previous`.
+async fn next_wait(pg: &PostgresAgents, exec: ExecutionId, previous: Option<&str>) -> String {
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    loop {
+        match postgres::wait_run(pg, exec, LIMIT).await.unwrap() {
+            RunState::WaitingSignal(signal) if Some(signal.as_str()) != previous => return signal,
+            RunState::WaitingSignal(_) | RunState::Running => {}
+            other => panic!("the run should wait for an approval: {other:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the next wait did not come in time"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Whether a list query of the running `agent_loop` runs by the search
+/// attribute `agent_unknown_outcome` finds `exec`.
+async fn listed(conn: &mut AsyncPgConnection, exec: ExecutionId) -> bool {
+    let attrs = json!({ UNKNOWN_OUTCOME_ATTR: true });
+    autumn_harvest::execution::list_running_with_search_attrs(conn, "agent_loop", &attrs, None, 500)
+        .await
+        .expect("list the runs by the attribute")
+        .iter()
+        .any(|(found, _)| *found == exec)
+}
+
+/// Issue #3026. Under `Enforce`, a call with an unknown outcome leaves a
+/// pending entry, and a list query by `agent_unknown_outcome` finds the
+/// run. The `landed` answer lifts the entry at the next call of the tool,
+/// and the query no longer finds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_run_is_listed_by_its_attribute() {
+    let (url, _container) = database().await;
+    let queue = unique("rev-attr");
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let pg = PostgresAgents::single(pool(&url)).with_queue(&queue);
+
+    // The first send fails after it may have acted, so it is `Unknown`.
+    let sends = Arc::new(AtomicUsize::new(0));
+    let send = {
+        let sends = Arc::clone(&sends);
+        FnTool::new("send", "Send it.", json!({"type": "object"}), move |_| {
+            let run = sends.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if run == 0 {
+                    Err(AgentError::new(ErrorKind::Tool, "the connection reset"))
+                } else {
+                    Ok(json!("sent"))
+                }
+            }
+        })
+        .effect(ToolEffect::Write)
+        .shared()
+    };
+    let model = ScriptedModel::new(vec![
+        calls(&[("s1", "send", json!({"to": 1}))], 3),
+        calls(&[("s2", "send", json!({"to": 2}))], 3),
+        calls(&[("s3", "send", json!({"to": 3}))], 3),
+        common::answer("done", 1),
+    ]);
+    let harness = AgentHarness::new(model)
+        .tool(send)
+        .policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
+        ))
+        .enforce_ceiling_for_tests();
+    let _worker = run_worker(&url, &[&queue, ACTIVITY_QUEUE], harness);
+    let mut task = AgentTask::new("Send it three times.");
+    task.reversibility = Some(RevMode::Enforce);
+    let exec = postgres::start(&pg, &task).await.unwrap();
+
+    let first = next_wait(&pg, exec, None).await;
+    assert!(!listed(&mut conn, exec).await, "no entry before the call");
+    postgres::decide(&pg, exec, &first, &Approval::Approve)
+        .await
+        .unwrap();
+
+    let second = next_wait(&pg, exec, Some(&first)).await;
+    assert!(listed(&mut conn, exec).await, "the pending run is listed");
+    let answer = reconcile_signal(0, 0, "s1");
+    autumn_harvest::signal::send_signal(&mut conn, exec, &answer, json!({"verdict": "landed"}))
+        .await
+        .unwrap();
+    postgres::decide(&pg, exec, &second, &Approval::Approve)
+        .await
+        .unwrap();
+
+    let third = next_wait(&pg, exec, Some(&second)).await;
+    assert!(!listed(&mut conn, exec).await, "the last answer clears it");
+    postgres::decide(&pg, exec, &third, &Approval::Approve)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    loop {
+        match postgres::wait_run(&pg, exec, LIMIT).await.unwrap() {
+            RunState::Completed(_) => break,
+            RunState::WaitingSignal(_) | RunState::Running => {}
+            other => panic!("the run should complete: {other:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run did not end"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        sends.load(Ordering::SeqCst),
+        3,
+        "each approved send ran once"
+    );
 }

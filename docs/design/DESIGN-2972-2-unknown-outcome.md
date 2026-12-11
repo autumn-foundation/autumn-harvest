@@ -676,6 +676,31 @@ The model reads one merged result per call id:
   module `pending_state`. The pre-patch history is the fixture
   `tests/fixtures/pre_3025_history.json`, which `512e329` recorded.
 
+**As built (#3026).**
+
+- `reversibility::UNKNOWN_OUTCOME_ATTR` holds the key
+  `agent_unknown_outcome`. The crate root exports it beside
+  `AUTHORIZATION_ATTR`. Its value is `true`.
+- The tree writes it only when the map changes between empty and not
+  empty. A new entry, an answer drained by the gate and an approval can
+  each change it. An upsert of `None` removes the key.
+- A tool stays in the map while it holds an entry, the overflow flag or
+  `ask_once`. So the flag keeps the attribute until `clear_all`. After a
+  `not_landed` or `clear_all` answer, `ask_once` keeps it until the
+  approval of the next call.
+- The durable agent writes it from `AgentState.unresolved` in its status
+  upsert, at the start and the end of each op. Both engines also copy the
+  search attributes to the run after a continue-as-new.
+- A run that ends with an entry keeps the attribute. A list of running runs
+  shows only the live ones.
+- The upsert appends no event, and replay sends none. A run that never
+  holds an entry writes no attribute. The durable agent removes a missing
+  key, which changes no stored byte.
+- The record rows are in `tests/agent_reversibility.rs`, modules
+  `pending_gate` and `pending_state`, and in
+  `tests/agent_reversibility_postgres.rs`, which lists a pending run on
+  Postgres.
+
 `ToolCallRequest.approval` holds the approval signal name. `gated_call`
 holds a `ToolCall`, not a `ToolCallRequest`, and `run_tool` builds the
 request (`workflow.rs:2174-2213`). So `Slot` carries the approval signal

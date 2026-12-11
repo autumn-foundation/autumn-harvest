@@ -31,6 +31,16 @@ use super::wire::{OutcomeKind, UnknownCause};
 use crate::policy::ToolDecision;
 use crate::reserved::TOOL_RECONCILE_PREFIX;
 
+/// The search attribute of a run whose pending map holds a tool (issue
+/// #3026).
+///
+/// Its value is `true` while the map holds a tool, an overflow flag or an
+/// ask-once state included. The key goes when the map is empty. Workflow
+/// code cannot read its own search attributes, so an operator lists the
+/// runs that hold an entry by this key. Do not roll a worker back below
+/// phase 2 while a running run carries it.
+pub const UNKNOWN_OUTCOME_ATTR: &str = "agent_unknown_outcome";
+
 /// The prefix of every reconcile answer signal name, with no colon.
 ///
 /// [`reconcile_signal`] builds each name under it. The full prefix, colon
@@ -213,6 +223,14 @@ impl<'de, E: Deserialize<'de>> Deserialize<'de> for PendingTool<E> {
     }
 }
 
+/// The value of [`UNKNOWN_OUTCOME_ATTR`] for `map` (issue #3026).
+///
+/// It is `true` while the map holds a tool, and `None` when it is empty.
+/// An upsert of `None` removes the key.
+pub fn marker(map: &Unresolveds) -> Option<Value> {
+    (!map.is_empty()).then_some(Value::Bool(true))
+}
+
 /// Add the merged outcome of a call of `tool` to `map`.
 ///
 /// `kind` is the kind that the workflow read, after any reconcile. Only an
@@ -383,8 +401,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Pending, ReconcileAnswer, ReconcileVerdict, Unresolved, Unresolveds, answer,
-        answer_signals, approve, note, pending_decision, reconcile_signal,
+        Pending, ReconcileAnswer, ReconcileVerdict, UNKNOWN_OUTCOME_ATTR, Unresolved, Unresolveds,
+        answer, answer_signals, approve, marker, note, pending_decision, reconcile_signal,
     };
     use crate::policy::ToolDecision;
     use crate::reserved::{TOOL_RECONCILE_PREFIX, reserved_signal_prefix};
@@ -788,5 +806,38 @@ mod tests {
 
         let empty: Pending = serde_json::from_value(json!({})).unwrap();
         assert_eq!(empty, Pending::default());
+    }
+
+    /// Issue #3026. The attribute is `true` while the map holds a tool,
+    /// the overflow flag and the ask-once state included. An empty map
+    /// removes it. The key is a valid search attribute key.
+    #[test]
+    fn the_marker_follows_the_map() {
+        assert_eq!(UNKNOWN_OUTCOME_ATTR, "agent_unknown_outcome");
+        assert!(
+            UNKNOWN_OUTCOME_ATTR.len() <= 64
+                && UNKNOWN_OUTCOME_ATTR
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        );
+        assert_eq!(marker(&Unresolveds::new()), None);
+        let mut map = unknowns(1..6);
+        assert_eq!(marker(&map), Some(json!(true)));
+        for round in 1..=4 {
+            answer(
+                &mut map,
+                SEND,
+                &reconcile_signal(round, 0, &format!("c{round}")),
+                json!({"verdict": "landed"}),
+            );
+        }
+        assert!(map[SEND].entries.is_empty() && map[SEND].overflowed);
+        assert_eq!(marker(&map), Some(json!(true)), "the flag holds it");
+        let overflow = map[SEND].overflow_signal.clone().unwrap().signal;
+        answer(&mut map, SEND, &overflow, json!({"verdict": "clear_all"}));
+        assert!(map[SEND].ask_once);
+        assert_eq!(marker(&map), Some(json!(true)), "the ask-once state");
+        approve(&mut map, SEND);
+        assert_eq!(marker(&map), None, "the approval empties the map");
     }
 }
