@@ -281,8 +281,10 @@ impl SqliteRuntime {
         let mut first_error = None;
         let now = (self.now_fn)().as_millisecond();
         // A held start is due work, as a timer is. The scheduler switch does
-        // not gate it.
-        let mut progress = fire && self.fire_due_admissions(now, &mut first_error)?;
+        // not gate it, and each pass fires it. One scan takes a bounded batch,
+        // so a later pass drains the rest. Each fire removes its row, so the
+        // loop still ends.
+        let mut progress = self.fire_due_admissions(now, &mut first_error)?;
         let fire = fire && self.schedules_enabled;
         progress |= fire && self.fire_due_schedules(now, &mut first_error)?;
         for exec in store::running_executions(&self.conn)? {

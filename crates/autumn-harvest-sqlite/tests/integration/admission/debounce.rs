@@ -398,3 +398,18 @@ async fn rows_of_an_unregistered_type_never_block_a_due_start() {
         "the rows of the unregistered type stay held"
     );
 }
+
+#[tokio::test]
+async fn one_idle_call_drains_more_due_keys_than_one_scan_takes() {
+    let (mut rt, clock) = runtime(&[debounced_info()]);
+    let keys = usize::try_from(autumn_harvest::debounce::DEBOUNCE_FIRE_BATCH_SIZE).unwrap() + 5;
+    for k in 0..keys {
+        assert!(matches!(
+            admit(&mut rt, json!({ "k": k })),
+            Admission::Debounced { .. }
+        ));
+    }
+    clock.set(2_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(debounce_rows(&rt), 0, "every due key fires in one call");
+}
