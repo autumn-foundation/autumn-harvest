@@ -92,6 +92,8 @@ fn release_pr_workflow_runs_on_pull_requests_into_trunk() {
 fn release_pr_module() -> String {
     std::fs::read_to_string(repo_root().join(RELEASE_PR_MODULE))
         .unwrap_or_else(|e| panic!("read {RELEASE_PR_MODULE}: {e}"))
+        // A Windows checkout has CRLF endings. The needles use LF.
+        .replace("\r\n", "\n")
 }
 
 /// Asserts that `job` runs `command`, and that the module holds each needle.

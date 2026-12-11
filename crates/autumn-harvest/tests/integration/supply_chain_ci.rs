@@ -124,6 +124,8 @@ fn job_runs(doc: &Value, file: &str, name: &str) -> String {
 fn release_module() -> String {
     std::fs::read_to_string(repo_root().join(RELEASE_MODULE))
         .unwrap_or_else(|e| panic!("read {RELEASE_MODULE}: {e}"))
+        // A Windows checkout has CRLF endings. The needles use LF.
+        .replace("\r\n", "\n")
 }
 
 fn job_needs<'a>(doc: &'a Value, file: &str, name: &str) -> Vec<&'a str> {
