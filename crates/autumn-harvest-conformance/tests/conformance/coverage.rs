@@ -268,7 +268,7 @@ enum DagField {
 fn dag_info_census() -> Vec<(&'static str, DagField)> {
     use DagField::{Elsewhere, Graph};
     #[allow(dead_code)]
-    fn exhaustive(info: &DagInfo) {
+    const fn exhaustive(info: &DagInfo) {
         let DagInfo {
             name: _,
             module: _,
