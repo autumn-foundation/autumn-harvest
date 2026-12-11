@@ -209,10 +209,14 @@ async fn the_history_bytes_cap_rejects_once_exceeded() {
 #[tokio::test]
 async fn the_dead_letter_stock_is_zero_on_this_backend() {
     let (mut rt, _clock) = runtime(&[dead_letter_capped_info()]);
+    // The backend has no dead letter queue, so the cap of 1 never refuses.
     for _ in 0..3 {
         let exec = start(&mut rt, "dead_letter_capped", "acme").unwrap();
-        rt.run_until_blocked(exec).await.unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert_replays(&rt, exec, &[dead_letter_capped_info()]).await;
     }
+    assert_eq!(run_count(&rt), 3);
 }
 
 #[tokio::test]
@@ -279,7 +283,11 @@ async fn a_continue_as_new_successor_keeps_the_quota_key() {
         QuotaResource::ActiveExecutions,
         1,
     );
+    rt.send_signal(next, "go", json!(null)).unwrap();
+    let state = rt.run_until_blocked(next).await.unwrap();
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     assert_replays(&rt, first, &[continues_info()]).await;
+    assert_replays(&rt, next, &[continues_info()]).await;
 }
 
 #[tokio::test]
@@ -310,4 +318,16 @@ async fn a_child_over_its_quota_parks_the_parent_then_succeeds() {
     let state = rt.run_until_blocked(parent).await.unwrap();
     assert!(matches!(state, RunState::Completed(_)), "{state:?}");
     assert_replays(&rt, parent, &infos).await;
+    assert_replays(&rt, occupant, &infos).await;
+    let children = rt
+        .list_executions(&ExecutionFilter {
+            workflow_name: Some("quota_child".to_string()),
+            ..ExecutionFilter::default()
+        })
+        .unwrap();
+    assert_eq!(children.executions.len(), 2, "the occupant and the child");
+    for run in &children.executions {
+        let exec: autumn_harvest::ExecutionId = run.exec_id.value().unwrap().parse().unwrap();
+        assert_replays(&rt, exec, &infos).await;
+    }
 }

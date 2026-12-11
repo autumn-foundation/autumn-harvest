@@ -47,6 +47,15 @@ async fn tenant_budget(ctx: &WorkflowContext, input: Value) -> Result<Value, Str
     run_steps(ctx, &input).await
 }
 
+#[workflow(quota(
+    key = "input.tenant",
+    max_tenant_llm_tokens = 20,
+    tenant_llm_window_secs = 60
+))]
+async fn windowed_budget(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    run_steps(ctx, &input).await
+}
+
 #[workflow(quota(key = "input.tenant", max_run_llm_cost_usd_micros = 5))]
 async fn cost_budget(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     run_steps(ctx, &input).await
@@ -74,9 +83,13 @@ async fn run(
 }
 
 fn with_step(infos: &[autumn_harvest::WorkflowInfo]) -> SqliteRuntime {
-    let (mut rt, _clock) = runtime(infos);
+    with_step_and_clock(infos).0
+}
+
+fn with_step_and_clock(infos: &[autumn_harvest::WorkflowInfo]) -> (SqliteRuntime, super::Clock) {
+    let (mut rt, clock) = runtime(infos);
     rt.register_activity(&llm_step_info());
-    rt
+    (rt, clock)
 }
 
 #[tokio::test]
@@ -95,10 +108,12 @@ async fn a_run_budget_stops_further_llm_steps_once_exceeded() {
 #[tokio::test]
 async fn a_tenant_budget_stops_llm_steps_across_runs() {
     let mut rt = with_step(&[tenant_budget_info()]);
-    let (_, first) = run(&mut rt, "tenant_budget", "acme", 2).await;
+    let (first_exec, first) = run(&mut rt, "tenant_budget", "acme", 2).await;
     assert_eq!(first, json!({ "ran": 2 }));
-    let (_, second) = run(&mut rt, "tenant_budget", "acme", 2).await;
+    let (second_exec, second) = run(&mut rt, "tenant_budget", "acme", 2).await;
     assert_eq!(second, json!({ "ran": 0, "resource": "tenant_llm_tokens" }));
+    assert_replays(&rt, first_exec, &[tenant_budget_info()]).await;
+    assert_replays(&rt, second_exec, &[tenant_budget_info()]).await;
     let (_, other) = run(&mut rt, "tenant_budget", "globex", 1).await;
     assert_eq!(
         other,
@@ -110,11 +125,29 @@ async fn a_tenant_budget_stops_llm_steps_across_runs() {
 #[tokio::test]
 async fn a_cost_budget_stops_llm_steps() {
     let mut rt = with_step(&[cost_budget_info()]);
-    let (_, output) = run(&mut rt, "cost_budget", "acme", 5).await;
+    let (exec, output) = run(&mut rt, "cost_budget", "acme", 5).await;
     assert_eq!(
         output,
         json!({ "ran": 2, "resource": "run_llm_cost_usd_micros" })
     );
+    assert_replays(&rt, exec, &[cost_budget_info()]).await;
+}
+
+#[tokio::test]
+async fn spend_outside_the_window_does_not_count() {
+    let (mut rt, clock) = with_step_and_clock(&[windowed_budget_info()]);
+    let (_, first) = run(&mut rt, "windowed_budget", "acme", 2).await;
+    assert_eq!(first, json!({ "ran": 2 }));
+    let (_, inside) = run(&mut rt, "windowed_budget", "acme", 1).await;
+    assert_eq!(inside, json!({ "ran": 0, "resource": "tenant_llm_tokens" }));
+    clock.set(61_000);
+    let (exec, outside) = run(&mut rt, "windowed_budget", "acme", 1).await;
+    assert_eq!(
+        outside,
+        json!({ "ran": 1 }),
+        "the old spend left the window"
+    );
+    assert_replays(&rt, exec, &[windowed_budget_info()]).await;
 }
 
 #[tokio::test]

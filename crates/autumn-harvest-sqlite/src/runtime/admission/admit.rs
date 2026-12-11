@@ -28,6 +28,12 @@ use super::{Admission, AdmissionPolicy, BatchAdmission, PendingStart};
 /// The longest batch key, in bytes. Postgres has the same bound.
 const BATCH_KEY_MAX_BYTES: usize = 1024;
 
+/// The largest batch. Postgres has the same bound.
+const BATCH_MAX_SIZE: usize = 1000;
+
+/// The longest batch wait. Postgres has the same bound.
+const BATCH_MAX_WAIT: std::time::Duration = std::time::Duration::from_hours(24);
+
 /// How long a fire waits before it tries a start that a quota refused
 /// again, in milliseconds.
 const QUOTA_REFIRE_BACKOFF_MS: i64 = 5_000;
@@ -101,7 +107,7 @@ enum Settle {
 }
 
 /// Sort the result of a held start. A persistence error stops the pass. Any
-/// other error drops the row, because a later fire meets it again.
+/// other error drops the row, because a retry meets the same error.
 fn settle(result: SqliteResult<StartOutcome>, what: &str) -> SqliteResult<Settle> {
     match result {
         Ok(outcome) => Ok(Settle::Done(outcome.created)),
@@ -118,7 +124,8 @@ impl SqliteRuntime {
     /// Start `workflow_name`, or hold the start under the admission options
     /// of the type.
     ///
-    /// The start goes through the first option that applies to `input`:
+    /// An option applies when its key resolves against `input`. An unkeyed
+    /// throttle always applies. At most one option can apply:
     ///
     /// 1. A debounce holds it. The last input wins. The fire comes after the
     ///    quiet window, or at the `max_wait` cap.
@@ -142,8 +149,8 @@ impl SqliteRuntime {
     ///
     /// The errors of
     /// [`start_workflow_with_options`](Self::start_workflow_with_options).
-    /// Returns [`SqliteError::InvalidAdmission`] for a type with both a
-    /// debounce and a batch, or for a key over its byte bound. Returns
+    /// Returns [`SqliteError::InvalidAdmission`] when two of the debounce,
+    /// the batch and the throttle apply, or for a key over its byte bound. Returns
     /// [`SqliteError::PayloadTooLarge`] for a batch whose payloads exceed
     /// the input cap.
     pub fn admit_start(
@@ -160,25 +167,28 @@ impl SqliteRuntime {
             .get(workflow_name)
             .map(|p| p.admission.clone())
             .unwrap_or_default();
-        if policy.debounce.is_some() && policy.batch.is_some() {
-            return Err(SqliteError::InvalidAdmission(format!(
-                "workflow '{workflow_name}' declares both a debounce and a batch policy"
-            )));
+        let debounce_key = policy.debounce_key(&input);
+        let batch_key = policy.batch_key(&input);
+        let throttle_key = policy.throttle_key(&input);
+        // The messages are the Postgres messages.
+        if debounce_key.is_some() && batch_key.is_some() {
+            return Err(SqliteError::InvalidAdmission(
+                "debounce and batching are mutually exclusive".to_string(),
+            ));
+        }
+        if throttle_key.is_some() && (debounce_key.is_some() || batch_key.is_some()) {
+            return Err(SqliteError::InvalidAdmission(
+                "start throttle is mutually exclusive with debounce and batching".to_string(),
+            ));
         }
         let now = (self.now_fn)().as_millisecond();
-        if let Some(debounce) = policy.debounce
-            && let Some(key) = policy.debounce_key(&input)
-        {
+        if let (Some(debounce), Some(key)) = (policy.debounce, debounce_key) {
             return self.admit_debounced(workflow_name, &input, options, &key, debounce, now);
         }
-        if let Some(batch) = &policy.batch
-            && let Some(key) = policy.batch_key(&input)
-        {
+        if let (Some(batch), Some(key)) = (&policy.batch, batch_key) {
             return self.admit_batched(workflow_name, input, options, key, batch, now);
         }
-        if let Some(throttle) = policy.throttle
-            && let Some(key) = policy.throttle_key(&input)
-        {
+        if let (Some(throttle), Some(key)) = (policy.throttle, throttle_key) {
             return self.admit_throttled(workflow_name, input, options, &key, throttle, now);
         }
         self.start_now(workflow_name, input, options)
@@ -192,6 +202,28 @@ impl SqliteRuntime {
     /// Returns a persistence error.
     pub fn pending_starts(&self) -> SqliteResult<Vec<PendingStart>> {
         deferred::pending_starts(&self.conn)
+    }
+
+    /// Start a run now. A debounce, a batch or a throttle never holds it.
+    ///
+    /// The plugin outbox relay uses it, as the Postgres relay does. The
+    /// concurrency, quota and input cap options still apply.
+    ///
+    /// # Errors
+    ///
+    /// The errors of
+    /// [`start_workflow_with_options`](Self::start_workflow_with_options),
+    /// except [`SqliteError::DeferrableStart`].
+    pub fn start_workflow_undeferred(
+        &mut self,
+        workflow_name: &str,
+        input: Value,
+        options: StartOptions,
+    ) -> SqliteResult<StartOutcome> {
+        self.check_registered(workflow_name)?;
+        check_options(&options)?;
+        self.check_start(workflow_name, &input)?;
+        self.start_now(workflow_name, input, options)
     }
 
     /// Start a checked start now, with `options`.
@@ -265,6 +297,18 @@ impl SqliteRuntime {
         if key.len() > BATCH_KEY_MAX_BYTES {
             return Err(key_too_long("batch", &key, BATCH_KEY_MAX_BYTES));
         }
+        // The bounds and the messages are the Postgres bounds and messages.
+        if !(1..=BATCH_MAX_SIZE).contains(&policy.max_size) {
+            return Err(SqliteError::InvalidAdmission(format!(
+                "batch_max_size ({}) must be between 1 and {BATCH_MAX_SIZE}",
+                policy.max_size
+            )));
+        }
+        if policy.max_wait > BATCH_MAX_WAIT {
+            return Err(SqliteError::InvalidAdmission(
+                "batch_max_wait cannot exceed 24 hours".to_string(),
+            ));
+        }
         let cap = self.input_cap(workflow_name);
         let tx = self.conn.transaction()?;
         let mut batch = match deferred::open_batch(&tx, workflow_name, &key)? {
@@ -286,7 +330,7 @@ impl SqliteRuntime {
             });
         }
         let pending_count = batch.payloads.len();
-        let flushed = if pending_count >= policy.max_size.max(1) {
+        let flushed = if pending_count >= policy.max_size {
             deferred::delete_batch(&tx, workflow_name, &key)?;
             let options: StoredOptions = serde_json::from_str(&batch.options)?;
             let payloads = Value::Array(std::mem::take(&mut batch.payloads));
@@ -410,6 +454,26 @@ impl SqliteRuntime {
         )
     }
 
+    /// Refuse a fresh start that a debounce of its type holds. A
+    /// signal-with-start uses it, as on Postgres.
+    pub(in crate::runtime) fn refuse_debounced(
+        &self,
+        workflow_name: &str,
+        input: &Value,
+    ) -> SqliteResult<()> {
+        let debounced = self
+            .workflow_policies
+            .get(workflow_name)
+            .is_some_and(|p| p.admission.resolves_debounce(input));
+        if debounced {
+            return Err(SqliteError::DeferrableStart {
+                workflow: workflow_name.to_string(),
+                feature: "debounce",
+            });
+        }
+        Ok(())
+    }
+
     /// Refuse a plain start that an admission option of its type can hold.
     pub(in crate::runtime) fn refuse_deferrable(
         &self,
@@ -433,24 +497,35 @@ impl SqliteRuntime {
     ///
     /// A start of a type that is not registered stays held. A start that a
     /// quota refuses waits [`QUOTA_REFIRE_BACKOFF_MS`] and tries again.
-    pub(in crate::runtime) fn fire_due_admissions(&mut self, now: i64) -> SqliteResult<bool> {
+    ///
+    /// One row's error does not stop the others, as with a schedule. The
+    /// row stays held. The first error goes to `first_error`, so the caller
+    /// sees that a due start did not fire.
+    pub(in crate::runtime) fn fire_due_admissions(
+        &mut self,
+        now: i64,
+        first_error: &mut Option<SqliteError>,
+    ) -> SqliteResult<bool> {
+        let registered = serde_json::to_string(&self.workflows.keys().collect::<Vec<_>>())?;
         let mut created = false;
-        for due in deferred::due_starts(&self.conn, now)? {
-            if self.workflows.contains_key(&due.workflow_name) {
-                created |= self.fire_held(&due, now)?;
+        for due in deferred::due_starts(&self.conn, now, &registered)? {
+            match self.fire_held(&due, now) {
+                Ok(fired) => created |= fired,
+                Err(err) => note_fire_error(&due.workflow_name, err, first_error),
             }
         }
         throttle::drop_expired(&self.conn, now)?;
         let mut empty = HashSet::new();
-        for row in throttle::due_rows(&self.conn, now)? {
-            if empty.contains(&row.bucket) || !self.workflows.contains_key(&row.workflow_name) {
+        for row in throttle::due_rows(&self.conn, now, &registered)? {
+            if empty.contains(&row.bucket) {
                 continue;
             }
-            match self.fire_throttled(&row, now)? {
-                Some(fired) => created |= fired,
-                None => {
+            match self.fire_throttled(&row, now) {
+                Ok(Some(fired)) => created |= fired,
+                Ok(None) => {
                     empty.insert(row.bucket);
                 }
+                Err(err) => note_fire_error(&row.workflow_name, err, first_error),
             }
         }
         self.forget_sealed_strikes()?;
@@ -549,6 +624,12 @@ impl SqliteRuntime {
 /// The input and the options of a held row.
 fn parse_held(input: &str, options: &str) -> SqliteResult<(Value, StoredOptions)> {
     Ok((serde_json::from_str(input)?, serde_json::from_str(options)?))
+}
+
+/// Log the error of a held start of `workflow_name`, and keep the first.
+fn note_fire_error(workflow_name: &str, err: SqliteError, first_error: &mut Option<SqliteError>) {
+    tracing::warn!(workflow = %workflow_name, error = %err, "a held start did not fire");
+    first_error.get_or_insert(err);
 }
 
 /// The error of a `kind` key over `max` bytes.

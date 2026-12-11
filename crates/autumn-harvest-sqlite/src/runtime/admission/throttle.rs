@@ -68,12 +68,17 @@ fn set_balance(conn: &Connection, bucket: &str, tokens: f64, now: i64) -> Sqlite
     Ok(())
 }
 
+/// The float error that a token check forgives. The wake rounds the time
+/// of the next token to a whole millisecond. The balance at that time can
+/// then be one ulp under a token, and the fire must still take it.
+const TOKEN_EPSILON: f64 = 1e-9;
+
 /// Take one token from `bucket` at `now`. Returns `false` and writes nothing
 /// when the balance is below one token.
 pub(super) fn try_take(conn: &Connection, bucket: &str, now: i64) -> SqliteResult<bool> {
     match balance(conn, bucket, now)? {
-        Some((tokens, _)) if tokens >= 1.0 => {
-            set_balance(conn, bucket, tokens - 1.0, now)?;
+        Some((tokens, _)) if tokens >= 1.0 - TOKEN_EPSILON => {
+            set_balance(conn, bucket, (tokens - 1.0).max(0.0), now)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -186,26 +191,31 @@ pub(super) struct DueRow {
 
 /// The held rows that a fire pass at `now` tries, oldest first: at most
 /// [`FIRE_PER_KEY_CAP`] of one bucket and [`FIRE_BATCH_SIZE`] in all. A row
-/// that a quota put back waits until its `deferred_at`.
+/// that a quota put back waits until its `deferred_at`. `?4` is a JSON
+/// array of the registered types, as in the debounce and batch scan.
 const DUE_ROWS_SQL: &str = "\
 SELECT id, workflow_name, bucket_key, workflow_id, input, start_options FROM ( \
     SELECT *, ROW_NUMBER() OVER (PARTITION BY bucket_key ORDER BY deferred_at, id) AS n \
-      FROM harvest_start_throttle WHERE deferred_at <= ?1 \
+      FROM harvest_start_throttle \
+     WHERE deferred_at <= ?1 AND workflow_name IN (SELECT value FROM json_each(?4)) \
 ) WHERE n <= ?2 ORDER BY deferred_at, id LIMIT ?3";
 
 /// See [`DUE_ROWS_SQL`].
-pub(super) fn due_rows(conn: &Connection, now: i64) -> SqliteResult<Vec<DueRow>> {
+pub(super) fn due_rows(conn: &Connection, now: i64, registered: &str) -> SqliteResult<Vec<DueRow>> {
     conn.prepare_cached(DUE_ROWS_SQL)?
-        .query_map(params![now, FIRE_PER_KEY_CAP, FIRE_BATCH_SIZE], |row| {
-            Ok(DueRow {
-                id: row.get(0)?,
-                workflow_name: row.get(1)?,
-                bucket: row.get(2)?,
-                workflow_id: row.get(3)?,
-                input: row.get(4)?,
-                options: row.get(5)?,
-            })
-        })?
+        .query_map(
+            params![now, FIRE_PER_KEY_CAP, FIRE_BATCH_SIZE, registered],
+            |row| {
+                Ok(DueRow {
+                    id: row.get(0)?,
+                    workflow_name: row.get(1)?,
+                    bucket: row.get(2)?,
+                    workflow_id: row.get(3)?,
+                    input: row.get(4)?,
+                    options: row.get(5)?,
+                })
+            },
+        )?
         .collect::<Result<_, _>>()
         .map_err(Into::into)
 }

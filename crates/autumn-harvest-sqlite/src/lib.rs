@@ -498,7 +498,9 @@
 //!   workflow task at a time, so a `defer` limit always holds.
 //! - **`quota`.** A run that a start or a child start creates counts toward
 //!   its key. A new run that reaches a cap returns
-//!   [`SqliteError::QuotaExceeded`], and its transaction writes nothing. A
+//!   [`SqliteError::QuotaExceeded`], and its transaction writes nothing.
+//!   The count leaves out each run that the start supersedes. A batch run
+//!   takes its key from its first payload. A
 //!   child over its quota makes its parent wait 500 ms to 3 s, then try
 //!   again. A continue-as-new and a retry keep the key and are exempt. This
 //!   backend has no dead letter queue, so that stock is zero. The LLM caps
@@ -512,8 +514,14 @@
 //!   due, and [`SqliteRuntime::next_wake_at`](crate::SqliteRuntime::next_wake_at)
 //!   reports that time. A plain start that one of them can hold returns
 //!   [`SqliteError::DeferrableStart`], as the typed Postgres client refuses
-//!   it. A schedule slot takes a throttle token, as on Postgres.
-//!   Signal-with-start does not.
+//!   it. A schedule slot takes a throttle token, as on Postgres. A
+//!   signal-with-start that creates a run refuses a debounce only, as on
+//!   Postgres. Two of them that apply to one input return
+//!   [`SqliteError::InvalidAdmission`].
+//!
+//! Registration panics on a policy that can never admit a start. That is a
+//! concurrency limit of 0, or a throttle with a burst under one token or no
+//! refill. The Postgres build refuses the same policies.
 //!
 //! `chain_execution_timeout` is not audited. This backend drops it, so a
 //! continue-as-new chain runs with no chain cap.

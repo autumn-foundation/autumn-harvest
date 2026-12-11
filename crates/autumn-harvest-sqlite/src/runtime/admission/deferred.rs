@@ -238,21 +238,29 @@ pub(super) struct DueStart {
     pub(super) options: String,
 }
 
-/// The debounce and batch rows due at `now`, the earliest fire first.
+/// The debounce and batch rows due at `now`, the earliest fire first. `?3`
+/// is a JSON array of the registered types. A row of another type stays
+/// held, and it never takes the place of a row that can fire.
 const DUE_STARTS_SQL: &str = "\
 SELECT kind, workflow_name, k, workflow_id, input, start_options FROM ( \
     SELECT 0 AS kind, workflow_name, debounce_key AS k, workflow_id, last_input AS input, \
            start_options, effective_fire_at AS fire_at \
-      FROM harvest_debounce WHERE effective_fire_at <= ?1 \
+      FROM harvest_debounce \
+     WHERE effective_fire_at <= ?1 AND workflow_name IN (SELECT value FROM json_each(?3)) \
     UNION ALL \
     SELECT 1, workflow_name, batch_key, workflow_id, buffered_payloads, start_options, fire_at \
-      FROM harvest_event_batches WHERE fire_at <= ?1 \
+      FROM harvest_event_batches \
+     WHERE fire_at <= ?1 AND workflow_name IN (SELECT value FROM json_each(?3)) \
 ) ORDER BY fire_at LIMIT ?2";
 
 /// See [`DUE_STARTS_SQL`].
-pub(super) fn due_starts(conn: &Connection, now: i64) -> SqliteResult<Vec<DueStart>> {
+pub(super) fn due_starts(
+    conn: &Connection,
+    now: i64,
+    registered: &str,
+) -> SqliteResult<Vec<DueStart>> {
     conn.prepare_cached(DUE_STARTS_SQL)?
-        .query_map(params![now, FIRE_BATCH_SIZE], |row| {
+        .query_map(params![now, FIRE_BATCH_SIZE, registered], |row| {
             Ok(DueStart {
                 kind: if row.get::<_, i64>(0)? == 0 {
                     HeldKind::Debounce

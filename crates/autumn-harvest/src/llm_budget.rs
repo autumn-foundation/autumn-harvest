@@ -141,9 +141,10 @@ pub fn check_llm_budget(spend: &LlmSpend, policy: &QuotaPolicy) -> Option<QuotaV
 
 /// The LLM caps of a run and its spend, read once at claim.
 ///
-/// An embedded backend with no `db` feature builds it from its own ledger.
+/// An embedded backend builds it from its own ledger.
 /// [`ActivityContext::check_llm_budget`](crate::context::ActivityContext::check_llm_budget)
 /// then checks it with [`check_llm_budget`].
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LlmBudgetSnapshot {
     /// The quota policy of the workflow type. Only its LLM caps count.

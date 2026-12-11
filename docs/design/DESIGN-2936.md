@@ -95,7 +95,7 @@ has a SQLite test that mirrors its Postgres test, and
 - `max_input_bytes` raises the input cap at each start, a child start and in
   the workflow context. The rule is the Postgres one: `max(declared,
   global)`.
-- The core adds `ActivityContext::with_llm_budget_snapshot`. The SQLite
+- The core adds `ActivityContext::with_llm_budget`. The SQLite
   drive reads the spend from its ledger at claim.
 
 ## Acceptance criteria

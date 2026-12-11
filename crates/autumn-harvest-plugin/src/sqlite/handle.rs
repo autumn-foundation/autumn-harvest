@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use autumn_harvest::info::{SchemaViolation, WorkflowInfo};
 use autumn_harvest::{ExecutionId, WorkflowEvent, WorkflowResult, WorkflowResultState};
 use autumn_harvest_sqlite::{
-    ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary, HistoryFilter,
-    HistoryPage, SignalDelivery, SignalWithStartOutcome, SqliteError, SqliteReader, StartOptions,
-    StartOutcome,
+    Admission, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
+    HistoryFilter, HistoryPage, SignalDelivery, SignalWithStartOutcome, SqliteError, SqliteReader,
+    StartOptions, StartOutcome,
 };
 use autumn_web::AppState;
 use autumn_web::error::AutumnError;
@@ -313,10 +313,14 @@ impl HarvestSqlite {
 
     /// Start a run of `workflow_name`.
     ///
+    /// A start that a debounce, a batch or a throttle can hold is refused.
+    /// Use [`admit`](Self::admit) for it.
+    ///
     /// # Errors
     ///
-    /// Returns the backend's refusal, such as an unknown workflow or a
-    /// rejected reuse policy, or [`HarvestSqliteError::Stopped`].
+    /// Returns the backend's refusal, such as an unknown workflow, a
+    /// rejected reuse policy or [`SqliteError::DeferrableStart`], or
+    /// [`HarvestSqliteError::Stopped`].
     pub async fn start(
         &self,
         workflow_name: &str,
@@ -349,9 +353,30 @@ impl HarvestSqlite {
             .await??)
     }
 
-    /// Start a run, or hold it under the admission options of its type, as
+    /// Start a run of `workflow_name`, or hold it under the admission
+    /// options of its type, as
     /// [`SqliteRuntime::admit_start`](autumn_harvest_sqlite::SqliteRuntime::admit_start)
-    /// does. The start route and the triggers use it.
+    /// does. The driver fires a held start when it is due.
+    ///
+    /// # Errors
+    ///
+    /// Returns the refusals of [`start`](Self::start), except
+    /// [`SqliteError::DeferrableStart`], or
+    /// [`SqliteError::InvalidAdmission`] for options that conflict.
+    pub async fn admit(
+        &self,
+        workflow_name: &str,
+        input: Value,
+        options: StartOptions,
+    ) -> Result<Admission, HarvestSqliteError> {
+        Ok(self
+            .admit_with_state(workflow_name, input, options)
+            .await?
+            .admission)
+    }
+
+    /// [`admit`](Self::admit), and the state of a run that it started. The
+    /// start route and the triggers use it.
     pub(crate) async fn admit_with_state(
         &self,
         workflow_name: &str,

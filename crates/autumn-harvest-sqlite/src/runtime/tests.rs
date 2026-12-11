@@ -498,6 +498,36 @@ mod feature_gate_tests {
     }
 
     #[test]
+    #[should_panic(expected = "the concurrency limit must be at least 1")]
+    fn a_zero_concurrency_limit_is_refused() {
+        let mut info = base_wf_info();
+        info.concurrency = Some(ConcurrencyPolicy::new("input.k", 0));
+        registers(&info);
+    }
+
+    #[test]
+    #[should_panic(expected = "the throttle burst must be a finite number >= 1.0")]
+    fn a_throttle_burst_under_one_token_is_refused() {
+        let mut info = base_wf_info();
+        let mut throttle =
+            ThrottlePolicy::from_rate_str("1/s", None, None, None).expect("valid rate");
+        throttle.burst = 0.5;
+        info.throttle = Some(throttle);
+        registers(&info);
+    }
+
+    #[test]
+    #[should_panic(expected = "the throttle refill_per_sec must be a finite number > 0")]
+    fn a_throttle_with_no_refill_is_refused() {
+        let mut info = base_wf_info();
+        let mut throttle =
+            ThrottlePolicy::from_rate_str("1/s", None, None, None).expect("valid rate");
+        throttle.refill_per_sec = 0.0;
+        info.throttle = Some(throttle);
+        registers(&info);
+    }
+
+    #[test]
     fn pure_metadata_and_observability_register() {
         // These fields change no execution here.
         let mut info = base_wf_info();

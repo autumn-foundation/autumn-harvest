@@ -23,6 +23,22 @@ async fn latest_one(ctx: &WorkflowContext, input: Value) -> Result<Value, String
 
 #[workflow(concurrency(key = "input.doc", limit = 2, on_conflict = "cancel_running"))]
 async fn latest_two(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    if ctx.cancellation_reason().is_some() {
+        return Ok(json!("superseded"));
+    }
+    let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+/// Latest wins under a quota of one run on the same key.
+#[workflow(
+    concurrency(key = "input.doc", limit = 1, on_conflict = "cancel_running"),
+    quota(key = "input.doc", max_active_executions = 1)
+)]
+async fn latest_quota(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    if ctx.cancellation_reason().is_some() {
+        return Ok(json!("superseded"));
+    }
     let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
     Ok(input)
 }
@@ -99,6 +115,34 @@ async fn cancel_running_limit_n_sheds_the_oldest_until_under_the_cap() {
         rt.outcome(runs[3]).unwrap(),
         ExecutionOutcome::Running
     ));
+    for exec in &runs[2..] {
+        rt.send_signal(*exec, "go", json!(null)).unwrap();
+    }
+    rt.run_until_idle().await.unwrap();
+    for exec in runs {
+        assert_replays(&rt, exec, &[latest_two_info()]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_supersede_frees_the_quota_slot_that_the_new_run_takes() {
+    let (mut rt, _clock) = runtime(&[latest_quota_info()]);
+    let incumbent = start(&mut rt, "latest_quota", "d1");
+    drive(&mut rt, incumbent).await;
+    // The quota counts no run that this start supersedes, as on Postgres.
+    let newer = start(&mut rt, "latest_quota", "d1");
+    let state = drive(&mut rt, incumbent).await;
+    assert!(
+        matches!(state, RunState::Cancelled(ref reason) if reason == SUPERSEDE_CANCEL_REASON),
+        "{state:?}"
+    );
+    rt.send_signal(newer, "go", json!(null)).unwrap();
+    assert!(matches!(
+        drive(&mut rt, newer).await,
+        RunState::Completed(_)
+    ));
+    assert_replays(&rt, incumbent, &[latest_quota_info()]).await;
+    assert_replays(&rt, newer, &[latest_quota_info()]).await;
 }
 
 #[tokio::test]
@@ -119,6 +163,7 @@ async fn defer_never_cancels_anything() {
             rt.outcome(exec).unwrap(),
             ExecutionOutcome::Completed(_)
         ));
+        assert_replays(&rt, exec, &[deferring_info()]).await;
     }
 }
 
@@ -193,6 +238,7 @@ async fn a_hundred_rapid_starts_leave_exactly_the_limit_running() {
         vec![&runs[98], &runs[99]],
         "the two newest survive"
     );
+    assert_replays(&rt, runs[0], &[latest_two_info()]).await;
 }
 
 #[tokio::test]

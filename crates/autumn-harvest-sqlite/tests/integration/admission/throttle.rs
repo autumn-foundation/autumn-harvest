@@ -37,6 +37,21 @@ async fn waiting(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     Ok(input)
 }
 
+#[workflow(throttle(rate = "1/h", burst = 1))]
+async fn hourly(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+#[workflow(
+    throttle(rate = "1/s", burst = 1, key = "input.k"),
+    debounce(key = "input.k", window = "1s")
+)]
+async fn throttled_debounced(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
 fn admit_id(rt: &mut SqliteRuntime, name: &str, id: &str, input: Value) -> Admission {
     rt.admit_start(name, input, StartOptions::new().workflow_id(id))
         .unwrap()
@@ -285,4 +300,71 @@ async fn a_plain_start_that_can_be_throttled_is_refused() {
         matches!(err, SqliteError::DeferrableStart { feature, .. } if feature == "throttle"),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn an_oversized_throttle_key_is_refused() {
+    let (mut rt, _clock) = runtime(&[paced_info()]);
+    let key = "k".repeat(autumn_harvest::throttle::THROTTLE_KEY_MAX_BYTES + 1);
+    let err = rt
+        .admit_start("paced", json!({ "k": key }), StartOptions::new())
+        .unwrap_err();
+    assert!(matches!(err, SqliteError::InvalidAdmission(_)), "{err:?}");
+    assert_eq!(throttle_rows(&rt), 0);
+    assert_eq!(run_count(&rt, "paced"), 0);
+}
+
+#[tokio::test]
+async fn a_throttle_and_a_debounce_are_mutually_exclusive() {
+    let (mut rt, _clock) = runtime(&[throttled_debounced_info()]);
+    let err = rt
+        .admit_start(
+            "throttled_debounced",
+            json!({ "k": "a" }),
+            StartOptions::new(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, SqliteError::InvalidAdmission(m)
+            if m == "start throttle is mutually exclusive with debounce and batching"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_schedule_slot_takes_a_token_and_waits_for_one() {
+    let (mut rt, clock) = runtime(&[hourly_info()]);
+    assert!(matches!(
+        admit_id(&mut rt, "hourly", "manual", json!(1)),
+        Admission::Started(_)
+    ));
+    let schedule = WorkflowSchedule::new(
+        "hourly",
+        Schedule::Interval(std::time::Duration::from_secs(60)),
+    )
+    .with_input(json!("slot"));
+    rt.upsert_schedule(&schedule).unwrap();
+    let slot = rt
+        .next_wake_at()
+        .unwrap()
+        .expect("the first slot is due later");
+    clock.set(slot - T0);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(run_count(&rt, "hourly"), 1, "the slot waits for a token");
+    assert_eq!(throttle_rows(&rt), 1, "the slot is held in order");
+
+    clock.set(3_600_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 0);
+    let page = rt
+        .list_executions(&ExecutionFilter {
+            workflow_name: Some("hourly".to_string()),
+            ..ExecutionFilter::default()
+        })
+        .unwrap();
+    assert_eq!(page.executions.len(), 2, "the held slot starts its run");
+    for run in &page.executions {
+        let exec: autumn_harvest::ExecutionId = run.exec_id.value().unwrap().parse().unwrap();
+        assert_replays(&rt, exec, &[hourly_info()]).await;
+    }
 }

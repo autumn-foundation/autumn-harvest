@@ -282,7 +282,7 @@ impl SqliteRuntime {
         let now = (self.now_fn)().as_millisecond();
         // A held start is due work, as a timer is. The scheduler switch does
         // not gate it.
-        let mut progress = fire && self.fire_due_admissions(now)?;
+        let mut progress = fire && self.fire_due_admissions(now, &mut first_error)?;
         let fire = fire && self.schedules_enabled;
         progress |= fire && self.fire_due_schedules(now, &mut first_error)?;
         for exec in store::running_executions(&self.conn)? {
@@ -330,7 +330,7 @@ impl SqliteRuntime {
         // `_as_of` simulation: `failure_now() == now` (deterministic, sleep-free).
         let failure_now = move || now;
         let mut first_error = None;
-        let mut progress = self.fire_due_admissions(now)?;
+        let mut progress = self.fire_due_admissions(now, &mut first_error)?;
         progress |= self.schedules_enabled && self.fire_due_schedules(now, &mut first_error)?;
         for exec in store::running_executions(&self.conn)? {
             match self.drive_one_cycle(exec, now, &failure_now).await {
@@ -406,6 +406,8 @@ impl SqliteRuntime {
     ///   does not fail the pass, so one stale schedule cannot stop the
     ///   fleet. The slot of an unregistered workflow fires once the app
     ///   registers it.
+    /// - A quota refusal only logs a warning. The slot stays due, so a later
+    ///   pass tries it again, as a later Postgres tick does.
     /// - Any other error, such as a failed write, goes to `first_error`, as
     ///   a run's error does. So the caller sees that a due slot did not fire.
     fn fire_due_schedules(
@@ -424,6 +426,7 @@ impl SqliteRuntime {
                         SqliteError::UnknownWorkflow(_)
                             | SqliteError::Corrupt(_)
                             | SqliteError::Json(_)
+                            | SqliteError::QuotaExceeded { .. }
                     ) {
                         first_error.get_or_insert(err);
                     }

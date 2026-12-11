@@ -28,6 +28,13 @@ impl SqliteRuntime {
     /// because a bare runtime has no HTTP edge and exposes no MCP tools
     /// (issue #2488). A caller that serves MCP uses
     /// [`register_workflow_mcp_served`](Self::register_workflow_mcp_served).
+    ///
+    /// # Panics
+    ///
+    /// Panics at setup when an admission option can never admit a start.
+    /// That is a concurrency limit of 0, or a throttle with a burst under
+    /// one token or a refill rate that is not over zero. The Postgres build
+    /// refuses the same options.
     pub fn register_workflow(&mut self, info: &WorkflowInfo) {
         self.register_workflow_inner(info, true);
     }
@@ -37,11 +44,21 @@ impl SqliteRuntime {
     /// This is [`register_workflow`](Self::register_workflow) without the
     /// `mcp` warning. The `autumn-harvest-plugin` SQLite driver always uses it.
     /// The plugin build logs one warning instead (issue #2609).
+    ///
+    /// # Panics
+    ///
+    /// Panics as [`register_workflow`](Self::register_workflow) does.
     pub fn register_workflow_mcp_served(&mut self, info: &WorkflowInfo) {
         self.register_workflow_inner(info, false);
     }
 
     pub(super) fn register_workflow_inner(&mut self, info: &WorkflowInfo, warn_mcp: bool) {
+        if let Some(reason) = super::admission::invalid_policy(info) {
+            panic!(
+                "workflow '{}' has an invalid admission policy: {reason}",
+                info.name
+            );
+        }
         if info.mcp && warn_mcp {
             // `mcp` only marks the workflow. Nothing here serves its tools (issue #2488).
             tracing::warn!(

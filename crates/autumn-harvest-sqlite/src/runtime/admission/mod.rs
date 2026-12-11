@@ -73,8 +73,9 @@ impl AdmissionPolicy {
             })
     }
 
-    /// The first policy that can defer a start of `input`, in the order
-    /// debounce, throttle, batch. The core typed client uses the same order.
+    /// The first policy that can defer a plain start of `input`. The order
+    /// is debounce, throttle, batch, as in the core typed client. Only the
+    /// error name depends on this order.
     pub(super) fn deferring_feature(&self, input: &Value) -> Option<&'static str> {
         if self.debounce_key(input).is_some() {
             return Some("debounce");
@@ -86,6 +87,11 @@ impl AdmissionPolicy {
             return Some("batch");
         }
         None
+    }
+
+    /// Whether a debounce of the type applies to `input`.
+    pub(super) fn resolves_debounce(&self, input: &Value) -> bool {
+        self.debounce_key(input).is_some()
     }
 
     /// The debounce key of `input`, if the type debounces it.
@@ -114,11 +120,21 @@ impl AdmissionPolicy {
 
     /// The concurrency and quota keys of a run with `input`.
     ///
+    /// A type with a batch policy takes a JSON array of payloads. Its keys
+    /// resolve against the first payload. On Postgres the first admission
+    /// of a batch also fixes the keys of its run.
+    ///
     /// # Errors
     ///
     /// Returns [`SqliteError::PayloadTooLarge`] for a quota key over
     /// [`MAX_QUOTA_KEY_BYTES`](autumn_harvest::quota::MAX_QUOTA_KEY_BYTES).
     pub(super) fn run_keys(&self, input: &Value) -> SqliteResult<RunKeys> {
+        let input = match input {
+            Value::Array(payloads) if self.batch.is_some() => {
+                payloads.first().unwrap_or(&Value::Null)
+            }
+            _ => input,
+        };
         let concurrency = self
             .concurrency
             .and_then(|p| concurrency::resolve_concurrency_key(p.key_expr, input));
@@ -138,6 +154,32 @@ impl AdmissionPolicy {
     }
 }
 
+/// The reason that the admission options of `info` can never admit a
+/// start, or `None`. The Postgres build refuses the same shapes.
+///
+/// A zero concurrency limit holds every start. A throttle needs a burst of
+/// at least one token and a finite refill rate over zero. The throttle
+/// macro checks this, but a struct literal does not.
+pub(in crate::runtime) fn invalid_policy(info: &WorkflowInfo) -> Option<String> {
+    if info.concurrency.is_some_and(|p| p.limit == 0) {
+        return Some("the concurrency limit must be at least 1".to_string());
+    }
+    let throttle = info.throttle?;
+    if !throttle.burst.is_finite() || throttle.burst < 1.0 {
+        return Some(format!(
+            "the throttle burst must be a finite number >= 1.0, got {}",
+            throttle.burst
+        ));
+    }
+    if !throttle.refill_per_sec.is_finite() || throttle.refill_per_sec <= 0.0 {
+        return Some(format!(
+            "the throttle refill_per_sec must be a finite number > 0, got {}",
+            throttle.refill_per_sec
+        ));
+    }
+    None
+}
+
 /// The resolved admission keys of one run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct RunKeys {
@@ -151,10 +193,11 @@ pub(super) struct RunKeys {
 /// Apply the concurrency and quota options to the new run `exec`, after
 /// its insert and in the same transaction.
 ///
-/// The quota check counts every open run of the key except `exec`. So a
-/// refused run rolls back with the transaction. The call then stores the
-/// keys of `exec`. A start under a `cancel_running` limit then asks the
-/// oldest runs of the key to cancel.
+/// The call stores the keys of `exec`. A start under a `cancel_running`
+/// limit then asks the oldest runs of the key to cancel. The quota check
+/// comes last, so it does not count the runs that the start supersedes, as
+/// on Postgres. It counts every other open run of the key except `exec`.
+/// A refused run rolls back with the transaction, and so do its cancels.
 ///
 /// A child, a successor and an attach never supersede. Only a start that
 /// creates a run passes `supersede`.
@@ -174,11 +217,6 @@ pub(super) fn admit_run(
     if keys.concurrency.is_none() && keys.quota.is_none() {
         return Ok(());
     }
-    if let (Some(quota), Some(key)) = (&policy.quota, &keys.quota)
-        && quota.has_any_cap()
-    {
-        quota::enforce(conn, exec, workflow_name, key, quota)?;
-    }
     conn.prepare_cached(
         "UPDATE harvest_executions SET concurrency_key = ?2, quota_key = ?3 WHERE exec_id = ?1",
     )?
@@ -187,12 +225,18 @@ pub(super) fn admit_run(
         keys.concurrency.as_deref(),
         keys.quota.as_deref()
     ])?;
-    match (policy.concurrency, &keys.concurrency) {
-        (Some(limit), Some(key)) if supersede && limit.on_conflict.is_cancel_running() => {
-            supersede_oldest(conn, exec, workflow_name, key, limit.limit)
-        }
-        _ => Ok(()),
+    if let (Some(limit), Some(key)) = (policy.concurrency, &keys.concurrency)
+        && supersede
+        && limit.on_conflict.is_cancel_running()
+    {
+        supersede_oldest(conn, exec, workflow_name, key, limit.limit)?;
     }
+    if let (Some(quota), Some(key)) = (&policy.quota, &keys.quota)
+        && quota.has_any_cap()
+    {
+        quota::enforce(conn, exec, workflow_name, key, quota)?;
+    }
+    Ok(())
 }
 
 /// Apply the concurrency and quota options of `policy` to the new child
@@ -323,6 +367,7 @@ pub struct ThrottleAdmission {
 
 /// The kind of a held start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PendingKind {
     /// A debounce row.
     Debounce,

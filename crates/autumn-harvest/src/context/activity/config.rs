@@ -438,7 +438,7 @@ impl ActivityContext {
 
     /// Set the LLM budget of the run and the spend read at claim.
     ///
-    /// An embedded backend with no `db` feature calls it, so
+    /// An embedded backend calls it, so
     /// [`Self::check_llm_budget`] can refuse a step. The spend does not
     /// change during the attempt, because the ledger writes a call only when
     /// its attempt completes.

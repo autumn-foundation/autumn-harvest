@@ -2,9 +2,11 @@
 
 #![allow(clippy::used_underscore_binding)]
 
+use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{
-    Admission, ExecutionOutcome, PendingKind, SqliteError, SqliteRuntime, StartOptions,
+    Admission, ExecutionOutcome, PendingKind, SignalWithStart, SqliteError, SqliteRuntime,
+    StartOptions,
 };
 use serde_json::{Value, json};
 
@@ -18,6 +20,22 @@ async fn debounced(ctx: &WorkflowContext, input: Value) -> Result<Value, String>
 
 #[workflow(debounce(key = "input.k", window = "1h", max_wait = "5s"))]
 async fn capped(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+/// Waits for `go`, so it holds its quota slot.
+#[workflow(
+    debounce(key = "input.k", window = "1s"),
+    quota(key = "input.k", max_active_executions = 1)
+)]
+async fn debounced_quota(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
+#[workflow(debounce(key = "input.k", window = "1s"))]
+async fn retired(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
     let _ = ctx;
     Ok(input)
 }
@@ -101,7 +119,8 @@ async fn trailing_edge_extends_the_deadline_and_the_drive_respects_it() {
     clock.set(3_500);
     rt.run_until_idle().await.unwrap();
     assert_eq!(debounce_rows(&rt), 0);
-    fired_run(&rt, &first.workflow_id);
+    let exec = fired_run(&rt, &first.workflow_id);
+    assert_replays(&rt, exec, &[debounced_info()]).await;
 }
 
 #[tokio::test]
@@ -118,6 +137,7 @@ async fn last_input_wins() {
         panic!("the fired run completes");
     };
     assert_eq!(output, json!({ "k": "a", "value": 2 }));
+    assert_replays(&rt, exec, &[debounced_info()]).await;
 }
 
 #[tokio::test]
@@ -158,11 +178,11 @@ async fn max_wait_cap_prevents_endless_deferral() {
         .unwrap();
     clock.set(10_000);
     rt.run_until_idle().await.unwrap();
-    assert!(
-        rt.newest_run_of_key("capped", &d.workflow_id)
-            .unwrap()
-            .is_some()
-    );
+    let exec = rt
+        .newest_run_of_key("capped", &d.workflow_id)
+        .unwrap()
+        .expect("the cap fires the run");
+    assert_replays(&rt, exec, &[capped_info()]).await;
 }
 
 #[tokio::test]
@@ -219,7 +239,8 @@ async fn a_caller_workflow_id_is_the_id_of_the_fired_run() {
     assert_eq!(second.workflow_id, "order-1", "the first id wins");
     clock.set(2_000);
     rt.run_until_idle().await.unwrap();
-    fired_run(&rt, "order-1");
+    let exec = fired_run(&rt, "order-1");
+    assert_replays(&rt, exec, &[debounced_info()]).await;
 }
 
 #[tokio::test]
@@ -258,4 +279,122 @@ async fn a_pending_debounce_survives_a_reopen() {
         rt.outcome(exec).unwrap(),
         ExecutionOutcome::Completed(_)
     ));
+}
+
+#[tokio::test]
+async fn signal_with_start_refuses_a_fresh_debounced_run_but_attaches() {
+    let (mut rt, _clock) = runtime(&[debounced_info()]);
+    let sws = |rt: &mut SqliteRuntime, id: &'static str, input: Value| {
+        rt.signal_with_start(SignalWithStart {
+            workflow_name: "debounced",
+            workflow_id: id,
+            input,
+            reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+            signal_name: "noop",
+            signal_payload: json!(null),
+            idempotency_key: None,
+        })
+    };
+    let err = sws(&mut rt, "fresh", json!({ "k": "a" })).unwrap_err();
+    assert!(
+        matches!(err, SqliteError::DeferrableStart { feature, .. } if feature == "debounce"),
+        "{err:?}"
+    );
+    assert!(
+        rt.newest_run_of_key("debounced", "fresh")
+            .unwrap()
+            .is_none()
+    );
+
+    // An open run of the id gets the signal. The debounce does not apply.
+    let open = rt
+        .start_workflow_with_options(
+            "debounced",
+            json!({ "other": 1 }),
+            StartOptions::new().workflow_id("open"),
+        )
+        .unwrap();
+    let attached = sws(&mut rt, "open", json!({ "k": "a" })).unwrap();
+    assert_eq!(attached.exec_id, open.exec_id);
+    assert!(!attached.started_fresh);
+}
+
+#[tokio::test]
+async fn a_quota_refusal_at_the_fire_holds_the_start_and_retries() {
+    let (mut rt, clock) = runtime(&[debounced_quota_info()]);
+    let admit = |rt: &mut SqliteRuntime| {
+        rt.admit_start("debounced_quota", json!({ "k": "a" }), StartOptions::new())
+            .unwrap()
+    };
+    let Admission::Debounced(first) = admit(&mut rt) else {
+        panic!("debounced");
+    };
+    clock.set(1_000);
+    rt.run_until_idle().await.unwrap();
+    let incumbent = rt
+        .newest_run_of_key("debounced_quota", &first.workflow_id)
+        .unwrap()
+        .expect("the first fire starts a run");
+
+    let Admission::Debounced(second) = admit(&mut rt) else {
+        panic!("debounced");
+    };
+    clock.set(2_000);
+    rt.run_until_idle().await.unwrap();
+    let held = rt.pending_starts().unwrap();
+    assert_eq!(held.len(), 1, "the quota keeps the start held");
+    assert_eq!(
+        held[0].fire_at.map(jiff::Timestamp::as_millisecond),
+        Some(T0 + 7_000),
+        "the start waits the Postgres backoff of 5 s"
+    );
+    assert!(
+        rt.newest_run_of_key("debounced_quota", &second.workflow_id)
+            .unwrap()
+            .is_none()
+    );
+
+    rt.send_signal(incumbent, "go", json!(null)).unwrap();
+    rt.run_until_blocked(incumbent).await.unwrap();
+    clock.set(7_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(rt.pending_starts().unwrap().len(), 0);
+    let exec = rt
+        .newest_run_of_key("debounced_quota", &second.workflow_id)
+        .unwrap()
+        .expect("the retry starts the run once the slot is free");
+    rt.send_signal(exec, "go", json!(null)).unwrap();
+    rt.run_until_blocked(exec).await.unwrap();
+    assert_replays(&rt, incumbent, &[debounced_quota_info()]).await;
+    assert_replays(&rt, exec, &[debounced_quota_info()]).await;
+}
+
+#[tokio::test]
+async fn rows_of_an_unregistered_type_never_block_a_due_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retired.db");
+    {
+        let mut rt = SqliteRuntime::open(&path).unwrap();
+        rt.register_workflow(&retired_info());
+        rt.set_clock(|| jiff::Timestamp::from_millisecond(T0).unwrap());
+        for n in 0..150 {
+            rt.admit_start("retired", json!({ "k": n }), StartOptions::new())
+                .unwrap();
+        }
+    }
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    rt.register_workflow(&debounced_info());
+    rt.set_clock(|| jiff::Timestamp::from_millisecond(T0 + 1).unwrap());
+    let Admission::Debounced(d) = admit(&mut rt, json!({ "k": "a" })) else {
+        panic!("debounced");
+    };
+    rt.set_clock(|| jiff::Timestamp::from_millisecond(T0 + 10_000).unwrap());
+    rt.run_until_idle().await.unwrap();
+    let exec = fired_run(&rt, &d.workflow_id);
+    assert_replays(&rt, exec, &[debounced_info()]).await;
+    assert_eq!(
+        rt.pending_starts().unwrap().len(),
+        150,
+        "the rows of the unregistered type stay held"
+    );
 }

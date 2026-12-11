@@ -893,8 +893,8 @@ and the run ends under `budget_exceeded`. Three limits apply:
 - A task with no `tenant` has no tenant budget. Its run caps still apply.
 - The budget reads `AgentTask::tenant` as the task gives it. It does not
   read the verified tenant (#1977), as the response cache does.
-- The SQLite backend rejects a workflow that declares `quota`. A budgeted
-  `agent_loop` therefore does not build there.
+- The SQLite backend accepts a workflow that declares `quota`. It reads
+  the spend from its own ledger when it claims an activity.
 
 ## 8. History types
 

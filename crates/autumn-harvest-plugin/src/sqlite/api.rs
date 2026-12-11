@@ -420,7 +420,8 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::RetryChainTooDeep { .. }
         | SqliteError::DeferrableStart { .. }
         | SqliteError::InvalidAdmission(_) => AutumnError::bad_request_msg(message),
-        // Postgres answers a quota refusal of a route with no flat body so.
+        // A route with no flat body answers a quota refusal with this 429
+        // shape, as Postgres does.
         SqliteError::QuotaExceeded {
             workflow_name,
             key,
@@ -1113,6 +1114,10 @@ fn write_error(error: HarvestSqliteError) -> Response {
                 )),
             )
                 .into_response();
+        }
+        // Conflicting admission options get the flat Postgres `400` body.
+        HarvestSqliteError::Sqlite(SqliteError::InvalidAdmission(message)) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response();
         }
         other => return map_error(other).into_response(),
     };
