@@ -601,6 +601,12 @@ pub enum ScheduleTrigger {
     },
     /// The schedule is paused and the call did not force it. No run started.
     Paused,
+    /// The start throttle holds the run, as on Postgres. A fire starts it
+    /// with this id when a token is free.
+    Deferred {
+        /// The business id of the held run.
+        workflow_id: String,
+    },
 }
 
 /// A schedule as a trigger reads it.

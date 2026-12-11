@@ -360,3 +360,44 @@ async fn the_concurrency_and_quota_views_count_the_open_runs() {
     assert_eq!(types.len(), 1, "{quotas}");
     assert_eq!(types[0]["workflow_name"], "adm_capped");
 }
+
+/// A manual trigger takes a token, as on Postgres. With none free, the route
+/// answers the `deferred` body and holds the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_trigger_answers_deferred_once_the_bucket_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let created = client
+        .post("/harvest/admin/schedules/workflow")
+        .json(
+            &json!({ "workflow_name": "adm_paced", "schedule_expr": "interval:3600", "input": 1 }),
+        )
+        .send()
+        .await;
+    created.assert_status(201);
+    let id = created.json::<Value>()["id"].as_str().unwrap().to_owned();
+    let trigger = || async {
+        let response = client
+            .post(&format!("/harvest/admin/schedules/{id}/trigger"))
+            .json(&json!({ "overlap_policy": "allow_all" }))
+            .send()
+            .await;
+        response.assert_ok();
+        response.json::<Value>()
+    };
+
+    assert_eq!(trigger().await["outcome"], "fired");
+    let deferred = trigger().await;
+    assert_eq!(deferred["outcome"], "deferred", "{deferred}");
+    assert!(deferred.get("execution_id").is_none(), "{deferred}");
+    let (status, backlog) = get(&client, "/admin/start-throttle").await;
+    assert_eq!(status, 200, "{backlog}");
+    assert_eq!(
+        (
+            backlog[0]["workflow_name"].clone(),
+            backlog[0]["deferred_count"].clone()
+        ),
+        (json!("adm_paced"), json!(1)),
+        "the backlog lists the held trigger"
+    );
+}

@@ -5,8 +5,8 @@
 use autumn_harvest::WorkflowIdReusePolicy;
 use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{
-    Admission, ExecutionFilter, ExecutionOutcome, PendingKind, SignalWithStart, SqliteError,
-    SqliteRuntime, StartOptions, ThrottleOverride,
+    Admission, ExecutionFilter, ExecutionOutcome, PendingKind, ScheduleTrigger, SignalWithStart,
+    SqliteError, SqliteRuntime, StartOptions, ThrottleOverride,
 };
 use serde_json::{Value, json};
 
@@ -415,6 +415,54 @@ async fn a_held_slot_counts_toward_the_run_limit_of_its_schedule() {
     rt.run_until_idle().await.unwrap();
     assert_eq!(throttle_rows(&rt), 0);
     assert_eq!(run_count(&rt, "hourly"), 2, "only the held slot starts");
+}
+
+#[tokio::test]
+async fn a_manual_trigger_takes_a_token_and_waits_for_one() {
+    let (mut rt, clock) = runtime(&[hourly_info()]);
+    let schedule = WorkflowSchedule::new(
+        "hourly",
+        Schedule::Interval(std::time::Duration::from_secs(60)),
+    )
+    .with_input(json!("slot"));
+    rt.upsert_schedule(&schedule).unwrap();
+    let allow_all = Some(OverlapPolicy::AllowAll);
+    assert!(matches!(
+        rt.trigger_schedule("hourly", false, allow_all).unwrap(),
+        ScheduleTrigger::Fired { .. }
+    ));
+    let ScheduleTrigger::Deferred { workflow_id } =
+        rt.trigger_schedule("hourly", false, allow_all).unwrap()
+    else {
+        panic!("an empty bucket holds the trigger");
+    };
+    assert_eq!(
+        run_count(&rt, "hourly"),
+        1,
+        "the held trigger starts no run"
+    );
+    assert_eq!(throttle_rows(&rt), 1);
+
+    clock.set(3_600_000);
+    rt.run_until_idle().await.unwrap();
+    assert_eq!(throttle_rows(&rt), 0);
+    let page = rt
+        .list_executions(&ExecutionFilter {
+            workflow_name: Some("hourly".to_string()),
+            ..ExecutionFilter::default()
+        })
+        .unwrap();
+    assert_eq!(page.executions.len(), 2, "the held trigger starts its run");
+    assert!(
+        page.executions
+            .iter()
+            .any(|run| run.workflow_id.value() == Some(&workflow_id)),
+        "the run keeps the id of the trigger"
+    );
+    for run in &page.executions {
+        let exec: autumn_harvest::ExecutionId = run.exec_id.value().unwrap().parse().unwrap();
+        assert_replays(&rt, exec, &[hourly_info()]).await;
+    }
 }
 
 #[tokio::test]

@@ -757,7 +757,9 @@ HarvestPlugin::new()
   `pause_reason`. A resume clears it.
 - **Trigger.** `POST /admin/schedules/{id}/trigger` starts one run now with
   the stored input. Under `skip`, a schedule at its run limit answers
-  `outcome: "skipped_overlap"`. The run counts against the next slot. Its
+  `outcome: "skipped_overlap"`. A throttled workflow takes a token. With
+  none free, the run is held and the route answers `outcome: "deferred"`,
+  as on Postgres. The run counts against the next slot. Its
   `workflow_id` is `manual-<workflow name>-<millis>-<nonce>`. Postgres puts
   the schedule id where this backend puts the workflow name.
 - **Supported fields.** A cron or interval expression with its time zone,
