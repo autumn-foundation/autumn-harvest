@@ -260,17 +260,24 @@ Ops have no replies. A handler never waits for another entity, so the
 A→B→A deadlock class of Restate cannot occur. A future reply must not let a
 handler wait on a key that can wait on it.
 
-### SQLite-backend parity plan
+### SQLite-backend parity
 
-The SQLite backend cannot run an entity today, because it has no queries.
-When it gains queries:
+The SQLite backend keeps `harvest_entity_state` too
+(`crates/autumn-harvest-sqlite/src/entity_state.rs`):
 
-1. Add `harvest_entity_state` to `crates/autumn-harvest-sqlite/src/schema.rs`.
-2. Write the row in the transaction that appends the snapshot event. SQLite
-   has one writer, so an `AFTER INSERT` trigger there gives the same
-   atomicity.
-3. Keep the SQLite append-only guard as it is. It refuses every `UPDATE`.
-4. Port the crash-at-every-step test and the reset test.
+1. An `AFTER INSERT` trigger on `harvest_events` writes the row in the
+   transaction that appends the snapshot event. SQLite has one writer, so
+   the trigger gives the same atomicity as the Postgres trigger.
+2. A row of the same run moves forward by `seq`. A row of another run moves
+   when the new event has a larger `rowid`.
+3. Retention deletes the row with its run, as the Postgres foreign key does.
+4. The SQLite append-only guard stays as it is. It refuses every `UPDATE`.
+5. `SqliteRuntime::entity_state` and `SqliteReader::entity_state` read the
+   row. A key with no snapshot since the upgrade has no row, as on
+   Postgres, and the caller reads the history.
+6. The SQLite backend has no reset, fork, erasure or shard move, so no other
+   path writes the row. `the_row_commits_with_its_event_and_only_moves_forward`
+   covers a crash before the commit and a reopen.
 
 ### Consequences
 

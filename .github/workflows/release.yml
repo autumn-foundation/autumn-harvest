@@ -176,8 +176,19 @@ jobs:
         with:
           toolchain: stable
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        if: runner.os != 'Windows'
         with:
           tool: cargo-auditable@0.7.7,cargo-cyclonedx@0.5.9
+      # The windows-2025-vs2026 image 20261207 breaks install-action. Its
+      # PowerShell wrapper cannot start bash, and a re-run fails the same way
+      # (actions/partner-runner-images#169). Git Bash runs `cargo install`.
+      # Keep these versions equal to the `tool` input above.
+      - name: Install the release tools (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          cargo install --locked cargo-auditable --version 0.7.7
+          cargo install --locked cargo-cyclonedx --version 0.5.9
       - name: Build with cargo auditable
         run: cargo auditable build --release --locked -p autumn-harvest-cli --target "$TARGET"
       # The dependency list is in the `.dep-v0` section. Check it on ELF only.
