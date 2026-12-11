@@ -38,8 +38,8 @@ use crate::reversibility::kernel::CallPath;
 use crate::reversibility::outcome::{classified, refusal_trusted};
 use crate::reversibility::{
     BASE_VOCAB, CallClass, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind, RevMode,
-    RevTurn, Waiver, WaiverRefused, check_ceiling, check_waiver, recheck, recorded_class, waived,
-    with_run_rules, with_table,
+    RevTurn, Waiver, WaiverRefused, check_ceiling, check_waiver, confined, recheck, recorded_class,
+    waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -103,6 +103,15 @@ pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_mins(9);
 /// reserve. A deadline shorter than four reserves keeps a quarter of the
 /// time left instead, so the tool still gets most of it.
 pub const SAVE_RESERVE: Duration = Duration::from_mins(1);
+
+/// The note that leads the result of a call whose workspace save failed
+/// (issue #3019, P2).
+///
+/// The tool ran and returned its output, but the store did not keep its
+/// file changes. The head does not move, so the next call reads the
+/// workspace as before this call. Only a tool that is not confined gets the
+/// note. A confined call runs again instead.
+pub const NOT_SAVED_NOTE: &str = "[workspace] The file changes of this call were not saved; the workspace is as before the call.";
 
 /// The most time that a timed-out tool gets to stop after its cancellation
 /// fires: 10 seconds (issue #3018).
@@ -1746,8 +1755,8 @@ impl AgentHarness {
         }
         let name = &request.call.name;
         // Only an opted-in call or a fault path records a kind (M9, issues
-        // #3017 and #3018). A request with no `rev` that meets no fault then
-        // keeps the bytes of its outcome.
+        // #3017, #3018 and #3019). A request with no `rev` that meets no
+        // fault then keeps the bytes of its outcome.
         let opted_in = request.rev.is_some();
         // A second check of the mandate. The decision and the call can run on
         // workers with different tool lists.
@@ -1771,10 +1780,11 @@ impl AgentHarness {
             .resolved_call(tool, live.as_ref(), request, cancel, deadline)
             .await?;
         let mut outcome = ended.outcome;
-        // The timeout is the fault path P1. It records its kind in every
-        // mode (M9, issue #3018). A call with no opt-in reads the class of
-        // its tool for the trusted bases, and records no class.
-        let fault = ended.path == CallPath::Timeout;
+        // The timeout (P1, issue #3018) and the failed save (P2, issue
+        // #3019) are fault paths. They record their kind in every mode (M9).
+        // A call with no opt-in reads the class of its tool for the trusted
+        // bases, and records no class.
+        let fault = ended.fault;
         let judged = live
             .clone()
             .or_else(|| fault.then(|| recorded_class(Some(tool), BASE_VOCAB)));
@@ -1786,7 +1796,7 @@ impl AgentHarness {
                 tool.reconciles(),
                 ended.attempt,
             );
-            if fault && kind == OutcomeKind::Unknown {
+            if ended.path == CallPath::Timeout && kind == OutcomeKind::Unknown {
                 outcome.content = self.unknown_content(tool.name());
             }
             outcome.kind = Some(kind);
@@ -1896,6 +1906,7 @@ impl AgentHarness {
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let ended = bounded(tool.execute(call.arguments, &ctx), budget, &call_cancel).await;
+        let mut fault = false;
         let (outcome, path) = match ended {
             Ok(Ok(_)) if request.read_only && changed_workspace(handle.as_ref()) => {
                 // A read-only run never moves the head. A success result
@@ -1909,7 +1920,9 @@ impl AgentHarness {
             }
             Ok(Ok(output)) => {
                 let saved = mount.as_ref().zip(handle.as_ref()).filter(|_| keep_files);
-                self.kept(&output, saved, deadline).await?
+                let kept = self.kept(&output, saved, deadline, confined(tool)).await?;
+                fault = kept.unsaved;
+                (kept.outcome, kept.path)
             }
             Ok(Err(err)) if err.authorization().is_some() => {
                 // A call that asks saves no workspace change (issue
@@ -1927,15 +1940,19 @@ impl AgentHarness {
             }
             // A call whose kind is `Unknown` reads the text of an unknown
             // outcome instead (issue #3018).
-            Err(TimedOut) => (
-                self.error_outcome(&format!("the tool did not finish within {budget:?}")),
-                CallPath::Timeout,
-            ),
+            Err(TimedOut) => {
+                fault = true;
+                (
+                    self.error_outcome(&format!("the tool did not finish within {budget:?}")),
+                    CallPath::Timeout,
+                )
+            }
         };
         Ok(Ended {
             outcome,
             path,
             attempt: ctx.attempt,
+            fault,
         })
     }
 
@@ -1944,23 +1961,44 @@ impl AgentHarness {
     /// With `saved`, the call saves its workspace change first. The save cap
     /// drops the change after a result, so that is the post-execute discard
     /// (issue #3017).
+    ///
+    /// A retryable save failure is the fault path P2 (issue #3019). A
+    /// `confined` tool keeps the retryable error, so the workflow runs it
+    /// again from the same head. Its only effect was the dropped change. Any
+    /// other tool may have acted outside the workspace. Its call returns the
+    /// output with [`NOT_SAVED_NOTE`] and no head, so it never runs again.
     async fn kept(
         &self,
         output: &serde_json::Value,
         saved: Option<(&WorkspaceMount, &WorkspaceHandle)>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<(ToolOutcome, CallPath), String> {
-        let mut outcome = ToolOutcome::ok(fit_result(
-            truncate(&output.to_string(), self.tool_output_limit),
-            self.max_result_bytes,
-        ));
-        if let Some((mount, handle)) = saved {
-            match self.save_workspace(mount, handle, deadline).await? {
-                Ok(head) => outcome.workspace = head,
-                Err(cap) => return Ok((self.error_outcome(&cap), CallPath::Discarded)),
+        confined: bool,
+    ) -> Result<Kept, String> {
+        let text = truncate(&output.to_string(), self.tool_output_limit);
+        let Some((mount, handle)) = saved else {
+            return Ok(Kept::new(ToolOutcome::ok(fit_result(
+                text,
+                self.max_result_bytes,
+            ))));
+        };
+        match self.save_workspace(mount, handle, deadline).await? {
+            Saved::Head(head) => {
+                let mut outcome = ToolOutcome::ok(fit_result(text, self.max_result_bytes));
+                outcome.workspace = head;
+                Ok(Kept::new(outcome))
             }
+            Saved::Refused(cap) => Ok(Kept {
+                outcome: self.error_outcome(&cap),
+                path: CallPath::Discarded,
+                unsaved: false,
+            }),
+            Saved::Failed(failure) if confined => Err(failure),
+            Saved::Failed(_) => Ok(Kept {
+                outcome: ToolOutcome::ok(not_saved(text, self.max_result_bytes)),
+                path: CallPath::Discarded,
+                unsaved: true,
+            }),
         }
-        Ok((outcome, CallPath::Succeeded))
     }
 
     /// The outcome of a call whose tool asks for an authorization (issue
@@ -2033,9 +2071,9 @@ impl AgentHarness {
 
     /// Save the workspace of a call that changed it (issue #2274).
     ///
-    /// `Ok(Ok(None))` means no change. `Ok(Err(text))` is a cap, or a later
-    /// reset that cleared the scope, which the model reads. `Err` retries the activity: a new attempt runs the tool
-    /// again from the same head.
+    /// [`Saved`] names each answer. `Err` is a missing store or a store
+    /// error that is not retryable. It fails the activity, and the call does
+    /// not run again.
     ///
     /// The save ends [`REPORT_RESERVE`] before the deadline of the attempt,
     /// so a slow store fails inside `start_to_close` (issue #3018).
@@ -2044,18 +2082,21 @@ impl AgentHarness {
         mount: &WorkspaceMount,
         handle: &WorkspaceHandle,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<Result<Option<WorkspaceRef>, String>, String> {
+    ) -> Result<Saved, String> {
         let workspace = handle.snapshot();
         if !workspace.is_dirty() {
-            return Ok(Ok(None));
+            return Ok(Saved::Head(None));
         }
         let store = self.workspace_store()?;
         let save = store.save(&mount.scope, mount.generation, &workspace);
         let budget = self.stage_budget(deadline, REPORT_RESERVE);
         match tokio::time::timeout(budget, save).await {
-            Err(_) => Err(workspace_timeout()),
-            Ok(Ok(head)) => Ok(Ok(Some(head))),
-            Ok(Err(err)) if err.kind() == ErrorKind::Tool => Ok(Err(err.message().to_owned())),
+            Err(_) => Ok(Saved::Failed(workspace_timeout())),
+            Ok(Ok(head)) => Ok(Saved::Head(Some(head))),
+            Ok(Err(err)) if err.kind() == ErrorKind::Tool => {
+                Ok(Saved::Refused(err.message().to_owned()))
+            }
+            Ok(Err(err)) if err.kind().is_retryable() => Ok(Saved::Failed(workspace_failure(&err))),
             Ok(Err(err)) => Err(workspace_failure(&err)),
         }
     }
@@ -2124,6 +2165,7 @@ impl AgentHarness {
                 )),
                 path: CallPath::Succeeded,
                 attempt: FIRST_ATTEMPT,
+                fault: false,
             },
             (SkillLookup::Missing, Some(name)) => Ended::refused(self.error_outcome(&format!(
                 "no skill named {:?}; the system prompt lists the skills",
@@ -2690,6 +2732,9 @@ struct Ended {
     path: CallPath,
     /// The attempt of the call. Only an unknown outcome records it.
     attempt: u32,
+    /// The call ended on a fault path: the timeout P1 or the failed save
+    /// P2. Its kind is recorded in every mode (M9).
+    fault: bool,
 }
 
 impl Ended {
@@ -2699,8 +2744,56 @@ impl Ended {
             outcome,
             path: CallPath::Refused,
             attempt: FIRST_ATTEMPT,
+            fault: false,
         }
     }
+}
+
+/// How a call whose tool returned a result ended (issues #3017 and #3019).
+struct Kept {
+    /// The outcome that the model reads.
+    outcome: ToolOutcome,
+    /// `Succeeded`, or `Discarded` when the workspace change was dropped.
+    path: CallPath,
+    /// The save failed after the tool ran: the fault path P2.
+    unsaved: bool,
+}
+
+impl Kept {
+    /// A result whose workspace change, if any, was saved.
+    const fn new(outcome: ToolOutcome) -> Self {
+        Self {
+            outcome,
+            path: CallPath::Succeeded,
+            unsaved: false,
+        }
+    }
+}
+
+/// The answer of a workspace save (issues #2274 and #3019).
+enum Saved {
+    /// The new head, or `None` when the call changed nothing.
+    Head(Option<WorkspaceRef>),
+    /// A cap, or a later reset that cleared the scope. The model reads it.
+    Refused(String),
+    /// A retryable store failure or a slow store, as an activity failure
+    /// payload. Only a confined call returns it, so its activity runs again.
+    Failed(String),
+}
+
+/// The content of a call whose save failed (issue #3019): [`NOT_SAVED_NOTE`],
+/// a line break, then the output `text`.
+///
+/// The note leads, so a later cut of the content keeps it. The output keeps
+/// the room that is left under the result cap. A cap too small for the note
+/// keeps only the cut note.
+fn not_saved(text: String, cap: u64) -> String {
+    let max = max_tool_result_bytes(cap);
+    let room = max.saturating_sub(NOT_SAVED_NOTE.len() + 1);
+    if room <= TRUNCATED.len() {
+        return cut_bytes(NOT_SAVED_NOTE.to_owned(), max);
+    }
+    format!("{NOT_SAVED_NOTE}\n{}", cut_bytes(text, room))
 }
 
 /// The text of a refused workspace change on a read-only run (issue #2692).
@@ -4020,6 +4113,95 @@ mod tests {
             }
         }
         assert!(waits > 0, "one cap holds the authorization request");
+    }
+
+    /// Blobs whose every put fails with a retryable error.
+    #[derive(Debug, Default)]
+    struct DownBlobs(crate::workspace::InMemoryWorkspaceBlobs);
+
+    impl crate::workspace::WorkspaceBlobs for DownBlobs {
+        fn put<'a>(
+            &'a self,
+            _scope: &'a str,
+            _digest: &'a str,
+            _bytes: Vec<u8>,
+        ) -> BoxFuture<'a, Result<(), AgentError>> {
+            let err = AgentError::new(ErrorKind::Unavailable, "the store is down");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn get<'a>(
+            &'a self,
+            scope: &'a str,
+            digest: &'a str,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>, AgentError>> {
+            self.0.get(scope, digest)
+        }
+
+        fn list<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<Vec<String>, AgentError>> {
+            self.0.list(scope)
+        }
+
+        fn delete<'a>(
+            &'a self,
+            scope: &'a str,
+            digest: &'a str,
+        ) -> BoxFuture<'a, Result<bool, AgentError>> {
+            self.0.delete(scope, digest)
+        }
+    }
+
+    /// Lesson (a) for P2 (issue #3019). The output of a call whose save
+    /// failed, with its note, fits a small cap with escape-heavy content.
+    /// The note leads the content, so a cut keeps it. The opted-in and the
+    /// bare call read the same, and both record `Effect`.
+    #[tokio::test]
+    async fn a_not_saved_outcome_fits_the_result_cap_and_keeps_its_note() {
+        for cap in [1_024, 2_048, 4_096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+            let store = WorkspaceStore::new(
+                Arc::new(DownBlobs::default()),
+                autumn_harvest::payload_codec::PayloadCodecs::default(),
+            );
+            let harness = AgentHarness::new(Arc::new(NoModel))
+                .tool(Arc::new(Kinded {
+                    writes: true,
+                    ..Kinded::app("writes", escaped_output)
+                }))
+                .tool(Arc::new(Kinded {
+                    effect: ToolEffect::Internal,
+                    confined: true,
+                    writes: true,
+                    ..Kinded::app("confined", escaped_output)
+                }))
+                .workspace(store)
+                .max_result_bytes(cap);
+            for rev in [true, false] {
+                let outcome = harness
+                    .tool_call(mounted(kinded_request("writes", rev)))
+                    .await
+                    .expect("a failed save after a write is an outcome");
+                assert!(
+                    json_len(&outcome) <= cap,
+                    "{cap} {rev}: {}",
+                    json_len(&outcome)
+                );
+                assert!(!outcome.is_error, "{cap} {rev}");
+                assert!(
+                    outcome.content.starts_with(NOT_SAVED_NOTE),
+                    "{cap} {rev}: {}",
+                    outcome.content
+                );
+                assert_eq!(outcome.workspace, None, "{cap} {rev}");
+                assert_eq!(outcome.kind, Some(OutcomeKind::Effect), "{cap} {rev}");
+                assert_eq!(outcome.unknown, None, "{cap} {rev}");
+                assert_eq!(outcome.class.is_some(), rev, "{cap} {rev}");
+                let err = harness
+                    .tool_call(mounted(kinded_request("confined", rev)))
+                    .await
+                    .expect_err("a confined call runs again");
+                assert!(err.contains(WORKSPACE_STORE_FAILED), "{cap} {rev}: {err}");
+            }
+        }
     }
 
     /// The first `n` characters of `text`. It is outside `proptest!` for

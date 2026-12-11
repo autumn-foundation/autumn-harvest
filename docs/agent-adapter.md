@@ -738,7 +738,8 @@ fails the run:
   attempt less `SAVE_RESERVE`, one minute. A deadline shorter than four
   reserves keeps a quarter of the time left instead.
 - The save ends five seconds before the deadline. A store that does not
-  answer is a retryable workspace failure, as before.
+  answer is a failed save. A confined tool runs again. Any other tool
+  returns its output with the not-saved note (issue #3019).
 - At the end of its budget the call gets its own cancellation on
   `ToolContext::cancel`. It then gets a grace of at most 10 seconds to stop,
   and the harness drops it. A result inside the grace is dropped as well.
@@ -2554,9 +2555,16 @@ fn coder(
   that changes them returns an error, and the head stays.
 - **Run again on a store failure.** The tool-call activity runs once. A
   workspace store that times out or fails with a retryable error is the one
-  exception: the workflow runs the call again from the same head, up to
-  three times. Only a tool that opts in touches the store. Its effect must
-  stay inside the workspace, or be safe to repeat.
+  exception. A failed open runs the call again from the same head, up to
+  three times, because the tool never ran. A failed save after the tool ran
+  runs it again only for a confined tool, such as a microVM sandbox with no
+  network (issue #3019). Its only effect was the dropped change.
+- **Not saved.** A failed save after any other tool does not run it again,
+  because the tool may have acted outside the workspace. The call returns
+  the tool output, led by `harness::NOT_SAVED_NOTE`: "[workspace] The file
+  changes of this call were not saved; the workspace is as before the
+  call." The head stays, and the outcome kind is `effect` in every mode.
+  A blob that the failed save wrote stays until a later op moves the head.
 - **Fenced.** A reference becomes the head only when history records the
   result that names it. A stale attempt can write a blob, but no recorded
   result names it, so it never becomes the head.

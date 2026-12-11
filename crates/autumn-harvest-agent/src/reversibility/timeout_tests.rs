@@ -14,7 +14,9 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AgentError, ErrorKind};
-use crate::harness::{AgentHarness, CANCEL_GRACE, REPORT_RESERVE, SAVE_RESERVE, WORKSPACE_TIMEOUT};
+use crate::harness::{
+    AgentHarness, CANCEL_GRACE, NOT_SAVED_NOTE, REPORT_RESERVE, SAVE_RESERVE, WORKSPACE_TIMEOUT,
+};
 use crate::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
 use crate::reversibility::{OUTCOME_UNKNOWN, OutcomeKind, UnknownCause};
 use crate::tool::{Tool, ToolContext, ToolEffect};
@@ -275,8 +277,9 @@ async fn a_tool_that_stops_on_the_cancel_ends_the_call_at_the_cut() {
 }
 
 /// The record row: a slow save ends inside `start_to_close`. The store
-/// does not answer, so the save fails as a retryable workspace timeout
-/// before the deadline.
+/// does not answer, so the save fails before the deadline. The tool is not
+/// confined, so the call returns its output with the not-saved note and
+/// never runs again (P2, issue #3019).
 #[tokio::test(start_paused = true)]
 async fn a_slow_save_ends_inside_the_deadline() {
     let (tool, _) = Clocked::new(Duration::from_mins(8), false, true);
@@ -290,12 +293,85 @@ async fn a_slow_save_ends_inside_the_deadline() {
         .workspace(store);
     let start = Instant::now();
     let deadline = start + Duration::from_mins(10);
-    let err = harness
+    let outcome = harness
         .tool_call_with(request(true), CancellationToken::new(), Some(deadline))
         .await
-        .expect_err("a save that does not answer is a retryable error");
+        .expect("a save that does not answer after a write is an outcome");
+    assert_eq!(Instant::now(), before(deadline, REPORT_RESERVE));
+    assert!(!outcome.is_error, "{outcome:?}");
+    assert!(outcome.content.starts_with(NOT_SAVED_NOTE), "{outcome:?}");
+    assert_eq!(outcome.kind, Some(OutcomeKind::Effect));
+    assert_eq!(outcome.workspace, None, "the head does not move");
+}
+
+/// A confined tool keeps the retryable workspace timeout of a slow save, so
+/// the workflow runs it again from the same head (issue #3019).
+#[tokio::test(start_paused = true)]
+async fn a_slow_save_of_a_confined_tool_retries() {
+    let store = WorkspaceStore::new(
+        Arc::new(SlowBlobs::default()),
+        autumn_harvest::payload_codec::PayloadCodecs::default(),
+    );
+    let harness = AgentHarness::new(Arc::new(NoModel))
+        .tool(Arc::new(ConfinedWriter))
+        .tool_timeout(Duration::from_mins(10))
+        .workspace(store);
+    let deadline = Instant::now() + Duration::from_mins(10);
+    let mut call = request(true);
+    call.call.name = ConfinedWriter::NAME.to_owned();
+    let err = harness
+        .tool_call_with(call, CancellationToken::new(), Some(deadline))
+        .await
+        .expect_err("a confined save that does not answer is a retryable error");
     assert!(err.contains(WORKSPACE_TIMEOUT), "{err}");
     assert_eq!(Instant::now(), before(deadline, REPORT_RESERVE));
+}
+
+/// A confined tool that writes one file into its workspace.
+#[derive(Debug)]
+struct ConfinedWriter;
+
+impl ConfinedWriter {
+    const NAME: &str = "confined_writer";
+}
+
+impl Tool for ConfinedWriter {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn description(&self) -> &'static str {
+        "A confined tool that writes one file."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(async move {
+            if let Some(handle) = &ctx.workspace {
+                handle.with(|files| files.write("a", "bb"))?;
+            }
+            Ok(json!("done"))
+        })
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Internal
+    }
+
+    fn uses_workspace(&self) -> bool {
+        true
+    }
+
+    fn confinement(&self) -> Option<crate::reversibility::Confined> {
+        Some(crate::reversibility::Confined::of::<Self>())
+    }
 }
 
 /// A deadline shorter than the reserve still leaves the tool a share of

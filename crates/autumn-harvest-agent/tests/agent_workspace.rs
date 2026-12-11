@@ -16,7 +16,9 @@ use std::time::Duration;
 use autumn_harvest::aead_codec::{AeadCodec, DataKey};
 use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest_agent::flow::labels;
+use autumn_harvest_agent::harness::NOT_SAVED_NOTE;
 use autumn_harvest_agent::mesh::DELEGATE_TOOL;
+use autumn_harvest_agent::reversibility::OutcomeKind;
 use autumn_harvest_agent::{
     AgentError, AgentHarness, AgentHeartbeat, AgentId, AgentOp, AgentProfile, AgentState,
     BoxFuture, ChatRequest, ChatRole, ContentPart, Control, DirWorkspaceBlobs, ErrorKind,
@@ -234,11 +236,15 @@ impl WorkspaceBlobs for LostAck {
     }
 }
 
+/// A save failure after a write that is not confined (issue #3019, P2).
+/// The write runs once, and the model reads its output with the not-saved
+/// note. The head does not move, so the next call reads the workspace as
+/// before the write.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stale_attempt_never_becomes_the_head() {
+async fn a_save_failure_runs_a_write_once_and_keeps_the_head() {
     let (_dir, db) = fresh_db();
     let blobs = Arc::new(LostAck::default());
-    let store = WorkspaceStore::new(blobs.clone(), PayloadCodecs::default());
+    let store = WorkspaceStore::new(blobs, PayloadCodecs::default());
     let agent = AgentId::new("coder", "bo").unwrap();
     let runs = Arc::new(AtomicUsize::new(0));
     let model = ScriptedModel::new(vec![
@@ -249,25 +255,297 @@ async fn a_stale_attempt_never_becomes_the_head() {
     ]);
     let mut rt = runtime(&db, harness(model, store, &runs));
     let first = say(&mut rt, &agent, "write it").await;
-    assert_eq!(
-        runs.load(Ordering::SeqCst),
-        2,
-        "the lost ack retried the call"
-    );
-    let head = first.workspace.expect("a head");
-    let scope = WorkspaceMount::agent_scope(agent.as_str());
-    assert_eq!(
-        blobs.list(&scope).await.unwrap(),
-        [head.key()],
-        "the op end deleted the snapshot of the stale attempt"
-    );
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the write never runs again");
+    assert_eq!(first.workspace, None, "the head does not move");
+    let results = tool_results(&first);
+    let written = results.last().expect("a tool result");
+    assert!(written.contains("were not saved"), "{written}");
+    assert!(written.contains(r#"{"written":"out.txt"}"#), "{written}");
 
     let second = say(&mut rt, &agent, "read it").await;
     let results = tool_results(&second);
-    assert!(
-        results.last().is_some_and(|r| r.contains("attempt 2")),
-        "the head is the recorded attempt: {results:?}"
+    assert_eq!(
+        results.last().map(String::as_str),
+        Some("null"),
+        "the workspace is as before the write: {results:?}"
     );
+}
+
+/// Blobs whose puts and gets fail with a retryable error a set number of
+/// times. A failed put stores nothing.
+#[derive(Debug, Default)]
+struct Flaky {
+    inner: InMemoryWorkspaceBlobs,
+    puts: AtomicUsize,
+    gets: AtomicUsize,
+}
+
+impl Flaky {
+    /// Whether the next call of `counter` fails, and count the failure.
+    fn fails(counter: &AtomicUsize) -> bool {
+        let mut left = counter.load(Ordering::SeqCst);
+        while left > 0 {
+            match counter.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(now) => left = now,
+            }
+        }
+        false
+    }
+
+    fn lost() -> AgentError {
+        AgentError::new(ErrorKind::Unavailable, "the store is down")
+    }
+}
+
+impl WorkspaceBlobs for Flaky {
+    fn put<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        if Self::fails(&self.puts) {
+            return Box::pin(std::future::ready(Err(Self::lost())));
+        }
+        self.inner.put(scope, digest, bytes)
+    }
+
+    fn get<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, AgentError>> {
+        if Self::fails(&self.gets) {
+            return Box::pin(std::future::ready(Err(Self::lost())));
+        }
+        self.inner.get(scope, digest)
+    }
+
+    fn list<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<Vec<String>, AgentError>> {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        self.inner.delete(scope, digest)
+    }
+}
+
+/// The activity half of P2 (issue #3019). A save that keeps failing after
+/// a tool that is not confined is an outcome, not an activity failure. It
+/// is `Effect` with no opt-in, because P2 is a fault path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_failure_after_a_write_is_an_effect_with_the_note() {
+    let blobs = Arc::new(Flaky::default());
+    blobs.puts.store(usize::MAX, Ordering::SeqCst);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let harness = AgentHarness::new(ScriptedModel::new(Vec::new()))
+        .tool(write_tool(runs.clone()))
+        .workspace(WorkspaceStore::new(blobs, PayloadCodecs::default()));
+
+    let outcome = harness
+        .tool_call(workspace_request("write_file", "notes.txt", false))
+        .await
+        .expect("a failed save after a write is an outcome");
+
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the tool ran once");
+    assert!(!outcome.is_error, "the tool succeeded: {}", outcome.content);
+    assert!(
+        outcome.content.starts_with(NOT_SAVED_NOTE),
+        "{}",
+        outcome.content
+    );
+    assert!(
+        outcome.content.ends_with(r#"{"written":"notes.txt"}"#),
+        "{}",
+        outcome.content
+    );
+    assert_eq!(outcome.workspace, None, "no head moves");
+    assert_eq!(outcome.kind, Some(OutcomeKind::Effect));
+    assert_eq!(outcome.unknown, None);
+    assert_eq!(
+        outcome.class, None,
+        "a call with no opt-in records no class"
+    );
+}
+
+/// An open failure keeps its retryable error, because the tool never ran
+/// (issue #3019). The call runs again, and the tool body runs once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_failure_runs_the_call_again_and_the_tool_once() {
+    let (_dir, db) = fresh_db();
+    let blobs = Arc::new(Flaky::default());
+    let store = WorkspaceStore::new(blobs.clone(), PayloadCodecs::default());
+    let agent = AgentId::new("coder", "ed").unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let model = ScriptedModel::new(vec![
+        write("w1", "out.txt", "first"),
+        answer("written", 1),
+        write("w2", "out.txt", "second"),
+        answer("written again", 1),
+    ]);
+    let mut rt = runtime(&db, harness(model, store, &runs));
+    let first = say(&mut rt, &agent, "write it").await;
+    let head = first.workspace.expect("the first write saved a head");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    blobs.gets.store(1, Ordering::SeqCst);
+    let second = say(&mut rt, &agent, "write it again").await;
+    assert_eq!(blobs.gets.load(Ordering::SeqCst), 0, "the open failed once");
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "the body ran once more");
+    assert_ne!(second.workspace, Some(head), "the head moves");
+    let results = tool_results(&second);
+    assert_eq!(
+        results.last().map(String::as_str),
+        Some(r#"{"written":"out.txt"}"#),
+        "{results:?}"
+    );
+}
+
+/// A confined sandbox keeps the re-run on a save failure (issue #3019). Its
+/// only effect is the workspace change, so a new run from the same head
+/// is safe. A stale attempt never becomes the head (issue #2274).
+#[cfg(feature = "sandbox")]
+mod confined {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use autumn_harvest::payload_codec::PayloadCodecs;
+    use autumn_harvest::sandbox::runtime::BoxFuture as SandboxFuture;
+    use autumn_harvest::sandbox::{
+        IsolationLevel, OutputFile, RunStatus, SandboxBackend, SandboxError, SandboxJob,
+        SandboxOutcome, SandboxPolicy, SandboxRuntime,
+    };
+    use autumn_harvest_agent::sandbox::SandboxTool;
+    use autumn_harvest_agent::{AgentHarness, AgentId, AgentProfile, Tool, WorkspaceStore};
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        Flaky, ScriptedModel, answer, calls, fresh_db, read_tool, runtime, say, tool_results,
+        workspace_request,
+    };
+
+    /// A microVM with no network. Each run writes `out.txt` with its number.
+    #[derive(Debug, Default)]
+    struct Counts {
+        runs: Arc<AtomicUsize>,
+    }
+
+    impl SandboxBackend for Counts {
+        fn isolation(&self) -> IsolationLevel {
+            IsolationLevel::MicroVm
+        }
+
+        fn supports_network(&self) -> bool {
+            false
+        }
+
+        fn execute(
+            &self,
+            _job: SandboxJob,
+            _cancel: CancellationToken,
+        ) -> SandboxFuture<'_, Result<SandboxOutcome, SandboxError>> {
+            let n = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                Ok(SandboxOutcome {
+                    status: RunStatus::Exited { code: 0 },
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    stdout_bytes: 0,
+                    stderr_bytes: 0,
+                    stdout_truncated: false,
+                    stderr_truncated: false,
+                    outputs: vec![OutputFile {
+                        path: "out.txt".to_owned(),
+                        content: format!("run {n}").into_bytes(),
+                    }],
+                    skipped_outputs: Vec::new(),
+                    duration_ms: 1,
+                    isolation: IsolationLevel::MicroVm,
+                    image: None,
+                })
+            })
+        }
+    }
+
+    /// A confined sandbox tool, and the count of its runs.
+    fn sandbox() -> (Arc<dyn Tool>, Arc<AtomicUsize>) {
+        let backend = Counts::default();
+        let runs = Arc::clone(&backend.runs);
+        let runtime = SandboxRuntime::new(Arc::new(backend), SandboxPolicy::default()).unwrap();
+        let tool = SandboxTool::new(Arc::new(runtime));
+        assert!(tool.confinement().is_some(), "the fixture is confined");
+        (Arc::new(tool), runs)
+    }
+
+    fn run_code(id: &str) -> super::common::Reply {
+        calls(
+            &[(
+                id,
+                "run_code",
+                json!({"runtime": "sh", "code": "true", "outputs": ["out.txt"]}),
+            )],
+            1,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confined_sandbox_runs_again_after_a_save_failure() {
+        let (_dir, db) = fresh_db();
+        let blobs = Arc::new(Flaky::default());
+        // Two failed saves: the third run saves its head.
+        blobs.puts.store(2, Ordering::SeqCst);
+        let store = WorkspaceStore::new(blobs, PayloadCodecs::default());
+        let agent = AgentId::new("coder", "fy").unwrap();
+        let (tool, runs) = sandbox();
+        let model = ScriptedModel::new(vec![
+            run_code("s1"),
+            answer("ran", 1),
+            super::read("r2", "out.txt"),
+            answer("read", 1),
+        ]);
+        let harness = AgentHarness::new(model)
+            .tool(tool)
+            .tool(read_tool())
+            .workspace(store)
+            .agent(AgentProfile::new("coder").workspace());
+        let mut rt = runtime(&db, harness);
+        let first = say(&mut rt, &agent, "run it").await;
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "up to three runs");
+        assert!(first.workspace.is_some(), "the third run saved a head");
+
+        let second = say(&mut rt, &agent, "read it").await;
+        let results = tool_results(&second);
+        assert!(
+            results.last().is_some_and(|r| r.contains("run 3")),
+            "the head is the recorded run: {results:?}"
+        );
+    }
+
+    /// The activity half: a confined call keeps its retryable error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_confined_save_failure_keeps_its_retryable_error() {
+        let blobs = Arc::new(Flaky::default());
+        blobs.puts.store(usize::MAX, Ordering::SeqCst);
+        let (tool, runs) = sandbox();
+        let harness = AgentHarness::new(ScriptedModel::new(Vec::new()))
+            .tool(tool)
+            .workspace(WorkspaceStore::new(blobs, PayloadCodecs::default()));
+        let mut request = workspace_request("run_code", "out.txt", false);
+        request.call.arguments = json!({"runtime": "sh", "code": "true", "outputs": ["out.txt"]});
+
+        let err = harness
+            .tool_call(request)
+            .await
+            .expect_err("a confined save failure retries the activity");
+        assert!(err.contains("WorkspaceStoreFailed"), "{err}");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -3221,6 +3221,11 @@ const WORKSPACE_CALL_RUNS: u32 = 3;
 /// opts into the workspace touches the store, so no other tool runs again.
 /// Only a recorded result moves the head, so the snapshot of a failed run
 /// never becomes the head.
+///
+/// A failed open runs again, because the tool never ran. A failed save
+/// after the tool ran is an error only for a confined tool (issue #3019).
+/// Any other tool may have acted outside the workspace, so the activity
+/// returns its output with a not-saved note instead.
 async fn call_tool(ctx: &WorkflowContext, request: ToolCallRequest) -> Result<ToolOutcome, String> {
     let mut runs = 1;
     loop {

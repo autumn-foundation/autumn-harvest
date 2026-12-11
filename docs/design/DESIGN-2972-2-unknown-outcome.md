@@ -389,6 +389,25 @@ The state carries `ask_once`:
 - An open-side failure keeps its retryable `Err`, because the tool never
   ran. `call_tool` does not change.
 
+**As built (#3019).**
+
+- The failure is a retryable store error or a save past its budget, which
+  ends five seconds before the deadline. A store error that is not
+  retryable still fails the activity, as before. It never ran the tool
+  again.
+- "Confined" is the sealed `Confined` marker of the tool, read from the
+  tool itself, so the call needs no opt-in.
+- The note is `harness::NOT_SAVED_NOTE`. It leads the content, before the
+  output, so a cut under the result cap keeps it. A cap too small for the
+  note keeps only the cut note.
+- The path is `CallPath::Discarded`, as for the post-execute discard. It
+  gives `Effect` for a tool that is not confined. The kind is set in every
+  mode, because the failed save is a fault path (M9).
+- `call_tool` does not change. Only its doc names the new rule.
+- The record row of section 9 is in `tests/agent_workspace.rs`. The cap
+  case is in the unit tests of `harness.rs`, and the slow save is in
+  `src/reversibility/timeout_tests.rs`.
+
 **P3, re-dispatch.** The engine adds `ActivityContext::earlier_starts() -> u32`:
 the number of earlier claims of this activity whose handler may have started.
 

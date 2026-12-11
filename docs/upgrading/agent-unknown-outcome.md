@@ -163,3 +163,38 @@ meets no timeout records the same bytes as before.
 work inside `ToolContext::time_left`. Match `outcome_unknown` where an app
 reads the timeout text. A model prompt can tell the model not to repeat a
 call whose result reads `outcome_unknown`.
+
+## 5. A failed workspace save no longer runs the tool again — BEHAVIOUR CHANGE
+
+**What changed.** Before, a workspace save that failed after a tool
+succeeded failed the activity with a retryable error. The workflow then ran
+the tool again from the same head, up to three times (issue #3019).
+
+- A confined tool keeps that re-run. Only a microVM sandbox with no network
+  is confined today. Its only effect was the dropped change.
+- Any other tool runs once. The call returns the tool output, led by
+  `harness::NOT_SAVED_NOTE` and a line break. The note reads "[workspace]
+  The file changes of this call were not saved; the workspace is as before
+  the call." The result is not an error.
+- The head does not move, so the next call reads the workspace as before
+  the call. `ToolOutcome.kind` is `effect`.
+- A failed open keeps its retryable error and its re-run, because the tool
+  never ran. A store error that is not retryable still fails the activity.
+
+The failure is a retryable store error, or a save that does not answer
+before five seconds ahead of the deadline. This applies in every mode,
+also to a run that does not opt in. A run whose saves succeed records the
+same bytes as before.
+
+**Who is affected.**
+
+- An app tool that uses the workspace and relied on the re-run to land its
+  file changes. Its changes of that call are lost, and the model reads the
+  note.
+- An app that reads a run failure after three failed saves. The run now
+  goes on, and the model reads the note.
+
+**What to do.** Nothing, for most apps. A tool whose only effect is the
+workspace and that must not lose a change can ask the model to call it
+again, for example in its description. The model reads the note and can
+repeat the call.

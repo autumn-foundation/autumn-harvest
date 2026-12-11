@@ -136,6 +136,7 @@ mod waiver;
 mod wire;
 mod workflow_run;
 
+pub(crate) use builtin::confined;
 pub use builtin::{
     Entry, HARNESS_VERIFIED, LOCAL_BY_NAME, TRUSTED_RETRIABLE, declared_class, local_by_name,
 };

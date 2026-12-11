@@ -855,7 +855,8 @@ pub enum CallPath {
     Succeeded,
     /// The tool returned a result, but the harness then discarded its
     /// workspace change: the read-only refusal after execute, or the save
-    /// cap. This is the post-execute discard.
+    /// cap. This is the post-execute discard. A failed save of a tool that
+    /// is not confined ends here too (P2, issue #3019).
     Discarded,
     /// The tool asked for an authorization.
     Authorization,
