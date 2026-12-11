@@ -32,6 +32,8 @@ mod terminal;
 mod updates;
 
 #[cfg(test)]
+mod parity;
+#[cfg(test)]
 mod tests;
 
 pub use outcome::{

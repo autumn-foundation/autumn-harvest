@@ -40,6 +40,8 @@ mod handle;
 pub(crate) mod mcp;
 mod ops;
 mod outbox;
+#[cfg(test)]
+mod parity;
 mod reads;
 mod replica;
 #[cfg(any(feature = "webhooks", feature = "connectors"))]
@@ -204,10 +206,9 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         connectors,
         #[cfg(feature = "oidc")]
         oidc,
-        mut refused,
+        refused,
     } = parts;
 
-    refused.extend(builder_refusals(&builder));
     if let Some(message) = refusal_message(&refused) {
         panic!("{message}");
     }
@@ -432,36 +433,82 @@ fn api_router(
     router
 }
 
-/// The options set on the builder that have no SQLite port.
-fn builder_refusals(builder: &HarvestBuilder) -> Vec<(&'static str, u32)> {
-    let mut refused = Vec::new();
-    refused.extend(retention_refusals(builder.retention_config()));
-    // The SQLite worker reads no cost hold, so a held type would run
-    // (autumn#1720).
-    if builder.worker_config().cost_hold.is_some() {
-        refused.push(("WorkerConfig::with_cost_hold", EPIC_ISSUE));
-    }
-    refused
+/// One option that the SQLite build checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OptionCheck {
+    /// The option, as the refusal names it. A reason can follow its name
+    /// after `": "`.
+    pub option: &'static str,
+    /// The issue that ports the option.
+    pub issue: u32,
+    /// Whether the plugin sets the option.
+    pub set: bool,
 }
 
-/// The options that a Harvest per fleet tenant cannot honour.
+impl OptionCheck {
+    pub(crate) const fn new(option: &'static str, issue: u32, set: bool) -> Self {
+        Self { option, issue, set }
+    }
+
+    /// The name of the option, without its reason. The allow list uses it,
+    /// so a new wording of the reason does not read as a new gap.
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> &'static str {
+        self.option
+            .split_once(": ")
+            .map_or(self.option, |(name, _)| name)
+    }
+}
+
+/// The checks of the options that live on the builder.
+pub(crate) fn builder_checks(builder: &HarvestBuilder) -> Vec<OptionCheck> {
+    let mut checks = retention_checks(builder.retention_config());
+    // The SQLite worker reads no cost hold, so a held type would run.
+    checks.push(OptionCheck::new(
+        "WorkerConfig::with_cost_hold",
+        2947,
+        builder.worker_config().cost_hold.is_some(),
+    ));
+    checks
+}
+
+/// The options set on the builder that have no SQLite port.
+#[cfg(test)]
+fn builder_refusals(builder: &HarvestBuilder) -> Vec<(&'static str, u32)> {
+    set_only(builder_checks(builder))
+}
+
+/// The `(option, issue)` of each check that is set.
+pub(crate) fn set_only(checks: Vec<OptionCheck>) -> Vec<(&'static str, u32)> {
+    checks
+        .into_iter()
+        .filter(|check| check.set)
+        .map(|check| (check.option, check.issue))
+        .collect()
+}
+
+/// The check of the one option that a Harvest per fleet tenant cannot
+/// honor.
 ///
 /// Each tenant driver shares the one plugin state. The agent keys its
 /// memory, its workspace and its transcript by agent id, with no tenant. So
 /// two tenants with the same agent id would share that data.
-pub(crate) fn tenant_refusals(
-    builder: &HarvestBuilder,
-    per_tenant: bool,
-) -> Vec<(&'static str, u32)> {
+pub(crate) fn tenant_check(builder: &HarvestBuilder, per_tenant: bool) -> OptionCheck {
     let agent = builder
         .workflow_infos()
         .iter()
         .any(|info| info.name == autumn_harvest_agent::AGENT_WORKFLOW_NAME);
-    if per_tenant && agent {
-        vec![("HarvestPlugin::agent with sqlite_per_tenant", EPIC_ISSUE)]
-    } else {
-        Vec::new()
-    }
+    OptionCheck::new(
+        "HarvestPlugin::agent with sqlite_per_tenant",
+        2947,
+        per_tenant && agent,
+    )
+}
+
+/// The options that a Harvest per fleet tenant cannot honor.
+#[cfg(test)]
+fn tenant_refusals(builder: &HarvestBuilder, per_tenant: bool) -> Vec<(&'static str, u32)> {
+    set_only(vec![tenant_check(builder, per_tenant)])
 }
 
 /// The days to keep an audit row. A dry run keeps every row.
@@ -485,23 +532,20 @@ const fn audit_retention_days(config: &autumn_harvest::retention::RetentionConfi
 ///
 /// The other fields tune Postgres machinery, such as partitions and the
 /// task-queue janitor. They change nothing here.
-fn retention_refusals(
-    config: &autumn_harvest::retention::RetentionConfig,
-) -> Vec<(&'static str, u32)> {
-    [
-        (
+fn retention_checks(config: &autumn_harvest::retention::RetentionConfig) -> Vec<OptionCheck> {
+    vec![
+        OptionCheck::new(
             "RetentionConfig::tenant_overrides",
+            2947,
             !config.tenant_overrides.is_empty(),
         ),
-        ("RetentionConfig::summary", config.summary.is_some()),
-        (
+        OptionCheck::new("RetentionConfig::summary", 2946, config.summary.is_some()),
+        OptionCheck::new(
             "RetentionConfig::payload_orphan_grace_secs",
+            2945,
             config.payload_orphan_grace_secs.is_some(),
         ),
     ]
-    .into_iter()
-    .filter_map(|(field, set)| set.then_some((field, EPIC_ISSUE)))
-    .collect()
 }
 
 /// The panic message for a refused option, or `None` when there is none.
@@ -1374,7 +1418,7 @@ mod tests {
         );
         assert_eq!(
             tenant_refusals(&agent, true),
-            [("HarvestPlugin::agent with sqlite_per_tenant", EPIC_ISSUE)]
+            [("HarvestPlugin::agent with sqlite_per_tenant", 2947)]
         );
         assert_eq!(tenant_refusals(&agent, false), []);
         assert_eq!(tenant_refusals(&HarvestBuilder::default(), true), []);
@@ -1399,7 +1443,7 @@ mod tests {
     /// The SQLite worker reads no cost hold, so a hold is refused rather than
     /// silently ignored (autumn#1720).
     #[test]
-    fn a_cost_hold_is_refused_with_the_epic() {
+    fn a_cost_hold_is_refused_with_its_issue() {
         let builder = HarvestBuilder::default().worker(
             autumn_harvest::builder::WorkerConfig::default().with_cost_hold(
                 autumn_harvest::cost_hold::CostHold::new(|| true, ["train_model"]),
@@ -1407,7 +1451,7 @@ mod tests {
         );
         assert_eq!(
             builder_refusals(&builder),
-            [("WorkerConfig::with_cost_hold", EPIC_ISSUE)]
+            [("WorkerConfig::with_cost_hold", 2947)]
         );
     }
 
@@ -1469,9 +1513,9 @@ mod tests {
         assert_eq!(
             builder_refusals(&builder),
             [
-                ("RetentionConfig::tenant_overrides", EPIC_ISSUE),
-                ("RetentionConfig::summary", EPIC_ISSUE),
-                ("RetentionConfig::payload_orphan_grace_secs", EPIC_ISSUE),
+                ("RetentionConfig::tenant_overrides", 2947),
+                ("RetentionConfig::summary", 2946),
+                ("RetentionConfig::payload_orphan_grace_secs", 2945),
             ]
         );
     }

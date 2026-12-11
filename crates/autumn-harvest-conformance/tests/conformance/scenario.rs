@@ -1,5 +1,6 @@
 //! A scenario: one workflow, its input, and a script of external inputs.
 
+use autumn_harvest::DagInfo;
 use autumn_harvest::info::{ActivityInfo, UpdateHandlerInfo, WorkflowInfo};
 use serde_json::Value;
 
@@ -92,6 +93,8 @@ pub struct Scenario {
     /// The output that each backend must complete with, if the scenario
     /// names one. A plain comparison would pass two runs that fail alike.
     pub output: Option<Value>,
+    /// The `#[dag]` that the root workflow lowers, if any.
+    pub dag: Option<fn() -> DagInfo>,
 }
 
 impl Scenario {
@@ -114,6 +117,7 @@ impl Scenario {
             covers,
             expect: Expect::Same,
             output: None,
+            dag: None,
         }
     }
 
@@ -144,6 +148,11 @@ impl Scenario {
 
     pub fn output(mut self, output: Value) -> Self {
         self.output = Some(output);
+        self
+    }
+
+    pub fn dag(mut self, dag: fn() -> DagInfo) -> Self {
+        self.dag = Some(dag);
         self
     }
 

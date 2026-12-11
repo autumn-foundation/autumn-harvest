@@ -17,13 +17,14 @@ use crate::corpus;
 /// The number of seeds that each guard checks.
 const SEEDS: u64 = 1_000;
 
-/// The corpus source. Each `#[activity]` in it must be in the guard list.
-const CORPUS: &str = include_str!("corpus.rs");
+/// The corpus sources. Each `#[activity]` in them must be in the guard list.
+const CORPUS: &[&str] = &[include_str!("corpus.rs"), include_str!("dags.rs")];
 
 /// The function name after each `#[activity]` attribute of the corpus.
 fn declared_activities() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
-    let mut lines = CORPUS.lines();
+    let source = CORPUS.join("\n");
+    let mut lines = source.lines();
     while let Some(line) = lines.next() {
         let line = line.trim_start();
         if !(line.starts_with("#[activity(") || line.starts_with("#[activity]")) {
@@ -62,7 +63,7 @@ fn every_corpus_activity_is_in_the_guard_list() {
     assert_eq!(
         declared_activities(),
         listed,
-        "`corpus::all_activities` must name each `#[activity]` of `corpus.rs`"
+        "`corpus::all_activities` must name each `#[activity]` of `corpus.rs` and `dags.rs`"
     );
 }
 
