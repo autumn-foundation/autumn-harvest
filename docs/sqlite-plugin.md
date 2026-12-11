@@ -422,6 +422,12 @@ flowchart LR
 - **Restart resumes.** A task that a crash left `RUNNING` is reclaimed when the
   file opens, so its activity runs again. Activities are at least once, as on
   Postgres.
+- **Worker sessions.** The process is one worker. It draws one worker id at
+  boot, and each open of each file uses it. A restart draws a new id, so it
+  breaks each open session, as a lost Postgres worker does.
+  `WorkerConfig::max_concurrent_sessions` caps the sessions of each file,
+  and its default turns them off. See
+  [the backend guide](sqlite-backend.md#9c-worker-sessions).
 
 ## App state in activities
 
@@ -984,7 +990,8 @@ no-op would let an app believe a protection or a feature is on.
 | `with_metrics_scrape` | the epic |
 
 These options do nothing on SQLite, because they tune Postgres machinery that
-this backend does not have: `worker(..)`, `load_shed`, `ramp_guard`,
+this backend does not have: `worker(..)` other than
+`max_concurrent_sessions`, `load_shed`, `ramp_guard`,
 `start_idempotency_window`, the durable-route limits, the status
 thresholds and `harvest.outbox.claim_ttl_ms`.
 
