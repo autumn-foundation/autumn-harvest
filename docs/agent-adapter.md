@@ -161,7 +161,7 @@ Section 2 shows how `FnTool::shared` makes a tool such as `lookup`.
 
 `workflows()` returns `agent_loop`, `agent_heartbeat` and the durable
 `agent` (section 15). `activities()` returns `agent_model_turn`,
-`agent_tool_call`, `agent_memory_snapshot`, `agent_deliver`,
+`agent_tool_call`, `agent_tool_reconcile` (section 5), `agent_memory_snapshot`, `agent_deliver`,
 `agent_approval_notice` (section 5), `agent_authorization_notice`
 (section 5), `agent_precheck`,
 `agent_discover_peers`, `agent_profile`, `agent_profile_overlay`
@@ -781,6 +781,39 @@ a connect wait is a new activity, so it reads 1.
 An app that relied on at-least-once tool runs sets
 `AgentHarness::rerun_in_doubt(true)`. The guard then stays off, and a write
 can run twice.
+
+### The reconcile of an unknown outcome (issue #3023)
+
+Under `Enforce`, a run that passed the `agent_reversibility_unknown` patch
+asks the tool whether a call in doubt landed. A call whose outcome is
+`Unknown` and reconcilable runs the activity `agent_tool_reconcile` inline,
+in the slot of the call. Under `Off` and `Shadow` no reconcile runs.
+
+- The activity repeats the harness checks: the mandate, the tool name, the
+  probe effects, the read-only rule, the effect set, the labels and the
+  bound. A failed check and a tool whose `reconciles()` is false leave the
+  call unresolved, and the tool is not asked.
+- It calls `Tool::reconcile` with the key of the call and
+  `ToolContext::attempt` equal to the recorded attempt plus one. The
+  reconcile gets no workspace and no capture.
+- Its attributes are `start_to_close` 2 minutes, `schedule_to_close` 10
+  minutes and an exponential retry. A retryable `ErrorKind`, and a
+  reconcile past its budget, are retryable activity errors.
+  `schedule_to_close` ends the retries, also while no worker runs.
+- An activity error, a timeout, an input over the caps, an undecodable
+  result and a kind other than `effect` or `no_effect` leave the call
+  unresolved. None of them fails the run.
+
+The model reads one result per call id:
+
+| Reconcile | Kind | The model reads |
+|---|---|---|
+| `Landed` | `Effect` | the output of the reconcile, cut like any result; no head moves |
+| `NotLanded` | `NoEffect` | `{"error":"the call did not take effect (confirmed by a readback); you may call it again"}` |
+| `Unknowable`, an error, or not reconcilable | `Unknown` | `{"error":"outcome_unknown","detail":"<tool> may have taken effect. Do not call it again for this. A person must confirm. The next <tool> call needs approval."}` |
+
+An outcome whose kind the workflow derived, because the activity recorded
+none, keeps its text. A derived `Unknown` is never reconcilable.
 
 Build a context with `ToolContext::new`, and set the other fields after it.
 A struct literal breaks each time a field is added.
@@ -1522,6 +1555,7 @@ change.
 |---|---|
 | `agent_model_turn` | The candidate model answers under the overlay profile, then the candidate policy decides. These are the only live calls. The response cache is skipped, so every turn asks the candidate. |
 | `agent_tool_call` | The recorded outcome of the same call, or an error stub. No tool runs. |
+| `agent_tool_reconcile` | An error stub, so the call stays unresolved. No tool runs. |
 | `agent_memory_snapshot` | The recorded snapshot, or an empty one. |
 | `agent_deliver` | A stub. No report leaves the harness. |
 | `agent_approval_notice` | A stub. No notice leaves the harness. |
@@ -1637,6 +1671,7 @@ fork names the source. A worker that holds the same tools runs the fork.
 | Part | In a live probe |
 |---|---|
 | `agent_tool_call` | Runs a tool only when its effect is in the set. Any other tool gets `{"error": "probe_effect_refused", "effect": ...}`, and `Tool::execute` does not run. The check is in the activity, so a permissive policy cannot bypass it. |
+| `agent_tool_reconcile` | Repeats the effect check. A tool outside the set is not asked, and its call stays unresolved. |
 | The `memory` tool | Refused. A note would show in each later run of the scope. |
 | The policy | Runs as in the source. Nobody answers a probe, so the approval wait is one second. A gated call times out to a deny. |
 | `agent_deliver` | Never runs. The probe input also sets `deliver` to `false`. |

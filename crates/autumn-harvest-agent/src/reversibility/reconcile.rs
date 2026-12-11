@@ -5,8 +5,19 @@
 //! with an unknown outcome landed. The signature is fixed from phase 2 on
 //! (#3011). So [`Classified`] and [`UndoToken`] ship here as opaque names,
 //! and phase 3 fills them in place.
+//!
+//! [`ReconcileRequest`] is the input of the `agent_tool_reconcile`
+//! activity (issue #3023). The workflow reads its result with [`found`]
+//! and gives the model one result per call id with [`merged`].
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use super::kernel::{Verdict, merge};
+use super::outcome::OUTCOME_UNKNOWN;
+use super::wire::{OutcomeKind, UnknownOutcome};
+use crate::harness::{cut_bytes, truncate};
+use crate::types::{ToolCallRequest, ToolOutcome};
 
 /// The capture of a call, which phase 3 classifies before the call runs.
 ///
@@ -127,6 +138,136 @@ impl Reconciled {
         Self::Unknowable {
             reason: reason.into(),
         }
+    }
+}
+
+/// The input of one `agent_tool_reconcile` activity (issue #3023).
+///
+/// It is one argument, because a worker ignores an extra positional
+/// argument without an error. Each field is required, and an unknown field
+/// fails the decode. So a worker that does not know a later field refuses
+/// the request, and the call stays unresolved (#3011). Phase 3 adds
+/// `capture` with a serde default.
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ReconcileRequest {
+    /// The tool-call request of the call whose outcome is unknown. The
+    /// activity repeats the harness checks on it, and keeps its key.
+    pub call: ToolCallRequest,
+    /// The recorded facts of the unknown outcome. The reconcile reads
+    /// `attempt + 1` in [`ToolContext::attempt`](crate::tool::ToolContext::attempt).
+    pub unknown: UnknownOutcome,
+}
+
+impl ReconcileRequest {
+    /// The reconcile of `call`, whose outcome had the facts `unknown`.
+    #[must_use]
+    pub const fn new(call: ToolCallRequest, unknown: UnknownOutcome) -> Self {
+        Self { call, unknown }
+    }
+}
+
+/// The text that the model reads for a call that a readback found not
+/// landed (issue #3023).
+pub const NOT_LANDED: &str =
+    "the call did not take effect (confirmed by a readback); you may call it again";
+
+/// What the workflow read from one reconcile (issue #3023).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// The call landed. The content is the output that the activity cut
+    /// to the result cap.
+    Landed(String),
+    /// A readback found that the call did not land, and a fence keeps it
+    /// from landing later.
+    NotLanded,
+    /// The reconcile could not tell, did not run, or failed.
+    Unresolved,
+}
+
+impl Found {
+    /// The kernel verdict of the read.
+    pub const fn verdict(&self) -> Verdict {
+        match self {
+            Self::Landed(_) => Verdict::Landed,
+            Self::NotLanded => Verdict::NotLanded,
+            Self::Unresolved => Verdict::Unknowable,
+        }
+    }
+}
+
+/// Read the recorded result of one reconcile activity (issue #3023).
+///
+/// The activity maps `Landed` to `Effect`, `NotLanded` to `NoEffect` and
+/// `Unknowable` to `Unknown`. An undecodable result, a missing kind, a
+/// catch-all kind and any other kind read as unresolved. So a result from
+/// a newer worker never lifts a call.
+pub fn found(result: Value) -> Found {
+    let Ok(outcome) = serde_json::from_value::<ToolOutcome>(result) else {
+        return Found::Unresolved;
+    };
+    match outcome.kind {
+        Some(OutcomeKind::Effect) => Found::Landed(outcome.content),
+        Some(OutcomeKind::NoEffect) => Found::NotLanded,
+        Some(OutcomeKind::Unknown | OutcomeKind::AwaitingAuthorization | OutcomeKind::Other)
+        | None => Found::Unresolved,
+    }
+}
+
+/// The one result that the model reads for a call to `tool` whose
+/// recorded outcome is `Unknown` (issue #3023).
+///
+/// The kind is the kernel merge of `Unknown` and the verdict of `found`
+/// (V15). The class and the residue of the call stay. The result moves no
+/// workspace head and asks for no authorization.
+///
+/// - `Effect` reads the output of the reconcile, and is not an error.
+/// - `NoEffect` reads [`NOT_LANDED`].
+/// - `Unknown` keeps the facts of the call, and reads that a person must
+///   confirm it. Each text keeps to `max` bytes.
+pub fn merged(outcome: ToolOutcome, found: Found, tool: &str, max: usize) -> ToolOutcome {
+    let kind = merge(OutcomeKind::Unknown, found.verdict());
+    let mut merged = outcome;
+    merged.workspace = None;
+    merged.authorization = None;
+    merged.kind = Some(kind);
+    match found {
+        Found::Landed(content) => {
+            merged.content = content;
+            merged.is_error = false;
+            merged.unknown = None;
+        }
+        Found::NotLanded => {
+            merged.content = cut_bytes(ToolOutcome::error(NOT_LANDED).content, max);
+            merged.is_error = true;
+            merged.unknown = None;
+        }
+        Found::Unresolved => {
+            merged.content = unresolved(tool, max);
+            merged.is_error = true;
+        }
+    }
+    merged
+}
+
+/// The text of a call to `tool` that stays unresolved under `Enforce`.
+///
+/// It tells the model not to call the tool again for the same purpose,
+/// and that a person confirms the call. A text that does not fit `max`
+/// keeps only [`OUTCOME_UNKNOWN`].
+fn unresolved(tool: &str, max: usize) -> String {
+    let tool = truncate(tool, crate::mesh::MAX_NAME_LEN);
+    let detail = format!(
+        "{tool} may have taken effect. Do not call it again for this. A person must confirm. \
+         The next {tool} call needs approval."
+    );
+    let content = serde_json::json!({ "error": OUTCOME_UNKNOWN, "detail": detail }).to_string();
+    if content.len() <= max {
+        content
+    } else {
+        cut_bytes(ToolOutcome::error(OUTCOME_UNKNOWN).content, max)
     }
 }
 

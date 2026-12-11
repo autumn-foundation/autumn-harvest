@@ -77,14 +77,14 @@ use crate::message::{
 };
 use crate::policy::ToolDecision;
 use crate::reversibility::kernel::{self, Gate};
-use crate::reversibility::landing::{Reached, fold};
+use crate::reversibility::landing::{Reached, fold, read_kind};
 use crate::reversibility::metrics;
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
-    Bound, CallClass, Case, Demotion, Modifiers, NO_DECISION, Own, RevCounters, RevMode, RevRun,
-    RevTurn, Role, RunRules, SPECULATIVE, Waiver, WaiverSource, bounds, demote, is_demoted,
-    mandate_waivers, native_key, read_mode, read_turn, rev_call, run_rule, segment_waivers,
-    table_term, workflow_run,
+    Bound, CallClass, Case, Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own,
+    ReconcileRequest, RevCounters, RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE, Waiver,
+    WaiverSource, bounds, demote, found, is_demoted, mandate_waivers, merged, native_key,
+    read_mode, read_turn, rev_call, run_rule, segment_waivers, table_term, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -160,6 +160,14 @@ const REPLY_VERDICT_PATCH: &str = "agent_peer_reply_verdict";
 /// earlier wait would then hide the notice. After the probe, the gate sees the
 /// real end of history.
 const APPROVAL_NOTICE_PROBE: &str = "agent.approval_notice.probe";
+
+/// The side effect that records whether the input of a reconcile fits the
+/// caps (issue #3023).
+///
+/// A schedule over a cap records nothing. A replay after a cap change could
+/// then schedule the reconcile. The recorded answer keeps the choice the
+/// same on each replay.
+const RECONCILE_FITS: &str = "agent.reversibility.reconcile_fits";
 
 /// The side effect that records whether the notice input fits the caps.
 ///
@@ -2962,7 +2970,89 @@ async fn run_tool(
             skill_room(task.request_cap(), &request),
         ));
     }
-    authorized_call(ctx, run, progress, slot, request).await
+    // Only a run that may reconcile keeps a copy of the request (issue
+    // #3023). Any other run pays no clone.
+    let kept = reconciles(tree.mode).then(|| request.clone());
+    let (outcome, path) = authorized_call(ctx, run, progress, slot, request).await?;
+    let Some(request) = kept.filter(|_| path == Path::Ran) else {
+        return Ok((outcome, path));
+    };
+    let outcome = settle_unknown(ctx, task, tree.mode, request, outcome).await?;
+    Ok((outcome, path))
+}
+
+/// Whether the calls of a run of `mode` reconcile an unknown outcome:
+/// under `Enforce` and the phase 2 patch only (issue #3023).
+const fn reconciles(mode: RevRun) -> bool {
+    matches!(mode.mode, RevMode::Enforce) && mode.unknown_outcome
+}
+
+/// The one result of a call whose recorded outcome is `Unknown` (issue
+/// #3023).
+///
+/// A reconcilable call runs `agent_tool_reconcile` inline, in the slot of
+/// the call. The kernel merges its answer (V15). A call that is not
+/// reconcilable stays unresolved. Any other outcome, a kind that the
+/// workflow derived included, keeps its bytes.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed reconcile, such as a
+/// cancel.
+async fn settle_unknown(
+    ctx: &WorkflowContext,
+    task: &AgentTask,
+    mode: RevRun,
+    request: ToolCallRequest,
+    outcome: ToolOutcome,
+) -> Result<ToolOutcome, String> {
+    let Some(read) = read_kind(mode, &outcome) else {
+        return Ok(outcome);
+    };
+    if read.kind != OutcomeKind::Unknown || read.derived {
+        return Ok(outcome);
+    }
+    let tool = request.call.name.clone();
+    let answer = match read.unknown.filter(|unknown| unknown.reconcilable) {
+        Some(unknown) => reconcile_call(ctx, ReconcileRequest::new(request, unknown)).await?,
+        None => Found::Unresolved,
+    };
+    let max = max_tool_result_bytes(task.request_cap());
+    Ok(merged(outcome, answer, &tool, max))
+}
+
+/// Run one `agent_tool_reconcile` activity and read its answer (issue
+/// #3023).
+///
+/// An input over the caps, an activity error, a timeout and an undecodable
+/// result each read as unresolved. None of them fails the run (R10).
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed reconcile, such as a
+/// cancel.
+async fn reconcile_call(ctx: &WorkflowContext, request: ReconcileRequest) -> Result<Found, String> {
+    let input = serde_json::to_value(&request).map_err(|err| err.to_string())?;
+    let name = agent_tool_reconcile_info().name;
+    let fits = ctx
+        .side_effect(RECONCILE_FITS, || ctx.activity_input_fits(name, &input))
+        .map_err(|err| err.to_string())?;
+    if !fits {
+        return Ok(Found::Unresolved);
+    }
+    match ctx
+        .execute_activity::<_, serde_json::Value>(&agent_tool_reconcile_info(), input)
+        .await
+    {
+        Ok(result) => Ok(found(result)),
+        Err(
+            HarvestError::ActivityFailed { .. }
+            | HarvestError::Timeout { .. }
+            | HarvestError::PayloadTooLarge { .. }
+            | HarvestError::PayloadTooDeep { .. },
+        ) => Ok(Found::Unresolved),
+        Err(other) => Err(other.to_string()),
+    }
 }
 
 /// Run one tool-call activity. A call that asks for an authorization waits,
@@ -4679,6 +4769,41 @@ pub async fn agent_tool_call(
     forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
 }
 
+/// The reconcile of one call whose outcome is unknown, as an activity
+/// (issue #3023).
+///
+/// The workflow runs it inline under `Enforce` and the phase 2 patch. It
+/// repeats the harness checks, then asks the tool. A transient failure runs
+/// again with an exponential backoff, and `schedule_to_close` ends the
+/// retries, also while no worker runs. The workflow reads an activity error
+/// or a timeout as unresolved, so the run goes on (R10).
+///
+/// # Errors
+///
+/// Returns an error when no harness is installed, and a retryable error
+/// for a transient failure of the reconcile.
+#[activity(
+    start_to_close = "2m",
+    schedule_to_close = "10m",
+    retry = RetryPolicy::exponential(RECONCILE_ATTEMPTS, Duration::from_secs(1))
+)]
+pub async fn agent_tool_reconcile(
+    ctx: &ActivityContext,
+    request: ReconcileRequest,
+) -> Result<ToolOutcome, String> {
+    let harness = harness(ctx)?;
+    let cancel = CancellationToken::new();
+    let deadline = ctx
+        .time_remaining()
+        .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let call = harness.tool_reconcile(request, cancel.clone(), deadline);
+    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+}
+
+/// The most attempts of one reconcile. The backoff doubles from a second
+/// up to five minutes, so `schedule_to_close` ends the retries first.
+const RECONCILE_ATTEMPTS: u32 = 100;
+
 /// How often a tool call asks whether its activity is cancelled (issue
 /// #2913). The engine sandbox activity asks at the same rate.
 const TOOL_CANCEL_POLL: Duration = Duration::from_millis(25);
@@ -4847,6 +4972,7 @@ pub fn activities() -> Vec<ActivityInfo> {
     let mut list = vec![
         agent_model_turn_info(),
         agent_tool_call_info(),
+        agent_tool_reconcile_info(),
         agent_memory_snapshot_info(),
         agent_deliver_info(),
         agent_approval_notice_info(),

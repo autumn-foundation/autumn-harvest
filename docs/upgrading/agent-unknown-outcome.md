@@ -310,3 +310,38 @@ and violations, because a call that changed nothing no longer counts.
 **What to do.** Nothing for a fleet on one release. Drain the workers of
 an older release before you raise the ceiling, as section 6 says. A worker
 that sends an unknown kind then always meets a worker that knows it.
+
+## 9. The `agent_tool_reconcile` activity — API ADDITION, HISTORY ADDITION
+
+**What changed.** `activities()` returns one more activity,
+`agent_tool_reconcile` (issue #3023). Under `Enforce`, a run that passed
+the `agent_reversibility_unknown` patch of section 6 runs it inline after
+a tool call whose outcome is a reconcilable `unknown`. It asks
+`Tool::reconcile` whether the call landed. The model then reads the output
+of a call that landed, a readback text for a call that did not land, or a
+text that a person must confirm the call.
+
+- The input is `ReconcileRequest { call, unknown }`. It refuses an unknown
+  field, so a worker of this release refuses a later field such as the
+  phase 3 `capture`. The call then stays unresolved.
+- The activity has `start_to_close` 2 minutes, `schedule_to_close` 10
+  minutes and an exponential retry. A failed or timed-out reconcile never
+  fails the run.
+- The run records the `agent.reversibility.reconcile_fits` side effect
+  before each reconcile, and the activity events of the reconcile.
+- `sqlite::register` registers the activity too. An app that registers the
+  agent activities one by one adds `agent_tool_reconcile_info()`.
+
+No other run schedules the activity. A run under `Off` or `Shadow`, a run
+with no opt-in and a run that read its mode before section 6 record the
+same bytes as before.
+
+**Who is affected.** An app that registers the agent activities by hand,
+and a test that compares the list of `activities()`. `Enforce` stays
+refused until issue #3031, so no production run schedules the activity
+yet.
+
+**What to do.** Register `agent_tool_reconcile` on each worker that runs
+the agent workflows, before you raise a ceiling to `Enforce`. A worker
+without it cannot run the reconcile. The call then stays unresolved when
+`schedule_to_close` ends.

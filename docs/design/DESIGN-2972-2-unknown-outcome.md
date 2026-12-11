@@ -523,6 +523,38 @@ The model reads one merged result per call id:
 | `NotLanded` | `NoEffect` | "the call did not take effect (confirmed by a readback); you may call it again" |
 | `Unknowable`, deadline, or not reconcilable | `Unknown` | "<tool> may have taken effect. Do not call it again for this. A person must confirm. The next <tool> call needs approval." |
 
+**As built (#3023).**
+
+- `agent_tool_reconcile` takes `ReconcileRequest { call, unknown }`. `call`
+  is the `ToolCallRequest` of the call, so the activity repeats the same
+  checks on the same request. A tool whose `reconciles()` is false is not
+  asked. The reconcile gets no workspace, so it never moves the head.
+- The retry is `exponential(100, 1 s)`, so `schedule_to_close` ends the
+  retries first. A retryable `ErrorKind` and a reconcile past its budget
+  return the retryable error `RECONCILE_FAILED`. The budget keeps the 5 s
+  report reserve of the attempt.
+- `run_tool` keeps a copy of the request only under `Enforce` and the
+  patch. It reads the kind through `landing::read_kind`. Only a recorded
+  `Unknown` of a dispatched call settles. A derived `Unknown` keeps its
+  text, and the pending gate of #3024 decides it.
+- The workflow records `agent.reversibility.reconcile_fits` before the
+  schedule, as the approval notice does. An input over the caps is
+  unresolved, and no schedule runs.
+- The workflow reads `ActivityFailed`, `Timeout`, `PayloadTooLarge` and
+  `PayloadTooDeep` as unresolved. A cancel and any other engine error still
+  end the workflow task.
+- The result reads as an answer only with the kind `effect` or `no_effect`.
+  The merged outcome keeps the class of the call. Only an unresolved call
+  keeps its `unknown` facts. Each text keeps to the result share of the
+  request cap.
+- The reconcile does not race an interrupt. An interrupt of a durable op
+  waits for it, at most `schedule_to_close`.
+- An evaluation stubs the activity with an error, so the call stays
+  unresolved. No tool runs in an evaluation.
+- The record rows of section 9 are in `tests/agent_reversibility.rs`,
+  module `reconcile`. The activity cases, the request decode and the merge
+  are in `src/reversibility/reconcile_tests.rs`.
+
 **Pending gate.**
 
 - `Tree.unresolved: BTreeMap<String, Vec<Unresolved>>` maps a tool name to

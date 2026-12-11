@@ -448,6 +448,7 @@ fn the_engine_registration_builds() {
         [
             "agent_model_turn",
             "agent_tool_call",
+            "agent_tool_reconcile",
             "agent_memory_snapshot",
             "agent_deliver",
             "agent_approval_notice",

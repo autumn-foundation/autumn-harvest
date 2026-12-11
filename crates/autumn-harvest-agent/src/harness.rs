@@ -37,9 +37,9 @@ use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
 use crate::reversibility::kernel::{CallPath, may_execute};
 use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
 use crate::reversibility::{
-    BASE_VOCAB, CallClass, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind, RevMode,
-    RevTurn, Waiver, WaiverRefused, check_ceiling, check_waiver, confined, recheck, recorded_class,
-    waived, with_run_rules, with_table,
+    BASE_VOCAB, CallClass, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind,
+    ReconcileRequest, Reconciled, RevMode, RevTurn, Waiver, WaiverRefused, check_ceiling,
+    check_waiver, confined, recheck, recorded_class, waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -2169,6 +2169,120 @@ impl AgentHarness {
         }
     }
 
+    /// Reconcile one call whose outcome is unknown (issue #3023).
+    ///
+    /// The activity repeats the harness checks of the call: the mandate,
+    /// the tool name and the second checks. It then asks
+    /// [`Tool::reconcile`] with the key of the call and the recorded attempt
+    /// plus one. The reconcile gets no workspace, so it never moves the
+    /// head, and no capture in phase 2.
+    ///
+    /// The outcome kind carries the answer. `Landed` is `Effect`, with the
+    /// output cut like any result. `NotLanded` is `NoEffect`. `Unknowable`,
+    /// a failed check, a tool that does not reconcile and an error that is
+    /// not retryable are `Unknown`. The reason of `Unknowable` goes to
+    /// tracing only.
+    ///
+    /// # Errors
+    ///
+    /// A retryable [`ErrorKind`] and a reconcile past its budget return a
+    /// retryable error, so the retry policy of the activity runs it again.
+    /// Its `schedule_to_close` ends the retries.
+    pub async fn tool_reconcile(
+        &self,
+        request: ReconcileRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ToolOutcome, String> {
+        let ReconcileRequest {
+            call: request,
+            unknown,
+        } = request;
+        let mut builtins = self.builtins_labelled(
+            request.memory_scope.as_ref(),
+            std::iter::empty(),
+            &request.flow_labels,
+        );
+        if request.skill.is_some() {
+            builtins.push(Arc::new(SkillTool));
+        }
+        let name = request.call.name.clone();
+        let unresolved = |why: &str| {
+            tracing::info!(tool = %name, reason = %why, "the reconcile cannot tell");
+            Ok(self.reconciled(ToolOutcome::error(OUTCOME_UNKNOWN), OutcomeKind::Unknown))
+        };
+        if !permits(&builtins, request.allowed_tools.as_ref(), &name) {
+            return unresolved("the tool is not in the mandate");
+        }
+        let Some(tool) = self.visible(&builtins).find(|tool| tool.name() == name) else {
+            return unresolved("the tool is unknown");
+        };
+        if !tool.reconciles() {
+            return unresolved("the tool does not reconcile");
+        }
+        let live = request
+            .rev
+            .as_ref()
+            .map(|rev| recorded_class(Some(tool), rev.vocab));
+        if self.second_checks(tool, live.as_ref(), &request).is_some() {
+            return unresolved("a harness check refused the call");
+        }
+        // The reconcile keeps the report reserve of its own attempt, as the
+        // save of a call does (issue #3018).
+        let budget = self.stage_budget(deadline, REPORT_RESERVE);
+        let call_cancel = cancel.child_token();
+        let call = request.call;
+        let ctx = ToolContext {
+            session_id: request.session_id,
+            step: request.step,
+            cancel: call_cancel.clone(),
+            deadline: deadline.map(|_| tokio::time::Instant::now() + budget),
+            principal: request.principal,
+            authorization_waits: request.authorization_waits,
+            approval: request.approval,
+            attempt: unknown.attempt.saturating_add(1),
+            ..ToolContext::new(RunId::new(request.run_id), call.id)
+        };
+        let answer = bounded(
+            tool.reconcile(call.arguments, None, &ctx),
+            budget,
+            &call_cancel,
+        )
+        .await;
+        match answer {
+            Ok(Ok(Reconciled::Landed { output, .. })) => {
+                let text = truncate(&output.to_string(), self.tool_output_limit);
+                let outcome = ToolOutcome::ok(fit_result(text, self.max_result_bytes));
+                Ok(self.reconciled(outcome, OutcomeKind::Effect))
+            }
+            Ok(Ok(Reconciled::NotLanded {})) => Ok(self.reconciled(
+                self.error_outcome("the call did not land"),
+                OutcomeKind::NoEffect,
+            )),
+            Ok(Ok(Reconciled::Unknowable { reason })) => unresolved(&reason),
+            Ok(Err(err)) if err.kind().is_retryable() => Err(ActivityFailure::retryable(
+                RECONCILE_FAILED,
+                err.to_string(),
+            )
+            .into_error_payload()),
+            Ok(Err(err)) => unresolved(&err.to_string()),
+            Err(TimedOut) => Err(ActivityFailure::retryable(
+                RECONCILE_FAILED,
+                format!("the reconcile did not finish within {budget:?}"),
+            )
+            .into_error_payload()),
+        }
+    }
+
+    /// A reconcile result of `kind` that fits the result cap. A cap too
+    /// small for the kind drops it, and the workflow reads the call as
+    /// unresolved.
+    fn reconciled(&self, mut outcome: ToolOutcome, kind: OutcomeKind) -> ToolOutcome {
+        outcome.kind = Some(kind);
+        fit_recorded(&mut outcome, self.max_result_bytes);
+        outcome
+    }
+
     #[cfg(feature = "eval")]
     pub(crate) const fn workspace_store_opt(&self) -> Option<&WorkspaceStore> {
         self.workspace.as_ref()
@@ -2804,6 +2918,11 @@ impl Live<'_> {
 ///
 /// A rate limit, a transport fault, and a provider outage produced no answer.
 /// A retry can succeed, so they retry. Every other kind fails at once.
+/// The error type of a reconcile that failed for a transient cause, or
+/// that ran past its budget (issue #3023). The retry policy of
+/// `agent_tool_reconcile` runs it again.
+pub const RECONCILE_FAILED: &str = "ReconcileFailed";
+
 /// The retryable failure of a workspace load or save over its time budget.
 /// The error type of a tool call whose workspace store timed out (issue
 /// #2274). The workflow runs the call again from the same head.

@@ -131,6 +131,8 @@ pub(crate) mod outcome;
 pub(crate) mod pivot;
 mod reconcile;
 #[cfg(test)]
+mod reconcile_tests;
+#[cfg(test)]
 mod refused_tests;
 #[cfg(test)]
 mod rerun_tests;
@@ -161,7 +163,8 @@ pub use marker::{Builtin, Confined};
 pub(crate) use mode::{BASE_VOCAB, RevRun, check_ceiling, read_mode};
 pub use mode::{CeilingRefused, effective};
 pub use outcome::OUTCOME_UNKNOWN;
-pub use reconcile::{Classified, Reconciled, UndoToken};
+pub use reconcile::{Classified, ReconcileRequest, Reconciled, UndoToken};
+pub(crate) use reconcile::{Found, found, merged};
 #[cfg(test)]
 pub(crate) use turn::UNCLASSIFIED;
 pub(crate) use turn::{

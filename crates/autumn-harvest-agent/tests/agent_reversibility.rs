@@ -4634,3 +4634,303 @@ mod demotion {
         }
     }
 }
+
+/// The reconcile of an unknown outcome (issue #3023).
+///
+/// Phase 2 record section 5.5 holds the rule. Under `Enforce` and the
+/// phase 2 patch, a call whose outcome is a reconcilable `Unknown` runs
+/// `agent_tool_reconcile` inline. The model reads one merged result per
+/// call id. An activity error or a timeout leaves the call unresolved, and
+/// the run goes on (R10). Under `Shadow` no reconcile runs.
+#[cfg(feature = "sqlite")]
+mod reconcile {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::{ExecutionId, TimeoutType};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{Classified, OUTCOME_UNKNOWN};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, Approval, ChatRequest, ContentPart, ErrorKind,
+        Reconciled, RevMode, Rule, Tool, ToolContext, ToolEffect, ToolRules, agent_loop_info,
+        sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use jiff::{SignedDuration, Timestamp};
+    use serde_json::{Value, json};
+
+    use crate::common::{TryFnModel, answer, calls, report, runtime, tool_results};
+
+    /// The name of the tool whose outcome is in doubt.
+    const SEND: &str = "send_x";
+
+    /// The name of the reconcile activity in a history.
+    const RECONCILE: &str = "agent_tool_reconcile";
+
+    /// What the reconcile of the test tool answers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Answer {
+        Landed,
+        NotLanded,
+        Unknowable,
+        /// A retryable error on each attempt.
+        Failing,
+        /// The tool does not reconcile, so no reconcile runs.
+        None,
+    }
+
+    /// An app `Write` tool that is not idempotent. Each call fails with a
+    /// tool error after it may have acted, so its outcome is `Unknown`.
+    #[derive(Debug)]
+    struct Doubtful {
+        answer: Answer,
+        runs: AtomicUsize,
+        /// The attempt that each reconcile read.
+        attempts: Mutex<Vec<u32>>,
+    }
+
+    impl Doubtful {
+        fn new(answer: Answer) -> Arc<Self> {
+            Arc::new(Self {
+                answer,
+                runs: AtomicUsize::new(0),
+                attempts: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn attempts(&self) -> Vec<u32> {
+            self.attempts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Tool for Doubtful {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let err = AgentError::new(ErrorKind::Tool, "the connection reset");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn reconciles(&self) -> bool {
+            self.answer != Answer::None
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _input: Value,
+            capture: Option<&'a Classified>,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+            assert!(capture.is_none(), "phase 2 passes no capture");
+            self.attempts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(ctx.attempt);
+            let result = match self.answer {
+                Answer::Landed => Ok(Reconciled::landed(json!("sent as #7"))),
+                Answer::NotLanded => Ok(Reconciled::not_landed()),
+                Answer::Unknowable => Ok(Reconciled::unknowable("no lookup by key")),
+                Answer::Failing | Answer::None => Err(AgentError::new(
+                    ErrorKind::Unavailable,
+                    "the lookup is down",
+                )),
+            };
+            Box::pin(std::future::ready(result))
+        }
+    }
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A harness whose model calls `tool` once, then answers, under the
+    /// ceiling `mode`.
+    fn harness(tool: &Arc<Doubtful>, mode: RevMode) -> AgentHarness {
+        let model = TryFnModel::new(|request| match results(request) {
+            0 => calls(&[("c1", SEND, json!({"to": "ops"}))], 1),
+            _ => answer("the send is in doubt", 1),
+        });
+        let harness = AgentHarness::new(model)
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ));
+        match mode {
+            RevMode::Enforce => harness.enforce_ceiling_for_tests(),
+            _ => harness.reversibility_ceiling(mode).unwrap(),
+        }
+    }
+
+    /// Drive `exec` to its end with a clock that moves a minute per
+    /// pass, so each retry backoff and the `schedule_to_close` of a
+    /// reconcile end. Each approval that the run asks for is given.
+    async fn drive(rt: &mut SqliteRuntime, exec: ExecutionId) -> RunState {
+        let mut at = Timestamp::now();
+        for _ in 0..64 {
+            match rt.run_until_blocked_as_of(exec, at).await.unwrap() {
+                RunState::WaitingSignal(signal) => {
+                    assert!(signal.starts_with("tool_approval:"), "{signal}");
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                RunState::InProgress | RunState::WaitingTimer => {
+                    at += SignedDuration::from_mins(1);
+                }
+                done => return done,
+            }
+        }
+        panic!("the run did not end");
+    }
+
+    /// The number of reconcile activities that `events` schedule.
+    fn reconciles(events: &[WorkflowEvent]) -> usize {
+        events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    WorkflowEvent::ActivityScheduled { name, .. } if name == RECONCILE
+                )
+            })
+            .count()
+    }
+
+    /// Run one call of `tool` under `mode` to its end. Returns the tool
+    /// results that the model read and the history, after a strict replay.
+    async fn run(tool: &Arc<Doubtful>, mode: RevMode) -> (Vec<String>, Vec<WorkflowEvent>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(tool, mode));
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(mode);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let state = drive(&mut rt, exec).await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let results = tool_results(&report(state));
+        let events = rt.load_history(exec).unwrap();
+        let replayed = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(&Doubtful::new(tool.answer), mode))
+            .with_execution_id(exec)
+            .replay_from_events(events.clone())
+            .await;
+        assert!(
+            matches!(replayed.status, ReplayStatus::ReplaySucceeded),
+            "{replayed}"
+        );
+        (results, events)
+    }
+
+    /// The text of a call that stays unresolved under `Enforce`.
+    fn unresolved(result: &str) {
+        let content: Value = serde_json::from_str(result).unwrap();
+        assert_eq!(content["error"], OUTCOME_UNKNOWN, "{content}");
+        let detail = content["detail"].as_str().unwrap();
+        assert!(detail.contains("A person must confirm"), "{detail}");
+        assert!(
+            detail.contains(&format!("The next {SEND} call needs approval")),
+            "{detail}"
+        );
+    }
+
+    /// The failing test of the ticket (R10). A reconcile that fails on
+    /// each attempt ends at its `schedule_to_close`. The call stays
+    /// unresolved, the run goes on, and the tool runs once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reconcile_that_fails_until_schedule_to_close_ends_unresolved() {
+        let tool = Doubtful::new(Answer::Failing);
+        let (results, events) = run(&tool, RevMode::Enforce).await;
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "the send ran once");
+        assert_eq!(reconciles(&events), 1, "one reconcile activity");
+        assert!(tool.attempts().len() > 1, "the reconcile retried");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                WorkflowEvent::ActivityTimedOut {
+                    timeout_type: TimeoutType::ScheduleToClose,
+                    ..
+                }
+            )),
+            "schedule_to_close ended the reconcile"
+        );
+        assert_eq!(results.len(), 1, "{results:?}");
+        unresolved(&results[0]);
+    }
+
+    /// Each reconcile result gives the model one result for the call id.
+    /// `Landed` gives the output, `NotLanded` the readback text, and
+    /// `Unknowable` or a tool that does not reconcile the text of an
+    /// unresolved call. The reconcile reads the recorded attempt plus one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_reconcile_result_reaches_the_model_once() {
+        for answer in [
+            Answer::Landed,
+            Answer::NotLanded,
+            Answer::Unknowable,
+            Answer::None,
+        ] {
+            let tool = Doubtful::new(answer);
+            let (results, events) = run(&tool, RevMode::Enforce).await;
+            assert_eq!(tool.runs.load(Ordering::SeqCst), 1, "{answer:?}");
+            assert_eq!(results.len(), 1, "{answer:?}: {results:?}");
+            let result = &results[0];
+            match answer {
+                Answer::Landed => assert_eq!(result, "\"sent as #7\"", "{answer:?}"),
+                Answer::NotLanded => {
+                    let content: Value = serde_json::from_str(result).unwrap();
+                    let error = content["error"].as_str().unwrap();
+                    assert!(error.contains("confirmed by a readback"), "{error}");
+                }
+                Answer::Unknowable | Answer::None => unresolved(result),
+                Answer::Failing => unreachable!(),
+            }
+            let expected = usize::from(answer != Answer::None);
+            assert_eq!(reconciles(&events), expected, "{answer:?}");
+            let attempts = vec![2; expected];
+            assert_eq!(tool.attempts(), attempts, "{answer:?}");
+        }
+    }
+
+    /// Under `Shadow` no reconcile runs, and the model reads the tool error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_shadow_no_reconcile_runs() {
+        let tool = Doubtful::new(Answer::Landed);
+        let (results, events) = run(&tool, RevMode::Shadow).await;
+        assert_eq!(reconciles(&events), 0);
+        assert_eq!(
+            tool.attempts(),
+            Vec::<u32>::new(),
+            "no reconcile asked the tool"
+        );
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].contains("the connection reset"), "{results:?}");
+    }
+}

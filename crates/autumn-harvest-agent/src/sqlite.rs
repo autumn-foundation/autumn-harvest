@@ -69,7 +69,7 @@ use crate::types::{AgentTask, ModelTurnRequest};
 use crate::workflow::{
     WORKFLOW_NAME, agent_approval_notice_info, agent_authorization_notice_info, agent_deliver_info,
     agent_discover_peers_info, agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info,
-    agent_precheck_info, agent_tool_call_info,
+    agent_precheck_info, agent_tool_call_info, agent_tool_reconcile_info,
 };
 
 /// Register the agent workflows and their activities against `harness`.
@@ -149,6 +149,7 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
         })
     });
     register_tool_call(rt, &harness, shared);
+    register_tool_reconcile(rt, &harness, shared);
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_memory_snapshot_info(), move |input| {
         call(input, |scope| h.memory_snapshot(scope))
@@ -205,6 +206,32 @@ fn register_tool_call(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>, share
         let deadline = attempt.and_then(|left| tokio::time::Instant::now().checked_add(left));
         call(input, |request| {
             h.tool_call_with(
+                request,
+                tokio_util::sync::CancellationToken::new(),
+                deadline,
+            )
+        })
+    });
+}
+
+/// Register the reconcile activity against `harness` (issue #3023).
+///
+/// With the harness in the `shared` state, the runtime runs the
+/// `#[activity]` body, whose deadline is the `start_to_close` of the
+/// attempt. Otherwise a closure takes that bound from the start of the
+/// body, as the tool call does. SQLite checks the bound only after the
+/// body ends, so the reconcile needs its own deadline.
+fn register_tool_reconcile(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>, shared: bool) {
+    if shared {
+        rt.register_activity(&agent_tool_reconcile_info());
+        return;
+    }
+    let h = Arc::clone(harness);
+    let attempt = agent_tool_reconcile_info().default_start_to_close;
+    rt.register_activity_with_body(&agent_tool_reconcile_info(), move |input| {
+        let deadline = attempt.and_then(|left| tokio::time::Instant::now().checked_add(left));
+        call(input, |request| {
+            h.tool_reconcile(
                 request,
                 tokio_util::sync::CancellationToken::new(),
                 deadline,
