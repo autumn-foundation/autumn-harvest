@@ -815,6 +815,39 @@ The model reads one result per call id:
 An outcome whose kind the workflow derived, because the activity recorded
 none, keeps its text. A derived `Unknown` is never reconcilable.
 
+### The pending gate (issue #3024)
+
+Under `Enforce`, in a run that passed the patch, a call whose outcome stays
+`Unknown` gates the next call of the same tool. The model can call a
+timed-out tool again under a new call id, with other arguments. That call
+then needs a person. The gate keys on the tool name only.
+
+- Each unresolved call keeps one entry under its tool, at most 4 per tool.
+  A fifth sets a sticky overflow flag instead.
+- Each entry has its own signal, `reconcile_signal(round, position,
+  call_id)`, which gives `tool_reconcile:{round}:{position}:{call_id}`.
+  The notice of the gated call names it in its reason.
+- Answer it with a `ReconcileAnswer`, such as
+  `{"verdict": "landed", "answered_by": "ops"}`. The verdict is `landed`,
+  `not_landed` or `clear_all`.
+- Before it decides the next call of the tool, the workflow drains the
+  signal of each entry. `landed` and `not_landed` lift their own entry. An
+  unreadable payload or an unknown verdict lifts nothing.
+- `clear_all` lifts each entry of the tool and the overflow flag. Send it
+  on any entry signal, or on the signal that the overflow reason names.
+  Only `clear_all` lifts the overflow flag.
+- A person applies no fence. So after `not_landed` or `clear_all`, the next
+  call of the tool still asks once. The model never reads `NoEffect` for
+  the call in doubt.
+- When an entry remains, a Deny stays a Deny, and an Allow or an Ask asks.
+  A probe refuses the call at once.
+- An approval releases one call. It never lifts an entry. It clears only
+  the ask-once state.
+
+`tool_reconcile:` is a reserved prefix, so no generic signal ingress
+delivers it. Until the answer routes of issue #3029 land, an embedder sends
+the answer through the engine.
+
 Build a context with `ToolContext::new`, and set the other fields after it.
 A struct literal breaks each time a field is added.
 

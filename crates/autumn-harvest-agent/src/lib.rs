@@ -249,9 +249,10 @@ pub use response_cache::{
 };
 pub use reversibility::{
     Basis, Builtin, CallClass, ClearRefused, ClearTarget, Confined, Demotion, DemotionClear,
-    IrreversibleEffect, OutcomeKind, ReconcileRequest, Reconciled, Residue, RevCall, RevCounters,
-    RevMode, RevTurn, Reversibility, SIGNAL_DEMOTION_CLEAR, SeedPhase, UnitSeed, UnknownCause,
-    UnknownOutcome, Waiver, WaiverRefused, WaiverSource,
+    IrreversibleEffect, OutcomeKind, ReconcileAnswer, ReconcileRequest, ReconcileVerdict,
+    Reconciled, Residue, RevCall, RevCounters, RevMode, RevTurn, Reversibility,
+    SIGNAL_DEMOTION_CLEAR, SeedPhase, UnitSeed, UnknownCause, UnknownOutcome, Waiver,
+    WaiverRefused, WaiverSource,
 };
 pub use score::{
     Answered, ExactMatch, FiniteF64, JsonSchema, MAX_REJECT_REASON_BYTES, NonFinite, SampleScore,

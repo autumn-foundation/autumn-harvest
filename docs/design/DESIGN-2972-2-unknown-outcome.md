@@ -608,6 +608,49 @@ The model reads one merged result per call id:
   set. The upgrade guide says so, and tells the operator to query that
   attribute before a rollback.
 
+**As built (#3024).**
+
+- `Tree.unresolved` is `BTreeMap<String, PendingTool<Unresolved>>`, by
+  tool name. `PendingTool` is the kernel state of #3013: `entries` (at most
+  `MAX_PENDING = 4`), the sticky `overflowed` flag, the `overflow_signal`
+  entry of the first call that overflowed, and `ask_once`. A tool whose
+  state gates nothing has no key. #3025 carries the map in
+  `AgentState.unresolved` and adds its serde.
+- `Unresolved` is `{ signal, step, call_id, cause }`. `step` is the step of
+  the request. A recorded `Unknown` keeps its cause. A derived `Unknown`,
+  which has no facts, records `ToolError`, because the outcome is an error
+  of a tool that may have acted.
+- `run_tool` folds the merged outcome of each dispatched call with
+  `kernel::fold_pending`. It reads the kind through `landing::read_kind`,
+  so only `Unknown` under `Enforce` and the patch adds an entry. A
+  workflow-run tool and an interrupted call add none here. #3027 owns the
+  interrupt kind of P4.
+- The signal is `reversibility::reconcile_signal`. The round of a durable
+  agent comes from `AgentState.rounds`, so a name stays unique across ops.
+- `ReconcileAnswer` is `{ verdict, answered_by }`. `verdict` is `landed`,
+  `not_landed`, `clear_all`, or a catch-all that changes nothing.
+- `decide()` applies the pivot rule, then the pending gate. The gate drains
+  each entry signal of the tool, and then the overflow signal, with
+  `drain_signals_raw`. So an unreadable payload does not hide a readable
+  one that follows it.
+- The drain finds an entry by its signal name, never by its place. So a
+  late answer for an entry that is gone matches no other entry (lesson b
+  of phase 1).
+- `clear_all` on any of these names lifts the whole state, and sets
+  `ask_once`. `landed` or `not_landed` on the overflow signal lifts
+  nothing.
+- The pending text leads the reason and names the signal first, so the
+  reason cut of the notice keeps it. A probe gets a Deny with the same
+  text.
+- An `Approve` or an `Edit` folds `Approved`, which clears `ask_once`
+  only. A rejection, an unreadable decision and a timeout keep it.
+- Under `Enforce` the speculative rule refuses each app call of a probe
+  first. So a probe makes no entry itself, and its refusal is tested on
+  `pending::pending_decision`.
+- The record rows of section 9 are in `tests/agent_reversibility.rs`,
+  module `pending_gate`, each with a strict replay. The fold and the
+  decision cases are in the unit tests of `reversibility/pending.rs`.
+
 `ToolCallRequest.approval` holds the approval signal name. `gated_call`
 holds a `ToolCall`, not a `ToolCallRequest`, and `run_tool` builds the
 request (`workflow.rs:2174-2213`). So `Slot` carries the approval signal

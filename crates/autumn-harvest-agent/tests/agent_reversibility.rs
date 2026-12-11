@@ -4934,3 +4934,471 @@ mod reconcile {
         assert!(results[0].contains("the connection reset"), "{results:?}");
     }
 }
+
+/// The pending gate of a tool with an unresolved outcome (issue #3024).
+///
+/// Section 5.5 of the phase 2 record holds the rules. Each test runs under
+/// the `Enforce` hook, so the table and the pivot rule ask for each call
+/// of the app tool too. The tests therefore read the reason of each
+/// approval notice. Only the pending gate names a `tool_reconcile` signal
+/// there, or says that a call asks once.
+#[cfg(feature = "sqlite")]
+mod pending_gate {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::approval::approval_call_id;
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{Classified, OUTCOME_UNKNOWN};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, Approval, ChatRequest, ContentPart, ErrorKind,
+        Reconciled, RevMode, Rule, Tool, ToolContext, ToolEffect, ToolRules, agent_loop_info,
+        sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use serde_json::{Value, json};
+
+    use super::tool_timeout::{SEND, Sleeper};
+    use crate::common::{TryFnModel, answer, calls, report, runtime, tool_results};
+
+    /// The name of the approval notice activity in a history.
+    const NOTICE: &str = "agent_approval_notice";
+
+    /// The text of a reason that asks once after an answer with no fence.
+    const ASKS_ONCE: &str = "asks once";
+
+    /// An app `Write` tool that is not idempotent. Its first `fails` runs
+    /// fail with a tool error after they may have acted, so each of them is
+    /// `Unknown`. Its reconcile answers from a queue.
+    #[derive(Debug)]
+    struct Flaky {
+        fails: usize,
+        reconciles: bool,
+        answers: Mutex<VecDeque<Reconciled>>,
+        runs: AtomicUsize,
+    }
+
+    impl Flaky {
+        /// A tool whose first `fails` runs are in doubt and that does not
+        /// reconcile.
+        fn failing(fails: usize) -> Arc<Self> {
+            Arc::new(Self {
+                fails,
+                reconciles: false,
+                answers: Mutex::new(VecDeque::new()),
+                runs: AtomicUsize::new(0),
+            })
+        }
+
+        /// A tool whose runs are each in doubt, and whose reconciles answer
+        /// `answers` in turn.
+        fn reconciling(answers: Vec<Reconciled>) -> Arc<Self> {
+            Arc::new(Self {
+                fails: usize::MAX,
+                reconciles: true,
+                answers: Mutex::new(answers.into()),
+                runs: AtomicUsize::new(0),
+            })
+        }
+
+        /// A fresh tool with the same script, for a replay.
+        fn twin(&self) -> Arc<Self> {
+            Arc::new(Self {
+                fails: self.fails,
+                reconciles: self.reconciles,
+                answers: Mutex::new(VecDeque::new()),
+                runs: AtomicUsize::new(0),
+            })
+        }
+
+        fn runs(&self) -> usize {
+            self.runs.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Tool for Flaky {
+        fn name(&self) -> &'static str {
+            SEND
+        }
+
+        fn description(&self) -> &'static str {
+            "Send a message."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            let run = self.runs.fetch_add(1, Ordering::SeqCst);
+            let result = if run < self.fails {
+                Err(AgentError::new(ErrorKind::Tool, "the connection reset"))
+            } else {
+                Ok(json!("sent"))
+            };
+            Box::pin(std::future::ready(result))
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn reconciles(&self) -> bool {
+            self.reconciles
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _input: Value,
+            _capture: Option<&'a Classified>,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+            let next = self
+                .answers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or_else(|| Reconciled::unknowable("no answer left"));
+            Box::pin(std::future::ready(Ok(next)))
+        }
+    }
+
+    /// The number of tool results in a request.
+    fn results(request: &ChatRequest) -> usize {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count()
+    }
+
+    /// A harness whose model calls `send_x` once in each of `n` turns, with
+    /// other arguments each time, then answers. The ceiling is `Enforce`.
+    fn harness(tool: Arc<dyn Tool>, n: usize) -> AgentHarness {
+        let model = TryFnModel::new(move |request| {
+            let done = results(request);
+            if done < n {
+                let id = format!("c{}", done + 1);
+                calls(&[(id.as_str(), SEND, json!({"to": done}))], 1)
+            } else {
+                answer("done", 1)
+            }
+        });
+        AgentHarness::new(model)
+            .tool(tool)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .enforce_ceiling_for_tests()
+    }
+
+    /// The reconcile signal of the call `c{n}`, which runs alone in tool
+    /// round `n - 1`.
+    fn signal(n: u32) -> String {
+        format!("tool_reconcile:{}:0:c{n}", n - 1)
+    }
+
+    /// The reason of the approval notice of the wait `signal`.
+    fn notice_reason(rt: &SqliteRuntime, exec: ExecutionId, signal: &str) -> String {
+        rt.load_history(exec)
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. } if name == NOTICE => {
+                    Some(input)
+                }
+                _ => None,
+            })
+            .find(|input| input["signal"] == signal)
+            .and_then(|input| input["reason"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("no notice for {signal}"))
+    }
+
+    /// One approval wait of a run: the call id and the notice reason.
+    type Wait = (String, String);
+
+    /// Drive `exec` to its end. `answer` decides each approval wait from
+    /// its call id and reason. It may send reconcile answers first.
+    async fn drive(
+        rt: &mut SqliteRuntime,
+        exec: ExecutionId,
+        mut answer: impl FnMut(&mut SqliteRuntime, &str, &str) -> Approval,
+    ) -> (RunState, Vec<Wait>) {
+        let mut waits = Vec::new();
+        for _ in 0..64 {
+            match rt.run_until_blocked(exec).await.unwrap() {
+                RunState::WaitingSignal(signal) => {
+                    let id = approval_call_id(&signal)
+                        .unwrap_or_else(|| panic!("an approval wait: {signal}"))
+                        .to_owned();
+                    let reason = notice_reason(rt, exec, &signal);
+                    let approval = answer(rt, &id, &reason);
+                    waits.push((id, reason));
+                    sqlite::decide(rt, exec, &signal, &approval).unwrap();
+                }
+                RunState::InProgress | RunState::WaitingTimer => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                done => return (done, waits),
+            }
+        }
+        panic!("the run did not end");
+    }
+
+    /// Send the reconcile answer `payload` on `signal`.
+    fn send(rt: &mut SqliteRuntime, exec: ExecutionId, signal: &str, payload: Value) {
+        rt.send_signal(exec, signal, payload).unwrap();
+    }
+
+    /// The reason of the wait of the call `id`.
+    fn reason<'a>(waits: &'a [Wait], id: &str) -> &'a str {
+        waits.iter().find(|(call, _)| call == id).map_or_else(
+            || panic!("no wait for {id}: {waits:?}"),
+            |(_, reason)| reason.as_str(),
+        )
+    }
+
+    /// A reason that the pending gate did not touch.
+    fn ungated(waits: &[Wait], id: &str) {
+        let reason = reason(waits, id);
+        assert!(!reason.contains("tool_reconcile:"), "{id}: {reason}");
+        assert!(!reason.contains(ASKS_ONCE), "{id}: {reason}");
+    }
+
+    /// Replay the history `events` of `exec` strictly on a fresh harness.
+    async fn replays(events: Vec<WorkflowEvent>, exec: ExecutionId, harness: AgentHarness) {
+        let replayed = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness)
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(replayed.status, ReplayStatus::ReplaySucceeded),
+            "{replayed}"
+        );
+    }
+
+    /// The text of a call that stays unresolved.
+    fn unresolved(result: &str) {
+        let content: Value = serde_json::from_str(result).unwrap();
+        assert_eq!(content["error"], OUTCOME_UNKNOWN, "{content}");
+    }
+
+    /// Record section 9 (R6). Under `Enforce` a timeout on `send_x` gates
+    /// the next `send_x`, which has other arguments. It parks with a
+    /// notice that names the pending call and its signal, in an attended
+    /// and in an unattended run. The approval releases the one call.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timeout_gates_the_next_call_of_the_tool() {
+        for unattended in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let tool = Arc::new(Sleeper::default());
+            let build =
+                |tool: Arc<Sleeper>| harness(tool, 2).tool_timeout(Duration::from_millis(50));
+            let mut rt = runtime(&dir.path().join("agent.db"), build(Arc::clone(&tool)));
+            let mut task = AgentTask::new("send it twice");
+            task.reversibility = Some(RevMode::Enforce);
+            task.max_steps = 16;
+            task.attended = !unattended;
+            task.unattended = unattended;
+            let exec = sqlite::start(&mut rt, &task).unwrap();
+            let (state, waits) = drive(&mut rt, exec, |_, _, _| Approval::Approve).await;
+            assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+            ungated(&waits, "c1");
+            let gated = reason(&waits, "c2");
+            assert!(gated.contains(&signal(1)), "{unattended}: {gated}");
+            assert!(gated.contains("c1"), "{unattended}: {gated}");
+            assert_eq!(tool.runs.load(Ordering::SeqCst), 2, "{unattended}");
+            let results = tool_results(&report(state));
+            assert_eq!(results.len(), 2, "{results:?}");
+            replays(
+                rt.load_history(exec).unwrap(),
+                exec,
+                build(Arc::new(Sleeper::default())),
+            )
+            .await;
+        }
+    }
+
+    /// Record section 9. The reconcile answers `Landed`, `NotLanded` and
+    /// `Unknowable` in turn. Only `Unknowable` leaves an entry. An
+    /// unreadable answer keeps it, and a readable `ReconcileAnswer` lifts
+    /// it. The model reads one result per call id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_an_unknowable_reconcile_leaves_an_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Flaky::reconciling(vec![
+            Reconciled::landed(json!("sent")),
+            Reconciled::not_landed(),
+            Reconciled::unknowable("no lookup by key"),
+            Reconciled::landed(json!("sent")),
+        ]);
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(Arc::clone(&tool) as Arc<dyn Tool>, 6),
+        );
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(RevMode::Enforce);
+        task.max_steps = 16;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let (state, waits) = drive(&mut rt, exec, |rt, id, _| match id {
+            "c4" => {
+                send(rt, exec, &signal(3), json!({"verdict": "maybe"}));
+                Approval::Reject {
+                    reason: "not yet".to_owned(),
+                }
+            }
+            "c5" => {
+                send(rt, exec, &signal(3), json!({"verdict": "landed"}));
+                Approval::Reject {
+                    reason: "not yet".to_owned(),
+                }
+            }
+            _ => Approval::Approve,
+        })
+        .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        for id in ["c1", "c2", "c3", "c6"] {
+            ungated(&waits, id);
+        }
+        for id in ["c4", "c5"] {
+            let gated = reason(&waits, id);
+            assert!(gated.contains(&signal(3)), "{id}: {gated}");
+        }
+        assert_eq!(tool.runs(), 4, "the rejected calls did not run");
+        let report = report(state);
+        let results = tool_results(&report);
+        assert_eq!(results.len(), 6, "one result per call id: {results:?}");
+        assert_eq!(results[0], "\"sent\"");
+        unresolved(&results[2]);
+        replays(
+            rt.load_history(exec).unwrap(),
+            exec,
+            harness(tool.twin(), 6),
+        )
+        .await;
+    }
+
+    /// Record section 9. Five unknown outcomes of one tool, then four
+    /// answers: the overflow flag keeps the gate. Only a `ClearAll` lifts
+    /// it, and the next call still asks once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn five_unknowns_and_four_answers_keep_the_gate_until_clear_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Flaky::failing(5);
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(Arc::clone(&tool) as Arc<dyn Tool>, 9),
+        );
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(RevMode::Enforce);
+        task.max_steps = 16;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let rejected = || Approval::Reject {
+            reason: "not yet".to_owned(),
+        };
+        let (state, waits) = drive(&mut rt, exec, |rt, id, _| match id {
+            "c6" => {
+                for n in 1..=4 {
+                    send(rt, exec, &signal(n), json!({"verdict": "landed"}));
+                }
+                rejected()
+            }
+            "c7" => {
+                send(rt, exec, &signal(5), json!({"verdict": "clear_all"}));
+                rejected()
+            }
+            _ => Approval::Approve,
+        })
+        .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        ungated(&waits, "c1");
+        for id in ["c2", "c3", "c4", "c5", "c6"] {
+            let gated = reason(&waits, id);
+            assert!(gated.contains(&signal(1)), "{id}: {gated}");
+        }
+        let overflow = reason(&waits, "c7");
+        assert!(overflow.contains("ClearAll"), "{overflow}");
+        assert!(overflow.contains(&signal(5)), "{overflow}");
+        assert!(!overflow.contains(&signal(1)), "{overflow}");
+        let once = reason(&waits, "c8");
+        assert!(once.contains(ASKS_ONCE), "{once}");
+        assert!(!once.contains("ClearAll"), "{once}");
+        ungated(&waits, "c9");
+        assert_eq!(tool.runs(), 7, "the rejected calls did not run");
+        replays(
+            rt.load_history(exec).unwrap(),
+            exec,
+            harness(tool.twin(), 9),
+        )
+        .await;
+    }
+
+    /// Record section 9. A person's `NotLanded` lifts the entry. The next
+    /// call of the tool still asks once, and its approval clears that.
+    /// The model never reads `NoEffect` for the call in doubt.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_person_not_landed_answer_asks_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = Flaky::failing(1);
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness(Arc::clone(&tool) as Arc<dyn Tool>, 4),
+        );
+        let mut task = AgentTask::new("send it");
+        task.reversibility = Some(RevMode::Enforce);
+        task.max_steps = 16;
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let (state, waits) = drive(&mut rt, exec, |rt, id, _| {
+            if id == "c2" {
+                send(
+                    rt,
+                    exec,
+                    &signal(1),
+                    json!({"verdict": "not_landed", "answered_by": "ops"}),
+                );
+                Approval::Reject {
+                    reason: "not yet".to_owned(),
+                }
+            } else {
+                Approval::Approve
+            }
+        })
+        .await;
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        ungated(&waits, "c1");
+        let gated = reason(&waits, "c2");
+        assert!(gated.contains(&signal(1)), "{gated}");
+        let once = reason(&waits, "c3");
+        assert!(once.contains(ASKS_ONCE), "{once}");
+        assert!(!once.contains(&signal(1)), "{once}");
+        ungated(&waits, "c4");
+        assert_eq!(tool.runs(), 3);
+        let results = tool_results(&report(state));
+        assert_eq!(results.len(), 4, "{results:?}");
+        unresolved(&results[0]);
+        assert!(
+            results
+                .iter()
+                .all(|result| !result.contains("did not take effect")),
+            "{results:?}"
+        );
+        replays(
+            rt.load_history(exec).unwrap(),
+            exec,
+            harness(tool.twin(), 4),
+        )
+        .await;
+    }
+}

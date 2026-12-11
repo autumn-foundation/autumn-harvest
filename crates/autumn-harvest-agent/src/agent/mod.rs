@@ -3093,6 +3093,9 @@ fn segment_tree(
             BTreeMap::new()
         },
         violations: if mode.is_on() { state.violations } else { 0 },
+        // Each op starts with no pending entry. Issue #3025 carries the
+        // map in the state, so an entry crosses ops.
+        unresolved: crate::reversibility::Unresolveds::new(),
     }
 }
 

@@ -108,6 +108,10 @@
 //!   call by its recorded kind (issue #3022). The module `landing` reads
 //!   the kind, maps a missing kind by `is_error`, and fails the workflow
 //!   task on a catch-all value (hub M7).
+//! - Under `Enforce` a call whose outcome stays `Unknown` gates the next
+//!   call of its tool (issue #3024). The module `pending` keeps the entries
+//!   of each tool, drains each [`ReconcileAnswer`] on its
+//!   [`reconcile_signal`], and applies the kernel gate to the decision.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -128,6 +132,7 @@ mod marker;
 pub(crate) mod metrics;
 mod mode;
 pub(crate) mod outcome;
+pub(crate) mod pending;
 pub(crate) mod pivot;
 mod reconcile;
 #[cfg(test)]
@@ -163,6 +168,8 @@ pub use marker::{Builtin, Confined};
 pub(crate) use mode::{BASE_VOCAB, RevRun, check_ceiling, read_mode};
 pub use mode::{CeilingRefused, effective};
 pub use outcome::OUTCOME_UNKNOWN;
+pub use pending::{ReconcileAnswer, ReconcileVerdict, SIGNAL_TOOL_RECONCILE, reconcile_signal};
+pub(crate) use pending::{Unresolved, Unresolveds};
 pub use reconcile::{Classified, ReconcileRequest, Reconciled, UndoToken};
 pub(crate) use reconcile::{Found, found, merged};
 #[cfg(test)]

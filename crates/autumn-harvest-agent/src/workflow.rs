@@ -79,12 +79,14 @@ use crate::policy::ToolDecision;
 use crate::reversibility::kernel::{self, Gate};
 use crate::reversibility::landing::{Reached, fold, read_kind};
 use crate::reversibility::metrics;
+use crate::reversibility::pending::{self, pending_decision};
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
     Bound, CallClass, Case, Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own,
-    ReconcileRequest, RevCounters, RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE, Waiver,
-    WaiverSource, bounds, demote, found, is_demoted, mandate_waivers, merged, native_key,
-    read_mode, read_turn, rev_call, run_rule, segment_waivers, table_term, workflow_run,
+    ReconcileRequest, RevCounters, RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE,
+    UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds, demote, found, is_demoted,
+    mandate_waivers, merged, native_key, read_mode, read_turn, reconcile_signal, rev_call,
+    run_rule, segment_waivers, table_term, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -489,6 +491,11 @@ pub(crate) struct Tree {
     /// The cumulative violation count (issue #3005). A unit boundary keeps
     /// it. A durable op starts it from the state. It saturates.
     pub(crate) violations: u32,
+    /// The pending state of each tool with an unresolved outcome, by tool
+    /// name (issue #3024). Only a run under `Enforce` that passed the phase
+    /// 2 patch adds to it, so any other run keeps it empty. Inline children
+    /// share it. Each entry is rebuilt from history on replay.
+    pub(crate) unresolved: Unresolveds,
 }
 
 /// The sender side of durable peer messages (issue #2269).
@@ -936,6 +943,7 @@ fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun
         unit,
         demoted: BTreeMap::new(),
         violations: 0,
+        unresolved: Unresolveds::new(),
     }
 }
 
@@ -2476,7 +2484,9 @@ async fn decide(
     call: ToolCall,
     decision: ToolDecision,
 ) -> Result<ToolOutcome, String> {
-    match park(tree, slot, decision) {
+    let decision = park(tree, slot, decision);
+    let decision = pending_gate(ctx, run, tree, &call.name, decision)?;
+    match decision {
         ToolDecision::Allow => {
             slot.exercise(tree);
             let step = UnitStep::start(tree, slot, &call.name, false);
@@ -2516,6 +2526,44 @@ fn park(tree: &mut Tree, slot: Slot<'_>, decision: ToolDecision) -> ToolDecision
         tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
     }
     tree.unit.park(gate, decision)
+}
+
+/// The decision of a call after the pending gate (issue #3024).
+///
+/// Only a run under `Enforce` that passed the phase 2 patch gates. Before
+/// it decides, the workflow drains the answer signal of each entry of the
+/// tool, so an answer that arrived lifts its entry first. The kernel gate
+/// then asks, or refuses at once in a probe. Any other run, and a tool
+/// with nothing pending, keeps the decision and reads no signal.
+///
+/// # Errors
+///
+/// Returns the engine error of a failed drain.
+fn pending_gate(
+    ctx: &WorkflowContext,
+    run: Run<'_>,
+    tree: &mut Tree,
+    tool: &str,
+    decision: ToolDecision,
+) -> Result<ToolDecision, String> {
+    if !reconciles(tree.mode) || !tree.unresolved.contains_key(tool) {
+        return Ok(decision);
+    }
+    for name in pending::answer_signals(&tree.unresolved, tool) {
+        for payload in ctx
+            .drain_signals_raw(&name)
+            .map_err(|err| err.to_string())?
+        {
+            pending::answer(&mut tree.unresolved, tool, &name, payload);
+        }
+    }
+    let probe = run.task.probe.is_some();
+    Ok(pending_decision(
+        decision,
+        tree.unresolved.get(tool),
+        tool,
+        probe,
+    ))
 }
 
 /// Wait for a decision on one gated call, then run it or refuse it.
@@ -2559,6 +2607,14 @@ async fn gated_call(
         approval: Some(&name),
         ..slot
     };
+    // An approval releases one call. It never lifts a pending entry, so the
+    // next call of the tool asks again (issue #3024).
+    if matches!(
+        decision,
+        Decision::Decided(Approval::Approve | Approval::Edit { .. })
+    ) {
+        pending::approve(&mut tree.unresolved, &call.name);
+    }
     match decision {
         Decision::Decided(Approval::Approve) => {
             approved_call(ctx, run, progress, tree, approved, call).await
@@ -2977,8 +3033,53 @@ async fn run_tool(
     let Some(request) = kept.filter(|_| path == Path::Ran) else {
         return Ok((outcome, path));
     };
+    let call = Called {
+        tool: request.call.name.clone(),
+        id: request.call.id.clone(),
+        step: request.step,
+    };
     let outcome = settle_unknown(ctx, task, tree.mode, request, outcome).await?;
+    note_unresolved(tree, slot, call, &outcome);
     Ok((outcome, path))
+}
+
+/// The facts of a dispatched call that its pending entry keeps.
+struct Called {
+    /// The name of the tool.
+    tool: String,
+    /// The id of the call.
+    id: String,
+    /// The step of the call in its run.
+    step: u32,
+}
+
+/// Add the merged outcome of a dispatched call to the pending state of its
+/// tool (issue #3024).
+///
+/// The workflow reads the kind with [`read_kind`]. Only a kind that stays
+/// `Unknown` under `Enforce` adds an entry. A kind that the workflow
+/// derived has no facts, so its cause is `ToolError`. That outcome is an
+/// error of a tool that may have acted.
+fn note_unresolved(tree: &mut Tree, slot: Slot<'_>, call: Called, outcome: &ToolOutcome) {
+    let Some(read) = read_kind(tree.mode, outcome) else {
+        return;
+    };
+    let cause = read
+        .unknown
+        .map_or(UnknownCause::ToolError, |unknown| unknown.cause);
+    let entry = Unresolved {
+        signal: reconcile_signal(slot.round, slot.position, &call.id),
+        step: call.step,
+        call_id: call.id,
+        cause,
+    };
+    pending::note(
+        &mut tree.unresolved,
+        &call.tool,
+        read.kind,
+        tree.mode.mode,
+        entry,
+    );
 }
 
 /// Whether the calls of a run of `mode` reconcile an unknown outcome:
@@ -5559,6 +5660,7 @@ mod tests {
             unit: UnitState::first(RevRun::OFF, &mut RevCounters::default()),
             demoted: BTreeMap::new(),
             violations: 0,
+            unresolved: Unresolveds::new(),
         };
         let ask = ToolDecision::RequireApproval {
             reason: "ask".into(),
@@ -5810,6 +5912,73 @@ mod tests {
         outcome.kind = Some(OutcomeKind::Other);
         let step = UnitStep::start(&mut tree, slot, "email", false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+    }
+
+    /// Issue #3024. Only a run under `Enforce` that passed the phase 2
+    /// patch notes an unresolved call. A recorded `Unknown` keeps its
+    /// cause, and a derived one reads as `ToolError`. Any other kind adds
+    /// nothing.
+    #[test]
+    fn only_a_patched_enforce_run_notes_an_unresolved_call() {
+        use crate::reversibility::{OutcomeKind, UnknownCause, UnknownOutcome};
+        let enforce = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+            unknown_outcome: true,
+        };
+        let mut timed_out = ToolOutcome::error("timed out");
+        timed_out.kind = Some(OutcomeKind::Unknown);
+        timed_out.unknown = Some(UnknownOutcome {
+            cause: UnknownCause::Timeout,
+            reconcilable: false,
+            attempt: 1,
+        });
+        let derived = ToolOutcome::error("no kind");
+        let mut sent = ToolOutcome::ok("sent");
+        sent.kind = Some(OutcomeKind::Effect);
+        let called = || Called {
+            tool: "send_x".to_owned(),
+            id: "c1".to_owned(),
+            step: 4,
+        };
+        let slot = Slot {
+            position: 2,
+            ..Slot::round(0, 7)
+        };
+        for (mode, outcome, cause) in [
+            (enforce, &timed_out, Some(UnknownCause::Timeout)),
+            (enforce, &derived, Some(UnknownCause::ToolError)),
+            (enforce, &sent, None),
+            (
+                RevRun {
+                    unknown_outcome: false,
+                    ..enforce
+                },
+                &timed_out,
+                None,
+            ),
+            (
+                RevRun {
+                    unknown_outcome: true,
+                    ..SHADOW
+                },
+                &timed_out,
+                None,
+            ),
+        ] {
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            note_unresolved(&mut tree, slot, called(), outcome);
+            let entry = tree
+                .unresolved
+                .get("send_x")
+                .and_then(|state| state.entries.first());
+            assert_eq!(entry.map(|entry| entry.cause), cause, "{mode:?}");
+            if let Some(entry) = entry {
+                assert_eq!(entry.signal, "tool_reconcile:7:2:c1");
+                assert_eq!(entry.step, 4);
+            }
+        }
     }
 
     /// Issue #3003. Under `Enforce` the workflow parks a pivot-rule Ask
@@ -6527,6 +6696,7 @@ mod tests {
             unit: UnitState::first(RevRun::OFF, &mut RevCounters::default()),
             demoted: BTreeMap::new(),
             violations: 0,
+            unresolved: Unresolveds::new(),
         }
     }
 

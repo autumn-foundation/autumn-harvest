@@ -29,7 +29,9 @@ pub const TOOL_AUTHORIZATION_PREFIX: &str = "tool_authorization:";
 
 /// The prefix of a reconcile answer, colon included.
 ///
-/// Phase 2 of issue #2972 sends it. No answer route accepts it yet.
+/// [`reconcile_signal`](crate::reversibility::reconcile_signal) builds each
+/// name under it (issue #3024). The workflow drains each such name before
+/// it decides the next call of the tool. No answer route accepts it yet.
 pub const TOOL_RECONCILE_PREFIX: &str = "tool_reconcile:";
 
 /// The prefix of an undo request, colon included.
