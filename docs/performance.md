@@ -3152,6 +3152,12 @@ standalone note rather than part of the claim-path attribution table above:
   — `AgentHarness::window` for a turn with no prefix: it cloned the whole
   window, then dropped the original. A move cuts the `full` model turn body by
   72.21% and its allocations by 48.54% at T=200.
+* [`docs/performance-anthropic-turn-key.md`](performance-anthropic-turn-key.md)
+  — the turn keys of `ClaudeModel` in a tool loop with thinking blocks. Each
+  request hashes the whole context again for each earlier turn, so a loop of
+  T turns is O(T³). `turn_key` was 95.71% of all `Ir` at T=100. One running
+  hash per request makes the loop quadratic: -91.16% `Ir` at T=100, -95.45%
+  at T=200, with the same keys.
 * [`docs/performance-agent-loop-replay.md`](performance-agent-loop-replay.md)
   — the replay of a recorded `agent_loop` run, the workflow side of the
   agent loop (issue #1973). The replay is quadratic in the tool rounds. Each
