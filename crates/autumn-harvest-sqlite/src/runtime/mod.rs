@@ -140,6 +140,9 @@ pub struct SqliteRuntime {
     /// The warm history of each run that a drive read last. See
     /// [`history_cache`](crate::history_cache).
     history_cache: HistoryCache,
+    /// The metrics recorder of workflow code (issue #3009). The default
+    /// drops every sample.
+    metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
 }
 
 impl Drop for SqliteRuntime {

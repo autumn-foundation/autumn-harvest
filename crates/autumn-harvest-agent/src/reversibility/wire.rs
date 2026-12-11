@@ -2,8 +2,9 @@
 //! #2988 and #2989).
 //!
 //! Section 1.3 of `docs/design/DESIGN-2972.md` holds every rule. Phase 0
-//! ships these types only, and no code sets or reads them yet. Each later
-//! phase first sets its own fields.
+//! shipped these types only. Phase 1 sets and reads the mode, [`RevTurn`],
+//! [`RevCall`], the classes and waiver indexes of a turn, the follow-up
+//! seed and the counters. Each later phase first sets its own fields.
 //!
 //! - [`RevMode`], [`RevTurn`] and [`RevCall`] exist only under opt-in.
 //!   [`RevTurn`] and [`RevCall`] require every field and refuse an unknown
@@ -274,14 +275,41 @@ pub struct UnitSeed {
 /// The demotion of one tool that lied about its class.
 ///
 /// A durable agent keeps it across units, ops and continue-as-new. Only an
-/// operator action clears a demotion of a native tool. Every later field
-/// takes a default, so an older reader that drops one keeps the demotion.
+/// operator clear ends a demotion (issue #3005). The clear is a
+/// [`DemotionClear`](super::DemotionClear) on the `demotion` answer route,
+/// and it must name the count of the entry. Every later field takes a
+/// default, so an older reader that drops one keeps the demotion.
+///
+/// A clear keeps the entry and sets `cleared` to its count. So the count
+/// never goes back, and a stale clear cannot match a later demotion.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct Demotion {
-    /// The violations of the tool. The count saturates.
+    /// The violations of the tool. The count saturates, and a clear does
+    /// not reset it.
     pub violations: u32,
+    /// The count at the last operator clear. Zero means no clear.
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub cleared: u32,
+}
+
+impl Demotion {
+    /// The tool is demoted: it has a violation after the last clear.
+    #[must_use]
+    pub const fn active(&self) -> bool {
+        self.violations > self.cleared
+    }
+}
+
+/// Serde skips a zero clear count, so an entry with no clear keeps its
+/// bytes.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde passes the field by reference"
+)]
+const fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 #[cfg(test)]
@@ -732,7 +760,35 @@ mod tests {
     fn a_demotion_takes_a_default_for_each_field() {
         assert_eq!(decode::<Demotion>(json!({})), Demotion::default());
         let later: Demotion = decode(json!({"violations": 2, "future_field": "x"}));
-        assert_eq!(later, Demotion { violations: 2 });
+        assert_eq!(
+            later,
+            Demotion {
+                violations: 2,
+                cleared: 0
+            }
+        );
         assert_eq!(encode(&later), json!({"violations": 2}));
+    }
+
+    /// A cleared entry keeps its count and encodes `cleared`. A reader that
+    /// drops `cleared` sees a count above zero, so it keeps the demotion.
+    #[test]
+    fn a_cleared_demotion_round_trips() {
+        let cleared = Demotion {
+            violations: 3,
+            cleared: 3,
+        };
+        assert!(!cleared.active());
+        assert_eq!(encode(&cleared), json!({"violations": 3, "cleared": 3}));
+        assert_eq!(decode::<Demotion>(encode(&cleared)), cleared);
+        let older = Demotion {
+            violations: 3,
+            cleared: 0,
+        };
+        assert!(
+            older.active(),
+            "a reader with no `cleared` keeps the demotion"
+        );
+        assert!(!Demotion::default().active(), "no violation, no demotion");
     }
 }

@@ -335,8 +335,8 @@ pub struct AgentTask {
     )]
     pub authorization_timeout_secs: u64,
     /// A person watches the run (issue #2989). It is a positive signal, so
-    /// an unset field never lowers a gate. Phase 1 of issue #2972 first
-    /// reads it.
+    /// an unset field never lowers a gate. The workflow reads it only when
+    /// the effective mode is not `Off` (issue #3001).
     #[serde(default, skip_serializing_if = "is_false")]
     pub attended: bool,
     /// The reversibility mode that the run asks for (issue #2989). `None`
@@ -346,7 +346,8 @@ pub struct AgentTask {
     /// The operator waivers of the run (issue #2981). Each one lowers one
     /// cell of the policy table from Ask to Allow. The list is boxed,
     /// because a future that holds a task is near the `large_futures`
-    /// threshold. No code reads it before the refusal of issue #3001 lands.
+    /// threshold. The model-turn activity honours a waiver only when the
+    /// harness holds an equal one (issue #3001).
     #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
     pub waivers: Box<[Waiver]>,
 }
@@ -623,6 +624,17 @@ impl AgentTask {
     /// segment writes only with `unattended_memory_writes`.
     pub(crate) const fn memory_writable(&self) -> bool {
         !(self.read_only || self.unattended) || self.unattended_memory_writes
+    }
+
+    /// Mark the run as one that a person watches (issue #3001).
+    ///
+    /// Under a reversibility opt-in, it lowers an Ask of the policy table
+    /// to Allow in the `Clean` and `Residue` rows only. A follow-up segment
+    /// is not attended. With no opt-in it changes nothing.
+    #[must_use]
+    pub const fn attended(mut self) -> Self {
+        self.attended = true;
+        self
     }
 
     /// Mark the run as one that no person watches.
@@ -1009,8 +1021,9 @@ pub struct ToolCallRequest {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub authorization_waits: u32,
     /// The bound and the mode of an opted-in call (issue #2972). The
-    /// tool-call activity re-checks the live class against the bound.
-    /// `None` when the run did not opt in. Phase 1 first sets it.
+    /// tool-call activity re-checks the live class against the bound. The
+    /// workflow sets it when the mode of the run is not `Off` (issue #3000),
+    /// so a run with no opt-in keeps its request bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rev: Option<RevCall>,
     /// The name of the approval signal that this call passed (issue #2972).
@@ -1056,15 +1069,18 @@ pub struct ToolOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<AuthorizationRequest>,
     /// The live class of the tool, clamped to the vocab of the call (issue
-    /// #2972). `None` when the run did not opt in. Phase 1 first sets it.
+    /// #2972). The tool-call activity sets it on each outcome of an opted-in
+    /// call once the tool resolves, a refusal and an error included (issue
+    /// #3000). `None` when the run did not opt in or the tool did not
+    /// resolve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<CallClass>,
     /// The residues that the call left behind. Each holds a fixed code.
-    /// Phase 1 first sets it.
+    /// Phase 3 first sets it, so it stays empty before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub residue: Vec<Residue>,
     /// The irreversible effects that the call reports. Each holds a fixed
-    /// code. Phase 1 first sets it.
+    /// code. Phase 3 first sets it, so it stays empty before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub irreversible: Vec<IrreversibleEffect>,
     /// Whether the call took effect (issue #2972). `None` for an outcome

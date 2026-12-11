@@ -6,7 +6,8 @@
 //! `crates/autumn-harvest-agent/src/reversibility/kernel.rs` and the class
 //! rank in `crates/autumn-harvest-agent/src/reversibility/class.rs`. Each
 //! copy equals its spec. The theorems state V1 to V6 of section 7 of
-//! `docs/design/DESIGN-2972-0-types.md`:
+//! `docs/design/DESIGN-2972-0-types.md`, and V7 to V10 of section 7 of
+//! `docs/design/DESIGN-2972-1-shadow.md`:
 //!
 //! - V1. The product of the scope ladder and the class chain is a lattice.
 //!   Its order is antisymmetric and not total.
@@ -27,6 +28,31 @@
 //!   shared step until a boundary. The cumulative count crosses every
 //!   boundary, and a strike never lowers a count. The demotion clause of
 //!   V6 moves to phase 1, which first stores a demotion.
+//! - V7. The vocab clamp `emit` gives a known class inside the vocab. It
+//!   is the least such class at or above a known true class. So an
+//!   activity never records `Unknown` and never lowers a class
+//!   (issue #2999, section 7 of `docs/design/DESIGN-2972-1-shadow.md`).
+//! - The re-check `exceeds` of the tool-call activity passes a call at its
+//!   bound. A call that passes stays at or below its bound cell. A wider
+//!   live class never clears a refusal (issue #3000).
+//! - The boundary decision `boundary`: an approval ends a unit exactly
+//!   where the pivot rule asks. An `Edit` of a Local call ends none
+//!   (issue #3003).
+//! - V8. A missing or dropped follow-up seed gives `Committed`. An op end
+//!   with a shared step gives at least `Committed` (`frozen`, `resumed`,
+//!   issue #3004).
+//! - V9. A durable-peer Ask is P and commits an `Open` unit, also with a
+//!   read-only mandate. An `Internal` call that is not confined and not
+//!   `HarnessVerified` is never Local. The receiver rule `receiver_refuses`
+//!   holds exactly for a shared `Internal` call under a read-only mandate
+//!   (issues #2994 and #3007).
+//! - V10. A draw or a probe is speculative. It admits a call only with a
+//!   `HarnessVerified` basis, the class `Clean` and a scope at or below
+//!   `Internal`. Each admitted call is Local. The rule refuses each app
+//!   tool, and it is monotone (`speculative_refuses`, issue #3008).
+//! - The fan-out bound `fan_out_bound` is at most 1 under `Enforce` and
+//!   under an `Unknown` mode. `Off` and `Shadow` keep the bound of the
+//!   task (issue #3006).
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -717,6 +743,163 @@ pub proof fn theorem_the_final_rule_is_never_laxer_than_a_term(
 }
 
 
+/// The vocab of a class. Each phase 0 class has vocab index 1.
+/// `Irreversible` is inside every vocab, and `Unknown` is inside none.
+pub open spec fn spec_inside(class: Reversibility, vocab: u32) -> bool {
+    match class {
+        Reversibility::Clean | Reversibility::Residue => vocab >= 1,
+        Reversibility::Irreversible => true,
+        Reversibility::Unknown => false,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs inside
+pub fn inside(class: Reversibility, vocab: u32) -> (r: bool)
+    ensures
+        r == spec_inside(class, vocab),
+{
+    match class {
+        Reversibility::Clean | Reversibility::Residue => vocab >= 1,
+        Reversibility::Irreversible => true,
+        Reversibility::Unknown => false,
+    }
+}
+
+/// The vocab clamp: a class inside the vocab stays, and any other class
+/// becomes the least known class above it inside the vocab.
+pub open spec fn spec_emit(class: Reversibility, vocab: u32) -> Reversibility {
+    if spec_inside(class, vocab) {
+        class
+    } else if class == Reversibility::Clean && spec_inside(Reversibility::Residue, vocab) {
+        Reversibility::Residue
+    } else {
+        Reversibility::Irreversible
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs emit
+pub fn emit(class: Reversibility, vocab: u32) -> (r: Reversibility)
+    ensures
+        r == spec_emit(class, vocab),
+{
+    if inside(class, vocab) {
+        class
+    } else {
+        match class {
+            Reversibility::Clean => {
+                if inside(Reversibility::Residue, vocab) {
+                    Reversibility::Residue
+                } else {
+                    Reversibility::Irreversible
+                }
+            }
+            Reversibility::Residue | Reversibility::Irreversible | Reversibility::Unknown => {
+                Reversibility::Irreversible
+            }
+        }
+    }
+}
+
+/// V7. An emitted class is known and inside the vocab. It is at least a
+/// known true class, and a class inside the vocab stays as it is. `Unknown`
+/// emits as `Irreversible`, and a second clamp changes nothing.
+pub proof fn theorem_an_emitted_class_is_inside_the_vocab_and_at_least_the_true_class(
+    class: Reversibility,
+    vocab: u32,
+)
+    ensures
+        spec_emit(class, vocab) != Reversibility::Unknown,
+        spec_inside(spec_emit(class, vocab), vocab),
+        class != Reversibility::Unknown ==> spec_class_rank(class) <= spec_class_rank(
+            spec_emit(class, vocab),
+        ),
+        spec_inside(class, vocab) ==> spec_emit(class, vocab) == class,
+        class == Reversibility::Unknown ==> spec_emit(class, vocab) == Reversibility::Irreversible,
+        spec_emit(spec_emit(class, vocab), vocab) == spec_emit(class, vocab),
+{
+}
+
+/// V7. The clamp gives the least known class above the true class inside
+/// the vocab. So it raises a class no further than it must.
+pub proof fn theorem_emit_raises_a_class_no_further_than_it_must(
+    class: Reversibility,
+    other: Reversibility,
+    vocab: u32,
+)
+    requires
+        class != Reversibility::Unknown,
+        other != Reversibility::Unknown,
+        spec_inside(other, vocab),
+        spec_class_rank(class) <= spec_class_rank(other),
+    ensures
+        spec_class_rank(spec_emit(class, vocab)) <= spec_class_rank(other),
+{
+}
+
+/// V7. The clamp is monotone, so it keeps the order of two classes.
+pub proof fn theorem_emit_is_monotone(a: Reversibility, b: Reversibility, vocab: u32)
+    requires
+        spec_class_rank(a) <= spec_class_rank(b),
+    ensures
+        spec_class_rank(spec_emit(a, vocab)) <= spec_class_rank(spec_emit(b, vocab)),
+{
+}
+
+/// The re-check of the tool-call activity (issue #3000). The live cell
+/// must be at or below the bound cell. A bound with R eligibility needs a
+/// live call with it.
+pub open spec fn spec_exceeds(
+    live: Cell,
+    live_retriable: bool,
+    bound: Cell,
+    bound_retriable: bool,
+) -> bool {
+    !spec_leq(live, bound) || (bound_retriable && !live_retriable)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs exceeds
+pub fn exceeds(live: Cell, live_retriable: bool, bound: Cell, bound_retriable: bool) -> (r: bool)
+    ensures
+        r == spec_exceeds(live, live_retriable, bound, bound_retriable),
+{
+    !leq(live, bound) || (bound_retriable && !live_retriable)
+}
+
+/// The re-check passes a call at its bound. A call that passes runs at or
+/// below its bound cell, and keeps the R eligibility of its bound.
+pub proof fn theorem_a_call_that_passes_the_recheck_stays_within_its_bound(
+    live: Cell,
+    live_retriable: bool,
+    bound: Cell,
+    bound_retriable: bool,
+)
+    ensures
+        !spec_exceeds(live, live_retriable, live, live_retriable),
+        !spec_exceeds(live, live_retriable, bound, bound_retriable) ==> spec_leq(live, bound),
+        !spec_exceeds(live, live_retriable, bound, bound_retriable) && bound_retriable
+            ==> live_retriable,
+{
+}
+
+/// A wider live cell, or a live call that lost its R eligibility, never
+/// clears a refusal of the re-check.
+pub proof fn theorem_the_recheck_is_monotone_in_the_live_class(
+    a: Cell,
+    a_retriable: bool,
+    b: Cell,
+    b_retriable: bool,
+    bound: Cell,
+    bound_retriable: bool,
+)
+    requires
+        spec_leq(a, b),
+        b_retriable ==> a_retriable,
+        spec_exceeds(a, a_retriable, bound, bound_retriable),
+    ensures
+        spec_exceeds(b, b_retriable, bound, bound_retriable),
+{
+}
+
 /// `crate::reversibility::Role`: the role of a call in its unit.
 pub enum Role {
     Local,
@@ -945,6 +1128,41 @@ pub fn pivot_gate(phase: Phase, role: Role) -> (r: Gate)
             Phase::Breached => Gate::Ask,
         },
     }
+}
+
+/// An approval ends its unit only where the pivot rule asks (issue #3003).
+pub open spec fn spec_boundary(phase: Phase, role: Role, approved: bool) -> bool {
+    approved && spec_pivot_gate(phase, role) == Gate::Ask
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs boundary
+pub fn boundary(phase: Phase, role: Role, approved: bool) -> (r: bool)
+    ensures
+        r == spec_boundary(phase, role, approved),
+{
+    approved && pivot_gate(phase, role).rank() == Gate::Ask.rank()
+}
+
+/// The boundary decision. A person's approval, an `Edit` included, ends a
+/// unit for a C or a P call in `Committed` and for each shared call in
+/// `Breached`. It never ends one for a Local call or in an `Open` unit.
+/// With no approval no unit ends.
+pub proof fn theorem_an_approval_is_a_boundary_exactly_where_the_pivot_rule_asks(
+    phase: Phase,
+    role: Role,
+    approved: bool,
+)
+    ensures
+        spec_boundary(phase, role, approved) <==> (approved && spec_pivot_gate(phase, role)
+            == Gate::Ask),
+        !spec_boundary(phase, role, false),
+        !spec_boundary(phase, Role::Local, approved),
+        !spec_boundary(Phase::Open, role, approved),
+        spec_boundary(Phase::Committed, Role::C, true),
+        spec_boundary(Phase::Committed, Role::P, true),
+        !spec_boundary(Phase::Committed, Role::R, approved),
+        spec_shared(role) ==> spec_boundary(Phase::Breached, role, true),
+{
 }
 
 /// A P or an R step commits an open unit. No step lowers the phase.
@@ -1188,6 +1406,314 @@ pub fn open_unit(ledger: Ledger, phase: Phase) -> (r: Ledger)
         phase,
         violations: ledger.violations,
     }
+}
+
+/// The phase of a follow-up seed at an op end. A shared step makes an
+/// open unit committed. No op end lowers the phase.
+pub open spec fn spec_frozen(phase: Phase, shared_steps: u32) -> Phase {
+    if phase == Phase::Open && shared_steps > 0 {
+        Phase::Committed
+    } else {
+        phase
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs frozen
+pub fn frozen(phase: Phase, shared_steps: u32) -> (r: Phase)
+    ensures
+        r == spec_frozen(phase, shared_steps),
+{
+    match phase {
+        Phase::Open if shared_steps > 0 => Phase::Committed,
+        Phase::Open | Phase::Committed | Phase::Breached => phase,
+    }
+}
+
+/// The phase that a follow-up op starts with. A missing seed is
+/// committed.
+pub open spec fn spec_resumed(seed: Option<Phase>) -> Phase {
+    match seed {
+        Some(phase) => phase,
+        None => Phase::Committed,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs resumed
+pub fn resumed(seed: Option<Phase>) -> (r: Phase)
+    ensures
+        r == spec_resumed(seed),
+{
+    match seed {
+        Some(phase) => phase,
+        None => Phase::Committed,
+    }
+}
+
+/// V8. A missing or dropped seed gives `Committed`. An op end with a
+/// shared step gives at least `Committed`, and no op end lowers the phase.
+/// So a follow-up after a pivot gets no fresh pivot budget. Its first C or
+/// P step asks, as the same step would ask in the unit that booked it.
+pub proof fn theorem_a_followup_after_a_pivot_starts_committed(
+    phase: Phase,
+    shared_steps: u32,
+    role: Role,
+)
+    ensures
+        spec_resumed(None) == Phase::Committed,
+        spec_resumed(Some(phase)) == phase,
+        spec_phase_rank(spec_frozen(phase, shared_steps)) >= spec_phase_rank(phase),
+        shared_steps > 0 ==> spec_phase_rank(spec_frozen(phase, shared_steps)) >= spec_phase_rank(
+            Phase::Committed,
+        ),
+        shared_steps == 0 ==> spec_frozen(phase, shared_steps) == phase,
+        spec_gate_rank(spec_pivot_gate(phase, role)) <= spec_gate_rank(
+            spec_pivot_gate(spec_resumed(Some(spec_frozen(phase, shared_steps))), role),
+        ),
+        phase != Phase::Breached ==> spec_gate_rank(spec_pivot_gate(phase, role))
+            <= spec_gate_rank(spec_pivot_gate(spec_resumed(None), role)),
+        shared_steps > 0 && spec_shared(role) && role != Role::R ==> spec_pivot_gate(
+            spec_resumed(Some(spec_frozen(phase, shared_steps))),
+            role,
+        ) == Gate::Ask,
+{
+}
+
+/// The receiver rule: a read-only mandate refuses each shared `Internal`
+/// call.
+pub open spec fn spec_receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> bool {
+    read_only_mandate && scope == ToolEffect::Internal && role != Role::Local
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs receiver_refuses
+pub fn receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> (r: bool)
+    ensures
+        r == spec_receiver_refuses(read_only_mandate, scope, role),
+{
+    read_only_mandate && scope_rank(scope) == 1 && role_rank(role) > 0
+}
+
+/// V9. A durable-peer Ask is the declared call `(Internal, Irreversible)`
+/// with no trusted R flag. So its role is P, also with a read-only mandate.
+/// It commits an `Open` unit whether its send lands an effect or an
+/// unknown outcome, and it breaks no bound of its own.
+pub proof fn theorem_a_durable_peer_ask_commits_its_unit(landed: Landed)
+    requires
+        landed != Landed::Nothing,
+    ensures
+        spec_role(ToolEffect::Internal, Reversibility::Irreversible, false, false, false)
+            == Role::P,
+        spec_outcome_role(landed, Role::P, Role::P, false, false) == Some(Role::P),
+        !spec_violated(
+            Role::P,
+            Role::P,
+            Reversibility::Irreversible,
+            Reversibility::Irreversible,
+            false,
+            false,
+        ),
+        spec_settle(Phase::Open, Some(Role::P), false) == Phase::Committed,
+        spec_pivot_gate(Phase::Committed, Role::P) == Gate::Ask,
+{
+}
+
+/// V9. An `Internal` call that is not confined and not `HarnessVerified` is
+/// never Local, whatever its class and its retriable flag.
+pub proof fn theorem_an_unverified_internal_call_is_never_local(
+    class: Reversibility,
+    retriable: bool,
+)
+    ensures
+        spec_role(ToolEffect::Internal, class, false, false, retriable) != Role::Local,
+{
+}
+
+/// V9. The receiver rule holds exactly when the mandate is read-only, the
+/// recorded scope is `Internal` and the role is not Local (issue #2994).
+/// So it refuses no Local call and no call of a run without a read-only
+/// mandate. It refuses each unverified `Internal` call, and a durable-peer
+/// Ask that a read-only receiver would forward.
+pub proof fn theorem_the_receiver_rule_refuses_exactly_a_shared_internal_call(
+    read_only_mandate: bool,
+    scope: ToolEffect,
+    role: Role,
+    class: Reversibility,
+    retriable: bool,
+)
+    ensures
+        spec_receiver_refuses(read_only_mandate, scope, role) == (read_only_mandate && scope
+            == ToolEffect::Internal && role != Role::Local),
+        !spec_receiver_refuses(read_only_mandate, scope, Role::Local),
+        !spec_receiver_refuses(false, scope, role),
+        spec_receiver_refuses(
+            true,
+            ToolEffect::Internal,
+            spec_role(ToolEffect::Internal, class, false, false, retriable),
+        ),
+        spec_receiver_refuses(
+            true,
+            ToolEffect::Internal,
+            spec_role(ToolEffect::Internal, Reversibility::Irreversible, false, false, false),
+        ),
+{
+}
+
+/// The speculative rule of a draw or a probe (V10): a speculative run
+/// refuses each call that the harness does not discard.
+pub open spec fn spec_speculative_refuses(
+    speculative: bool,
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+) -> bool {
+    speculative && !(verified && spec_scope_rank(scope) <= 1 && class == Reversibility::Clean)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs speculative_refuses
+pub fn speculative_refuses(
+    speculative: bool,
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+) -> (r: bool)
+    ensures
+        r == spec_speculative_refuses(speculative, scope, class, verified),
+{
+    speculative && !(verified && scope_rank(scope) <= 1 && class.rank() == 0)
+}
+
+/// V10. A speculative run admits a call only when its basis is
+/// `HarnessVerified`, its class is `Clean` and its scope is at or below
+/// `Internal`. Each admitted call is Local, so the harness discards it.
+/// A run that is not speculative refuses no call (issue #3008).
+pub proof fn theorem_a_speculative_run_passes_only_a_discarded_call(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    confined: bool,
+    retriable: bool,
+)
+    ensures
+        !spec_speculative_refuses(true, scope, class, verified) ==> (verified && class
+            == Reversibility::Clean && spec_scope_rank(scope) <= 1 && spec_role(
+            scope,
+            class,
+            verified,
+            confined,
+            retriable,
+        ) == Role::Local),
+        !spec_speculative_refuses(false, scope, class, verified),
+{
+}
+
+/// V10. A speculative run refuses each call that is not `HarnessVerified`.
+/// So it refuses each app tool: an app read, and an app workspace tool
+/// that declares `Clean`. It also refuses a `ReadOnly` scope above `Clean`
+/// and each scope above `Internal`, whatever the basis.
+pub proof fn theorem_a_speculative_run_refuses_each_call_it_cannot_discard(
+    scope: ToolEffect,
+    class: Reversibility,
+)
+    ensures
+        spec_speculative_refuses(true, scope, class, false),
+        spec_speculative_refuses(true, ToolEffect::ReadOnly, Reversibility::Clean, false),
+        spec_speculative_refuses(true, ToolEffect::Internal, Reversibility::Clean, false),
+        class != Reversibility::Clean ==> spec_speculative_refuses(
+            true,
+            ToolEffect::ReadOnly,
+            class,
+            true,
+        ),
+        spec_speculative_refuses(true, ToolEffect::Write, class, true),
+        spec_speculative_refuses(true, ToolEffect::External, class, true),
+{
+}
+
+/// V10. The speculative rule is monotone. A wider scope, a higher class or
+/// a basis that is not `HarnessVerified` never clears a refusal.
+pub proof fn theorem_the_speculative_rule_is_monotone(
+    speculative: bool,
+    a_scope: ToolEffect,
+    a_class: Reversibility,
+    a_verified: bool,
+    b_scope: ToolEffect,
+    b_class: Reversibility,
+    b_verified: bool,
+)
+    requires
+        spec_speculative_refuses(speculative, a_scope, a_class, a_verified),
+        spec_scope_rank(a_scope) <= spec_scope_rank(b_scope),
+        spec_class_rank(a_class) <= spec_class_rank(b_class),
+        b_verified ==> a_verified,
+    ensures
+        spec_speculative_refuses(speculative, b_scope, b_class, b_verified),
+{
+}
+
+/// `crate::reversibility::RevMode`: the reversibility mode of a run.
+/// `Unknown` is a mode of a newer release.
+pub enum RevMode {
+    Off,
+    Shadow,
+    Enforce,
+    Unknown,
+}
+
+impl Clone for RevMode {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for RevMode {}
+
+/// The fan-out bound of a round under `mode`. `bound` is the
+/// `parallel_children` bound of the task.
+pub open spec fn spec_fan_out_bound(mode: RevMode, bound: u32) -> u32 {
+    match mode {
+        RevMode::Off | RevMode::Shadow => bound,
+        RevMode::Enforce | RevMode::Unknown => if bound < 1 {
+            bound
+        } else {
+            1
+        },
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fan_out_bound
+pub fn fan_out_bound(mode: RevMode, bound: u32) -> (r: u32)
+    ensures
+        r == spec_fan_out_bound(mode, bound),
+{
+    match mode {
+        RevMode::Off | RevMode::Shadow => bound,
+        RevMode::Enforce | RevMode::Unknown => {
+            if bound < 1 {
+                bound
+            } else {
+                1
+            }
+        }
+    }
+}
+
+/// Under `Enforce`, and under a mode of a newer release, a round fans out
+/// to one child at most. Each delegation then runs inline on the shared
+/// run tree, so the pivot rule gates each child call. The bound never
+/// rises above the bound of the task. `Off` and `Shadow` keep the bound of
+/// the task, so a run with no opt-in plans each round as before
+/// (issue #3006).
+pub proof fn theorem_enforce_fans_out_to_one_child_at_most(bound: u32)
+    ensures
+        spec_fan_out_bound(RevMode::Enforce, bound) <= 1,
+        spec_fan_out_bound(RevMode::Unknown, bound) <= 1,
+        spec_fan_out_bound(RevMode::Enforce, bound) <= bound,
+        spec_fan_out_bound(RevMode::Unknown, bound) <= bound,
+        spec_fan_out_bound(RevMode::Off, bound) == bound,
+        spec_fan_out_bound(RevMode::Shadow, bound) == bound,
+{
 }
 
 /// One step of a unit in the model, with the inputs of the kernel.

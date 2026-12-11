@@ -209,7 +209,7 @@ async fn post_json(
     (status, String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The four answer routes, as concrete paths for `name`.
+/// The two answer routes of `kind`, as concrete paths for `name`.
 fn answer_paths(kind: &str, name: &str) -> [String; 2] {
     [
         format!("/workflows/{RUN}/agent-answers/{kind}/{name}"),
@@ -218,7 +218,8 @@ fn answer_paths(kind: &str, name: &str) -> [String; 2] {
 }
 
 /// A role that names only the approval routes answers an approval there.
-/// It gets the role `403` on each authorization route.
+/// It gets the role `403` on each authorization route and on each demotion
+/// route (issue #3005).
 #[tokio::test]
 async fn a_role_naming_the_approval_routes_answers_only_approvals() {
     let approve = serde_json::json!({"verdict": "approve"});
@@ -239,6 +240,11 @@ async fn a_role_naming_the_approval_routes_answers_only_approvals() {
             assert!(role_contract::role_denied(&out), "{path}: {out:?}");
         }
     }
+    let clear = serde_json::json!({"target": {"kind": "native", "tool": "send", "violations": 1}});
+    for path in answer_paths("demotion", "tool_demotion:clear") {
+        let out = post_json(answer_app("agent-approver"), &path, &clear).await;
+        assert!(role_contract::role_denied(&out), "{path}: {out:?}");
+    }
 }
 
 /// `harvest-operator` has the `mutate` scope and names no answer route. So
@@ -256,6 +262,11 @@ async fn the_operator_role_never_reaches_an_answer_route() {
             "authorization",
             "tool_authorization:0:0:0:c1",
             serde_json::json!({"outcome": "connected"}),
+        ),
+        (
+            "demotion",
+            "tool_demotion:clear",
+            serde_json::json!({"target": {"kind": "native", "tool": "send", "violations": 1}}),
         ),
     ];
     for (kind, name, payload) in cases {

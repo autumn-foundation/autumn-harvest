@@ -2099,6 +2099,7 @@ so a list of the agents due to wake reads only those agents.
 | `harvest agents profile edit <run> --file overlay.json` | the same route, with `edit` |
 | `harvest agents answer <exec> <kind> <signal_name> --payload-json <answer>` | `POST /workflows/{id}/agent-answers/{kind}/{signal_name}` |
 | `harvest agents answer --by-id <workflow_name> <workflow_id> <kind> <signal_name> --payload-file <path> [--idempotency-key <key>]` | `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/{kind}/{signal_name}` |
+| `harvest agents demotion clear <id> (--tool <name> \| --mcp <server> <tool> <digest> \| --all) [--reason text]` | the state query, then `POST /workflows/by-id/agent/{id}/agent-answers/demotion/tool_demotion:clear` for each entry |
 
 **Answers (issue #2972).** `harvest agents answer` answers a wait under a
 reserved signal name. The kind `approval` takes an `Approval`, such as
@@ -4234,10 +4235,11 @@ records the decision. [The design hub](design/DESIGN-2972.md) holds the
 model and the plan of each phase.
 
 Phase 0 ships the types, the built-in declarations, a startup lint and a
-pure gate kernel. It changes no runtime behaviour. No gate reads a class
-yet, and a run with no opt-in records the same bytes as before. A later
-phase adds the `Shadow` mode, which only counts what a gate would do. The
-`Enforce` mode comes after it.
+pure gate kernel. It changes no runtime behaviour. Phase 1 adds the
+`Shadow` mode, which only counts what a gate would do. A run that does not
+opt in still records the same bytes as before. The `Enforce` mode comes in
+phase 2. [Shadow mode](#shadow-mode-phase-1) below tells an operator how to
+opt in safely.
 
 **Declare a tool.** `Tool` has new provided methods. A tool that
 overrides none of them keeps its behaviour and reads as `Irreversible`.
@@ -4307,11 +4309,242 @@ state, the report, the model turn and the tool call payloads. Each field is
 omitted when unset, so an old payload decodes and keeps its bytes. An
 unknown value decodes to a catch-all. The
 [wire-shape section](design/DESIGN-2972.md#13-wire-shapes) of the hub
-names each field. No phase 0 code reads `AgentTask.reversibility` or
-`AgentProfile.reversibility`.
+names each field. Phase 1 reads and writes them only for a run that opts
+in.
 
 **The kernel.** `reversibility::kernel` holds the pure gate and the unit
 rules of the pivot rule. Verus proves them in
 `formal/verus/src/agent_reversibility.rs`. Phase 1 wires the kernel into
 the harness. The [phase 0 record](design/DESIGN-2972-0-types.md) lists
-what this phase ships and its tests.
+what phase 0 ships and its tests.
+
+### Shadow mode (phase 1)
+
+Under `Shadow` the harness computes the class of each call, the table
+cell, the unit and its phase. It counts each Ask and Deny that a gate
+would add. It changes no decision: each call runs or waits exactly as it
+does with no opt-in. So an operator measures the approval load of an
+agent kind before any behaviour changes. The
+[gate of the phase 1 record](design/DESIGN-2972-1-shadow.md#10-gate-and-what-it-ships)
+lists what phase 1 ships.
+
+**`Shadow` only.** `AgentHarness::reversibility_ceiling` refuses
+`Enforce` with `CeilingRefused::EnforceNotYet` until phase 2 ships,
+because outcome kinds first exist there. It always refuses `Unknown`. The
+code paths of `Enforce` exist in phase 1, and unit tests cover them. No
+run can reach them.
+
+**The opt-in and the ceiling.** Two settings decide the mode of a run:
+
+- The opt-in is what a run asks for. An `agent_loop` run reads
+  `AgentTask.reversibility`. A durable agent reads
+  `AgentProfile.reversibility` at the start of each op. `None` and
+  `Some(RevMode::Off)` are no opt-in.
+- The ceiling is what the worker allows. It defaults to `Off`.
+- The effective mode is the lower rank of the two. An opt-in of a newer
+  mode decodes as `Unknown` and takes the ceiling.
+- A fan-out child and a draw take the mode of their parent.
+- `reversibility`, `attended` and `waivers` are gate keys. No overlay, op
+  or refine decision can set them.
+
+```rust
+use std::error::Error;
+use std::sync::Arc;
+
+use autumn_harvest_agent::{AgentHarness, AgentModel, AgentTask, RevMode, Waiver};
+use serde_json::json;
+
+fn shadow(model: Arc<dyn AgentModel>) -> Result<(AgentHarness, AgentTask), Box<dyn Error>> {
+    // One exact cell of one tool, for runs that a person starts.
+    let waiver: Waiver = serde_json::from_value(json!({
+        "kind": "native",
+        "tool": "send_email",
+        "scope": "external",
+        "class": "irreversible",
+        "sources": ["run"],
+        "expires_at": "2027-06-30T00:00:00Z",
+    }))?;
+    let harness = AgentHarness::new(model)
+        .reversibility_ceiling(RevMode::Shadow)?
+        .waiver(waiver.clone())?;
+    let mut task = AgentTask::new("Send the weekly report.").attended();
+    task.reversibility = Some(RevMode::Shadow);
+    task.waivers = Box::new([waiver]);
+    Ok((harness, task))
+}
+```
+
+**The patch ids.** A run reads its mode once, at its start. A durable
+agent reads it at the start of each op. The read waits on the probe
+signal `agent.reversibility.probe`, asks the `agent_reversibility` patch
+and records the effective mode in the side effect `agent.reversibility.mode`.
+Each new enum value of a later release takes its own
+`agent_reversibility_value_<name>` patch. Phase 1 adds no value, so the
+vocabulary of each run is 1. A run with no opt-in asks nothing, so it
+records no marker. A run that was in flight at the deploy stays `Off` to
+its end. The [hub patch ids](design/DESIGN-2972.md#22-patch-ids) list
+each patch and its phase.
+
+**The drain precondition.** An opted-in run records the
+`agent_reversibility` marker, also under a ceiling of `Off`. A worker of
+the previous release that replays that history meets an unknown marker,
+and the replay diverges. So follow this order:
+
+1. Deploy the phase 1 release to every worker. Keep the ceiling at `Off`
+   and set no opt-in.
+2. Wait until no worker of the previous release runs.
+3. Set the opt-in on a task or a profile, and raise the ceiling to
+   `Shadow`.
+
+Raising the ceiling also needs step 2. Until the drain ends, an old worker
+can drop a new field. A model turn with no classes then counts in
+`unclassified_turns`. A tool call with no class counts in
+`unclassified_outcomes`, and a shared call then counts as a pivot. The
+[hub drain precondition](design/DESIGN-2972.md#23-drain-precondition-and-old-workers)
+lists each field that an old worker drops, and why each drop fails safe.
+
+On SQLite, `sqlite::register` adds the harness to the shared state of the
+runtime, so the workflow can read the ceiling. Call
+`SqliteRuntime::set_shared_state` before `register`, never after. A later
+call replaces the map, and the ceiling then reads `Off`.
+
+**The table.** The model-turn activity records the class of each call in
+`ModelTurn.classes`. It then applies the
+[policy table](design/DESIGN-2972.md#14-policy-table) as its own
+`Strictest` layer, after the app policy and the flow rules. So an app
+`by_name` Allow cannot lower a table Ask. Under `Shadow` the app decision
+stands. The workflow counts `would_ask` or `would_deny` when the table is
+stricter than the app layers. A call that the workflow runs itself, such as
+`delegate` or `sweep`, takes the class of
+`reversibility::WORKFLOW_TOOLS`.
+
+The tool-call activity computes the class of the call again, from the live
+tool. It records that class in `ToolOutcome.class`. A class above the
+bound of the turn is a violation. Under `Shadow` the call still runs.
+
+**`attended` and waivers.** Two modifiers lower a table Ask to Allow. They
+never lower a Deny, and the pivot rule ignores them.
+
+- `AgentTask::attended()` marks a run that a person watches. It lowers an
+  Ask in the `Clean` and `Residue` rows only. A follow-up segment is not
+  attended. In a durable agent, an op for a message from a person is
+  attended. A heartbeat tick, a follow-up and a peer message are not.
+- A waiver lowers one exact cell of one tool. Its `sources` name the
+  segments that it applies to: `run`, `heartbeat`, `followup` or `peer`.
+  Its `expires_at` is required, and `null` means never. The model-turn
+  activity reads its own clock for the expiry, once per turn, and records
+  the index of each waived call in `ModelTurn.waived`.
+- Put a waiver in `AgentProfile.waivers`, or add it with
+  `AgentHarness::waiver`. A task waiver lowers a cell only when the
+  harness holds an equal waiver, because any client can start a run.
+  `AgentHarness::waiver` refuses a waiver with no source or of an unknown
+  kind.
+- A `native` waiver matches a compiled-in tool. An `mcp` waiver matches
+  nothing until phase 4. A waiver of a demoted tool matches nothing.
+
+**Units and the pivot rule.** A unit is a span of work that may hold at
+most one pivot: compensable steps, then one irreversible step, then
+retriable steps only. The
+[hub units section](design/DESIGN-2972.md#15-units-and-the-pivot-rule)
+gives the roles and the phase machine.
+
+- An `agent_loop` run opens one unit at its start. Its follow-up segments
+  stay in that unit.
+- In a durable agent, each op for a message, a peer message or a heartbeat
+  tick opens a fresh unit. A steer joins the running op. An interrupt ends
+  the op and its unit.
+- An inline delegation runs its calls in the unit of its parent.
+- A shared call after the pivot meets a pivot-rule Ask. Under `Shadow` the
+  run treats that Ask as approved. It counts the Ask in `pivot_asks` and
+  opens the next unit, as an approval would.
+- Under `Enforce` that Ask parks the call with a boundary reason, for
+  example "point of no return: approving ends unit 3, and its 4 earlier
+  steps can no longer be undone". The approval opens the next unit.
+
+**The follow-up seed.** A follow-up op continues the unit of the op that
+booked it, so booking a follow-up gives no fresh pivot budget. The booking
+op writes `AgentState.followup_unit`. A unit that took any shared step
+seeds `Committed`. A follow-up with no seed starts `Committed`. A seed
+phase that the op cannot read starts `Breached`. The seed crosses
+continue-as-new.
+
+**Violations.** A violation is a step that broke its bound: a class above
+the bound, or a role above the role that the gate read. Under `Shadow` it
+counts in `violations`, raises the phase of the unit and demotes the tool.
+[Demotions](#demotions) below says how an operator clears one.
+
+**Peers.** A durable-peer Ask is one opaque step with the role P. It
+commits the unit when its message goes out, also when no reply comes. A
+refused send commits nothing. A run whose mandate is read-only applies the
+receiver rule. It refuses each shared `Internal` call that is not Local.
+Under `Shadow` the call runs and counts in `receiver_refusals`.
+
+**Fan-out.** Under `Shadow` the fan-out runs its siblings as child
+workflows, as it does with no opt-in. Each sibling that starts counts as
+one opaque P step in the unit of the parent. Under `Enforce` the fan-out
+bound is 1, so each delegation runs inline on the unit of the parent.
+
+**The speculative rule.** A draw and a probe are speculative runs. They may
+only dispatch a call that the harness can discard: a `HarnessVerified`
+`Clean` call with the scope `ReadOnly` or `Internal`. Under `Shadow` each
+other call runs and counts in `speculative_refusals`. A sweep or a draw
+batch that may do more than read counts as one opaque step. Under
+`Enforce` the activity denies the call with the reason
+`reversibility::SPECULATIVE`, and a draw keeps only `ReadOnly` effects.
+
+### Counters and metrics
+
+`AgentReport.reversibility` holds the counters of the whole run tree, the
+fan-out children included. A durable agent adds the total of each op to
+`AgentState.reversibility`, across ops and continue-as-new. The report is
+`None` when the effective mode is `Off`. The state is `None` until the
+first op whose mode is not `Off`, and an `Off` op after it adds nothing.
+`RevCounters` counts:
+
+- each call, by scope, declared class and basis, in `calls`, and its
+  attended subset in `attended_calls`;
+- the load that the reversibility terms add over the app layers, in
+  `would_ask`, `would_deny`, `pivot_asks`, `speculative_refusals` and
+  `receiver_refusals`. A call adds to one of them at most;
+- `units`, `opaque_steps`, `violations`, `unclassified_turns`,
+  `unclassified_outcomes`, `shadow_starts` and `demotions_cleared`.
+
+The [hub counters](design/DESIGN-2972.md#13-wire-shapes) define each count
+and the rule of the added load. A count is skipped when it is zero, so a
+`Shadow` run with no calls reports little more than `shadow_starts` and
+`units`. The counters feed no gate.
+
+The workflow emits the counters as the `harvest.agent.reversibility.calls`,
+`harvest.agent.reversibility.would_ask`,
+`harvest.agent.reversibility.would_deny` and
+`harvest.agent.reversibility.events` counters. The `mode` label is
+`shadow` or `enforce`. No label holds a tool name, an agent kind or a run
+id. `agent_loop` emits once at the end of its run. A durable op emits when
+it opens and before it folds. The durable replay check gates each emit, so a replay
+emits nothing. On SQLite, `SqliteRuntime::set_metrics` passes a recorder to
+the workflows. The
+[metric catalogue](telemetry.md#metric-catalogue-adr-0001-7) gives each
+label.
+
+### Demotions
+
+A call whose live class is above the bound of its step is a violation
+(issue #3005). The tool lied about its class. Each violation
+counts in the unit and in total, and it demotes the tool:
+
+- The run tree keeps a map from the tool key to its count of violations.
+  A durable agent keeps the map in `AgentState.demoted`, and its total in
+  `AgentState.violations`. So a demotion holds across ops, approvals,
+  heartbeats and continue-as-new.
+- The gate reads each later call of a demoted tool at the top cell
+  `(External, Irreversible)`. A waiver of a demoted tool matches nothing.
+- Only an operator clears a demotion, with the `demotion` answer route or
+  `harvest agents demotion clear`. A control op, an overlay, a refine
+  decision and a model turn cannot clear one.
+- A clear names one entry and its count. The agent applies it at the start
+  of its next op that is not `Off`. A stale count or a missing entry clears
+  nothing and sets `last_error`. A clear keeps the entry with `cleared` set
+  to its count, so the count never goes back. A stale clear then cannot
+  erase a demotion that came after another clear. `RevCounters.demotions_cleared` counts each
+  clear that applied.
+- An op with no opt-in neither reads nor writes the map.

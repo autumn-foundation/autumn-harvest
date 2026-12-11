@@ -4,6 +4,7 @@ use super::admin_requests::activity_mutation_should_gate;
 use super::admin_requests::queue_mutation_exit_code;
 use super::admin_requests::queue_mutation_should_gate;
 use super::agent_answer;
+use super::agent_demotion;
 use super::agent_profile;
 use super::agents;
 use super::args::BackupCommand;
@@ -288,6 +289,18 @@ pub async fn run_cli(cli: Cli) -> Result<(), CliError> {
     {
         return agents::run_agent_erase(&cli, agent_id, reason.as_deref(), *wait_timeout_secs)
             .await;
+    }
+
+    // `agents demotion clear` reads the state, then sends one checked
+    // clear for each entry (issue #3005).
+    if let Commands::Agents {
+        command:
+            agents::AgentCommand::Demotion {
+                command: agent_demotion::DemotionCommand::Clear(args),
+            },
+    } = &cli.command
+    {
+        return agent_demotion::run_demotion_clear(&cli, args).await;
     }
 
     // `agents profile activate` with no `--expected` reads the active

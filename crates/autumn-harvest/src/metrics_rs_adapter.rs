@@ -56,6 +56,8 @@ use crate::telemetry::{
     METRIC_ACTIVITY_DURATION, METRIC_ACTIVITY_FAILED, METRIC_ACTIVITY_LATENCY_BASELINE,
     METRIC_ACTIVITY_PANIC, METRIC_ACTIVITY_PAUSE_ACTIONS, METRIC_ACTIVITY_RETRIES,
     METRIC_ADMISSION_BLOCKED, METRIC_ADMISSION_BYPASSED, METRIC_ADMISSION_GATES_ACTIVE,
+    METRIC_AGENT_REVERSIBILITY_CALLS, METRIC_AGENT_REVERSIBILITY_EVENTS,
+    METRIC_AGENT_REVERSIBILITY_WOULD_ASK, METRIC_AGENT_REVERSIBILITY_WOULD_DENY,
     METRIC_API_RATE_LIMITED, METRIC_BUILD_RAMP_ABORTED, METRIC_CANARY_FAILURE,
     METRIC_CANARY_ROUNDTRIP, METRIC_CANARY_SUCCESS, METRIC_CIRCUIT_CLOSED, METRIC_CIRCUIT_DEFERRED,
     METRIC_CIRCUIT_TRIPPED, METRIC_COMPLETION_TRIGGER_FIRED, METRIC_COMPLETION_TRIGGER_SKIPPED,
@@ -70,11 +72,11 @@ use crate::telemetry::{
     METRIC_EXTERNAL_CANCEL_BY_ID_OLDEST_PENDING_AGE, METRIC_EXTERNAL_CANCEL_SENT,
     METRIC_EXTERNAL_SIGNAL_BY_ID_OLDEST_PENDING_AGE, METRIC_EXTERNAL_SIGNAL_SENT,
     METRIC_HEARTBEAT_FLUSH_FAILED, METRIC_LABEL_ACTION, METRIC_LABEL_ACTIVITY,
-    METRIC_LABEL_ACTIVITY_NAME, METRIC_LABEL_BUILD_ID, METRIC_LABEL_CLASS,
+    METRIC_LABEL_ACTIVITY_NAME, METRIC_LABEL_BASIS, METRIC_LABEL_BUILD_ID, METRIC_LABEL_CLASS,
     METRIC_LABEL_CLIENT_KIND, METRIC_LABEL_DECISION, METRIC_LABEL_ERROR_TYPE, METRIC_LABEL_GAP,
-    METRIC_LABEL_KEY, METRIC_LABEL_KIND, METRIC_LABEL_NAME, METRIC_LABEL_NON_RETRYABLE,
-    METRIC_LABEL_OUTCOME, METRIC_LABEL_PATH, METRIC_LABEL_PRODUCER, METRIC_LABEL_QUERY,
-    METRIC_LABEL_QUEUE, METRIC_LABEL_RATE_LIMIT_FAMILY, METRIC_LABEL_REASON,
+    METRIC_LABEL_KEY, METRIC_LABEL_KIND, METRIC_LABEL_MODE, METRIC_LABEL_NAME,
+    METRIC_LABEL_NON_RETRYABLE, METRIC_LABEL_OUTCOME, METRIC_LABEL_PATH, METRIC_LABEL_PRODUCER,
+    METRIC_LABEL_QUERY, METRIC_LABEL_QUEUE, METRIC_LABEL_RATE_LIMIT_FAMILY, METRIC_LABEL_REASON,
     METRIC_LABEL_REASON_CODE, METRIC_LABEL_RESOURCE, METRIC_LABEL_ROLE, METRIC_LABEL_ROUTE_CLASS,
     METRIC_LABEL_SCANNER, METRIC_LABEL_SCOPE, METRIC_LABEL_SHARD, METRIC_LABEL_SITE,
     METRIC_LABEL_SLOT_TYPE, METRIC_LABEL_SOURCE, METRIC_LABEL_STATE, METRIC_LABEL_STATUS,
@@ -1642,6 +1644,65 @@ impl MetricsRecorder for MetricsRsRecorder {
         .increment(1);
     }
 
+    fn record_agent_reversibility_calls(
+        &self,
+        mode: &str,
+        scope: &str,
+        class: &str,
+        basis: &str,
+        count: u64,
+    ) {
+        counter!(
+            METRIC_AGENT_REVERSIBILITY_CALLS,
+            METRIC_LABEL_MODE => mode.to_owned(),
+            METRIC_LABEL_SCOPE => scope.to_owned(),
+            METRIC_LABEL_CLASS => class.to_owned(),
+            METRIC_LABEL_BASIS => basis.to_owned(),
+        )
+        .increment(count);
+    }
+
+    fn record_agent_reversibility_would_ask(
+        &self,
+        mode: &str,
+        scope: &str,
+        class: &str,
+        count: u64,
+    ) {
+        counter!(
+            METRIC_AGENT_REVERSIBILITY_WOULD_ASK,
+            METRIC_LABEL_MODE => mode.to_owned(),
+            METRIC_LABEL_SCOPE => scope.to_owned(),
+            METRIC_LABEL_CLASS => class.to_owned(),
+        )
+        .increment(count);
+    }
+
+    fn record_agent_reversibility_would_deny(
+        &self,
+        mode: &str,
+        scope: &str,
+        class: &str,
+        count: u64,
+    ) {
+        counter!(
+            METRIC_AGENT_REVERSIBILITY_WOULD_DENY,
+            METRIC_LABEL_MODE => mode.to_owned(),
+            METRIC_LABEL_SCOPE => scope.to_owned(),
+            METRIC_LABEL_CLASS => class.to_owned(),
+        )
+        .increment(count);
+    }
+
+    fn record_agent_reversibility_event(&self, mode: &str, kind: &str, count: u64) {
+        counter!(
+            METRIC_AGENT_REVERSIBILITY_EVENTS,
+            METRIC_LABEL_MODE => mode.to_owned(),
+            METRIC_LABEL_KIND => kind.to_owned(),
+        )
+        .increment(count);
+    }
+
     fn record_mutex_wait(&self, workflow: &str, seconds: f64) {
         histogram!(
             METRIC_MUTEX_WAIT,
@@ -2444,6 +2505,54 @@ mod tests {
             ],
             "the bridge must register both saga counters with exactly the \
              workflow + queue label constants, values un-swapped"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Agent reversibility counters (issue #3009)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn bridges_the_agent_reversibility_counters_with_their_labels() {
+        let capture = CapturingRecorder::default();
+        metrics::with_local_recorder(&capture, || {
+            let rec = MetricsRsRecorder;
+            rec.record_agent_reversibility_calls("shadow", "write", "clean", "declared", 2);
+            rec.record_agent_reversibility_would_ask("shadow", "write", "residue", 1);
+            rec.record_agent_reversibility_would_deny("enforce", "external", "clean", 1);
+            rec.record_agent_reversibility_event("shadow", "unit_opened", 3);
+        });
+        let label = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+        let cell = |mode: &str, scope: &str, class: &str| {
+            vec![
+                label(METRIC_LABEL_MODE, mode),
+                label(METRIC_LABEL_SCOPE, scope),
+                label(METRIC_LABEL_CLASS, class),
+            ]
+        };
+        let mut calls = cell("shadow", "write", "clean");
+        calls.push(label(METRIC_LABEL_BASIS, "declared"));
+        let counters = capture.counters.lock().unwrap().clone();
+        assert_eq!(
+            counters,
+            vec![
+                (METRIC_AGENT_REVERSIBILITY_CALLS.to_owned(), calls),
+                (
+                    METRIC_AGENT_REVERSIBILITY_WOULD_ASK.to_owned(),
+                    cell("shadow", "write", "residue")
+                ),
+                (
+                    METRIC_AGENT_REVERSIBILITY_WOULD_DENY.to_owned(),
+                    cell("enforce", "external", "clean")
+                ),
+                (
+                    METRIC_AGENT_REVERSIBILITY_EVENTS.to_owned(),
+                    vec![
+                        label(METRIC_LABEL_MODE, "shadow"),
+                        label(METRIC_LABEL_KIND, "unit_opened"),
+                    ]
+                ),
+            ]
         );
     }
 

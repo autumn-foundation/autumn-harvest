@@ -164,8 +164,7 @@ declaration changes by mode or by phase has one row per case.
 | `load_skill`, `swarm_board` | ReadOnly | Clean | HarnessVerified | yes | yes | Local |
 | `schedule_followup` | Internal | Clean | HarnessVerified | yes | yes | Local |
 | `save_progress`, state memory, inline `delegate` | Internal | Clean | HarnessVerified | no | no | Local |
-| durable `delegate`, read-only mandate, `Enforce` | Internal | Irreversible | HarnessVerified | no | no | Local |
-| durable `delegate`, any other case | Internal | Irreversible | Declared | no | no | P |
+| durable `delegate`, every case | Internal | Irreversible | Declared | no | no | P |
 | `sweep`, `Enforce` | Internal | Clean | HarnessVerified | no | no | Local |
 | `sweep`, `Shadow`, draw effects `ReadOnly` only | Internal | Clean | HarnessVerified | no | no | Local |
 | `sweep`, `Shadow`, any other draw effects | Internal | Irreversible | Declared | no | no | P |
@@ -206,9 +205,11 @@ declaration changes by mode or by phase has one row per case.
   raises them. With `Declared`, the gate would read each call as
   `(Internal, Irreversible)`, and each `Clean` outcome would count as a
   violation.
-- The durable `delegate` rows keep the `Internal` scope of `WorkflowTool`.
+- The durable `delegate` row keeps the `Internal` scope of `WorkflowTool`.
   Its class stays `Irreversible`, because the receiver's Local effects are
-  not discarded.
+  not discarded. #2994 removed its read-only Local row: the caller cannot
+  see the receiver's mode, and a read-only receiver still runs app
+  `ReadOnly` tools, which are P.
 - An `Internal` draw can run an unconfined app tool. So a `Shadow` sweep
   with `Internal` draw effects is P, by V9 of the
   [phase 1 record](DESIGN-2972-1-shadow.md#7-verus-proof-targets).
@@ -219,8 +220,7 @@ The fixed lists that the hub's [two-axes section](DESIGN-2972.md#11-two-axes-and
 and [units section](DESIGN-2972.md#15-units-and-the-pivot-rule) name come from this table:
 
 - `HarnessVerified`: the rows with that basis. They cover `load_skill`,
-  `swarm_board`, the read-only durable `delegate` row under `Enforce` and
-  the `sweep` Local rows.
+  `swarm_board` and the `sweep` Local rows.
 - R on a trusted basis: `swarm_release`, and the memory store tool until
   phase 3. The harness records `CallClass.retriable` as `true` only for
   these entries.
@@ -253,13 +253,16 @@ name without its setting is no workflow-run tool. The call then reaches the
 harness as an app tool and gets `Declared`. `reversibility::workflow_run`
 looks a call up. A `delegate` call is inline or durable by its peer.
 `WorkflowRun::class` takes the mode, whether the outbound mandate is
-read-only and the draw effects. Phase 1 passes them.
+read-only and the draw effects. Phase 1 passes them. After #2994 no row
+reads the mandate flag. It stays for question 18 of the
+[phase 1 record](DESIGN-2972-1-shadow.md#11-open-questions).
 
 - `HARNESS_VERIFIED` holds typed entries. A workflow entry names its
   `WorkflowRun`, never a bare name. So state memory gives the memory store
   tool no trust, although both are named `memory`.
-- A durable `delegate` and a `sweep` get `HarnessVerified` only in their
-  Local rows. Every other case records `(Internal, Irreversible, Declared)`.
+- A `sweep` gets `HarnessVerified` only in its Local rows. A durable
+  `delegate` and every other case record `(Internal, Irreversible,
+  Declared)`.
 - `Off` and an `Unknown` mode take the "any other" rows. Draw effects that
   the caller does not know are not `ReadOnly` only. An empty draw-effect
   set allows no tool, so it counts as `ReadOnly` only.
@@ -312,7 +315,8 @@ Notes on V3, V5 and V6:
   would be such a call, so phase 4 revisits this point.
 - V6. Phase 0 stores no demotion, so a phase 0 proof of the demotion clause
   would hold by construction. The phase 1 test of a tool that declares
-  `Residue` and returns no token covers it.
+  `Residue` and returns no token covers it. The phase 1 operator clear is
+  the only removal of a demotion (#2996). Its tests cover that.
 
 ## 8. Acceptance criteria
 

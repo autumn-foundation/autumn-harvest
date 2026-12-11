@@ -5,8 +5,11 @@
 //! its modifiers. Section 1.5 holds the roles, the phase machine and the
 //! violations. Section 7 of `docs/design/DESIGN-2972-0-types.md` states V1
 //! to V6. `formal/verus/src/agent_reversibility.rs` proves them for every
-//! input. No runtime path calls the kernel yet. Issue #2999 wires the gate
-//! into `decide_calls`.
+//! input. Issue #2999 wires the gate into `decide_calls`, as its own
+//! `Strictest` layer, and adds the vocab clamp [`emit`]. Issue #3000 adds
+//! [`exceeds`], the re-check of the live class in the tool-call activity.
+//! Issue #3008 adds [`speculative_refuses`], the rule of a draw or a probe,
+//! and section 7 of `docs/design/DESIGN-2972-1-shadow.md` states it as V10.
 //!
 //! The kernel reads a call in three steps:
 //!
@@ -23,13 +26,25 @@
 //! 1. [`role`] reads the role of a call from its class. [`role_of`] reads a
 //!    recorded `CallClass`, and an unknown tool is P.
 //! 2. [`pivot_gate`] answers the call from the phase of its unit. A person's
-//!    approval of the Ask opens the next unit at [`opened`].
+//!    approval of the Ask opens the next unit at [`opened`]. [`boundary`]
+//!    tells whether an approval ends the unit (issue #3003).
 //! 3. [`outcome_role`] reads the role of the merged outcome, and
 //!    [`violated`] tells whether the call broke its bound. The caller
 //!    passes the outcome role as the actual role.
 //! 4. [`settle`] moves the phase on the outcome, then on the violation.
 //!    [`record`] and [`open_unit`] move a [`Ledger`] that carries the
 //!    cumulative violation count across units.
+//! 5. [`frozen`] gives the phase of a follow-up seed at an op end, and
+//!    [`resumed`] gives the phase that the follow-up op starts with
+//!    (issue #3004).
+//!
+//! [`fan_out_bound`] caps the fan-out of a round at 1 under `Enforce`
+//! (issue #3006). The children then run inline, so the pivot rule sees
+//! each child call.
+//!
+//! [`receiver_refuses`] is the receiver rule of a run with a read-only
+//! mandate (issue #3007). It refuses each `Internal` call that is not
+//! Local, so a read-only receiver cannot pivot through such a call.
 //!
 //! The gate reads the bound role, but the phase moves on the outcome role.
 //! That role can sit below the bound, so the bound roles of a unit need not
@@ -43,7 +58,7 @@
 
 use crate::tool::ToolEffect;
 
-use super::{Basis, CallClass, Phase, Reversibility, Role};
+use super::{Basis, CallClass, Phase, RevMode, Reversibility, Role};
 
 /// The answer of a gate for one call, and the value of a table cell.
 ///
@@ -293,6 +308,68 @@ pub const fn final_gate(
     stricter(stricter(strict, pivot), pending)
 }
 
+/// Whether `class` is inside the vocab `vocab` (hub section 1.3).
+///
+/// Each phase 0 class has vocab index 1. `Irreversible` is inside every
+/// vocab, vocab 0 included, so [`emit`] always finds a value. `Unknown` is
+/// inside no vocab.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn inside(class: Reversibility, vocab: u32) -> bool {
+    match class {
+        Reversibility::Clean | Reversibility::Residue => vocab >= 1,
+        Reversibility::Irreversible => true,
+        Reversibility::Unknown => false,
+    }
+}
+
+/// The class that an activity records in a run of vocab `vocab`: the vocab
+/// clamp of hub section 1.3 (issue #2999).
+///
+/// A known class inside the vocab stays. Any other class becomes the least
+/// known class above it inside the vocab. So `Unknown` becomes
+/// `Irreversible`, and an activity never records `Unknown` or lowers a
+/// class. A new value that phase 2 adds gets its own row here.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn emit(class: Reversibility, vocab: u32) -> Reversibility {
+    if inside(class, vocab) {
+        class
+    } else {
+        match class {
+            Reversibility::Clean => {
+                if inside(Reversibility::Residue, vocab) {
+                    Reversibility::Residue
+                } else {
+                    Reversibility::Irreversible
+                }
+            }
+            Reversibility::Residue | Reversibility::Irreversible | Reversibility::Unknown => {
+                Reversibility::Irreversible
+            }
+        }
+    }
+}
+
+/// True when the live class of a call exceeds the bound that the gate read
+/// (issue #3000).
+///
+/// The decision and the call can run on workers with different tools. So
+/// the tool-call activity reads the class again and compares the two:
+///
+/// - The live cell must be at or below the bound cell in the product order.
+///   Each cell holds its scope before the `ReadOnly` fold, and its class
+///   after the clamp.
+/// - A bound with R eligibility needs a live call with R eligibility. A
+///   call that lost it is P, a stronger role than its bound.
+///
+/// Under `Enforce` the activity refuses a call that exceeds its bound.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn exceeds(live: Cell, live_retriable: bool, bound: Cell, bound_retriable: bool) -> bool {
+    !leq(live, bound) || (bound_retriable && !live_retriable)
+}
+
 /// What the merged outcome of a call says about its effect.
 ///
 /// The unit kernel reads only these three cases. The outcome kinds of the
@@ -300,8 +377,11 @@ pub const fn final_gate(
 ///
 /// - `NoEffect` and `AwaitingAuthorization` are [`Landed::Nothing`].
 /// - `Effect` is [`Landed::Effect`].
-/// - `Unknown`, an interrupted shared call, an outcome with no kind and
-///   the catch-all kind are [`Landed::Unknown`].
+/// - `Unknown`, an interrupted shared call and the catch-all kind are
+///   [`Landed::Unknown`].
+/// - Each phase 1 outcome has no kind, so `landing::landed_v1` reads the
+///   path of the call. It maps an error, or a ran outcome with no class, to
+///   [`Landed::Unknown`]. A ran outcome with a class is [`Landed::Effect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Landed {
     /// The call changed nothing.
@@ -441,6 +521,19 @@ pub const fn pivot_gate(phase: Phase, role: Role) -> Gate {
             Phase::Breached => Gate::Ask,
         },
     }
+}
+
+/// Whether an approval of this call ends its unit: the boundary decision
+/// (issue #3003).
+///
+/// A person's approval is a boundary only where [`pivot_gate`] asks: a C
+/// or a P call in `Committed`, and each shared call in `Breached`. Any
+/// approval counts, an `Edit` included. A Local call is outside the rule,
+/// so its approval is never a boundary. With no approval no unit ends.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn boundary(phase: Phase, role: Role, approved: bool) -> bool {
+    approved && pivot_gate(phase, role).rank() == Gate::Ask.rank()
 }
 
 /// The phase after a step of this role takes effect in the unit.
@@ -614,16 +707,207 @@ pub const fn open_unit(ledger: Ledger, phase: Phase) -> Ledger {
     }
 }
 
+/// The phase that a follow-up seed records at an op end (V8, issue #3004).
+///
+/// An op end freezes the registry of the unit. So a shared step of the op
+/// can no longer be undone, and the seed is at least `Committed` after one.
+/// `Breached` stays `Breached`. With no shared step the phase stays.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn frozen(phase: Phase, shared_steps: u32) -> Phase {
+    match phase {
+        Phase::Open if shared_steps > 0 => Phase::Committed,
+        Phase::Open | Phase::Committed | Phase::Breached => phase,
+    }
+}
+
+/// The phase that a follow-up op starts with (V8, issue #3004).
+///
+/// `seed` is the phase of the seed, as the op reads it. A missing or
+/// dropped seed gives `Committed`, because an old worker can drop the seed
+/// after a pivot. A seed that the op cannot read is `Breached` already.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn resumed(seed: Option<Phase>) -> Phase {
+    match seed {
+        Some(phase) => phase,
+        None => Phase::Committed,
+    }
+}
+
+/// The receiver rule of a run with a read-only mandate (V9, issues #2994
+/// and #3007).
+///
+/// `read_only_mandate` is the `read_only` flag of the mandate of the task.
+/// `scope` is the recorded scope before the `ReadOnly` fold, and `role` is
+/// the role of the recorded class. The rule refuses each `Internal` call
+/// that is not Local. Today a read-only run refuses `Write` and `External`
+/// calls already, so the rule covers the scope that it leaves open.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn receiver_refuses(read_only_mandate: bool, scope: ToolEffect, role: Role) -> bool {
+    read_only_mandate && scope_rank(scope) == 1 && role_rank(role) > 0
+}
+
+/// The speculative rule of a draw or a probe (V10, issue #3008).
+///
+/// `speculative` is true for a run with a draw or a probe. Such a run may
+/// dispatch a call only when the harness discards its change. So the call
+/// needs a `HarnessVerified` basis, the class `Clean` and a scope at or
+/// below `Internal`. That covers a trusted read and a `Clean` call of the
+/// harness, such as a confined sandbox.
+///
+/// - An app tool records `Declared`, so the rule refuses it. An app read
+///   is no trusted source, and an app workspace tool that declares `Clean`
+///   is not confined.
+/// - A `ReadOnly` scope above `Clean` is a contradiction, which the gate
+///   reads as `Internal`. The rule refuses it.
+/// - `verified` is the basis of the recorded class, as in [`role`].
+///
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn speculative_refuses(
+    speculative: bool,
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+) -> bool {
+    speculative && !(verified && scope_rank(scope) <= 1 && class.rank() == 0)
+}
+
+/// The fan-out bound of a round under `mode` (issue #3006).
+///
+/// `bound` is the `parallel_children` bound of the task. Under `Enforce`
+/// the bound is at most 1. The fan-out plan then gives each delegation
+/// its own step, so it runs inline on the shared run tree. Each child call
+/// is then a step of the parent unit, and the pivot rule gates it. A
+/// recorded `Unknown` mode fails closed the same way. `Off` and `Shadow`
+/// keep the bound of the task, so a run with no opt-in plans each round
+/// as before.
+///
+/// `formal/verus/src/agent_reversibility.rs` proves that the bound is at
+/// most 1 under `Enforce` and `Unknown`. Edit its copy with this body.
+#[must_use]
+pub const fn fan_out_bound(mode: RevMode, bound: u32) -> u32 {
+    match mode {
+        RevMode::Off | RevMode::Shadow => bound,
+        RevMode::Enforce | RevMode::Unknown => {
+            if bound < 1 {
+                bound
+            } else {
+                1
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Cell, Gate, Gated, Landed, Ledger, advance, cell_gate, clamp, final_gate, gated,
-        gated_class, join, leq, open_unit, opened, outcome_role, phase_rank, pivot_gate, record,
-        role, role_of, role_rank, scope_rank, settle, stricter, strike, table, trusted_retriable,
-        verified, violate, violated,
+        Cell, Gate, Gated, Landed, Ledger, advance, boundary, cell_gate, clamp, emit, exceeds,
+        fan_out_bound, final_gate, frozen, gated, gated_class, inside, join, leq, open_unit,
+        opened, outcome_role, phase_rank, pivot_gate, receiver_refuses, record, resumed, role,
+        role_of, role_rank, scope_rank, settle, speculative_refuses, stricter, strike, table,
+        trusted_retriable, verified, violate, violated,
     };
-    use crate::reversibility::{Basis, CallClass, Phase, Reversibility, Role};
+    use crate::reversibility::{Basis, CallClass, Phase, RevMode, Reversibility, Role};
     use crate::tool::ToolEffect;
+
+    /// Issue #3006. `Enforce` caps the fan-out bound at 1, so each
+    /// delegation runs inline on the shared tree. A recorded `Unknown` mode
+    /// fails closed the same way. `Off` and `Shadow` keep the bound of the
+    /// task, so a run with no opt-in plans the same round.
+    #[test]
+    fn the_fan_out_bound_is_one_under_enforce_and_the_task_bound_otherwise() {
+        for bound in [0, 1, 2, 3, 8, u32::MAX] {
+            assert_eq!(fan_out_bound(RevMode::Off, bound), bound);
+            assert_eq!(fan_out_bound(RevMode::Shadow, bound), bound);
+            assert_eq!(fan_out_bound(RevMode::Enforce, bound), bound.min(1));
+            assert_eq!(fan_out_bound(RevMode::Unknown, bound), bound.min(1));
+        }
+    }
+
+    /// V10 (issue #3008). A speculative run dispatches only a `HarnessVerified`
+    /// `Clean` call at or below `Internal`. That covers a trusted read and a
+    /// discarded `Clean` call. An app tool records `Declared`, so a draw
+    /// refuses it, a workspace tool that declares `Clean` included. A run
+    /// that is not speculative refuses nothing.
+    #[test]
+    fn a_speculative_run_admits_only_a_verified_clean_call() {
+        for scope in ToolEffect::ALL {
+            for class in [Reversibility::KNOWN.as_slice(), &[Reversibility::Unknown]].concat() {
+                for verified in [false, true] {
+                    assert!(!speculative_refuses(false, scope, class, verified));
+                    let admitted = verified
+                        && matches!(scope, ToolEffect::ReadOnly | ToolEffect::Internal)
+                        && class == Reversibility::Clean;
+                    assert_eq!(
+                        speculative_refuses(true, scope, class, verified),
+                        !admitted,
+                        "{scope:?} {class:?} {verified}"
+                    );
+                    if admitted {
+                        let local = role(scope, class, verified, false, false);
+                        assert_eq!(local, Role::Local, "an admitted call is Local");
+                    }
+                }
+            }
+        }
+        let workspace = declared_class_of(ToolEffect::Internal, Basis::Declared);
+        assert!(speculative_refuses(
+            true,
+            workspace.scope,
+            workspace.class,
+            verified(&workspace.basis)
+        ));
+    }
+
+    /// The recorded class of an app tool that declares `Clean` at `scope`.
+    fn declared_class_of(scope: ToolEffect, basis: Basis) -> CallClass {
+        let mut class = CallClass::new(scope, Reversibility::Clean, basis);
+        class.class = clamp(class.class, verified(&class.basis));
+        class
+    }
+
+    /// V9 (issue #3007). The receiver rule refuses exactly a shared
+    /// `Internal` call of a run with a read-only mandate. A durable-peer
+    /// Ask is P, so it commits an `Open` unit in every mode.
+    #[test]
+    fn the_receiver_rule_refuses_exactly_a_shared_internal_call_of_a_read_only_run() {
+        let scopes = [
+            ToolEffect::ReadOnly,
+            ToolEffect::Internal,
+            ToolEffect::Write,
+            ToolEffect::External,
+        ];
+        for read_only in BOOLS {
+            for scope in scopes {
+                for role in [Role::Local, Role::C, Role::R, Role::P] {
+                    let want = read_only && scope == ToolEffect::Internal && role != Role::Local;
+                    assert_eq!(receiver_refuses(read_only, scope, role), want);
+                }
+            }
+        }
+        // An `Internal` call that is not confined and not verified is never
+        // Local, so a read-only receiver refuses it.
+        for class in CLASSES {
+            for retriable in BOOLS {
+                let role = role(ToolEffect::Internal, class, false, false, retriable);
+                assert_ne!(role, Role::Local);
+                assert!(receiver_refuses(true, ToolEffect::Internal, role));
+            }
+        }
+        // The durable-peer Ask: `(Internal, Irreversible)`, declared.
+        let ask = role(
+            ToolEffect::Internal,
+            Reversibility::Irreversible,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(ask, Role::P);
+        assert_eq!(settle(Phase::Open, Some(ask), false), Phase::Committed);
+    }
 
     const CLASSES: [Reversibility; 4] = [
         Reversibility::Clean,
@@ -1354,6 +1638,47 @@ mod tests {
         }
     }
 
+    /// Issue #3003. An approval opens the next unit only where the pivot
+    /// rule asks. That is a C or a P call in `Committed`, and each shared
+    /// call in `Breached`. A Local call is never a boundary, also when
+    /// edited.
+    #[test]
+    fn an_approval_is_a_boundary_only_where_the_pivot_rule_asks() {
+        for phase in PHASES {
+            for role in ROLES {
+                let asks = match role {
+                    Role::Local => false,
+                    Role::C | Role::P => phase != Phase::Open,
+                    Role::R => phase == Phase::Breached,
+                };
+                assert_eq!(boundary(phase, role, true), asks, "{phase:?} {role:?}");
+                assert!(!boundary(phase, role, false), "{phase:?} {role:?}");
+            }
+        }
+    }
+
+    /// V8 (issue #3004). A missing or dropped seed gives `Committed`. An op
+    /// end with a shared step gives at least `Committed`, and no op end
+    /// lowers the phase.
+    #[test]
+    fn a_seed_is_committed_after_a_shared_step_and_when_it_is_missing() {
+        assert_eq!(resumed(None), Phase::Committed);
+        for phase in PHASES {
+            assert_eq!(resumed(Some(phase)), phase, "{phase:?}");
+            assert_eq!(frozen(phase, 0), phase, "{phase:?}");
+            for steps in [1, 2, u32::MAX] {
+                let seed = frozen(phase, steps);
+                assert!(
+                    phase_rank(seed) >= phase_rank(Phase::Committed),
+                    "{phase:?}"
+                );
+                assert!(phase_rank(seed) >= phase_rank(phase), "{phase:?}");
+            }
+        }
+        assert_eq!(frozen(Phase::Open, 1), Phase::Committed);
+        assert_eq!(frozen(Phase::Breached, 3), Phase::Breached);
+    }
+
     #[test]
     fn every_admitted_unit_matches_c_star_p_opt_r_star() {
         let honest = ROLES.map(Step::honest);
@@ -1623,6 +1948,109 @@ mod tests {
                                 declared: None,
                             };
                             assert_eq!(role_of(Some(&recorded)), want, "{recorded:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The vocabs that the emit test reads: below, at and far above the
+    /// phase 0 index.
+    const VOCABS: [u32; 4] = [0, 1, 2, u32::MAX];
+
+    /// V7. An emitted class is known and inside the vocab. It is never
+    /// below a known input class, and it equals a class that is already
+    /// inside. `Unknown` emits as `Irreversible`.
+    #[test]
+    fn an_emitted_class_is_inside_the_vocab_and_at_least_the_true_class() {
+        for vocab in VOCABS {
+            assert!(inside(Reversibility::Irreversible, vocab), "vocab {vocab}");
+            assert!(!inside(Reversibility::Unknown, vocab), "vocab {vocab}");
+            for class in [Reversibility::Clean, Reversibility::Residue] {
+                assert_eq!(inside(class, vocab), vocab >= 1, "{class:?} in {vocab}");
+            }
+            for class in CLASSES {
+                let out = emit(class, vocab);
+                assert_ne!(out, Reversibility::Unknown, "{class:?} in {vocab}");
+                assert!(inside(out, vocab), "{class:?} in {vocab}");
+                if class != Reversibility::Unknown {
+                    assert!(out.rank() >= class.rank(), "{class:?} in {vocab}");
+                }
+                if inside(class, vocab) {
+                    assert_eq!(out, class, "{class:?} in {vocab}");
+                }
+                assert_eq!(emit(out, vocab), out, "emit is idempotent");
+            }
+            assert_eq!(
+                emit(Reversibility::Unknown, vocab),
+                Reversibility::Irreversible
+            );
+        }
+        assert_eq!(emit(Reversibility::Clean, 0), Reversibility::Irreversible);
+        assert_eq!(emit(Reversibility::Residue, 0), Reversibility::Irreversible);
+    }
+
+    /// `emit` is monotone, so the clamp keeps the order of two classes.
+    #[test]
+    fn emit_is_monotone_in_the_class() {
+        for vocab in VOCABS {
+            for a in CLASSES {
+                for b in CLASSES {
+                    if a.rank() <= b.rank() {
+                        assert!(
+                            emit(a, vocab).rank() <= emit(b, vocab).rank(),
+                            "{a:?} {b:?} in {vocab}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every cell of the product order, `Unknown` class included.
+    fn cells() -> Vec<Cell> {
+        ToolEffect::ALL
+            .into_iter()
+            .flat_map(|scope| CLASSES.map(|class| Cell { scope, class }))
+            .collect()
+    }
+
+    /// The re-check of issue #3000. A live cell above its bound, or a live
+    /// call that lost the R eligibility of its bound, exceeds it. So the
+    /// activity refuses it under `Enforce`. A call at or below its bound
+    /// passes.
+    #[test]
+    fn a_live_class_above_its_bound_exceeds_it() {
+        let cell = |scope, class| Cell { scope, class };
+        let email = cell(ToolEffect::External, Reversibility::Irreversible);
+        let read = cell(ToolEffect::ReadOnly, Reversibility::Clean);
+        assert!(exceeds(email, false, read, false));
+        assert!(!exceeds(read, false, email, false));
+        assert!(exceeds(
+            email,
+            false,
+            cell(ToolEffect::External, Reversibility::Clean),
+            false
+        ));
+        assert!(exceeds(
+            email,
+            false,
+            cell(ToolEffect::Write, Reversibility::Irreversible),
+            false
+        ));
+        // A bound of R needs a live R call. A live R call passes any bound.
+        assert!(exceeds(email, false, email, true));
+        assert!(!exceeds(email, true, email, false));
+        for live in cells() {
+            for bound in cells() {
+                for live_retriable in BOOLS {
+                    for bound_retriable in BOOLS {
+                        let out = exceeds(live, live_retriable, bound, bound_retriable);
+                        let want = !leq(live, bound) || (bound_retriable && !live_retriable);
+                        assert_eq!(out, want, "{live:?} {bound:?}");
+                        if live == bound && live_retriable == bound_retriable {
+                            assert!(!out, "a call at its bound passes: {live:?}");
                         }
                     }
                 }

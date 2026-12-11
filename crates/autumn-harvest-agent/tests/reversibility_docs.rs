@@ -1,6 +1,6 @@
-//! Guards the docs of agent write reversibility (issue #2993). They are ADR
-//! 0023 and its index row, the hub, each phase record, the guide section
-//! and the changelog entry.
+//! Guards the docs of agent write reversibility (issues #2993 and #3010).
+//! They are ADR 0023 and its index row, the hub, each phase record, the
+//! guide section and the changelog entry.
 //!
 //! The design is in `docs/design/DESIGN-2972.md`. Section 9 of
 //! `docs/design/DESIGN-2972-0-types.md` names this guard.
@@ -47,6 +47,22 @@ const BUILTIN_HEADER: &str = "| Tool | Scope | Class | Basis |";
 
 /// The header of the Tool API table of the phase 0 record.
 const TOOL_API_HEADER: &str = "| Method | Default | Phase |";
+
+/// The file name of the phase 1 record.
+const PHASE_1: &str = "DESIGN-2972-1-shadow.md";
+
+/// The anchor of the gate section of the phase 1 record. It lists what
+/// phase 1 ships.
+const PHASE_1_GATE: &str = "10-gate-and-what-it-ships";
+
+/// The heading of the patch id table of the hub.
+const PATCH_IDS: &str = "### 2.2 Patch ids";
+
+/// The header of the patch id table of the hub.
+const PATCH_IDS_HEADER: &str = "| Patch id | Gates | Phase |";
+
+/// The anchor of the drain precondition of the hub.
+const DRAIN: &str = "23-drain-precondition-and-old-workers";
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -408,6 +424,69 @@ fn the_section_links_the_record_tables_and_copies_none() {
         text.contains(&format!("]({link})")),
         "{SECTION} must link `{link}`"
     );
+}
+
+/// The patch ids of the hub table whose phase cell names phase 1. A cell
+/// such as `1 on` or `1, 2` names it.
+fn phase_1_patch_ids(hub: &str) -> Vec<String> {
+    let table = section(hub, PATCH_IDS);
+    assert!(
+        table.contains(PATCH_IDS_HEADER),
+        "{PATCH_IDS} no longer has `{PATCH_IDS_HEADER}`; update this guard"
+    );
+    table
+        .lines()
+        .filter_map(|line| {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            let [_, id, _, phase, _] = cells.as_slice() else {
+                return None;
+            };
+            let id = id.strip_prefix('`')?.strip_suffix('`')?;
+            phase
+                .split([',', ' '])
+                .any(|word| word == "1")
+                .then(|| id.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn the_section_names_each_phase_1_patch_id_and_links_the_phase_1_gate() {
+    let hub = design(HUB_FILE);
+    let ids = phase_1_patch_ids(&hub);
+    assert!(
+        ids.iter().any(|id| id == "agent_reversibility"),
+        "{PATCH_IDS} no longer gives `agent_reversibility` to phase 1; update this guard"
+    );
+    let guide = read(GUIDE);
+    let text = section(&guide, SECTION);
+    for id in &ids {
+        assert!(
+            text.contains(&format!("`{id}`")),
+            "{SECTION} must name the phase 1 patch id `{id}`"
+        );
+    }
+    for link in [
+        format!("design/{PHASE_1}#{PHASE_1_GATE}"),
+        format!("design/{HUB_FILE}#{DRAIN}"),
+    ] {
+        assert!(
+            text.contains(&format!("]({link})")),
+            "{SECTION} must link `{link}`"
+        );
+    }
+    assert!(
+        anchors(&design(PHASE_1)).iter().any(|a| a == PHASE_1_GATE),
+        "the phase 1 record lacks the anchor `{PHASE_1_GATE}`"
+    );
+}
+
+#[test]
+fn the_patch_scan_reads_the_phase_cell() {
+    let hub = "\n### 2.2 Patch ids\n\n| Patch id | Gates | Phase |\n|---|---|---|\n\
+        | `a` | x | 1 |\n| `b_<name>` | y | 1 on |\n| `c` | z | 2 |\n\
+        | `d` | w | 1, 3 |\n| `e` | v | 10 |\n\n## 3. Next\n| `f` | u | 1 |\n";
+    assert_eq!(phase_1_patch_ids(hub), ["a", "b_<name>", "d"]);
 }
 
 #[test]

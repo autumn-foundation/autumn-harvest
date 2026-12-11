@@ -148,6 +148,17 @@ pub const METRIC_LABEL_SITE: &str = "site";
 /// Bounded: `post_quantum`, `classical` or `refused`.
 pub const METRIC_LABEL_CLASS: &str = "class";
 
+/// Metric label: the reversibility mode of an agent run (issue #3009).
+///
+/// Bounded: `shadow` or `enforce`. A run with the mode `off` emits nothing.
+pub const METRIC_LABEL_MODE: &str = "mode";
+
+/// Metric label: the basis of a reversibility class (issue #3009).
+///
+/// Bounded: `harness_verified`, `capability_derived`, `probed` or
+/// `declared`.
+pub const METRIC_LABEL_BASIS: &str = "basis";
+
 /// `shard` label value for a control loop that is **not** per-shard (issue #797).
 ///
 /// The `retention` and `schedule` loops run once per process, not once per

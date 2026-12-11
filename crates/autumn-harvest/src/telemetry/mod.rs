@@ -18,6 +18,7 @@
 //!
 //! [`tracing-opentelemetry`]: https://docs.rs/tracing-opentelemetry
 
+mod agent_metrics;
 mod attributes;
 mod build_id;
 mod config;
@@ -35,6 +36,7 @@ mod tests;
 mod trace_context;
 mod user_metrics;
 
+pub use agent_metrics::AgentReversibilityMetrics;
 pub use attributes::ATTR_ACTIVITY_NAME;
 pub use attributes::ATTR_ATTEMPT;
 pub use attributes::ATTR_EXECUTION_ID;
@@ -72,6 +74,7 @@ pub use labels::MAX_BUILD_ID_LABELS;
 pub use labels::METRIC_LABEL_ACTION;
 pub use labels::METRIC_LABEL_ACTIVITY;
 pub use labels::METRIC_LABEL_ACTIVITY_NAME;
+pub use labels::METRIC_LABEL_BASIS;
 pub use labels::METRIC_LABEL_BUILD_ID;
 pub use labels::METRIC_LABEL_CLASS;
 pub use labels::METRIC_LABEL_CLIENT_KIND;
@@ -81,6 +84,7 @@ pub use labels::METRIC_LABEL_ERROR_TYPE;
 pub use labels::METRIC_LABEL_GAP;
 pub use labels::METRIC_LABEL_KEY;
 pub use labels::METRIC_LABEL_KIND;
+pub use labels::METRIC_LABEL_MODE;
 pub use labels::METRIC_LABEL_NAME;
 pub use labels::METRIC_LABEL_NON_RETRYABLE;
 pub use labels::METRIC_LABEL_OP;
@@ -233,6 +237,10 @@ pub use names_lifecycle::CAPABILITY_MISS_OUTCOME_ESCALATED;
 pub use names_lifecycle::CAPABILITY_MISS_OUTCOME_ESCALATED_NEVER_OFFERED;
 pub use names_lifecycle::CAPABILITY_MISS_OUTCOME_RELEASED;
 pub use names_lifecycle::METRIC_ACTIVITY_PANIC;
+pub use names_lifecycle::METRIC_AGENT_REVERSIBILITY_CALLS;
+pub use names_lifecycle::METRIC_AGENT_REVERSIBILITY_EVENTS;
+pub use names_lifecycle::METRIC_AGENT_REVERSIBILITY_WOULD_ASK;
+pub use names_lifecycle::METRIC_AGENT_REVERSIBILITY_WOULD_DENY;
 pub use names_lifecycle::METRIC_CIRCUIT_CLOSED;
 pub use names_lifecycle::METRIC_CIRCUIT_DEFERRED;
 pub use names_lifecycle::METRIC_CIRCUIT_TRIPPED;

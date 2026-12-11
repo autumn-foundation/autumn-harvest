@@ -11,7 +11,7 @@ use autumn_harvest::payload_depth::{
     MAX_PAYLOAD_DEPTH, PAYLOAD_TOO_DEEP_ERROR_TYPE, nests_past_cap,
 };
 use autumn_harvest::{
-    ExecutionId, NoOpMetrics, QueryHandlerInfo, UpdateHandlerInfo, WorkflowCommand, WorkflowEvent,
+    ExecutionId, QueryHandlerInfo, UpdateHandlerInfo, WorkflowCommand, WorkflowEvent,
     WorkflowOutcome,
 };
 use serde_json::Value;
@@ -274,7 +274,8 @@ impl SqliteRuntime {
                 self.log_policy,
                 std::collections::HashMap::new(), // context headers (none)
                 None,                             // payload offload threshold (none)
-                std::sync::Arc::new(NoOpMetrics),
+                // Issue #3009: workflow metrics go to the recorder of the runtime.
+                std::sync::Arc::clone(&self.metrics),
                 // Issue #620: builder-level default activity retry/timeout floor. This
                 // lightweight SQLite driver has no `HarvestBuilder` behind it, so there
                 // is no fleet-wide default to thread. `None`/`None` keep the "no floor"

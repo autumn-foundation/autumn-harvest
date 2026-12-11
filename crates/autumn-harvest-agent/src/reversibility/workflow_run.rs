@@ -15,7 +15,8 @@
 //! - [`WorkflowRun::class`] and [`WorkflowRun::role`] read a [`Case`]: the
 //!   mode, the outbound mandate and the draw effects. Phase 1 passes them.
 //!
-//! No runtime path reads the table yet.
+//! The workflow reads the table for each call of an opted-in turn (issue
+//! #2999). The activity skips such a call in its table layer.
 
 use std::collections::BTreeSet;
 
@@ -99,6 +100,8 @@ pub struct Case<'a> {
     /// The effective mode of the run.
     pub mode: RevMode,
     /// Whether the outbound mandate of a durable delegation is read-only.
+    /// No row reads it after issue #2994. Question 18 of the phase 1
+    /// record keeps it for a recorded fact that could change the row.
     pub read_only_mandate: bool,
     /// The tool effects of each sweep draw. `None` means that the caller
     /// does not know them, which reads as effects wider than `ReadOnly`.
@@ -106,12 +109,20 @@ pub struct Case<'a> {
 }
 
 impl Case<'_> {
-    /// Whether every draw effect is `ReadOnly`. An empty set allows no tool,
-    /// so it counts. Unknown draw effects do not.
+    /// Whether every draw effect is `ReadOnly`. See [`read_only_draws`].
     fn read_only_draws(self) -> bool {
-        self.draw_effects
-            .is_some_and(|effects| effects.iter().all(|effect| *effect == ToolEffect::ReadOnly))
+        read_only_draws(self.draw_effects)
     }
+}
+
+/// Whether every effect of `draw_effects` is `ReadOnly`.
+///
+/// An empty set allows no tool, so it counts. Unknown draw effects do not.
+/// A sweep and a batch of draws with effects wider than `ReadOnly` are one
+/// opaque P step under `Shadow` (issue #3008).
+#[must_use]
+pub fn read_only_draws(draw_effects: Option<&BTreeSet<ToolEffect>>) -> bool {
+    draw_effects.is_some_and(|effects| effects.iter().all(|effect| *effect == ToolEffect::ReadOnly))
 }
 
 impl WorkflowRun {
@@ -151,8 +162,9 @@ impl WorkflowRun {
 
     /// Whether the tool declares itself idempotent.
     ///
-    /// Only `schedule_followup` is. A repeat plans the same follow-up and
-    /// replaces the planned one. The other tools do not read the call key:
+    /// Only `schedule_followup` is. A segment books one follow-up at most,
+    /// so a repeat in the same segment is refused and books no second one.
+    /// The other tools do not read the call key:
     ///
     /// - `save_progress` writes the notes again with the labels of the
     ///   moment, so the last call wins.
@@ -178,10 +190,10 @@ impl WorkflowRun {
     ///
     /// - The four tools that only change the run are `Clean` and Local in
     ///   every case.
-    /// - A durable `delegate` stays `Irreversible`, because the receiver
-    ///   keeps its Local effects. It is Local only under `Enforce` with a
-    ///   read-only outbound mandate. The drain precondition of `Enforce`
-    ///   guarantees a receiver that refuses each shared call then.
+    /// - A durable `delegate` is `Irreversible` and not Local in every
+    ///   case (issue #2994). The receiver keeps its effects, and the
+    ///   caller cannot see the mode of the receiver. A read-only receiver
+    ///   also runs app `ReadOnly` tools, which are not Local.
     /// - A `sweep` is Local under `Enforce`, which gates each draw. Under
     ///   `Shadow` it is Local only when each draw is read-only. An
     ///   `Internal` draw can run an unconfined app tool.
@@ -192,10 +204,7 @@ impl WorkflowRun {
             Self::Followup | Self::SaveProgress | Self::StateMemory | Self::InlineDelegate => {
                 (Reversibility::Clean, true)
             }
-            Self::DurableDelegate => {
-                let local = matches!(case.mode, RevMode::Enforce) && case.read_only_mandate;
-                (Reversibility::Irreversible, local)
-            }
+            Self::DurableDelegate => (Reversibility::Irreversible, false),
             Self::Sweep => match case.mode {
                 RevMode::Enforce => (Reversibility::Clean, true),
                 RevMode::Shadow if case.read_only_draws() => (Reversibility::Clean, true),

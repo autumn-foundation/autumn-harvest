@@ -38,18 +38,22 @@ pub enum Entry {
 /// each call as `(ReadOnly, Clean)`.
 ///
 /// The other entries are the workflow-run tools (issue #2991). The class of
-/// a durable `delegate` and of a `sweep` depends on its case. Such an entry
-/// gives `HarnessVerified` only in its Local cases, as
-/// [`WorkflowRun::class`] decides. A native marker never matches a workflow
-/// entry, so the memory store tool gains nothing from state memory.
-pub const HARNESS_VERIFIED: [Entry; 8] = [
+/// a `sweep` depends on its case. Its entry gives `HarnessVerified` only in
+/// its Local cases, as [`WorkflowRun::class`] decides. A native marker never
+/// matches a workflow entry, so the memory store tool gains nothing from
+/// state memory.
+///
+/// A durable `delegate` has no entry, because it has no Local case (issue
+/// #2994). Each entry declares `Clean` in each case that gives it the
+/// basis. A verified `Irreversible` Local call would keep its bound on a
+/// worker that lost the basis, so such an entry reopens that decision.
+pub const HARNESS_VERIFIED: [Entry; 7] = [
     Entry::Builtin(LOAD_SKILL_TOOL),
     Entry::Builtin(BOARD_TOOL),
     Entry::Workflow(WorkflowRun::Followup),
     Entry::Workflow(WorkflowRun::SaveProgress),
     Entry::Workflow(WorkflowRun::StateMemory),
     Entry::Workflow(WorkflowRun::InlineDelegate),
-    Entry::Workflow(WorkflowRun::DurableDelegate),
     Entry::Workflow(WorkflowRun::Sweep),
 ];
 

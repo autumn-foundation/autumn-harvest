@@ -533,6 +533,55 @@ mod tests {
         assert_eq!(back, notice);
     }
 
+    /// Issue #3003. A pivot-rule Ask carries its boundary text in the
+    /// existing `reason`, so the wire shape does not change. A recorded
+    /// notice input from before phase 1 decodes and keeps its bytes. One
+    /// with no `reason` decodes too.
+    #[test]
+    fn an_old_parked_call_decodes_and_keeps_its_bytes() {
+        let old = r#"{"run_id":"r","execution_id":"00000000-0000-0000-0000-000000000001","signal":"tool_approval:0:1:w2","tool":"email","reason":"the app asks","arguments":{"to":"a@b.c"},"arguments_truncated":false,"timeout_secs":60}"#;
+        let call: ParkedCall = serde_json::from_str(old).unwrap();
+        assert_eq!(call.reason, "the app asks");
+        assert_eq!(serde_json::to_string(&call).unwrap(), old);
+        let bare = r#"{"run_id":"r","execution_id":"00000000-0000-0000-0000-000000000001","signal":"s","tool":"t","arguments":null,"timeout_secs":1}"#;
+        let call: ParkedCall = serde_json::from_str(bare).unwrap();
+        assert_eq!(
+            (call.reason.as_str(), call.arguments_truncated),
+            ("", false)
+        );
+
+        let boundary = ParkedCall {
+            reason: "point of no return: approving ends unit 1, \
+                     and its 1 earlier step can no longer be undone"
+                .into(),
+            ..parked(60)
+        };
+        let value = serde_json::to_value(&boundary).unwrap();
+        let mut fields: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        fields.sort_unstable();
+        let want = [
+            "agent_id",
+            "arguments",
+            "arguments_truncated",
+            "execution_id",
+            "reason",
+            "run_id",
+            "signal",
+            "timeout_secs",
+            "tool",
+        ];
+        assert_eq!(fields, want, "no new field");
+        assert_eq!(
+            serde_json::from_value::<ParkedCall>(value).unwrap(),
+            boundary
+        );
+    }
+
     fn waiting(timeout_secs: u64) -> ParkedAuthorization {
         ParkedAuthorization {
             run_id: RunId::new("r"),
