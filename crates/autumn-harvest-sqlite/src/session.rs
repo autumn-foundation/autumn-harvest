@@ -17,7 +17,8 @@
 //! scanner instead. The verdict for each member is the same: a member of a
 //! lost host, an expired lease or a run that ended fails with
 //! `SessionBroken`. A new runtime has a new worker id, as a restarted
-//! Postgres worker has. So a reopen breaks each session of the old process.
+//! Postgres worker has. So a reopen with a new id breaks each session of the
+//! old process.
 //!
 //! [`acquire_step`] and [`member_step`] decide each step. They are pure, and
 //! `formal/verus/src/session_steps.rs` proves them.
@@ -53,7 +54,8 @@ pub const DROP_RELEASE_DEFER_MS: i64 = 5_000;
 const NOT_ACTIVE: &str = "session is no longer ACTIVE";
 
 const fn duration_ms(d: std::time::Duration) -> i64 {
-    // The core constants are hours or milliseconds, far below the cap.
+    // The core constants are hours or milliseconds, far below `i64::MAX`
+    // milliseconds.
     #[allow(clippy::cast_possible_truncation)]
     let ms = d.as_millis() as i64;
     ms
@@ -299,7 +301,11 @@ fn mark_broken(conn: &Connection, id: SessionId, reason: &str, now: i64) -> Sqli
 }
 
 /// Push the lease of an `ACTIVE` row to `now` plus [`LEASE_MS`].
-fn refresh_lease(conn: &Connection, id: SessionId, now: i64) -> SqliteResult<()> {
+///
+/// # Errors
+///
+/// Returns a database error.
+pub fn refresh_lease(conn: &Connection, id: SessionId, now: i64) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_sessions SET expires_at = ?2 WHERE session_id = ?1 AND state = 'ACTIVE'",
     )?
@@ -307,24 +313,19 @@ fn refresh_lease(conn: &Connection, id: SessionId, now: i64) -> SqliteResult<()>
     Ok(())
 }
 
-/// Break each `ACTIVE` session of `host` whose lease ended, then count the
-/// `ACTIVE` sessions left. The Postgres scanner breaks an expired lease the
-/// same way, so it frees its slot.
-fn active_sessions_after_sweep(conn: &Connection, host: &str, now: i64) -> SqliteResult<u32> {
-    conn.prepare_cached(
-        "UPDATE harvest_sessions SET state = 'BROKEN', broken_at = ?2, broken_reason = ?3 \
-         WHERE host_worker_id = ?1 AND state = 'ACTIVE' AND expires_at <= ?2",
-    )?
-    .execute(params![
-        host,
-        now,
-        BrokenSessionReason::LeaseExpired.to_string()
-    ])?;
+/// Count the `ACTIVE` sessions of `host` whose lease is live.
+///
+/// A session past its lease holds no slot, as on Postgres, where the
+/// scanner frees it. The read writes nothing. So a drive at a far time
+/// cannot break the session of another run. That session breaks at its
+/// own next claim.
+fn active_sessions(conn: &Connection, host: &str, now: i64) -> SqliteResult<u32> {
     let count: i64 = conn
         .prepare_cached(
-            "SELECT COUNT(*) FROM harvest_sessions WHERE host_worker_id = ?1 AND state = 'ACTIVE'",
+            "SELECT COUNT(*) FROM harvest_sessions \
+             WHERE host_worker_id = ?1 AND state = 'ACTIVE' AND expires_at > ?2",
         )?
-        .query_row(params![host], |row| row.get(0))?;
+        .query_row(params![host, now], |row| row.get(0))?;
     Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
@@ -425,6 +426,18 @@ fn broken_payload(reason: &str) -> String {
     ActivityFailure::non_retryable(ERROR_TYPE_SESSION_BROKEN, reason).into_error_payload()
 }
 
+/// A copy of `task` that records the attempt Postgres records for a
+/// refused member: the count of its earlier claims, and at least 1.
+///
+/// The finalize records the stored attempt plus one. A refused member runs
+/// no body, so this copy takes one off first.
+fn settled_attempt(task: &ClaimedTask) -> ClaimedTask {
+    ClaimedTask {
+        attempt: task.attempt.saturating_sub(1),
+        ..task.clone()
+    }
+}
+
 /// Decide a task that carries a session and settle it when it cannot run.
 ///
 /// The row write and the terminal event share one transaction. A drop
@@ -463,7 +476,7 @@ fn gate(
         worker::finalize_within_tx(
             &tx,
             exec,
-            task,
+            &settled_attempt(task),
             1,
             now,
             now,
@@ -569,7 +582,7 @@ fn acquire(
         Some(_) => AcquireRow::Other,
     };
     let in_use = if row == AcquireRow::Missing && !past_deadline {
-        active_sessions_after_sweep(&tx, host.worker_id, now)?
+        active_sessions(&tx, host.worker_id, now)?
     } else {
         0
     };
@@ -596,9 +609,14 @@ fn acquire(
                     now,
                 )?;
             }
-            let reason = read(&tx, session)?
-                .and_then(|r| r.broken_reason)
-                .unwrap_or_else(|| NOT_ACTIVE.to_string());
+            let reason = read(&tx, session)?.map_or_else(
+                || NOT_ACTIVE.to_string(),
+                |r| {
+                    r.broken_reason.unwrap_or_else(|| {
+                        format!("session state is {}, not ACTIVE", r.state.as_str())
+                    })
+                },
+            );
             let message = format!(
                 "session {session} was already broken before acquisition resolved: {reason}"
             );

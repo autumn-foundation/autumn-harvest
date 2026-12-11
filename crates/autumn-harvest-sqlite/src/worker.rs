@@ -358,16 +358,11 @@ enum Claimed<'a> {
 
 /// The deadline that a claimed task passed before its body runs, if any.
 ///
-/// The total deadline comes first. A task that never started also times out
-/// at its start bound, as the Postgres scanner times out a `PENDING` row.
+/// Only the total deadline applies here. Only a session acquire carries a
+/// start bound, and `session::acquire` checks it.
 fn passed_bound(task: &ClaimedTask, claim_now: i64) -> Option<TimeoutType> {
-    if schedule_to_close_exceeded(claim_now, task.schedule_to_close_at) {
-        Some(TimeoutType::ScheduleToClose)
-    } else if task.attempt == 0 && task.schedule_to_start_at.is_some_and(|at| claim_now >= at) {
-        Some(TimeoutType::ScheduleToStart)
-    } else {
-        None
-    }
+    schedule_to_close_exceeded(claim_now, task.schedule_to_close_at)
+        .then_some(TimeoutType::ScheduleToClose)
 }
 
 /// Meet a claimed task with its session before anything runs.
@@ -1074,6 +1069,36 @@ pub fn finalize_activity_result(
     Ok(produced)
 }
 
+/// Append `ActivityCompleted` for `task` and close its row, in the caller's
+/// transaction.
+fn record_completion(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    task: &ClaimedTask,
+    output: serde_json::Value,
+    failure_now: i64,
+    llm_calls: &[LlmCall],
+) -> SqliteResult<bool> {
+    let seq = store::append_event_seq(
+        conn,
+        exec_id,
+        &WorkflowEvent::ActivityCompleted {
+            activity_id: task.activity_id,
+            output,
+        },
+    )?;
+    // The ledger rows commit with the completion event, as on Postgres
+    // (issue #2275). The key is the `seq` of that event.
+    crate::llm_ledger::insert_rows(conn, exec_id, seq, &task.name, llm_calls, failure_now)?;
+    // A completed member pushes the lease of its session, as on Postgres.
+    // So a long member does not use up the idle time.
+    if let Some(session) = task.session_id {
+        crate::session::refresh_lease(conn, session, failure_now)?;
+    }
+    queue::finish_task(conn, &task.task_id)?;
+    Ok(true)
+}
+
 /// The transactional body of [`finalize_activity_result`].
 ///
 /// A caller can run it inside its own transaction. The finalize atomicity tests
@@ -1126,21 +1151,7 @@ pub fn finalize_within_tx(
     store::record_attempt(conn, exec_id, &task.name, attempt_num, &result)?;
 
     match result {
-        Ok(output) => {
-            let seq = store::append_event_seq(
-                conn,
-                exec_id,
-                &WorkflowEvent::ActivityCompleted {
-                    activity_id: task.activity_id,
-                    output,
-                },
-            )?;
-            // The ledger rows commit with the completion event, as on
-            // Postgres (issue #2275). The key is the `seq` of that event.
-            crate::llm_ledger::insert_rows(conn, exec_id, seq, &task.name, llm_calls, failure_now)?;
-            queue::finish_task(conn, &task.task_id)?;
-            Ok(true)
-        }
+        Ok(output) => record_completion(conn, exec_id, task, output, failure_now, llm_calls),
         Err(error) => {
             // Classify the failure as the core worker does
             // (`failure::classify_activity_error`, issue #227). A typed payload

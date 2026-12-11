@@ -318,8 +318,8 @@ fn every_verus_mirror_matches_its_engine_source() {
 ///
 /// The agent crate holds pure kernels of the durable agent (issue #2262).
 /// A proof of one names its Verus file as an engine function does. The
-/// plugin crate holds the process role kernels (issue #2477). The SQLite
-/// crate holds the worker-session steps.
+/// plugin crate holds the process role kernels (issue #2477).
+/// The SQLite crate holds the worker-session steps.
 const MIRRORED_CRATES: &[&str] = &[
     "crates/autumn-harvest/src",
     "crates/autumn-harvest-agent/src",

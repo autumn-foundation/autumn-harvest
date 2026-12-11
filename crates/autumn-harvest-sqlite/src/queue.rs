@@ -40,6 +40,7 @@ use serde_json::Value;
 use crate::error::{SqliteError, SqliteResult};
 
 /// A claimed activity task ready to run.
+#[derive(Clone)]
 pub struct ClaimedTask {
     pub task_id: String,
     pub activity_id: ActivityExecId,
@@ -125,7 +126,7 @@ pub struct ClaimedTask {
     /// The worker session of a session task. `None` for an ordinary task and
     /// for a session acquire.
     pub session_id: Option<autumn_harvest::SessionId>,
-    /// The host worker that a session task is pinned to.
+    /// The host worker that holds the pin of a session task.
     pub session_worker_id: Option<String>,
     /// The epoch millisecond after which a task that never started times out
     /// with `ActivityTimedOut { ScheduleToStart }`. A session acquire sets it

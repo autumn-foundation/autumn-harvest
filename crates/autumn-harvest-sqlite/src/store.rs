@@ -645,6 +645,9 @@ pub fn set_failed(conn: &Connection, exec_id: ExecutionId, error: &str) -> Sqlit
 /// terminal setter calls it. The run gives up its mutex locks and waits, and
 /// each `PENDING` external activity token of the run becomes `CANCELLED`.
 /// Each `ACTIVE` session of the run breaks.
+///
+/// The break time is the wall clock, as the terminal timestamps of this
+/// module are. It is audit data only. No gate and no slot count reads it.
 fn release_run(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<()> {
     crate::mutex::release_all(conn, exec_id)?;
     crate::external_task::cancel_pending(conn, exec_id)?;

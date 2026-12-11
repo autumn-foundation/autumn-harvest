@@ -924,7 +924,8 @@ The command fails when Verus reports an error, or when it verifies nothing.
 Verus cannot compile the engine crate, so each proof checks a copy of an
 engine function in `formal/verus/src/`. A `// mirror: <path> <fn>` line
 marks each copy. A mirror can copy a function of `crates/autumn-harvest/src`,
-`crates/autumn-harvest-agent/src` or `crates/autumn-harvest-plugin/src`. A model of a
+`crates/autumn-harvest-agent/src`, `crates/autumn-harvest-plugin/src` or
+`crates/autumn-harvest-sqlite/src`. A model of a
 function that does I/O has no mirror. A proptest checks the real function
 against the model instead. The guard suite
 `crates/autumn-harvest/tests/integration/verus_proofs_coverage.rs` removes

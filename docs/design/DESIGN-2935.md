@@ -67,6 +67,7 @@ session history on SQLite has the same events as on Postgres, so the core
 | R8 | A history differs from Postgres. | A conformance scenario compares both backends. Each test replays its history on the core. |
 | R9 | A crash between the claim and the session write. | The write and the finalize share one transaction. A reopen returns the task to `PENDING`, and each write is idempotent. |
 | R10 | The old refusal tests lose their example. | They wait for a mutex beside a signal, a batch that SQLite still refuses (`AcquireMutex`). A test whose run ends with an unawaited acquire uses an unawaited plain activity. |
+| R11 | A long member uses up the lease, or a far drive of one run breaks the session of another. | A completed member pushes the lease. The slot count writes nothing. Two edge tests hold both cases. |
 
 ### 0.4 Six hats
 
@@ -75,7 +76,8 @@ session history on SQLite has the same events as on Postgres, so the core
 - **Red (feel).** A pinned member that runs on a new process is the worst
   outcome. It must fail loudly, as on Postgres.
 - **Black (risk).** Each claim of a session task adds a read. Ordinary tasks
-  pay nothing. The migration adds nullable columns only, so an old file
+  pay nothing. Each terminal write adds one `UPDATE` and one `DELETE`, each
+  served by an index on `exec_id`. The migration adds nullable columns only, so an old file
   opens.
 - **Yellow (value).** A session workflow written for Postgres now runs on an
   embedded file. The composition tests stop depending on a gap.
@@ -112,12 +114,15 @@ them in `formal/verus/src/session_steps.rs`.
 | Task | Step |
 |------|------|
 | Acquire | Past its deadline: `ActivityTimedOut { ScheduleToStart }`. A row of this worker that is `ACTIVE`: complete with this worker id. Any other row: `SessionBroken`. No row and a free slot: insert `ACTIVE`, complete with this worker id. No row and no slot: defer, and spend no attempt. |
-| Member | Admit only an `ACTIVE` row of this worker with a live lease, pinned to this worker. Push the lease. Otherwise break the row and fail the member with `SessionBroken`. |
-| Release | As a member. Then mark the row `COMPLETED` and complete with `null`. |
+| Member | Admit only an `ACTIVE` row of this worker with a live lease, pinned to this worker. Push the lease at the claim and again at completion. Otherwise break the row and fail the member with `SessionBroken`, at the attempt that Postgres records. |
+| Release | Gate as a member, with no lease push. Then mark the row `COMPLETED` and complete with `null`. |
 | Drop release | As a release. A live member task defers it. A failed gate fails the task with no event. |
 
 A run that ends breaks each `ACTIVE` session of the run, and removes its
-pending drop releases.
+pending drop releases. The slot count reads only `ACTIVE` rows with a live
+lease, and writes nothing. So a drive of one run at a far time cannot break
+the session of another run. A cancel seal fails a pending acquire or
+release with `CancelSealed`, and records nothing for a drop release.
 
 ### 1.4 Commands
 
@@ -133,4 +138,4 @@ shape checks ignore them. The terminal drain skips a drop release.
 | A session workflow runs on SQLite, and its history replays on the core. | `tests/integration/worker_sessions.rs` |
 | The conformance crate has a session scenario on both backends. | `worker_session` in `crates/autumn-harvest-conformance/tests/conformance/corpus.rs` |
 | `composition.rs` uses another refused feature, or none. | `child_unsupported` waits for a mutex beside a signal (`AcquireMutex`). |
-| The refusal leaves `docs/sqlite-backend.md`, `docs/sqlite-plugin.md` and the crate docs. | The docs diff. |
+| The refusal leaves `docs/sqlite-backend.md`, `docs/sqlite-plugin.md` and the crate docs. | The docs diff. `docs/sqlite-plugin.md` never listed it. `docs/rnd/sqlite-feasibility.md` drops it too. |

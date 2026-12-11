@@ -308,8 +308,8 @@
 //! - sharding (#2949);
 //! - the rest of the management API (#2941).
 //!
-//! Schedules and retention shipped under issue #2031. Worker sessions
-//! shipped under issue #2935: see [`SqliteRuntime::set_worker_id`].
+//! Schedules, retention and worker sessions run here. See
+//! [`SqliteRuntime::set_worker_id`].
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!
@@ -435,9 +435,9 @@
 //!   Also `session_id`, `session_worker_id` and the acquire-only
 //!   `schedule_to_start_override`: a member runs only on a session of this
 //!   worker.
-//! - `result_writer` (the fan-out result writer, issue #1986) is REJECTED
-//!   LOUDLY with [`SqliteError::Unsupported`], because it needs a `PayloadStore`. This backend has no store, so the
-//!   core context fails the fan-out first.
+//! - `result_writer` (the fan-out result writer) is REJECTED LOUDLY with
+//!   [`SqliteError::Unsupported`], because it needs a `PayloadStore`. This
+//!   backend has no store, so the core context fails the fan-out first.
 //!
 //! ## Long-lived runs (issue #2023)
 //!

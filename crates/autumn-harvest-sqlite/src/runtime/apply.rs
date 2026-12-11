@@ -270,8 +270,7 @@ impl SqliteRuntime {
                     produced = true;
                 }
                 // Reject every OTHER unsupported command BY NAME via
-                // `command_name`. Examples are external activities and worker
-                // sessions. No current variant is an
+                // `command_name`. No current variant is an
                 // opaque `"Unknown"` (issue #1069). Dropping
                 // the uncommitted `tx` rolls back the whole batch. So an
                 // unsupported command after a supported one persists NEITHER the

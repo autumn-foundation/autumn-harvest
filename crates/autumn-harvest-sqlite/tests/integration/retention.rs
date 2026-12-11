@@ -5,6 +5,8 @@
 
 // A `#[workflow]` must be `async`, even when its body has no `.await`.
 #![allow(clippy::unused_async)]
+// The `#[workflow]` macro references its input param through expansion.
+#![allow(clippy::used_underscore_binding)]
 
 use std::time::Duration;
 

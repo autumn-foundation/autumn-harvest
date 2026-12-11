@@ -124,9 +124,9 @@ pub fn member_step(active: bool, on_this_worker: bool, lease_live: bool) -> (r: 
     }
 }
 
-/// A run of grants from an empty worker never passes the cap. Each grant
-/// takes one slot, and each step sees the slots that the earlier grants
-/// took.
+/// The slots in use after `steps` acquires of new sessions on an empty
+/// worker. Each acquire sees the slots that the earlier grants took, and
+/// `spec_acquire_step` decides it. A grant takes one slot.
 pub open spec fn granted(steps: nat, cap: u32) -> nat
     decreases steps,
 {
@@ -134,7 +134,7 @@ pub open spec fn granted(steps: nat, cap: u32) -> nat
         0
     } else {
         let before = granted((steps - 1) as nat, cap);
-        if before < cap as nat {
+        if spec_acquire_step(false, AcquireRow::Missing, before as u32, cap) == AcquireStep::Grant {
             before + 1
         } else {
             before

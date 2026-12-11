@@ -50,14 +50,14 @@ use super::support::duration_to_millis_saturating;
 ///   across a crash/reopen or a re-registration under a changed spec. This
 ///   mirrors the Postgres engine (terminal `ActivityTimedOut { ScheduleToClose }`
 ///   on the cap).
-/// - `session_id`/`session_worker_id`: honored. They are stored on the task
-///   row. The drain runs a member only on a live session of this worker. See
+/// - `session_id`/`session_worker_id`: honored. The schedule stores them on the
+///   task row. The drain runs a member only on a live session of this worker. See
 ///   [`session`](crate::session).
-/// - `schedule_to_start_override`: honored. The absolute start deadline is
-///   stored on the row. A claim past it records `ActivityTimedOut
+/// - `schedule_to_start_override`: honored. The schedule stores the absolute
+///   start deadline on the row. A claim past it records `ActivityTimedOut
 ///   { ScheduleToStart }`.
-/// - The reserved session activities have no registered spec. Their defaults
-///   are frozen here: one attempt, no retry, no budget.
+/// - The reserved session activities have no registered spec. The schedule
+///   freezes their defaults: one attempt, no retry, no budget.
 ///
 /// Returns `true` iff a durable row was produced (a fresh schedule).
 pub(super) fn apply_schedule_activity(

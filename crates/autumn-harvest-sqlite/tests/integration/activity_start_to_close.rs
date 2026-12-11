@@ -14,8 +14,8 @@
 //! own timeout branch). Postgres retries the earlier attempts per the retry policy
 //! (issue #1809). This backend does not.
 //!
-//! The session fields (`session_id`/`session_worker_id`) and the acquire-only
-//! `schedule_to_start_override` are honored. A workflow that uses
+//! This backend honors the session fields (`session_id`/`session_worker_id`)
+//! and the acquire-only `schedule_to_start_override`. A workflow that uses
 //! `ctx.create_session(...)` runs its members on a session of this worker.
 
 // The `#[workflow]`/`#[activity]` macros reference their input params, so a
@@ -169,7 +169,7 @@ async fn fast_activity_under_generous_default_completes_normally() {
     );
 }
 
-// ── Dropped-field class: worker-session fields are honored ───────────────────────
+// ── Dropped-field class: this backend honors worker-session fields ───────────────
 //
 // A workflow that calls `ctx.create_session(...)` dispatches the reserved acquire
 // activity. Its `ScheduleActivity` carries `schedule_to_start_override`, and each

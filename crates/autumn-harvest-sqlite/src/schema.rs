@@ -292,7 +292,7 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
                                            -- reads it. NULL on the first attempt.
     session_id TEXT,                       -- The worker session of a session task. NULL
                                            -- for an ordinary task.
-    session_worker_id TEXT,                -- The host that a session task is pinned to.
+    session_worker_id TEXT,                -- The host that holds the pin of a session task.
                                            -- NULL for an acquire and an ordinary task.
     schedule_to_start_at INTEGER           -- The epoch millisecond after which a task that
                                            -- never started times out. The acquire of a
@@ -879,7 +879,6 @@ fn back_fill_promise_keys(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
-/// Run `add_column_sql` iff `table` does not already have a column named `column`.
 /// Add the worker-session columns of `harvest_tasks`: the session of a
 /// task, its pinned host and its start bound.
 fn add_session_task_columns(conn: &Connection) -> SqliteResult<()> {
@@ -898,6 +897,7 @@ fn add_session_task_columns(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
+/// Run `add_column_sql` iff `table` does not already have a column named `column`.
 /// Returns `true` when it added the column.
 ///
 /// `table`/`column` are backend-internal string LITERALS, never caller input. So
@@ -1408,6 +1408,42 @@ mod tests {
         fresh.execute_batch(SCHEMA).unwrap();
         assert!(column_exists(&fresh, "harvest_tasks", "heartbeat_details").unwrap());
         assert!(column_exists(&fresh, "harvest_tasks", "last_error").unwrap());
+    }
+
+    // An old table gains the session columns. Each one reads NULL on an
+    // existing row, so an old task carries no session.
+    #[test]
+    fn migrate_adds_the_session_task_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_tasks \
+             (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, \
+              run_at, seq, max_attempts, retry_policy_json, start_to_close_ms, scheduled_at) \
+             VALUES ('t1', 'e1', 'a1', 'act', '{}', 'default', 'PENDING', 0, 0, 0, NULL, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<String>, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT session_id, session_worker_id, schedule_to_start_at \
+                 FROM harvest_tasks WHERE task_id = 't1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["session_id", "session_worker_id", "schedule_to_start_at"] {
+            assert!(
+                column_exists(&fresh, "harvest_tasks", column).unwrap(),
+                "{column}"
+            );
+        }
     }
 
     // The pre-#2026 `harvest_executions` and `harvest_signals` shapes.

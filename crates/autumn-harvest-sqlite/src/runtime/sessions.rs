@@ -21,9 +21,9 @@ impl SqliteRuntime {
 
     /// Set the worker id that hosts the sessions of this runtime.
     ///
-    /// A session whose host id differs from this id is broken at the next
-    /// member claim. Use a stable id for a host that restarts and must keep
-    /// its sessions.
+    /// The next claim of a task of a session with another host breaks that
+    /// session. Use a stable id for a host that restarts and must keep its
+    /// sessions.
     pub fn set_worker_id(&mut self, worker_id: impl Into<String>) {
         self.worker_id = worker_id.into();
     }

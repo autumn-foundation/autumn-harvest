@@ -1,9 +1,9 @@
 # Ledger profiles for `crates/autumn-harvest-sqlite/src/session.rs`. See `docs/ledger/README.md`.
 
-["active_sessions_after_sweep"]
+["active_sessions"]
 driver = "per_task"
 backend = ["sqlite"]
-kind = ["read", "write"]
+kind = ["read"]
 tables = ["harvest_sessions"]
 measured = "unmeasured"
 

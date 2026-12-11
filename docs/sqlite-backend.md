@@ -1322,15 +1322,25 @@ scanner instead. The verdicts are the same:
 | No free slot | The acquire waits and spends no attempt |
 | The acquisition timeout passes | `ActivityTimedOut { ScheduleToStart }`, so `SessionAcquireTimeout` |
 
-- Each admitted member pushes the lease.
+- Each admitted member pushes the lease. Each completed member pushes it
+  again, so a long member does not use up the idle time.
+- A session past its lease holds no slot. It breaks at its own next claim.
+  A drive of another run writes nothing to it.
 - A cap of `0` turns sessions off. Each acquire then times out.
   `HarvestPlugin` passes `WorkerConfig::max_concurrent_sessions`, so its
   default is off, as on Postgres.
+- `HarvestPlugin` draws one worker id per process. Each open of each file
+  uses it, so a fleet that closes a tenant and opens it again keeps its
+  sessions.
+- A member of a broken session records the attempt that Postgres records.
+- A cancel fails a pending acquire or release with `CancelSealed`. A
+  pending drop release records nothing.
 - A dropped session releases at the next suspension. A batch with a mutex
   acquire, a local activity or an external activity takes no release. The
   release comes back at the next suspension. The last cycle records none.
   The terminal write breaks the session instead.
 - A release of a dropped session waits while a member is still queued.
+- A retention purge deletes the session rows of a run with the run.
 
 ---
 
