@@ -13,10 +13,8 @@ use smop::prelude::*;
 pub enum Step {
     /// Free the runner disk before a heavy link.
     ///
-    /// On Linux it removes the preinstalled SDKs that no job uses and the
-    /// cached Docker images. On Windows it removes two large unused trees on
-    /// `C:` and moves the Cargo registry and the kache store to the
-    /// workspace drive with junctions.
+    /// It removes the preinstalled SDKs that no job uses and the cached
+    /// Docker images of a Linux runner.
     FreeDisk,
     /// Delete the linked test executables of `target/debug/deps`.
     ///
@@ -64,15 +62,17 @@ pub const LINUX_UNUSED: &[&str] = &[
     "/usr/lib/jvm",
 ];
 
-/// The two largest unused trees on `C:` of a hosted Windows runner.
-pub const WINDOWS_UNUSED: &[&str] = &[r"C:\Android", r"C:\hostedtoolcache\windows\CodeQL"];
-
+/// Frees the disk of a hosted Linux runner.
+///
+/// The Windows step stays in PowerShell in `ci.yml`. It replaces the Cargo
+/// registry, so a cargo build before it unpacks every crate twice. The new
+/// source times then make the next builds compile every dependency again.
 fn free_disk() -> Result<()> {
-    if cfg!(windows) {
-        free_disk_windows()
-    } else {
-        free_disk_linux()
-    }
+    ensure!(
+        !cfg!(windows),
+        "the Windows free-disk step is PowerShell in ci.yml, because it moves the Cargo registry"
+    );
+    free_disk_linux()
 }
 
 /// Removes [`LINUX_UNUSED`], the tool cache and every Docker image.
@@ -96,79 +96,6 @@ fn free_disk_linux() -> Result<()> {
         .quiet()
         .success();
     sh::cmd("df").args(["-h", "/"]).run()
-}
-
-/// Frees `C:` on a hosted Windows runner.
-///
-/// Windows keeps the Cargo registry and the kache store on `C:`, the small
-/// drive. A leg that unpacks the AWS SDK filled it (os error 112, PR #2582).
-/// The workspace drive has over 200 GB free. So each directory becomes a
-/// junction to that drive. Each tool keeps its own path, and the bytes go to
-/// the large drive. Run this step before kache starts, so its store is empty.
-fn free_disk_windows() -> Result<()> {
-    for path in WINDOWS_UNUSED {
-        remove_tree_windows(Path::new(path));
-    }
-    let workspace: PathBuf = env::var("GITHUB_WORKSPACE")?;
-    let drive = workspace_drive(&workspace)
-        .with_context(|| format!("no drive letter in {}", workspace.display()))?;
-    let cargo_home = match env::var_opt::<PathBuf>("CARGO_HOME")? {
-        Some(home) => home,
-        None => env::var::<PathBuf>("USERPROFILE")?.join(".cargo"),
-    };
-    let local = env::var::<PathBuf>("LOCALAPPDATA")?;
-    let links = [
-        (local.join("kache"), drive.join("kache-store")),
-        (cargo_home.join("registry"), drive.join("cargo-registry")),
-    ];
-    for (link, target) in &links {
-        std::fs::create_dir_all(target)
-            .with_context(|| format!("creating {}", target.display()))?;
-        if link.exists() {
-            remove_tree_windows(link);
-        }
-        if let Some(parent) = link.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
-        sh::cmd("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .echo()
-            .run()?;
-    }
-    sh::cmd("fsutil")
-        .args(["volume", "diskfree", "C:"])
-        .run()
-        .or_else(|err| {
-            println!("::warning::could not read the free space of C: ({err:#})");
-            Ok(())
-        })
-}
-
-/// Removes a tree with `rmdir /s /q`, which is much faster than a recursive
-/// delete from Rust on a large tree. A failure only warns.
-fn remove_tree_windows(path: &Path) {
-    if !path.exists() {
-        return;
-    }
-    let removed = sh::cmd("cmd")
-        .args(["/c", "rmdir", "/s", "/q"])
-        .arg(path)
-        .echo()
-        .success();
-    if !matches!(removed, Ok(true)) {
-        println!("::warning::could not remove {}", path.display());
-    }
-}
-
-/// Returns the drive root of `path`, for example `D:\` for `D:\a\repo`.
-pub fn workspace_drive(path: &Path) -> Option<PathBuf> {
-    let text = path.to_str()?;
-    let letter = text.chars().next()?;
-    (letter.is_ascii_alphabetic() && text[1..].starts_with(':'))
-        .then(|| PathBuf::from(format!("{letter}:\\")))
 }
 
 /// Whether `name` in `target/debug/deps` is a linked test executable that
@@ -337,15 +264,6 @@ mod tests {
     fn the_running_xtask_stays() {
         assert!(!is_prunable("xtask-0123.exe", false, true));
         assert!(!is_prunable("xtask-0123", true, false));
-    }
-
-    #[test]
-    fn the_workspace_drive_is_its_letter_root() {
-        assert_eq!(
-            workspace_drive(Path::new(r"D:\a\autumn-harvest")),
-            Some(PathBuf::from(r"D:\"))
-        );
-        assert_eq!(workspace_drive(Path::new("/home/runner/work")), None);
     }
 
     #[test]

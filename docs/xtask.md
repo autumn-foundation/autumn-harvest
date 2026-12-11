@@ -82,7 +82,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask ci pull-test-images` | `xtask/src/ci/pull_test_images.rs` | `.github/ci/pull-test-images.sh` |
 | `cargo xtask ci run-suites` | `xtask/src/ci/run_suites.rs` | `.github/ci/run-suites.sh` |
 | `cargo xtask ci changes` | `xtask/src/ci/changes.rs` | the `changes` filter step of `ci.yml` |
-| `cargo xtask ci runner free-disk` | `xtask/src/ci/runner.rs` | the free-disk steps of `ci.yml` (Linux and Windows) |
+| `cargo xtask ci runner free-disk` | `xtask/src/ci/runner.rs` | the Linux free-disk steps of `ci.yml` |
 | `cargo xtask ci runner prune-test-binaries` | `xtask/src/ci/runner.rs` | the `find -delete` steps of `ci.yml` |
 | `cargo xtask ci runner allow-userns` | `xtask/src/ci/runner.rs` | the `sysctl` steps of `ci.yml` and `coverage-nightly.yml` |
 | `cargo xtask ci runner apt-install` | `xtask/src/ci/runner.rs` | the `apt-get` steps of `ci.yml` |
