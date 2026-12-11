@@ -843,6 +843,8 @@ then needs a person. The gate keys on the tool name only.
   A probe refuses the call at once.
 - An approval releases one call. It never lifts an entry. It clears only
   the ask-once state.
+- An interrupted `interruptible` call adds an entry too, with the cause
+  `interrupted` (issue #3027). The workflow runs no reconcile for it.
 - A durable agent keeps the pending state of each tool in
   `AgentState.unresolved` (issue #3025). It crosses ops and
   continue-as-new, and no control op clears it. Only an op under `Enforce`
@@ -4605,6 +4607,26 @@ into its unit by that kind (issue #3022). A `no_effect` or
 shared tool. An outcome with no kind reads as `unknown` when it is an
 error, and as `effect` otherwise. A kind that the binary does not know
 fails the workflow task, so a newer worker can run it.
+
+The workflow gives a kind to each outcome that it makes itself, in such a
+run only (issue #3027):
+
+- A policy Deny, a rejection, an approval timeout, an unreadable decision,
+  a probe refusal and an interrupted approval wait are `no_effect`. So are
+  a refused authorization and an interrupted connect wait, because the
+  tool asks before it acts.
+- A tool that the workflow runs is `effect` when it acts, and `no_effect`
+  when it refuses. An inline delegation whose child does not complete, and
+  a sweep whose child fails, are `unknown`. A durable-peer Ask is `effect`
+  once its message is out.
+- An interrupt that cancels a started `interruptible` call gives
+  `unknown` with the cause `interrupted` (P4). It is never reconcilable,
+  because the tool can still be running. When the turn recorded the call
+  as confined or as a trusted read, it is `no_effect`. Under `Enforce` the
+  call adds a pending entry, so the next call of the tool asks.
+
+No history records an outcome that the workflow made, so these kinds move
+only the unit fold and the pending gate.
 
 **`attended` and waivers.** Two modifiers lower a table Ask to Allow. They
 never lower a Deny, and the pivot rule ignores them.

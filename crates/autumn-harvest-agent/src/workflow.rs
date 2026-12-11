@@ -78,6 +78,7 @@ use crate::message::{
 use crate::policy::ToolDecision;
 use crate::reversibility::kernel::{self, Gate};
 use crate::reversibility::landing::{Reached, fold, read_kind};
+use crate::reversibility::made::{self, Made};
 use crate::reversibility::metrics;
 use crate::reversibility::pending::{self, pending_decision};
 use crate::reversibility::pivot::{UnitState, pivot_load};
@@ -2470,6 +2471,56 @@ const NOT_RUN_RESET: &str =
 const NOT_RUN_STALE: &str = "the call did not run: a delegation earlier in this turn \
      changed the flow labels, so its decision is stale; call it again to get a new decision";
 
+/// How the workflow ended a call before the call acted (issue #3027).
+///
+/// Each variant holds the text that the model reads. Under the phase 2
+/// patch the outcome is `NoEffect`, by basis 1, because nothing ran.
+#[derive(Debug, Clone, Copy)]
+enum CallEnd<'a> {
+    /// A policy Deny, a probe refusal or a run rule. It holds the reason.
+    Denied(&'a str),
+    /// A reviewer rejected the call. It holds the reason.
+    Rejected(&'a str),
+    /// The decision was not a readable approval. It holds why.
+    Unreadable(&'a str),
+    /// No approval arrived within this many seconds.
+    TimedOut(u64),
+    /// An interrupt ended the approval wait.
+    InterruptedApproval,
+    /// An interrupt ended the connect wait of an authorization.
+    InterruptedAuthorization,
+}
+
+impl CallEnd<'_> {
+    /// The outcome that the model reads, with its kind in a run of `mode`.
+    fn outcome(self, mode: RevRun) -> ToolOutcome {
+        let text = match self {
+            Self::Denied(reason) => format!("denied by policy: {reason}"),
+            Self::Rejected(reason) => format!("a reviewer rejected this call: {reason}"),
+            Self::Unreadable(why) => {
+                format!("denied: the decision was not a readable approval ({why})")
+            }
+            Self::TimedOut(secs) => format!("denied: no approval arrived within {secs}s"),
+            Self::InterruptedApproval => INTERRUPTED_APPROVAL.to_owned(),
+            Self::InterruptedAuthorization => INTERRUPTED_AUTHORIZATION.to_owned(),
+        };
+        made::mark(mode, ToolOutcome::error(&text), Made::Refused)
+    }
+}
+
+/// The outcome of a call that an interrupt cancelled while it ran (P4,
+/// issue #3027).
+///
+/// `class` is the class that the turn recorded for the call. The call is
+/// `Unknown{Interrupted}` unless that class is confined or a trusted read.
+fn interrupted_call(mode: RevRun, class: Option<&CallClass>) -> ToolOutcome {
+    made::mark(
+        mode,
+        ToolOutcome::error(INTERRUPTED_CALL),
+        Made::Interrupted(class),
+    )
+}
+
 /// Act on one recorded policy decision.
 ///
 /// The recorded flow labels of the call join the tree labels when the
@@ -2494,9 +2545,7 @@ async fn decide(
             UnitStep::finish(step, tree, path.reached(&outcome));
             Ok(outcome)
         }
-        ToolDecision::Deny { reason } => {
-            Ok(ToolOutcome::error(&format!("denied by policy: {reason}")))
-        }
+        ToolDecision::Deny { reason } => Ok(CallEnd::Denied(&reason).outcome(tree.mode)),
         ToolDecision::RequireApproval { reason } => {
             gated_call(ctx, run, progress, tree, slot, call, reason).await
         }
@@ -2598,7 +2647,7 @@ async fn gated_call(
     let decision = if run.live {
         let Some(decision) = live_decision(ctx, &name, timeout).await? else {
             progress.interrupted = true;
-            return Ok(ToolOutcome::error(INTERRUPTED_APPROVAL));
+            return Ok(CallEnd::InterruptedApproval.outcome(tree.mode));
         };
         decision
     } else {
@@ -2628,16 +2677,11 @@ async fn gated_call(
             call.arguments = arguments;
             approved_call(ctx, run, progress, tree, approved, call).await
         }
-        Decision::Decided(Approval::Reject { reason }) => Ok(ToolOutcome::error(&format!(
-            "a reviewer rejected this call: {reason}"
-        ))),
-        Decision::Unreadable(why) => Ok(ToolOutcome::error(&format!(
-            "denied: the decision was not a readable approval ({why})"
-        ))),
-        Decision::TimedOut => Ok(ToolOutcome::error(&format!(
-            "denied: no approval arrived within {}s",
-            task.approval_timeout_secs
-        ))),
+        Decision::Decided(Approval::Reject { reason }) => {
+            Ok(CallEnd::Rejected(&reason).outcome(tree.mode))
+        }
+        Decision::Unreadable(why) => Ok(CallEnd::Unreadable(&why).outcome(tree.mode)),
+        Decision::TimedOut => Ok(CallEnd::TimedOut(task.approval_timeout_secs).outcome(tree.mode)),
     }
 }
 
@@ -2669,7 +2713,7 @@ async fn approved_call(
     // was not, so the call counts one refusal at most.
     if let Some(reason) = edited.as_ref().and_then(|(_, refusal)| *refusal) {
         if !tree.unit.shadow {
-            return Ok(ToolOutcome::error(&format!("denied by policy: {reason}")));
+            return Ok(CallEnd::Denied(reason).outcome(tree.mode));
         }
         let count = if reason == SPECULATIVE {
             &mut tree.rev.speculative_refusals
@@ -2834,7 +2878,7 @@ impl Path {
             Self::Ran => Reached::Ran(outcome),
             Self::Own => Reached::Own(outcome),
             Self::Asked => Reached::Asked,
-            Self::Interrupted => Reached::Interrupted,
+            Self::Interrupted => Reached::Interrupted(outcome),
             Self::Sent => Reached::Sent,
             Self::NotRun => Reached::NotRun,
         }
@@ -2922,6 +2966,20 @@ async fn live_decision(
     })
 }
 
+/// The outcome of a follow-up, notes or state memory call that the
+/// workflow ran, with its kind in a run of `mode` (issue #3027).
+///
+/// Such a tool acts only when it succeeds. Each of its errors refuses
+/// before any change, so an error is `NoEffect`.
+fn own_outcome(mode: RevRun, outcome: ToolOutcome) -> ToolOutcome {
+    let ended = if outcome.is_error {
+        Made::Refused
+    } else {
+        Made::Acted
+    };
+    made::mark(mode, outcome, ended)
+}
+
 /// Run one tool call. Returns its outcome and the path that it took.
 ///
 /// The follow-up tool, the notes tool and the delegate tool run in the
@@ -2934,7 +2992,8 @@ async fn run_tool(
     slot: Slot<'_>,
     call: ToolCall,
 ) -> Result<(ToolOutcome, Path), String> {
-    let own = |outcome: ToolOutcome| (outcome, Path::Own);
+    let mode = tree.mode;
+    let own = |outcome: ToolOutcome| (own_outcome(mode, outcome), Path::Own);
     let task = run.task;
     if let Some(settings) = task.followups.filter(|_| call.name == FOLLOWUP_TOOL) {
         let planned = followup::plan(
@@ -3034,20 +3093,52 @@ async fn run_tool(
     // Only a run that may reconcile keeps a copy of the request (issue
     // #3023). Any other run pays no clone.
     let kept = reconciles(tree.mode).then(|| request.clone());
-    let (outcome, path) = authorized_call(ctx, run, progress, slot, request).await?;
-    let Some(request) = kept.filter(|_| path == Path::Ran) else {
-        return Ok((outcome, path));
+    let (outcome, path) = authorized_call(ctx, run, progress, slot, tree.mode, request).await?;
+    let outcome = match kept {
+        Some(request) => settle_call(ctx, task, tree, slot, request, outcome, path).await?,
+        None => outcome,
     };
+    Ok((outcome, path))
+}
+
+/// Settle the outcome of a dispatched call in a run that may reconcile.
+///
+/// A call that ran settles its unknown outcome (issue #3023). An
+/// interrupted call is never reconcilable, because its tool can still be
+/// running, so it skips the reconcile (P4, issue #3027). Each of the two
+/// then adds its entry to the pending state (issue #3024). Any other path
+/// keeps its outcome.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed reconcile, such as a
+/// cancel.
+async fn settle_call(
+    ctx: &WorkflowContext,
+    task: &AgentTask,
+    tree: &mut Tree,
+    slot: Slot<'_>,
+    request: ToolCallRequest,
+    outcome: ToolOutcome,
+    path: Path,
+) -> Result<ToolOutcome, String> {
+    if !matches!(path, Path::Ran | Path::Interrupted) {
+        return Ok(outcome);
+    }
     let call = Called {
         tool: request.call.name.clone(),
         id: request.call.id.clone(),
         step: request.step,
     };
-    let outcome = settle_unknown(ctx, task, tree.mode, request, outcome).await?;
+    let outcome = if path == Path::Ran {
+        settle_unknown(ctx, task, tree.mode, request, outcome).await?
+    } else {
+        outcome
+    };
     let held = !tree.unresolved.is_empty();
     note_unresolved(tree, slot, call, &outcome);
     mark_unresolved(ctx, held, &tree.unresolved);
-    Ok((outcome, path))
+    Ok(outcome)
 }
 
 /// Keep the search attribute [`UNKNOWN_OUTCOME_ATTR`] in step with the
@@ -3192,18 +3283,21 @@ async fn reconcile_call(ctx: &WorkflowContext, request: ReconcileRequest) -> Res
 /// ends.
 ///
 /// Returns the outcome and its path. A call that ends on an authorization
-/// ask took [`Path::Asked`], because the tool asks before it acts.
+/// ask took [`Path::Asked`], because the tool asks before it acts. Under
+/// the phase 2 patch of `mode` a refused or interrupted connect wait is
+/// `NoEffect` for the same reason (issue #3027).
 async fn authorized_call(
     ctx: &WorkflowContext,
     run: Run<'_>,
     progress: &mut Progress,
     slot: Slot<'_>,
+    mode: RevRun,
     mut request: ToolCallRequest,
 ) -> Result<(ToolOutcome, Path), String> {
     let task = run.task;
     let can_wait = task.probe.is_none() && !task.unattended;
     loop {
-        let (outcome, path) = dispatch(ctx, run, progress, slot, request.clone()).await?;
+        let (outcome, path) = dispatch(ctx, run, progress, slot, mode, request.clone()).await?;
         let Some(asked) = outcome.authorization.clone() else {
             return Ok((outcome, path));
         };
@@ -3219,7 +3313,7 @@ async fn authorized_call(
             } else {
                 "this run cannot wait for the user to connect the account".to_owned()
             };
-            return Ok((authorization_refused(&asked, &why), Path::Asked));
+            return Ok((authorization_refused(mode, &asked, &why), Path::Asked));
         }
         let wait = Wait {
             slot,
@@ -3230,12 +3324,13 @@ async fn authorized_call(
         let (end, why) = await_authorization(ctx, run, progress, wait).await?;
         if end == WaitEnd::Interrupted {
             progress.interrupted = true;
-            return Ok((ToolOutcome::error(INTERRUPTED_AUTHORIZATION), Path::Asked));
+            let outcome = CallEnd::InterruptedAuthorization.outcome(mode);
+            return Ok((outcome, Path::Asked));
         }
         match authorization::resume_step(end) {
             ResumeStep::Retry => request.authorization_waits = waits.saturating_add(1),
             ResumeStep::Refuse => {
-                return Ok((authorization_refused(&asked, &why), Path::Asked));
+                return Ok((authorization_refused(mode, &asked, &why), Path::Asked));
             }
         }
     }
@@ -3244,12 +3339,15 @@ async fn authorized_call(
 /// Run one tool-call activity, and adopt the workspace head it made.
 ///
 /// Only a tool that opts in races an interrupt. Any other call runs to its
-/// end, because its side effect may be half done.
+/// end, because its side effect may be half done. An interrupted call may
+/// be half done too, so under the phase 2 patch of `mode` its kind is
+/// `Unknown{Interrupted}` (P4, issue #3027).
 async fn dispatch(
     ctx: &WorkflowContext,
     run: Run<'_>,
     progress: &mut Progress,
     slot: Slot<'_>,
+    mode: RevRun,
     request: ToolCallRequest,
 ) -> Result<(ToolOutcome, Path), String> {
     if run.live && slot.interruptible {
@@ -3265,7 +3363,7 @@ async fn dispatch(
             return Ok((adopt_workspace(progress, outcome), Path::Ran));
         }
         progress.interrupted = true;
-        return Ok((ToolOutcome::error(INTERRUPTED_CALL), Path::Interrupted));
+        return Ok((interrupted_call(mode, slot.class), Path::Interrupted));
     }
     let outcome = call_tool(ctx, request).await?;
     Ok((adopt_workspace(progress, outcome), Path::Ran))
@@ -3292,10 +3390,13 @@ fn authorization_gate(ctx: &WorkflowContext) -> Result<bool, String> {
 }
 
 /// The answer of a call that does not run again. The model reads the link.
-fn authorization_refused(asked: &AuthorizationRequest, why: &str) -> ToolOutcome {
+///
+/// The tool asks before it acts, so under the phase 2 patch of `mode` the
+/// outcome is `NoEffect` (issue #3027).
+fn authorization_refused(mode: RevRun, asked: &AuthorizationRequest, why: &str) -> ToolOutcome {
     let mut outcome = ToolOutcome::error(AUTHORIZATION_REQUIRED);
     outcome.content = asked.refusal(why);
-    outcome
+    made::mark(mode, outcome, Made::Refused)
 }
 
 /// Send the notice of one connect wait, then wait for the answer.
@@ -3591,7 +3692,7 @@ async fn delegate(
         Ok(admitted) => admitted,
         Err((refusal, name)) => {
             let refused = refuse_delegation(agent, tree, refusal, &name);
-            return Ok((refused, Path::NotRun));
+            return Ok((made::mark(tree.mode, refused, Made::Refused), Path::NotRun));
         }
     };
     let Admitted {
@@ -3611,7 +3712,7 @@ async fn delegate(
     if sample.is_some() {
         let refusal = Refusal::StrategyNeedsDurablePeer;
         let refused = refuse_delegation(agent, tree, refusal, &peer.name);
-        return Ok((refused, Path::NotRun));
+        return Ok((made::mark(tree.mode, refused, Made::Refused), Path::NotRun));
     }
     tree.delegations = tree.delegations.saturating_add(1);
     let run_id = format!("{}:d{}", tree.root, tree.delegations);
@@ -3664,10 +3765,25 @@ async fn delegate(
         "stop": stop,
     });
     AnswerRoom::of(ctx, task).put(tree, peer, &mut outcome, &child.last_text);
-    let outcome = outcome.to_string();
+    let outcome = inline_outcome(tree.mode, outcome.to_string(), stop, child.interrupted);
+    Ok((outcome, Path::Own))
+}
+
+/// The outcome of an inline delegation whose child ended at `stop`.
+///
+/// Under the phase 2 patch of `mode` a completed child is `Effect`. Any
+/// other end may follow a child call that acted, so it is `Unknown` (issue
+/// #3027). The cause is `Interrupted` when an interrupt ended the child.
+fn inline_outcome(
+    mode: RevRun,
+    content: String,
+    stop: AgentStop,
+    interrupted: bool,
+) -> ToolOutcome {
+    let completed = stop == AgentStop::Completed;
     let outcome = ToolOutcome {
-        content: outcome,
-        is_error: stop != AgentStop::Completed,
+        content,
+        is_error: !completed,
         workspace: None,
         authorization: None,
         class: None,
@@ -3676,7 +3792,14 @@ async fn delegate(
         kind: None,
         unknown: None,
     };
-    Ok((outcome, Path::Own))
+    let ended = if completed {
+        Made::Acted
+    } else if interrupted {
+        Made::InDoubt(UnknownCause::Interrupted)
+    } else {
+        Made::InDoubt(UnknownCause::ToolError)
+    };
+    made::mark(mode, outcome, ended)
 }
 
 /// Run one `sweep` call as an `agent_sweep` child (issue #2716).
@@ -3699,7 +3822,13 @@ async fn sweep(
     settings: &SweepTool,
     call: &ToolCall,
 ) -> Result<(ToolOutcome, Path), String> {
-    let refused = |reason: &str| Ok((ToolOutcome::error(reason), Path::NotRun));
+    // Under the phase 2 patch a refusal is `NoEffect`, a started sweep is
+    // `Effect`, and a failed one is `Unknown` (issue #3027).
+    let mode = tree.mode;
+    let refused = |reason: &str| {
+        let outcome = made::mark(mode, ToolOutcome::error(reason), Made::Refused);
+        Ok((outcome, Path::NotRun))
+    };
     // A probe runs no child. A draw never gets the tool, so this is a second
     // fence.
     if task.probe.is_some() || task.draw.is_some() {
@@ -3751,6 +3880,7 @@ async fn sweep(
         Err(error) => {
             let error = crate::harness::truncate(&error, MAX_SWEEP_REASON_BYTES);
             let outcome = ToolOutcome::error(&format!("the sweep failed: {error}"));
+            let outcome = made::mark(mode, outcome, Made::InDoubt(UnknownCause::ToolError));
             return Ok((outcome, Path::Sent));
         }
     };
@@ -3763,7 +3893,10 @@ async fn sweep(
     progress.add_cost(report.totals.cost_usd_micros);
     let result = sweep_tool::result_of(&planned.labels, &report, ceiling);
     let content = serde_json::to_string(&result).map_err(|err| err.to_string())?;
-    Ok((ToolOutcome::ok(content), Path::Sent))
+    Ok((
+        made::mark(mode, ToolOutcome::ok(content), Made::Acted),
+        Path::Sent,
+    ))
 }
 
 /// Give the sweep `input` the speculative rule of a run in `mode` (issue
@@ -4186,7 +4319,11 @@ async fn durable_peer(
     peer: &Peer,
     ask: Ask,
 ) -> Result<(ToolOutcome, Path), String> {
-    let not_run = |outcome: ToolOutcome| Ok((outcome, Path::NotRun));
+    // Under the phase 2 patch a refusal before the send is `NoEffect`, and
+    // a sent message is `Effect` whatever the reply (issue #3027).
+    let mode = tree.mode;
+    let not_run =
+        |outcome: ToolOutcome| Ok((made::mark(mode, outcome, Made::Refused), Path::NotRun));
     let target = peer.agent.as_deref().and_then(|id| AgentId::parse(id).ok());
     let Some(target) = target else {
         return not_run(refuse(agent, tree, Refusal::PeerUnavailable, &peer.name));
@@ -4288,7 +4425,8 @@ async fn durable_peer(
         key,
         verdict_text,
     };
-    Ok((peer_outcome(room, tree, peer, sent, outcome), Path::Sent))
+    let outcome = peer_outcome(room, tree, peer, sent, outcome);
+    Ok((made::mark(mode, outcome, Made::Acted), Path::Sent))
 }
 
 /// What a `delegate` call asks a durable peer.
@@ -5755,6 +5893,12 @@ mod tests {
         unknown_outcome: false,
     };
 
+    /// The mode of an opted-in run under an `Enforce` ceiling.
+    const ENFORCE: RevRun = RevRun {
+        mode: RevMode::Enforce,
+        ..SHADOW
+    };
+
     /// Counters that hold only `units`.
     fn units(units: u64) -> RevCounters {
         RevCounters {
@@ -5943,6 +6087,228 @@ mod tests {
         outcome.kind = Some(OutcomeKind::Other);
         let step = UnitStep::start(&mut tree, slot, "email", false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+    }
+
+    /// The runs of issue #3027: each mode, with and without the phase 2
+    /// patch. Only the last two get a kind.
+    const MADE_RUNS: [(RevRun, bool); 5] = [
+        (RevRun::OFF, false),
+        (SHADOW, false),
+        (ENFORCE, false),
+        (
+            RevRun {
+                unknown_outcome: true,
+                ..SHADOW
+            },
+            true,
+        ),
+        (
+            RevRun {
+                unknown_outcome: true,
+                ..ENFORCE
+            },
+            true,
+        ),
+    ];
+
+    /// Issue #3027, one case for each outcome that the workflow makes for
+    /// a call that did not act. Under the patch each one is `NoEffect`. Any
+    /// other run gets no kind. The text stays the same in every run.
+    #[test]
+    fn each_refusal_that_the_workflow_makes_has_no_effect() {
+        use crate::authorization::AuthorizationRequest;
+        use crate::reversibility::OutcomeKind;
+        let asked = AuthorizationRequest::new("github");
+        for (mode, patched) in MADE_RUNS {
+            let cases = [
+                (
+                    CallEnd::Denied("no").outcome(mode),
+                    "denied by policy: no".to_owned(),
+                ),
+                (
+                    CallEnd::Rejected("wrong file").outcome(mode),
+                    "a reviewer rejected this call: wrong file".to_owned(),
+                ),
+                (
+                    CallEnd::Unreadable("not json").outcome(mode),
+                    "denied: the decision was not a readable approval (not json)".to_owned(),
+                ),
+                (
+                    CallEnd::TimedOut(30).outcome(mode),
+                    "denied: no approval arrived within 30s".to_owned(),
+                ),
+                (
+                    CallEnd::InterruptedApproval.outcome(mode),
+                    INTERRUPTED_APPROVAL.to_owned(),
+                ),
+                (
+                    CallEnd::InterruptedAuthorization.outcome(mode),
+                    INTERRUPTED_AUTHORIZATION.to_owned(),
+                ),
+            ];
+            for (outcome, text) in cases {
+                assert_eq!(outcome.content, ToolOutcome::error(&text).content);
+                assert!(outcome.is_error, "{text}");
+                let kind = patched.then_some(OutcomeKind::NoEffect);
+                assert_eq!(outcome.kind, kind, "{mode:?}: {text}");
+                assert_eq!(outcome.unknown, None, "{text}");
+            }
+            let refused = authorization_refused(mode, &asked, "no wait");
+            let mut bare = ToolOutcome::error(AUTHORIZATION_REQUIRED);
+            bare.content = asked.refusal("no wait");
+            assert_eq!(refused.content, bare.content);
+            assert_eq!(refused.kind, patched.then_some(OutcomeKind::NoEffect));
+        }
+    }
+
+    /// Issue #3027. A probe refusal of the pending gate is a Deny, so the
+    /// workflow makes the `NoEffect` outcome of a Deny for it.
+    #[test]
+    fn a_probe_refusal_of_the_pending_gate_has_no_effect() {
+        use crate::reversibility::OutcomeKind;
+        use crate::reversibility::kernel::{PendingEvent, PendingTool, fold_pending};
+        let entry = Unresolved {
+            signal: "tool_reconcile:0:0:c1".to_owned(),
+            step: 0,
+            call_id: "c1".to_owned(),
+            cause: UnknownCause::Timeout,
+        };
+        let pending = fold_pending(
+            PendingTool::default(),
+            PendingEvent::Outcome {
+                kind: OutcomeKind::Unknown,
+                mode: RevMode::Enforce,
+                entry,
+            },
+        );
+        let decision = pending_decision(ToolDecision::Allow, Some(&pending), "send_x", true);
+        let ToolDecision::Deny { reason } = decision else {
+            panic!("a probe refuses at once: {decision:?}");
+        };
+        let mode = RevRun {
+            unknown_outcome: true,
+            ..ENFORCE
+        };
+        let outcome = CallEnd::Denied(&reason).outcome(mode);
+        assert_eq!(outcome.kind, Some(OutcomeKind::NoEffect));
+        assert!(outcome.content.contains("tool_reconcile:0:0:c1"));
+    }
+
+    /// P4 (issue #3027). An interrupted call is `Unknown{Interrupted}` and
+    /// never reconcilable. A call that the turn recorded as confined or as
+    /// a trusted read is `NoEffect`. A call with no recorded class is
+    /// `Unknown`. The text is the old cancel text in every run.
+    #[test]
+    fn an_interrupted_call_is_unknown_unless_confined_or_a_trusted_read() {
+        use crate::reversibility::{Basis, OutcomeKind, Reversibility, UnknownOutcome};
+        use crate::tool::ToolEffect;
+        let app = CallClass::new(ToolEffect::Write, Reversibility::Clean, Basis::Declared);
+        let app_read = CallClass::new(ToolEffect::ReadOnly, Reversibility::Clean, Basis::Declared);
+        let read = CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        let mut confined = CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        confined.confined = true;
+        let unknown = Some(UnknownOutcome {
+            cause: UnknownCause::Interrupted,
+            reconcilable: false,
+            attempt: 1,
+        });
+        for (mode, patched) in MADE_RUNS {
+            for (class, kind, facts) in [
+                (None, OutcomeKind::Unknown, unknown),
+                (Some(&app), OutcomeKind::Unknown, unknown),
+                (Some(&app_read), OutcomeKind::Unknown, unknown),
+                (Some(&read), OutcomeKind::NoEffect, None),
+                (Some(&confined), OutcomeKind::NoEffect, None),
+            ] {
+                let outcome = interrupted_call(mode, class);
+                assert_eq!(
+                    outcome.content,
+                    ToolOutcome::error(INTERRUPTED_CALL).content
+                );
+                assert_eq!(outcome.kind, patched.then_some(kind), "{mode:?} {class:?}");
+                let facts = facts.filter(|_| patched);
+                assert_eq!(outcome.unknown, facts, "{mode:?} {class:?}");
+            }
+        }
+    }
+
+    /// Issue #3027. An inline delegation is `Effect` when its child
+    /// completes. Any other end is `Unknown`, with the cause `Interrupted`
+    /// when an interrupt ended the child.
+    #[test]
+    fn an_inline_delegation_has_the_kind_of_its_child_end() {
+        use crate::reversibility::OutcomeKind;
+        for (mode, patched) in MADE_RUNS {
+            let done = inline_outcome(mode, "{}".to_owned(), AgentStop::Completed, false);
+            assert!(!done.is_error);
+            assert_eq!(done.kind, patched.then_some(OutcomeKind::Effect));
+            for (interrupted, cause) in [
+                (false, UnknownCause::ToolError),
+                (true, UnknownCause::Interrupted),
+            ] {
+                let ended = inline_outcome(
+                    mode,
+                    "{}".to_owned(),
+                    AgentStop::StepsExhausted,
+                    interrupted,
+                );
+                assert!(ended.is_error);
+                assert_eq!(ended.kind, patched.then_some(OutcomeKind::Unknown));
+                let facts = ended.unknown.map(|facts| (facts.cause, facts.reconcilable));
+                assert_eq!(facts, patched.then_some((cause, false)), "{mode:?}");
+            }
+        }
+    }
+
+    /// Issue #3027. Under the patch an interrupted shared call lands
+    /// `Unknown`, which is P, and commits the unit. A call that the turn
+    /// recorded as a trusted read lands nothing.
+    #[test]
+    fn an_interrupted_shared_call_commits_the_unit() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let email = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let read = CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        for (class, phase) in [(email, Phase::Committed), (read, Phase::Open)] {
+            let bound = Bound {
+                class: Some(class.clone()),
+                table: Gate::Allow,
+                refused: false,
+            };
+            let slot = Slot {
+                bound: Some(&bound),
+                class: Some(&class),
+                ..Slot::round(0, 0)
+            };
+            let mode = RevRun {
+                unknown_outcome: true,
+                ..SHADOW
+            };
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            tree.unit = UnitState::first(mode, &mut tree.rev);
+            let outcome = interrupted_call(mode, slot.class);
+            let step = UnitStep::start(&mut tree, slot, "tool", false);
+            UnitStep::finish(step, &mut tree, Path::Interrupted.reached(&outcome));
+            assert_eq!(tree.unit.phase, phase, "{class:?}");
+        }
     }
 
     /// Issue #3024. Only a run under `Enforce` that passed the phase 2

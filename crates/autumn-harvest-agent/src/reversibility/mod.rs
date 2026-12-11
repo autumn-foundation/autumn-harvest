@@ -112,6 +112,9 @@
 //!   call of its tool (issue #3024). The module `pending` keeps the entries
 //!   of each tool, drains each [`ReconcileAnswer`] on its
 //!   [`reconcile_signal`], and applies the kernel gate to the decision.
+//! - The workflow gives a kind to each outcome that it makes itself: its
+//!   refusals, an interrupted call (P4) and a workflow-run tool (issue
+//!   #3027). The module `made` holds the rule, behind the same patch.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -128,6 +131,7 @@ mod demotion;
 pub mod kernel;
 pub(crate) mod landing;
 mod lint;
+pub(crate) mod made;
 mod marker;
 pub(crate) mod metrics;
 mod mode;

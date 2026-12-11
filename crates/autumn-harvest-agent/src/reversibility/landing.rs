@@ -38,8 +38,9 @@ pub enum Reached<'a> {
     /// `authorization`, a refused connect or an interrupted connect wait.
     /// A tool asks before it acts, so the ask changes nothing.
     Asked,
-    /// An interrupt won the race against the started call.
-    Interrupted,
+    /// An interrupt won the race against the started call. The outcome is
+    /// the one that the workflow made for it (P4, issue #3027).
+    Interrupted(&'a ToolOutcome),
     /// The tool-call activity ran the call and returned this outcome.
     Ran(&'a ToolOutcome),
     /// The workflow ran a tool of its own and returned this outcome. The
@@ -69,7 +70,7 @@ pub enum Reached<'a> {
 pub const fn landed_v1(reached: &Reached<'_>) -> Landed {
     match reached {
         Reached::NotRun | Reached::Asked => Landed::Nothing,
-        Reached::Interrupted => Landed::Unknown,
+        Reached::Interrupted(_) => Landed::Unknown,
         Reached::Sent => Landed::Effect,
         Reached::Ran(outcome) => {
             if !outcome.is_error && outcome.class.is_some() {
@@ -194,9 +195,11 @@ const fn unknown_cause() -> ! {
 /// - `Unknown` lands [`Landed::Unknown`], so the unit fold reads it as P.
 ///
 /// A workflow-run tool takes its bound as its class, so its `Effect` always
-/// lands. Any other path, and any call of a run without the patch, keeps
-/// [`landed_v1`]. A missing kind maps by the rule of #2995, which equals
-/// [`landed_v1`] on the same outcome.
+/// lands. An interrupted call lands by the kind that the workflow made for
+/// it (P4, issue #3027). `Unknown` is P for a shared call, and `NoEffect`
+/// lands nothing. Any other path, and any call of a run without the patch,
+/// keeps [`landed_v1`]. A missing kind maps by the rule of #2995, which
+/// equals [`landed_v1`] on the same outcome.
 ///
 /// # Panics
 ///
@@ -205,8 +208,10 @@ const fn unknown_cause() -> ! {
 pub fn landed(reached: &Reached<'_>, run: RevRun) -> Landed {
     let (outcome, classed) = match reached {
         Reached::Ran(outcome) => (*outcome, outcome.class.is_some()),
-        Reached::Own(outcome) => (*outcome, true),
-        Reached::NotRun | Reached::Asked | Reached::Interrupted | Reached::Sent => {
+        // An interrupted call never reads `Effect`, so its class does not
+        // matter.
+        Reached::Own(outcome) | Reached::Interrupted(outcome) => (*outcome, true),
+        Reached::NotRun | Reached::Asked | Reached::Sent => {
             return landed_v1(reached);
         }
     };
@@ -265,7 +270,7 @@ pub fn fold(
         Reached::Ran(outcome) => outcome.class.as_ref().or(bound),
         Reached::NotRun
         | Reached::Asked
-        | Reached::Interrupted
+        | Reached::Interrupted(_)
         | Reached::Own(_)
         | Reached::Sent => bound,
     };
@@ -422,10 +427,11 @@ mod tests {
         let effect = ran(Some(pivot()), false);
         let error = ran(Some(pivot()), true);
         let dropped = ran(None, false);
+        let interrupted = ran(None, true);
         let cases = [
             (Reached::NotRun, Landed::Nothing),
             (Reached::Asked, Landed::Nothing),
-            (Reached::Interrupted, Landed::Unknown),
+            (Reached::Interrupted(&interrupted), Landed::Unknown),
             (Reached::Ran(&effect), Landed::Effect),
             (Reached::Ran(&error), Landed::Unknown),
             (Reached::Ran(&dropped), Landed::Unknown),
@@ -498,8 +504,9 @@ mod tests {
             (Some(Role::P), true),
             "an R error lands Unknown, which is P"
         );
+        let interrupted = ran(None, true);
         assert_eq!(
-            fold_v1(Some(&pivot()), &Reached::Interrupted, false),
+            fold_v1(Some(&pivot()), &Reached::Interrupted(&interrupted), false),
             (Some(Role::P), false)
         );
         let unapproved = ran(Some(pivot()), false);
@@ -743,16 +750,18 @@ mod tests {
                 "without the patch the phase 1 landing stays: {outcome:?}"
             );
         }
-        // A workflow-run tool has no kind yet, so its landing stays.
+        // A workflow-run tool with no kind maps by the rule of #2995,
+        // which equals its landing of phase 1.
         for is_error in [false, true] {
             let own = ran(None, is_error);
             let reached = Reached::Own(&own);
             assert_eq!(landed(&reached, on), landed_v1(&reached));
         }
+        let interrupted = ran(None, true);
         for reached in [
             Reached::NotRun,
             Reached::Asked,
-            Reached::Interrupted,
+            Reached::Interrupted(&interrupted),
             Reached::Sent,
         ] {
             assert_eq!(landed(&reached, on), landed_v1(&reached), "{reached:?}");
@@ -801,6 +810,78 @@ mod tests {
         assert_eq!(
             fold(Some(&write), &reached, false, run(RevMode::Enforce, false)),
             (Some(Role::P), true)
+        );
+    }
+
+    /// P4 (issue #3027). Under the patch an interrupted call lands by the
+    /// kind that the workflow made for it. `Unknown{Interrupted}` is P for
+    /// a shared call, and a Local bound stays Local. A call that the turn
+    /// recorded as confined or as a trusted read is `NoEffect`, so it
+    /// lands nothing. Without the patch the call lands `Unknown`, as in
+    /// phase 1.
+    #[test]
+    fn an_interrupted_call_lands_by_its_kind() {
+        let on = run(RevMode::Enforce, true);
+        let mut unknown = ran(None, true);
+        unknown.kind = Some(OutcomeKind::Unknown);
+        unknown.unknown = Some(facts(UnknownCause::Interrupted, false));
+        let mut no_effect = ran(None, true);
+        no_effect.kind = Some(OutcomeKind::NoEffect);
+        let shared = CallClass::new(ToolEffect::Write, Reversibility::Clean, Basis::Declared);
+        for (bound, role, phase) in [
+            (pivot(), Some(Role::P), Phase::Committed),
+            (shared, Some(Role::P), Phase::Committed),
+            (local(), Some(Role::Local), Phase::Open),
+        ] {
+            let folded = fold(Some(&bound), &Reached::Interrupted(&unknown), false, on);
+            assert_eq!(folded, (role, false), "{bound:?}");
+            assert_eq!(settle(Phase::Open, folded.0, folded.1), phase, "{bound:?}");
+        }
+        assert_eq!(
+            fold(Some(&pivot()), &Reached::Interrupted(&no_effect), false, on),
+            (None, false),
+            "a confined call or a trusted read lands nothing"
+        );
+        assert_eq!(
+            fold(
+                Some(&pivot()),
+                &Reached::Interrupted(&no_effect),
+                false,
+                run(RevMode::Enforce, false)
+            ),
+            (Some(Role::P), false),
+            "without the patch an interrupted call lands Unknown"
+        );
+    }
+
+    /// Issue #3027. Under the patch a workflow-run tool lands by the kind
+    /// that the workflow made for it. A refusal lands nothing, so a failed
+    /// plan of a follow-up keeps the phase. A failed child lands `Unknown`.
+    #[test]
+    fn a_workflow_run_tool_lands_by_its_kind() {
+        let on = run(RevMode::Shadow, true);
+        let mut refused = ran(None, true);
+        refused.kind = Some(OutcomeKind::NoEffect);
+        let mut acted = ran(None, false);
+        acted.kind = Some(OutcomeKind::Effect);
+        let mut in_doubt = ran(None, true);
+        in_doubt.kind = Some(OutcomeKind::Unknown);
+        in_doubt.unknown = Some(facts(UnknownCause::ToolError, false));
+        for (outcome, landing) in [
+            (&refused, Landed::Nothing),
+            (&acted, Landed::Effect),
+            (&in_doubt, Landed::Unknown),
+        ] {
+            assert_eq!(landed(&Reached::Own(outcome), on), landing, "{outcome:?}");
+        }
+        assert_eq!(
+            fold(Some(&pivot()), &Reached::Own(&refused), false, on),
+            (None, false)
+        );
+        assert_eq!(
+            landed(&Reached::Own(&refused), run(RevMode::Shadow, false)),
+            Landed::Unknown,
+            "without the patch an error of a workflow-run tool lands Unknown"
         );
     }
 }

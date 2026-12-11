@@ -5924,3 +5924,295 @@ mod pending_state {
         .await;
     }
 }
+
+/// Issue #3027: the outcome kinds that the workflow makes, and P4.
+///
+/// The record row of section 9: a `Refused` error of a compiled-in `Write`
+/// tool gives `NoEffect` and no entry. A tool error gives `Unknown`. An
+/// interrupted shared call is P. Each durable agent runs under `Enforce`
+/// with the phase 2 patch, and each run replays strictly.
+#[cfg(feature = "sqlite")]
+mod interrupted_calls {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest::types::ExecutionId;
+    use autumn_harvest_agent::approval::approval_call_id;
+    use autumn_harvest_agent::reversibility::{Reversibility, UnknownCause};
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentId, AgentOp, AgentProfile, AgentState, Approval, ErrorKind,
+        FnTool, RevMode, Rule, Tool, ToolEffect, ToolRules, Urgency, agent_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use jiff::Timestamp;
+    use serde_json::{Value, json};
+    use tokio::sync::Notify;
+
+    use super::pending_gate::notice_reason;
+    use crate::common::{Reply, ScriptedModel, answer, calls, runtime};
+
+    /// The app tool that an interrupt can cancel.
+    const EDIT: &str = "edit";
+
+    /// The app tool that refuses its input.
+    const CHECK: &str = "check";
+
+    /// The app tool that fails after it may have acted.
+    const SEND: &str = "send";
+
+    /// An app tool that declares `Clean` at `Write`. It opts in to
+    /// interrupts. Its first run tells `started`, then
+    /// hangs until the drive drops it.
+    fn edit(runs: Arc<AtomicUsize>, started: Arc<Notify>) -> Arc<dyn Tool> {
+        FnTool::new(EDIT, "Edit a file.", json!({"type": "object"}), move |_| {
+            let run = runs.fetch_add(1, Ordering::SeqCst);
+            let started = Arc::clone(&started);
+            async move {
+                if run == 0 {
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(json!("edited"))
+            }
+        })
+        .effect(ToolEffect::Write)
+        .reversibility(Reversibility::Clean)
+        .interruptible()
+        .shared()
+    }
+
+    /// An app `Write` tool that fails each call with an error of `kind`.
+    fn failing(name: &str, kind: ErrorKind) -> Arc<dyn Tool> {
+        FnTool::new(
+            name,
+            "Act once.",
+            json!({"type": "object"}),
+            move |_| async move { Err::<Value, _>(AgentError::new(kind, "it failed")) },
+        )
+        .effect(ToolEffect::Write)
+        .shared()
+    }
+
+    /// The tools of one agent: the hanging edit, the refusing check and
+    /// the failing send.
+    struct Tools {
+        runs: Arc<AtomicUsize>,
+        started: Arc<Notify>,
+    }
+
+    impl Tools {
+        fn new() -> Self {
+            Self {
+                runs: Arc::new(AtomicUsize::new(0)),
+                started: Arc::new(Notify::new()),
+            }
+        }
+
+        fn runs(&self) -> usize {
+            self.runs.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A harness whose `clerk` agent opts in to `Enforce` and continues as
+    /// new after each op.
+    fn harness(replies: Vec<Reply>, tools: &Tools) -> AgentHarness {
+        let mut clerk = AgentProfile::new("clerk").max_ops_per_run(1);
+        clerk.reversibility = Some(RevMode::Enforce);
+        AgentHarness::new(ScriptedModel::new(replies))
+            .tool(edit(Arc::clone(&tools.runs), Arc::clone(&tools.started)))
+            .tool(failing(CHECK, ErrorKind::Refused))
+            .tool(failing(SEND, ErrorKind::Tool))
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .agent(clerk)
+            .enforce_ceiling_for_tests()
+    }
+
+    /// One approval wait: the call id and the notice reason.
+    type Wait = (String, String);
+
+    /// The outcome of one drive step.
+    enum Step {
+        /// The run reached a block that is not an approval.
+        Settled,
+        /// The edit started and hangs, so the drive was dropped.
+        Hung,
+    }
+
+    /// Drive `agent` and approve each call that waits. With `hang` set,
+    /// the drive is dropped once the edit starts. Each execution goes in
+    /// `runs`, and each wait in `waits`.
+    async fn drive(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+        hang: Option<&Notify>,
+        runs: &mut Vec<ExecutionId>,
+        waits: &mut Vec<Wait>,
+    ) -> Step {
+        let mut exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        for _ in 0..64 {
+            if !runs.contains(&exec) {
+                runs.push(exec);
+            }
+            let state = match hang {
+                Some(started) => tokio::select! {
+                    state = rt.run_until_blocked_as_of(exec, Timestamp::now()) => state.unwrap(),
+                    () = started.notified() => return Step::Hung,
+                },
+                None => rt
+                    .run_until_blocked_as_of(exec, Timestamp::now())
+                    .await
+                    .unwrap(),
+            };
+            match state {
+                RunState::ContinuedAsNew(next) => exec = next,
+                RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                    let id = approval_call_id(&signal).unwrap().to_owned();
+                    waits.push((id, notice_reason(rt, exec, &signal)));
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                RunState::InProgress => tokio::time::sleep(Duration::from_millis(5)).await,
+                _ => return Step::Settled,
+            }
+        }
+        panic!("the agent did not settle");
+    }
+
+    /// The state of `agent`. The query is boxed, so the future is `Send`.
+    fn state(
+        rt: &SqliteRuntime,
+        agent: &AgentId,
+    ) -> impl Future<Output = AgentState> + Send + 'static {
+        let query = Box::pin(sqlite::state(rt, agent));
+        async move { query.await.unwrap().expect("the agent runs") }
+    }
+
+    /// The recorded kind of each tool-call outcome in `events`.
+    fn kinds(events: &[WorkflowEvent]) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityCompleted { output, .. }
+                    if output.get("is_error").is_some() =>
+                {
+                    Some(output["kind"].clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// End `agent`, then replay each of its runs strictly. Returns the
+    /// histories.
+    async fn end_and_replay(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+        runs: &[ExecutionId],
+    ) -> Vec<WorkflowEvent> {
+        sqlite::delete(rt, agent, None).unwrap();
+        sqlite::drive(rt, agent).await.unwrap();
+        let mut all = Vec::new();
+        for exec in runs {
+            let events = rt.load_history(*exec).unwrap();
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_info()])
+                .with_workflow_id(agent.as_str())
+                .with_state(harness(Vec::new(), &Tools::new()))
+                .with_execution_id(*exec)
+                .replay_from_events(events.clone())
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+            all.extend(events);
+        }
+        all
+    }
+
+    /// The first half of the record row. A `Refused` error of a
+    /// compiled-in `Write` tool records `NoEffect` and adds no entry. A
+    /// tool error records `Unknown` and adds one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_adds_no_entry_and_a_tool_error_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            calls(&[("k1", CHECK, json!({}))], 1),
+            calls(&[("s1", SEND, json!({}))], 1),
+            answer("tried", 1),
+        ];
+        let tools = Tools::new();
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, &tools));
+        let agent = AgentId::new("clerk", "k-1").unwrap();
+        let (mut runs, mut waits) = (Vec::new(), Vec::new());
+        sqlite::send(&mut rt, &agent, &AgentOp::message("check, then send"), None).unwrap();
+        drive(&mut rt, &agent, None, &mut runs, &mut waits).await;
+
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("tried"));
+        let held: Vec<&str> = after.unresolved.keys().map(String::as_str).collect();
+        assert_eq!(held, [SEND], "{:?}", after.unresolved);
+        assert_eq!(
+            after.unresolved[SEND].entries[0].cause,
+            UnknownCause::ToolError
+        );
+        let events = end_and_replay(&mut rt, &agent, &runs).await;
+        assert_eq!(kinds(&events), [json!("no_effect"), json!("unknown")]);
+    }
+
+    /// The second half of the record row, and P4. An interrupt cancels a
+    /// started `edit`. The call is `Unknown{Interrupted}`, so its role is
+    /// P, and the tool never runs it again.
+    ///
+    /// Under `Enforce` the call adds a pending entry, which crosses the
+    /// op. The interrupt message runs as the next op. Its call of `edit`
+    /// asks, and the reason names the entry. The approval releases the
+    /// call and keeps the entry.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_interrupted_shared_call_is_p() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = vec![
+            calls(&[("e1", EDIT, json!({"line": 1}))], 1),
+            calls(&[("e2", EDIT, json!({"line": 2}))], 1),
+            answer("edited", 1),
+        ];
+        let tools = Tools::new();
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, &tools));
+        let agent = AgentId::new("clerk", "e-1").unwrap();
+        let (mut runs, mut waits) = (Vec::new(), Vec::new());
+        sqlite::send(&mut rt, &agent, &AgentOp::message("edit it"), None).unwrap();
+        let step = drive(&mut rt, &agent, Some(&tools.started), &mut runs, &mut waits).await;
+        assert!(matches!(step, Step::Hung), "the edit started");
+
+        let urgent = AgentOp::urgent("edit line 2 instead", "m-2", Urgency::Interrupt);
+        sqlite::send(&mut rt, &agent, &urgent, Some("m-2")).unwrap();
+        drive(&mut rt, &agent, None, &mut runs, &mut waits).await;
+
+        let after = state(&rt, &agent).await;
+        assert_eq!(after.last_answer.as_deref(), Some("edited"));
+        assert_eq!(tools.runs(), 2, "the interrupted edit never ran again");
+        // A declared class clamps to `Irreversible`, so the bound role of
+        // `edit` is P. The interrupted call lands P too, so it breaks no
+        // bound. The fold cases in `reversibility::landing` show the role.
+        assert_eq!(after.violations, 0, "the interrupted edit lands P");
+        assert!(after.demoted.is_empty(), "{:?}", after.demoted);
+        let pending = after
+            .unresolved
+            .get(EDIT)
+            .unwrap_or_else(|| panic!("the interrupted call is pending: {:?}", after.unresolved));
+        assert_eq!(pending.entries.len(), 1, "{pending:?}");
+        let entry = &pending.entries[0];
+        assert_eq!(entry.cause, UnknownCause::Interrupted);
+        assert_eq!(entry.call_id, "e1");
+        let gated = waits.iter().find(|(id, _)| id == "e2").map_or_else(
+            || panic!("e2 asks: {waits:?}"),
+            |(_, reason)| reason.as_str(),
+        );
+        assert!(gated.contains(&entry.signal), "{gated}");
+        end_and_replay(&mut rt, &agent, &runs).await;
+    }
+}

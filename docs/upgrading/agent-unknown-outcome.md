@@ -407,3 +407,36 @@ the run cannot detect the loss.
 - The management API: `GET /workflows?state=RUNNING&filter=attrs.agent_unknown_outcome = true`.
 
 Answer each entry, or send `clear_all`, before the rollback.
+
+## 12. The workflow sets the kind of its own outcomes — BEHAVIOUR CHANGE
+
+**What changed.** In a run that passed the `agent_reversibility_unknown`
+patch of section 6, the workflow gives a kind to each outcome that it makes
+itself (issue #3027). Before, such an outcome had no kind, so the fold of
+section 8 read an error as `unknown`.
+
+- A policy Deny, a rejection, an approval timeout, an unreadable decision,
+  a probe refusal, an interrupted approval wait, a refused authorization and
+  an interrupted connect wait are `no_effect`.
+- A follow-up, notes or state memory call that the workflow refuses is
+  `no_effect`, so it no longer commits a unit. A refused delegation, sweep
+  or peer send is `no_effect` too.
+- An inline delegation whose child does not complete, and a sweep whose
+  child fails, are `unknown`. They stay P for a shared call.
+- An interrupted `interruptible` call is `unknown` with the cause
+  `interrupted` (P4). A call that the turn recorded as confined or as a
+  trusted read is `no_effect`, so it lands nothing. Under `Enforce` the
+  interrupted call adds a pending entry (section 10), so the next call of
+  the tool asks.
+
+No history records these outcomes, and a run without the patch keeps the
+rule of phase 1. So every existing history replays strictly.
+
+**Who is affected.** An app that sets the reversibility opt-in under a
+`Shadow` ceiling. Its counters can show fewer units and pivot asks, because
+a workflow tool that refused no longer counts as P. `Enforce` stays refused
+until issue #3031.
+
+**What to do.** Nothing. An app tool that opts in to interrupts with
+`Tool::interruptible` should still make each run safe to cut short.
+

@@ -334,6 +334,31 @@ The state carries `ask_once`:
 - `gates` is true while an entry, the overflow flag or `ask_once` remains.
   The kernel `gate` then asks, or refuses at once in a probe.
 
+**As built (#3027).** The workflow sets the kind of each outcome that it
+makes, with `reversibility::made::mark`. Only a run that passed the
+`agent_reversibility_unknown` patch gets one. No history records these
+outcomes, so a kind moves only the unit fold and the pending gate.
+
+- `NoEffect`, by basis 1: a policy Deny, a rejection, an approval timeout,
+  an unreadable decision, a probe refusal (a Deny of the pending gate),
+  `INTERRUPTED_APPROVAL`, a refused authorization and
+  `INTERRUPTED_AUTHORIZATION`. The workflow enum `CallEnd` holds each text,
+  and the text does not change.
+- A workflow-run tool: the follow-up, notes and state memory tools are
+  `Effect` when they act and `NoEffect` when they refuse, because each
+  refusal comes before any change. A refused delegation, sweep or peer send
+  is `NoEffect`. A durable-peer Ask is `Effect` once its message is out. A
+  started sweep is `Effect`, and a failed one is `Unknown{ToolError}`.
+- An inline delegation is `Effect` when its child completes. Any other end
+  is `Unknown`, with the cause `Interrupted` when an interrupt ended the
+  child, and `ToolError` otherwise. The workflow cannot ask a child again,
+  so neither is reconcilable.
+- A workflow-run tool adds no pending entry. An inline child adds the
+  entries of its own calls to the same tree. A fan-out sibling is an opaque
+  step and gets no kind.
+- The unit cases are in the tests of `workflow.rs`, `reversibility/made.rs`
+  and `reversibility/landing.rs`.
+
 ### 5.5 Unknown outcome and reconcile
 
 **P1, in-activity timeout.**
@@ -461,6 +486,24 @@ states this scope).
 **P4, interrupt.** An interrupted `interruptible` call is
 `Unknown{Interrupted}`, not reconcilable. When `ModelTurn.classes` records
 the call as confined or trusted `ReadOnly`, it is `NoEffect`.
+
+**As built (#3027).**
+
+- `dispatch` makes the outcome of an interrupted call with
+  `reversibility::made`. It asks `classify_outcome` with
+  `CallPath::Interrupted` and the flags of the class that the turn
+  recorded. A call with no recorded class is `Unknown{Interrupted}`. The
+  attempt is 1, because the workflow does not read the earlier starts.
+- `Reached::Interrupted` carries the outcome, so `landing::landed` folds
+  it by its kind under the patch. `Unknown` is P for a shared call, a
+  Local bound stays Local, and `NoEffect` lands nothing.
+- Under `Enforce` the interrupted call adds a pending entry with the cause
+  `Interrupted`, as a call that ran does. It runs no reconcile. The entry
+  of a durable agent crosses the op, so the interrupt message asks before
+  it calls the tool again.
+- The record row of section 9 is in `tests/agent_reversibility.rs`, module
+  `interrupted_calls`. A drive is dropped while the tool runs, and the
+  interrupt then wins the race.
 
 **Reconcile.**
 
