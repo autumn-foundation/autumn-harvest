@@ -230,8 +230,7 @@ mod tests {
     use super::*;
     use crate::failure::{
         ERROR_TYPE_HOST_CALL_FAILED, ERROR_TYPE_RESOURCE_EXHAUSTED, ERROR_TYPE_SANDBOX_DENIED,
-        ERROR_TYPE_WASM_JOURNAL_DIVERGENCE, ERROR_TYPE_WASM_OUTPUT_TOO_LARGE,
-        ERROR_TYPE_WASM_TRAP,
+        ERROR_TYPE_WASM_JOURNAL_DIVERGENCE, ERROR_TYPE_WASM_OUTPUT_TOO_LARGE, ERROR_TYPE_WASM_TRAP,
     };
     use autumn_harvest_wasm::WasmFailureKind;
 
@@ -253,7 +252,11 @@ mod tests {
     #[test]
     fn each_sandbox_failure_keeps_its_engine_name_and_class() {
         let cases = [
-            (WasmFailureKind::SandboxDenied, ERROR_TYPE_SANDBOX_DENIED, true),
+            (
+                WasmFailureKind::SandboxDenied,
+                ERROR_TYPE_SANDBOX_DENIED,
+                true,
+            ),
             (
                 WasmFailureKind::ResourceExhausted,
                 ERROR_TYPE_RESOURCE_EXHAUSTED,

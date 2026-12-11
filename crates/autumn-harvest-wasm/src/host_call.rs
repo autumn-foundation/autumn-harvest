@@ -82,6 +82,12 @@ pub const HOST_CALL_BYTES_CEILING: usize = 4 * 1024 * 1024;
 /// The largest `max_journal_bytes` of a [`HostCallLimits`]: 256 MiB.
 pub const JOURNAL_BYTES_CEILING: usize = 256 * 1024 * 1024;
 
+/// The smallest `max_call_bytes` of a [`HostCallLimits`].
+///
+/// A smaller bound cannot hold the diagnostic of an oversized response. A
+/// journal entry would then exceed its own bound, and replay would refuse it.
+pub const HOST_CALL_BYTES_FLOOR: usize = 64;
+
 /// The largest `max_calls` of a [`HostCallLimits`].
 pub const HOST_CALLS_CEILING: u32 = 65_536;
 
@@ -102,7 +108,8 @@ pub struct HostCallLimits {
 impl HostCallLimits {
     /// Budgets of `max_calls` calls, `max_call_bytes` per request or
     /// response, and `max_journal_bytes` in all. `None` when a value is 0 or
-    /// over its ceiling.
+    /// over its ceiling, or when `max_call_bytes` is under
+    /// [`HOST_CALL_BYTES_FLOOR`].
     #[must_use]
     pub const fn new(
         max_calls: u32,
@@ -111,7 +118,7 @@ impl HostCallLimits {
     ) -> Option<Self> {
         if max_calls == 0
             || max_calls > HOST_CALLS_CEILING
-            || max_call_bytes == 0
+            || max_call_bytes < HOST_CALL_BYTES_FLOOR
             || max_call_bytes > HOST_CALL_BYTES_CEILING
             || max_journal_bytes == 0
             || max_journal_bytes > JOURNAL_BYTES_CEILING
@@ -765,7 +772,10 @@ fn bounded_response<T: Serialize + ?Sized>(response: &T, cap: usize) -> HostCall
         .and_then(|()| String::from_utf8(out.buf).ok());
     text.map_or_else(
         || HostCallOutcome::Err {
-            message: format!("host call response exceeds the {cap}-byte limit"),
+            message: bounded_message(
+                format!("host call response exceeds the {cap}-byte limit"),
+                cap,
+            ),
         },
         |response| HostCallOutcome::Ok { response },
     )
@@ -793,9 +803,9 @@ impl std::io::Write for CappedWriter {
 
 /// Cut a message on a character boundary until its JSON form fits `cap`
 /// bytes. Escapes count, so control characters cannot expand it past the
-/// bound.
+/// bound. The loop stops at the empty message, so it ends for every `cap`.
 fn bounded_message(mut message: String, cap: usize) -> String {
-    while escaped_len(&message) > cap {
+    while !message.is_empty() && escaped_len(&message) > cap {
         let mut end = message.len().min(cap) / 2;
         while !message.is_char_boundary(end) {
             end -= 1;
@@ -1649,6 +1659,8 @@ mod tests {
         );
         assert!(HostCallLimits::new(0, 1, 1).is_none());
         assert!(HostCallLimits::new(1, 0, 1).is_none());
+        assert!(HostCallLimits::new(1, HOST_CALL_BYTES_FLOOR - 1, 1).is_none());
+        assert!(HostCallLimits::new(1, HOST_CALL_BYTES_FLOOR, 1).is_some());
         assert!(HostCallLimits::new(1, 1, 0).is_none());
         assert!(HostCallLimits::new(HOST_CALLS_CEILING + 1, 1, 1).is_none());
         assert!(HostCallLimits::new(1, HOST_CALL_BYTES_CEILING + 1, 1).is_none());
@@ -1662,6 +1674,44 @@ mod tests {
         assert_eq!(wide.max_calls(), HOST_CALLS_CEILING);
         assert_eq!(wide.max_call_bytes(), HOST_CALL_BYTES_CEILING);
         assert_eq!(wide.max_journal_bytes(), JOURNAL_BYTES_CEILING);
+    }
+
+    #[test]
+    fn bounded_message_ends_for_every_cap() {
+        for cap in 0..4 {
+            let message = bounded_message("\u{1}abc".repeat(8), cap);
+            assert!(message.is_empty() || escaped_len(&message) <= cap, "{cap}");
+        }
+    }
+
+    #[test]
+    fn the_smallest_limit_journals_an_oversized_response_that_replays() {
+        let store = WasmEngine::new();
+        let module = compile(&store, &Guest::new("blob", "{}", 1));
+        let grants = HostCallGrants::new().grant("blob", |_| Ok(Value::String("x".repeat(500))));
+        let floor = HostCallLimits::new(4, HOST_CALL_BYTES_FLOOR, MAX_JOURNAL_BYTES).unwrap();
+        let invoke = |prior| {
+            invoke_journaled_with_limits(
+                &store,
+                &module,
+                &serde_json::json!(null),
+                &grants,
+                &WasmLimits::default(),
+                floor,
+                None,
+                prior,
+                None,
+            )
+        };
+        let live = invoke(HostCallJournal::default());
+        assert!(live.result.is_ok(), "{:?}", live.result);
+        let HostCallOutcome::Err { message } = &live.journal.entries[0].outcome else {
+            panic!("an oversized response is an error");
+        };
+        assert!(escaped_len(message) <= HOST_CALL_BYTES_FLOOR, "{message}");
+        let replay = invoke(live.journal.clone());
+        assert!(replay.result.is_ok(), "{:?}", replay.result);
+        assert_eq!(replay.replayed, 1);
     }
 
     #[test]

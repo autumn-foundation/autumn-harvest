@@ -67,11 +67,12 @@ pub use failure::{
     WasmFailure, WasmFailureKind,
 };
 pub use host_call::{
-    HOST_CALL_BYTES_CEILING, HOST_CALL_DENIED, HOST_CALL_FUNCTION, HOST_CALL_INVALID,
-    HOST_CALL_LIMIT, HOST_CALL_MODULE, HOST_CALLS_CEILING, HostCall, HostCallEntry, HostCallError,
-    HostCallGrants, HostCallHandler, HostCallJournal, HostCallLimits, HostCallOutcome,
-    JOURNAL_BYTES_CEILING, JournaledRun, MAX_HOST_CALL_BYTES, MAX_HOST_CALL_NAME_BYTES,
-    MAX_HOST_CALLS, MAX_JOURNAL_BYTES, invoke_journaled, invoke_journaled_with_limits,
+    HOST_CALL_BYTES_CEILING, HOST_CALL_BYTES_FLOOR, HOST_CALL_DENIED, HOST_CALL_FUNCTION,
+    HOST_CALL_INVALID, HOST_CALL_LIMIT, HOST_CALL_MODULE, HOST_CALLS_CEILING, HostCall,
+    HostCallEntry, HostCallError, HostCallGrants, HostCallHandler, HostCallJournal, HostCallLimits,
+    HostCallOutcome, JOURNAL_BYTES_CEILING, JournaledRun, MAX_HOST_CALL_BYTES,
+    MAX_HOST_CALL_NAME_BYTES, MAX_HOST_CALLS, MAX_JOURNAL_BYTES, invoke_journaled,
+    invoke_journaled_with_limits,
 };
 pub use invoke::{
     DEFAULT_FUEL, DEFAULT_MAX_WALL_CLOCK, DEFAULT_MEMORY_BYTES, EPOCH_TICK_INTERVAL, ModuleError,
