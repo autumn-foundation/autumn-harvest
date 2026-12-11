@@ -160,7 +160,7 @@ replace does. The next drive appends the signal before the body runs
 
 Unit tests: `schema.rs` (migration, back-fill) and `queue.rs` (a seal keeps
 keyed rows). Integration tests:
-`autumn-harvest-sqlite/tests/integration/signal_with_start.rs`.
+`crates/autumn-harvest-sqlite/tests/integration/signal_with_start.rs`.
 
 | Test | AC or risk |
 |------|------|

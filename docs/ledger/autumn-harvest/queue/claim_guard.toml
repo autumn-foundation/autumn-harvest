@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/queue/claim_guard.rs`. See `docs/ledger/README.md`.
+
+["HeldClaim::lock"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_task_queue"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"
+
+["claim_still_held_for_update"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"
+
+["set_local_lock_timeout"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/queue.md"

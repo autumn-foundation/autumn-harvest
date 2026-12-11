@@ -16,7 +16,7 @@ cargo test -p autumn-harvest --no-default-features --features testing \
 ```
 
 The lint reads `up.sql` and `metadata.toml` only. It needs no database. Its
-source is `autumn-harvest/tests/integration/migration_lock_safety.rs`.
+source is `crates/autumn-harvest/tests/integration/migration_lock_safety.rs`.
 
 ---
 

@@ -312,13 +312,10 @@ mod tests {
 
     fn context(lab: &Lab) -> ToolContext {
         ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("run-1"),
-            call_id: "call-1".into(),
             session_id: Some(autumn_harvest_agent::SessionId::new(
                 lab.root().display().to_string(),
             )),
-            step: 0,
-            workspace: None,
+            ..ToolContext::new(autumn_harvest_agent::RunId::new("run-1"), "call-1")
         }
     }
 

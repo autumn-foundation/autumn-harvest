@@ -62,8 +62,8 @@ autumn/
 ├── autumn-web/              # existing — core web framework
 ├── autumn-macros/           # existing — proc macros for web
 ├── autumn-cli/              # existing — CLI binary
-├── autumn-harvest/          # NEW — workflow engine core library
-├── autumn-harvest-macros/   # NEW — proc macros for workflows
+├── crates/autumn-harvest/          # NEW — workflow engine core library
+├── crates/autumn-harvest-macros/   # NEW — proc macros for workflows
 └── autumn-harvest-ui/       # NEW (Phase 3) — optional dashboard binary
 ```
 
@@ -1416,7 +1416,7 @@ For long-running deployments, the event history table will be the largest table.
 
 ## 14. Configuration Schema
 
-Harvest configuration lives under the `[harvest]` section of `autumn.toml`, deserialized by `HarvestRuntimeConfig::load` (`autumn-harvest-plugin/src/config.rs`) in three layers, later layers overriding earlier ones: `autumn.toml`'s `[harvest]` table, then `autumn-{profile}.toml`'s `[harvest]` table, then environment-variable overrides (listed below). The profile itself is resolved in order: the `AUTUMN_PROFILE` env var, then a `--profile <NAME>`/`--profile=<NAME>` process argument, then `AUTUMN_IS_DEBUG` (`1` → `dev`, `0` → `prod`) — the first of those that's set wins; with none set, no profile file is loaded. Every field is optional and falls back to a built-in default when omitted at every layer:
+Harvest configuration lives under the `[harvest]` section of `autumn.toml`, deserialized by `HarvestRuntimeConfig::load` (`crates/autumn-harvest-plugin/src/config.rs`) in three layers, later layers overriding earlier ones: `autumn.toml`'s `[harvest]` table, then `autumn-{profile}.toml`'s `[harvest]` table, then environment-variable overrides (listed below). The profile itself is resolved in order: the `AUTUMN_PROFILE` env var, then a `--profile <NAME>`/`--profile=<NAME>` process argument, then `AUTUMN_IS_DEBUG` (`1` → `dev`, `0` → `prod`) — the first of those that's set wins; with none set, no profile file is loaded. Every field is optional and falls back to a built-in default when omitted at every layer:
 
 ```toml
 [harvest]
@@ -1448,6 +1448,9 @@ orphaned_workflows = "warn"   # "off" | "warn" | "fail" — default: warn
 [harvest.retention]
 run_on = "scheduler"          # "scheduler" | "all" — default: scheduler (issue #2478)
 
+[harvest.tls]
+key_exchange = "prefer-hybrid" # "prefer-hybrid" | "require-pq" — default: prefer-hybrid (issue #2866)
+
 [harvest.worker]
 queues = ["priority"]         # default: unset — narrows the declared queues this worker polls (issue #2479)
 
@@ -1465,6 +1468,8 @@ An unset `worker_enabled` or `scheduler_enabled` follows the Autumn process role
 `harvest.worker.queues` narrows the queues that the worker of this process polls. Code declares the full set with `WorkerConfig::with_queues`. An undeclared name stops the boot. With no list, the `pin` of a named Autumn role narrows it, if the pin names a declared queue. `AUTUMN_HARVEST__WORKER__QUEUES` follows the Autumn form `AUTUMN_<section>__<key>`, not the form of neighbours such as `AUTUMN_HARVEST_RETENTION__RUN_ON`. See [`docs/operations/process-roles.md`](operations/process-roles.md#worker-queues).
 
 `harvest.retention.run_on` places the retention janitor. `scheduler` follows an explicit `scheduler_enabled`, else `harvest.maintenance`, so a `web` role runs none by default. A named role follows its Harvest capabilities. See [Harvest capabilities](operations/process-roles.md#harvest-capabilities). `all` runs it on each process. The retention policy itself stays Rust-only. See [`docs/operations/process-roles.md`](operations/process-roles.md#background-runtimes).
+
+`harvest.tls.key_exchange` sets the TLS key exchange policy of every client that Harvest opens. `prefer-hybrid`, the default, offers the hybrid post-quantum `X25519MLKEM768` group first and accepts a classical group. `require-pq` refuses each classical group. See [`docs/security-posture.md`](security-posture.md#requiring-post-quantum-key-exchange-issue-2866).
 
 Setting `harvest.redis.url` needs the `redis` cargo feature of `autumn-harvest-plugin`. A build without that feature carries no channel implementation, so it rejects the URL at load rather than ignoring it. Validation also rejects an empty `key_prefix` or `consumer_group`, a `poll_interval_ms` outside 1 to 5000, and a `visibility_timeout_ms` below 1000. See [`docs/operations/redis-dispatch.md`](operations/redis-dispatch.md).
 
@@ -1488,6 +1493,7 @@ AUTUMN_HARVEST_BATCH__TICK_INTERVAL_MS=500
 AUTUMN_HARVEST_READINESS__REQUIRE_SHARD_READINESS=true
 AUTUMN_HARVEST_STARTUP__ORPHANED_WORKFLOWS=fail
 AUTUMN_HARVEST_RETENTION__RUN_ON=all
+AUTUMN_HARVEST_TLS__KEY_EXCHANGE=require-pq
 AUTUMN_HARVEST__WORKER__QUEUES=priority,bulk
 AUTUMN_HARVEST_REDIS__URL=redis://cache:6379
 AUTUMN_HARVEST_REDIS__KEY_PREFIX=harvest

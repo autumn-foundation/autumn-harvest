@@ -30,22 +30,22 @@ Expected: On branch consolidate-integration-tests, working tree clean
 ### Task 2: Consolidate `autumn-harvest` integration tests
 
 **Files:**
-- Create: `autumn-harvest/tests/integration/mod.rs`
-- Modify: `autumn-harvest/Cargo.toml`
-- Move: All 86 `.rs` files in `autumn-harvest/tests/` to `autumn-harvest/tests/integration/`
+- Create: `crates/autumn-harvest/tests/integration/mod.rs`
+- Modify: `crates/autumn-harvest/Cargo.toml`
+- Move: All 86 `.rs` files in `crates/autumn-harvest/tests/` to `crates/autumn-harvest/tests/integration/`
 
-**Step 1: Move test files in `autumn-harvest/tests/`**
+**Step 1: Move test files in `crates/autumn-harvest/tests/`**
 
-Create directory: `autumn-harvest/tests/integration`
-In PowerShell, move all `.rs` files in `autumn-harvest/tests/` to `autumn-harvest/tests/integration/`:
+Create directory: `crates/autumn-harvest/tests/integration`
+In PowerShell, move all `.rs` files in `crates/autumn-harvest/tests/` to `crates/autumn-harvest/tests/integration/`:
 ```powershell
-New-Item -ItemType Directory -Force -Path autumn-harvest/tests/integration
-Get-ChildItem -Path autumn-harvest/tests/*.rs | Move-Item -Destination autumn-harvest/tests/integration/
+New-Item -ItemType Directory -Force -Path crates/autumn-harvest/tests/integration
+Get-ChildItem -Path crates/autumn-harvest/tests/*.rs | Move-Item -Destination crates/autumn-harvest/tests/integration/
 ```
 
-**Step 2: Create `autumn-harvest/tests/integration/mod.rs`**
+**Step 2: Create `crates/autumn-harvest/tests/integration/mod.rs`**
 
-Create `autumn-harvest/tests/integration/mod.rs` with declarations for all 86 test modules:
+Create `crates/autumn-harvest/tests/integration/mod.rs` with declarations for all 86 test modules:
 ```rust
 mod activity_failure_tests;
 mod activity_outcome_metrics_tests;
@@ -135,7 +135,7 @@ mod workflow_task_timeout_tests;
 mod workflow_test_env_tests;
 ```
 
-**Step 3: Modify `autumn-harvest/Cargo.toml`**
+**Step 3: Modify `crates/autumn-harvest/Cargo.toml`**
 
 Remove all separate `[[test]]` targets except for any benches or examples, and declare a single `integration` test:
 ```toml
@@ -150,7 +150,7 @@ Keep benchmarks and examples targets untouched.
 
 Run:
 ```bash
-git add autumn-harvest/Cargo.toml autumn-harvest/tests/
+git add crates/autumn-harvest/Cargo.toml crates/autumn-harvest/tests/
 git commit -m "refactor(autumn-harvest): consolidate integration tests into single binary"
 ```
 
@@ -159,22 +159,22 @@ git commit -m "refactor(autumn-harvest): consolidate integration tests into sing
 ### Task 3: Consolidate `autumn-harvest-cli` integration tests
 
 **Files:**
-- Create: `autumn-harvest-cli/tests/integration/mod.rs`
-- Modify: `autumn-harvest-cli/Cargo.toml`
-- Move: All 4 `.rs` files in `autumn-harvest-cli/tests/` to `autumn-harvest-cli/tests/integration/`
+- Create: `crates/autumn-harvest-cli/tests/integration/mod.rs`
+- Modify: `crates/autumn-harvest-cli/Cargo.toml`
+- Move: All 4 `.rs` files in `crates/autumn-harvest-cli/tests/` to `crates/autumn-harvest-cli/tests/integration/`
 
-**Step 1: Move test files in `autumn-harvest-cli/tests/`**
+**Step 1: Move test files in `crates/autumn-harvest-cli/tests/`**
 
-Create directory: `autumn-harvest-cli/tests/integration`
-In PowerShell, move all `.rs` files in `autumn-harvest-cli/tests/` to `autumn-harvest-cli/tests/integration/`:
+Create directory: `crates/autumn-harvest-cli/tests/integration`
+In PowerShell, move all `.rs` files in `crates/autumn-harvest-cli/tests/` to `crates/autumn-harvest-cli/tests/integration/`:
 ```powershell
-New-Item -ItemType Directory -Force -Path autumn-harvest-cli/tests/integration
-Get-ChildItem -Path autumn-harvest-cli/tests/*.rs | Move-Item -Destination autumn-harvest-cli/tests/integration/
+New-Item -ItemType Directory -Force -Path crates/autumn-harvest-cli/tests/integration
+Get-ChildItem -Path crates/autumn-harvest-cli/tests/*.rs | Move-Item -Destination crates/autumn-harvest-cli/tests/integration/
 ```
 
-**Step 2: Create `autumn-harvest-cli/tests/integration/mod.rs`**
+**Step 2: Create `crates/autumn-harvest-cli/tests/integration/mod.rs`**
 
-Create `autumn-harvest-cli/tests/integration/mod.rs` declaring the 4 test modules:
+Create `crates/autumn-harvest-cli/tests/integration/mod.rs` declaring the 4 test modules:
 ```rust
 mod batch_tests;
 mod contract_coverage;
@@ -182,9 +182,9 @@ mod http_execution;
 mod request_mapping;
 ```
 
-**Step 3: Modify `autumn-harvest-cli/Cargo.toml`**
+**Step 3: Modify `crates/autumn-harvest-cli/Cargo.toml`**
 
-Add the `[[test]]` target configuration to `autumn-harvest-cli/Cargo.toml`:
+Add the `[[test]]` target configuration to `crates/autumn-harvest-cli/Cargo.toml`:
 ```toml
 [[test]]
 name = "integration"
@@ -195,7 +195,7 @@ path = "tests/integration/mod.rs"
 
 Run:
 ```bash
-git add autumn-harvest-cli/Cargo.toml autumn-harvest-cli/tests/
+git add crates/autumn-harvest-cli/Cargo.toml crates/autumn-harvest-cli/tests/
 git commit -m "refactor(autumn-harvest-cli): consolidate integration tests into single binary"
 ```
 

@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/replication/db/markers.rs`. See `docs/ledger/README.md`.
+
+["probe_dr_markers"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_shard_generation"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"

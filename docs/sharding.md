@@ -4,7 +4,7 @@
 
 Harvest can spread workflow state across N independent Postgres databases (shards). A single workflow's event log, task queue rows, timers, signals, and DLQ entries all live on the same shard, so per-workflow ACID guarantees are preserved without cross-shard transactions.
 
-For the full sharding architecture, see [`docs/architecture.md`](architecture.md#sharding) §Sharding and `autumn-harvest/src/shard.rs`.
+For the full sharding architecture, see [`docs/architecture.md`](architecture.md#sharding) §Sharding and `crates/autumn-harvest/src/shard.rs`.
 
 **When should you shard?** [`performance.md`](performance.md) publishes measured
 task-claim latency against pending-backlog depth. Since issue #1971, the default
@@ -435,7 +435,7 @@ If you need approximate cross-shard fair-share rather than a hard global cap, th
 
 ### Worker crash and slot release
 
-When a worker crashes and its heartbeat times out, the `timeout.rs` scanner transitions the claimed task back to `PENDING` state. The concurrency cap check counts only `RUNNING` rows, so the slot is immediately available for another worker to claim. No operator intervention is required.
+When a worker crashes and its heartbeat times out, the `timeout/` scanner transitions the claimed task back to `PENDING` state. The concurrency cap check counts only `RUNNING` rows, so the slot is immediately available for another worker to claim. No operator intervention is required.
 
 This is handled entirely within the shard where the task lives — no cross-shard coordination is needed for crash recovery.
 

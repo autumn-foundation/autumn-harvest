@@ -1,0 +1,48 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api/schedules.rs`. See `docs/ledger/README.md`.
+
+["get_schedule"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "docs/performance-schedule-overdue-aux.md"
+
+["get_schedule_decisions"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedule_decisions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["list_fleet_decisions"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedule_decisions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["load_recent_backfills"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_backfill_log"]
+measured = "docs/performance-schedule-overdue-aux.md"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["resolve_schedule_with_shard"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"
+
+["upsert_workflow_schedule_and_read_back"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "docs/performance-schedule-overdue-aux.md"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"

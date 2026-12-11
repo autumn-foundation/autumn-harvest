@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-sqlite/src/schedule.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/schedule.rs`. See `docs/ledger/README.md`.
 
 ["active_runs"]
 driver = "per_tick"
@@ -63,6 +63,13 @@ kind = ["read"]
 tables = ["harvest_schedules"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
+
+["stored_code"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
 
 ["load_due"]
 driver = "per_tick"

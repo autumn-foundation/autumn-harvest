@@ -5,7 +5,7 @@
 //! database must supersede it, and a failed one must keep it.
 //!
 //! The copies below prove `resolve_target` and `replaced` in
-//! `autumn-harvest-plugin/src/sqlite/replica.rs` for every input. The spec
+//! `crates/autumn-harvest-plugin/src/sqlite/replica.rs` for every input. The spec
 //! below models the target file under any sequence of restores, deletes and
 //! opens. An identity is a `nat`. A new database file gets any identity
 //! other than the current one, so an old identity can come back. Each open
@@ -75,7 +75,7 @@ pub open spec fn spec_resolve<T>(held: Held<T>) -> Resolution<T> {
     }
 }
 
-// mirror: autumn-harvest-plugin/src/sqlite/replica.rs resolve_target
+// mirror: crates/autumn-harvest-plugin/src/sqlite/replica.rs resolve_target
 pub fn resolve_target<T>(held: Held<T>) -> (r: Resolution<T>)
     ensures
         r == spec_resolve(held),
@@ -111,7 +111,7 @@ pub open spec fn spec_replaced<T>(resolution: Resolution<T>, moved: bool) -> boo
     !(resolution is Nothing) || moved
 }
 
-// mirror: autumn-harvest-plugin/src/sqlite/replica.rs replaced
+// mirror: crates/autumn-harvest-plugin/src/sqlite/replica.rs replaced
 pub fn replaced<T>(resolution: &Resolution<T>, moved: bool) -> (r: bool)
     ensures
         r == spec_replaced(*resolution, moved),
@@ -542,11 +542,11 @@ proof fn lemma_restore_then_direct<T>(w: World<T>, target: T, to: nat, ok: bool,
     ensures
         inv(restore_then_direct(w, target, to, ok, again)),
         restore_then_direct(w, target, to, ok, again).run is Idle,
-        restore_then_direct(w, target, to, ok, again).want == if ok {
+        restore_then_direct(w, target, to, ok, again).want == (if ok {
             None::<T>
         } else {
             Some(target)
-        },
+        }),
 {
     let asked = step(w, Step::Ask { target });
     theorem_each_step_keeps_the_invariant(w, Step::Ask { target });

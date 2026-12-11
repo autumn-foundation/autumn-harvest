@@ -15,12 +15,12 @@ late, or never.
 
 | Fact | Where |
 |---|---|
-| An unfired timer is a `harvest_timers` row with `fired = 0`. An external task deadline is a timer row too. | `autumn-harvest-sqlite/src/schema.rs` |
+| An unfired timer is a `harvest_timers` row with `fired = 0`. An external task deadline is a timer row too. | `crates/autumn-harvest-sqlite/src/schema.rs` |
 | A schedule slot is `harvest_schedules.next_run_at`, with `paused = 0`. A disabled scheduler fires no slot. | `schedule.rs`, `SqliteRuntime::poll_once_pass` |
 | An activity retry waits on `harvest_tasks.run_at` of a `PENDING` task. | `queue.rs` |
 | A run waits on `start_at` (workflow retry backoff) and `local_retry_at`. It times out at `deadline_at`. | `runtime.rs`, `drive_one_cycle` |
 | The state index holds `cast(state as blob)`. A plain `state = 'RUNNING'` filter cannot use it. | `schema.rs` |
-| `queue` and `schedule` are private. No public API returns the next deadline. | `autumn-harvest-sqlite/src/lib.rs` |
+| `queue` and `schedule` are private. No public API returns the next deadline. | `crates/autumn-harvest-sqlite/src/lib.rs` |
 | The control database is the app's primary pool. The outbox and the fleet ownership table live there. | `sqlite/outbox.rs`, autumn `fleet_ownership` |
 | `open_background` never creates a database, never restores one, and never goes past `max_open`. `close_if_unused` closes it again when no request used it. | autumn `DatabaseFleet` |
 | `DatabaseFleet::owns(key)` says whether this host may serve `key`. `FleetOwnership::held` gives the ranges. | autumn `DatabaseFleet` |
@@ -111,10 +111,10 @@ sequenceDiagram
     end
 ```
 
-- `autumn-harvest-sqlite/src/wake.rs` holds the deadline read. It reads
+- `crates/autumn-harvest-sqlite/src/wake.rs` holds the deadline read. It reads
   the running runs once through the state index. It reads timers and tasks
   by run key.
-- `autumn-harvest-plugin/src/sqlite/wake.rs` holds the table, the book,
+- `crates/autumn-harvest-plugin/src/sqlite/wake.rs` holds the table, the book,
   the driver record and the sweep.
 - The table: `harvest_tenant_wakes (tenant_key TEXT PRIMARY KEY,
   routing_slot INTEGER, next_wake_at INTEGER, epoch INTEGER)`. `tenant_key` is

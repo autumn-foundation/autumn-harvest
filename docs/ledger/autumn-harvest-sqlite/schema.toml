@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-sqlite/src/schema.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/schema.rs`. See `docs/ledger/README.md`.
 
 ["add_column_if_absent"]
 driver = "setup"
@@ -50,4 +50,11 @@ driver = "setup"
 backend = ["sqlite"]
 kind = ["ddl"]
 tables = ["harvest_executions", "harvest_schedules", "harvest_tasks"]
+measured = "unmeasured"
+
+["widen_ledger_model_check"]
+driver = "setup"
+backend = ["sqlite"]
+kind = ["ddl", "read", "write"]
+tables = ["harvest_llm_ledger"]
 measured = "unmeasured"

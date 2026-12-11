@@ -39,7 +39,7 @@ pub fn run(_args: Args) -> Result<ExitCode> {
     finish(check_proofs())
 }
 
-/// Counts the proof lines of each file under `autumn-harvest/src`.
+/// Counts the proof lines of each file under `crates/autumn-harvest/src`.
 ///
 /// This matches `grep -rhxE` on the tree. Symlinks are not followed.
 fn count_proofs(src: &std::path::Path) -> Result<usize> {
@@ -83,9 +83,9 @@ fn cover_unsatisfied(log: &str) -> Result<bool> {
 /// Runs Kani, and returns the exit code of the gate.
 fn check_proofs() -> Result<ExitCode> {
     let root = repo_root();
-    let want = count_proofs(&root.join("autumn-harvest/src"))?;
+    let want = count_proofs(&root.join("crates/autumn-harvest/src"))?;
     if want == 0 {
-        eprintln!("no #[kani::proof] in autumn-harvest/src");
+        eprintln!("no #[kani::proof] in crates/autumn-harvest/src");
         return Ok(ExitCode::FAILURE);
     }
 
@@ -149,7 +149,7 @@ mod tests {
 
     #[test]
     fn the_engine_holds_proofs() {
-        let src = repo_root().join("autumn-harvest/src");
+        let src = repo_root().join("crates/autumn-harvest/src");
         assert!(count_proofs(&src).expect("count") >= 3);
     }
 

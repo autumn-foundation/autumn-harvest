@@ -12,12 +12,12 @@ decision.
 Two harnesses, PG 16, `pg_stat_statements`, default `shared_buffers`. Evidence
 is calls, buffers and WAL, not wall-clock.
 
-1. **Read.** `autumn-harvest/tests/integration/worker_sampler_cadence_perf.rs`
+1. **Read.** `crates/autumn-harvest/tests/integration/worker_sampler_cadence_perf.rs`
    replays 20 poll ticks of two workers at three sizes. It is the harness of
    `docs/performance-gauge-sample-interval.md`, unchanged. Its fixture has
    10,000, 100,000 and 300,000 pending rows. About 3,450 live rows hold a key
    and a cap at the large size.
-2. **Write.** `autumn-harvest/tests/integration/concurrency_live_index_perf.rs`
+2. **Write.** `crates/autumn-harvest/tests/integration/concurrency_live_index_perf.rs`
    runs 2,000 tasks through `queue::enqueue`, `queue::claim_task` and
    `queue::complete_claimed_task`. Inside, `enqueue` and
    `complete_task_inner` send the writes. One phase gives each task a key and

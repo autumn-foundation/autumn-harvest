@@ -1,0 +1,15 @@
+# Ledger profiles for `crates/autumn-harvest/src/pq_tls/store.rs`. See `docs/ledger/README.md`.
+
+["select_row"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_tls_policy"]
+measured = "unmeasured"
+
+["store"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_tls_policy"]
+measured = "unmeasured"

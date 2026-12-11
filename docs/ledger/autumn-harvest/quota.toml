@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/quota.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/quota.rs`. See `docs/ledger/README.md`.
 
 ["list_quota_usage"]
 driver = "per_request"

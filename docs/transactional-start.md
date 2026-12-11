@@ -254,7 +254,7 @@ yet. If your use case needs one of them, that is the extension point.
 | Scenario | Recommendation |
 |---|---|
 | Your app's own domain write must never succeed without the reactive workflow also starting (order placement, subscription creation) | `start_workflow_transactional` |
-| A webhook receiver needs to start-or-attach and signal in one atomic step | [`signal_with_start_workflow_execution`](../autumn-harvest/examples/signal_with_start_webhook.rs) — a different atomicity boundary (start + signal, not caller-domain-write + start) |
+| A webhook receiver needs to start-or-attach and signal in one atomic step | [`signal_with_start_workflow_execution`](../crates/autumn-harvest/examples/signal_with_start_webhook.rs) — a different atomicity boundary (start + signal, not caller-domain-write + start) |
 | The workflow can tolerate at-least-once admission (a retry simply attaches to the existing run under `AllowDuplicate`) and there's no caller-owned domain write to tie it to | Plain `POST /workflows/{name}/start` (or the non-transactional `start_or_load_workflow_execution`) with an idempotency key |
 | Starting from a scheduler tick, a completion trigger, or any other engine-internal producer | Not applicable — this API is for embedding-app code reacting to its own domain writes |
 
@@ -351,7 +351,7 @@ organized cheapest-and-most-decisive first:
      the row's `state`/`completed_at` afterward, in the same branch, for
      *every* Terminate-resolving collision (both the native `TerminateIfRunning`
      reuse policy and `conflict_policy = TerminateExisting`) — pre-existing,
-     shared `execution.rs` behavior from issue #685, unrelated to
+     shared `execution/` behavior from issue #685, unrelated to
      `start_workflow_transactional` and out of this issue's scope to change.
 2. **Start-semantics parity** — `WorkflowInfo` defaults (execution timeout,
    SLA, concurrency key — the issue text names all three explicitly), id-reuse

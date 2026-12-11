@@ -1,0 +1,25 @@
+# Ledger profiles for `crates/autumn-harvest/src/timeout/scan.rs`. See `docs/ledger/README.md`.
+
+["find_timed_out_tasks"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/timeout.md"
+
+["find_timed_out_tasks_batch"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_task_queue"]
+measured = "docs/performance-claim-release-guard.md"
+plan = "docs/ledger/plans/autumn-harvest/timeout.md"
+
+["lapsed_moves"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_task_queue"]
+measured = "docs/performance-claim-release-guard.md"
+plan = "docs/ledger/plans/autumn-harvest/timeout.md"

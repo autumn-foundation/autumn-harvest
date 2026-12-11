@@ -1,0 +1,41 @@
+# Ledger profiles for `crates/autumn-harvest/src/workers/registration.rs`. See `docs/ledger/README.md`.
+
+["delete_worker_task_stats"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_worker_task_stats"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"
+
+["heartbeat_worker_status"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"
+
+["register_worker"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"
+
+["restore_stopped_worker_row"]
+driver = "setup"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"
+
+["touch_worker_liveness"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_workers"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/workers.md"

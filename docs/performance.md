@@ -68,6 +68,22 @@ saturated-activity gate.
   Postgres initializes every CTE subplan at startup, so the single
   statement paid for 110 plan nodes that never ran. See
   [the claim window split](performance-claim-window-split.md).
+* **A claim of one row now sends a lean form in front of the window
+  form** (`claim_lean`, on by default). The lean form is exact for a
+  window of plain rows, and it hands each other case to the unchanged
+  window form. A caller of `queue::claim_task` still sends the window form
+  first. On the e2e bench, with one row per claim, the lean form is 10,117
+  of 10,153 claim statements, and the `throughput` cell gains 1.17 times.
+  See [the lean claim tier](performance-claim-lean-tier.md) and
+  [Lean claim](operations/claim-lean.md).
+* **A claim loop takes its share of the free slots in one statement**
+  (`claim_batch_max`, on by default, cap 8). A batch claim sends no lean
+  form. Against the lean single claim, a cap of 4 gives 1.07 to 1.09 times
+  the throughput of the `throughput` cell at 4, 32 and 64 workflows in
+  flight. A cap of 8 gives 1.16 times a cap of 4 on a worker with 64
+  workflow and 128 activity slots. It measures the same within noise on a
+  default worker. See [the batch claim](performance-claim-batch.md) and
+  [Batch claim](operations/claim-batch.md).
 * **A worker now runs up to `max_concurrent_claims` claims at once (default
   2).** One serial loop kept 0.94 claims in flight and capped throughput. On
   assay #14's workload, two loops raise throughput 21% to 35%, and four
@@ -162,7 +178,7 @@ back).
 | Machine | linux / 4 logical CPUs |
 | Postgres | 16.13 (Ubuntu), default `shared_buffers` |
 | Profile | `bench` (release). Debug was measured too — see [profile](#profile-does-not-matter) |
-| Harness | `autumn-harvest/tests/integration/claim_bench_support.rs` |
+| Harness | `crates/autumn-harvest/tests/integration/claim_bench_support.rs` |
 
 `HARVEST_TEST_DATABASE_URL` is treated as an **admin** URL, not a target
 database: the role it names **must be able to `CREATE DATABASE`**, because a
@@ -1340,7 +1356,7 @@ change. Design record: [`docs/design/DESIGN-1971.md`](design/DESIGN-1971.md).
   continuation is due at `scheduled_at`, a new start 30 s later. So each
   head is already in claim order, `priority DESC, due ASC`. The due time
   itself cannot be an index key: `timestamptz + interval` is not
-  immutable, and Harvest supports Postgres 12 and later.
+  immutable, and Harvest supports Postgres 13 and later.
 - The task type in the index lets a claim for one kind skip the heads of
   the other kind. A saturated worker claims for one kind only.
 - A pin head reads every live pin of this worker through
@@ -2755,7 +2771,7 @@ standalone note rather than part of the claim-path attribution table above:
   — batching the N+1 in `GET /workflows/{id}/children?depth=N` (issue #786-adjacent).
 * [`docs/performance-history-bloat-filter.md`](performance-history-bloat-filter.md)
   — the `min_history_events` and `history_bloat_min_events` filters of three
-  `autumn-harvest-plugin/src/api.rs` queries. `COUNT(*) >= N` counted every
+  `crates/autumn-harvest-plugin/src/api/` queries. `COUNT(*) >= N` counted every
   event of a run. A bounded `EXISTS (... OFFSET N-1 LIMIT 1)` reads at most N
   rows (buffers 3,976 → 94 on a 448,175-event run, -97.6%). Shipped.
 * [`docs/performance-schedule-overdue-aux.md`](performance-schedule-overdue-aux.md)
@@ -2794,9 +2810,18 @@ standalone note rather than part of the claim-path attribution table above:
 * [`docs/performance-sqlite-hot-path.md`](performance-sqlite-hot-path.md)
   — compiled statements, a warm history and one sync fewer per activity on
   the `SqliteRuntime` drive path.
+* [`docs/performance-sqlite-reclaim-probe.md`](performance-sqlite-reclaim-probe.md)
+  — the run reclaim of each drive cycle probes before its `UPDATE`, so it
+  builds no ephemeral b-tree. A short run allocates 42% fewer bytes.
+* [`docs/performance-sqlite-driver-idle.md`](performance-sqlite-driver-idle.md)
+  — an idle SQLite driver waits for its next deadline, not a tick. Idle CPU
+  falls 95% with 1,000 parked runs, and a timer fires within 5 ms.
 * [`docs/performance-cold-decision-lent-history.md`](performance-cold-decision-lent-history.md)
   — the Postgres worker lends its history to each replay, and a parked run
   shares that one history with its resident workflow.
+* [`docs/performance-activity-pending-read.md`](performance-activity-pending-read.md)
+  — an activity start, completion and failure read the events of their own
+  activity id, not the full history of the run (issue #2784).
 * [`docs/performance-redis-claim-roundtrip.md`](performance-redis-claim-roundtrip.md)
   — a duplicate `ensure_group` round trip on every `RedisTaskQueue::claim`
   poll, measured in socket-syscall counts (PR #1387).
@@ -2951,6 +2976,11 @@ standalone note rather than part of the claim-path attribution table above:
   — `PayloadCodecs::encode_event_owned` moves each payload tree into the
   stored value, and `encode_event` clones instead of a serde copy (issue
   #2499). `payload_codec_profile` drops 19.4% of its instructions.
+* [`docs/performance-event-row-encode-text.md`](performance-event-row-encode-text.md)
+  — the append path binds each row as encoded JSON text from
+  `PayloadCodecs::encode_event_json`, so it no longer clones the event
+  (issue #2804). The row encode drops 61.0% of its instructions and 92.6%
+  of its allocation blocks in `event_row_encode_profile`.
 * [`docs/performance-parent-close-cascade-unfinished-handlers.md`](performance-parent-close-cascade-unfinished-handlers.md)
   — the per-child `harvest_events` N+1 in
   `check_and_report_unfinished_handlers`'s parent-close-cascade callers,
@@ -3060,6 +3090,25 @@ standalone note rather than part of the claim-path attribution table above:
   shapes (issue #2000). The race-loser hold and scope-cancel paths are cubic in
   K: one sibling scan in `source_race_winner` is 91.85% of the run at K=800.
   Serve, override and miss stay quadratic. Baseline only, no code change.
+* [`docs/performance-fork-race-winner-index.md`](performance-fork-race-winner-index.md)
+  — `fork::settle_holds` indexes the source terminals once per batch. The
+  race-loser hold and scope-cancel paths go from cubic to quadratic in K.
+  Hold at K=400: -82.3% instructions. At K=800: -90.6%.
+* [`docs/performance-fork-decision-compare.md`](performance-fork-decision-compare.md)
+  — `fork::settle_holds` compares the source and fork decisions once per
+  batch, not once per held loser. The input comparison was 66.59% of the
+  race-loser hold path at K=400. Hold at K=400: -69.6% instructions. At
+  K=800: -70.9%.
+* [`docs/performance-fork-race-outcomes.md`](performance-fork-race-outcomes.md)
+  — the sibling walk of `fork::source_race_winner` ran once per held race
+  loser. It is 49.40% of the race-loser hold path at K=400. It now ranks the
+  siblings once per decision. Hold at K=400: -51.4% instructions. At K=800:
+  -55.4%.
+* [`docs/performance-fork-hold-index.md`](performance-fork-hold-index.md)
+  — `fork::held_for_its_winner` walked the fork and the source once per
+  held race loser. It is 35.56% of the race-loser hold path at K=400. It
+  now indexes each answer once per batch. Hold at K=400: -30.2%
+  instructions. At K=800: -36.9%.
 * [`docs/performance-fork-validate.md`](performance-fork-validate.md)
   — the pure checks of one fork request, `reset::resolve_reset_point` then
   `fork::validate_fork` (issue #2000). The cost is linear in the history:
@@ -3094,6 +3143,15 @@ standalone note rather than part of the claim-path attribution table above:
   prefix on every turn (`harness.rs:433`), so a run of T turns costs O(T²):
   82.9% of all `Ir` at T=200, and 21x the full-form body. Ideas with upper
   bounds, none implemented.
+* [`docs/performance-transcript-hex.md`](performance-transcript-hex.md)
+  — `transcript::hex`, the digest hex of each message in an agent model turn.
+  It formatted each byte with `write!`: 13.57% of all `Ir` in the `delta`
+  shape at T=200. A digit table cuts the `delta` total by 12.37% and the
+  `cache` total by 7.70%, with the same allocations.
+* [`docs/performance-agent-window-move.md`](performance-agent-window-move.md)
+  — `AgentHarness::window` for a turn with no prefix: it cloned the whole
+  window, then dropped the original. A move cuts the `full` model turn body by
+  72.21% and its allocations by 48.54% at T=200.
 * [`docs/performance-agent-loop-replay.md`](performance-agent-loop-replay.md)
   — the replay of a recorded `agent_loop` run, the workflow side of the
   agent loop (issue #1973). The replay is quadratic in the tool rounds. Each
@@ -3158,11 +3216,21 @@ standalone note rather than part of the claim-path attribution table above:
   `harvest_worker_task_stats_updated_at_idx` serves (prune buffers -97.5%,
   -98.3% and -98.2% for live fleets of 500, 2,000 and 8,000 workers,
   `pg_stat_statements`).
+* [`docs/performance-scheduler-registration-pass.md`](performance-scheduler-registration-pass.md)
+  — each scheduler tick read the stored row of each registered workflow
+  schedule twice, also on a converged shard. The pass now reads them with one
+  statement (statements per idle tick 110, 410 and 1,610 to 11 for 50, 200
+  and 800 schedules, buffers -92.3% to -98.4%, `pg_stat_statements`).
 * [`docs/performance-redundant-index-drop.md`](performance-redundant-index-drop.md)
   — an audit of the 73 indexes of the three hot tables (issue #2684). Five
   indexes of `harvest_events` and `harvest_workflow_executions` duplicated
   or never served a query. Dropping them cuts WAL per run by 4.1% and an
   event insert by 7.1%. Throughput does not move.
+* [`docs/performance-redundant-prefix-indexes.md`](performance-redundant-prefix-indexes.md)
+  — a catalog audit of all 75 tables (issue #2795) found four indexes that
+  a longer index on the same table covers. Dropping them cuts the WAL of a
+  payload ref insert by 40.5%, and of a completion delivery insert or
+  outcome update by 23%. No reader gets more expensive.
 * [`docs/performance-retention-pass-statement-cache.md`](performance-retention-pass-statement-cache.md)
   — the retention candidate loop planned five statements per candidate.
   `cached_stmt` keeps them prepared (`pg_stat_statements`, `retention_reclaim_bench`).
@@ -3179,6 +3247,18 @@ standalone note rather than part of the claim-path attribution table above:
   live-row partial index instead of a full index (issue #2751). A `CASE`
   guard on their state test fixes the plan. On a 1M-row fixture, the by-id
   claim reads 622 → 26 buffers, and the owner take 3,610 → 33.
+* [`docs/performance-consolidation-last-pass.md`](performance-consolidation-last-pass.md)
+  — each firing of the consolidation dispatcher read the last pass of each
+  due agent through the GIN index on `search_attrs`, so it fetched every pass
+  the agent ever had (issue #2540). An index on the agent, a running pass and
+  the start lets the read stop at the first row. Firing buffers fall 45.7%,
+  73.2% and 89.7% at 7, 30 and 90 days of history.
+* [`docs/performance-mesh-spend-window.md`](performance-mesh-spend-window.md)
+  — the mesh budget read fetched every run the mesh ever had through the GIN
+  index on `search_attrs` (issue #2841). A partial index on the mesh and the
+  run end, with statistics on both expressions, bounds it to the runs that can
+  hold a row in the window. The daily read takes 3,775 → 1,093, 15,849 →
+  1,102 and 45,122 → 1,111 buffers at 7, 30 and 90 days of history.
 * [`docs/performance-llm-spend-tenant-window.md`](performance-llm-spend-tenant-window.md)
   — the tenant LLM spend read took every ledger row of each in-window run
   from the heap, then dropped the rows outside the window (issue #1997). A
@@ -3191,3 +3271,13 @@ standalone note rather than part of the claim-path attribution table above:
   workflow end paid it. An index on `waiter_exec_id` makes it one probe. At
   100,000 waiter rows, the read takes 1,872 → 6 buffers, and the workload
   takes 55.7% fewer buffers.
+* [`docs/performance-event-batch-fire-scan.md`](performance-event-batch-fire-scan.md)
+  — the unsharded event-batch scanner fires one due batch per transaction.
+  Its read had no index in `fire_at` order, so each fire read and sorted every
+  due row. An index on `fire_at` makes it one probe. At 100,000 open batches,
+  the read takes 1,628 → 11 buffers per fire, and the workload takes 94.7%
+  fewer buffers.
+* [`docs/performance-shape-census.md`](performance-shape-census.md)
+  — `ShapeCensus::judge` read the dominant shape through a call that copied
+  and sorted the path of every shape. It now reads the first path only. The
+  workload takes 45.8% fewer instructions and 87% fewer allocations.

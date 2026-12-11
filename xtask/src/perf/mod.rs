@@ -11,11 +11,13 @@ pub mod claim_batched_seek_and_refine;
 pub mod classify_dhat_allocations;
 pub mod concurrency_key_claim;
 pub mod deep_backlog_ledger;
+pub mod event_batch_fire_scan;
 pub mod external_outbox_scan;
 pub mod external_outbox_scan_matrix;
 pub mod history_bloat;
 pub mod history_ceiling_claim;
 pub mod llm_spend_tenant_window;
+pub mod mesh_spend_window;
 pub mod mutex_waiter_holder_scan;
 pub mod notify_stage_probe;
 pub mod parent_close_cascade_unfinished_handlers;
@@ -46,6 +48,8 @@ pub enum Command {
     ConcurrencyKeyClaim(concurrency_key_claim::Args),
     /// Port of `autumn-harvest/scripts/deep_backlog_ledger_repro.sh`.
     DeepBacklogLedger(deep_backlog_ledger::Args),
+    /// The Ledger harness of the unsharded event-batch due-row read.
+    EventBatchFireScan(event_batch_fire_scan::Args),
     /// Port of `autumn-harvest/scripts/external_outbox_scan_matrix.sh`.
     ExternalOutboxScanMatrix(external_outbox_scan_matrix::Args),
     /// Port of `autumn-harvest/scripts/external_outbox_scan_perf_repro.sh`.
@@ -54,6 +58,8 @@ pub enum Command {
     HistoryCeilingClaim(history_ceiling_claim::Args),
     /// The Ledger harness of the tenant LLM spend read.
     LlmSpendTenantWindow(llm_spend_tenant_window::Args),
+    /// The Ledger harness of the mesh spend read.
+    MeshSpendWindow(mesh_spend_window::Args),
     /// The Ledger harness of the mutex terminal-sweep key read.
     MutexWaiterHolderScan(mutex_waiter_holder_scan::Args),
     /// Port of `autumn-harvest/scripts/notify_stage_probe_perf_repro.sh`.
@@ -93,10 +99,12 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::ClaimBatchedSeekAndRefine(args) => claim_batched_seek_and_refine::run(args),
         Command::ConcurrencyKeyClaim(args) => concurrency_key_claim::run(args),
         Command::DeepBacklogLedger(args) => deep_backlog_ledger::run(args),
+        Command::EventBatchFireScan(args) => event_batch_fire_scan::run(args),
         Command::ExternalOutboxScanMatrix(args) => external_outbox_scan_matrix::run(args),
         Command::ExternalOutboxScan(args) => external_outbox_scan::run(args),
         Command::HistoryCeilingClaim(args) => history_ceiling_claim::run(args),
         Command::LlmSpendTenantWindow(args) => llm_spend_tenant_window::run(args),
+        Command::MeshSpendWindow(args) => mesh_spend_window::run(args),
         Command::MutexWaiterHolderScan(args) => mutex_waiter_holder_scan::run(args),
         Command::NotifyStageProbe(args) => notify_stage_probe::run(args),
         Command::ParentCloseCascadeUnfinishedHandlers(args) => {

@@ -40,7 +40,7 @@ Expected: PASS
 
 **Step 5: Commit**
 ```bash
-git add autumn-harvest/migrations/20260619000000_harvest_task_queue_created_at/up.sql autumn-harvest/migrations/20260619000000_harvest_task_queue_created_at/down.sql
+git add crates/autumn-harvest/migrations/20260619000000_harvest_task_queue_created_at/up.sql crates/autumn-harvest/migrations/20260619000000_harvest_task_queue_created_at/down.sql
 git commit -m "migration: add idx_harvest_we_canary_order index for running executions query"
 ```
 
@@ -111,7 +111,7 @@ Expected: PASS
 
 **Step 5: Commit**
 ```bash
-git add autumn-harvest/src/replay.rs autumn-harvest/src/context.rs autumn-harvest/src/executor.rs
+git add crates/autumn-harvest/src/replay.rs crates/autumn-harvest/src/context.rs crates/autumn-harvest/src/executor.rs
 git commit -m "feat: implement canary_mode bypass and run_workflow_canary"
 ```
 
@@ -145,7 +145,7 @@ Expected: PASS
 
 **Step 5: Commit**
 ```bash
-git add autumn-harvest/src/testing.rs
+git add crates/autumn-harvest/src/testing.rs
 git commit -m "refactor: optimize replayer allocations, scope connections, throttle concurrency, and isolate failures"
 ```
 
@@ -174,7 +174,7 @@ Expected: PASS
 
 **Step 5: Commit**
 ```bash
-git add autumn-harvest-plugin/src/api.rs
+git add crates/autumn-harvest-plugin/src/api.rs
 git commit -m "sec: apply RBAC checks, admin-gate all admin endpoints, and audit failed verdicts"
 ```
 
@@ -219,7 +219,7 @@ Expected: PASS
 
 **Step 5: Commit**
 ```bash
-git add autumn-harvest-cli/tests/contract_coverage.rs docs/api-contract.json
+git add crates/autumn-harvest-cli/tests/contract_coverage.rs docs/api-contract.json
 git commit -m "test: add CLI body field documentation tests and expand contract nested type schemas"
 ```
 
@@ -248,6 +248,6 @@ Expected: PASS
 
 **Step 5: Commit**
 ```bash
-git add autumn-harvest/tests/replay_canary_tests.rs autumn-harvest-plugin/tests/replay_canary_integration.rs
+git add crates/autumn-harvest/tests/replay_canary_tests.rs crates/autumn-harvest-plugin/tests/replay_canary_integration.rs
 git commit -m "test: add negative tests for canary replay non-determinism failures"
 ```

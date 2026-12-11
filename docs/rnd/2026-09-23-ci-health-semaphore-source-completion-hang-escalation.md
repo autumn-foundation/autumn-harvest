@@ -309,7 +309,7 @@ Every one of these 6 (the 2 PRs above plus these 4) shows the byte-identical
 panic:
 
 ```
-thread 'quota_enforcement_tests::completion_trigger_defers_to_outbox_when_target_quota_exceeded' panicked at autumn-harvest/tests/integration/integration_e2e.rs:1383:6:
+thread 'quota_enforcement_tests::completion_trigger_defers_to_outbox_when_target_quota_exceeded' panicked at crates/autumn-harvest/tests/integration/integration_e2e.rs:1383:6:
 workflow should reach expected state within timeout: Elapsed(())
 ```
 
@@ -351,7 +351,7 @@ branch's history — a later commit on any of them could still have reverted
 or altered that one line, same as the 09-21 report's own item 2 correction
 found for a different assertion. This session then went further and
 directly inspected `quota_enforcement_tests.rs` at all 5 SHAs (`git show
-<sha>:autumn-harvest/tests/integration/quota_enforcement_tests.rs | grep
+<sha>:crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs | grep
 Duration::from_secs\(30\)`), not just checked ancestry: all 5 have the
 literal `wait_for_execution_state_with_timeout(..., Duration::from_secs(30))`
 call at the same line the widen introduced, confirming the 30s bound
@@ -618,7 +618,7 @@ candidate space:
   report separately shows did not eliminate the flake). Whether `56bc205`'s
   `execution.rs` or other `completion_trigger.rs` changes touch a code path
   this test's worker also exercises is still unchecked, but not for a timing
-  reason — `git show 56bc205 -- autumn-harvest/src/execution.rs` and diff
+  reason — `git show 56bc205 -- crates/autumn-harvest/src/execution.rs` and diff
   against what the source workflow's terminal-commit path actually calls
   remains a cheap, independent thing to check if the outbox-insert-error
   candidate above needs ruling in or out.
@@ -830,9 +830,9 @@ python3 -c "print('quota_enforcement_tests:', 44 % 21, ' integration_e2e:', 33 %
 #    collision.
 
 # The timeout widen and its own commit message disclaiming a fix:
-git log -S "A wider bound than the usual 10s default" --oneline -- autumn-harvest/tests/integration/quota_enforcement_tests.rs
+git log -S "A wider bound than the usual 10s default" --oneline -- crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs
 # -> 56bc205 (#1673)
-git show 56bc205 -- autumn-harvest/tests/integration/quota_enforcement_tests.rs
+git show 56bc205 -- crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs
 # -> only the wait_for_execution_state -> wait_for_execution_state_with_timeout(30s)
 #    change; commit message: "This test's own diff, and
 #    completion_trigger.rs's quota-exceeded-to-outbox path, are unchanged
@@ -842,8 +842,8 @@ git show 56bc205 -- autumn-harvest/tests/integration/quota_enforcement_tests.rs
 # #1706's own mechanism (same-shard QuotaExceeded arm) on its happy path
 # never aborts the source's transaction -- but the outbox insert right after
 # it can, on a DB error (Codex review correction, see Diagnosis):
-sed -n '2078,2122p' autumn-harvest/src/completion_trigger.rs
-grep -n "fn evaluate_triggers_for_execution_collecting_with_codecs" -A2 autumn-harvest/src/completion_trigger.rs
+sed -n '2078,2122p' crates/autumn-harvest/src/completion_trigger.rs
+grep -n "fn evaluate_triggers_for_execution_collecting_with_codecs" -A2 crates/autumn-harvest/src/completion_trigger.rs
 # -> conn: &'a mut diesel_async::AsyncPgConnection -- already-acquired, no
 #    new pool checkout happens inside this function, so a DB error on the
 #    outbox insert is not "pool exhaustion" (Codex's 2nd-round correction).
@@ -861,16 +861,16 @@ done
 # wasn't later reverted on any of those 5 branches -- inspect the file
 # directly at each SHA instead of just checking history:
 for sha in 79f7d6a4686ace44ebf641aca72a48c0f21e3e01 5d77d70e4e6d4f8a895887a915173d4d3e20bf6b afb756be400848647085ef1acf89c73123bd0be5 b554b1e6a56248df6fe1778edaea52900ce2e04e e591ee6470330a2e41f4ccc336d2d676297e98f3; do
-  git show "$sha:autumn-harvest/tests/integration/quota_enforcement_tests.rs" | grep -n "Duration::from_secs(30)"
+  git show "$sha:crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs" | grep -n "Duration::from_secs(30)"
 done
 # -> all 5 have the literal 30s call at the same site the widen introduced,
 #    confirmed directly, not inferred from ancestry.
 #    58abe747/gallant-dijkstra-a83hyy: pre-widen -- confirmed directly:
-git show 58abe747:autumn-harvest/tests/integration/quota_enforcement_tests.rs | grep -n "wait_for_execution_state(&url, source"
+git show 58abe747:crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs | grep -n "wait_for_execution_state(&url, source"
 # -> still the plain 10s-default call, not wait_for_execution_state_with_timeout
 
 # The one genuine clean pass (12f8e939, run 35640952522): same direct check,
 # not ancestry alone (Codex's 3rd correction on this method):
-git show 12f8e939:autumn-harvest/tests/integration/quota_enforcement_tests.rs | grep -n "wait_for_execution_state(&url, source"
+git show 12f8e939:crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs | grep -n "wait_for_execution_state(&url, source"
 # -> still the plain 10s-default call, confirming pre-widen by file content.
 ```

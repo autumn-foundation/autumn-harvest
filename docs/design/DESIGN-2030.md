@@ -137,7 +137,7 @@ Section 0.6 lists what the spike and the first full corpus run found.
 3. `.github/ci/integration-suites.txt`: one `linux` row.
 4. `ci_run_coverage.rs`: the crate is valid, and its target needs a row.
 5. `ci.yml`: a clippy step for the crate.
-6. `docs/sqlite-backend.md` and `autumn-harvest-sqlite/src/lib.rs`: the six
+6. `docs/sqlite-backend.md` and `crates/autumn-harvest-sqlite/src/lib.rs`: the six
    no-op commands, and a pointer to the suite.
 
 ## 2. Out of scope

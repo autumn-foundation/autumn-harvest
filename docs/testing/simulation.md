@@ -140,7 +140,7 @@ every platform.
 
 ## The differential test
 
-`autumn-harvest/tests/integration/dst_differential_tests.rs` replays each
+`crates/autumn-harvest/tests/integration/dst_differential_tests.rs` replays each
 run's operation log on a real Postgres. It needs Docker or
 `HARVEST_TEST_DATABASE_URL`.
 
@@ -195,13 +195,13 @@ simulation drives whole actors, and its workers run the real worker loop.
 
 `autumn_harvest::dst::world` holds the driver. It needs no database. A
 `World` applies each action. `PgWorld` in
-`autumn-harvest/tests/integration/dst_world_tests.rs` is the Postgres world.
+`crates/autumn-harvest/tests/integration/dst_world_tests.rs` is the Postgres world.
 
 ### Actors and code
 
 | Action | Code that runs |
 |---|---|
-| `Poll` | `Worker::dst_poll_once`: one `poll_once`, then the task body to its end. |
+| `Poll` | `Worker::dst_poll_once`: one `poll_once`, then the task body to its end. Each simulated worker holds one lean-claim state, as a claim loop does. |
 | `Beat` | `workers::heartbeat_worker`. |
 | `Signal` | `signal::send_signal`. |
 | `ScheduleScan` | `scheduler::due_workflow_schedules`, the due list of the scheduler tick. |

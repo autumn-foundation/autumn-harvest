@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/schedule_override.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/schedule_override.rs`. See `docs/ledger/README.md`.
 
 ["apply_floor"]
 driver = "per_tick"

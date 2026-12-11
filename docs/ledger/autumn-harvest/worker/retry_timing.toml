@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/worker/retry_timing.rs`. See `docs/ledger/README.md`.
+
+["db_clock_now"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"
+
+["load_unfired_timers_by_id"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_timers"]
+measured = "docs/performance-mixed-suspension-timer-batch.md"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"

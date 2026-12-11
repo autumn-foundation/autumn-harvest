@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/replication/db/lag.rs`. See `docs/ledger/README.md`.
+
+["query_replication_status"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = []
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/replication.md"

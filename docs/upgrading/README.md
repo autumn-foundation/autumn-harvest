@@ -19,6 +19,9 @@ Some changes have their own guide:
   public API ([ADR 0018](../adr/0018-jiff-date-and-time.md)).
 - [`autumn-web` 0.11](autumn-web-0.11.md): the minimum `autumn-web`
   version, and Harvest runtimes as Autumn background tasks.
+- [Agent answer routes](agent-answer-routes.md): a generic signal route
+  refuses an agent answer, which moves to the answer route of its kind
+  (issue #2972). It lands after 0.11.0.
 
 Read [Lock-safe online migrations](online-migrations.md) before you write a
 migration.

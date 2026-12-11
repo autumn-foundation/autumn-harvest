@@ -7,7 +7,7 @@ every number below is a deterministic instruction count
 
 ## 🎯 Workload
 
-`Worker::poll_once` (`autumn-harvest/src/worker.rs`) runs
+`Worker::poll_once` (`crates/autumn-harvest/src/worker.rs`) runs
 `queue_fairness::effective_queue_weights` then
 `queue_fairness::weighted_queue_order` once per poll, unconditionally,
 whenever an operator has configured `WorkerConfig::queue_weights` (issue
@@ -16,7 +16,7 @@ claim from, and in what order — the whole point of the module is to let an
 incident responder bias dispatch toward (or away from) specific queues
 without starving the rest.
 
-The harness is `autumn-harvest/benches/queue_fairness_profile.rs`, newly
+The harness is `crates/autumn-harvest/benches/queue_fairness_profile.rs`, newly
 added by this change. It builds a 16-queue binding (`queue-0`..`queue-15`)
 with a realistic mixed configuration — every third queue given an explicit
 weight, one queue pinned to weight 0 (a backfill queue, per the module's own
@@ -96,7 +96,7 @@ trying.
 
 ## 🔧 Change
 
-`autumn-harvest/src/queue_fairness.rs`:
+`crates/autumn-harvest/src/queue_fairness.rs`:
 
 * `weighted_queue_order`'s signature changes from
   `fn(pairs: &[(&str, u32)], rng: &mut impl Rng) -> Vec<String>` to
@@ -106,7 +106,7 @@ trying.
 * The two `.to_owned()` calls building `result` are replaced with `*n` and
   `.copied()`.
 
-`autumn-harvest/src/worker.rs`, `Worker::poll_once`'s weighted-claim loop:
+`crates/autumn-harvest/src/worker.rs`, `Worker::poll_once`'s weighted-claim loop:
 
 * `claim_task_on_shard` takes `&[String]`, so building the one-element slice
   from a borrowed `&str` needs one owned `String` — `let single_queue =

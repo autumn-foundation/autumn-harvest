@@ -46,7 +46,7 @@ tense, no contractions, no first person.
 **Never shorten a comment by deleting the reason it exists.** The long
 rationale blocks in this tree are load-bearing — the ABBA lock-ordering
 argument in `docs/architecture.md`, the `cohort`-key argument in
-`partition.rs`, the codec-rotation scope guarantee above. STE asks for
+`partition/mod.rs`, the codec-rotation scope guarantee above. STE asks for
 short *sentences*, not short *explanations*. Split a dense paragraph into
 several sentences; do not delete the argument to hit a word count. The
 harness enforces exactly that distinction: it measures per sentence and
@@ -90,7 +90,7 @@ names — renaming a migration that has already been applied anywhere would orph
 its `__diesel_schema_migrations` row. The rule binds new migrations only.
 
 When you renumber a migration that has not shipped, update every reference to its
-version string in the same commit (`grep -rn '<old-version>' docs/ autumn-harvest/`
+version string in the same commit (`grep -rn '<old-version>' docs/ crates/autumn-harvest/`
 finds them): the upgrade guide's migration table, the changelog fragment and any
 plan or design doc that cites it. Those are how an operator matches a migration
 on disk to the note explaining what it does.
@@ -130,7 +130,7 @@ both are sanctioned, narrow, and named here. Anything else is a bug.
    ordering and timestamps are never touched — so replay determinism is
    unaffected **by construction**, not by convention. That is proven, not
    asserted: `replay_fidelity_is_byte_identical_across_a_sweep` in
-   `autumn-harvest/tests/integration/codec_rotation_db_tests.rs` replays a
+   `crates/autumn-harvest/tests/integration/codec_rotation_db_tests.rs` replays a
    fixture history, runs the sweep, replays again, and asserts identical decoded
    histories and `ReplaySucceeded` both times.
 
@@ -202,7 +202,7 @@ A new sanctioned writer needs a new `EventRewrite` variant, a migration that
 adds its value to the trigger, and an entry in the list above.
 
 **The SQLite backend (issue #2031).** Its `harvest_events` has its own guard
-in `autumn-harvest-sqlite/src/schema.rs`. It has no sanctioned writer, so it
+in `crates/autumn-harvest-sqlite/src/schema.rs`. It has no sanctioned writer, so it
 refuses every `UPDATE`, and an `INSERT OR REPLACE` over a stored event. A
 test fixture calls `autumn_harvest_sqlite::append_only::with_guard_off`.
 
@@ -233,6 +233,18 @@ gate. `ProfileOverlay` and `AgentOp` refuse each policy key.
 resolved ceilings of the recorded read. Only `auto_adopt` writes an
 `auto` actor, and the store enforces the stricter of the run policy and
 its current policy. The SQLite store has the same guards.
+
+### The swarm logs are append-only (issue #2814)
+
+A swarm member reads the posts of its board after a cursor, and the merge
+log is the audit of each gate verdict. So a post and a verdict never change.
+Do not add code that updates `harvest_swarm_posts` or
+`harvest_swarm_merges`. The trigger `harvest_swarm_guard_immutable` refuses
+each `UPDATE` on Postgres. The SQLite board has the same guards, and also
+refuses `INSERT OR REPLACE`. A post and a verdict take their `seq` under
+the lock of their `harvest_swarm_counters` row, so a cursor never skips one.
+Keep that lock in each new writer. A claim fence compares holder and epoch,
+never the lease end, as the decision owner fence does.
 
 ### Decision owner fence (issue #2249)
 
@@ -286,7 +298,7 @@ diesel, embedders included. The 128 tier does not compile in 8 GB.
 `cargo xtask audit diesel-table-width` runs in CI's `lint` job. It fails on a
 `table!` over 32 columns, and on a manifest that enables a wider tier. A
 table that needs more columns splits over a core and an extension
-declaration. Read `autumn-harvest/src/table_split.rs` before you add a column
+declaration. Read `crates/autumn-harvest/src/table_split.rs` before you add a column
 to `harvest_workflow_executions`, `harvest_task_queue` or `harvest_schedules`.
 A new column goes in the extension declaration. Assign it inside an update
 of the core table with `SetExt`.

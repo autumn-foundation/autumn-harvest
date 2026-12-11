@@ -5,7 +5,7 @@ Issue: none. Found by profiling the CI schema gate.
 ## Workload
 
 `diff_schema_contracts` runs in `harvest schema check` and the CI schema gate.
-The harness `autumn-harvest/benches/schema_contract_diff_profile.rs` builds two
+The harness `crates/autumn-harvest/benches/schema_contract_diff_profile.rs` builds two
 contracts of 200 workflows and 400 activities. The schemas have the stored
 (canonical) form of a real contract: `definitions`, `$ref`, `oneOf`, enums.
 One entry in five is edited.

@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest/src/llm_ledger.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest/src/llm_ledger.rs`. See `docs/ledger/README.md`.
 
 ["insert_ledger_rows"]
 driver = "per_task"
@@ -8,9 +8,16 @@ tables = ["harvest_llm_ledger"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/llm_ledger.md"
 
+["spend_for_mesh"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_llm_ledger", "harvest_workflow_executions"]
+measured = "docs/performance-mesh-spend-window.md"
+
 ["spend_for_search_attrs"]
 driver = "per_task"
 backend = ["postgres"]
 kind = ["read"]
 tables = ["harvest_llm_ledger", "harvest_workflow_executions"]
-measured = "unmeasured"
+measured = "docs/performance-mesh-spend-window.md"

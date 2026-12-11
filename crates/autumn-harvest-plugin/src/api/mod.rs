@@ -1,0 +1,240 @@
+//! Axum management routes for Harvest workflows and DAGs.
+//!
+//! Each file holds one route group with its request and response bodies
+//! and its helpers. `router` mounts every route. `auth` holds the admin
+//! and mutation gates. `contract` holds the route and field tables of the
+//! API contract. `state` holds the runtime handles that each route reads.
+#![allow(clippy::literal_string_with_formatting_args)]
+
+mod activity_ops;
+mod activity_pause;
+mod admin_status;
+mod agent_answers;
+mod audit_export;
+mod audit_list;
+mod auth;
+mod awaitables;
+mod backfill;
+mod batch_ops;
+mod batch_reset;
+mod batch_start;
+mod build_routing;
+mod by_id;
+mod calendars;
+mod change_stream;
+mod children;
+mod circuits;
+mod completion_triggers;
+mod concurrency;
+mod contract;
+mod dag_retry;
+mod dags;
+mod db_access;
+mod decode;
+mod diagnose;
+mod dlq;
+mod dlq_bulk;
+mod durable_stream;
+mod eligibility;
+mod errors;
+mod event_stream;
+mod external_activities;
+mod external_handoffs;
+mod fairness;
+mod gates;
+mod health;
+mod history_export;
+mod history_export_load;
+mod lifecycle;
+mod list_filters;
+mod list_query;
+mod metrics;
+mod parsing;
+mod progress_stream;
+mod queue_pause;
+mod quotas;
+mod rate_limits;
+mod reserved_names;
+mod reset_fork;
+mod retention_replay;
+mod router;
+mod run_chain;
+mod schedule_bodies;
+mod schedule_candidate;
+mod schedule_create;
+mod schedule_herd;
+mod schedule_pause_delete;
+mod schedule_preview;
+mod schedule_trigger;
+mod schedule_update;
+mod schedules;
+mod shard_loads;
+mod signal_query;
+mod signal_with_start;
+mod stack;
+mod stalled_bloat;
+mod start;
+mod start_support;
+mod state;
+#[cfg(test)]
+mod tests;
+mod throttle_pacing;
+mod timeline_logs;
+mod tokens;
+mod triage;
+mod update_with_start;
+mod updates;
+mod workers;
+mod workflow_bodies;
+mod workflow_detail;
+mod workflow_list;
+mod workflow_read;
+
+pub use agent_answers::{ANSWER_KIND_MISMATCH, UNDECODABLE_ANSWER};
+pub(crate) use agent_answers::{AnswerCaller, ExecutionAnswer, answer_execution};
+#[cfg(feature = "sqlite")]
+pub(crate) use agent_answers::{
+    INVALID_IDEMPOTENCY_KEY, audited_route, bad_answer, decode_answer_payload, refuse_answer_kind,
+};
+pub(crate) use audit_list::audit_context;
+pub use audit_list::run_batch_executor_once;
+pub(crate) use auth::{
+    AdminAuthLayers, RouteMatchers, apply_admin_auth_layers, build_route_matchers,
+    classified_route, classify_route, execution_id_in_path, has_answer_form_access,
+    has_harvest_admin_access, match_route, read_only_forbidden_response, require_harvest_admin,
+    require_mutation_auth_by_method, requires_admin_scope,
+};
+pub use auth::{StandaloneAdminAuth, enforce_read_only_class, enforce_read_only_mcp_mutation};
+#[cfg(feature = "sqlite")]
+pub(crate) use auth::{apply_admin_auth_layers_with, auth_admin_routes};
+#[cfg(feature = "webhooks")]
+pub(crate) use auth::{enforce_dr_fence, run_dr_fenced};
+pub(crate) use awaitables::{WorkflowAwaitablesResponse, build_awaitables_report};
+#[cfg(feature = "sqlite")]
+pub(crate) use awaitables::{classify_replayed_wait_set, enrich_activity_deadlines};
+#[cfg(feature = "sqlite")]
+pub(crate) use backfill::parse_schedule_expr_with_tz;
+pub(crate) use backfill::{
+    ScheduleBackfillRequest, ScheduleBackfillResponse, schedule_backfill_inner,
+};
+pub(crate) use build_routing::derived_ramp_id;
+pub(crate) use by_id::HEADER_EXECUTION_ID;
+pub(crate) use children::encode_workflow_list_cursor_raw;
+#[cfg(feature = "sqlite")]
+pub(crate) use children::{
+    encode_workflow_children_cursor, parse_lineage_query, parse_workflow_children_filters,
+    sort_workflow_child_rows, workflow_child_is_after_cursor, workflow_child_matches_filters,
+};
+pub use completion_triggers::CreateCompletionTriggerRequest;
+pub use contract::{
+    management_api_request_fields, management_api_response_fields, management_api_routes,
+};
+pub(crate) use dag_retry::{DagRetryFailure, retry_dag_run_inner};
+#[cfg(feature = "mcp")]
+pub(crate) use dags::trigger_dag_run_inner;
+pub(crate) use db_access::{
+    PoolConn, acquire_conn, db_conn_for_execution, db_conn_for_shard, load_execution,
+};
+#[cfg(feature = "mcp")]
+pub(crate) use db_access::{db_conn_for_execution_with_shard, resolve_shard_best_effort};
+pub(crate) use decode::{
+    audit_decoded_read, decode_error_field, decode_graph_history, decode_workflow_execution_fields,
+    extension_session, read_path_decoder,
+};
+pub(crate) use dlq::is_form_urlencoded;
+pub(crate) use durable_stream::{DURABLE_STREAM_PAGE, DURABLE_STREAM_SEND_TIMEOUT, SseSender};
+pub use eligibility::{
+    EligibilityShardError, EligibilitySummary, EligibleWorkerInfo, IneligibleWorkerInfo,
+    QueueEligibilityResponse, ShardEligibilityResponse, TaskEligibilityResponse,
+};
+pub(crate) use errors::map_error;
+#[cfg(feature = "sqlite")]
+pub(crate) use history_export::parse_history_export_query;
+#[cfg(feature = "sqlite")]
+pub(crate) use history_export_load::history_export_error_response;
+#[cfg(feature = "mcp")]
+pub(crate) use lifecycle::cancel_workflow;
+pub(crate) use lifecycle::metrics_recorder_or_noop;
+pub use list_filters::WorkflowListPage;
+pub(crate) use list_filters::{CmpOp, KNOWN_WORKFLOW_STATES, SearchAttrPredicate, WorkflowFilters};
+#[cfg(feature = "sqlite")]
+pub(crate) use list_filters::{
+    DEFAULT_WORKFLOW_LIMIT, MAX_WORKFLOW_LIMIT, WorkflowChildResponse, WorkflowChildrenResponse,
+};
+pub use list_query::explain_workflow_list;
+pub(crate) use list_query::{
+    load_workflows, load_workflows_from_shards, resolve_expected_shard_pools,
+};
+pub(crate) use parsing::parse_execution_id;
+#[cfg(feature = "sqlite")]
+pub(crate) use parsing::{
+    parse_reuse_policy, parse_workflow_result_wait_query, truncate_operator_reason,
+};
+pub(crate) use progress_stream::PROGRESS_STREAM_KEEPALIVE;
+pub use reserved_names::{
+    AGENT_ANSWER_KEY_PREFIX, AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, RESERVED_WORKFLOW_TYPE,
+    RefusalAudit, ReservedSignal, ReservedWorkflowType, agent_answer_idempotency_key,
+    agent_answer_key_message, answer_route, audit_refusal, is_agent_answer_key,
+    refuse_reserved_signal, refuse_reserved_workflow_type, reject_agent_answer_key,
+    reserved_binding_signal,
+};
+pub use router::harvest_api_router;
+#[cfg(feature = "sqlite")]
+pub(crate) use run_chain::MAX_LEGACY_CANDIDATES;
+#[cfg(test)]
+pub(crate) use schedule_bodies::ScheduleKind;
+pub(crate) use schedule_bodies::deserialize_tristate;
+pub(crate) use schedule_candidate::compute_schedule_preview_for;
+#[cfg(test)]
+pub(crate) use schedule_preview::ScheduleFirePreviewEntry;
+pub(crate) use schedule_preview::SchedulePreview;
+#[cfg(test)]
+pub(crate) use schedules::schedule_remaining_runs;
+pub(crate) use schedules::{
+    effective_fire_time, load_schedule_runs, remaining_runs_budget, resolve_schedule_with_shard,
+};
+#[cfg(feature = "mcp")]
+pub(crate) use signal_query::signal_workflow;
+#[cfg(any(feature = "webhooks", feature = "connectors"))]
+pub(crate) use signal_with_start::signal_with_start_workflow;
+#[cfg(any(feature = "webhooks", feature = "mcp", feature = "connectors"))]
+pub(crate) use start::start_workflow;
+pub(crate) use start_support::clamp_info_default_sla;
+#[cfg(feature = "sqlite")]
+pub(crate) use start_support::{reject_empty_workflow_id, reject_reserved_idempotency_key};
+pub use state::{ActorExtractorFn, HarvestApiRuntime, HarvestApiState, HarvestRetentionRuntime};
+#[cfg(feature = "sqlite")]
+pub(crate) use timeline_logs::{
+    WorkflowLogLineResponse, WorkflowLogsResponse, parse_workflow_logs_query,
+};
+pub use updates::poll_update_result;
+#[cfg(feature = "mcp")]
+pub(crate) use updates::{AdmitUpdateQuery, AdmitUpdateRequest, admit_update};
+pub(crate) use workers::dedup_workers_by_freshest;
+pub(crate) use workflow_bodies::DagRetryResponse;
+#[cfg(any(feature = "webhooks", feature = "connectors"))]
+pub(crate) use workflow_bodies::SignalWithStartRequest;
+#[cfg(any(feature = "webhooks", feature = "mcp", feature = "connectors"))]
+pub(crate) use workflow_bodies::StartWorkflowRequest;
+#[cfg(feature = "mcp")]
+pub(crate) use workflow_bodies::{CancelWorkflowRequest, DagTriggerRequest, SignalQuery};
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_detail::{
+    BufferedSignal, LastFailure, PendingActivity, PendingChildWorkflow, PendingTimer,
+    WorkflowStackResponse, apply_checkpoint_response_budget, fold_pending_local_activities,
+    latest_failures_by_activity, project_heartbeat_details,
+};
+pub use workflow_detail::{StallReason, StalledWorkflowRow};
+pub(crate) use workflow_detail::{
+    checkpoint_budget_decisions, heartbeat_details_truncation, is_terminal_state,
+};
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_list::parse_summary_filters;
+pub use workflow_list::{SummaryListItem, SummaryListPage};
+pub(crate) use workflow_read::fetch_archived_history;
+#[cfg(feature = "mcp")]
+pub(crate) use workflow_read::resolve_terminal_workflow_execution;
+#[cfg(feature = "sqlite")]
+pub(crate) use workflow_read::{
+    DEFAULT_HISTORY_PAGE, parse_workflow_history_query, workflow_result_pending_response,
+};

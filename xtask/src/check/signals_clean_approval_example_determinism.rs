@@ -7,7 +7,7 @@
 //! copying it verbatim. HVG010 hard-blocks the bare
 //! `futures::future::select` race. A plain counter captured across the whole
 //! loop causes a borrow-check error (E0506).
-//! `autumn-harvest/examples/collect_approvals.rs` is the real, CI-compiled
+//! `crates/autumn-harvest/examples/collect_approvals.rs` is the real, CI-compiled
 //! equivalent that this example should match.
 //!
 //! This guard compiles the pinned block with `cargo check`. It does not grep
@@ -46,8 +46,9 @@ pub struct Args {}
 /// Runs `cargo xtask check signals-clean-approval-example-determinism`.
 pub fn run(_args: Args) -> Result<ExitCode> {
     let root = util::repo_root();
-    let example =
-        ScratchExample::claim(root.join(format!("autumn-harvest/examples/{EXAMPLE_NAME}.rs")));
+    let example = ScratchExample::claim(
+        root.join(format!("crates/autumn-harvest/examples/{EXAMPLE_NAME}.rs")),
+    );
     let report = evaluate(&root, |source| {
         example.write(source)?;
         support::cargo_merged(
@@ -113,7 +114,7 @@ fn evaluate(root: &Path, compile: impl FnOnce(&str) -> Result<(bool, String)>) -
         report.err(output);
         report.err("");
         report.fail(
-            "See autumn-harvest/examples/collect_approvals.rs for the real, compiling equivalent this example is meant to match (the allow_nondeterministic_apis opt-out and a Mutex-backed counter).",
+            "See crates/autumn-harvest/examples/collect_approvals.rs for the real, compiling equivalent this example is meant to match (the allow_nondeterministic_apis opt-out and a Mutex-backed counter).",
         );
         return Ok(report);
     }
@@ -157,7 +158,7 @@ mod tests {
         let report =
             evaluate(dir.path(), |_| Ok((false, "error[E0506]: x".into()))).expect("evaluate");
         assert_eq!(report.code(), 1);
-        assert!(report.stderr().contains("hits this error:\n\nerror[E0506]: x\n\nSee autumn-harvest/examples/collect_approvals.rs"));
+        assert!(report.stderr().contains("hits this error:\n\nerror[E0506]: x\n\nSee crates/autumn-harvest/examples/collect_approvals.rs"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ owner writes the cache after each committed suspension. `store_cache_entry`
 `DiskTier::write` (`worker.rs:22881`) for a held tenure (`worker.rs:22876`).
 `DiskTier::write` (`owner_disk_cache.rs:1784`) returns at once for a history
 under `owner_disk_cache_min_events` (`owner_disk_cache.rs:1795`). The default
-is 100 events (`builder.rs:3898`). Otherwise it calls `store_marked`
+is 100 events (`DEFAULT_OWNER_DISK_CACHE_MIN_EVENTS` in `builder/worker_config.rs`). Otherwise it calls `store_marked`
 (`owner_disk_cache.rs:1801`). The first store of a run after a takeover writes
 every event. Each later store appends the new events only. On a memory miss,
 a decision calls `read_disk_entry` (`worker.rs:23105`). That calls
@@ -35,9 +35,9 @@ parses, two SHA-256 hashes and a commit.
 
 ## Workload
 
-[`benches/owner_disk_cache_profile.rs`](../autumn-harvest/benches/owner_disk_cache_profile.rs)
+[`benches/owner_disk_cache_profile.rs`](../crates/autumn-harvest/benches/owner_disk_cache_profile.rs)
 drives the public
-[`OwnerDiskCache`](../autumn-harvest/src/owner_disk_cache.rs) API. It writes
+[`OwnerDiskCache`](../crates/autumn-harvest/src/owner_disk_cache.rs) API. It writes
 a real SQLite file and opens no Postgres connection. A history starts with
 `WorkflowStarted`. Pairs of `ActivityScheduled` and `ActivityCompleted`
 follow, each with an order payload. The first scheduled and completed events

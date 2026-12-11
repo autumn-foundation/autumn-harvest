@@ -8,7 +8,7 @@ On Postgres, the `agent_model_turn` activity calls `model_turn_timed_in` at
 (`workflow.rs:832`), once per pass at `workflow.rs:710`. `AgentTask::new`
 turns the delta form on (`types.rs:220`), so a new run sends a `PrefixRef`
 and the added messages from its second turn on. The public
-[`model_turn`](../autumn-harvest-agent/src/harness.rs) (`harness.rs:583`)
+[`model_turn`](../crates/autumn-harvest-agent/src/harness.rs) (`harness.rs:583`)
 runs the same body with no live sink.
 
 Every number below is a deterministic instruction count
@@ -21,13 +21,13 @@ The suspicion holds. In the delta form, one turn costs O(W) instructions in
 the window size W, so a run of T turns costs O(T²). The prefix check in
 `window` (`harness.rs:433`) hashes the whole held window again on every
 turn. At T=200 it is 82.9% of all instructions. The module doc of
-[`transcript.rs`](../autumn-harvest-agent/src/transcript.rs) says that the
+[`transcript.rs`](../crates/autumn-harvest-agent/src/transcript.rs) says that the
 workflow hashes each message once. That holds, but the activity hashes the
 whole prefix again on each turn.
 
 ## Workload
 
-[`benches/agent_model_turn_profile.rs`](../autumn-harvest-agent/benches/agent_model_turn_profile.rs)
+[`benches/agent_model_turn_profile.rs`](../crates/autumn-harvest-agent/benches/agent_model_turn_profile.rs)
 runs one conversation of T model turns through `model_turn`:
 
 - The window starts with a system prompt and a task of 1,024 bytes of text
@@ -351,13 +351,15 @@ Notes on the ideas:
   idea needs a new trait method and its own safety argument. Without the
   check, the rest of the `delta` body is 359,884,682 `Ir`. That rest is still
   quadratic, from the other four passes.
-- The hex idea overlaps the first idea. `window` makes 40,400 of the 40,801
+- The hex idea is done. See [performance-transcript-hex.md](performance-transcript-hex.md).
+  It overlaps the first idea. `window` makes 40,400 of the 40,801
   `hex` calls, almost all of them in the prefix check. The output string
   stays the same, so recorded digests still match.
 - The shared-window idea changes the public `TranscriptStore` and
   `ChatRequest` types.
 - The `full` form runs for a task recorded before the delta form, and for a
   retry after `TranscriptPrefixMissing`. That idea changes no public API.
+  The move idea is done. See [performance-agent-window-move.md](performance-agent-window-move.md).
 - A new cache key format gives every stored entry one miss.
 - [DESIGN-2262](design/DESIGN-2262.md#2-transcript-delta-2264) first planned
   links `{prev, added}`, not whole windows. The build stores whole windows so

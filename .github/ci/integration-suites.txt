@@ -39,7 +39,7 @@
 # `cargo xtask ci run-suites` (which the `test` job invokes) and cross-checked
 # `manifest_is_sorted_and_unique`, fixed with:
 # are never written here — this is what keeps the `--test-threads=1`-after-`--`
-# by `autumn-harvest/tests/integration/ci_run_coverage.rs`.
+# by `crates/autumn-harvest/tests/integration/ci_run_coverage.rs`.
 # edit for a wired suite. This file is `merge=union` (see `.gitattributes`), so
 # ordering correct by construction.
 # osclass      crate                    target                           features                   filter
@@ -93,6 +93,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          activity_default_floor_tests
 linux        autumn-harvest         integration                      -                          activity_default_timeout_tests
 linux        autumn-harvest         integration                      -                          activity_enqueue_batch_perf
+linux        autumn-harvest         integration                      -                          activity_history_read_tests
 linux        autumn-harvest         integration                      -                          activity_info_tests
 linux        autumn-harvest         integration                      -                          activity_interceptor_tests
 linux        autumn-harvest         integration                      -                          activity_timeout_retry_tests
@@ -157,6 +158,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          durable_stream_tests
 linux        autumn-harvest         integration                      -                          entity_state_db_tests
 linux        autumn-harvest         integration                      -                          entity_tests
+linux        autumn-harvest         integration                      -                          event_batch_fire_scan_perf
 linux        autumn-harvest         integration                      -                          event_batch_tests
 linux        autumn-harvest         integration                      -                          event_partitioning_tests
 linux        autumn-harvest         integration                      -                          external_outbox_pending_tests
@@ -175,11 +177,13 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          integration_e2e
 linux        autumn-harvest         integration                      -                          keyed_claim_running_counts_tests
 linux        autumn-harvest         integration                      -                          late_signal_completion_tests
+linux        autumn-harvest         integration                      -                          lean_claim_db_tests
 linux        autumn-harvest         integration                      -                          legal_hold_tests
 linux        autumn-harvest         integration                      -                          lifecycle_model_props
 linux        autumn-harvest         integration                      -                          lineage_store_tests
 linux        autumn-harvest         integration                      -                          llm_budget_tests
 linux        autumn-harvest         integration                      -                          llm_spend_tenant_window_perf
+linux        autumn-harvest         integration                      -                          mesh_spend_window_perf
 linux        autumn-harvest         integration                      -                          metrics_integration
 linux        autumn-harvest         integration                      -                          migrate_tests
 linux        autumn-harvest         integration                      -                          mixed_suspension_tests
@@ -221,6 +225,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          rate_limit_key
 linux        autumn-harvest         integration                      -                          rebalance_markers_db_tests
 linux        autumn-harvest         integration                      -                          redrive_tests
+linux        autumn-harvest         integration                      -                          redundant_prefix_index_tests
 linux        autumn-harvest         integration                      -                          resident_hit_rate_db_tests
 linux        autumn-harvest         integration                      -                          resident_outcome_tests
 linux        autumn-harvest         integration                      -                          retention_archive_codec_tests
@@ -250,6 +255,7 @@ linux        autumn-harvest         integration                      -          
 linux        autumn-harvest         integration                      -                          scheduler_ha_tests
 linux        autumn-harvest         integration                      -                          scheduler_overdue_pass_perf
 linux        autumn-harvest         integration                      -                          scheduler_overdue_tests
+linux        autumn-harvest         integration                      -                          scheduler_registration_pass_perf
 linux        autumn-harvest         integration                      -                          scheduler_registration_tests
 linux        autumn-harvest         integration                      -                          shard_database_sweep_tests
 linux        autumn-harvest         integration                      -                          shard_placement_by_id_tests
@@ -301,6 +307,7 @@ linux        autumn-harvest         integration                      atomicity-s
 linux        autumn-harvest         integration                      hot-code-swap,testing      hot_code_swap_tests
 linux        autumn-harvest         integration                      owner-disk-cache           owner_disk_cache_db_tests
 linux        autumn-harvest         integration                      owner-disk-cache           owner_entity_sql_db_tests
+linux        autumn-harvest         integration                      pq-tls,testing             tls_policy_db_tests
 linux        autumn-harvest         integration                      testing                    activity_default_override_db_tests
 linux        autumn-harvest         integration                      testing                    activity_progress_db_tests
 linux        autumn-harvest         integration                      testing                    backup_verify_refs_batch_perf
@@ -332,6 +339,7 @@ linux        autumn-harvest         integration                      testing    
 linux        autumn-harvest         integration                      testing                    workflow_sim_ingest_tests
 linux        autumn-harvest         integration                      wasm-activities            wasm_activities_tests
 linux        autumn-harvest-agent   agent_stores_postgres            postgres                   -
+linux        autumn-harvest-agent   consolidation_last_pass_perf     postgres                   -
 linux        autumn-harvest-agent   live_probe_postgres              eval,postgres              -
 linux        autumn-harvest-agent   overlay_read_postgres            postgres                   -
 linux        autumn-harvest-agent   overlay_store_postgres           postgres                   -
@@ -339,6 +347,7 @@ linux        autumn-harvest-agent   postgres_agents                  postgres   
 linux        autumn-harvest-agent   sample_postgres                  postgres                   -
 linux        autumn-harvest-agent   sampling_policy_postgres         postgres                   -
 linux        autumn-harvest-agent   score_postgres                   postgres                   -
+linux        autumn-harvest-agent   swarm_store_postgres             postgres                   -
 linux        autumn-harvest-conformance  conformance                  -                          -
 linux        autumn-harvest-plugin  activity_cap_override_integration -                         -
 linux        autumn-harvest-plugin  activity_defaults_integration    -                          -
@@ -360,7 +369,7 @@ linux        autumn-harvest-plugin  completion_triggers_integration  -          
 linux        autumn-harvest-plugin  concurrency_admin_integration    -                          -
 linux        autumn-harvest-plugin  concurrency_override_integration -                          -
 linux        autumn-harvest-plugin  conflict_policy_integration      -                          -
-linux        autumn-harvest-plugin  connector_integration            connectors                 -
+linux        autumn-harvest-plugin  connector_integration            connectors,webhooks        -
 linux        autumn-harvest-plugin  connector_sqs_broker             sqs                        -
 linux        autumn-harvest-plugin  dag_retry_integration            -                          -
 linux        autumn-harvest-plugin  dag_run_graph_integration        -                          -
@@ -409,6 +418,7 @@ linux        autumn-harvest-plugin  remote_tasks_integration         mcp,unified
 linux        autumn-harvest-plugin  replay_canary_integration        -                          -
 linux        autumn-harvest-plugin  replay_diagnosis_integration     -                          -
 linux        autumn-harvest-plugin  replay_sample_export_integration  -                          -
+linux        autumn-harvest-plugin  reserved_signal_namespaces       -                          -
 linux        autumn-harvest-plugin  retirement_check_integration     -                          -
 linux        autumn-harvest-plugin  retry_chain_routing_integration  -                          -
 linux        autumn-harvest-plugin  retry_override_integration       -                          -
@@ -438,6 +448,7 @@ linux        autumn-harvest-plugin  telemetry_propagation_tests      -          
 linux        autumn-harvest-plugin  tenant_binding_integration       -                          -
 linux        autumn-harvest-plugin  terminate_integration            -                          -
 linux        autumn-harvest-plugin  timeline_integration             -                          -
+linux        autumn-harvest-plugin  tls_policy_integration           -                          -
 linux        autumn-harvest-plugin  token_auth_integration           -                          -
 linux        autumn-harvest-plugin  triage_integration               -                          -
 linux        autumn-harvest-plugin  ui_integration                   -                          -
@@ -463,6 +474,7 @@ linux        autumn-harvest-redis   tls_redis                        -          
 linux        autumn-harvest-redis   worker_dispatch_e2e              -                          -
 linux        history-load-gate      postgres                         -                          -
 linux        standalone-runner      acceptance                       -                          -
+linuxpart    autumn-harvest         integration                      -                          activity_history_read_tests
 linuxpart    autumn-harvest         integration                      -                          append_only_guard_tests
 linuxpart    autumn-harvest         integration                      -                          cache_delta_load_tests
 linuxpart    autumn-harvest         integration                      -                          dst_differential_tests

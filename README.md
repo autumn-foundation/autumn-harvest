@@ -188,7 +188,7 @@ HarvestBuilder::new()
     .queries(queries![approval_status]);
 ```
 
-See [`autumn-harvest/examples/approval_workflow.rs`](autumn-harvest/examples/approval_workflow.rs)
+See [`crates/autumn-harvest/examples/approval_workflow.rs`](crates/autumn-harvest/examples/approval_workflow.rs)
 for a complete working example including a validator and `drain_admitted_updates`.
 
 ### Imperative style (supported for advanced cases)
@@ -307,7 +307,7 @@ Harvest emits `harvest.workflow.history_size` for terminal executions and
 `harvest.workflow.continue_as_new` when a workflow rotates. Both metrics use
 only the workflow type label to keep cardinality boring in the useful way.
 
-See [`autumn-harvest/examples/long_running.rs`](autumn-harvest/examples/long_running.rs)
+See [`crates/autumn-harvest/examples/long_running.rs`](crates/autumn-harvest/examples/long_running.rs)
 for a compile-checked polling loop that works with and without the `db` feature.
 
 ## What you get
@@ -352,16 +352,16 @@ for a compile-checked polling loop that works with and without the `db` feature.
 
 | Crate | Purpose |
 |-------|---------|
-| [`autumn-harvest`](autumn-harvest/) | Core engine — types, executor, replay, queue, worker runtime |
-| [`autumn-harvest-plugin`](autumn-harvest-plugin/) | `HarvestPlugin` — wires the engine into an Autumn `AppBuilder`, mounts the management API, owns the runtime lifecycle |
-| [`autumn-harvest-macros`](autumn-harvest-macros/) | `#[workflow]`, `#[activity]`, `#[dag]`, `workflows![]`, `activities![]` proc macros |
-| [`autumn-harvest-cli`](autumn-harvest-cli/) | `harvest` CLI: thin operator client for the management API |
-| [`autumn-harvest-redis`](autumn-harvest-redis/) | Optional Redis Streams dispatch channel — carries references to claimable rows; Postgres stays the source of truth |
-| [`autumn-harvest-sqlite`](autumn-harvest-sqlite/) | Optional SQLite storage backend for single-process and embedded deployments |
-| [`autumn-harvest-agent`](autumn-harvest-agent/) | Optional durable agent loop: model and tool calls as activities, approvals as durable waits ([guide](docs/agent-adapter.md)) |
-| [`autumn-harvest-verify`](autumn-harvest-verify/) | `cargo-harvest-verify`: opt-in semantic (MIR-level) determinism verifier for `#[workflow]` functions. R&D prototype, not published ([guide](docs/harvest-verify.md)) |
-| [`autumn-harvest-sandbox-guest`](autumn-harvest-sandbox-guest/) | `harvest-guest-agent`: process 1 of each Firecracker microVM for sandboxed code activities ([guide](docs/sandbox-activities.md)) |
-| [`autumn-harvest-conformance`](autumn-harvest-conformance/) | Test only: runs one workflow corpus on Postgres and on SQLite and compares the results. Not published |
+| [`autumn-harvest`](crates/autumn-harvest/) | Core engine — types, executor, replay, queue, worker runtime |
+| [`autumn-harvest-plugin`](crates/autumn-harvest-plugin/) | `HarvestPlugin` — wires the engine into an Autumn `AppBuilder`, mounts the management API, owns the runtime lifecycle |
+| [`autumn-harvest-macros`](crates/autumn-harvest-macros/) | `#[workflow]`, `#[activity]`, `#[dag]`, `workflows![]`, `activities![]` proc macros |
+| [`autumn-harvest-cli`](crates/autumn-harvest-cli/) | `harvest` CLI: thin operator client for the management API |
+| [`autumn-harvest-redis`](crates/autumn-harvest-redis/) | Optional Redis Streams dispatch channel — carries references to claimable rows; Postgres stays the source of truth |
+| [`autumn-harvest-sqlite`](crates/autumn-harvest-sqlite/) | Optional SQLite storage backend for single-process and embedded deployments |
+| [`autumn-harvest-agent`](crates/autumn-harvest-agent/) | Optional durable agent loop: model and tool calls as activities, approvals as durable waits ([guide](docs/agent-adapter.md)) |
+| [`autumn-harvest-verify`](crates/autumn-harvest-verify/) | `cargo-harvest-verify`: opt-in semantic (MIR-level) determinism verifier for `#[workflow]` functions. R&D prototype, not published ([guide](docs/harvest-verify.md)) |
+| [`autumn-harvest-sandbox-guest`](crates/autumn-harvest-sandbox-guest/) | `harvest-guest-agent`: process 1 of each Firecracker microVM for sandboxed code activities ([guide](docs/sandbox-activities.md)) |
+| [`autumn-harvest-conformance`](crates/autumn-harvest-conformance/) | Test only: runs one workflow corpus on Postgres and on SQLite and compares the results. Not published |
 
 Use `autumn-harvest-plugin` if you're building an Autumn app. For a non-web
 context — a worker or CLI process with no HTTP surface at all — use the bare
@@ -463,7 +463,7 @@ harvest migrate run --dry-run   # print the plan, change nothing
 
 # Sets the binary does not embed — the plugin's connector dead-letter table,
 # or your application's own — ride along:
-harvest migrate run --include-dir autumn-harvest-plugin/migrations/harvest
+harvest migrate run --include-dir crates/autumn-harvest-plugin/migrations/harvest
 
 # One invocation per shard database. Pass each DSN through the environment,
 # not `--database-url`: a command line is visible host-wide (`ps`, /proc) for
@@ -1122,15 +1122,20 @@ The embedded Vantage UI (`harvest_ui_router`, typically mounted at `/api/harvest
   release pinned in `rust-toolchain.toml` (currently 1.99.1); `rustup`
   installs it on the first `cargo` call. CI uses the same pin, so a new
   stable release changes CI only when that file changes.
-- Postgres 12+ — except for `cargo dev`, whose `dev-runtime-managed` tier
+- Postgres 13+ — except for `cargo dev`, whose `dev-runtime-managed` tier
   downloads one for you. CI runs Harvest's own DB suites on Postgres 16 and
-  does not test 12 to 15.
+  does not test 13 to 15. Postgres 12 is not supported: it has
+  `gen_random_uuid()` only through `pgcrypto`, and an install outside
+  `public` fails there
+  ([assay 18](docs/assays/0018-postgres-12-pgcrypto-schema.md)).
 - The `db` feature is enabled by default and pulls Diesel + diesel-async; build
   with `--no-default-features` for pure compile-checks on systems without
   libpq.
 - The `tls` feature is enabled by default. It lets LISTEN/NOTIFY connections
-  use `sslmode=require`, and it compiles `ring`. A build with
-  `default-features = false` must list `tls` to keep it.
+  use `sslmode=require`. It compiles `aws-lc-rs` for the post-quantum
+  `X25519MLKEM768` key exchange, so the build needs cmake and a C compiler
+  (issue #2865). A build with `default-features = false` must list `tls` to
+  keep it.
 
 ## Status
 
@@ -1336,8 +1341,10 @@ cargo run --bin harvest-replay -- \
 ```
 
 Exit code 0 = `ReplaySucceeded`. Exit code 1 = non-determinism or workflow
-failure. Extend `harvest-replay/src/bin/harvest_replay.rs` with your own
-workflow handlers so the binary can replay against live code.
+failure. The binary registers no workflow of its own. Copy
+`crates/autumn-harvest-cli/src/bin/harvest_replay.rs` into your application
+and add your handlers to its `build_replayer()`, so the binary can replay
+against live code.
 
 ### Resetting a workflow after a bad deploy
 

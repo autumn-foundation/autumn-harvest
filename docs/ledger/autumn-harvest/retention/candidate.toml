@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/retention/candidate.rs`. See `docs/ledger/README.md`.
+
+["delete_candidate_execution"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read", "write"]
+tables = ["harvest_completion_deliveries", "harvest_dead_letters", "harvest_execution_summaries", "harvest_workflow_executions"]
+measured = "docs/performance-signals-exec-index.md"
+plan = "docs/ledger/plans/autumn-harvest/retention.md"
+
+["read_candidate_hold"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/retention.md"

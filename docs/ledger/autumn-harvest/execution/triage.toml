@@ -1,0 +1,17 @@
+# Ledger profiles for `crates/autumn-harvest/src/execution/triage.rs`. See `docs/ledger/README.md`.
+
+["annotate_workflow_execution"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["write"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"
+
+["load_triage_for_update"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/execution.md"

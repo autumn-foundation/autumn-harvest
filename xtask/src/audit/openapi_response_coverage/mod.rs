@@ -16,8 +16,9 @@
 //! The published `OpenAPI` document is generated from `docs/api-contract.json`.
 //! So anything missing there is missing from every generated client. This
 //! audit reads the router and the handlers in
-//! `autumn-harvest-plugin/src/api.rs` and compares them against the
-//! contract.
+//! `crates/autumn-harvest-plugin/src/api/` and compares them against the
+//! contract. It reads the files of that directory as one text, each file
+//! an inline `mod` block, so a handler in any file is in scope.
 //!
 //! For check 1 it collects the `StatusCode::` values each handler can
 //! return. It adds the status implied by each `AutumnError::` constructor it
@@ -451,7 +452,7 @@ fn audit_inner(original: &str, contract: &Value, finder: &Finder) -> Result<Foun
                 }
                 let line = line_index.line(offset + hit.start());
                 findings.push(format!(
-                    "  {method} {path} returns {status}, undeclared\n    api.rs:{line}  {}",
+                    "  {method} {path} returns {status}, undeclared\n    api/:{line}  {}",
                     quoted(&lines, line)
                 ));
             }
@@ -464,7 +465,7 @@ fn audit_inner(original: &str, contract: &Value, finder: &Finder) -> Result<Foun
                 }
                 let line = line_index.line(offset + hit.start());
                 findings.push(format!(
-                    "  {method} {path} returns {status} via AutumnError::{}, undeclared\n    api.rs:{line}  {}",
+                    "  {method} {path} returns {status} via AutumnError::{}, undeclared\n    api/:{line}  {}",
                     hit.g(1),
                     quoted(&lines, line)
                 ));
@@ -482,7 +483,7 @@ fn audit_inner(original: &str, contract: &Value, finder: &Finder) -> Result<Foun
                 }
                 let line = line_index.line(offset + hit.start());
                 findings.push(format!(
-                    "  {method} {path} returns {status} via AutumnError::{} (bare fn ref), undeclared\n    api.rs:{line}  {}",
+                    "  {method} {path} returns {status} via AutumnError::{} (bare fn ref), undeclared\n    api/:{line}  {}",
                     hit.g(1),
                     quoted(&lines, line)
                 ));
@@ -745,14 +746,51 @@ fn audit_inner(original: &str, contract: &Value, finder: &Finder) -> Result<Foun
     Ok(found)
 }
 
-/// The real run: the router and the handlers of `api.rs` against the
-/// contract.
+/// The directory of the `api` module, from the repository root.
+const API_DIR: &str = "crates/autumn-harvest-plugin/src/api";
+
+/// The `api` module as one text, in the shape of a single source file.
+///
+/// `mod.rs` comes first. Each other file follows as an inline `mod` block of
+/// its own name, in path order. So a `super::` import resolves to the
+/// sibling file, as it does for the compiler. A finding quotes a line of
+/// this text.
+fn api_source() -> Result<String> {
+    let dir = crate::util::repo_path(API_DIR);
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+    };
+    let mut text = read(&dir.join("mod.rs"))?;
+    for path in &files {
+        let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if name == "mod" {
+            continue;
+        }
+        let body = read(path)?;
+        text.push_str("\nmod ");
+        text.push_str(name);
+        text.push_str(" {\n");
+        text.push_str(&body);
+        text.push_str("\n}\n");
+    }
+    Ok(text)
+}
+
+/// The real run: the router and the handlers of `api/` against the contract.
 fn main() -> Result<ExitCode> {
     // Python read each file with universal newlines, so a CRLF checkout
     // gives the same findings.
-    let source = py::universal_newlines(crate::util::read_repo_file(
-        "autumn-harvest-plugin/src/api.rs",
-    )?);
+    let source = py::universal_newlines(api_source()?);
     let contract_text = crate::util::read_repo_file("docs/api-contract.json")?;
     let contract: Value =
         serde_json::from_str(&contract_text).context("parsing docs/api-contract.json")?;
@@ -760,7 +798,7 @@ fn main() -> Result<ExitCode> {
     let routes = router_routes(&source)?;
     if routes.len() < MIN_ROUTES {
         println!(
-            "openapi-response-coverage: the router parser found only {} routes; it has drifted from api.rs",
+            "openapi-response-coverage: the router parser found only {} routes; it has drifted from api/",
             routes.len()
         );
         return Ok(ExitCode::FAILURE);
@@ -938,7 +976,7 @@ mod tests {
     #[test]
     fn trusted_deserializers_exist() {
         let source = std::fs::read_to_string(
-            crate::util::repo_root().join("autumn-harvest/src/time/parse.rs"),
+            crate::util::repo_root().join("crates/autumn-harvest/src/time/parse.rs"),
         )
         .expect("read the parse module");
         let results = [

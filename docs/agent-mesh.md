@@ -475,6 +475,17 @@ Read the name from the wait. On SQLite, `RunState::WaitingSignal` holds it.
 On Postgres, the deadline timer of the wait is
 `__signal_timeout:<seq>:<signal name>`.
 
+Send the decision to the run that waits, which is the root run for an
+inline child and the child run for a fan-out child. The name is under the
+reserved prefix `tool_approval:` (issue #2972). So the generic signal route
+refuses it with `403` `reserved_signal_namespace`. App code sends it with
+`postgres::decide` or `sqlite::decide`. Over the management API, post it to
+`POST /workflows/{id}/agent-answers/approval/{signal_name}` with the answer
+grant, or run `harvest agents answer`. A connect wait of a child, under
+`tool_authorization:`, goes to the `authorization` answer route the same
+way. Section 5 of the [adapter guide](agent-adapter.md#send-a-decision-issue-2972)
+lists the rules.
+
 ## 9. Across processes
 
 A mandate can travel with a call to another process. Put it in the `_meta`
@@ -792,7 +803,9 @@ database of `pg`.
 | Labelled memory | A memory entry keeps the flow labels of the run that wrote it. A run that reads the entry takes the labels. |
 
 - `sqlite::LedgerSpend` sums the cost ledger of every run with the mesh
-  attribute, child runs included. `postgres::LedgerSpend` sums
+  attribute, child runs included. One statement joins the ledger to its
+  runs and sums the rows, so the read follows the rows in the window
+  (issue #2913). `postgres::LedgerSpend` sums
   `harvest_llm_ledger` the same way, with one read for each database. The
   GIN index on `search_attrs` and the `recorded_at` index serve the read.
 - The budget is a soft cap, as the run budgets are. Turns that start before

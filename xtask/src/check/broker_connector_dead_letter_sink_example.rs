@@ -18,11 +18,11 @@
 //! ```
 //!
 //! The doc comment of `RecordingDeadLetterSink` in
-//! `autumn-harvest-plugin/src/connector/dead_letter.rs` says that it "records
+//! `crates/autumn-harvest-plugin/src/connector/dead_letter.rs` says that it "records
 //! into memory, exported for tests and local development". Its `write()` only
 //! pushes into an in-process `Mutex<Vec<...>>`, and nothing reaches Postgres.
 //! `PostgresDeadLetterSink` writes `harvest_connector_dead_letters`.
-//! `HarvestPlugin` installs it in `autumn-harvest-plugin/src/plugin.rs`, as
+//! `HarvestPlugin` installs it in `crates/autumn-harvest-plugin/src/plugin/startup.rs`, as
 //! the "default mode" that this example claims to reproduce.
 //!
 //! The section addresses a newcomer who embeds a runtime directly. A copy of
@@ -109,11 +109,11 @@ fn evaluate(root: &Path) -> Report {
 
     if window.contains("RecordingDeadLetterSink") {
         report.err(format!(
-            "{DOC}: the '(a) record into harvest — the default mode' example installs RecordingDeadLetterSink, an in-memory, test-only sink (see its doc comment in autumn-harvest-plugin/src/connector/dead_letter.rs). It never writes harvest_connector_dead_letters, so a runtime built from this example silently loses every poison message on restart."
+            "{DOC}: the '(a) record into harvest — the default mode' example installs RecordingDeadLetterSink, an in-memory, test-only sink (see its doc comment in crates/autumn-harvest-plugin/src/connector/dead_letter.rs). It never writes harvest_connector_dead_letters, so a runtime built from this example silently loses every poison message on restart."
         ));
         report.err("");
         report.fail(
-            "Fix: use PostgresDeadLetterSink::new(pool) — the sink HarvestPlugin itself installs as the real default (autumn-harvest-plugin/src/plugin.rs).",
+            "Fix: use PostgresDeadLetterSink::new(pool) — the sink HarvestPlugin itself installs as the real default (crates/autumn-harvest-plugin/src/plugin/startup.rs).",
         );
         return report;
     }

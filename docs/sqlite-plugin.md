@@ -77,8 +77,8 @@ of them. Each app in one process, as in a test binary, needs its own file.
 ```toml
 [harvest.sqlite]
 path = "/var/lib/app/harvest.db"
-# How often the driver fires due timers, retries and schedule slots. The
-# tenant wake sweep runs on the same interval.
+# How long a failed drive pass waits before it tries again. The tenant wake
+# sweep runs on the same interval. An idle driver wakes at its next deadline.
 tick_ms = 250
 ```
 
@@ -112,7 +112,7 @@ not `HarvestSqlite`.
 
 - **Its own pool.** The plugin builds a Postgres pool from
   `harvest.database.url`. Each connection follows the DSN's `sslmode`, as
-  in [`pg_tls`](../autumn-harvest/src/pg_tls.rs). Those rules are stricter
+  in [`pg_tls`](../crates/autumn-harvest/src/pg_tls.rs). Those rules are stricter
   than in `autumn-web` and libpq: `sslmode=require` checks the certificate
   chain and the host name, and `sslrootcert` is not read. Point
   `SSL_CERT_FILE` at a private CA. The boot opens one connection and logs
@@ -384,7 +384,7 @@ flowchart LR
     H[HTTP handlers] -->|commands| C[(mpsc)]
     A[App code: HarvestSqlite] -->|commands| C
     C --> D[driver task<br/>owns SqliteRuntime]
-    D -->|poll_once on each tick and after each command| F[(app.harvest.db)]
+    D -->|poll_once at each deadline and after each command| F[(app.harvest.db)]
     H -->|list, describe, history| R[SqliteReader<br/>read-only]
     A -->|list, describe, history| R
     R --> F
@@ -394,11 +394,24 @@ flowchart LR
   `SqliteRuntime`. Writes reach it over a channel and run one at a time. An
   activity runs on the app's runtime, so a task that it spawns, such as a
   fleet open, lives there too. A long activity delays the next write.
-- **A tick instead of `LISTEN`/`NOTIFY`.** The driver drives every run after
-  each batch of at most 32 commands, then waits for the next command or the
-  tick. The batch bound keeps a steady stream of requests from starving the
-  runs. The tick bounds
-  how late a due timer, a retry backoff or a schedule slot fires.
+- **A deadline instead of `LISTEN`/`NOTIFY`.** The driver drives every run
+  after each batch of at most 32 commands. The batch bound keeps a steady
+  stream of requests from starving the runs. After an idle pass, the driver
+  waits for the next command or the next deadline
+  ([ADR 0021](adr/0021-sqlite-driver-deadline-wait.md)).
+  `SqliteRuntime::next_wake_after` gives that deadline: an unfired timer, a
+  schedule slot, a retry backoff, a run backoff or a run deadline. So a due
+  item fires at its time, and an idle driver runs no pass between two
+  deadlines.
+- **The wait has a ceiling.** Each wait ends after 5 seconds, or after the
+  tick when the tick is longer. The sleep runs on the monotonic clock, so a
+  jump of the wall clock delays a deadline by at most the ceiling. The next
+  retention pass also ends the wait.
+- **A failed pass waits one tick.** A broken run fails each pass. Its pass
+  waits `harvest.sqlite.tick_ms`, so the run retries at that rate and cannot
+  spin the task. No update hook and no `PRAGMA data_version` watch is
+  needed: the writer lock refuses a second writer, and each write of this
+  process is a command.
 - **Reads do not wait.** List, describe and history use a read-only
   `SqliteReader`, so a long activity never blocks them.
 - **A query replays off the driver.** The driver reads the rows. The replay
@@ -596,6 +609,7 @@ stores, so it can be a subset of the Postgres body.
 | `POST /workflows/{id}/update/{update_name}` | runs in the request and answers `200` with `update_id` and `output` |
 | `GET /workflows/by-id/{workflow_name}/{workflow_id}` | also `/result` |
 | `POST /workflows/by-id/{workflow_name}/{workflow_id}/signal/{signal_name}` | |
+| `POST /workflows/{id}/agent-answers/approval/{signal_name}`, `.../authorization/{signal_name}` | admin or a role that names the route. Also by-id. See [Agent answers](#agent-answers) |
 | `GET /workflows/count` | `group_by`, `workflow_name`, `state`, `started_after`, `started_before`, `limit_groups` (#2468) |
 | `GET /workflows/summaries` | admin only. Always empty: this backend never demotes a run |
 | `GET /workflows/registered/{name}/schema`, `/interface` | |
@@ -650,6 +664,35 @@ marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
 Every other management route answers `501` and links the epic.
+
+### Agent answers
+
+A name under a reserved prefix, such as `tool_approval:`, answers an agent
+wait (issue #2972). The SQLite API follows the Postgres rules of
+[Agent answers](management-api.md#agent-answers-issue-2972):
+
+- The signal route, the by-id signal route and signal-with-start refuse a
+  reserved name with `403` `reserved_signal_namespace`. The MCP tool
+  `signal_{wf}` calls the signal route, so it refuses too. MCP Tasks shows
+  a reserved wait as text and refuses an answer to it.
+- Start, signal-with-start, schedule create and the DAG trigger refuse the
+  reserved workflow type `agent_compensation` with `403`
+  `reserved_workflow_type`.
+- A key under `agent_answer:` gets `400` on the signal routes and on
+  signal-with-start.
+- The six answer routes deliver an answer or a demotion clear (#3005). Each one takes the Harvest
+  admin gate as a route layer, so it needs the answer grant: the `admin`
+  scope or a role that names the route. The by-id form reaches a durable
+  agent by its business id.
+- Each refusal writes one failed audit row to the Harvest file, under the
+  operation of its route. Each answer request writes one
+  `workflow.agent_answer` row. A tenant route names the tenant in the row.
+- The webhook and connector trigger refuses a reserved name and a reserved
+  type with the same `403`, and writes no row, because it has no request
+  context.
+- One difference: a body that is not JSON gets `400` `undecodable_answer`
+  with an audit row. On Postgres the request extractor refuses it first,
+  with no row.
 
 ## Schedules and retention
 
@@ -791,7 +834,7 @@ route serves it under `{path}/tenants/{key}/ui`:
 
 The pages link only to SQLite pages. The Postgres pages for DAGs, workers,
 schedules and dead letters read the Postgres shape of those tables, so they
-stay off. The pages hold no form that writes.
+stay off until #2949. The pages hold no form that writes.
 
 ### Where the contract differs
 
@@ -915,7 +958,9 @@ SqliteAuthStore::open("app.harvest.db")?.insert_token(&NewToken {
   epic. Neither runs the request unchecked.
 - **The workflow routes write no audit row.** On Postgres, a start, a
   signal, a cancel and the other mutations each write one. On SQLite,
-  `GET /admin/audit` lists the token and deny rows only.
+  `GET /admin/audit` lists the token and deny rows. It also lists each
+  refusal of a reserved name or type, and each agent answer (issue #2972).
+  See [Agent answers](#agent-answers).
 - The token and audit routes serve the control Harvest. No
   `/tenants/{key}/..` route serves them.
 
@@ -936,7 +981,6 @@ no-op would let an app believe a protection or a feature is on.
 | `harvest.sqlite.path` or `sqlite_per_tenant()` with `harvest.mode = "split"` / `"external"` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472): no effect in that mode |
 | `sqlite_per_tenant()` in an app with no `[database.fleet]` | [#2472](https://github.com/autumn-foundation/autumn-harvest/issues/2472) |
 | `harvest.worker_enabled = false` | not planned: the app process is the only writer. A role that turns off `harvest.worker`, `web` included, does not stop the driver either ([#2477](https://github.com/autumn-foundation/autumn-harvest/issues/2477)) |
-| DAGs | an engine non-goal of the SQLite backend (#2019) |
 | `with_metrics_scrape` | the epic |
 
 These options do nothing on SQLite, because they tune Postgres machinery that
@@ -946,7 +990,7 @@ thresholds and `harvest.outbox.claim_ttl_ms`.
 
 ## Tests
 
-`autumn-harvest-plugin/tests/sqlite_plugin.rs` boots a real app on a temp
+`crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` boots a real app on a temp
 directory, with no Postgres and no Docker:
 
 ```bash

@@ -172,7 +172,7 @@ one's `content_type`:
 
 The `harvest` CLI uses `api_request()` to translate every subcommand into an
 `(method, path, body)` triple.  The contract coverage test in
-`autumn-harvest-cli/tests/integration/contract_coverage.rs` asserts that
+`crates/autumn-harvest-cli/tests/integration/contract_coverage.rs` asserts that
 every CLI subcommand maps to a documented contract route.
 
 To verify a specific CLI command manually:
@@ -202,13 +202,13 @@ jq '.routes[] | select(.path == "/workflows/{id}/cancel")' docs/api-contract.jso
 
 ## Regression test
 
-`autumn-harvest-plugin/tests/contract_regression.rs` uses
+`crates/autumn-harvest-plugin/tests/contract_regression.rs` uses
 `management_api_routes()` (from `autumn_harvest_plugin::api`) to compare the
 live route set registered in `harvest_api_router` against `docs/api-contract.json`.
 
 **When you add, remove, rename, or change a route:**
 
-1. Update `harvest_api_router` in `autumn-harvest-plugin/src/api.rs`.
+1. Update `harvest_api_router` in `crates/autumn-harvest-plugin/src/api/router.rs`.
 2. Update `management_api_routes()` in the same file (keeps the canonical list
    in sync with the router).
 3. Update `docs/api-contract.json` to reflect the new route or schema change.

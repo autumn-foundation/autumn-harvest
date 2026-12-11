@@ -1,0 +1,695 @@
+//! The body of one decision cycle.
+
+use autumn_harvest::builder::{
+    DEFAULT_MAX_ACTIVITY_INPUT_BYTES, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
+    DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
+};
+use autumn_harvest::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES;
+use autumn_harvest::executor::{LentCycle, run_workflow_lending_history};
+use autumn_harvest::frame::boxed;
+use autumn_harvest::payload_depth::{
+    MAX_PAYLOAD_DEPTH, PAYLOAD_TOO_DEEP_ERROR_TYPE, nests_past_cap,
+};
+use autumn_harvest::{
+    ExecutionId, QueryHandlerInfo, UpdateHandlerInfo, WorkflowCommand, WorkflowEvent,
+    WorkflowOutcome,
+};
+use serde_json::Value;
+
+use crate::error::{SqliteError, SqliteResult};
+use crate::history_cache::LoadedHistory;
+use crate::history_cap::CapCheck;
+use crate::{composition, queue, store, worker};
+
+use super::SqliteRuntime;
+use super::cancel_seal::{
+    CANCEL_CLEANUP_EVENT_BUDGET, CANCELLED_STATE, CHILD_CONTINUE_AS_NEW_ERROR, CancelBatch,
+    TERMINATED_STATE, TIMED_OUT_STATE,
+};
+use super::commands::{Applied, is_dispatch};
+use super::outcome::RunState;
+use super::run_rows::retry_plan;
+use super::start_tx::SEALED_STATE;
+use super::support::drive_span_meta;
+use super::terminal::{
+    CycleClock, CycleFailure, RetryStart, TerminalCycle, TerminalDrain,
+    persist_terminal_pending_commands,
+};
+
+impl SqliteRuntime {
+    /// Run exactly one decision cycle at logical time `now` (epoch milliseconds):
+    /// replay/execute the workflow once, persist the resulting side effects, and
+    /// run one worker pass.
+    ///
+    /// `failure_now` is the clock seam read at activity-*finalize* time, after a
+    /// body returns. So a policy retry's backoff anchors to the real failure
+    /// instant, not the pre-body cycle-start `now` (issue #1069).
+    /// The wall-clock drivers pass a closure that re-reads [`Self::now_fn`]; the
+    /// `_as_of` drivers pass one that returns the caller-fixed epoch, so simulation
+    /// stays deterministic (`failure_now() == now`).
+    #[allow(clippy::too_many_lines)] // one arm per `WorkflowOutcome` variant
+    pub(super) async fn drive_one_cycle_inner(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        // `+ Send + Sync` keeps this async fn's future `Send` (clippy
+        // `future_not_send`) — the drivers' closures satisfy it.
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+    ) -> SqliteResult<RunState> {
+        // Already terminal? Return the stored outcome without re-running. The
+        // core `erase::is_terminal_state` covers COMPLETED/FAILED and every SEALED
+        // or terminal state (issue #1068). A run replaced by the reuse-policy path
+        // is sealed `CONTINUED_AS_NEW`. `cancel` and `terminate`
+        // write `CANCELLED` and `TERMINATED` (issue #2021), and `TIMED_OUT` is
+        // handled defensively. The fleet poll loop never reaches
+        // these (`store::running_executions` filters to `state = 'RUNNING'`), but a
+        // DIRECT `run_until_blocked(sealed_exec)` must short-circuit rather than
+        // re-drive a superseded run's handler.
+        //
+        // One read gets each column of the run row that the cycle needs.
+        let row = store::cycle_row(&self.conn, exec)?;
+        let state = &row.state;
+        if autumn_harvest::erase::is_terminal_state(state) {
+            // A cancel, a terminate or a cascade can end a warm run outside
+            // its own cycle. No drive reads its history again.
+            self.history_cache.forget(exec);
+            return match state.as_str() {
+                "COMPLETED" => Ok(RunState::Completed(
+                    store::execution_output(&self.conn, exec)?.unwrap_or(Value::Null),
+                )),
+                "FAILED" => Ok(RunState::Failed(
+                    store::execution_error(&self.conn, exec)?.unwrap_or_default(),
+                )),
+                CANCELLED_STATE => Ok(RunState::Cancelled(
+                    store::execution_error(&self.conn, exec)?.unwrap_or_default(),
+                )),
+                TERMINATED_STATE => Ok(RunState::Terminated(
+                    store::execution_error(&self.conn, exec)?.unwrap_or_default(),
+                )),
+                TIMED_OUT_STATE => Ok(RunState::TimedOut(
+                    store::execution_error(&self.conn, exec)?.unwrap_or_default(),
+                )),
+                // A continued run names its successor again (issue #2023). It
+                // starts no second successor.
+                SEALED_STATE => Ok(store::successor_of(&self.conn, exec)?.map_or_else(
+                    || RunState::Failed(format!("execution is terminal ({state}); not resumable")),
+                    RunState::ContinuedAsNew,
+                )),
+                // Any other terminal state is inert. Surface a terminal
+                // `Failed` that names it.
+                other => Ok(RunState::Failed(format!(
+                    "execution is terminal ({other}); not resumable"
+                ))),
+            };
+        }
+
+        // A drive dropped mid-body leaves its task `RUNNING` (issue #2024).
+        // Nothing else owns it now, so hand it back to the claim. A seal below
+        // then deletes it as a pending task.
+        queue::reclaim_running_for_execution(&self.conn, exec)?;
+
+        // Issue #2029: a retry waits for its backoff, and a run past its
+        // deadline ends `TIMED_OUT` before it runs again.
+        let config = &row.config;
+        if config.start_at.is_some_and(|at| now < at) {
+            // A retry that has not started yet has no work to clean up, so a
+            // pending cancel ends it at once.
+            if let Some((reason, _)) = &row.cancel {
+                return self.seal_cancelled(exec, reason, None, now);
+            }
+            return Ok(RunState::WaitingTimer);
+        }
+        if let Some(deadline) = config.deadline_at.filter(|at| now >= *at) {
+            return self.seal_timed_out(exec, deadline, now);
+        }
+        // A local activity waits for its retry backoff here. A pending cancel
+        // skips the wait: the next attempt runs now, so the activity resolves
+        // and the body sees the cancel.
+        if config.local_retry_at.is_some_and(|at| now < at) && row.cancel.is_none() {
+            return Ok(RunState::WaitingTimer);
+        }
+
+        // The history comes from the warm cache when it holds the run. The
+        // cycle gives it back, so the next cycle reads only the new events.
+        // A cached event always came from a committed row, so the cache stays
+        // right after a failed or a discarded cycle too.
+        let mut loaded = self.history_cache.load(&self.conn, exec)?;
+        let result =
+            boxed(|| self.drive_loaded_cycle(exec, now, failure_now, row, &mut loaded)).await;
+        if matches!(
+            result,
+            Ok(RunState::Completed(_)
+                | RunState::Failed(_)
+                | RunState::Cancelled(_)
+                | RunState::Terminated(_)
+                | RunState::TimedOut(_)
+                | RunState::ContinuedAsNew(_))
+        ) {
+            // No drive reads the history of an ended run again.
+            self.history_cache.forget(exec);
+        } else {
+            self.history_cache.keep(exec, loaded);
+        }
+        result
+    }
+
+    /// The rest of one decision cycle, once its history is loaded: plan the
+    /// staged signals, replay the workflow, and persist the outcome.
+    ///
+    /// The cycle adds its planned signal events to `loaded.events`. The
+    /// caller removes them again before it caches the history.
+    #[allow(clippy::too_many_lines)] // one arm per `WorkflowOutcome` variant
+    async fn drive_loaded_cycle(
+        &mut self,
+        exec: ExecutionId,
+        now: i64,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+        row: store::CycleRow,
+        loaded: &mut LoadedHistory,
+    ) -> SqliteResult<RunState> {
+        let store::CycleRow {
+            config,
+            cancel,
+            input_json,
+            workflow_name,
+            workflow_id,
+            parent,
+            ..
+        } = row;
+        let history_bytes = loaded.bytes;
+        // Issue #2021: a stored cancel request reaches the body through the
+        // span meta. The history gets `WorkflowCancelled` only at the seal.
+        // A body that ignores the request and keeps working could run forever,
+        // so the cleanup may add only a bounded number of events.
+        if let Some((reason, from)) = &cancel
+            && loaded.events.len().saturating_sub(*from) >= CANCEL_CLEANUP_EVENT_BUDGET
+        {
+            return self.seal_cancelled(exec, reason, None, now);
+        }
+        let (cancel_reason, budget_end) = cancel.map_or((None, None), |(reason, from)| {
+            (
+                Some(reason),
+                Some(from.saturating_add(CANCEL_CLEANUP_EVENT_BUDGET)),
+            )
+        });
+        // Plan every staged signal before replay (issue #2020). Replay reads
+        // the planned events in memory. Each persisting transaction below
+        // applies the plan first, so a discarded cycle consumes no signal.
+        // The plan stops at the room the history caps leave.
+        let ingest = self.plan_ingest(exec, now, loaded.events.len(), history_bytes)?;
+        loaded.events.extend(ingest.events().cloned());
+        let input: Value = serde_json::from_str(&input_json)?;
+        // The cycle row holds the persisted business `workflow_id`, read again
+        // on EVERY cycle (issues #698 and #1069). So `ctx.info().workflow_id` is
+        // STABLE across replays. It is threaded into the context below, never
+        // regenerated.
+        let handler = *self
+            .workflows
+            .get(&workflow_name)
+            .ok_or_else(|| SqliteError::UnknownWorkflow(workflow_name.clone()))?;
+
+        // The reused, backend-neutral determinism core. Use the caps-carrying,
+        // value-returning entry point, not `run_workflow`. On a Completed/Failed
+        // cycle it hands back the drained `pending` commands. Those are
+        // `RecordSideEffect`/`RecordMarker` emitted at the live frontier in the
+        // SAME cycle the workflow returns. They persist BEFORE the terminal event.
+        // `run_workflow` discards that vector. It silently drops a side effect
+        // emitted after the last suspension (e.g. `ctx.new_uuid()` right before
+        // `Ok(..)`). The history then fails the core `WorkflowReplayer` with
+        // `SideEffectDrift`.
+        //
+        // Cross-backend fidelity (issue #1069): thread the real `workflow_name`
+        // into the context through the dedicated `workflow_name` parameter. It
+        // populates `ctx.info().workflow_type` (issue #698). The lighter
+        // `run_workflow_with_state` hard-codes it to `""`. A workflow that records
+        // or branches on `ctx.info().workflow_type` would then persist `""` here,
+        // while the Postgres worker injects the real handler name.
+        //
+        // The business `workflow_id` has NO dedicated parameter on this entry
+        // point (issue #1069). The core reads it ONLY from
+        // `span_meta.workflow_id`, so build a minimal meta carrying it (see
+        // [`drive_span_meta`]).
+        let mut span_meta = drive_span_meta(
+            &workflow_name,
+            &workflow_id,
+            cancel_reason.clone(),
+            parent,
+            now,
+        );
+        // Issue #2029: `ctx.deadline()` reports the stored deadline.
+        (span_meta.execution_timeout, span_meta.deadline_at) = config.context_deadline();
+        let declarative = self.declarative_updates(&workflow_name);
+        let declarative: Vec<&UpdateHandlerInfo> = declarative.iter().collect();
+        let queries = self
+            .query_handlers
+            .get(&workflow_name)
+            .cloned()
+            .unwrap_or_default();
+        let queries: Vec<&QueryHandlerInfo> = queries.iter().collect();
+        // The workflow drive and the suspension below go on the heap, so this
+        // frame holds no copy of them in a debug build (issue #2752).
+        // The executor reads the history and gives it back. So the cycle
+        // makes no copy of it for the checks below. The planned signal events
+        // are in the lent history, as the replay must see them.
+        let lent = std::mem::take(&mut loaded.events);
+        let cycle = boxed(|| {
+            run_workflow_lending_history(
+                exec,
+                lent,
+                handler,
+                input,
+                self.shared_state.clone(),
+                // Issue #2023: the soft threshold for `should_continue_as_new`.
+                self.history_policy,
+                Some(&span_meta), // the sole seam carrying business workflow_id → ctx.info()
+                &queries,         // declarative query handlers (issue #2468)
+                &declarative,     // declarative update handlers (issue #2025)
+                &workflow_name,   // the load-bearing name → ctx.info().workflow_type
+                DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+                DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
+                DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
+                DEFAULT_CURRENT_DETAILS_CAP_BYTES,
+                // Issue #2468: the durable log sink. `None` keeps `ctx.logger()`
+                // tracing only.
+                self.log_policy,
+                std::collections::HashMap::new(), // context headers (none)
+                None,                             // payload offload threshold (none)
+                // Issue #3009: workflow metrics go to the recorder of the runtime.
+                std::sync::Arc::clone(&self.metrics),
+                // Issue #620: builder-level default activity retry/timeout floor. This
+                // lightweight SQLite driver has no `HarvestBuilder` behind it, so there
+                // is no fleet-wide default to thread. `None`/`None` keep the "no floor"
+                // behavior; call-site and activity-level defaults still apply.
+                None,
+                None,
+            )
+        })
+        .await;
+        let LentCycle {
+            outcome,
+            pending,
+            span: _span,
+            history: returned,
+            ..
+        } = cycle;
+        self.take_back_history(exec, loaded, returned, &ingest)?;
+        let history = &loaded.events;
+        // Read the clock again once the body returns (issue #2026). The body
+        // can take time. Each write that another run reads by time uses this
+        // instant. A close checks the parent's child deadlines at it. A signal
+        // to another run gets it as its arrival time. Postgres uses `NOW()`.
+        let decided_at = failure_now();
+
+        // Issue #2029: the body can run past the deadline. Its outcome then
+        // does not commit, and the run ends `TIMED_OUT`. The as-of drive keeps
+        // `failure_now() == now`, so this check changes nothing there.
+        if let Some(deadline) = config.deadline_at {
+            let after = failure_now();
+            if after >= deadline {
+                return self.seal_timed_out(exec, deadline, after);
+            }
+        }
+
+        // Issue #2023: the #1804 caps. Each arm that writes checks them inside
+        // its transaction, before its terminal event. The final panic strike
+        // checks them too. Issue #2021: under a pending cancel the cleanup
+        // budget is one more event cap. A suspending batch and a final batch
+        // both stop at it.
+        let caps = CapCheck {
+            policy: self.cancel_policy(budget_end),
+            start_bytes: history_bytes.saturating_add(ingest.bytes()),
+            workflow_type: &workflow_name,
+        };
+
+        // Contained workflow-handler panic gate (issue #782 analog), BEFORE any
+        // terminal side effect and beside the non-determinism gate below. The
+        // core catches a `#[workflow]` body that `panic!()`s (instead of returning
+        // `Err`) at the dispatch boundary. It surfaces it as
+        // `Failed { handler_panic: true }` with an EMPTY `pending`. The panicked
+        // cycle's commands are untrustworthy, and the executor already dropped
+        // them. Do NOT seal it `FAILED` on the first strike like an author `Err`.
+        // Under the bounded panic budget the divergent cycle is discarded: no
+        // event appended, no bookkeeping persisted, state stays `RUNNING`. The
+        // divergence is surfaced, so a hotfix or rollback can re-drive the
+        // UNCHANGED history to completion. Only at or over budget is the run
+        // sealed with the typed `HandlerPanic` error. Every OTHER (non-panic)
+        // outcome clears the consecutive-panic strike, so a later transient panic
+        // starts fresh. This must run before the `match`, so that the
+        // ND/author-Err/completed/suspended arms all reset it. It mirrors the
+        // Postgres worker's clear-on-every-non-panic-path.
+        if let WorkflowOutcome::Failed {
+            handler_panic: true,
+            error,
+            ..
+        } = &outcome
+        {
+            let clock = CycleClock { now, decided_at };
+            return self.contain_workflow_panic(exec, &ingest, error, &caps, clock);
+        }
+        self.workflow_panic_strikes.remove(&exec);
+
+        // Issue #2224: a result nested past the cap cannot be read back. The
+        // body has already returned, so it cannot handle the error. The run
+        // fails with a typed failure instead of storing the value.
+        let outcome = match outcome {
+            WorkflowOutcome::Completed {
+                output,
+                unhandled_signals,
+            } if nests_past_cap(&output) => {
+                tracing::warn!(%exec, "workflow result nests past the depth cap; failing the run");
+                let failure = autumn_harvest::failure::WorkflowFailure::new(
+                    PAYLOAD_TOO_DEEP_ERROR_TYPE,
+                    format!("workflow result nests more than {MAX_PAYLOAD_DEPTH} levels"),
+                )
+                .non_retryable();
+                WorkflowOutcome::Failed {
+                    error: autumn_harvest::failure::IntoWorkflowErrorString::into_workflow_error_payload(
+                        failure,
+                    ),
+                    non_deterministic_details: None,
+                    handler_panic: false,
+                    unhandled_signals,
+                }
+            }
+            other => other,
+        };
+
+        // Issue #2021: a pending cancel request ends the run here.
+        // - A body that returns `Ok` or `Err` has done its cleanup. Its
+        //   bookkeeping commands persist before the terminal event.
+        // - The body sees the request from the start of its replay. A check
+        //   before recorded commands therefore diverges, and a deadlock never
+        //   resolves. The driver discards that cycle and ends the run, so a
+        //   cancel always ends the run.
+        // - A body that continues as new has returned too. The cancel wins,
+        //   so the run ends without a successor.
+        // - The final batch must fit the history caps and the cleanup budget.
+        if let Some(reason) = &cancel_reason {
+            let batch = |pending| CancelBatch {
+                ingest: &ingest,
+                pending,
+                caps: &caps,
+            };
+            match &outcome {
+                WorkflowOutcome::Completed { .. }
+                | WorkflowOutcome::ContinuedAsNew { .. }
+                | WorkflowOutcome::Failed {
+                    non_deterministic_details: None,
+                    ..
+                } => {
+                    return self.seal_cancelled(exec, reason, Some(batch(&pending)), decided_at);
+                }
+                WorkflowOutcome::Failed { .. } | WorkflowOutcome::TaskFailed { .. } => {
+                    return self.seal_cancelled(exec, reason, Some(batch(&[])), decided_at);
+                }
+                WorkflowOutcome::Suspended { .. } => {}
+            }
+        }
+
+        match outcome {
+            WorkflowOutcome::Completed { output, .. } => {
+                let tx = self.conn.transaction()?;
+                ingest.apply(&tx, exec)?;
+                // Persist terminal-cycle bookkeeping (issue #1068) BEFORE the
+                // terminal event, in command order, inside the SAME transaction —
+                // mirroring the Postgres `persist_terminal_outcome_commands`.
+                let drain = TerminalDrain {
+                    registry: composition::Registry {
+                        workflows: &self.workflows,
+                        policies: &self.workflow_policies,
+                    },
+                    history,
+                    cycle: TerminalCycle::Completing,
+                    now: decided_at,
+                    log_policy: self.log_policy,
+                };
+                persist_terminal_pending_commands(&tx, &drain, exec, &pending)?;
+                let cascade = composition::cascade_event_count(&tx, exec)?;
+                if let Some(reason) = caps.reached_with(&tx, exec, cascade)? {
+                    drop(tx);
+                    return self.fail_for_history_cap(exec, &reason, now, decided_at);
+                }
+                let terminal = WorkflowEvent::WorkflowCompleted {
+                    output: output.clone(),
+                };
+                store::append_event(&tx, exec, &terminal)?;
+                store::set_completed(&tx, exec, &output)?;
+                composition::close_execution(&tx, exec, &terminal, decided_at)?;
+                tx.commit()?;
+                Ok(RunState::Completed(output))
+            }
+            // Engine-detected replay non-determinism is NON-TERMINAL (issue
+            // #1069; mirrors the Postgres engine's issue #603 gate). The core
+            // returns `Failed { non_deterministic_details: Some(_) }` when the
+            // current workflow code drifted from the recorded history. That is a
+            // recoverable code-deploy bug, NOT an author failure. DISCARD the
+            // whole divergent decision cycle. Append NO terminal event. Persist
+            // NONE of the cycle's pending bookkeeping commands: a marker from the
+            // bad build would poison history against the rolled-back code. Do NOT
+            // transition state. Leave the execution RUNNING/resumable and surface
+            // the divergence to the caller (`SqliteError::NonDeterministic`)
+            // instead of sealing it FAILED. `?` never runs, so `harvest_events`
+            // for this execution is byte-identical to before the drive. A later
+            // drive with a corrected (compatible) handler resumes from the same
+            // unchanged history and completes normally. Propagating the error out
+            // of the drive also ends the decision loop. So `run_until_blocked` /
+            // `poll_once` / `run_until_idle` cannot spin on it. The operator fixes
+            // or rolls back the code and re-drives.
+            WorkflowOutcome::Failed {
+                error,
+                non_deterministic_details: Some(_),
+                ..
+            } => Err(SqliteError::NonDeterministic {
+                execution_id: exec,
+                details: error,
+            }),
+            // A genuine author `Err(...)` carries `non_deterministic_details:
+            // None` and fails terminally, exactly as before.
+            WorkflowOutcome::Failed { error, .. } => {
+                // Preserve typed workflow-failure metadata (issues #1069 and #767).
+                // The macro shim encodes a typed `WorkflowFailure` into a
+                // `harvest_workflow_failure_v1` envelope carried on `error`. The
+                // Postgres path DECODES it and writes `WorkflowFailed` with
+                // `error_type`/`details` (+ the human message). Storing the raw
+                // envelope here would lose that metadata. It would break the
+                // crate's cross-backend byte-identity guarantee (AC5). So decode
+                // BEFORE appending or updating, as the Postgres terminal path does.
+                // The `WorkflowFailed` event carries the decoded typed fields. The
+                // execution `error` column holds the human message
+                // (`decoded.message`), never the raw envelope. A legacy untyped
+                // `Err(String)` decodes to `message = error` with all typed fields
+                // `None`, so its stored form is unchanged.
+                let decoded = autumn_harvest::failure::decode_workflow_failure(&error);
+                // The delay counts from the failure, after the body ran.
+                let retry = retry_plan(&config, &decoded, exec, failure_now())?;
+                let failure = CycleFailure {
+                    ingest: &ingest,
+                    history,
+                    caps: &caps,
+                    terminal: WorkflowEvent::workflow_failed_typed(&decoded),
+                    message: decoded.message,
+                    retry: retry.map(|plan| RetryStart {
+                        workflow_name: &workflow_name,
+                        config,
+                        plan,
+                    }),
+                };
+                let all: Vec<&WorkflowCommand> = pending.iter().collect();
+                self.fail_cycle(exec, &failure, &all, CycleClock { now, decided_at })
+            }
+            // Issue #2023. A continuing run is exempt from the caps: its
+            // successor starts a new history.
+            // A child cannot continue as new, as on Postgres (issue #2026). A new
+            // run would orphan the parent's wait. The child fails instead, and
+            // an awaiting parent records the failure.
+            // The cycle's bookkeeping persists, as for any failing cycle. Its
+            // dispatches drop, as a continue-as-new drops them.
+            WorkflowOutcome::ContinuedAsNew { .. }
+                if store::parent_link(&self.conn, exec)?.is_some() =>
+            {
+                let failure = CycleFailure {
+                    ingest: &ingest,
+                    history,
+                    caps: &caps,
+                    terminal: WorkflowEvent::workflow_failed(CHILD_CONTINUE_AS_NEW_ERROR),
+                    message: CHILD_CONTINUE_AS_NEW_ERROR.to_string(),
+                    retry: None,
+                };
+                let kept: Vec<&WorkflowCommand> =
+                    pending.iter().filter(|cmd| !is_dispatch(cmd)).collect();
+                self.fail_cycle(exec, &failure, &kept, CycleClock { now, decided_at })
+            }
+            WorkflowOutcome::ContinuedAsNew {
+                input,
+                new_workflow_type: None,
+            } => self.continue_as_new(
+                exec,
+                &workflow_name,
+                &workflow_id,
+                &ingest,
+                &pending,
+                input,
+                now,
+            ),
+            // A cross-type successor needs its own type's defaults. This backend
+            // does not resolve them, so it rejects the command by name.
+            WorkflowOutcome::ContinuedAsNew {
+                new_workflow_type: Some(_),
+                ..
+            } => Err(SqliteError::Unsupported(
+                "ContinueAsNew.new_workflow_type — continuing as a different workflow type \
+                 is outside the sqlite subset; use continue_as_new to keep the same type"
+                    .to_string(),
+            )),
+            // Issue #1797: discard a deadlocked cycle, as for non-determinism
+            // above. The error stops the decision loop, so it cannot spin.
+            WorkflowOutcome::TaskFailed { error } => Err(SqliteError::TaskFailed {
+                execution_id: exec,
+                details: error,
+            }),
+            WorkflowOutcome::Suspended { commands } => {
+                // A clone of the `Arc`, so the drive can borrow `self` mutably.
+                let shared_state = self.shared_state.clone();
+                let owner = worker::RunOwner {
+                    workflow_id: &workflow_id,
+                    workflow_type: &workflow_name,
+                    state: &shared_state,
+                };
+                boxed(|| {
+                    self.drive_suspension(
+                        exec,
+                        &owner,
+                        &ingest,
+                        history,
+                        &commands,
+                        &caps,
+                        CycleClock { now, decided_at },
+                        failure_now,
+                        cancel_reason.as_deref(),
+                    )
+                })
+                .await
+            }
+        }
+    }
+
+    /// Put the history of a cycle back in `loaded`, once the executor has
+    /// read it.
+    ///
+    /// The executor returns the history that it was lent, with the planned
+    /// events of `ingest` still on top. It returns none when it cannot give
+    /// the history back whole. The stored events are then read again, and the
+    /// same planned events go on top. Nothing wrote to the run in between.
+    pub(super) fn take_back_history(
+        &mut self,
+        exec: ExecutionId,
+        loaded: &mut LoadedHistory,
+        returned: Option<Vec<WorkflowEvent>>,
+        ingest: &worker::SignalIngest,
+    ) -> SqliteResult<()> {
+        if let Some(events) = returned {
+            loaded.events = events;
+        } else {
+            *loaded = self.history_cache.load(&self.conn, exec)?;
+            loaded.events.extend(ingest.events().cloned());
+        }
+        Ok(())
+    }
+
+    /// Handle a `WorkflowOutcome::Suspended` decision cycle: persist the batch,
+    /// drain ready work, and classify the resulting block.
+    ///
+    /// `worker::activity_race_in_flight` gates `drain_ready` (issues #600 and
+    /// #1069). Under an unsettled activity `ctx.race()`, it drains only ONE
+    /// branch to terminal. So the workflow re-settles and cancels the losers
+    /// before they run. Fan-out and ordinary activities never trip the gate, so
+    /// the drain is the byte-for-byte prior drain-ALL behavior.
+    ///
+    /// `cancel_reason` is a pending cancel request (issue #2021). A blocked
+    /// cycle with no activity task left seals the run `CANCELLED`, because the
+    /// parked await cannot see the request. A pending task can still resolve
+    /// the await, so the run waits for it.
+    // The inputs of one decision cycle. A struct would only rename them.
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_suspension(
+        &mut self,
+        exec: ExecutionId,
+        owner: &worker::RunOwner<'_>,
+        ingest: &worker::SignalIngest,
+        history: &[WorkflowEvent],
+        commands: &[WorkflowCommand],
+        caps: &CapCheck<'_>,
+        clock: CycleClock,
+        failure_now: &(dyn Fn() -> i64 + Send + Sync),
+        cancel_reason: Option<&str>,
+    ) -> SqliteResult<RunState> {
+        let now = clock.now;
+        let applied = match self.apply_commands(exec, ingest, history, commands, caps, clock)? {
+            // Issue #2029: run the local activity now, then replay again.
+            Applied::Committed {
+                local: Some(run), ..
+            } => {
+                let terminal = self
+                    .run_local_activity(exec, owner, run, caps, now, failure_now, cancel_reason)
+                    .await?;
+                return Ok(terminal.unwrap_or(RunState::InProgress));
+            }
+            Applied::Committed { produced, .. } => produced,
+            Applied::CapReached(reason) => {
+                // Issue #2021: a pending cancel wins over a cap that its
+                // cleanup reaches. The seal adds only `WorkflowCancelled`.
+                if let Some(cancel) = cancel_reason {
+                    return self.seal_cancelled(exec, cancel, None, clock.decided_at);
+                }
+                return self.fail_for_history_cap(exec, &reason, now, clock.decided_at);
+            }
+        };
+        // The batch sealed this run (issue #2026). Run none of its work. The
+        // next cycle reports the terminal state.
+        if store::execution_state(&self.conn, exec)? != "RUNNING" {
+            return Ok(RunState::InProgress);
+        }
+        let settle_after_first_terminal = worker::activity_race_in_flight(history, commands);
+        let deadline = store::run_config(&self.conn, exec)?.deadline_at;
+        let drain = boxed(|| {
+            worker::drain_ready(
+                &mut self.conn,
+                exec,
+                owner,
+                now,
+                failure_now,
+                &self.activities,
+                settle_after_first_terminal,
+                self.claim_sync,
+            )
+        });
+        // Issue #2029: the workflow deadline bounds the drain. A body past it
+        // is dropped, as a dropped drive drops it (issue #2024). The seal then
+        // removes its `RUNNING` task.
+        let drained = match deadline {
+            Some(at) => {
+                let left = at.saturating_sub(failure_now()).unsigned_abs();
+                let finished =
+                    worker::within_budget(drain, std::time::Duration::from_millis(left)).await;
+                match finished {
+                    Some(drained) => drained?,
+                    None => return self.seal_timed_out(exec, at, failure_now().max(at)),
+                }
+            }
+            None => drain.await?,
+        };
+        if applied || drained {
+            return Ok(RunState::InProgress);
+        }
+        // Issue #1984: an open non-cancellable block defers the seal, as it
+        // defers a cancel on Postgres. The block may wait on a signal or a timer.
+        if let Some(reason) = cancel_reason
+            && !queue::has_pending_activity(&self.conn, exec)?
+            && autumn_harvest::cancellation_scope::open_non_cancellable_blocks(history) == 0
+        {
+            // The drain can take time, so read the clock again for the close.
+            return self.seal_cancelled(exec, reason, None, failure_now());
+        }
+        self.classify_block(exec, commands)
+    }
+}

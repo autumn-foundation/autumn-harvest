@@ -30,7 +30,7 @@ serde_json = "1"
 # is harmless for the other targets. The `fuzzing` feature adds the replay
 # harness that `fuzz_replay` uses (issue #1835).
 [dependencies.autumn-harvest]
-path = "../autumn-harvest"
+path = "../crates/autumn-harvest"
 features = ["db", "fuzzing"]
 
 # Keep line-level debug info so libFuzzer crash reports symbolicate, but keep

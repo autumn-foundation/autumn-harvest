@@ -20,7 +20,7 @@ modules.
 - Stable Rust gives line and region coverage. Branch coverage needs
   `-Zcoverage-options=branch`, so it needs a nightly.
 - `rust-toolchain.toml` pins 1.99.0. `RUSTUP_TOOLCHAIN` overrides that file.
-- The critical modules are seven single files in `autumn-harvest/src/`.
+- The critical modules are seven single files in `crates/autumn-harvest/src/`.
 - `fuzz_nightly_wiring.rs` and `proptest-nightly.yml` set the pattern: a
   cron, an alert job, and a Rust guard over the workflow YAML.
 
@@ -119,7 +119,7 @@ Each critical module has a line floor and a branch floor, in percent. The
 own `tolerance`. A drop below `floor - tolerance` fails. A module with no
 data fails.
 
-### 1.4 Guard `autumn-harvest/tests/integration/coverage_nightly_wiring.rs`
+### 1.4 Guard `crates/autumn-harvest/tests/integration/coverage_nightly_wiring.rs`
 
 It checks the cron, the two test jobs, the shard count, the artifact, the
 ratchet step, the alert job and the baseline module list. It requires a

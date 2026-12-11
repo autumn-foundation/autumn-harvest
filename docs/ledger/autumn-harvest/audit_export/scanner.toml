@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest/src/audit_export/scanner.rs`. See `docs/ledger/README.md`.
+
+["emit_lag_and_observed"]
+driver = "per_tick"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_audit_export_cursor"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/audit_export.md"

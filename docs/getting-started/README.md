@@ -90,7 +90,7 @@ Start with [Chapter 1 →](01-project-skeleton.md)
   task-oriented guide to `autumn-harvest-sqlite`, a single-writer, no-server
   persistence backend for edge / local-first / single-server deployments (its
   runnable examples live in
-  [`autumn-harvest-sqlite/examples/`](../../autumn-harvest-sqlite/examples/)).
+  [`crates/autumn-harvest-sqlite/examples/`](../../crates/autumn-harvest-sqlite/examples/)).
 - **HarvestPlugin on SQLite.** [`sqlite-plugin.md`](../sqlite-plugin.md) runs
   `HarvestPlugin` in an Autumn app on the SQLite lane, with the `sqlite`
   feature of `autumn-harvest-plugin`: the management API, auth, the outbox,
@@ -108,7 +108,11 @@ Start with [Chapter 1 →](01-project-skeleton.md)
   changes the retry policy, the timeouts and the cap of an activity type at
   runtime.
 - **Batch claim.** [`claim-batch.md`](../operations/claim-batch.md) lets
-  one claim statement take up to 2, 4 or 8 task rows. It is off by default.
+  one claim statement take up to 2, 4 or 8 task rows. It is on by default.
+  `with_claim_batch_max(1)` turns it off.
+- **Lean claim.** [`claim-lean.md`](../operations/claim-lean.md) puts a
+  smaller claim statement in front of a claim of one row. It is on by
+  default. A batch claim sends no lean statement.
 - **Pre-deploy analyses.**
   [`dag-and-retry-analyses.md`](../dag-and-retry-analyses.md) checks DAG
   slack, retry envelopes, retry storms, throttle waits, run shapes and

@@ -29,12 +29,12 @@ branches/commits with nothing else in common:
 
 ```
 thread 'sqlite_feasibility_docs::derived_totals_agree_with_the_table_and_the_tree' panicked at
-autumn-harvest/tests/integration/sqlite_feasibility_docs.rs:777:5:
+crates/autumn-harvest/tests/integration/sqlite_feasibility_docs.rs:777:5:
 the report should state "**105 migrations**"; a live count finds 105 migration directories
 ```
 
 Root cause, confirmed directly: `origin/trunk-dev` at `2924c79` has 105
-migration directories on disk (`ls autumn-harvest/migrations | wc -l` → 105),
+migration directories on disk (`ls crates/autumn-harvest/migrations | wc -l` → 105),
 last one `20260913010332_harvest_audit_export_seq_idx_covering`. But
 `docs/rnd/sqlite-feasibility.md` still said `**104 migrations**` — stale since
 whichever merge added the 105th migration without updating this report. (The
@@ -42,7 +42,7 @@ panic message's own wording is a pre-existing red herring — it interpolates
 the *live* count into both halves of the sentence instead of quoting the
 report's actual stale text, so "should state 105 ... finds 105" reads as
 contradictory at a glance. The real defect is that the report said 104, not
-105; `grep -rn "104 migrations" docs/ autumn-harvest/` found only that one
+105; `grep -rn "104 migrations" docs/ crates/autumn-harvest/` found only that one
 line.)
 
 This is a **deterministic doc/code-sync defect**, not suite flakiness — the
@@ -145,7 +145,7 @@ flagged to the PR author via comment.
 
 ```sh
 # Item 1 root cause:
-ls autumn-harvest/migrations | wc -l   # 105, on origin/trunk-dev tip
+ls crates/autumn-harvest/migrations | wc -l   # 105, on origin/trunk-dev tip
 grep -n "104 migrations\|105 migrations" docs/rnd/sqlite-feasibility.md
 cargo test -p autumn-harvest --no-default-features --features testing \
   --test integration sqlite_feasibility_docs::
@@ -157,6 +157,6 @@ cargo test -p autumn-harvest --no-default-features --features testing \
 # created after 2026-09-13T04:33:45Z (the #1510 merge timestamp).
 
 # Item 3: pull_request_read on #1510 and #1517; diff their bodies against
-# autumn-harvest/src/worker.rs:28894-28910 (RESET_RETRY_BACKOFF_MS or
+# crates/autumn-harvest/src/worker.rs:28894-28910 (RESET_RETRY_BACKOFF_MS or
 # equivalent constant) on origin/trunk-dev.
 ```

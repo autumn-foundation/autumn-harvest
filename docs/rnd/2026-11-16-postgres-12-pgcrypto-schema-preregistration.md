@@ -53,10 +53,10 @@ deferral (still unassigned).
   any schema. An unqualified function name resolves through `search_path`. A
   column `DEFAULT` stores the resolved function, so a later `search_path`
   change does not break it.
-- `autumn-harvest/migrations/20260409000000_harvest_initial/up.sql:6` runs
+- `crates/autumn-harvest/migrations/20260409000000_harvest_initial/up.sql:6` runs
   `CREATE EXTENSION IF NOT EXISTS "pgcrypto"` with no schema. About 24
   migration column defaults call `gen_random_uuid()`. One runtime statement in
-  `src` does: `autumn-harvest/src/throttle.rs:634`.
+  `src` does: `crates/autumn-harvest/src/throttle.rs:634`.
 
 So scenario S2 below is **not blind**. Its outcome is predicted by the #16
 probe. S2 is reported as a replication and does not count for any line.
@@ -105,7 +105,7 @@ graded.
 - PG 12.22 and PG 14.24 built from source with `contrib` (for `pgcrypto`). PG
   16 from the Ubuntu package as the control. `initdb` defaults, loopback only,
   superuser role.
-- Migrations from `autumn-harvest/migrations` at `2ceb4e6`. The plugin
+- Migrations from `crates/autumn-harvest/migrations` at `2ceb4e6`. The plugin
   migrations are out of scope.
 - Every run is reported, including discarded runs and the reason for each.
 

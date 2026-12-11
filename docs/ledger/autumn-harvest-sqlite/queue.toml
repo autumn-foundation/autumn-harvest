@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-sqlite/src/queue.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/queue.rs`. See `docs/ledger/README.md`.
 
 ["arm_awaited_timer"]
 driver = "per_task"
@@ -179,7 +179,7 @@ plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 ["reclaim_running_for_execution"]
 driver = "per_task"
 backend = ["sqlite"]
-kind = ["write"]
+kind = ["read", "write"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"

@@ -1,0 +1,38 @@
+# Ledger profiles for `crates/autumn-harvest/src/worker/activity_start.rs`. See `docs/ledger/README.md`.
+
+["load_activity_events"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "docs/performance-activity-pending-read.md"
+
+["load_next_event_id"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_events"]
+measured = "docs/performance-activity-pending-read.md"
+
+["lock_workflow_execution_row"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+
+["lock_workflow_execution_row_only"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_workflow_executions"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"
+
+["read_lost_start"]
+driver = "per_task"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_task_queue"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest/worker.md"

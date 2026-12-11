@@ -18,10 +18,10 @@ Harvest is a library embedded in the application process (`HarvestPlugin` for Au
   - autumn-harvest-sqlite: 7,748 src, 8,767 test.
   - autumn-harvest-macros: 7,084 src, no tests dir.
   - autumn-harvest-redis: 3,731 src, 3,471 test.
-- `autumn-harvest/src/lib.rs` has 115 `mod` declarations.
-- Several source files are very large: `autumn-harvest-plugin/src/api.rs` 58,641 lines, `autumn-harvest/src/worker.rs` 43,735, `context.rs` 29,450, `plugin/src/ui.rs` 19,830, `cli/src/lib.rs` 18,980, `replay.rs` 13,659, `queue.rs` 11,120, `execution.rs` 10,224, `scheduler.rs` 9,266 (wc -l).
-- Test attribute counts (`#[test]` / `#[tokio::test]`): autumn-harvest 8,359 (plus 11 `proptest!` blocks, 63 `#[ignore]`); plugin 3,369 (23 ignored); cli 772; verify 356 (3 ignored); sqlite 184; redis 95 (4 ignored); macros 68. `autumn-harvest/tests/integration/` holds 208 files.
-- There are 113 Postgres migrations in `autumn-harvest/migrations/`. 56 use the legacy day-only `YYYYMMDD000000` prefix; `CLAUDE.md` says migrations up to `20260728000000` keep those names. There are no duplicate version prefixes. The newest is `20260928231722_harvest_audit_purge_watermark`. The SQLite crate has no migrations directory; its schema lives in `autumn-harvest-sqlite/src/schema.rs`.
+- `crates/autumn-harvest/src/lib.rs` has 115 `mod` declarations.
+- Several source files are very large: `crates/autumn-harvest-plugin/src/api.rs` 58,641 lines, `crates/autumn-harvest/src/worker.rs` 43,735, `context.rs` 29,450, `plugin/src/ui.rs` 19,830, `cli/src/lib.rs` 18,980, `replay.rs` 13,659, `queue.rs` 11,120, `execution.rs` 10,224, `scheduler.rs` 9,266 (wc -l).
+- Test attribute counts (`#[test]` / `#[tokio::test]`): autumn-harvest 8,359 (plus 11 `proptest!` blocks, 63 `#[ignore]`); plugin 3,369 (23 ignored); cli 772; verify 356 (3 ignored); sqlite 184; redis 95 (4 ignored); macros 68. `crates/autumn-harvest/tests/integration/` holds 208 files.
+- There are 113 Postgres migrations in `crates/autumn-harvest/migrations/`. 56 use the legacy day-only `YYYYMMDD000000` prefix; `CLAUDE.md` says migrations up to `20260728000000` keep those names. There are no duplicate version prefixes. The newest is `20260928231722_harvest_audit_purge_watermark`. The SQLite crate has no migrations directory; its schema lives in `crates/autumn-harvest-sqlite/src/schema.rs`.
 - There are 130 unreleased changelog fragments in `docs/changelog.d/` against the last release, 0.6.0 of 2026-08-26 (`CHANGELOG.md:10`).
 
 **Execution model (summary; covered in depth by another researcher)**
@@ -29,8 +29,8 @@ Harvest is a library embedded in the application process (`HarvestPlugin` for Au
 - The suspension model keeps the coroutine in memory, with durability from event history, and the executor replays from the top on each cycle (DD-1). There are separate worker and web DB pools under a shared ceiling (DD-2). The in-process LRU cache and sticky routing are hints only (DD-4). — `docs/architecture.md:1573-1600`
 
 **Deployment modes and roles**
-- `HarvestMode` is `Embedded` (default), `Split` or `External` — `autumn-harvest-plugin/src/config.rs:11-16`. Split and External require `harvest.database.url` — `config.rs:351-355`.
-- Per-process role flags `worker_enabled` and `scheduler_enabled` both default to `true` — `autumn-harvest-plugin/src/config.rs:119-120`, `:542-543`.
+- `HarvestMode` is `Embedded` (default), `Split` or `External` — `crates/autumn-harvest-plugin/src/config.rs:11-16`. Split and External require `harvest.database.url` — `config.rs:351-355`.
+- Per-process role flags `worker_enabled` and `scheduler_enabled` both default to `true` — `crates/autumn-harvest-plugin/src/config.rs:119-120`, `:542-543`.
 - The HA runbook calls "two or more replicas behind a load balancer" the default deployment topology and says it is fully supported — `docs/runbooks/ha-deployment.md:7`.
 
 **Coordination without a leader**
@@ -39,11 +39,11 @@ Harvest is a library embedded in the application process (`HarvestPlugin` for Au
 - Crash recovery for a claimed slot is bounded by the 30 s claim TTL, and deterministic IDs `sched:{workflow}:{logical_date}` prevent double fires — `docs/runbooks/ha-deployment.md:51-65`.
 - The shipped-work record says it outright: "Every process with `scheduler_enabled` (the default) spawns a `SchedulerRuntime`". Registration writes are de-duplicated with `pg_try_advisory_xact_lock` on `"harvest:schedule_registration:v1"` instead of leader election — `docs/shipped-work.md:6138-6140`.
 - Workers coordinate through `FOR UPDATE SKIP LOCKED` — `docs/runbooks/ha-deployment.md:159`.
-- Concurrency caps use `pg_try_advisory_xact_lock(hashtext(concurrency_key))` — `autumn-harvest/src/queue.rs:1120`, `:1313`.
-- Quota uses a blocking `pg_advisory_xact_lock` — `autumn-harvest/src/quota.rs:774-791`.
-- Queue pause uses 2×32-bit advisory keys — `autumn-harvest/src/queue_pause.rs:101-196`.
-- DR replication uses `pg_try_advisory_xact_lock` — `autumn-harvest/src/replication.rs:1347-1356`.
-- The retention janitor leases rows by writing `retention-lease-<uuid>` into `harvest_workflow_executions.sticky_worker_id`. The column is overloaded, and a `Drop` guard releases the lease — `autumn-harvest/src/retention.rs:1930-1960`, `:2126-2262`.
+- Concurrency caps use `pg_try_advisory_xact_lock(hashtext(concurrency_key))` — `crates/autumn-harvest/src/queue.rs:1120`, `:1313`.
+- Quota uses a blocking `pg_advisory_xact_lock` — `crates/autumn-harvest/src/quota.rs:774-791`.
+- Queue pause uses 2×32-bit advisory keys — `crates/autumn-harvest/src/queue_pause.rs:101-196`.
+- DR replication uses `pg_try_advisory_xact_lock` — `crates/autumn-harvest/src/replication.rs:1347-1356`.
+- The retention janitor leases rows by writing `retention-lease-<uuid>` into `harvest_workflow_executions.sticky_worker_id`. The column is overloaded, and a `Drop` guard releases the lease — `crates/autumn-harvest/src/retention.rs:1930-1960`, `:2126-2262`.
 - Background control loops run per assigned shard. Each loop runs on every assigned shard in every process:
   - timeout/SLA enforcement
   - poison-pill reclaim
@@ -131,7 +131,7 @@ GitHub has only 30 open issues. More than 120 issues were closed or updated sinc
 - No TLS: `rediss://` is rejected at startup and passwords are sent in cleartext — `README.md:1173-1178`, `redis-dispatch.md:120-130`.
 - #1429 was closed in the last three weeks, but the TLS and multi-shard text above still stands in the docs.
 
-**SQLite non-goals (`docs/sqlite-backend.md:382-414`, `autumn-harvest-sqlite/README.md:105-116`)**
+**SQLite non-goals (`docs/sqlite-backend.md:382-414`, `crates/autumn-harvest-sqlite/README.md:105-116`)**
 - Rejected with `Unsupported`: child workflows, external signals/cancels, local activities, external/task-token activities, updates, search attributes, continue-as-new, worker sessions, and cancellable timers (only fire-once `ctx.timer` works).
 - A rejected execution "stays `RUNNING` and keeps erroring on every later drive". It no longer blocks unrelated executions since #1530/#1555.
 - Backend-level non-goals: multi-writer workers, LISTEN/NOTIFY, multi-server crash recovery, schedules, the management API, retention, worker sessions, sharding and DAGs.
@@ -209,7 +209,7 @@ Hygiene signals:
 ### Cited Findings
 **Panic sites.** These come from a scratch script that strips `#[cfg(test)]` items and comments.
 
-*Core crate `autumn-harvest/src`* — `expect` 125, `unreachable!` 42, `unwrap` 7, `panic!` 6, `todo!`/`unimplemented!` 0. Including tests, raw grep finds 707 `unwrap` and 1,070 `expect`. Per file:
+*Core crate `crates/autumn-harvest/src`* — `expect` 125, `unreachable!` 42, `unwrap` 7, `panic!` 6, `todo!`/`unimplemented!` 0. Including tests, raw grep finds 707 `unwrap` and 1,070 `expect`. Per file:
 - `context.rs`: 63 `expect` (almost all `"matcher lock poisoned"` / `"signal_registry lock poisoned"`, e.g. `context.rs:3104`, `:3147`, `:3197`), 19 `unreachable!`, 2 `unwrap`.
 - `worker.rs`: 14 `expect`, 2 `unreachable!`.
 - `history_export.rs`: 11 `_ => unreachable!()` (`:728`–`:1140`).
@@ -225,7 +225,7 @@ Hygiene signals:
 *Other crates* — Redis `src/`: none. SQLite: 2 `panic!` in `runtime.rs`, the documented setup-time rejection.
 
 **Worst hot-path examples**
-- `execution_id_from_uuid` does `.expect("database UUIDs must round-trip into ExecutionId")`: `autumn-harvest/src/worker.rs:1506-1510`, and the same pattern at `timeout.rs:528`, `poison_pill.rs:246`, `sessions.rs:809`. It runs on every row these scanners and workers touch. It is sound only if `ExecutionId` parsing accepts every UUID in the table.
+- `execution_id_from_uuid` does `.expect("database UUIDs must round-trip into ExecutionId")`: `crates/autumn-harvest/src/worker.rs:1506-1510`, and the same pattern at `timeout.rs:528`, `poison_pill.rs:246`, `sessions.rs:809`. It runs on every row these scanners and workers touch. It is sound only if `ExecutionId` parsing accepts every UUID in the table.
 - The retention lease `Drop` guard calls `self.active_ids.lock().expect("lease guard lock poisoned")` (`retention.rs:1944`, also `:2280`, `:2726`, `:3435`). A poisoned mutex would panic inside `Drop`, and during unwinding that aborts the process.
 - `retention.rs:1056-1120` and `scheduler.rs:365-377`: monitor locks use `expect("… lock poisoned")`.
 - `worker.rs:27086` `.expect("assigned shard pool presence verified at run() entry")` and `shard.rs:1651` `.expect("default shard pool is always present")`: invariant `expect`s in the shard routing path.
@@ -233,7 +233,7 @@ Hygiene signals:
 - `builder.rs:1731`/`:1747` panic on an invalid or unregistered payload-codec key id, deliberately at boot; `builder.rs:2386` has `.expect("HarvestBuilder::build failed validation")`.
 - `context.rs:12807`/`:12881`: `Arc::get_mut(&mut ctx).unwrap()`, justified by the comment "Arc was just created".
 
-**TODO/FIXME.** There are only 4 `TODO|FIXME|XXX|HACK` hits across all crate `src/` trees, which the comment-hygiene CI gate enforces (`CLAUDE.md`, `docs/audits/comment-hygiene.py`). The one real one is `autumn-harvest/src/worker.rs:1676-1690`: `TODO(#606 step 9)` says the session `session_id`/`session_worker_id` fields are "Not yet wired -- `#[allow(dead_code)]` is temporary". It is supposed to write `harvest_task_queue.session_id` and hard-pin `sticky_worker_id` for sessions. Worker sessions (#606) are nonetheless recorded as "Phase 3.46 (implemented)" in `docs/shipped-work.md:79`.
+**TODO/FIXME.** There are only 4 `TODO|FIXME|XXX|HACK` hits across all crate `src/` trees, which the comment-hygiene CI gate enforces (`CLAUDE.md`, `docs/audits/comment-hygiene.py`). The one real one is `crates/autumn-harvest/src/worker.rs:1676-1690`: `TODO(#606 step 9)` says the session `session_id`/`session_worker_id` fields are "Not yet wired -- `#[allow(dead_code)]` is temporary". It is supposed to write `harvest_task_queue.session_id` and hard-pin `sticky_worker_id` for sessions. Worker sessions (#606) are nonetheless recorded as "Phase 3.46 (implemented)" in `docs/shipped-work.md:79`.
 
 **Modules not referenced from any runtime path.** These are declared `pub mod` and re-exported from `lib.rs`, but no worker, scheduler, plugin, CLI or other crate `src` references them:
 - `dag_linter` (`lib.rs:264`, re-export `:543`)
@@ -247,7 +247,7 @@ Hygiene signals:
 These are offline tooling or library APIs, not dead engine code. R&D-spike modules `wasm_activities`, `wasm_store`, `hot_swap` and `hot_swap_store` (`lib.rs:328-488`) are compiled only behind non-default features.
 
 **Feature flags**
-- Core defaults are `["db", "unified-dag-execution", "tls"]` — `autumn-harvest/Cargo.toml:15`.
+- Core defaults are `["db", "unified-dag-execution", "tls"]` — `crates/autumn-harvest/Cargo.toml:15`.
 - Non-default features:
   - `testing` and `debugger`
   - `metrics-rs`
@@ -256,15 +256,15 @@ These are offline tooling or library APIs, not dead engine code. R&D-spike modul
   - `hot-code-swap` ("R&D spike. … Off by default")
   - `chaos` (fault injection, "never in `default`")
 
-  Source: `autumn-harvest/Cargo.toml:33-73`.
+  Source: `crates/autumn-harvest/Cargo.toml:33-73`.
 - Gate counts in core src: `feature="db"` 786, `wasm-activities` 67, `testing` 32, `hot-code-swap` 14, `chaos` 9, `tls` 5, `schema` 5, `unified-dag-execution` 4 (plus 5 `not(...)`).
-- The plugin has no `default` feature list. `redis`, `webhooks`, `mcp`, `metrics`, `connectors`, `kafka` and `sqs` are all opt-in — `autumn-harvest-plugin/Cargo.toml:14-66`. Redis and SQLite crates have `default = []`.
+- The plugin has no `default` feature list. `redis`, `webhooks`, `mcp`, `metrics`, `connectors`, `kafka` and `sqs` are all opt-in — `crates/autumn-harvest-plugin/Cargo.toml:14-66`. Redis and SQLite crates have `default = []`.
 - CI runs clippy for each plugin feature (`.github/workflows/ci.yml:352-426`). A source constant, however, says webhooks and mcp tests are "not run in CI … AND all tests are #[ignore]d" (ALLOWLIST_*_IGNORED_REASON, found by grep).
 - The chaos suite runs only nightly or on demand and is "Not part of the required CI matrix" (`.github/workflows/chaos.yml:8-25`). Loom is `workflow_dispatch`-only (`.github/workflows/loom.yml:4-16`).
 
 **Backend parity**
 - Redis is not a storage backend. Its dispatch role carries only task references, and Postgres keeps "every row, every claim gate and the whole history write path" (`README.md:1151-1156`). Leases, timers, retention, codec rotation, erasure, fencing and sharding therefore stay on Postgres.
-- The `autumn-harvest-redis` crate doc still opens as a full "Redis Streams task queue adapter" with its own enqueue, claim and visibility-timeout recovery (`autumn-harvest-redis/src/lib.rs:1-20`). The integrated dispatch-channel role is described separately at `:58-59`. So the crate holds two roles, and only the dispatch channel is wired into the plugin.
+- The `autumn-harvest-redis` crate doc still opens as a full "Redis Streams task queue adapter" with its own enqueue, claim and visibility-timeout recovery (`crates/autumn-harvest-redis/src/lib.rs:1-20`). The integrated dispatch-channel role is described separately at `:58-59`. So the crate holds two roles, and only the dispatch channel is wired into the plugin.
 - SQLite supports:
   - activities
   - fire-once durable timers
@@ -278,12 +278,12 @@ These are offline tooling or library APIs, not dead engine code. R&D-spike modul
   - multi-writer or multi-server operation
 
   Source: `docs/sqlite-backend.md:382-414`.
-- There is no codec-rotation, DLQ or fencing code in `autumn-harvest-sqlite/src`: grep for `codec`, `dlq` and `fenc` finds no files.
+- There is no codec-rotation, DLQ or fencing code in `crates/autumn-harvest-sqlite/src`: grep for `codec`, `dlq` and `fenc` finds no files.
 - Neither alternative backend claims production-grade parity. SQLite calls itself "embedded, single-writer … edge / local-first" (`docs/sqlite-backend.md:1-7`). Redis v1 is single-instance, single-shard-per-process, with no TLS (`redis-dispatch.md:263-293`).
 
 **Hygiene and doc drift**
-- `test_debug`, `test_keys` (two ELF binaries of about 4 MB each), `test_debug.rs`, `test_keys.rs` (HashMap-print scratch programs) and `autumn-harvest/src/analyzer.rs.orig` (353 lines against 419 in `analyzer.rs`) are all tracked by git. They were added in commit 90f5c71 (#1722, 2026-09-24), a docs-link PR ("📖 Folio: re-link orphaned quota-reconcile ledger").
-- `docs/architecture.md:198-199` has two contradictory `event.rs` rows: "41 variants" and "35 variants". The enum at `autumn-harvest/src/event.rs:86` has about 50 variant lines by grep.
+- `test_debug`, `test_keys` (two ELF binaries of about 4 MB each), `test_debug.rs`, `test_keys.rs` (HashMap-print scratch programs) and `crates/autumn-harvest/src/analyzer.rs.orig` (353 lines against 419 in `analyzer.rs`) are all tracked by git. They were added in commit 90f5c71 (#1722, 2026-09-24), a docs-link PR ("📖 Folio: re-link orphaned quota-reconcile ledger").
+- `docs/architecture.md:198-199` has two contradictory `event.rs` rows: "41 variants" and "35 variants". The enum at `crates/autumn-harvest/src/event.rs:86` has about 50 variant lines by grep.
 - `docs/architecture.md:1603` is still titled "Phase 4 Scope (next)" but lists items marked implemented.
 - `RELEASE_NOTES.md` stops at 0.4.0 (`RELEASE_NOTES.md:1-8`) while the crate is at 0.6.0.
 - `.gitignore` lists `Cargo.lock`, yet `Cargo.lock` is present at the root.

@@ -21,8 +21,8 @@ the crate name:
 
 | Source file | Catalog file |
 |---|---|
-| `autumn-harvest/src/queue.rs` | `docs/ledger/autumn-harvest/queue.toml` |
-| `autumn-harvest-plugin/src/durable_route/stream.rs` | `docs/ledger/autumn-harvest-plugin/durable_route/stream.toml` |
+| `crates/autumn-harvest/src/queue/enqueue.rs` | `docs/ledger/autumn-harvest/queue/enqueue.toml` |
+| `crates/autumn-harvest-plugin/src/durable_route/stream.rs` | `docs/ledger/autumn-harvest-plugin/durable_route/stream.toml` |
 
 A profile is a table keyed by the function's path inside its file. A method
 is `Type::method`. A function inside an inline module is `module::function`.
@@ -145,7 +145,7 @@ page.
 
 The census has two steps:
 
-1. `autumn-harvest/src/ledger_census.rs` installs a Diesel instrumentation
+1. `crates/autumn-harvest/src/ledger_census.rs` installs a Diesel instrumentation
    hook when `HARVEST_LEDGER_CENSUS` names a file. While the DB suites run,
    the hook writes each statement, its bind values and the source frames of
    its call stack. The module exists only with the `ledger-census` feature,

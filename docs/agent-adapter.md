@@ -162,7 +162,8 @@ Section 2 shows how `FnTool::shared` makes a tool such as `lookup`.
 `workflows()` returns `agent_loop`, `agent_heartbeat` and the durable
 `agent` (section 15). `activities()` returns `agent_model_turn`,
 `agent_tool_call`, `agent_memory_snapshot`, `agent_deliver`,
-`agent_approval_notice` (section 5), `agent_precheck`,
+`agent_approval_notice` (section 5), `agent_authorization_notice`
+(section 5), `agent_precheck`,
 `agent_discover_peers`, `agent_profile`, `agent_profile_overlay`
 (section 15), `agent_memory_reset`,
 `agent_workspace_retain`, `agent_workspace_reset`, `agent_workspace_floor`,
@@ -256,7 +257,9 @@ async fn save_a_note(pool: DbPool) -> Result<RunState, Box<dyn std::error::Error
 
 To start a run without the module, start the name `agent_loop` with an
 `AgentTask` as input. To decide on a gated call, send a signal to the run,
-with a serialised `Approval` as the payload. Read the signal name from the wait: the
+with a serialised `Approval` as the payload. In app code, `postgres::decide`
+sends it. Over the management API, post it to the `approval` answer route
+(section 5). The generic signal route refuses the name. Read the signal name from the wait: the
 deadline timer of the wait is `__signal_timeout:<seq>:<signal name>`. On
 SQLite, `RunState::WaitingSignal` holds the name. For a run with no
 delegation, `approval::approval_signal(round, position, call_id)` also builds
@@ -436,7 +439,7 @@ encrypted turn output, so the usage report can sum it per tenant. Two
 
 - `model_id()` — the model id, which the response cache also keys on. The
   default is `None`. The ledger stores the id in clear, so do not put PII
-  in it. It takes a token of ASCII letters, digits and `._:/@+-`, and
+  in it. It takes a token of ASCII letters, digits and `._:/@+~-`, and
   records `None` or any other id as `"unknown"`.
 - `cost_usd_micros(usage)` — the cost of one call, in millionths of a US
   dollar. The default is `None`, which counts the call as unpriced.
@@ -488,6 +491,42 @@ run.
 | `Approval::Reject { reason }` | The call does not run. The model reads the reason. |
 | No decision before the deadline | The call does not run. The model reads that no approval arrived. |
 | A payload that is not an `Approval` | The call does not run. The model reads that the decision was not readable. The run goes on. |
+
+### Send a decision (issue #2972)
+
+The name is under the reserved prefix `tool_approval:`. Only these paths
+send a decision:
+
+| From | How |
+|---|---|
+| App code | `sqlite::decide` or `postgres::decide`. Each sends the signal through the engine, with no route check. |
+| The management API | `POST /workflows/{id}/agent-answers/approval/{signal_name}`, or the by-id form `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/approval/{signal_name}`. The body is the `Approval`, such as `{"verdict":"approve"}`. |
+| The CLI | `harvest agents answer <exec> approval <signal_name> --payload-json '{"verdict":"approve"}'` |
+| Vantage | The "Answer agent wait" form on the workflow detail page, for an admin session |
+
+Each generic signal ingress refuses a reserved name with `403` and the
+error code `reserved_signal_namespace`. That covers the signal route, the
+by-id signal route, signal-with-start, a batch `Signal` action, the Vantage
+signal form, the MCP tool `signal_{wf}` and MCP Tasks, on both backends.
+The refusal names the answer route, and writes one failed audit row.
+
+- The answer route needs the answer grant: the `admin` scope, or a custom
+  role that names the route. A `mutate` token gets `403`. An API token has
+  only a scope, so a relay that uses a token needs an `admin` token. A relay
+  that needs a narrow grant signs in through the role layer, for example
+  with a session. [The upgrade note](upgrading/agent-answer-routes.md)
+  shows a role.
+- The route accepts a `tool_approval:` name only. Any other name gets `400`
+  `answer_kind_mismatch`. A body that does not decode as an `Approval` gets
+  `400` `undecodable_answer`, and no signal goes in.
+- The route delivers the decoded `Approval`. Each request writes one
+  `workflow.agent_answer` audit row with the actor and the signal name.
+- An `Idempotency-Key` makes the answer exactly-once. The route stores it as
+  `agent_answer:{len}:{signal_name}:{key}`, so no generic route can claim
+  the key first.
+
+An MCP Tasks client sees an approval wait as text, never as an elicitation.
+The task reads `working`, and its status message names the answer route.
 
 ### The approval notice
 
@@ -554,8 +593,138 @@ a strict replay check can report it.
 
 A signal payload is capped at 256 KiB, so keep edited arguments under that
 size. The policy does not check edited arguments again. Whoever can send a
-signal to the run can therefore run a gated tool with any arguments. Guard
-the signal endpoint as you guard the tool.
+decision to the run can therefore run a gated tool with any arguments. Over
+the management API, that is a caller with the answer grant. Give it only to
+the callers that may run the tool. App code that calls `decide`, and a
+workflow that signals the run, are not checked. Guard them as you guard the
+tool.
+
+### Act for an end user (issue #2954)
+
+A run can act for one end user. Set `AgentTask::principal`, or
+`AgentOp::acting_for` on the message of a durable agent. Each call sees it
+in `ToolContext::principal`. A delegated child keeps it. A heartbeat, a
+follow-up and a peer message act for nobody. A steer joins a running op
+only when both act for the same end user. Any other steer runs as its own
+op.
+
+A tool that needs a connected account of the user returns
+`AgentError::authorization_required`. The call then waits for the user, as
+a gated call waits for a reviewer. [ADR 0022](adr/0022-end-user-authorization.md)
+gives the reasons.
+
+```rust
+use autumn_harvest_agent::{AgentError, AuthorizationRequest, FnTool, ToolContext};
+use serde_json::{Value, json};
+
+let issues = FnTool::with_context(
+    "github_issues",
+    "List the GitHub issues of the user.",
+    json!({"type": "object"}),
+    |_input: Value, ctx: ToolContext| async move {
+        let user = ctx.principal.as_ref().map(|p| p.end_user_id.as_str().to_owned());
+        // Read the grant of `user`. With no connection, ask for one.
+        let connected = user.is_some() && ctx.authorization_waits > 0;
+        if !connected {
+            return Err(AgentError::authorization_required(
+                AuthorizationRequest::new("github")
+                    .connect_url("https://app.example/connect?integration=github")
+                    .reason("connect GitHub to list your issues"),
+            ));
+        }
+        Ok(json!({"issues": []}))
+    },
+);
+# let _ = issues;
+```
+
+| Step | Effect |
+|---|---|
+| The tool asks | The call sends one `AuthorizationNotice`, then waits on `tool_authorization:<round>:<position>:<wait>:<call_id>`. |
+| `AuthorizationAnswer::Connected` | The same call runs again, with the same idempotency key. `ToolContext::authorization_waits` is one more. |
+| `AuthorizationAnswer::Declined { reason }` | The call does not run again. The model reads the link and the reason. |
+| No answer before `authorization_timeout_secs` | The call does not run again. The model reads the link. |
+| An interrupt of a durable agent | The call does not run again. The op ends as for an approval wait. |
+| A payload that is not an `AuthorizationAnswer` | The call does not run again. The run goes on. |
+| A probe or an unattended run | The call never parks. The model reads the link at once. |
+| The tool asks after 3 waits | The call does not run again (`MAX_AUTHORIZATION_WAITS`). |
+
+`Delivery::notify_authorization` gets the notice. `notice.wait` holds the
+run id, the execution id, the agent id, the session id, the principal, the
+signal, the tool, the request and the timeout. Show
+`notice.wait.request.connect_url` to the end user of
+`notice.wait.principal` only. After the user connects the account, send the
+answer with `sqlite::authorize` or `postgres::authorize`. Over the
+management API, post it to
+`POST /workflows/{id}/agent-answers/authorization/{signal_name}`, or to its
+by-id form, with a body such as `{"outcome":"connected"}`. The CLI command
+is `harvest agents answer <exec> authorization <signal_name>`. The name is
+under the reserved prefix `tool_authorization:`, so each generic signal
+ingress refuses it with `403`. The rules of
+[Send a decision](#send-a-decision-issue-2972) apply. The notice follows
+the rules of the approval notice: dedupe on `AuthorizationNotice::key`, and
+a failed notice never ends the wait. The default only logs the names.
+
+The app can also find the open waits itself (issue #2965). It needs them
+when a notice is lost, or when the user connects from another place, such
+as a San Mateo connection webhook:
+
+| Read | What it returns |
+| --- | --- |
+| `postgres::pending_authorizations(&pg, exec)`, `sqlite::pending_authorizations(&rt, exec)` | The open connect waits of one run, oldest first. |
+| `postgres::waiting_authorizations(&pg, &end_user)`, `sqlite::waiting_authorizations(&rt, &end_user)` | The open connect waits of one end user, over every running agent run. |
+| `postgres::run_state(&pg, exec)` | `WaitingSignal` with the connect signal, when the run has no open approval wait. |
+
+Each `PendingAuthorization` holds the execution id, the signal and the
+notice. Answer each wait with `authorize`:
+
+```rust,no_run
+# use autumn_harvest_agent::{AuthorizationAnswer, EndUserId, postgres};
+# async fn example(pg: &postgres::PostgresAgents) -> autumn_harvest::error::HarvestResult<()> {
+let user = EndUserId::new("u-42");
+for wait in postgres::waiting_authorizations(pg, &user).await? {
+    if wait.integration() == Some("github") {
+        postgres::authorize(pg, wait.execution_id, &wait.signal, &AuthorizationAnswer::Connected)
+            .await?;
+    }
+}
+# Ok(())
+# }
+```
+
+A run that parks sets the search attribute `agent_authorization`, so the
+cross-run read lists only those runs. The history decides which waits are
+still open. A wait whose notice was over the activity input cap names no
+end user, so only `pending_authorizations` shows it, and only for a run that
+is not live. A live wait with no notice shows only as the agent status
+`waiting_authorization`.
+
+The resume never skips the check of the tool, because the tool runs again
+and reads the credential again. The request goes into history, so put no
+token in the link. The connect page signs the user in and checks that the
+user is the principal of the run. San Mateo ADR 0016 describes that page
+for a grant. A run that parked before this release replays as it ran. The
+patch `agent_tool_authorization` gates the wait.
+
+### Cancellation and deadline of a tool call (issue #2913)
+
+On the engine path, the tool-call activity hands its tool the cancellation
+and the deadline of its attempt:
+
+- `ToolContext::cancel` fires when the activity is cancelled or its run is
+  terminated. A tool that runs for long stops on it.
+- `ToolContext::deadline` is the end of the attempt, and
+  `ToolContext::time_left` reads the time left.
+
+`SandboxTool` passes both to the sandbox runtime, as the engine sandbox
+activity does. A cancelled run stops with its cleanup grace. A run that
+cannot finish before the deadline is refused before it starts.
+
+The SQLite backend runs the tool call in a closure with no activity context.
+There the token never fires, and the call has no deadline.
+
+Build a context with `ToolContext::new`, and set the other fields after it.
+A struct literal breaks each time a field is added.
 
 ## 6. What a crash costs
 
@@ -679,8 +848,9 @@ count the whole prompt, cached tokens included. Some providers report the
 cached tokens apart, so add them to `input_tokens` in your `AgentModel`.
 
 A response cache hit calls no model. It spends no tokens and records no
-row. The budget check still runs before the cache lookup, so a spent cap
-refuses a turn that the cache could answer.
+row. The budget checks run only before a live model call (issue #2913). So
+a spent run, tenant or mesh cap still lets a cache hit through. A cached
+turn over the result cap falls back to the model, and that call is checked.
 
 A failed spend read retries the turn, and uses one of its four attempts.
 The turn calls no model before the check passes, so the retry pays nothing.
@@ -823,6 +993,7 @@ it does in a plain run.
 | Follow-up | A durable timer, then a new segment in the same workflow | `AgentTask::followups` |
 | Delivery | Activity `agent_deliver` | `AgentTask::deliver`, `AgentHarness::delivery` |
 | Approval notice | Activity `agent_approval_notice`, before each approval wait (section 5) | `Delivery::notify_approval` |
+| Authorization notice | Activity `agent_authorization_notice`, before each connect wait (section 5) | `Delivery::notify_authorization` |
 | Memory | Activity `agent_memory_snapshot`, once per segment | `AgentTask::memory`, `AgentHarness::memory` |
 | Loop guard | A fingerprint of each recorded call, in the workflow | On by default: `AgentTask::loop_guard` |
 
@@ -1285,6 +1456,7 @@ change.
 | `agent_memory_snapshot` | The recorded snapshot, or an empty one. |
 | `agent_deliver` | A stub. No report leaves the harness. |
 | `agent_approval_notice` | A stub. No notice leaves the harness. |
+| `agent_authorization_notice` | A stub. No notice leaves the harness. |
 | `agent_discover_peers` | The recorded peers for the same names, or none. The candidate needs no roster. |
 | A child run of a fan-out | The recorded report of an unused child run with the same delegation chain and task text. With no match, the candidate run fails. No child runs live. |
 | Any other activity, such as `agent_precheck` | No mock. The candidate run fails. |
@@ -1400,6 +1572,7 @@ fork names the source. A worker that holds the same tools runs the fork.
 | The policy | Runs as in the source. Nobody answers a probe, so the approval wait is one second. A gated call times out to a deny. |
 | `agent_deliver` | Never runs. The probe input also sets `deliver` to `false`. |
 | `agent_approval_notice` | Never runs. Nobody answers a probe. |
+| `agent_authorization_notice` | Never runs. A probe never parks a call. |
 | A delegated child | Runs inline, as a probe with the same set. A fan-out child would be a separate run that notifies on its end. |
 | A durable peer | The delegation is refused. The peer runs its own effects. |
 | The workspace | A probe reads it and never moves its head. |
@@ -1924,6 +2097,19 @@ so a list of the agents due to wake reads only those agents.
 | `harvest agents profile approve <run>` | `POST /workflows/{run}/signal/refine_approval:{run}` |
 | `harvest agents profile reject <run> [--reason text]` | the same route, with `reject` |
 | `harvest agents profile edit <run> --file overlay.json` | the same route, with `edit` |
+| `harvest agents answer <exec> <kind> <signal_name> --payload-json <answer>` | `POST /workflows/{id}/agent-answers/{kind}/{signal_name}` |
+| `harvest agents answer --by-id <workflow_name> <workflow_id> <kind> <signal_name> --payload-file <path> [--idempotency-key <key>]` | `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/{kind}/{signal_name}` |
+| `harvest agents demotion clear <id> (--tool <name> \| --mcp <server> <tool> <digest> \| --all) [--reason text]` | the state query, then `POST /workflows/by-id/agent/{id}/agent-answers/demotion/tool_demotion:clear` for each entry |
+
+**Answers (issue #2972).** `harvest agents answer` answers a wait under a
+reserved signal name. The kind `approval` takes an `Approval`, such as
+`{"verdict":"approve"}`. The kind `authorization` takes an
+`AuthorizationAnswer`, such as `{"outcome":"connected"}`. The route needs
+the `admin` scope, or a role that names it. The `--idempotency-key` value
+goes to the `?idempotency_key=` parameter. `harvest workflow signal` keeps
+the generic route. For a reserved name it prints the `403` and names
+`harvest agents answer`. On the workflow detail page of Vantage, an admin
+answers a wait with the "Answer agent wait" form.
 
 **Profile overlays (issue #2374).** The `profile` commands use the routes
 of the overlay store. Install the store with
@@ -1998,7 +2184,8 @@ With the durable stores of the `stores` module, the erase removes the
 data of the agent from each store:
 
 - Each transcript row of the session of the agent goes.
-- The memory row stays as an empty tombstone, with no entry and no key.
+- The memory row stays as a tombstone, with no entry and no key. It holds
+  only the generation of the scope, which the clear moves on.
 - The episode row stays as a tombstone. It holds the generation, the key
   of the clear and its result: the episode count and the fact hash of
   each derived fact (16 hex digits of SHA-256). It holds no episode text.
@@ -2057,7 +2244,7 @@ and the edit lands once. No store and no edit key are involved.
 - `AgentMemory::Store` keeps the `MemoryStore` of the harness for an agent
   that shares memory with other runs.
 
-`autumn-harvest-agent/examples/agent_session_entity.rs` runs a chat session
+`crates/autumn-harvest-agent/examples/agent_session_entity.rs` runs a chat session
 as an agent.
 
 ### Progress notes (issue #2453)
@@ -2126,6 +2313,23 @@ fn support(
   budget of the agent mesh (issue #2272). It then calls the model once, and records one cost ledger call under the pass
   run. Each valid fact becomes one entry of `facts_block`:
   `<subject> <relation> <object> [episodes: <id>, ...]`.
+- **Edits.** A fact has a verb: `add`, `replace` or `remove` (ADR 0020).
+  No verb means `add`. The request lists each entry of `facts_block`
+  whose labels are a subset of the pass labels, as `<fact id="f1">`. A
+  replace or a remove names one of those ids. A remove also names the
+  subject of its entry, and needs no episode. The write drops a remove of
+  an entry with a label that the pass lacks, and an edit whose target is
+  gone. A dropped edit consumes its episodes. The report counts it under
+  `edits_dropped`, with a reason in `edit_drops`. The store runs these
+  checks inside its atomic write, through `MemoryStore::apply_guarded`, on
+  the live entry (issue #2912). So a label that another run adds after the
+  read still stops the remove. The built-in stores close the race. The
+  trait default checks a fresh read before the write, so a custom store
+  keeps working, but it closes the race only when it overrides the method.
+- **Reply.** The pass reads the first JSON object of the reply that holds
+  a `facts` list. Text around it may hold braces (issue #2912).
+- **Dates.** Each episode in the request has a UTC `date`. The pass writes
+  a value that can change, such as a setting, as of that date.
 - **Output cap.** The engine sets no cap on the reply of a pass. An app
   sets one with `EpisodeSettings::max_pass_output_tokens(n)` (issue #2695).
   0 sets no cap. With no cap, the provider default applies: Anthropic
@@ -2161,7 +2365,10 @@ fn support(
   recorded before these counts replays with no count. `harvest agents
   erase` also erases each pass that a schedule started, by the search
   attribute `agent_consolidation_of`. A pass that runs across
-  the reset writes no fact after it and ends as `reset`. A pass that still
+  the reset writes no fact after it and ends as `reset`. The pass reads
+  the memory generation, and each clear moves it on. The guarded write
+  compares it in the same atomic write, so a reset between the episode
+  check and the write still stops the pass (issue #2912). A pass that still
   runs is a failure in the report, so erase again after it ends.
 
 The crate ships `InMemoryEpisodeStore`, and the durable
@@ -2664,7 +2871,7 @@ ceilings too. It checks each reply with
   worker holds the stage until its 2-hour `start_to_close` ends.
 
 The default templates adapt Harness² text under Apache-2.0. See
-`autumn-harvest-agent/NOTICE`. The design is in
+`crates/autumn-harvest-agent/NOTICE`. The design is in
 [`DESIGN-2379.md`](design/DESIGN-2379.md).
 
 ## 17. Score a run (issue #2441)
@@ -3591,7 +3798,7 @@ records the policy rule.
 cargo run -p autumn-harvest-agent --features sqlite,eval --example agent_refine
 ```
 
-`autumn-harvest-agent/examples/agent_refine.rs` runs the loop on SQLite
+`crates/autumn-harvest-agent/examples/agent_refine.rs` runs the loop on SQLite
 with scripted models. It needs no API key and no network. The refine
 workflow needs the `eval` feature.
 
@@ -4017,3 +4224,327 @@ Best-of-3 finds the answer with 3 cheap draws. The vote stops after 4 of
 
 [ADR 0017](adr/0017-inference-strategies.md) records the design choices.
 The plan is in [`DESIGN-2450.md`](design/DESIGN-2450.md).
+
+## 29. Reversibility of agent writes (issue #2972)
+
+`ToolEffect` says who can see a change. A second axis, `Reversibility`,
+says whether the harness can take the change back. A call has a class
+on each axis, and the two axes form a product order with the top cell
+`(External, Irreversible)`. [ADR 0023](adr/0023-write-reversibility.md)
+records the decision. [The design hub](design/DESIGN-2972.md) holds the
+model and the plan of each phase.
+
+Phase 0 ships the types, the built-in declarations, a startup lint and a
+pure gate kernel. It changes no runtime behaviour. Phase 1 adds the
+`Shadow` mode, which only counts what a gate would do. A run that does not
+opt in still records the same bytes as before. The `Enforce` mode comes in
+phase 2. [Shadow mode](#shadow-mode-phase-1) below tells an operator how to
+opt in safely.
+
+**Declare a tool.** `Tool` has new provided methods. A tool that
+overrides none of them keeps its behaviour and reads as `Irreversible`.
+
+- `reversibility()` returns `Clean`, `Residue` or `Irreversible`. The
+  default is `Irreversible`.
+- `idempotent()` says that a repeat under the same idempotency key changes
+  nothing more. The default is `false`.
+- `retriable()` says that a failed call may run again after a pivot. It
+  counts only together with `idempotent()`. The default is `false`.
+- `confinement()` and `builtin()` return sealed values. Only a built-in
+  tool of this crate can build one, so an app tool returns `None`.
+
+`FnTool` has a setter for each plain value. The lint below reads them:
+
+```rust
+use autumn_harvest_agent::reversibility::{Finding, lint_tool};
+use autumn_harvest_agent::{FnTool, Reversibility, ToolEffect};
+use serde_json::json;
+
+let send = FnTool::new("send_email", "Send one email.", json!({"type": "object"}), |_input| async move {
+    Ok(json!({"sent": true}))
+})
+.effect(ToolEffect::External)
+.reversibility(Reversibility::Irreversible)
+.idempotent();
+assert!(lint_tool(&send).is_empty());
+
+let edit = FnTool::new("edit_note", "Edit a note.", json!({"type": "object"}), |_input| async move {
+    Ok(json!({"saved": true}))
+})
+.reversibility(Reversibility::Clean)
+.idempotent();
+let found: Vec<Finding> = lint_tool(&edit).into_iter().map(|lint| lint.finding).collect();
+assert_eq!(found, [Finding::Clamped { declared: Reversibility::Clean }]);
+```
+
+**The startup lint.** `AgentHarness::tool` lints each app tool and logs
+each finding with `tracing`. Startup never fails.
+
+- `undeclared` (warn): the tool returns each default value, or it declares
+  `Unknown`. The lint cannot see whether a tool overrides a method. So an
+  `Irreversible` tool that is not idempotent reads as undeclared.
+- `clamped` (warn): the tool declares a class below `Irreversible`, and
+  its basis is not `HarnessVerified`. Until phase 3 the harness holds no
+  undo for the call, so it reads the class as `Irreversible`.
+- `unsafe_retriable` (error): the tool declares `retriable()` without
+  `idempotent()`. The flag then reads as `false`.
+
+`reversibility::lint_tool` and `reversibility::startup_lint` return the
+same findings and log nothing. The lint skips a built-in whose own sealed
+marker binds. A wrapper that forwards the marker of another tool is linted
+as an app tool.
+
+**Built-in tools.** Each built-in declares its row of the
+[built-in declaration table](design/DESIGN-2972-0-types.md#54-built-in-declarations).
+A row gives the scope, the class, the basis and the role of the tool.
+Trust comes from the sealed marker and a fixed list, never from a name
+alone. So an app tool named `swarm_release` records the basis `Declared`.
+`reversibility::declared_class` derives the `CallClass` that any tool
+declares, before the clamp.
+`reversibility::WORKFLOW_TOOLS` gives the class of each tool that the
+workflow runs itself.
+
+**Wire fields.** Phase 0 adds optional fields to the task, the profile, the
+state, the report, the model turn and the tool call payloads. Each field is
+omitted when unset, so an old payload decodes and keeps its bytes. An
+unknown value decodes to a catch-all. The
+[wire-shape section](design/DESIGN-2972.md#13-wire-shapes) of the hub
+names each field. Phase 1 reads and writes them only for a run that opts
+in.
+
+**The kernel.** `reversibility::kernel` holds the pure gate and the unit
+rules of the pivot rule. Verus proves them in
+`formal/verus/src/agent_reversibility.rs`. Phase 1 wires the kernel into
+the harness. The [phase 0 record](design/DESIGN-2972-0-types.md) lists
+what phase 0 ships and its tests.
+
+### Shadow mode (phase 1)
+
+Under `Shadow` the harness computes the class of each call, the table
+cell, the unit and its phase. It counts each Ask and Deny that a gate
+would add. It changes no decision: each call runs or waits exactly as it
+does with no opt-in. So an operator measures the approval load of an
+agent kind before any behaviour changes. The
+[gate of the phase 1 record](design/DESIGN-2972-1-shadow.md#10-gate-and-what-it-ships)
+lists what phase 1 ships.
+
+**`Shadow` only.** `AgentHarness::reversibility_ceiling` refuses
+`Enforce` with `CeilingRefused::EnforceNotYet` until phase 2 ships,
+because outcome kinds first exist there. It always refuses `Unknown`. The
+code paths of `Enforce` exist in phase 1, and unit tests cover them. No
+run can reach them.
+
+**The opt-in and the ceiling.** Two settings decide the mode of a run:
+
+- The opt-in is what a run asks for. An `agent_loop` run reads
+  `AgentTask.reversibility`. A durable agent reads
+  `AgentProfile.reversibility` at the start of each op. `None` and
+  `Some(RevMode::Off)` are no opt-in.
+- The ceiling is what the worker allows. It defaults to `Off`.
+- The effective mode is the lower rank of the two. An opt-in of a newer
+  mode decodes as `Unknown` and takes the ceiling.
+- A fan-out child and a draw take the mode of their parent.
+- `reversibility`, `attended` and `waivers` are gate keys. No overlay, op
+  or refine decision can set them.
+
+```rust
+use std::error::Error;
+use std::sync::Arc;
+
+use autumn_harvest_agent::{AgentHarness, AgentModel, AgentTask, RevMode, Waiver};
+use serde_json::json;
+
+fn shadow(model: Arc<dyn AgentModel>) -> Result<(AgentHarness, AgentTask), Box<dyn Error>> {
+    // One exact cell of one tool, for runs that a person starts.
+    let waiver: Waiver = serde_json::from_value(json!({
+        "kind": "native",
+        "tool": "send_email",
+        "scope": "external",
+        "class": "irreversible",
+        "sources": ["run"],
+        "expires_at": "2027-06-30T00:00:00Z",
+    }))?;
+    let harness = AgentHarness::new(model)
+        .reversibility_ceiling(RevMode::Shadow)?
+        .waiver(waiver.clone())?;
+    let mut task = AgentTask::new("Send the weekly report.").attended();
+    task.reversibility = Some(RevMode::Shadow);
+    task.waivers = Box::new([waiver]);
+    Ok((harness, task))
+}
+```
+
+**The patch ids.** A run reads its mode once, at its start. A durable
+agent reads it at the start of each op. The read waits on the probe
+signal `agent.reversibility.probe`, asks the `agent_reversibility` patch
+and records the effective mode in the side effect `agent.reversibility.mode`.
+Each new enum value of a later release takes its own
+`agent_reversibility_value_<name>` patch. Phase 1 adds no value, so the
+vocabulary of each run is 1. A run with no opt-in asks nothing, so it
+records no marker. A run that was in flight at the deploy stays `Off` to
+its end. The [hub patch ids](design/DESIGN-2972.md#22-patch-ids) list
+each patch and its phase.
+
+**The drain precondition.** An opted-in run records the
+`agent_reversibility` marker, also under a ceiling of `Off`. A worker of
+the previous release that replays that history meets an unknown marker,
+and the replay diverges. So follow this order:
+
+1. Deploy the phase 1 release to every worker. Keep the ceiling at `Off`
+   and set no opt-in.
+2. Wait until no worker of the previous release runs.
+3. Set the opt-in on a task or a profile, and raise the ceiling to
+   `Shadow`.
+
+Raising the ceiling also needs step 2. Until the drain ends, an old worker
+can drop a new field. A model turn with no classes then counts in
+`unclassified_turns`. A tool call with no class counts in
+`unclassified_outcomes`, and a shared call then counts as a pivot. The
+[hub drain precondition](design/DESIGN-2972.md#23-drain-precondition-and-old-workers)
+lists each field that an old worker drops, and why each drop fails safe.
+
+On SQLite, `sqlite::register` adds the harness to the shared state of the
+runtime, so the workflow can read the ceiling. Call
+`SqliteRuntime::set_shared_state` before `register`, never after. A later
+call replaces the map, and the ceiling then reads `Off`.
+
+**The table.** The model-turn activity records the class of each call in
+`ModelTurn.classes`. It then applies the
+[policy table](design/DESIGN-2972.md#14-policy-table) as its own
+`Strictest` layer, after the app policy and the flow rules. So an app
+`by_name` Allow cannot lower a table Ask. Under `Shadow` the app decision
+stands. The workflow counts `would_ask` or `would_deny` when the table is
+stricter than the app layers. A call that the workflow runs itself, such as
+`delegate` or `sweep`, takes the class of
+`reversibility::WORKFLOW_TOOLS`.
+
+The tool-call activity computes the class of the call again, from the live
+tool. It records that class in `ToolOutcome.class`. A class above the
+bound of the turn is a violation. Under `Shadow` the call still runs.
+
+**`attended` and waivers.** Two modifiers lower a table Ask to Allow. They
+never lower a Deny, and the pivot rule ignores them.
+
+- `AgentTask::attended()` marks a run that a person watches. It lowers an
+  Ask in the `Clean` and `Residue` rows only. A follow-up segment is not
+  attended. In a durable agent, an op for a message from a person is
+  attended. A heartbeat tick, a follow-up and a peer message are not.
+- A waiver lowers one exact cell of one tool. Its `sources` name the
+  segments that it applies to: `run`, `heartbeat`, `followup` or `peer`.
+  Its `expires_at` is required, and `null` means never. The model-turn
+  activity reads its own clock for the expiry, once per turn, and records
+  the index of each waived call in `ModelTurn.waived`.
+- Put a waiver in `AgentProfile.waivers`, or add it with
+  `AgentHarness::waiver`. A task waiver lowers a cell only when the
+  harness holds an equal waiver, because any client can start a run.
+  `AgentHarness::waiver` refuses a waiver with no source or of an unknown
+  kind.
+- A `native` waiver matches a compiled-in tool. An `mcp` waiver matches
+  nothing until phase 4. A waiver of a demoted tool matches nothing.
+
+**Units and the pivot rule.** A unit is a span of work that may hold at
+most one pivot: compensable steps, then one irreversible step, then
+retriable steps only. The
+[hub units section](design/DESIGN-2972.md#15-units-and-the-pivot-rule)
+gives the roles and the phase machine.
+
+- An `agent_loop` run opens one unit at its start. Its follow-up segments
+  stay in that unit.
+- In a durable agent, each op for a message, a peer message or a heartbeat
+  tick opens a fresh unit. A steer joins the running op. An interrupt ends
+  the op and its unit.
+- An inline delegation runs its calls in the unit of its parent.
+- A shared call after the pivot meets a pivot-rule Ask. Under `Shadow` the
+  run treats that Ask as approved. It counts the Ask in `pivot_asks` and
+  opens the next unit, as an approval would.
+- Under `Enforce` that Ask parks the call with a boundary reason, for
+  example "point of no return: approving ends unit 3, and its 4 earlier
+  steps can no longer be undone". The approval opens the next unit.
+
+**The follow-up seed.** A follow-up op continues the unit of the op that
+booked it, so booking a follow-up gives no fresh pivot budget. The booking
+op writes `AgentState.followup_unit`. A unit that took any shared step
+seeds `Committed`. A follow-up with no seed starts `Committed`. A seed
+phase that the op cannot read starts `Breached`. The seed crosses
+continue-as-new.
+
+**Violations.** A violation is a step that broke its bound: a class above
+the bound, or a role above the role that the gate read. Under `Shadow` it
+counts in `violations`, raises the phase of the unit and demotes the tool.
+[Demotions](#demotions) below says how an operator clears one.
+
+**Peers.** A durable-peer Ask is one opaque step with the role P. It
+commits the unit when its message goes out, also when no reply comes. A
+refused send commits nothing. A run whose mandate is read-only applies the
+receiver rule. It refuses each shared `Internal` call that is not Local.
+Under `Shadow` the call runs and counts in `receiver_refusals`.
+
+**Fan-out.** Under `Shadow` the fan-out runs its siblings as child
+workflows, as it does with no opt-in. Each sibling that starts counts as
+one opaque P step in the unit of the parent. Under `Enforce` the fan-out
+bound is 1, so each delegation runs inline on the unit of the parent.
+
+**The speculative rule.** A draw and a probe are speculative runs. They may
+only dispatch a call that the harness can discard: a `HarnessVerified`
+`Clean` call with the scope `ReadOnly` or `Internal`. Under `Shadow` each
+other call runs and counts in `speculative_refusals`. A sweep or a draw
+batch that may do more than read counts as one opaque step. Under
+`Enforce` the activity denies the call with the reason
+`reversibility::SPECULATIVE`, and a draw keeps only `ReadOnly` effects.
+
+### Counters and metrics
+
+`AgentReport.reversibility` holds the counters of the whole run tree, the
+fan-out children included. A durable agent adds the total of each op to
+`AgentState.reversibility`, across ops and continue-as-new. The report is
+`None` when the effective mode is `Off`. The state is `None` until the
+first op whose mode is not `Off`, and an `Off` op after it adds nothing.
+`RevCounters` counts:
+
+- each call, by scope, declared class and basis, in `calls`, and its
+  attended subset in `attended_calls`;
+- the load that the reversibility terms add over the app layers, in
+  `would_ask`, `would_deny`, `pivot_asks`, `speculative_refusals` and
+  `receiver_refusals`. A call adds to one of them at most;
+- `units`, `opaque_steps`, `violations`, `unclassified_turns`,
+  `unclassified_outcomes`, `shadow_starts` and `demotions_cleared`.
+
+The [hub counters](design/DESIGN-2972.md#13-wire-shapes) define each count
+and the rule of the added load. A count is skipped when it is zero, so a
+`Shadow` run with no calls reports little more than `shadow_starts` and
+`units`. The counters feed no gate.
+
+The workflow emits the counters as the `harvest.agent.reversibility.calls`,
+`harvest.agent.reversibility.would_ask`,
+`harvest.agent.reversibility.would_deny` and
+`harvest.agent.reversibility.events` counters. The `mode` label is
+`shadow` or `enforce`. No label holds a tool name, an agent kind or a run
+id. `agent_loop` emits once at the end of its run. A durable op emits when
+it opens and before it folds. The durable replay check gates each emit, so a replay
+emits nothing. On SQLite, `SqliteRuntime::set_metrics` passes a recorder to
+the workflows. The
+[metric catalogue](telemetry.md#metric-catalogue-adr-0001-7) gives each
+label.
+
+### Demotions
+
+A call whose live class is above the bound of its step is a violation
+(issue #3005). The tool lied about its class. Each violation
+counts in the unit and in total, and it demotes the tool:
+
+- The run tree keeps a map from the tool key to its count of violations.
+  A durable agent keeps the map in `AgentState.demoted`, and its total in
+  `AgentState.violations`. So a demotion holds across ops, approvals,
+  heartbeats and continue-as-new.
+- The gate reads each later call of a demoted tool at the top cell
+  `(External, Irreversible)`. A waiver of a demoted tool matches nothing.
+- Only an operator clears a demotion, with the `demotion` answer route or
+  `harvest agents demotion clear`. A control op, an overlay, a refine
+  decision and a model turn cannot clear one.
+- A clear names one entry and its count. The agent applies it at the start
+  of its next op that is not `Off`. A stale count or a missing entry clears
+  nothing and sets `last_error`. A clear keeps the entry with `cleared` set
+  to its count, so the count never goes back. A stale clear then cannot
+  erase a demotion that came after another clear. `RevCounters.demotions_cleared` counts each
+  clear that applied.
+- An op with no opt-in neither reads nor writes the map.

@@ -75,12 +75,12 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
     (
         "docs/architecture.md",
         r"Cross-shard\s+rebalancing\s+of\s+existing\s+workflows\s+is\s+out\s+of\s+scope\.",
-        "shard rebalancing shipped (issue #964), see shard_rebalance.rs",
+        "shard rebalancing shipped (issue #964), see shard_rebalance/",
     ),
     (
         "docs/sharding.md",
         r"\(cross-shard\s+rebalancing\s+is\s+not\s+supported\)",
-        "shard rebalancing shipped (issue #964), see shard_rebalance.rs",
+        "shard rebalancing shipped (issue #964), see shard_rebalance/",
     ),
     (
         "docs/architecture.md",
@@ -98,7 +98,7 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
         "harvest_task_queue is one table, not partitioned (issue #1811)",
     ),
     (
-        "autumn-harvest-redis/src/lib.rs",
+        "crates/autumn-harvest-redis/src/lib.rs",
         r"\A//! Redis Streams task queue adapter",
         "the worker uses the crate as a dispatch channel for task references",
     ),
@@ -123,7 +123,7 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
         "the skill tracks the workspace version",
     ),
     (
-        "autumn-harvest/src/worker.rs",
+        "crates/autumn-harvest/src/worker/activity_enqueue.rs",
         r"TODO\(#606 step 9\)",
         "#606 step 9 is wired: build_activity_enqueue_plan pins session tasks",
     ),
@@ -138,7 +138,7 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
         "the SQLite backend enforces both history caps (issue #2023)",
     ),
     (
-        "autumn-harvest-sqlite/README.md",
+        "crates/autumn-harvest-sqlite/README.md",
         r"search\s+attributes,\s+and\s+`continue_as_new`",
         "the SQLite backend supports continue_as_new (issue #2023)",
     ),
@@ -148,7 +148,7 @@ pub const STALE_CLAIMS: &[(&str, &str, &str)] = &[
         "the SQLite backend runs local activities and cancellable timers (issue #2029)",
     ),
     (
-        "autumn-harvest-sqlite/README.md",
+        "crates/autumn-harvest-sqlite/README.md",
         r"external\s+signals/cancels,\s+local\s+activities",
         "the SQLite backend runs local activities (issue #2029)",
     ),

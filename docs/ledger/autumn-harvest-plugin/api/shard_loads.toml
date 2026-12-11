@@ -1,0 +1,9 @@
+# Ledger profiles for `crates/autumn-harvest-plugin/src/api/shard_loads.rs`. See `docs/ledger/README.md`.
+
+["load_schedules_from_shards"]
+driver = "per_request"
+backend = ["postgres"]
+kind = ["read"]
+tables = ["harvest_schedules"]
+measured = "unmeasured"
+plan = "docs/ledger/plans/autumn-harvest-plugin/api.md"

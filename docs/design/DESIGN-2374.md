@@ -16,8 +16,8 @@ Three layers. Each one adds what the layer below it cannot do.
 |---|---|---|
 | Store | `agent/overlay_store.rs`, `overlay_log.rs` (core and SQLite) | An activation log, an actor on each activation, and `rollback`. |
 | Diff | `agent/overlay_diff.rs` | `overlay_diff::diff`: each leaf of two overlays that differs. |
-| Routes | `autumn-harvest-plugin/src/agent_profile_api.rs` | Six routes on the store, the audit rows, and the role gate. |
-| CLI | `autumn-harvest-cli/src/agent_profile.rs` | `harvest agents profile list, show, diff, activate, rollback`. |
+| Routes | `crates/autumn-harvest-plugin/src/agent_profile_api.rs` | Six routes on the store, the audit rows, and the role gate. |
+| CLI | `crates/autumn-harvest-cli/src/agent_profile.rs` | `harvest agents profile list, show, diff, activate, rollback`. |
 
 ### The activation log
 

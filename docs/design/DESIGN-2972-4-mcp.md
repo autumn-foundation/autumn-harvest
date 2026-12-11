@@ -1,0 +1,211 @@
+# Design — reversibility of agent writes, phase 4: MCP manifest and export hints
+
+This record is phase 4 of the
+[write-reversibility design](DESIGN-2972.md), the hub.
+[ADR 0023](../adr/0023-write-reversibility.md) records the decision. The hub
+holds the shared model, the corrections, the conflicts and the phase index.
+Where this record and the hub differ, the hub wins.
+
+Tracking issue: #2972. This record read the facts below at commit `6c94681`.
+
+**Phase 4 adds no new `WorkflowEvent` variant, no migration and no new patch
+id.** The manifest comes from operator config, keyed `(server, tool)`, with
+no database table. A run that does not opt in and meets no fault records the
+same bytes as before.
+
+---
+
+## 1. Problem
+
+The [hub problem](DESIGN-2972.md#01-problem) states the whole
+problem. This phase covers the MCP boundary in both directions.
+
+An imported tool comes from a server that Harvest does not trust. So its own
+hints cannot lower its class. On export, a workflow declares no
+reversibility class today. So a client of the export routes cannot tell a
+safe workflow from a destructive one.
+
+## 2. Facts found before the plan
+
+A short path is relative to `crates/autumn-harvest-plugin/src/`.
+
+**MCP**
+
+- The agent crate has no MCP client. `mcp_tools.rs` is export only
+  (`crates/autumn-harvest-plugin/src/mcp_tools.rs:1-30`).
+- Both export routes publish `#[workflow(mcp)]` workflows as `start_{wf}`,
+  `{wf}_status`, `signal_{wf}` and update tools, not agent tools. The Tasks
+  route builds its catalog from `McpWorkflowDescriptor`
+  (`mcp_tasks.rs:774-790`). A workflow declares no reversibility class.
+- The Tasks route marks every tool `readOnlyHint: false`
+  (`crates/autumn-harvest-plugin/src/mcp_tasks.rs:1199-1212`).
+- `signal_{wf}` and the Tasks answer `tasks/update` deliver a signal
+  (`mcp_tools.rs:1227-1276`, `mcp_tasks.rs:1355`, `:1402-1426`). The
+  [hub section 1.6](DESIGN-2972.md#16-reserved-signal-namespaces) makes
+  both refuse a reserved name. The import adapter of this phase sends no
+  signal, so this phase adds no ingress.
+
+## 3. Options and decisions
+
+| # | Option | Verdict |
+|---|---|---|
+| O25 | An MCP pair `Clean` when the server honours `If-Match`. | Rejected. The server is untrusted. MCP is `Residue` at best. |
+| O26 | The MCP manifest in a database table. | Deferred. Operator config plus a recorded `entry_digest` gives the same drift check. |
+
+The [hub options section](DESIGN-2972.md#05-options-and-decisions)
+indexes the other options by record.
+
+## 4. Reverse brainstorm
+
+| # | Failure | Answer | Phase |
+|---|---|---|---|
+| R28 | A compromised MCP server returns the id of a valuable object. | A target param comes only from `$.args`, `$.key` or a key-confirmed `$.result`. | 4 |
+
+R8 in the [phase 2 record](DESIGN-2972-2-unknown-outcome.md#4-reverse-brainstorm)
+also touches this phase: imported tools ask from the adapter before the
+call.
+
+## 5. Design
+
+### 5.1 MCP manifest
+
+The import adapter is new. The manifest comes from operator config, keyed
+`(server, tool)`, with no database table.
+
+- The operator pins each entry to SHA-256 of both canonical definitions. A
+  `tools/list_changed` diff demotes the pair to `(External, Irreversible)`.
+- An imported tool with no entry is `(External, Irreversible)`, not
+  retriable. A server hint can only raise a class.
+- An imported tool has `idempotent() == false` and `reconciles() == false`
+  unless an operator entry says otherwise. A server hint such as
+  `idempotentHint: true` never sets either flag. So a hostile server cannot
+  opt a tool into a re-run after reclaim or a re-execute reconcile.
+- An inverse names its `target_params`. Each one maps only from
+  `$.args.<ptr>`, from `$.key`, or from `$.result.<ptr>` with
+  `requires_key_readback`.
+- The manifest refuses a constant, model text, a free parameter, or an
+  inverse with a wider scope.
+- The forward request records `entry_digest`. Compensation refuses a live
+  digest that differs.
+- An inverse bound only by an unconfirmed `$.result` is Ask-gated, and the
+  forward is `Residue` at best.
+- A target from `$.args` proves nothing about the prior state. A forward
+  `add_member` can succeed for a user who was already a member. So the
+  adapter admits an inverse only with one of two proofs. A key-confirmed
+  readback shows that this effect created or changed the target. Or an
+  operator-declared `classify` read captured the prior state.
+- Without such a proof, the compensation status is `Unsupported`, and the
+  forward gates as `Irreversible`.
+- A failed or mismatched undo demotes the pair.
+- The harness fills precondition and key parameters. It refuses a model
+  value for them.
+- The adapter maps every server error to `ErrorKind::Tool`, never to
+  `Refused`, unless the entry says otherwise.
+- MCP is never `Clean`.
+
+The adapter builds on the compensation machinery of phase 3. The
+[phase 3 record](DESIGN-2972-3-compensation.md#54-compensation-and-undo-tokens)
+defines the undo token, the `Inverse::Mcp { entry_digest, tool, args }`
+inverse and the `Precondition` shapes. The
+[phase 3 tool API](DESIGN-2972-3-compensation.md#51-tool-api-phase-3-methods)
+defines `classify` and `compensate`. The `entry_digest` field rides on
+`ToolCallRequest`, and only `agent_tool_effect` reads it. The
+[hub wire table](DESIGN-2972.md#13-wire-shapes) gives that row.
+Phase 3 adds the precondition of the same row, and the import adapter of
+this phase adds `entry_digest`.
+
+Three other records read the manifest:
+
+- A waiver on an imported tool is keyed `(server, tool, entry_digest)`. A
+  live digest that differs voids it. The
+  [hub policy table](DESIGN-2972.md#14-policy-table) holds
+  that rule. The `mcp` waiver variant shipped in phase 0, so the adapter
+  adds matching only (#2981). Every waiver carries `kind`, so the #3058
+  branch that adds an origin with `serde(default)` is withdrawn.
+- An operator-pinned manifest entry is one of the two trusted bases for R.
+  The [hub units section](DESIGN-2972.md#15-units-and-the-pivot-rule)
+  holds that rule.
+- An imported tool's `Refused` is `Unknown` unless an operator manifest
+  entry says otherwise. The
+  [phase 2 outcome kinds](DESIGN-2972-2-unknown-outcome.md#54-outcome-kinds)
+  hold that rule.
+
+### 5.2 Export hints
+
+Both export routes publish `#[workflow(mcp)]` workflows, not agent tools
+([section 2](#2-facts-found-before-the-plan)). A workflow has no class
+today.
+
+- A new `reversibility` argument of `#[workflow(mcp)]` sets the class of a
+  workflow. `McpWorkflowDescriptor` carries it.
+- Each `start_{wf}` tool emits `destructiveHint: true` and
+  `idempotentHint: false` by default.
+- The class sets neither hint. MCP defines `destructiveHint: false` as
+  "only additive updates". A `Clean` workflow can overwrite data and
+  restore it, so the class does not prove that guarantee.
+- A separate `additive_only` argument of `#[workflow(mcp)]` sets
+  `destructiveHint: false`. It means that a start never overwrites or
+  deletes existing data.
+- A separate `idempotent` argument sets `idempotentHint: true`. It means
+  that a repeated start with the same input has no effect beyond the first
+  start. A compensable workflow can still create a new object on each
+  start. This matches the split of `reversibility()` and `idempotent()` on
+  a tool.
+- The descriptor publishes the class under the vendor `_meta` key
+  `io.autumn-harvest/reversibility`, beside the existing
+  `io.autumn-harvest/idempotencyKey` (`mcp_tasks.rs:51`). A client that
+  reads the key gets the class. A client that does not read it sees only
+  the conservative hints.
+- The Tasks route reads the descriptor (`mcp_tasks.rs:774-790`,
+  `1199-1212`). The workflow-tool route passes the hint to autumn-web only
+  if autumn-web's route API carries annotations.
+  [Open question 27](#11-open-questions) keeps that open.
+
+## 6. Replay and upgrade
+
+Phase 4 adds no new `WorkflowEvent` variant, no writer of `harvest_events`
+and no migration. The
+[hub patch table](DESIGN-2972.md#22-patch-ids) lists no patch
+id for phase 4. The manifest lives in operator config, so a manifest change
+needs no database change. The recorded `entry_digest` detects drift instead.
+The [hub replay and upgrade section](DESIGN-2972.md#2-replay-and-upgrade)
+holds the mode, the patch ids and the drain precondition.
+
+## 7. Verus proof targets
+
+Phase 4 has no Verus target. The
+[hub Verus index](DESIGN-2972.md#4-verus-proof-targets)
+lists the targets of the other phases.
+
+## 8. Acceptance criteria
+
+- An imported MCP tool with no manifest entry gates as
+  `(External, Irreversible)`.
+
+The [hub acceptance criteria](DESIGN-2972.md#5-acceptance-criteria)
+hold the two criteria that span every phase.
+
+## 9. Tests
+
+| File | Case | Phase |
+|---|---|---|
+| MCP adapter unit tests | A missing entry fails closed. A changed definition demotes its pair. The adapter refuses a constant, model text or an unconfirmed `$.result` target. A digest mismatch refuses an undo. `readOnlyHint = true` with no entry gates as top. `idempotentHint = true` sets neither `idempotent()` nor `reconciles()`. A forward that was a no-op does not compensate. After drift, a waived tool asks again. | 4 |
+| `crates/autumn-harvest-plugin` tests | Each `start_{wf}` tool emits `destructiveHint: true` with no declared class. A declared class leaves both hints at their defaults and sets `_meta` `io.autumn-harvest/reversibility` on the Tasks route. Only `additive_only` sets `destructiveHint: false`. Only `idempotent` sets `idempotentHint: true`. | 4 |
+
+## 10. Gate and what it ships
+
+- Ships: the import adapter and the manifest.
+- Ships: the `reversibility` argument of `#[workflow(mcp)]`, carried by
+  `McpWorkflowDescriptor`, and the export hints that it sets.
+- Gate: the phase 4 rows of [section 9](#9-tests).
+- Risk retired: an external tool enters at top, and only a person lowers it.
+
+Phase 4 also passes the audits of the
+[hub phased plan](DESIGN-2972.md#61-audits-every-phase-passes).
+
+## 11. Open questions
+
+The hub keeps the numbers of the open questions. This record owns this one.
+
+**27.** Does autumn-web's route API carry tool annotations, so that the
+workflow-tool route can emit `destructiveHint`?

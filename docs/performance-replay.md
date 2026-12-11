@@ -95,7 +95,7 @@ workload.
 
 ## Change
 
-`autumn-harvest/src/replay.rs`, `HistoryMatcher::scan_activity_terminal`'s
+`crates/autumn-harvest/src/replay.rs`, `HistoryMatcher::scan_activity_terminal`'s
 `ActivityCompleted` match arm: replaced `output.clone()` with a narrow
 mutable re-borrow of the same slot (`&mut self.events[scan_cursor]`) and
 `std::mem::take(output)`. The match's scrutinee stays a shared reference
@@ -265,7 +265,7 @@ records a run of the reverted patch on that harness.
 
 ### Change tested (reverted — not present in the shipped source)
 
-`autumn-harvest/src/replay.rs`: added, in both `match_activity` (before
+`crates/autumn-harvest/src/replay.rs`: added, in both `match_activity` (before
 `self.cursor += 1;`, after the name-match check passes) and
 `match_activity_strict` (after `result` resolves to `Ok`, before
 `self.cursor += 1;`), a mutable re-borrow of `self.events[self.cursor]`

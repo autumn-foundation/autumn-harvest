@@ -89,7 +89,7 @@ grouping semantics.
 
 ## Change (measured, shipped, then reverted — see "Review finding" below)
 
-`autumn-harvest/src/dlq.rs`, `group_dead_letter_rows`'s per-row grouping
+`crates/autumn-harvest/src/dlq.rs`, `group_dead_letter_rows`'s per-row grouping
 loop was rewritten from `groups.entry(key.clone()).or_insert_with(...)` to
 an explicit `if let Some(entry) = groups.get_mut(&key) { ... } else {
 groups.insert(key.clone(), ...) }`. No change to grouping semantics: count,

@@ -1,0 +1,74 @@
+[package]
+name = "autumn-harvest-sqlite"
+description = "Embedded, single-writer SQLite backend for autumn-harvest (edge / local-first)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://github.com/autumn-foundation/autumn-harvest"
+readme = "README.md"
+keywords = ["workflow", "sqlite", "edge", "local-first", "autumn"]
+categories = ["asynchronous", "database", "embedded"]
+
+[features]
+default = []
+
+[dependencies]
+# The pure, backend-neutral determinism core: `default-features = false` drops
+# `db` (Diesel/Postgres) so only `run_workflow`, `WorkflowEvent`, the replay
+# engine, and `WorkflowContext` are pulled in. `unified-dag-execution` lowers a
+# `#[dag]` onto a workflow, so a DAG runs on this backend (issue #2934).
+autumn-harvest = { version = "0.11.0", path = "../autumn-harvest", default-features = false, features = ["unified-dag-execution"] }
+# `trace` reports each finished statement to an embedder's observer.
+rusqlite = { workspace = true, features = ["trace"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+jiff = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# The drive awaits `#[activity]` bodies (issue #2024). Its heartbeat channel is
+# the `tokio` one that `ActivityContext` sends on.
+tokio = { workspace = true }
+
+[dev-dependencies]
+# `testing` gives the cross-backend replay harness (`WorkflowReplayer`).
+autumn-harvest = { version = "0.11.0", path = "../autumn-harvest", default-features = false, features = ["testing", "unified-dag-execution"] }
+# Used directly by the orphan-reclaim test to inspect raw `harvest_tasks` state.
+rusqlite = { workspace = true }
+tempfile = "3"
+# Captures the registration warning in a unit test (issue #2488).
+tracing-subscriber = "0.3"
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+
+# Single consolidated integration-test binary. Cargo compiles each top-level
+# `tests/*.rs` as its own binary; routing every per-area file through one
+# `[[test]]` target (with the files as `mod`s in `tests/integration/mod.rs`)
+# collapses ~17 binaries into 1, cutting CI compile time and disk. Mirrors the
+# core `autumn-harvest` crate's `integration` target.
+[[test]]
+name = "integration"
+path = "tests/integration/mod.rs"
+
+# Deterministic (non-criterion) instruction/allocation-count profiling harness
+# for `SqliteRuntime::run_until_blocked` -- the end-to-end decision-cycle
+# driver (issue #135's replay workload, driven through this backend's
+# replay-every-cycle path instead of a single `replay_from_events`
+# pass). `harness = false` + its own `main()`, same shape as
+# `crates/autumn-harvest/benches/replay_profile.rs`, so the compiled artifact is a
+# plain executable meant to be pointed at `valgrind --tool=callgrind` /
+# `valgrind --tool=dhat` directly rather than measured with `cargo bench`'s
+# wall-clock timing loop. See `benches/runtime_drive_profile.rs`.
+[[bench]]
+name = "runtime_drive_profile"
+harness = false
+
+# The throughput shape: many short runs against one open database. See
+# `benches/runtime_throughput_profile.rs`.
+[[bench]]
+name = "runtime_throughput_profile"
+harness = false
+
+[lints]
+workspace = true

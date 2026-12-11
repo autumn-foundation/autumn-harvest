@@ -23,7 +23,7 @@
 # runs the self-test of `cargo xtask ci coverage` on each PR. A floor-raise PR can start
 # a run by hand.
 #
-# `autumn-harvest/tests/integration/coverage_nightly_wiring.rs` guards this
+# `crates/autumn-harvest/tests/integration/coverage_nightly_wiring.rs` guards this
 # file. `docs/testing/coverage.md` tells how to read the report and how to
 # raise a floor.
 name: Coverage nightly
@@ -231,7 +231,7 @@ jobs:
         # A failed test cuts coverage short, so a drop then is noise. The
         # failed test job already fails the run.
         if: needs.unit.result == 'success' && needs.db.result == 'success'
-        run: cargo xtask ci coverage ratchet --baseline .github/ci/coverage-baseline.json --summary coverage-report/summary.json
+        run: cargo xtask ci coverage ratchet --baseline .github/ci/coverage-baseline.json --summary coverage-report/summary.json --lcov coverage-report/coverage.lcov
 
   alert:
     name: Report a failed nightly

@@ -29,7 +29,7 @@ by a same-direction deterministic-counter change; the counter evidence is
 below.
 
 The four unguarded samplers, named in the issue and confirmed by reading
-`autumn-harvest/src/worker.rs`:
+`crates/autumn-harvest/src/worker.rs`:
 
 | sampler | guarded before this fix |
 |:--|:--|
@@ -88,7 +88,7 @@ other three samplers have no such trace and keep the plain
 
 Wall-clock timing is not admissible evidence on this (shared-vCPU) machine.
 The counter is a direct proxy for "did a sampler ever reach `pool.get()`":
-`autumn-harvest/src/worker.rs`'s `zz_capture_metrics_sampler_guard_pool_
+`crates/autumn-harvest/src/worker.rs`'s `zz_capture_metrics_sampler_guard_pool_
 touch_evidence` test spawns all four samplers, with `NoOpMetrics` and no
 tracing subscriber installed (DEBUG off, the realistic unconfigured-
 deployment default), against an `AcceptCountingListener` — a loopback TCP

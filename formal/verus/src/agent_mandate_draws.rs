@@ -41,7 +41,7 @@ pub open spec fn fits(max_draws: Option<u32>, draws: u32) -> bool {
     }
 }
 
-// mirror: autumn-harvest-agent/src/mesh.rs meet_cap
+// mirror: crates/autumn-harvest-agent/src/mesh.rs meet_cap
 pub fn meet_cap(left: Option<u32>, right: Option<u32>) -> (r: Option<u32>)
     ensures
         within(r, left),
@@ -70,7 +70,7 @@ pub enum DrawVerdict {
     FanOutExhausted,
 }
 
-// mirror: autumn-harvest-agent/src/mesh.rs draw_verdict
+// mirror: crates/autumn-harvest-agent/src/mesh.rs draw_verdict
 pub fn draw_verdict(max_draws: Option<u32>, room: u32, draws: u32) -> (r: DrawVerdict)
     ensures
         r is DrawsExceeded <==> !fits(max_draws, draws),
@@ -108,7 +108,7 @@ pub open spec fn draw_units(draws: u32, fan_out: bool) -> int {
     }
 }
 
-// mirror: autumn-harvest-agent/src/mesh.rs delegated_verdict
+// mirror: crates/autumn-harvest-agent/src/mesh.rs delegated_verdict
 pub fn delegated_verdict(max_draws: Option<u32>, room: u32, draws: u32, fan_out: bool) -> (r: DrawVerdict)
     ensures
         r is DrawsExceeded <==> draws > delegated_cap(max_draws),

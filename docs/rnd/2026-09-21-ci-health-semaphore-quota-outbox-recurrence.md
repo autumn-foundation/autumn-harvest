@@ -142,7 +142,7 @@ text is **byte-identical** to the 09-16 occurrence, save for the line number
 tracking six days of unrelated edits to the file:
 
 ```
-thread 'quota_enforcement_tests::completion_trigger_defers_to_outbox_when_target_quota_exceeded' (37104) panicked at autumn-harvest/tests/integration/quota_enforcement_tests.rs:3461:9:
+thread 'quota_enforcement_tests::completion_trigger_defers_to_outbox_when_target_quota_exceeded' (37104) panicked at crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs:3461:9:
 target row was never created by the outbox retry; last count was 1
 ```
 
@@ -184,7 +184,7 @@ corrected again by a second review round.** Run `35576291757` (`Test DB
 site:
 
 ```
-thread 'quota_enforcement_tests::completion_trigger_defers_to_outbox_when_target_quota_exceeded' panicked at autumn-harvest/tests/integration/integration_e2e.rs:1383:6:
+thread 'quota_enforcement_tests::completion_trigger_defers_to_outbox_when_target_quota_exceeded' panicked at crates/autumn-harvest/tests/integration/integration_e2e.rs:1383:6:
 workflow should reach expected state within timeout: Elapsed(())
 ```
 
@@ -739,13 +739,13 @@ grep -n "panicked at" shard10_kindhopper.log | grep completion_trigger
 # Post-review correction: confirming this is NOT the outbox-retry mechanism.
 # wait_for_execution_state (the call reached from) is a thin 10s wrapper
 # around the shared helper that panics at integration_e2e.rs:1383:
-sed -n '1348,1360p' autumn-harvest/tests/integration/integration_e2e.rs
+sed -n '1348,1360p' crates/autumn-harvest/tests/integration/integration_e2e.rs
 # The ONLY call to wait_for_execution_state (not _with_timeout) in this
 # test is at line 3416, waiting for the SOURCE workflow to reach COMPLETED
 # -- before the quota slot is freed (mark_terminal, ~3453) and before the
 # outbox-retry polling loop (~3455-3466) that produces the "target row"
 # panic:
-sed -n '3400,3466p' autumn-harvest/tests/integration/quota_enforcement_tests.rs
+sed -n '3400,3466p' crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs
 # -> confirms the 3rd occurrence is a different panic site than the first
 #    two (not the outbox-retry-loop assertion) -- but NOT "unrelated" to
 #    quota: the doc comment at lines 3410-3415 names this wait the test's
@@ -761,7 +761,7 @@ grep -c '\.\.\. FAILED$' shard3.log   # -> 36
 # -> the large majority of 36 failures across 4 unrelated suites panic at
 #    integration_e2e.rs:1383:6 ("workflow should reach expected state
 #    within timeout: Elapsed(())"), inside wait_for_execution_state_with_timeout:
-sed -n '1370,1384p' autumn-harvest/tests/integration/integration_e2e.rs
+sed -n '1370,1384p' crates/autumn-harvest/tests/integration/integration_e2e.rs
 
 # Item 4's shard 10 (same run 35563198153), confirming item 2's test is
 # in the cascade too:
@@ -790,13 +790,13 @@ grep -n "11, not 10" -A 12 .github/workflows/ci.yml
 #    today shows an 11-row gap (43 - 32 = 11), the one value 11-way
 #    sharding cannot tolerate -- a silent regression via alphabetical
 #    manifest growth between the two suites, not a new problem.
-grep -c "#\[tokio::test\]" autumn-harvest/tests/integration/integration_e2e.rs \
-  autumn-harvest/tests/integration/quota_enforcement_tests.rs
+grep -c "#\[tokio::test\]" crates/autumn-harvest/tests/integration/integration_e2e.rs \
+  crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs
 # -> 68 and 43 -- WRONG, bare-spelling-only, undercounts. Post-review,
 #    two more corrections:
-grep -c "^#\[tokio::test" autumn-harvest/tests/integration/integration_e2e.rs \
-  autumn-harvest/tests/integration/quota_enforcement_tests.rs \
-  autumn-harvest/tests/integration/event_partitioning_tests.rs
+grep -c "^#\[tokio::test" crates/autumn-harvest/tests/integration/integration_e2e.rs \
+  crates/autumn-harvest/tests/integration/quota_enforcement_tests.rs \
+  crates/autumn-harvest/tests/integration/event_partitioning_tests.rs
 # -> 118, 44, and 148 -- the full attribute count (matching e.g.
 #    #[tokio::test(flavor = "multi_thread")] too). event_partitioning_tests
 #    is individually LARGER than either shard-10 suite, and lands on a

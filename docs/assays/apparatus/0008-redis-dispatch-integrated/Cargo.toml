@@ -15,8 +15,8 @@ publish = false
 [workspace]
 
 [dependencies]
-autumn-harvest = { path = "../../../../autumn-harvest", features = ["db", "testing"] }
-autumn-harvest-redis = { path = "../../../../autumn-harvest-redis" }
+autumn-harvest = { path = "../../../../crates/autumn-harvest", features = ["db", "testing"] }
+autumn-harvest-redis = { path = "../../../../crates/autumn-harvest-redis" }
 async-trait = "0.1"
 chrono = "0.4"
 deadpool = "0.13"

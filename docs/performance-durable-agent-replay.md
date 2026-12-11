@@ -1,22 +1,22 @@
 # Durable `agent` replay: one op, from the entity snapshot to the transcript digest
 
 This page profiles the replay of a durable `agent` run (issue #2263). The
-workflow `agent` (`autumn-harvest-agent/src/agent/mod.rs:1206`) runs the
+workflow `agent` (`crates/autumn-harvest-agent/src/agent/mod.rs:1206`) runs the
 entity loop `Entity::run_with_wakes` (`agent/mod.rs:1247`). Each op runs
 `AgentRun::handle` (`agent/mod.rs:1279`), then `work` (`agent/mod.rs:1565`)
 and `run_segment_as` (`agent/mod.rs:1743`). That calls the `run_segment` of
-`agent_loop` (`autumn-harvest-agent/src/workflow.rs:665`). The entity loop
-copies the state for the handler (`autumn-harvest/src/entity.rs:545`). After
+`agent_loop` (`crates/autumn-harvest-agent/src/workflow.rs:665`). The entity loop
+copies the state for the handler (`crates/autumn-harvest/src/entity.rs:545`). After
 each op it records a snapshot (`entity.rs:571`) and publishes the query view
 (`entity.rs:572`). `sqlite::register` registers the workflow
-(`autumn-harvest-agent/src/sqlite.rs:54`), and so does `workflows()`
+(`crates/autumn-harvest-agent/src/sqlite.rs:54`), and so does `workflows()`
 (`workflow.rs:2519`). The op signal wakes the run for a decision, and so
 does each completed activity. On SQLite, each decision replays the whole
-run. `drive_one_cycle_inner` (`autumn-harvest-sqlite/src/runtime.rs:3033`)
+run. `drive_one_cycle_inner` (`crates/autumn-harvest-sqlite/src/runtime.rs:3033`)
 loads the history (`runtime.rs:3114`) and replays it through
 `run_workflow_with_state_history_policy_and_caps` (`runtime.rs:3178`). A
 cold Postgres decision replays every op since the last checkpoint through
-`build_task_context` (`autumn-harvest/src/worker.rs:27042`) and
+`build_task_context` (`crates/autumn-harvest/src/worker.rs:27042`) and
 `drive_workflow_keep` (`worker.rs:27077`). The design is in
 [DESIGN-2262 §1](design/DESIGN-2262.md#1-the-agent-2263).
 
@@ -40,7 +40,7 @@ checkpoint then continues the run as new, which bounds one replay.
 
 ## Workload
 
-[`benches/durable_agent_replay_profile.rs`](../autumn-harvest-agent/benches/durable_agent_replay_profile.rs)
+[`benches/durable_agent_replay_profile.rs`](../crates/autumn-harvest-agent/benches/durable_agent_replay_profile.rs)
 records one durable agent with M user-message ops, then replays it. The
 profile is `AgentProfile::new("support")` with a system prompt and the
 default window of 200 messages (`DEFAULT_WINDOW`, `agent/mod.rs:74`).
@@ -157,7 +157,7 @@ The rows are inclusive and nest, so they do not sum.
 | **The entity snapshot work:** `record_snapshot` (`entity.rs:680`) | 201 | 522,851,448 | 16.89% |
 | `to_value` of the live snapshot (`entity.rs:686`) | 201 | 155,873,175 | 5.04% |
 | `from_value` of the recorded snapshot (`entity.rs:697`) | 201 | 154,083,527 | 4.98% |
-| `match_entity_snapshot`, the clone of the recorded value (`autumn-harvest/src/replay.rs:6374`) | 201 | 115,547,799 | 3.73% |
+| `match_entity_snapshot`, the clone of the recorded value (`crates/autumn-harvest/src/replay.rs:6374`) | 201 | 115,547,799 | 3.73% |
 | The drop of the unused live snapshot | 201 | 79,270,236 | 2.56% |
 | `Published::of`, a second `to_value` of the state (`entity.rs:723`) | 201 | 152,936,659 | 4.94% |
 | The drop of the old published view (`entity.rs:572`) | 200 | 80,970,223 | 2.62% |
@@ -175,7 +175,7 @@ history: 194,959,584 `Ir`. The later checks read the cached count.
 `transcript::chain` holds all the digest work. It costs 1,083,255,296 `Ir`
 (35.00%). SHA-256 takes 661,181,889 of it. The 35,900 calls of `hex` take
 297,936,237 (9.63% of the replay). `hex` writes each byte with
-`write!(out, "{byte:02x}")` (`autumn-harvest-agent/src/transcript.rs:71`).
+`write!(out, "{byte:02x}")` (`crates/autumn-harvest-agent/src/transcript.rs:71`).
 
 A second run collected only inside `replay` (`--toggle-collect`). With the
 fixed seed, it collected 3,095,039,458 `Ir`, the same as the inclusive row.
@@ -396,7 +396,7 @@ headline gave 3,685,403,793, 3,728,316,517 and 3,682,119,026 `Ir`. One of
 them lands 1.19% above the fixed-seed total. The other two lie within
 0.062% of it. At M=10 five runs spread by 0.34%.
 
-The cause is `upsert_search_attrs` (`autumn-harvest/src/context.rs:5826`).
+The cause is `upsert_search_attrs` (`crates/autumn-harvest/src/context.rs:5826`).
 It collects each patch into a `HashMap` with a random seed per process.
 `AgentRun::publish` calls it twice per op. Between two runs with a random
 seed, that `insert` is the only Rust function whose self cost changes, by

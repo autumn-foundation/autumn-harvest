@@ -63,7 +63,7 @@ pub open spec fn decision(status: InboxStatus, class: OpClass) -> Admit {
     }
 }
 
-// mirror: autumn-harvest-agent/src/agent/inbox.rs admit
+// mirror: crates/autumn-harvest-agent/src/agent/inbox.rs admit
 pub fn decide(status: InboxStatus, class: OpClass) -> (r: Admit)
     ensures
         r == decision(status, class),

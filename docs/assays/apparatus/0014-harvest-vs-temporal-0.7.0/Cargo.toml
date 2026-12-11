@@ -13,8 +13,8 @@ publish = false
 [workspace]
 
 [dependencies]
-autumn-harvest = { path = "../../../../autumn-harvest", features = ["db", "testing"] }
-autumn-harvest-redis = { path = "../../../../autumn-harvest-redis" }
+autumn-harvest = { path = "../../../../crates/autumn-harvest", features = ["db", "testing"] }
+autumn-harvest-redis = { path = "../../../../crates/autumn-harvest-redis" }
 deadpool = "0.13"
 diesel = { version = "2.3", features = ["postgres_backend", "uuid", "chrono", "serde_json", "64-column-tables"] }
 diesel-async = { version = "0.9", features = ["deadpool", "postgres"] }

@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-plugin/src/durable_route.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-plugin/src/durable_route.rs`. See `docs/ledger/README.md`.
 
 ["newest_chain_run"]
 driver = "per_request"

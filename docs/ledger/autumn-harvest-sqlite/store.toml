@@ -1,4 +1,4 @@
-# Ledger profiles for `autumn-harvest-sqlite/src/store.rs`. See `docs/ledger/README.md`.
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/store.rs`. See `docs/ledger/README.md`.
 
 ["append_event_seq"]
 driver = "per_task"

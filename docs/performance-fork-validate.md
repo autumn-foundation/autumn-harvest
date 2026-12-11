@@ -2,8 +2,8 @@
 
 This page profiles the checks that one fork request runs before it writes a
 row (issue #2000). `POST /workflows/{id}/fork` is `fork_workflow`
-(`autumn-harvest-plugin/src/api.rs:25823`). It calls
-`fork_workflow_execution_audited` (`autumn-harvest/src/fork.rs:285`). That
+(`crates/autumn-harvest-plugin/src/api.rs:25823`). It calls
+`fork_workflow_execution_audited` (`crates/autumn-harvest/src/fork.rs:285`). That
 function and `fork_workflow_execution` (`fork.rs:253`) both run
 `fork_in_transaction` (`fork.rs:306`). It loads and decodes the whole source
 history. When the request names a fork point, it then calls
@@ -26,7 +26,7 @@ override maps cost at most 3.5%, and the event scans at most 1.9%.
 
 ## Workload
 
-[`benches/fork_validate_profile.rs`](../autumn-harvest/benches/fork_validate_profile.rs)
+[`benches/fork_validate_profile.rs`](../crates/autumn-harvest/benches/fork_validate_profile.rs)
 builds one completed source history of exactly P events in memory, with fixed
 ids and a fixed start time. It is a loop of sequential activities. Each
 activity has `ActivityScheduled`, `ActivityStarted` and `ActivityCompleted`,
@@ -44,7 +44,7 @@ history to its exact length. `WorkflowCompleted` ends it.
 
 The largest size is near the 16,501 events that
 `a_fork_copies_a_prefix_past_the_parameter_limit` copies in
-`autumn-harvest/tests/integration/fork_tests.rs`.
+`crates/autumn-harvest/tests/integration/fork_tests.rs`.
 
 `FORK_VALIDATE_PROFILE_SHAPE` picks the fork point:
 
@@ -290,7 +290,7 @@ directly, not `validate_fork`. Ideas 1 to 3 apply to each of them.
   validates at `reset.rs:854`, under the `FOR UPDATE` lock of the source row.
 - `resolve_batch_reset_one` (`reset.rs:1222`) resolves at `reset.rs:1275` and
   validates at `reset.rs:1281`. `batch_reset_workflows`
-  (`autumn-harvest-plugin/src/api.rs:21639`) calls it once for each execution
+  (`crates/autumn-harvest-plugin/src/api.rs:21639`) calls it once for each execution
   of the cohort, in the loop at `api.rs:21782`.
 - A batch that is not a preview then calls `reset_workflow_execution` for the
   same execution (`api.rs:21896`). With `LastWorkflowTask`, one execution of

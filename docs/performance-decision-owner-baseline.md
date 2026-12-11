@@ -138,7 +138,7 @@ contention on 4 cores can add to it.
 
 ## 3. The fence cost
 
-[`benches/decision_fence_bench.rs`](../autumn-harvest/benches/decision_fence_bench.rs)
+[`benches/decision_fence_bench.rs`](../crates/autumn-harvest/benches/decision_fence_bench.rs)
 times a model decision persist made of public engine calls. One transaction
 holds the decision fence, two appends, one activity task enqueue and an
 execution update. The post-commit sender is registered. The bench uses the

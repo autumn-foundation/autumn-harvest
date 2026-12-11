@@ -1,0 +1,243 @@
+//! Schedule management.
+
+use autumn_harvest::WorkflowIdReusePolicy;
+use autumn_harvest::policy::{OverlapPolicy, WorkflowSchedule};
+
+use crate::error::{SqliteError, SqliteResult};
+use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
+use crate::{schedule, store};
+
+use super::SqliteRuntime;
+use super::checks::check_input_cap;
+use super::run_rows::RunFields;
+use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
+
+impl SqliteRuntime {
+    /// Insert or update the schedule of `schedule.workflow_name` (issue
+    /// #2031).
+    ///
+    /// The workflow name is the key, as on Postgres. A new schedule fires
+    /// first at its first slot after now. An update keeps the stored pause.
+    /// An update with the same spec also keeps the next slot. So an app can
+    /// upsert its schedules on every open, and a reopen moves no slot. A
+    /// stored operator override wins over `schedule` (issue #2390). See
+    /// [`set_schedule_override`](Self::set_schedule_override).
+    ///
+    /// [`poll_once`](Self::poll_once) and [`run_until_idle`](Self::run_until_idle)
+    /// fire due schedules. [`run_until_blocked`](Self::run_until_blocked)
+    /// drives one run and fires nothing. Catch-up is off: after a gap, a
+    /// schedule fires one run, then counts its next slot from now. `jitter`
+    /// is ignored, because one writer has no fleet to spread.
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteError::UnknownWorkflow`]: the workflow is not registered.
+    /// - [`SqliteError::UnknownDag`]: `dag_name` names a DAG that is not
+    ///   registered (issue #2934).
+    /// - [`SqliteError::PayloadTooLarge`]: the input is over the workflow-input
+    ///   cap.
+    /// - [`SqliteError::InvalidSchedule`]: the spec does not validate.
+    /// - [`SqliteError::Unsupported`]: a field that this backend cannot
+    ///   honor is set. The message starts with `WorkflowSchedule.<field>`.
+    ///   The supported overlap policies are `Skip` and `AllowAll`.
+    /// - [`SqliteError::Sqlite`]: the write fails.
+    pub fn upsert_schedule(&mut self, schedule: &WorkflowSchedule) -> SqliteResult<()> {
+        self.check_start(&schedule.workflow_name, &schedule.input)?;
+        self.check_dag_schedule(schedule)?;
+        let now = (self.now_fn)().as_millisecond();
+        schedule::upsert(&self.conn, schedule, now)
+    }
+
+    /// Remove the schedule of `workflow_name` (issue #2031). Its runs keep
+    /// running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when no schedule exists.
+    /// Returns [`SqliteError::Sqlite`] if the write fails.
+    pub fn delete_schedule(&mut self, workflow_name: &str) -> SqliteResult<()> {
+        schedule::delete(&self.conn, workflow_name)
+    }
+
+    /// Pause the schedule of `workflow_name` (issue #2031).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when no schedule exists.
+    /// Returns [`SqliteError::Sqlite`] if the write fails.
+    pub fn pause_schedule(&mut self, workflow_name: &str) -> SqliteResult<()> {
+        self.pause_schedule_with_reason(workflow_name, None)
+    }
+
+    /// Pause the schedule of `workflow_name`, and store `reason` until the
+    /// resume (issue #2471). `ScheduleSummary::pause_reason` reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when no schedule exists.
+    /// Returns [`SqliteError::Sqlite`] if the write fails.
+    pub fn pause_schedule_with_reason(
+        &mut self,
+        workflow_name: &str,
+        reason: Option<&str>,
+    ) -> SqliteResult<()> {
+        let now = (self.now_fn)().as_millisecond();
+        schedule::set_paused(&self.conn, workflow_name, true, reason, now)
+    }
+
+    /// Resume the schedule of `workflow_name` (issue #2031). The next slot
+    /// counts from now, so the slots missed while paused do not fire.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when no schedule exists.
+    /// Returns [`SqliteError::Corrupt`] for a stored spec that does not parse,
+    /// and [`SqliteError::Sqlite`] if the write fails.
+    pub fn resume_schedule(&mut self, workflow_name: &str) -> SqliteResult<()> {
+        let now = (self.now_fn)().as_millisecond();
+        schedule::set_paused(&self.conn, workflow_name, false, None, now)
+    }
+
+    /// Set or change the operator override of the schedule of
+    /// `workflow_name` (issue #2390), and return the effective schedule.
+    ///
+    /// The override wins over the code value of
+    /// [`upsert_schedule`](Self::upsert_schedule), and survives a reopen
+    /// that upserts new code. `patch` merges over the stored override with
+    /// the Postgres rules of issue #2386. A field that `patch` sets wins. A
+    /// field that it leaves out keeps the stored value. To return every
+    /// field to its code value, call
+    /// [`clear_schedule_override`](Self::clear_schedule_override).
+    ///
+    /// The backend can override the cadence, `max_active_runs`, and the
+    /// `Skip` and `AllowAll` overlap policies. A change of cadence counts the
+    /// next slot from now.
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteError::Unsupported`]: `patch` sets a field that this backend
+    ///   cannot honor. The message starts with `WorkflowSchedulePatch.<field>`.
+    ///   Nothing is written.
+    /// - [`SqliteError::ScheduleNotFound`]: no schedule exists.
+    /// - [`SqliteError::InvalidSchedule`]: the merged value does not validate,
+    ///   or the row predates issue #2390 and has no code value yet. Nothing is
+    ///   written.
+    /// - [`SqliteError::Corrupt`] or [`SqliteError::Sqlite`]: a stored value
+    ///   does not parse, or the write fails.
+    pub fn set_schedule_override(
+        &mut self,
+        workflow_name: &str,
+        patch: &autumn_harvest::schedule_patch::WorkflowSchedulePatch,
+        actor: &str,
+        reason: Option<&str>,
+    ) -> SqliteResult<WorkflowSchedule> {
+        let now = (self.now_fn)().as_millisecond();
+        schedule::set_override(&self.conn, workflow_name, patch, actor, reason, now)
+    }
+
+    /// Delete the operator override of the schedule of `workflow_name`
+    /// (issue #2390), so every field takes its code value again. Returns
+    /// whether an override existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::ScheduleNotFound`] when no schedule exists, and
+    /// [`SqliteError::Corrupt`] or [`SqliteError::Sqlite`] when a stored value
+    /// does not parse or the write fails.
+    pub fn clear_schedule_override(&mut self, workflow_name: &str) -> SqliteResult<bool> {
+        let now = (self.now_fn)().as_millisecond();
+        schedule::clear_override(&self.conn, workflow_name, now)
+    }
+
+    /// The stored operator override of the schedule of `workflow_name`, if
+    /// any (issue #2390).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored override that does not
+    /// parse, and [`SqliteError::Sqlite`] if the query fails.
+    pub fn schedule_override(&self, workflow_name: &str) -> SqliteResult<Option<ScheduleOverride>> {
+        schedule::load_override(&self.conn, workflow_name)
+    }
+
+    /// Every stored schedule, by workflow name (issue #2031).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Corrupt`] for a stored spec that does not parse,
+    /// and [`SqliteError::Sqlite`] if the query fails.
+    pub fn list_schedules(&self) -> SqliteResult<Vec<ScheduleSummary>> {
+        schedule::list(&self.conn)
+    }
+
+    /// Start one run of the schedule of `workflow_name` now (issue #2471).
+    ///
+    /// The run takes the stored input. It counts as a run of the schedule,
+    /// so `skip` counts it against the next slot. The slot does not move.
+    ///
+    /// - A paused schedule starts no run, unless `force` is `true`. A force
+    ///   keeps the pause.
+    /// - `overlap` overrides the stored policy for this call. Under `skip`, a
+    ///   schedule at its run limit starts no run.
+    ///
+    /// # Errors
+    ///
+    /// - [`SqliteError::ScheduleNotFound`]: no schedule exists.
+    /// - [`SqliteError::Unsupported`]: `overlap` is not `Skip` or `AllowAll`.
+    ///   Nothing is written.
+    /// - [`SqliteError::UnknownWorkflow`]: the workflow is not registered.
+    /// - [`SqliteError::Corrupt`] or [`SqliteError::Sqlite`]: a stored value
+    ///   does not parse, or the write fails.
+    pub fn trigger_schedule(
+        &mut self,
+        workflow_name: &str,
+        force: bool,
+        overlap: Option<OverlapPolicy>,
+    ) -> SqliteResult<ScheduleTrigger> {
+        if let Some(policy) = overlap {
+            schedule::check_trigger_policy(policy)?;
+        }
+        let now = (self.now_fn)().as_millisecond();
+        let config = self.start_config(workflow_name, now)?;
+        let tx = self.conn.transaction()?;
+        let Some(manual) = schedule::load_manual(&tx, workflow_name)? else {
+            return Err(SqliteError::ScheduleNotFound(workflow_name.to_string()));
+        };
+        if manual.paused && !force {
+            return Ok(ScheduleTrigger::Paused);
+        }
+        let workflow_id = schedule::manual_workflow_id(workflow_name, now);
+        let policy = overlap.unwrap_or(manual.overlap_policy);
+        if policy != OverlapPolicy::AllowAll
+            && schedule::active_runs(&tx, workflow_name, now)? >= manual.max_active_runs
+        {
+            return Ok(ScheduleTrigger::SkippedOverlap { workflow_id });
+        }
+        // A field borrow, not `check_start`, because `tx` borrows `conn`.
+        if !self.workflows.contains_key(workflow_name) {
+            return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
+        }
+        check_input_cap(&manual.input)?;
+        let fresh = FreshRun {
+            config: &config,
+            started_at: now,
+            fields: RunFields::default(),
+            input_check: None,
+        };
+        let outcome = start_in_tx(
+            &tx,
+            workflow_name,
+            Some(&workflow_id),
+            manual.input,
+            WorkflowIdReusePolicy::RejectDuplicate,
+            StartMatrix::Plain,
+            fresh,
+        )?;
+        store::set_schedule_name(&tx, outcome.exec_id, workflow_name)?;
+        tx.commit()?;
+        Ok(ScheduleTrigger::Fired {
+            exec_id: outcome.exec_id,
+            workflow_id,
+        })
+    }
+}

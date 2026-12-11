@@ -107,7 +107,7 @@ pub struct Pasted {
 ///
 /// A block opens with three backticks, a word and a newline. It ends at the
 /// next three backticks.
-fn blocks(text: &str) -> Result<Vec<(String, String)>> {
+pub fn blocks(text: &str) -> Result<Vec<(String, String)>> {
     let fence = Regex::new(r"(?s)```(\w+)\n(.*?)```")?;
     Ok(fence
         .captures_iter(text)
@@ -183,7 +183,7 @@ pub fn point_at_checkout(cargo_toml: &str, repo: &str, autumn_web: Option<&str>)
     let mut text = cargo_toml.to_owned();
     for name in ["autumn-harvest", "autumn-harvest-plugin"] {
         let line = Regex::new(&format!(r#"(?m)^{} = "[^"\n]*""#, regex::escape(name)))?;
-        let path = format!("{name} = {{ path = \"{repo}/{name}\" }}");
+        let path = format!("{name} = {{ path = \"{repo}/crates/{name}\" }}");
         text = line.replace_all(&text, NoExpand(&path)).into_owned();
     }
     if let Some(requirement) = autumn_web {
@@ -194,7 +194,7 @@ pub fn point_at_checkout(cargo_toml: &str, repo: &str, autumn_web: Option<&str>)
     text.push_str("\n[patch.crates-io]\n");
     let _ = writeln!(
         text,
-        "autumn-harvest-macros = {{ path = \"{repo}/autumn-harvest-macros\" }}"
+        "autumn-harvest-macros = {{ path = \"{repo}/crates/autumn-harvest-macros\" }}"
     );
     Ok(text)
 }
@@ -254,7 +254,7 @@ fn names_pin(value: &str, channel: &str) -> bool {
 /// The command drops a `RUSTUP_TOOLCHAIN` that names the pin of this
 /// repository. The rustup proxy of `cargo xtask` sets it, and the old
 /// script never saw it. A value that names another toolchain stays.
-fn step_cargo(repo: &Path, krate: &Path) -> Command {
+pub fn step_cargo(repo: &Path, krate: &Path) -> Command {
     let mut command = Command::new("cargo");
     command.current_dir(krate);
     let inherited = std::env::var("RUSTUP_TOOLCHAIN").ok();
@@ -327,7 +327,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
         let manifest = krate.join("Cargo.toml");
         let text =
             std::fs::read_to_string(&manifest).context("cannot read the pasted Cargo.toml")?;
-        let plugin = std::fs::read_to_string(repo.join("autumn-harvest-plugin/Cargo.toml"))
+        let plugin = std::fs::read_to_string(repo.join("crates/autumn-harvest-plugin/Cargo.toml"))
             .context("cannot read the checkout plugin manifest")?;
         let autumn_web = plain_requirement(&plugin, "autumn-web");
         let text = point_at_checkout(&text, &repo.display().to_string(), autumn_web.as_deref())?;
@@ -382,17 +382,17 @@ pub fn run(args: Args) -> Result<ExitCode> {
 }
 
 /// The step log of one clean-room run.
-struct Steps {
-    work: PathBuf,
-    log: PathBuf,
-    count: u32,
-    failures: u32,
-    seconds: u64,
+pub struct Steps {
+    pub work: PathBuf,
+    pub log: PathBuf,
+    pub count: u32,
+    pub failures: u32,
+    pub seconds: u64,
 }
 
 impl Steps {
     /// Runs `command` as the step `name` and records it.
-    fn command(&mut self, name: &str, command: &mut Command) -> Result<bool> {
+    pub fn command(&mut self, name: &str, command: &mut Command) -> Result<bool> {
         let line = std::iter::once(command.get_program())
             .chain(command.get_args())
             .map(|word| word.to_string_lossy().into_owned())
@@ -422,7 +422,7 @@ impl Steps {
 
     /// Runs `body` in process as the step `name`. The body gets the step
     /// output. A failure writes its message there and counts as exit code 1.
-    fn record(
+    pub fn record(
         &mut self,
         name: &str,
         line: &str,
@@ -620,11 +620,11 @@ HarvestPlugin::new()
         assert_eq!(
             text,
             "[dependencies]\n\
-             autumn-harvest = { path = \"/repo/autumn-harvest\" }\n\
-             autumn-harvest-plugin = { path = \"/repo/autumn-harvest-plugin\" } # x\n\
+             autumn-harvest = { path = \"/repo/crates/autumn-harvest\" }\n\
+             autumn-harvest-plugin = { path = \"/repo/crates/autumn-harvest-plugin\" } # x\n\
              autumn-harvest-other = \"0.9\"\n\
              \n[patch.crates-io]\n\
-             autumn-harvest-macros = { path = \"/repo/autumn-harvest-macros\" }\n"
+             autumn-harvest-macros = { path = \"/repo/crates/autumn-harvest-macros\" }\n"
         );
     }
 

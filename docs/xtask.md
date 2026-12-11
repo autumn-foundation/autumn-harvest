@@ -31,6 +31,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask audit action-sha-pin` | `xtask/src/audit/action_sha_pin.rs` | `docs/audits/action-sha-pin.py` |
 | `cargo xtask audit audit-catalog-coverage` | `xtask/src/audit/audit_catalog_coverage.rs` | `docs/audits/audit-catalog-coverage.py` |
 | `cargo xtask audit cli-flag-coverage` | `xtask/src/audit/cli_flag_coverage.rs` | `docs/audits/cli-flag-coverage.py` |
+| `cargo xtask audit code-path-drift` | `xtask/src/audit/code_path_drift.rs` | none (new command) |
 | `cargo xtask audit comment-hygiene` | `xtask/src/audit/comment_hygiene/mod.rs` | `docs/audits/comment-hygiene.py` |
 | `cargo xtask audit config-cli-drift` | `xtask/src/audit/config_cli_drift.rs` | `docs/audits/config-cli-drift.py` |
 | `cargo xtask audit corpus-link-check` | `xtask/src/audit/corpus_link_check/mod.rs` | `docs/audits/corpus-link-check.py` |
@@ -45,6 +46,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask audit required-migration-versions-sync` | `xtask/src/audit/required_migration_versions_sync.rs` | `docs/audits/required-migration-versions-sync.py` |
 | `cargo xtask audit root-files` | `xtask/src/audit/root_files.rs` | `docs/audits/root-files.py` |
 | `cargo xtask audit shard-weight-drift` | `xtask/src/audit/shard_weight_drift.rs` | `docs/audits/shard-weight-drift.py` |
+| `cargo xtask audit signal-send-sites` | `xtask/src/audit/signal_send_sites.rs` | none (new command) |
 | `cargo xtask audit standalone-chapter-sync` | `xtask/src/audit/standalone_chapter_sync.rs` | `docs/audits/standalone-chapter-sync.py` |
 | `cargo xtask audit tenant-header-validation-sync` | `xtask/src/audit/tenant_header_validation_sync.rs` | `docs/audits/tenant-header-validation-sync.py` |
 | `cargo xtask audit tracked-artifacts` | `xtask/src/audit/tracked_artifacts.rs` | `docs/audits/tracked-artifacts.py` |
@@ -66,6 +68,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask dev run-standalone-chapter` | `xtask/src/dev/run_standalone_chapter.rs` | `scripts/run-standalone-chapter.sh` |
 | `cargo xtask dev run-mixed-version-smoke` | `xtask/src/dev/run_mixed_version_smoke.rs` | `scripts/run-mixed-version-smoke.sh` |
 | `cargo xtask dev clean-room-getting-started` | `xtask/src/dev/clean_room_getting_started.rs` | `scripts/clean-room-getting-started.sh` |
+| `cargo xtask dev clean-room-upgrade` | `xtask/src/dev/clean_room_upgrade.rs` | — (new) |
 | `cargo xtask dev formal-traces` | `xtask/src/dev/formal_traces.rs` | `scripts/formal_traces.py` |
 | `cargo xtask dev fuzz-smoke` | `xtask/src/dev/fuzz_smoke.rs` | `fuzz/smoke.sh` |
 
@@ -139,9 +142,11 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask perf claim-batched-seek-and-refine` | `xtask/src/perf/claim_batched_seek_and_refine.rs` | `autumn-harvest/scripts/claim_batched_seek_and_refine_perf_repro.sh` |
 | `cargo xtask perf concurrency-key-claim` | `xtask/src/perf/concurrency_key_claim.rs` | `autumn-harvest/scripts/concurrency_key_claim_perf_repro.sh` |
 | `cargo xtask perf deep-backlog-ledger` | `xtask/src/perf/deep_backlog_ledger.rs` | `autumn-harvest/scripts/deep_backlog_ledger_repro.sh` |
+| `cargo xtask perf event-batch-fire-scan` | `xtask/src/perf/event_batch_fire_scan.rs` | none (new command) |
 | `cargo xtask perf external-outbox-scan-matrix` | `xtask/src/perf/external_outbox_scan_matrix.rs` | `autumn-harvest/scripts/external_outbox_scan_matrix.sh` |
 | `cargo xtask perf external-outbox-scan` | `xtask/src/perf/external_outbox_scan.rs` | `autumn-harvest/scripts/external_outbox_scan_perf_repro.sh` |
 | `cargo xtask perf llm-spend-tenant-window` | `xtask/src/perf/llm_spend_tenant_window.rs` | none (new command) |
+| `cargo xtask perf mesh-spend-window` | `xtask/src/perf/mesh_spend_window.rs` | none (new command) |
 | `cargo xtask perf mutex-waiter-holder-scan` | `xtask/src/perf/mutex_waiter_holder_scan.rs` | none (new command) |
 | `cargo xtask perf history-ceiling-claim` | `xtask/src/perf/history_ceiling_claim.rs` | `autumn-harvest/scripts/history_ceiling_claim_perf_repro.sh` |
 | `cargo xtask perf notify-stage-probe` | `xtask/src/perf/notify_stage_probe.rs` | `autumn-harvest/scripts/notify_stage_probe_perf_repro.sh` |

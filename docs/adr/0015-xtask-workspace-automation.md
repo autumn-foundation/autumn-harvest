@@ -33,7 +33,7 @@ Accepted.
 4. A gate with fixtures keeps its `--self-test` flag for CI. Its fixtures
    also run as unit tests under `cargo test -p xtask`.
 5. A guard test that once ran a script now runs the built binary through
-   `autumn-harvest/tests/integration/xtask_bin.rs`. It checks what the
+   `crates/autumn-harvest/tests/integration/xtask_bin.rs`. It checks what the
    command does, not how its source is spelled.
 6. Two script sets stay as they are:
    - The Python lab of `examples/autoresearch` is the workload that the

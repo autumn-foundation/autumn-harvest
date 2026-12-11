@@ -115,7 +115,7 @@ Options for each question. The chosen option is in bold.
 
 | Criterion | Evidence |
 |---|---|
-| A release PR runs a packaging check of every publishable crate, with no registry token | The `crate-packaging` job in `release-pr.yml`. Guard tests in `autumn-harvest/tests/integration/release_pr_ci.rs`. |
+| A release PR runs a packaging check of every publishable crate, with no registry token | The `crate-packaging` job in `release-pr.yml`. Guard tests in `crates/autumn-harvest/tests/integration/release_pr_ci.rs`. |
 | Every crate that is not published sets `publish = false` | The plan check in `lint` fails on a publishable crate that the order does not list. Unit tests in `crate_packaging.rs`. |
 | The manual publish order is documented | `docs/releasing.md`. The plan check proves it against the dependency graph. |
 | A support-window statement is in the README or `docs/upgrading/` | The "Support window" section of `docs/upgrading/README.md`. |
