@@ -23,6 +23,7 @@ mod register;
 mod run_rows;
 mod schedule_activity;
 mod schedules;
+mod sessions;
 mod signal;
 mod spec;
 mod start;
@@ -143,6 +144,11 @@ pub struct SqliteRuntime {
     /// The metrics recorder of workflow code (issue #3009). The default
     /// drops every sample.
     metrics: std::sync::Arc<dyn autumn_harvest::telemetry::MetricsRecorder>,
+    /// The worker id that hosts the sessions of this runtime. The open
+    /// sets a random one.
+    worker_id: String,
+    /// The most sessions that this worker hosts at one time.
+    max_sessions: u32,
 }
 
 impl Drop for SqliteRuntime {

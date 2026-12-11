@@ -288,6 +288,8 @@ impl Driver {
 /// Run `scenario` on a fresh in-memory `SQLite` runtime.
 pub async fn run(scenario: &Scenario) -> Run {
     let mut rt = SqliteRuntime::open_in_memory().expect("open SQLite");
+    // The Postgres driver names its worker the same, so a session host matches.
+    rt.set_worker_id("conformance");
     for info in (scenario.workflows)() {
         rt.register_workflow(&info);
     }

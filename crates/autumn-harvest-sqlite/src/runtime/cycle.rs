@@ -189,7 +189,7 @@ impl SqliteRuntime {
     /// The `WorkflowFailed` event carries [`UNSUPPORTED_FEATURE_ERROR_TYPE`]
     /// and `non_retryable = true`. A retry would meet the same feature again.
     /// `details.feature` is a stable token, such as `RunLocalActivity` or
-    /// `ScheduleActivity.session_id`. `details.message` holds the full text.
+    /// `ContinueAsNew.new_workflow_type`. `details.message` holds the full text.
     fn seal_unsupported(
         &mut self,
         exec: ExecutionId,

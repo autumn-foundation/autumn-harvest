@@ -223,6 +223,8 @@ impl SqliteRuntime {
             claim_sync,
             history_cache: HistoryCache::new(DEFAULT_HISTORY_CACHE_BYTES),
             metrics: std::sync::Arc::new(autumn_harvest::telemetry::NoOpMetrics),
+            worker_id: uuid::Uuid::new_v4().to_string(),
+            max_sessions: u32::MAX,
         })
     }
 

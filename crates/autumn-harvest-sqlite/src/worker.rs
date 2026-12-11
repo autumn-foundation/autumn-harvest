@@ -52,7 +52,7 @@ use tokio::sync::mpsc;
 use crate::error::SqliteResult;
 use crate::queue::{self, ClaimedTask};
 use crate::runtime::{ActivityRunner, ActivitySpec, LedgerActivityBody};
-use crate::store;
+use crate::{session, store};
 
 /// Run all ready work for `exec_id` at logical time `now`.
 ///
@@ -131,6 +131,27 @@ pub async fn drain_ready(
             break;
         };
 
+        // A session task meets its session before anything runs. The
+        // acquire, the release and the drop release have no body, so the
+        // session module runs them. A member runs only on a live session of
+        // this worker. Else the gate fails it with `SessionBroken`.
+        let gate = match spec {
+            None => session::run_reserved(conn, exec_id, &task, owner.sessions, failure_now())
+                .map(session::Gate::Settled)?,
+            // A task with no session reads no clock here, so the clock
+            // reads of the body stay as they were.
+            Some(_) if task.session_id.is_none() => session::Gate::Admit,
+            Some(_) => session::admit_member(conn, exec_id, &task, owner.sessions, failure_now())?,
+        };
+        let (session::Gate::Admit, Some(spec)) = (gate, spec) else {
+            let settled = gate == session::Gate::Settled(true);
+            produced |= settled;
+            if settled && settle_after_first_terminal {
+                break;
+            }
+            continue;
+        };
+
         // Enforce the total (cross-retry) schedule-to-close deadline BEFORE
         // the body runs (issue #378, #1069). A task drained after its absolute
         // deadline must not run and then record a result past the cap. The
@@ -147,6 +168,16 @@ pub async fn drain_ready(
         let claim_now = failure_now();
         if schedule_to_close_exceeded(claim_now, task.schedule_to_close_at) {
             finalize_activity_timeout(conn, exec_id, &task, TimeoutType::ScheduleToClose)?;
+            produced = true;
+            if settle_after_first_terminal {
+                break;
+            }
+            continue;
+        }
+        // A task that never started times out at its start bound, as the
+        // Postgres scanner times out a `PENDING` row.
+        if task.attempt == 0 && task.schedule_to_start_at.is_some_and(|at| claim_now >= at) {
+            finalize_activity_timeout(conn, exec_id, &task, TimeoutType::ScheduleToStart)?;
             produced = true;
             if settle_after_first_terminal {
                 break;
@@ -338,8 +369,9 @@ pub enum ClaimSync {
 enum Claimed<'a> {
     /// No task is ready.
     Idle,
-    /// The task is `RUNNING`, and its defaults are frozen.
-    Task(Box<ClaimedTask>, &'a ActivitySpec),
+    /// The task is `RUNNING`, and its defaults are frozen. A reserved session
+    /// task has no spec.
+    Task(Box<ClaimedTask>, Option<&'a ActivitySpec>),
     /// The next task needs a freeze, so its claim must be synced. The
     /// transaction rolled back.
     NeedsSync,
@@ -356,7 +388,7 @@ fn claim_ready<'a>(
     now: i64,
     activities: &'a HashMap<String, ActivitySpec>,
     claim_sync: ClaimSync,
-) -> SqliteResult<Option<(ClaimedTask, &'a ActivitySpec)>> {
+) -> SqliteResult<Option<(ClaimedTask, Option<&'a ActivitySpec>)>> {
     if claim_sync == ClaimSync::Deferred {
         let mut relaxed = RelaxedSync::begin(conn)?;
         let claimed = claim_in_tx(relaxed.conn, exec_id, now, activities, true);
@@ -388,6 +420,12 @@ fn claim_in_tx<'a>(
     let Some((tx, mut task)) = queue::claim_next_ready_task_tx(conn, exec_id, now)? else {
         return Ok(Claimed::Idle);
     };
+    // A reserved session task has no body and no spec. The schedule froze
+    // its one attempt.
+    if autumn_harvest::is_reserved_session_activity_name(&task.name) {
+        tx.commit()?;
+        return Ok(Claimed::Task(Box::new(task), None));
+    }
     // With no registered body, drop the transaction to roll back the claim.
     // The row stays `PENDING` and a later registration in the SAME runtime
     // can claim it, with no DB reopen. The error still surfaces from the
@@ -404,7 +442,7 @@ fn claim_in_tx<'a>(
     // transaction. See [`freeze_defaults_at_claim`].
     freeze_defaults_at_claim(&tx, &mut task, spec)?;
     tx.commit()?;
-    Ok(Claimed::Task(Box::new(task), spec))
+    Ok(Claimed::Task(Box::new(task), Some(spec)))
 }
 
 /// A connection whose commits are not synced until [`restore`](Self::restore).
@@ -453,6 +491,8 @@ pub struct RunOwner<'a> {
     pub workflow_type: &'a str,
     /// The app state that `ctx.state::<T>()` reads (issue #2467).
     pub state: &'a SharedState,
+    /// The worker that hosts the sessions of the run.
+    pub sessions: crate::session::SessionHost<'a>,
 }
 
 /// The heartbeat channel capacity. The drain empties it on every poll, so a
@@ -1764,6 +1804,10 @@ mod tests {
             workflow_id: "wf-test",
             workflow_type: "test_workflow",
             state: &TEST_STATE,
+            sessions: crate::session::SessionHost {
+                worker_id: "worker-test",
+                max_sessions: u32::MAX,
+            },
         }
     }
 
@@ -1807,6 +1851,9 @@ mod tests {
             queue: "default".to_string(),
             heartbeat_details: None,
             last_error: None,
+            session_id: None,
+            session_worker_id: None,
+            schedule_to_start_at: None,
         }
     }
 

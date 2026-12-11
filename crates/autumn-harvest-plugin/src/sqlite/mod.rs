@@ -169,8 +169,18 @@ struct StartParts {
     dags: Vec<autumn_harvest::DagInfo>,
     /// `HarvestPlugin::retention` (issue #2471).
     retention: autumn_harvest::retention::RetentionConfig,
+    /// The worker-session cap of the worker configuration.
+    max_sessions: u32,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
     state: autumn_harvest::context::SharedStateMap,
+}
+
+/// The SQLite session cap for a worker-config cap.
+///
+/// Postgres reads a cap of `0` or less as "sessions off". So does this
+/// backend: each acquire then waits for its acquisition timeout.
+fn session_cap(configured: i32) -> u32 {
+    u32::try_from(configured).unwrap_or(0)
 }
 
 /// Fail now on a bad `[harvest.sqlite]`, not at the first request.
@@ -231,6 +241,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         schedules: builder.workflow_schedules().to_vec(),
         dags: builder.dag_infos().to_vec(),
         retention: builder.retention_config().clone(),
+        max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
     };
     // A login declares the boundary, as on Postgres.
     #[cfg(feature = "oidc")]
@@ -706,6 +717,7 @@ async fn start(
         dags: parts.dags,
         scheduler_enabled: sqlite_scheduler(runtime_config.scheduler_enabled),
         retention: parts.retention,
+        max_sessions: parts.max_sessions,
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));
     let tick = Duration::from_millis(sqlite_config.tick_ms);
@@ -1198,6 +1210,14 @@ const fn driver_check(explicit: Option<bool>, worker_default: bool) -> DriverChe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cap of `0` or less turns sessions off, as on Postgres.
+    #[test]
+    fn a_session_cap_below_one_is_off() {
+        assert_eq!(session_cap(-1), 0);
+        assert_eq!(session_cap(0), 0);
+        assert_eq!(session_cap(4), 4);
+    }
 
     #[test]
     fn the_sqlite_driver_ignores_the_role_default() {

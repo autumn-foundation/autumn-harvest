@@ -46,12 +46,11 @@ pub use logger::{
 pub use mutex_handle::{MutexGuard, MutexHandle};
 pub(crate) use park::{EntitySnapshot, ParkCounter};
 pub use race::{RaceBuilder, RaceWinner};
-pub(crate) use session::SESSION_DROP_RELEASE_ACTIVITY_NAME;
 pub use session::{
-    DEFAULT_SESSION_ACQUISITION_TIMEOUT, Session, SessionOptions, is_reserved_session_activity_name,
+    DEFAULT_SESSION_ACQUISITION_TIMEOUT, SESSION_ACQUIRE_ACTIVITY_NAME,
+    SESSION_DROP_RELEASE_ACTIVITY_NAME, SESSION_RELEASE_ACTIVITY_NAME, Session, SessionOptions,
+    is_reserved_session_activity_name,
 };
-#[cfg(any(test, feature = "db", feature = "testing"))]
-pub(crate) use session::{SESSION_ACQUIRE_ACTIVITY_NAME, SESSION_RELEASE_ACTIVITY_NAME};
 pub(crate) use state::ResidentDelta;
 pub(crate) use timer::CHILD_TIMEOUT_TIMER_PREFIX;
 pub use timer::{TimerHandle, TimerOutcome};

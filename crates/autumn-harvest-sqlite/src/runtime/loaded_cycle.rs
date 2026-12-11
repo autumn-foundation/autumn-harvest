@@ -550,10 +550,16 @@ impl SqliteRuntime {
             WorkflowOutcome::Suspended { commands } => {
                 // A clone of the `Arc`, so the drive can borrow `self` mutably.
                 let shared_state = self.shared_state.clone();
+                // A copy of the worker id, so the drive can borrow `self` mutably.
+                let worker_id = self.worker_id.clone();
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
                     state: &shared_state,
+                    sessions: crate::session::SessionHost {
+                        worker_id: &worker_id,
+                        max_sessions: self.max_sessions,
+                    },
                 };
                 boxed(|| {
                     self.drive_suspension(

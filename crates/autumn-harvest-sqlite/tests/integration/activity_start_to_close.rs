@@ -14,11 +14,9 @@
 //! own timeout branch). Postgres retries the earlier attempts per the retry policy
 //! (issue #1809). This backend does not.
 //!
-//! The session fields (`session_id`/`session_worker_id`, issue #606) and the
-//! session-acquire-only `schedule_to_start_override` are OUTSIDE the single-writer
-//! subset. The backend REJECTS them LOUDLY instead of dropping them. So a workflow
-//! that uses `ctx.create_session(...)` fails with a clear `Unsupported` error. It
-//! does not run its activities un-pinned.
+//! The session fields (`session_id`/`session_worker_id`) and the acquire-only
+//! `schedule_to_start_override` are honored. A workflow that uses
+//! `ctx.create_session(...)` runs its members on a session of this worker.
 
 // The `#[workflow]`/`#[activity]` macros reference their input params, so a
 // deliberately-unused param reads as a "used underscore binding" through expansion.
@@ -33,7 +31,7 @@ use std::time::Duration;
 use autumn_harvest::prelude::*;
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest::{HarvestError, SessionOptions};
-use autumn_harvest_sqlite::{ActivitySpec, RunState, SqliteError, SqliteRuntime};
+use autumn_harvest_sqlite::{ActivitySpec, RunState, SqliteRuntime};
 use serde_json::json;
 
 // A remote activity carrying a GENEROUS default start-to-close (30s). Its `_info()`
@@ -171,15 +169,14 @@ async fn fast_activity_under_generous_default_completes_normally() {
     );
 }
 
-// ── Dropped-field class: worker-session commands are rejected LOUDLY ─────────────
+// ── Dropped-field class: worker-session fields are honored ───────────────────────
 //
-// A workflow that calls `ctx.create_session(...)` dispatches the internal
-// session-acquire activity, whose `ScheduleActivity` carries the session-only
-// `schedule_to_start_override` (the acquisition timeout). That field is outside the
-// single-writer subset; the backend now rejects it with `Unsupported` rather than
-// silently dropping it and running the session activity un-pinned.
+// A workflow that calls `ctx.create_session(...)` dispatches the reserved acquire
+// activity. Its `ScheduleActivity` carries `schedule_to_start_override`, and each
+// member carries `session_id` and `session_worker_id`. The backend stores each
+// field. It never drops one and runs a member un-pinned.
 #[workflow]
-async fn uses_session(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+async fn uses_session(ctx: &WorkflowContext, _n: i64) -> Result<String, String> {
     let session = ctx
         .create_session(SessionOptions::new("gpu"))
         .await
@@ -188,30 +185,31 @@ async fn uses_session(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
         .execute_activity_raw("work", json!(1), "gpu")
         .await
         .map_err(|e| e.to_string())?;
+    let host = session.host_worker_id().to_string();
     session.complete().await.map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(host)
 }
 
 #[tokio::test]
-async fn worker_session_command_is_rejected_loudly_not_silently_dropped() {
+async fn worker_session_fields_are_honored_not_silently_dropped() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&uses_session_info());
     rt.register_activity_raw("work", fast_body());
     let exec = rt.start_workflow("uses_session", json!(0)).unwrap();
 
-    let err = rt
-        .run_until_blocked(exec)
-        .await
-        .expect_err("a worker-session command must be rejected, not silently dropped");
-    match err {
-        SqliteError::Unsupported(msg) => {
-            assert!(
-                msg.contains("session"),
-                "the rejection must name the unsupported session field, got: {msg}"
-            );
-        }
-        other => panic!("expected SqliteError::Unsupported, got {other:?}"),
-    }
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert!(
+        matches!(state, RunState::Completed(ref host) if host == rt.worker_id()),
+        "the members run on a session of this worker: {state:?}"
+    );
+    let report = WorkflowReplayer::new()
+        .register_fn("uses_session", uses_session_info().handler)
+        .replay_from_events(rt.load_history(exec).unwrap())
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "{report}"
+    );
 }
 
 // ── The RAW path honors the registered default_start_to_close ───────────────────────

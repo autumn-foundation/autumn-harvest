@@ -4,7 +4,7 @@ use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::CapCheck;
-use crate::{composition, external_task, mutex, store, update, worker, workflow_log};
+use crate::{composition, external_task, mutex, session, store, update, worker, workflow_log};
 
 use super::SqliteRuntime;
 use super::commands::{
@@ -45,6 +45,7 @@ impl SqliteRuntime {
         clock: CycleClock,
     ) -> SqliteResult<Applied> {
         let now = clock.now;
+        let dedicated = session::is_dedicated_batch(commands);
         check_batch_shape(commands)?;
         check_external_order(commands, history)?;
         let log_policy = self.log_policy;
@@ -60,6 +61,9 @@ impl SqliteRuntime {
         let mut armed_this_batch: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         for cmd in commands {
+            if dedicated && session::is_drop_release_command(cmd) {
+                continue;
+            }
             match cmd {
                 cmd @ WorkflowCommand::ScheduleActivity { .. } => {
                     // Freeze the resolved defaults onto the task row when the activity

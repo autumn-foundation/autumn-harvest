@@ -644,9 +644,11 @@ pub fn set_failed(conn: &Connection, exec_id: ExecutionId, error: &str) -> Sqlit
 /// Release what a run holds once it ends, in the caller's transaction. Each
 /// terminal setter calls it. The run gives up its mutex locks and waits, and
 /// each `PENDING` external activity token of the run becomes `CANCELLED`.
+/// Each `ACTIVE` session of the run breaks.
 fn release_run(conn: &Connection, exec_id: ExecutionId) -> SqliteResult<()> {
     crate::mutex::release_all(conn, exec_id)?;
-    crate::external_task::cancel_pending(conn, exec_id)
+    crate::external_task::cancel_pending(conn, exec_id)?;
+    crate::session::end_run(conn, exec_id, jiff::Timestamp::now().as_millisecond())
 }
 
 /// The wall clock in epoch microseconds. A terminal write stores it as

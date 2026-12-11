@@ -6,7 +6,7 @@ use autumn_harvest::{ExecutionId, WorkflowCommand, WorkflowEvent};
 use rusqlite::Connection;
 
 use crate::error::{SqliteError, SqliteResult};
-use crate::store;
+use crate::{queue, store};
 
 use super::commands::persist_scheduled_activity;
 use super::spec::ActivitySpec;
@@ -50,15 +50,14 @@ use super::support::duration_to_millis_saturating;
 ///   across a crash/reopen or a re-registration under a changed spec. This
 ///   mirrors the Postgres engine (terminal `ActivityTimedOut { ScheduleToClose }`
 ///   on the cap).
-/// - `session_id`/`session_worker_id` (worker sessions, issue #606) and the
-///   session-acquire-only `schedule_to_start_override`: REJECTED LOUDLY with
-///   [`SqliteError::Unsupported`]. They are outside the single-writer subset.
-///   Worker sessions co-locate a pipeline across workers, a notion this
-///   backend lacks. A `Some` means the workflow used
-///   `ctx.create_session(...)`, whose pinning this backend cannot honor.
-///   Rejecting beats dropping the setting and running the activity un-pinned.
-///   The `?` propagation drops the caller's uncommitted cycle transaction, so
-///   no partial event/row is left behind.
+/// - `session_id`/`session_worker_id`: honored. They are stored on the task
+///   row. The drain runs a member only on a live session of this worker. See
+///   [`session`](crate::session).
+/// - `schedule_to_start_override`: honored. The absolute start deadline is
+///   stored on the row. A claim past it records `ActivityTimedOut
+///   { ScheduleToStart }`.
+/// - The reserved session activities have no registered spec. Their defaults
+///   are frozen here: one attempt, no retry, no budget.
 ///
 /// Returns `true` iff a durable row was produced (a fresh schedule).
 pub(super) fn apply_schedule_activity(
@@ -86,20 +85,6 @@ pub(super) fn apply_schedule_activity(
         // Only ever called with a `ScheduleActivity` (matched at the call site).
         return Ok(false);
     };
-    if session_id.is_some() || session_worker_id.is_some() {
-        return Err(SqliteError::Unsupported(
-            "ScheduleActivity.session_id — worker sessions (issue #606) \
-             are outside the sqlite subset"
-                .to_string(),
-        ));
-    }
-    if schedule_to_start_override.is_some() {
-        return Err(SqliteError::Unsupported(
-            "ScheduleActivity.schedule_to_start_override — used only by the \
-             session-acquire dispatch, which is outside the sqlite subset"
-                .to_string(),
-        ));
-    }
     if *result_writer {
         return Err(SqliteError::Unsupported(
             "ScheduleActivity.result_writer — the fan-out result writer (issue #1986) \
@@ -123,7 +108,9 @@ pub(super) fn apply_schedule_activity(
     // anchored to the stable `scheduled_at` (== `now` here). `enqueue_activity`
     // records `now` as `scheduled_at`; the initial `run_at` doubles as it.
     let (max_attempts, retry_policy_json, start_to_close_ms, schedule_to_close_at, defaults_frozen) =
-        if let Some(spec) = activities.get(name.as_str()) {
+        if autumn_harvest::is_reserved_session_activity_name(name) {
+            (Some(1), None, None, None, true)
+        } else if let Some(spec) = activities.get(name.as_str()) {
             // The command override (typed path) wins; otherwise the registered
             // spec's declared `default_retry_policy` (raw path). Serialize the WHOLE
             // policy so the worker honors backoff timing + `non_retryable_errors`,
@@ -171,7 +158,7 @@ pub(super) fn apply_schedule_activity(
             (max_attempts, retry_json, start_to_close_ms, None, false)
         };
 
-    persist_scheduled_activity(
+    let task_id = persist_scheduled_activity(
         conn,
         exec,
         *activity_id,
@@ -185,5 +172,16 @@ pub(super) fn apply_schedule_activity(
         schedule_to_close_at,
         defaults_frozen,
     )?;
+    if session_id.is_some() || session_worker_id.is_some() || schedule_to_start_override.is_some() {
+        let schedule_to_start_at = schedule_to_start_override
+            .map(|d| now.saturating_add(duration_to_millis_saturating(d)));
+        queue::set_session_fields(
+            conn,
+            &task_id,
+            *session_id,
+            session_worker_id.as_deref(),
+            schedule_to_start_at,
+        )?;
+    }
     Ok(true)
 }

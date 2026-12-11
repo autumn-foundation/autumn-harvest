@@ -122,6 +122,15 @@ pub struct ClaimedTask {
     /// The previous attempt's error message (issue #2024). `None` on the
     /// first attempt.
     pub last_error: Option<String>,
+    /// The worker session of a session task. `None` for an ordinary task and
+    /// for a session acquire.
+    pub session_id: Option<autumn_harvest::SessionId>,
+    /// The host worker that a session task is pinned to.
+    pub session_worker_id: Option<String>,
+    /// The epoch millisecond after which a task that never started times out
+    /// with `ActivityTimedOut { ScheduleToStart }`. A session acquire sets it
+    /// from its acquisition timeout.
+    pub schedule_to_start_at: Option<i64>,
 }
 
 fn next_task_seq(conn: &Connection) -> SqliteResult<i64> {
@@ -242,8 +251,9 @@ pub fn enqueue_activity(
     start_to_close_ms: Option<i64>,
     schedule_to_close_at: Option<i64>,
     defaults_frozen: bool,
-) -> SqliteResult<()> {
+) -> SqliteResult<String> {
     let seq = next_task_seq(conn)?;
+    let task_id = uuid::Uuid::new_v4().to_string();
     conn.prepare_cached(
         "INSERT INTO harvest_tasks \
          (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, run_at, seq, \
@@ -252,7 +262,7 @@ pub fn enqueue_activity(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'PENDING', 0, ?7, ?8, ?9, ?10, ?11, ?7, ?12, ?13)",
     )?
     .execute(params![
-        uuid::Uuid::new_v4().to_string(),
+        task_id,
         exec_id.to_string(),
         activity_id.to_string(),
         name,
@@ -266,6 +276,41 @@ pub fn enqueue_activity(
         schedule_to_close_at,
         i64::from(defaults_frozen),
     ])?;
+    Ok(task_id)
+}
+
+/// Store the session fields of a task that [`enqueue_activity`] just added.
+///
+/// Only a session task calls it, so an ordinary enqueue stays one statement.
+pub fn set_session_fields(
+    conn: &Connection,
+    task_id: &str,
+    session_id: Option<autumn_harvest::SessionId>,
+    session_worker_id: Option<&str>,
+    schedule_to_start_at: Option<i64>,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET session_id = ?2, session_worker_id = ?3, \
+         schedule_to_start_at = ?4 WHERE task_id = ?1",
+    )?
+    .execute(params![
+        task_id,
+        session_id.map(|id| id.to_string()),
+        session_worker_id,
+        schedule_to_start_at
+    ])?;
+    Ok(())
+}
+
+/// Defer a claimed task to `run_at` and spend no attempt.
+///
+/// A session acquire with no free slot and a drop release with a live
+/// member wait this way. The task keeps its `seq`.
+pub fn defer_task(conn: &Connection, task_id: &str, run_at: i64) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2 WHERE task_id = ?1",
+    )?
+    .execute(params![task_id, run_at])?;
     Ok(())
 }
 
@@ -315,7 +360,8 @@ pub fn freeze_task_defaults(
 /// reads past a task only when that task waits for a retry backoff.
 const CLAIM_NEXT_READY_TASK_SQL: &str = "SELECT task_id, activity_id, name, input_json, attempt, \
      max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, schedule_to_close_at, \
-     defaults_frozen, queue, heartbeat_details, last_error \
+     defaults_frozen, queue, heartbeat_details, last_error, session_id, session_worker_id, \
+     schedule_to_start_at \
      FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND run_at <= ?2 \
      ORDER BY seq LIMIT 1";
 
@@ -367,6 +413,11 @@ pub fn claim_next_ready_task_tx(
                     row.get::<_, Option<String>>(12)?,
                     row.get::<_, Option<String>>(13)?,
                 ),
+                (
+                    row.get::<_, Option<String>>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                    row.get::<_, Option<i64>>(16)?,
+                ),
             ))
         })
         .optional()?;
@@ -384,6 +435,7 @@ pub fn claim_next_ready_task_tx(
         schedule_to_close_at,
         defaults_frozen,
         (queue, heartbeat_json, last_error),
+        (session_s, session_worker_id, schedule_to_start_at),
     )) = row
     else {
         // No ready task — commit the empty read tx to release the lock cleanly.
@@ -405,6 +457,9 @@ pub fn claim_next_ready_task_tx(
     let heartbeat_details = heartbeat_json
         .as_deref()
         .map(serde_json::from_str::<Value>)
+        .transpose()?;
+    let session_id = session_s
+        .map(|s| s.parse().map_err(|_| SqliteError::corrupt("session_id")))
         .transpose()?;
 
     // Flip to RUNNING but do NOT commit — the caller freezes the resolved defaults
@@ -429,6 +484,9 @@ pub fn claim_next_ready_task_tx(
         queue,
         heartbeat_details,
         last_error,
+        session_id,
+        session_worker_id,
+        schedule_to_start_at,
     };
     Ok(Some((tx, task)))
 }

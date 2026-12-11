@@ -46,17 +46,11 @@ fn sqlite_runtime() -> &'static str {
 ///
 /// Each entry gives the reason. A test fails when an entry is no longer in
 /// the source, so the list cannot go stale.
-const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[
-    (
-        "ScheduleActivity.session_id",
-        "A session activity needs a granted session. The acquire is rejected first.",
-    ),
-    (
-        "ScheduleActivity.result_writer",
-        "The context needs a PayloadStore first. Neither runtime has one here. \
+const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[(
+    "ScheduleActivity.result_writer",
+    "The context needs a PayloadStore first. Neither runtime has one here. \
          `fan_out_result_writer_needs_a_store` shows the same failure on both.",
-    ),
-];
+)];
 
 /// The feature names that `SQLite` rejects by name in its runtime source.
 ///

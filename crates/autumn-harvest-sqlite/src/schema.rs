@@ -40,6 +40,8 @@
 //!   still dedupes a retry.
 //! - `harvest_external_tasks` — the handoffs of external (task-token)
 //!   activities. One row per token. See [`external_task`](crate::external_task).
+//! - `harvest_sessions` — the worker sessions. One row per session, with its
+//!   host and its lease. See [`session`](crate::session).
 //! - `harvest_activity_attempts` — a per-attempt audit log. **Retryable** activity
 //!   failures live here, not in `harvest_events`, mirroring the Postgres engine's
 //!   `requeue_for_retry` (which stores the attempt error on the task-queue row,
@@ -285,9 +287,16 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
     heartbeat_details TEXT,                -- The latest heartbeat payload as JSON (issue
                                            -- #2024). NULL = no heartbeat yet. A retry or a
                                            -- reopen reads it back as the checkpoint.
-    last_error TEXT                        -- The previous attempt's error message (issue
+    last_error TEXT,                       -- The previous attempt's error message (issue
                                            -- #2024). `ActivityContext::previous_failure`
                                            -- reads it. NULL on the first attempt.
+    session_id TEXT,                       -- The worker session of a session task. NULL
+                                           -- for an ordinary task.
+    session_worker_id TEXT,                -- The host that a session task is pinned to.
+                                           -- NULL for an acquire and an ordinary task.
+    schedule_to_start_at INTEGER           -- The epoch millisecond after which a task that
+                                           -- never started times out. The acquire of a
+                                           -- session sets it. NULL = no bound.
 );
 
 -- Non-unique index on `harvest_tasks(seq)` so `MAX(seq)` (the next-`seq` allocation
@@ -447,6 +456,31 @@ CREATE INDEX IF NOT EXISTS idx_harvest_external_tasks_pending
 CREATE INDEX IF NOT EXISTS idx_harvest_external_tasks_exec
     ON harvest_external_tasks (exec_id);
 
+-- The worker sessions, as on Postgres. A row is `ACTIVE`, `BROKEN` or
+-- `COMPLETED`. The times are epoch milliseconds. The table is new, so
+-- `CREATE TABLE IF NOT EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_sessions (
+    session_id     TEXT PRIMARY KEY,
+    exec_id        TEXT NOT NULL,
+    host_worker_id TEXT NOT NULL,
+    queue          TEXT NOT NULL,
+    state          TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    expires_at     INTEGER NOT NULL,
+    broken_at      INTEGER,
+    broken_reason  TEXT,
+    completed_at   INTEGER
+);
+
+-- A run that ends breaks its `ACTIVE` sessions. A purge deletes the rows of
+-- a batch of runs.
+CREATE INDEX IF NOT EXISTS idx_harvest_sessions_exec
+    ON harvest_sessions (exec_id);
+
+-- An acquire counts the `ACTIVE` sessions of its host.
+CREATE INDEX IF NOT EXISTS idx_harvest_sessions_host
+    ON harvest_sessions (host_worker_id, state);
+
 CREATE TABLE IF NOT EXISTS harvest_activity_attempts (
     attempt_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     exec_id     TEXT NOT NULL,
@@ -533,6 +567,10 @@ use crate::error::SqliteResult;
 /// Current migrations:
 /// - **issue #2024** — `harvest_tasks.heartbeat_details` and
 ///   `harvest_tasks.last_error`. Both are nullable, so an old row is valid.
+/// - **worker sessions** — `harvest_tasks.session_id`, `session_worker_id`
+///   and `schedule_to_start_at`. Each is nullable, so an old row is an
+///   ordinary task. The `harvest_sessions` table is new, so the base
+///   [`SCHEMA`] adds it.
 /// - **issue #2026** — `harvest_executions.parent_exec_id` and
 ///   `parent_close_policy` link a child to its parent. `harvest_signals.idempotency_key`
 ///   holds the dedup key of an external signal. All are nullable. Their indexes
@@ -606,6 +644,19 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "last_error",
         "ALTER TABLE harvest_tasks ADD COLUMN last_error TEXT",
     )?;
+    // The worker session of a task, its pinned host and its start bound.
+    for (column, ddl) in [
+        ("session_id", "TEXT"),
+        ("session_worker_id", "TEXT"),
+        ("schedule_to_start_at", "INTEGER"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_tasks",
+            column,
+            &format!("ALTER TABLE harvest_tasks ADD COLUMN {column} {ddl}"),
+        )?;
+    }
     // issue #2021: store a cooperative cancel request until the seal.
     add_column_if_absent(
         conn,
