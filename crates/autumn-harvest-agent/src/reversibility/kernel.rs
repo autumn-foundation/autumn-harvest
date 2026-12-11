@@ -1069,10 +1069,10 @@ pub const fn pends(kind: OutcomeKind, mode: RevMode) -> bool {
     matches!((kind, mode), (OutcomeKind::Unknown, RevMode::Enforce))
 }
 
-/// True when the next call of the tool needs a person (V14, V16). That is
-/// so when an entry remains, the overflow flag is set, or an answer asks
-/// once.
-/// `formal/verus/src/agent_reversibility.rs` proves the function.
+/// True when the next call of the tool needs a person (V14, V16).
+///
+/// That is so when an entry remains, the overflow flag is set, or an answer
+/// asks once. `formal/verus/src/agent_reversibility.rs` proves the function.
 #[must_use]
 pub const fn gates<E>(tool: &PendingTool<E>) -> bool {
     !tool.entries.is_empty() || tool.overflowed || tool.ask_once

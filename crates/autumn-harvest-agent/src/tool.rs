@@ -104,7 +104,7 @@ pub struct ToolContext {
     /// The run of this call under its idempotency key, from 1 (issue #3014).
     ///
     /// It is 1 on the first run. A run after a crash, a reclaim or a redrive
-    /// has 2 or more, so a tool can see that an earlier run may have acted.
+    /// has 2 or more. So a tool can see that an earlier run may have acted.
     /// A reconcile gets the attempt after the one with the unknown outcome.
     pub attempt: u32,
     /// The name of the approval signal that released this call, if a person
