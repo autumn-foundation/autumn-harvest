@@ -147,9 +147,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
-      # `cargo install` works on each runner. The prebuilt download of
-      # install-action needs `unzip`, which the Windows image lacks.
-      - name: Install cargo-auditable and cargo-cyclonedx
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        if: runner.os != 'Windows'
+        with:
+          tool: cargo-auditable@0.7.7,cargo-cyclonedx@0.5.9
+      # The windows-2025-vs2026 image 20261207 breaks install-action. Its
+      # PowerShell wrapper cannot start bash, and a re-run fails the same way
+      # (actions/partner-runner-images#169). The step runs `cargo install`.
+      # Keep the versions in xtask/src/ci/release.rs equal to the `tool`
+      # input above.
+      - name: Install the release tools (Windows)
+        if: runner.os == 'Windows'
         run: cargo xtask ci release install-tools
       # On Linux it also checks the `.dep-v0` section of the binary.
       - name: Build with cargo auditable

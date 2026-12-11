@@ -6,12 +6,18 @@
 //!   does each kind that it rejects when the last cycle does not await it.
 //! - Each named rejection in the `SQLite` source has a rejection scenario, or
 //!   a reason in [`UNREACHABLE_REJECTIONS`].
+//! - Each rejection is a gap in [`COMMAND_GAPS`], or a rule that Postgres
+//!   shares, in [`POSTGRES_RULES`].
+//! - Each `#[dag]` feature has a scenario that runs on both backends.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use autumn_harvest::DagInfo;
+
 use crate::commands::{ALL, CommandKind, REJECTED_IN_LAST_CYCLE, Support, support};
+use crate::dags::{ALL_DAG_FEATURES, DagFeature, features_of};
 use crate::scenario::Expect;
 
 /// The `SQLite` runtime source. Its rejection messages name each feature.
@@ -55,6 +61,47 @@ const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[
         "ScheduleActivity.result_writer",
         "The context needs a PayloadStore first. Neither runtime has one here. \
          `fan_out_result_writer_needs_a_store` shows the same failure on both.",
+    ),
+];
+
+/// Each command rejection that Postgres does not share, with the issue that
+/// ports it.
+///
+/// The key is a rejection scenario, or a feature of
+/// [`UNREACHABLE_REJECTIONS`]. One token, such as `AcquireMutex`, can name a
+/// shared rule and a gap, so a scenario names the shape. Remove an entry
+/// when its gap closes. Never add one: `cargo xtask audit parity-gaps`
+/// fails such a change.
+const COMMAND_GAPS: &[(&str, u32)] = &[
+    ("rejects_cross_type_continue_as_new", 2943),
+    ("rejects_worker_session", 2935),
+    ("rejects_two_local_activities", 2944),
+    ("rejects_acquire_beside_cancellable_timer", 2944),
+    ("rejects_external_beside_cancellable_timer", 2944),
+    ("rejects_side_effect_after_external", 2944),
+    ("rejects_unawaited_activity_in_last_cycle", 2944),
+    ("rejects_unawaited_timer_in_last_cycle", 2944),
+    ("rejects_unawaited_signal_wait_in_last_cycle", 2944),
+    ("ScheduleActivity.session_id", 2935),
+    ("ScheduleActivity.result_writer", 2945),
+];
+
+/// Each command rejection that Postgres makes too, with its evidence.
+const POSTGRES_RULES: &[(&str, &str)] = &[
+    (
+        "rejects_acquire_beside_timer",
+        "Postgres allows only bookkeeping beside an acquire, and `StartTimer` is not \
+         bookkeeping (`worker/commands.rs`, `should_handle_mutex_acquire`).",
+    ),
+    (
+        "rejects_local_activity_beside_timer",
+        "Postgres fails a local activity beside a durable awaitable \
+         (`worker/extract.rs`, `local_activity_batch_conflict`).",
+    ),
+    (
+        "rejects_external_beside_timer",
+        "Postgres records an external activity only as the one suspending command \
+         of its batch (`worker/extract.rs`, `extract_single_command`).",
     ),
 ];
 
@@ -160,6 +207,153 @@ fn every_named_rejection_has_a_scenario_or_a_reason() {
         assert!(
             named.contains(*feature),
             "`{feature}` is no longer a named rejection. Remove its entry."
+        );
+    }
+}
+
+/// Each rejection that the corpus knows: each rejection scenario, and each
+/// feature that no scenario can reach.
+fn known_rejections() -> BTreeSet<&'static str> {
+    crate::scenarios()
+        .into_iter()
+        .filter(|(_, s)| matches!(s.expect, Expect::Rejected { .. }))
+        .map(|(name, _)| name)
+        .chain(UNREACHABLE_REJECTIONS.iter().map(|(feature, _)| *feature))
+        .collect()
+}
+
+#[test]
+fn every_command_rejection_is_a_gap_or_a_postgres_rule() {
+    let gaps: BTreeSet<&str> = COMMAND_GAPS.iter().map(|(k, _)| *k).collect();
+    let rules: BTreeSet<&str> = POSTGRES_RULES.iter().map(|(k, _)| *k).collect();
+    assert!(
+        gaps.is_disjoint(&rules),
+        "a rejection is both a gap and a Postgres rule: {:?}",
+        gaps.intersection(&rules).collect::<Vec<_>>()
+    );
+    assert_eq!(gaps.len(), COMMAND_GAPS.len(), "COMMAND_GAPS repeats a key");
+    let known = known_rejections();
+    let classified: BTreeSet<&str> = gaps.union(&rules).copied().collect();
+    let unclassified: Vec<&&str> = known.difference(&classified).collect();
+    assert!(
+        unclassified.is_empty(),
+        "SQLite rejects these shapes, and neither COMMAND_GAPS nor POSTGRES_RULES \
+         names them. Port the shape, or show that Postgres refuses it too: {unclassified:?}"
+    );
+    let stale: Vec<&&str> = classified.difference(&known).collect();
+    assert!(
+        stale.is_empty(),
+        "these entries name no rejection any more. Remove them: {stale:?}"
+    );
+    for (key, issue) in COMMAND_GAPS {
+        assert!(*issue > 0, "{key} names no issue");
+    }
+}
+
+/// What the corpus does with one field of `DagInfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DagField {
+    /// A field of the graph or a name. [`features_of`] reads the tasks of
+    /// the graph, and a scenario covers each feature.
+    Graph,
+    /// An option outside the graph. The file at this path, from the
+    /// repository root, classifies it on `SQLite`.
+    Elsewhere(&'static str),
+}
+
+/// The class of each field of `DagInfo`.
+///
+/// The inner function destructures `DagInfo` with no `..`. A new `#[dag]`
+/// attribute therefore fails to compile here until it has a class.
+fn dag_info_census() -> Vec<(&'static str, DagField)> {
+    use DagField::{Elsewhere, Graph};
+    #[allow(dead_code)]
+    const fn exhaustive(info: &DagInfo) {
+        let DagInfo {
+            name: _,
+            module: _,
+            schedule: _,
+            catchup: _,
+            max_active_runs: _,
+            default_queue: _,
+            builder: _,
+            workflow_handler: _,
+            jitter: _,
+            overlap_policy: _,
+            buffer_all_max: _,
+            owner: _,
+            runbook_url: _,
+            severity: _,
+            mcp: _,
+            execution_timeout: _,
+            sla: _,
+        } = info;
+    }
+    let schedule = "crates/autumn-harvest-sqlite/tests/integration/dag_workflows.rs";
+    let shadow = "crates/autumn-harvest-sqlite/src/runtime/parity.rs";
+    let plugin = "crates/autumn-harvest-plugin/tests/sqlite_plugin/dag_parity.rs";
+    vec![
+        ("name", Graph),
+        ("module", Graph),
+        ("schedule", Elsewhere(schedule)),
+        ("catchup", Elsewhere(schedule)),
+        ("max_active_runs", Elsewhere(schedule)),
+        ("default_queue", Graph),
+        ("builder", Graph),
+        ("workflow_handler", Graph),
+        ("jitter", Elsewhere(schedule)),
+        ("overlap_policy", Elsewhere(schedule)),
+        ("buffer_all_max", Elsewhere(schedule)),
+        ("owner", Elsewhere(shadow)),
+        ("runbook_url", Elsewhere(shadow)),
+        ("severity", Elsewhere(shadow)),
+        ("mcp", Elsewhere(plugin)),
+        ("execution_timeout", Elsewhere(shadow)),
+        ("sla", Elsewhere(shadow)),
+    ]
+}
+
+#[test]
+fn every_dag_info_field_has_a_home() {
+    let census = dag_info_census();
+    let names: BTreeSet<&str> = census.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names.len(), census.len(), "the census repeats a field");
+    for (field, class) in census {
+        if let DagField::Elsewhere(suite) = class {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            assert!(root.join(suite).is_file(), "{field}: no file {suite}");
+        }
+    }
+}
+
+#[test]
+fn every_dag_feature_has_a_scenario_on_both_backends() {
+    let covered: BTreeSet<DagFeature> = crate::scenarios()
+        .into_iter()
+        .filter(|(_, s)| matches!(s.expect, Expect::Same))
+        .filter_map(|(_, s)| s.dag)
+        .flat_map(|dag| features_of(&dag()))
+        .collect();
+    let missing: Vec<&DagFeature> = ALL_DAG_FEATURES
+        .iter()
+        .filter(|f| !covered.contains(f))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "no scenario runs these DAG features on both backends: {missing:?}"
+    );
+}
+
+#[test]
+fn every_dag_scenario_runs_the_shadow_of_its_dag() {
+    for (name, scenario) in crate::scenarios() {
+        let Some(dag) = scenario.dag else { continue };
+        let dag = dag();
+        assert_eq!(scenario.workflow, dag.name, "{name}");
+        assert!(
+            (scenario.workflows)().iter().any(|w| w.name == dag.name),
+            "{name} does not register the shadow workflow of `{}`",
+            dag.name
         );
     }
 }

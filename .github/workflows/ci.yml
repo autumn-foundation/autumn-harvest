@@ -618,6 +618,24 @@ jobs:
           cargo xtask audit root-files --self-test
           cargo xtask audit root-files
 
+      # Each SQLite gap list only shrinks. A PR compares against
+      # its merge base. A push compares against the commit before the push.
+      - name: Parity gaps (cargo xtask audit parity-gaps)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          cargo xtask audit parity-gaps --self-test
+          BEFORE="${{ github.event.before }}"
+          if [ -n "$BASE_REF" ]; then
+            git fetch --no-tags origin "$BASE_REF"
+            cargo xtask audit parity-gaps --base FETCH_HEAD
+          elif [ -n "$BEFORE" ] \
+            && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            cargo xtask audit parity-gaps --base "$BEFORE"
+          else
+            cargo xtask audit parity-gaps
+          fi
+
       # Issue #2364: every function that sends SQL has a Ledger profile in
       # docs/ledger/. A new query without one, or a profile that no longer
       # matches its query, fails here. See docs/ledger/README.md.

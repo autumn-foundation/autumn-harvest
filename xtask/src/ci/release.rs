@@ -53,7 +53,8 @@ pub enum Step {
     /// A tag release must match the CLI version. A dry run gets a version
     /// that cannot pass for a real release.
     Version,
-    /// Install the pinned `cargo auditable` and `cargo cyclonedx`.
+    /// Install the pinned `cargo auditable` and `cargo cyclonedx` with
+    /// `cargo install`, for the Windows leg.
     InstallTools,
     /// Build the CLI for `TARGET` with `cargo auditable`, and check the
     /// embedded dependency list on ELF.
@@ -180,8 +181,8 @@ fn version(root: &Path) -> Result<()> {
 
 /// Installs the pinned tools from crates.io.
 ///
-/// `cargo install` works on each runner. A prebuilt download needs `unzip`
-/// on Windows, and the Windows image does not have it.
+/// The other legs use install-action with the same versions. On the Windows
+/// image its wrapper cannot start bash (actions/partner-runner-images#169).
 fn install_tools() -> Result<()> {
     for (tool, version) in [
         ("cargo-auditable", CARGO_AUDITABLE),

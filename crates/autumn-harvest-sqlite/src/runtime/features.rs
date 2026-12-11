@@ -2,6 +2,8 @@
 
 use autumn_harvest::{ActivityInfo, WorkflowCommand, WorkflowInfo};
 
+use crate::refusal::{Refusal, first};
+
 /// Human name for a command (for error messages). EVERY current
 /// [`WorkflowCommand`] variant is named explicitly. So an unsupported command is
 /// always rejected BY NAME, never as an opaque `"Unknown"` (issue #1069). The
@@ -62,9 +64,10 @@ pub(super) const fn command_name(cmd: &WorkflowCommand) -> &'static str {
 ///   `concurrency` (#247), `debounce` (#499), `batch` (#518), and `throttle`
 ///   (#607). Also `quota` (#946). A raised `max_input_bytes` (#252) lowers the
 ///   effective input cap versus the declared contract if dropped.
+/// - **IGNORED, a gap** — `sla` (#487): no scanner, so no `sla_breached`
+///   metric. The run executes correctly.
 /// - **ACCEPTED, inert** — pure metadata / observability. Execution never
 ///   consults them here, so ignoring them is harmless:
-///   - `sla` (#487): no scanner, so no `sla_breached` metric; NO wrong execution.
 ///   - `owner` / `runbook_url` / `severity` (#372).
 ///   - `description` + `input_schema` / `output_schema` / `error_schema` (#373):
 ///     HTTP-edge discovery/validation, and this backend has no HTTP edge.
@@ -74,59 +77,48 @@ pub(super) const fn command_name(cmd: &WorkflowCommand) -> &'static str {
 /// - **HONORED**: `name` (registration key), `handler` (dispatch fn),
 ///   `execution_timeout` (#243) and the workflow-level `retry_policy` (#523).
 ///   Issue #2029 added the last two.
-pub(super) const fn unsupported_workflow_feature(
+pub(super) fn unsupported_workflow_feature(
     info: &WorkflowInfo,
 ) -> Option<(&'static str, &'static str)> {
-    // Ordered most-impactful first; the first match is reported. Each hint points at
-    // the supported alternative (or states none exists) so an author gets an
-    // actionable failure at setup, not a silent runtime divergence.
-    if info.concurrency.is_some() {
-        return Some((
-            "concurrency",
-            "Per-key concurrency limits require the shared Postgres task queue's \
-             claim-time advisory lock, which the single-writer backend has no analog for.",
-        ));
-    }
-    if info.debounce.is_some() {
-        return Some((
-            "debounce",
-            "Trigger-burst debounce is a pre-start admission-gate feature with no \
-             equivalent on this backend.",
-        ));
-    }
-    if info.batch.is_some() {
-        return Some((
-            "batch",
-            "Trigger batching is a pre-start admission-gate feature with no equivalent \
-             on this backend.",
-        ));
-    }
-    if info.throttle.is_some() {
-        return Some((
-            "throttle",
-            "Start-throttle pacing is a pre-start admission-gate feature with no \
-             equivalent on this backend.",
-        ));
-    }
-    if info.quota.is_some() {
-        return Some((
-            "quota",
-            "Per-tenant resource quota enforcement needs an admission-time advisory \
-             lock (`lock_quota_key`) on the shared Postgres backend, which the \
-             single-writer backend has no analog for.",
-        ));
-    }
-    if info.max_input_bytes.is_some() {
-        return Some((
-            "max_input_bytes",
-            "A per-workflow raised input cap is not threaded into this backend's replay \
-             caps, so the global default cap would apply — silently REJECTING an input \
-             the workflow declared as acceptable. Rejected so the divergence surfaces at \
-             setup rather than as a surprising runtime PayloadTooLarge.",
-        ));
-    }
-    None
+    first(WORKFLOW_REFUSALS, info).map(|r| (r.feature, r.hint))
 }
+
+/// The `WorkflowInfo` refusals, most impactful first. The check reports
+/// the first match. Each hint points at the supported alternative, or states that
+/// none exists. So an author gets an actionable failure at setup, not a
+/// silent runtime divergence.
+pub(super) const WORKFLOW_REFUSALS: &[Refusal<WorkflowInfo>] = &[
+    Refusal::new("concurrency", |i: &WorkflowInfo| i.concurrency.is_some()).hint(
+        "Per-key concurrency limits require the shared Postgres task queue's \
+         claim-time advisory lock, which the single-writer backend has no analog for.",
+    ),
+    Refusal::new("debounce", |i: &WorkflowInfo| i.debounce.is_some()).hint(
+        "Trigger-burst debounce is a pre-start admission-gate feature with no \
+         equivalent on this backend.",
+    ),
+    Refusal::new("batch", |i: &WorkflowInfo| i.batch.is_some()).hint(
+        "Trigger batching is a pre-start admission-gate feature with no equivalent \
+         on this backend.",
+    ),
+    Refusal::new("throttle", |i: &WorkflowInfo| i.throttle.is_some()).hint(
+        "Start-throttle pacing is a pre-start admission-gate feature with no \
+         equivalent on this backend.",
+    ),
+    Refusal::new("quota", |i: &WorkflowInfo| i.quota.is_some()).hint(
+        "Per-tenant resource quota enforcement needs an admission-time advisory \
+         lock (`lock_quota_key`) on the shared Postgres backend, which the \
+         single-writer backend has no analog for.",
+    ),
+    Refusal::new("max_input_bytes", |i: &WorkflowInfo| {
+        i.max_input_bytes.is_some()
+    })
+    .hint(
+        "A per-workflow raised input cap is not threaded into this backend's replay \
+         caps, so the global default cap would apply — silently REJECTING an input \
+         the workflow declared as acceptable. Rejected so the divergence surfaces at \
+         setup rather than as a surprising runtime PayloadTooLarge.",
+    ),
+];
 
 /// Audit an [`ActivityInfo`] at
 /// [`register_activity`](crate::SqliteRuntime::register_activity) for a declared,
@@ -155,7 +147,8 @@ pub(super) const fn unsupported_workflow_feature(
 ///     `non_retryable_errors` included. The TYPED path carries it on the
 ///     command. The RAW path reads the registry at claim time.
 ///   - `default_start_to_close`: the same two paths.
-///   - `default_queue`: recorded.
+///   - `default_queue`: recorded. Its routing is a gap, because one writer
+///     drains every queue.
 ///   - `is_local`: `RunLocalActivity` runs the body inline (issue #2029).
 /// - **REJECTED** (reported here): each is a dispatch-admission or cross-worker
 ///   semantic with no single-writer analog, or a cap raiser. A cap raiser would
@@ -173,83 +166,84 @@ pub(super) const fn unsupported_workflow_feature(
 ///
 /// The chain is EXHAUSTIVE by intent: adding an execution-affecting field to core
 /// `ActivityInfo` should extend this audit rather than silently pass through.
-pub(super) const fn unsupported_activity_feature(
+pub(super) fn unsupported_activity_feature(
     info: &ActivityInfo,
 ) -> Option<(&'static str, &'static str)> {
-    // Ordered most-impactful first; the first match is reported.
-    if info.is_local && info.default_schedule_to_close.is_some() {
-        return Some((
-            "schedule_to_close on a local activity",
-            "A local activity runs inline in the decision cycle, so no task tracks a \
-             cross-retry deadline. Postgres rejects it too. Use start_to_close.",
-        ));
-    }
-    if info.default_schedule_to_start.is_some() {
-        return Some((
-            "schedule_to_start",
-            "There is no queue-wait (schedule-to-start) timeout scanner on this \
-             single-writer backend, so the declared bound would never fire.",
-        ));
-    }
-    if info.default_heartbeat_timeout.is_some() {
-        return Some((
-            "heartbeat_timeout",
-            "ctx.heartbeat(..) stores a checkpoint, but no scanner here times out \
-             a silent attempt, so a heartbeat-timeout could never be observed. Use \
-             start_to_close (honored) for a per-attempt bound, or schedule_to_close \
-             (honored) for a total cross-retry deadline.",
-        ));
-    }
-    if info.circuit_breaker.is_some() {
-        return Some((
-            "circuit_breaker",
-            "The per-activity circuit breaker (#369) is a dispatch-admission feature \
-             with no analog on this backend.",
-        ));
-    }
-    if info.rate_limit_rps.is_some()
-        || info.rate_limit_burst.is_some()
-        || info.rate_limit_key.is_some()
-        || info.rate_limit_key_expr.is_some()
-    {
-        return Some((
-            "rate_limit",
-            "Per-activity rate limiting (#332, per-key #699) is a dispatch-admission \
-             feature backed by the shared task queue's token buckets, which the \
-             single-writer backend has no analog for.",
-        ));
-    }
-    if info.max_concurrent.is_some() {
-        return Some((
-            "max_concurrent",
-            "A cluster-wide per-activity concurrency cap (#247) requires the shared \
-             task queue's claim-time advisory lock, absent on this backend.",
-        ));
-    }
-    if info.requires.is_some() {
-        return Some((
-            "requires",
-            "Capability-based worker routing (#[activity(requires = \"…\")]) targets a \
-             heterogeneous worker fleet, which this single-process backend does not have.",
-        ));
-    }
-    if info.max_input_bytes.is_some() {
-        return Some((
-            "max_input_bytes",
-            "A per-activity RAISED input cap is not threaded into this backend's caps, \
-             so the STRICTER global default would apply — silently REJECTING an input \
-             the activity declared as acceptable. Rejected so the divergence surfaces \
-             at setup rather than as a surprising runtime PayloadTooLarge.",
-        ));
-    }
-    if info.max_result_bytes.is_some() {
-        return Some((
-            "max_result_bytes",
-            "A per-activity RAISED result cap is not threaded into this backend's caps, \
-             so the STRICTER global default would apply — silently REJECTING a result \
-             the activity declared as acceptable. Rejected so the divergence surfaces \
-             at setup rather than as a surprising runtime PayloadTooLarge.",
-        ));
-    }
-    None
+    first(ACTIVITY_REFUSALS, info).map(|r| (r.feature, r.hint))
 }
+
+/// The `ActivityInfo` refusals, most impactful first. The check reports
+/// the first match.
+pub(super) const ACTIVITY_REFUSALS: &[Refusal<ActivityInfo>] = &[
+    Refusal::new(
+        "schedule_to_close on a local activity",
+        |i: &ActivityInfo| i.is_local && i.default_schedule_to_close.is_some(),
+    )
+    .hint(
+        "A local activity runs inline in the decision cycle, so no task tracks a \
+         cross-retry deadline. Postgres rejects it too. Use start_to_close.",
+    ),
+    Refusal::new("schedule_to_start", |i: &ActivityInfo| {
+        i.default_schedule_to_start.is_some()
+    })
+    .hint(
+        "There is no queue-wait (schedule-to-start) timeout scanner on this \
+         single-writer backend, so the declared bound would never fire.",
+    ),
+    Refusal::new("heartbeat_timeout", |i: &ActivityInfo| {
+        i.default_heartbeat_timeout.is_some()
+    })
+    .hint(
+        "ctx.heartbeat(..) stores a checkpoint, but no scanner here times out \
+         a silent attempt, so a heartbeat-timeout could never be observed. Use \
+         start_to_close (honored) for a per-attempt bound, or schedule_to_close \
+         (honored) for a total cross-retry deadline.",
+    ),
+    Refusal::new("circuit_breaker", |i: &ActivityInfo| {
+        i.circuit_breaker.is_some()
+    })
+    .hint(
+        "The per-activity circuit breaker (#369) is a dispatch-admission feature \
+         with no analog on this backend.",
+    ),
+    Refusal::new("rate_limit", |i: &ActivityInfo| {
+        i.rate_limit_rps.is_some()
+            || i.rate_limit_burst.is_some()
+            || i.rate_limit_key.is_some()
+            || i.rate_limit_key_expr.is_some()
+    })
+    .hint(
+        "Per-activity rate limiting (#332, per-key #699) is a dispatch-admission \
+         feature backed by the shared task queue's token buckets, which the \
+         single-writer backend has no analog for.",
+    ),
+    Refusal::new("max_concurrent", |i: &ActivityInfo| {
+        i.max_concurrent.is_some()
+    })
+    .hint(
+        "A cluster-wide per-activity concurrency cap (#247) requires the shared \
+         task queue's claim-time advisory lock, absent on this backend.",
+    ),
+    Refusal::new("requires", |i: &ActivityInfo| i.requires.is_some()).hint(
+        "Capability-based worker routing (#[activity(requires = \"…\")]) targets a \
+         heterogeneous worker fleet, which this single-process backend does not have.",
+    ),
+    Refusal::new("max_input_bytes", |i: &ActivityInfo| {
+        i.max_input_bytes.is_some()
+    })
+    .hint(
+        "A per-activity RAISED input cap is not threaded into this backend's caps, \
+         so the STRICTER global default would apply — silently REJECTING an input \
+         the activity declared as acceptable. Rejected so the divergence surfaces \
+         at setup rather than as a surprising runtime PayloadTooLarge.",
+    ),
+    Refusal::new("max_result_bytes", |i: &ActivityInfo| {
+        i.max_result_bytes.is_some()
+    })
+    .hint(
+        "A per-activity RAISED result cap is not threaded into this backend's caps, \
+         so the STRICTER global default would apply — silently REJECTING a result \
+         the activity declared as acceptable. Rejected so the divergence surfaces \
+         at setup rather than as a surprising runtime PayloadTooLarge.",
+    ),
+];

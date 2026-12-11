@@ -43,6 +43,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask audit libpq-keyword-sync` | `xtask/src/audit/libpq_keyword_sync.rs` | `docs/audits/libpq-keyword-sync.py` |
 | `cargo xtask audit mixed-version-contract` | `xtask/src/audit/mixed_version_contract.rs` | `docs/audits/mixed-version-contract.py` |
 | `cargo xtask audit openapi-response-coverage` | `xtask/src/audit/openapi_response_coverage/mod.rs` | `docs/audits/openapi-response-coverage.py` |
+| `cargo xtask audit parity-gaps` | `xtask/src/audit/parity_gaps.rs` | none (new command) |
 | `cargo xtask audit required-migration-versions-sync` | `xtask/src/audit/required_migration_versions_sync.rs` | `docs/audits/required-migration-versions-sync.py` |
 | `cargo xtask audit root-files` | `xtask/src/audit/root_files.rs` | `docs/audits/root-files.py` |
 | `cargo xtask audit shard-weight-drift` | `xtask/src/audit/shard_weight_drift.rs` | `docs/audits/shard-weight-drift.py` |
