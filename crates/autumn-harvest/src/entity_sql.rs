@@ -246,6 +246,11 @@ pub(crate) fn run_cancellable(
         }),
     )
     .map_err(|e| sql_error(&e))?;
+    if is_blank_sql(sql) {
+        return Err(EntitySqlError::Refused(
+            "the SQL holds no statement".to_string(),
+        ));
+    }
     let mut stmt = conn.prepare(sql).map_err(|e| prepare_error(&e))?;
     if !stmt.readonly() {
         return Err(EntitySqlError::Refused(
@@ -443,6 +448,36 @@ fn authorize(ctx: AuthContext<'_>) -> Authorization {
 
 fn sql_error(err: &rusqlite::Error) -> EntitySqlError {
     EntitySqlError::Sql(err.to_string())
+}
+
+/// Report whether `sql` holds only whitespace, comments and semicolons.
+///
+/// SQLite prepares such text to no statement. rusqlite 0.42 then returns a
+/// statement with no columns, and rusqlite 0.43 returns its own
+/// `Error::Empty`. This check runs before `prepare`, so the refusal does not
+/// depend on the rusqlite version. An open block comment runs to the end of
+/// the text, as it does in SQLite.
+fn is_blank_sql(sql: &str) -> bool {
+    let mut rest = sql.as_bytes();
+    loop {
+        match rest {
+            [] => return true,
+            [b' ' | b'\t' | b'\n' | b'\r' | b'\x0c' | b';', tail @ ..] => rest = tail,
+            [b'-', b'-', tail @ ..] => {
+                rest = tail
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(&[], |at| &tail[at..]);
+            }
+            [b'/', b'*', tail @ ..] => {
+                rest = tail
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(&[], |at| &tail[at + 2..]);
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Map a prepare error. A denied action or a second statement is a
@@ -717,8 +752,48 @@ mod tests {
 
     #[test]
     fn an_empty_statement_is_refused() {
-        refused("");
-        refused("  -- only a comment");
+        for sql in [
+            "",
+            "  -- only a comment",
+            "/* a block */",
+            "/* an open block",
+            " ;\n; ",
+            "-- one\n/* two */ -- three",
+        ] {
+            match query(sql, &[]) {
+                Err(EntitySqlError::Refused(text)) => {
+                    assert_eq!(text, "the SQL holds no statement", "{sql:?}");
+                }
+                other => panic!("{sql:?}: expected a refusal, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn blank_sql_holds_only_whitespace_comments_and_semicolons() {
+        for sql in [
+            "",
+            " \t\r\n\x0c",
+            "--",
+            "-- a\n-- b",
+            "/**/",
+            "/* a",
+            ";",
+            "; /* a */ ;",
+        ] {
+            assert!(is_blank_sql(sql), "{sql:?}");
+        }
+        for sql in [
+            "SELECT 1",
+            "-- a\nSELECT 1",
+            "/* a */ SELECT 1",
+            "- 1",
+            "/ 1",
+            "x",
+            "; SELECT 1",
+        ] {
+            assert!(!is_blank_sql(sql), "{sql:?}");
+        }
     }
 
     #[test]
