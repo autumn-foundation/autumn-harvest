@@ -7,7 +7,8 @@
 #
 # The tests whose names start with `root_` need root, so a second step runs
 # the test binary with sudo. They include the jailer, snapshot, cgroup and
-# mount tests. `sudo` clears the environment, so the step passes
+# mount tests. `sudo` clears the environment, so
+# `cargo xtask sandbox kvm root-tests` passes
 # `HARVEST_TEST_REQUIRE_ISOLATION=1` through `sudo env`. A missing namespace
 # then fails a root test (issue #2757).
 #
@@ -71,55 +72,20 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Each host step is `cargo xtask sandbox kvm`, which refuses to run
+      # outside CI.
       - name: Give the runner user /dev/kvm
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm
+        run: cargo xtask sandbox kvm grant-device
       - name: Install Firecracker and the jailer
-        run: |
-          dir="${RUNNER_TEMP}/fc"
-          mkdir -p "${dir}"
-          url="https://github.com/firecracker-microvm/firecracker/releases/download"
-          curl -fsSL --retry 3 -o "${dir}/fc.tgz" \
-            "${url}/${FIRECRACKER_VERSION}/firecracker-${FIRECRACKER_VERSION}-x86_64.tgz"
-          echo "${FIRECRACKER_SHA256}  ${dir}/fc.tgz" | sha256sum -c -
-          tar -xzf "${dir}/fc.tgz" -C "${dir}"
-          release="${dir}/release-${FIRECRACKER_VERSION}-x86_64"
-          # Short names keep the jailed socket paths below the AF_UNIX limit.
-          install -m 0755 "${release}/firecracker-${FIRECRACKER_VERSION}-x86_64" "${dir}/firecracker"
-          install -m 0755 "${release}/jailer-${FIRECRACKER_VERSION}-x86_64" "${dir}/jailer"
-          "${dir}/firecracker" --version
-          echo "HARVEST_FIRECRACKER_BIN=${dir}/firecracker" >> "${GITHUB_ENV}"
-          echo "HARVEST_JAILER_BIN=${dir}/jailer" >> "${GITHUB_ENV}"
+        run: cargo xtask sandbox kvm install-firecracker
       - name: Build the guest image
-        run: |
-          # fakeroot keeps root as the owner of the image files.
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends fakeroot
-          cargo xtask sandbox build-guest-image "${RUNNER_TEMP}/image"
-          echo "HARVEST_GUEST_KERNEL=${RUNNER_TEMP}/image/vmlinux" >> "${GITHUB_ENV}"
-          echo "HARVEST_GUEST_ROOTFS=${RUNNER_TEMP}/image/rootfs.ext4" >> "${GITHUB_ENV}"
+        run: cargo xtask sandbox kvm guest-image
       - name: Run the KVM tests
         run: >-
           cargo test -p autumn-harvest --no-default-features --features sandbox-activities --lib
           sandbox::firecracker::kvm_tests -- --ignored --skip root_ --test-threads=1
+      # Runs the `root_` tests through `sudo env` with
+      # HARVEST_TEST_REQUIRE_ISOLATION=1, on root-owned copies of the
+      # binaries and the image.
       - name: Run the root tests with sudo
-        run: |
-          bin="$(cargo test -p autumn-harvest --no-default-features --features sandbox-activities \
-            --lib --no-run --message-format=json \
-            | jq -r 'select(.profile.test == true and .target.kind == ["lib"]) | .executable')"
-          # A jailed launcher refuses a binary or an image that a non-root
-          # user could replace, so the root tests use copies that root owns.
-          sudo install -d -m 0755 /srv/harvest-image
-          sudo install -m 0644 "${HARVEST_GUEST_KERNEL}" "${HARVEST_GUEST_ROOTFS}" /srv/harvest-image/
-          sudo install -m 0755 "${HARVEST_FIRECRACKER_BIN}" "${HARVEST_JAILER_BIN}" /srv/harvest-image/
-          sudo env \
-            "HARVEST_TEST_REQUIRE_ISOLATION=1" \
-            "HARVEST_FIRECRACKER_BIN=/srv/harvest-image/firecracker" \
-            "HARVEST_JAILER_BIN=/srv/harvest-image/jailer" \
-            "HARVEST_GUEST_KERNEL=/srv/harvest-image/vmlinux" \
-            "HARVEST_GUEST_ROOTFS=/srv/harvest-image/rootfs.ext4" \
-            "${bin}" root_ --ignored --test-threads=1
+        run: cargo xtask sandbox kvm root-tests

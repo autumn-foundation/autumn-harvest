@@ -9,6 +9,8 @@ pub mod changes;
 pub mod chaos_watchdog;
 pub mod coverage;
 pub mod demo;
+pub mod dst_seeds;
+pub mod fuzz;
 pub mod gates;
 pub mod pull_test_images;
 pub mod run_suites;
@@ -58,6 +60,13 @@ pub enum Command {
     JobsPassed,
     /// Run a `cargo test` command and fail when it ran no test.
     ExpectTests(gates::ExpectTestsArgs),
+    /// Check the seed inputs of a nightly DST job and write its seed plan
+    /// to `GITHUB_ENV`.
+    #[command(subcommand)]
+    DstSeeds(dst_seeds::Plan),
+    /// Build, restore, fuzz or minimize one target of `fuzz-nightly.yml`.
+    #[command(subcommand)]
+    Fuzz(fuzz::Step),
 }
 
 /// Runs one subcommand of `cargo xtask ci`.
@@ -79,5 +88,7 @@ pub fn run(command: Command) -> Result<ExitCode> {
         Command::SchemaGate => gates::schema_gate(),
         Command::JobsPassed => gates::jobs_passed(),
         Command::ExpectTests(args) => gates::expect_tests(&args),
+        Command::DstSeeds(plan) => dst_seeds::run(plan),
+        Command::Fuzz(step) => fuzz::run(step),
     }
 }

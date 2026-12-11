@@ -84,7 +84,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask ci changes` | `xtask/src/ci/changes.rs` | the `changes` filter step of `ci.yml` |
 | `cargo xtask ci runner free-disk` | `xtask/src/ci/runner.rs` | the free-disk steps of `ci.yml` (Linux and Windows) |
 | `cargo xtask ci runner prune-test-binaries` | `xtask/src/ci/runner.rs` | the `find -delete` steps of `ci.yml` |
-| `cargo xtask ci runner allow-userns` | `xtask/src/ci/runner.rs` | the `sysctl` step of `ci.yml` |
+| `cargo xtask ci runner allow-userns` | `xtask/src/ci/runner.rs` | the `sysctl` steps of `ci.yml` and `coverage-nightly.yml` |
 | `cargo xtask ci runner apt-install` | `xtask/src/ci/runner.rs` | the `apt-get` steps of `ci.yml` |
 | `cargo xtask ci runner kache-no-executables` | `xtask/src/ci/runner.rs` | the `GITHUB_ENV` steps of `ci.yml` |
 | `cargo xtask ci promtool` | `xtask/src/ci/tools.rs` | the promtool step of `ci.yml` |
@@ -98,6 +98,8 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask ci schema-gate` | `xtask/src/ci/gates.rs` | the issue #794 schema gate step of `ci.yml` |
 | `cargo xtask ci jobs-passed` | `xtask/src/ci/gates.rs` | the `lint-compile` verdict step of `ci.yml` |
 | `cargo xtask ci expect-tests` | `xtask/src/ci/gates.rs` | the `tee`/`grep` doctest step of `ci.yml` |
+| `cargo xtask ci dst-seeds` | `xtask/src/ci/dst_seeds.rs` | the "Pick the seeds" steps of `dst-nightly.yml` |
+| `cargo xtask ci fuzz` | `xtask/src/ci/fuzz.rs` | the build, restore, fuzz and minimize steps of `fuzz-nightly.yml` |
 
 ## Example and doc guards
 
@@ -141,6 +143,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask sandbox build-guest-image` | `xtask/src/sandbox/build_guest_image.rs` | `scripts/sandbox/build-guest-image.sh` |
 | `cargo xtask sandbox image-path` | `xtask/src/sandbox/image_path.rs` | `scripts/sandbox/image-path.sh` |
 | `cargo xtask sandbox publish-image` | `xtask/src/sandbox/publish_image.rs` | `scripts/sandbox/publish-image.sh` |
+| `cargo xtask sandbox kvm` | `xtask/src/sandbox/kvm.rs` | the host steps of `sandbox-kvm.yml` |
 
 ## Benchmarks
 

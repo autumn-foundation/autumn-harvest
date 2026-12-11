@@ -35,6 +35,7 @@ on:
     paths:
       - "fuzz/**"
       - ".github/workflows/fuzz-nightly.yml"
+      - "xtask/src/ci/fuzz.rs"
       # `fuzz_replay` drives the replayer, the payload codecs and stores and
       # the workflow context. So any change to the crate source runs it. The
       # root manifest and lockfile set its dependencies, and the build copies
@@ -94,19 +95,19 @@ jobs:
       # pins. Only the nightly fuzz_replay job saves it.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: fuzz
+          workspaces: |
+            fuzz
+            . -> target
           shared-key: fuzz-${{ env.FUZZ_TOOLCHAIN }}
           save-if: ${{ github.event_name == 'schedule' && matrix.target == 'fuzz_replay' }}
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       - name: Build the target
         id: build
-        working-directory: fuzz
-        # The fuzz crate has its own workspace and no lockfile in git. Start
-        # from the root lockfile, so it builds the versions that CI tests.
-        run: |
-          cp ../Cargo.lock Cargo.lock
-          cargo +"${FUZZ_TOOLCHAIN}" fuzz build "${TARGET}"
+        # The fuzz crate has its own workspace and no lockfile in git. The
+        # build starts from the root lockfile, so it builds the versions that
+        # CI tests.
+        run: cargo xtask ci fuzz build
       - name: Restore the corpus
         id: restore
         # The newest corpus artifact of this target, from a run of this
@@ -120,58 +121,18 @@ jobs:
           REPO_ID: ${{ github.repository_id }}
           OWN_BRANCH: ${{ github.head_ref || github.ref_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          dest="fuzz/corpus/${TARGET}"
-          mkdir -p "${dest}"
-          lost() {
-            echo "::warning::$1; the fuzzer starts from the seeds, and this run saves no corpus"
-            rm -rf "${dest}"
-            mkdir -p "${dest}"
-            echo "lost=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          }
-          if ! run_id="$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=fuzz-corpus-${TARGET}&per_page=100" --jq '
-            [.artifacts[]
-             | select(.expired | not)
-             | select(.workflow_run.head_repository_id == ($ENV.REPO_ID | tonumber))
-             | select(.workflow_run.head_branch == $ENV.OWN_BRANCH
-                 or .workflow_run.head_branch == $ENV.DEFAULT_BRANCH)]
-            | (map(select(.workflow_run.head_branch == $ENV.OWN_BRANCH)) + .)
-            | .[0].workflow_run.id // empty')"; then
-            lost "could not list the corpus artifacts"
-          fi
-          if [ -z "${run_id}" ]; then
-            echo "no corpus artifact; the fuzzer starts from the seeds"
-            exit 0
-          fi
-          if ! gh run download "${run_id}" --repo "${GITHUB_REPOSITORY}" \
-            --name "fuzz-corpus-${TARGET}" --dir "${dest}"; then
-            lost "could not download the corpus of run ${run_id}"
-          fi
-          echo "restored the corpus of run ${run_id}"
+        run: cargo xtask ci fuzz restore
       - name: Fuzz
         id: fuzz
-        working-directory: fuzz
-        # New inputs go to the first directory. The seeds are read only.
-        run: |
-          set -euo pipefail
-          mkdir -p "corpus/${TARGET}"
-          echo "corpus size before: $(find "corpus/${TARGET}" -type f | wc -l)"
-          dirs=("corpus/${TARGET}")
-          if [ -d "seeds/${TARGET}" ]; then dirs+=("seeds/${TARGET}"); fi
-          # Stay well inside the job timeout, so the corpus save still runs.
-          secs=$(( SECONDS_PER_TARGET > 1800 ? 1800 : SECONDS_PER_TARGET ))
-          cargo +"${FUZZ_TOOLCHAIN}" fuzz run "${TARGET}" "${dirs[@]}" -- \
-            -max_total_time="${secs}" -timeout=30
+        # Fuzzes over corpus/ and seeds/. New inputs go to the corpus. The
+        # seeds are read only. The time stays well inside the job timeout,
+        # so the corpus save still runs.
+        run: cargo xtask ci fuzz run
       - name: Minimize the corpus
         if: always() && steps.build.outcome == 'success'
         # A failed minimization keeps the corpus as it is.
         continue-on-error: true
-        working-directory: fuzz
-        run: |
-          cargo +"${FUZZ_TOOLCHAIN}" fuzz cmin "${TARGET}" "corpus/${TARGET}"
-          echo "corpus size after: $(find "corpus/${TARGET}" -type f | wc -l)"
+        run: cargo xtask ci fuzz cmin
       - name: Save the corpus
         if: >-
           always() && steps.restore.outputs.lost != 'true'

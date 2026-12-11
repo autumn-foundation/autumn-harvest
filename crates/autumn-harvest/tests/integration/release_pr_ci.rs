@@ -17,7 +17,7 @@
 
 use serde_yaml::Value;
 
-use super::ci_run_coverage::{parse_workflow, workflow_run_commands};
+use super::ci_run_coverage::{parse_workflow, repo_root, workflow_run_commands};
 
 const CI: &str = ".github/workflows/ci.yml";
 const RELEASE_PR: &str = ".github/workflows/release-pr.yml";
@@ -163,16 +163,22 @@ fn a_trunk_dev_push_decides_docs_only_against_trunk() {
         .into_iter()
         .flatten()
         .filter_map(|step| step.get("run").and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect::<Vec<_>>();
+    assert!(
+        runs.iter()
+            .any(|run| run.trim() == "cargo xtask ci changes"),
+        "the changes job must run `cargo xtask ci changes`:\n{runs:?}"
+    );
+    let filter = std::fs::read_to_string(repo_root().join("xtask/src/ci/changes.rs"))
+        .expect("xtask/src/ci/changes.rs is readable");
     for needle in [
-        "refs/heads/trunk-dev",
-        "git fetch --no-tags origin trunk",
-        "git diff --name-only --no-renames \"$diff_base\" \"$head\"",
+        "gref == \"refs/heads/trunk-dev\"",
+        "git(&[\"fetch\", \"--no-tags\", \"origin\", \"trunk\"])",
+        "git(&[\"diff\", \"--name-only\", \"--no-renames\", &diff_base, &head])",
     ] {
         assert!(
-            runs.contains(needle),
-            "the changes job must use `{needle}`:\n{runs}"
+            filter.contains(needle),
+            "`cargo xtask ci changes` must use `{needle}`"
         );
     }
 }
