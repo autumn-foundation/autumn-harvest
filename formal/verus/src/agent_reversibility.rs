@@ -57,9 +57,9 @@
 //! The unknown outcome of phase 2 adds V11 to V16 of section 7 of
 //! `docs/design/DESIGN-2972-2-unknown-outcome.md` (issue #3013):
 //!
-//! - V11. The re-run guard `may_execute` never runs a tool again after an
-//!   earlier start when the tool is not confined, not a trusted read and
-//!   not idempotent. A first start always runs.
+//! - V11. The re-run guard `may_execute` never runs a plain write again
+//!   after an earlier start. A plain write is not confined, not a trusted
+//!   read and not idempotent. A first start always runs.
 //! - V12. `classify_outcome` gives `NoEffect` exactly from bases 1 to 4.
 //!   The authorization arm is never `Unknown`. A call in doubt of a tool
 //!   that the harness does not hold is `Unknown`. The post-execute discard
@@ -2427,10 +2427,10 @@ pub proof fn theorem_the_authorization_arm_is_never_unknown(
 {
 }
 
-/// V12. A timeout, a re-run, an interrupt, or an error that is not a
-/// trusted refusal is `Unknown` for a tool that is not confined and not a
-/// trusted read. No other call is `Unknown`. A success and the
-/// post-execute discard never are.
+/// V12. A call in doubt of a tool that is not confined and not a trusted
+/// read is `Unknown`. A call in doubt is a timeout, a re-run, an interrupt,
+/// or an error that is not a trusted refusal. No other call is `Unknown`. A
+/// success and the post-execute discard never are.
 pub proof fn theorem_a_call_in_doubt_is_unknown(
     path: CallPath,
     confined: bool,

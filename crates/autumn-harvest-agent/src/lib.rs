@@ -249,7 +249,7 @@ pub use response_cache::{
 };
 pub use reversibility::{
     Basis, Builtin, CallClass, ClearRefused, ClearTarget, Confined, Demotion, DemotionClear,
-    IrreversibleEffect, OutcomeKind, Residue, RevCall, RevCounters, RevMode, RevTurn,
+    IrreversibleEffect, OutcomeKind, Reconciled, Residue, RevCall, RevCounters, RevMode, RevTurn,
     Reversibility, SIGNAL_DEMOTION_CLEAR, SeedPhase, UnitSeed, UnknownCause, UnknownOutcome,
     Waiver, WaiverRefused, WaiverSource,
 };

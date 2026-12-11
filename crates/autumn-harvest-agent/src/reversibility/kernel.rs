@@ -845,8 +845,8 @@ pub const fn may_execute(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallPath {
     /// A check of the harness or the workflow refused the call before
-    /// dispatch: the mandate, an unknown tool, a probe, the read-only rule,
-    /// the effect set, the labels, the skill or a gate.
+    /// dispatch. The check is the mandate, an unknown tool, a probe, the
+    /// read-only rule, the effect set, the labels, the skill or a gate.
     Refused,
     /// The harness refused an authorization that the tool asked for. The
     /// tool asks before it acts, by contract.
@@ -1069,8 +1069,9 @@ pub const fn pends(kind: OutcomeKind, mode: RevMode) -> bool {
     matches!((kind, mode), (OutcomeKind::Unknown, RevMode::Enforce))
 }
 
-/// True when the next call of the tool needs a person: an entry remains,
-/// the overflow flag is set, or an answer asks once (V14, V16).
+/// True when the next call of the tool needs a person (V14, V16). That is
+/// so when an entry remains, the overflow flag is set, or an answer asks
+/// once.
 /// `formal/verus/src/agent_reversibility.rs` proves the function.
 #[must_use]
 pub const fn gates<E>(tool: &PendingTool<E>) -> bool {

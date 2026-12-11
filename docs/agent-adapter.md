@@ -4258,6 +4258,18 @@ overrides none of them keeps its behaviour and reads as `Irreversible`.
   counts only together with `idempotent()`. The default is `false`.
 - `confinement()` and `builtin()` return sealed values. Only a built-in
   tool of this crate can build one, so an app tool returns `None`.
+- `reconciles()` and `reconcile(input, capture, ctx)` (phase 2) find out
+  whether a call with an unknown outcome landed. The result is a
+  `Reconciled`: `Landed`, `NotLanded` or `Unknowable`. `reconciles()`
+  defaults to `idempotent()`. The default `reconcile` runs an idempotent
+  call again under the same key and returns `Landed` with its output. For
+  any other tool it returns `Unknowable`. Return `Reconciled::not_landed()`
+  only after a strongly consistent lookup by the key found nothing, and the
+  reconcile itself applied a fence. `capture` is `None` until phase 3.
+
+`ToolContext` has two phase 2 fields. `attempt` is the run of the call
+under its key, from 1. `approval` names the approval signal that released
+the call, if any. `ToolContext::new` sets 1 and `None`.
 
 `FnTool` has a setter for each plain value. The lint below reads them:
 

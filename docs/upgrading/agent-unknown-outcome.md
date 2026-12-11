@@ -53,3 +53,52 @@ changes.
 input that the tool refuses before it acts. Return `ErrorKind::Tool` from a
 call that may have acted. A later step of the phase reads a `Refused` error
 of a built-in tool as a call that changed nothing.
+
+---
+
+## 2. `Tool::reconcile` and two `ToolContext` fields — API ADDITION, STRUCT LITERAL BREAK
+
+**What changed.** `Tool` has two new provided methods (issue #3014):
+
+- `reconciles()` says whether `reconcile` can find out whether a call
+  landed. The default is `idempotent()`.
+- `reconcile(input, capture, ctx)` returns a `Reconciled`: `Landed`,
+  `NotLanded` or `Unknowable`. The default runs an idempotent call again
+  under the same key and maps its output to `Landed`. An error passes
+  through. Any other tool gets `Unknowable`. The default never returns
+  `NotLanded`.
+
+`Reconciled` is `#[non_exhaustive]`, and so is each variant. Build a result
+with `Reconciled::landed`, `Reconciled::not_landed` or
+`Reconciled::unknowable`. A `match` on it needs a wildcard arm. Read that
+arm as `Unknowable`.
+
+`reversibility::Classified` and `reversibility::UndoToken` are new opaque
+types. They keep the signature of `reconcile` fixed until phase 3 fills
+them. No code outside the crate can build one, so `capture` is always
+`None` and `Landed.undo` is always `None` in phase 2.
+
+`ToolContext` has two new public fields:
+
+| Field | Type | `ToolContext::new` sets |
+|---|---|---|
+| `attempt` | `u32` | `1` |
+| `approval` | `Option<String>` | `None` |
+
+**Who is affected.** Code that builds a `ToolContext` with a full struct
+literal that names every field. That literal no longer compiles. A literal
+that ends in `..ToolContext::new(run_id, call_id)` keeps working, as the
+`ToolContext` doc asks. `ToolContext` is not `#[non_exhaustive]`, so that
+form stays open. An app `Tool` impl needs no change, because each new
+method has a default.
+
+**What to do.**
+
+- Build a `ToolContext` with `ToolContext::new` and set other fields after,
+  or end a literal with `..ToolContext::new(..)`.
+- Override `reconcile` only when the tool can look up a call by its key.
+  Override `reconciles` together with it.
+- Return `Reconciled::not_landed()` only when a strongly consistent lookup
+  by the key found nothing, and the reconcile itself applied a fence. A
+  search, or a dedupe of the target, is no fence. Return
+  `Reconciled::unknowable` for those.

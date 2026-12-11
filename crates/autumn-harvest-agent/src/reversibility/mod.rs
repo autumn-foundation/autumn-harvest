@@ -96,10 +96,15 @@
 //!   metrics, once at the end of each run tree (issue #3009). The durable
 //!   replay check gates the emit, so a replay sends nothing. A run that is
 //!   `Off` emits nothing. The module `metrics` holds the projection.
+//! - Phase 2 adds [`Tool::reconcile`], which answers whether a call with an
+//!   unknown outcome landed, as a [`Reconciled`] (issue #3014). The opaque
+//!   [`Classified`] and [`UndoToken`] keep its signature fixed until phase 3
+//!   fills them (#3011).
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
 //! [`Tool::builtin`]: crate::tool::Tool::builtin
+//! [`Tool::reconcile`]: crate::tool::Tool::reconcile
 
 mod builtin;
 mod call;
@@ -115,6 +120,7 @@ mod marker;
 pub(crate) mod metrics;
 mod mode;
 pub(crate) mod pivot;
+mod reconcile;
 #[cfg(test)]
 mod refused_tests;
 mod turn;
@@ -140,6 +146,7 @@ pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
 pub use mode::{CeilingRefused, effective};
 pub(crate) use mode::{RevRun, check_ceiling, read_mode};
+pub use reconcile::{Classified, Reconciled, UndoToken};
 #[cfg(test)]
 pub(crate) use turn::UNCLASSIFIED;
 pub(crate) use turn::{
