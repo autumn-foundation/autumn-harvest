@@ -856,6 +856,7 @@ mod agent_store;
 pub mod append_only;
 mod auth;
 mod composition;
+mod entity_state;
 mod error;
 mod external_task;
 pub mod fleet_epoch;
@@ -894,6 +895,7 @@ pub use crate::auth::{
     AuditFilter, AuditRow, MAX_AUDIT_PAGE, NewAuditRow, NewDeadLetter, NewToken, SqliteAuthStore,
     StoredToken,
 };
+pub use crate::entity_state::EntityStateRow;
 pub use crate::error::{SqliteError, SqliteResult};
 pub use crate::external_task::{
     DEFAULT_HANDOFF_LIMIT, ExternalHandoff, ExternalHandoffFilter, ExternalTaskState,
