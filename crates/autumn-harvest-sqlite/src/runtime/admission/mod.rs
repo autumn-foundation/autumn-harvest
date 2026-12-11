@@ -126,6 +126,8 @@ impl AdmissionPolicy {
 
     /// The concurrency and quota keys of a run with `input`.
     ///
+    /// A quota policy with run LLM caps only gives no quota key.
+    ///
     /// A type with a batch policy takes a JSON array of payloads. Its keys
     /// resolve against the first payload. On Postgres the first admission
     /// of a batch also fixes the keys of its run.
@@ -144,8 +146,11 @@ impl AdmissionPolicy {
         let concurrency = self
             .concurrency
             .and_then(|p| concurrency::resolve_concurrency_key(p.key_expr, input));
+        // A policy with run LLM caps only does not use the key, so its key
+        // cannot refuse a start. The Postgres start skips it the same way.
         let quota = self
             .quota
+            .filter(autumn_harvest::quota::QuotaPolicy::uses_key)
             .and_then(|p| autumn_harvest::quota::resolve_quota_key(p.key_expr, input));
         if let Some(key) = &quota
             && let Some(observed) = autumn_harvest::quota::quota_key_over_cap(key)

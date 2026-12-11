@@ -156,3 +156,26 @@ async fn a_run_with_no_llm_cap_is_never_refused() {
     let (_, output) = run(&mut rt, "no_llm_cap", "acme", 5).await;
     assert_eq!(output, json!({ "ran": 5 }));
 }
+
+#[tokio::test]
+async fn a_run_budget_ignores_an_oversized_tenant_key() {
+    // A run budget does not use the quota key, so the key cap does not apply.
+    let mut rt = with_step(&[run_budget_info(), no_llm_cap_info()]);
+    let tenant = "k".repeat(300);
+    let (exec, output) = run(&mut rt, "run_budget", &tenant, 5).await;
+    assert_eq!(output, json!({ "ran": 2, "resource": "run_llm_tokens" }));
+    assert_replays(&rt, exec, &[run_budget_info()]).await;
+    let err = rt
+        .start_workflow("no_llm_cap", json!({ "tenant": tenant, "steps": 0 }))
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            autumn_harvest_sqlite::SqliteError::PayloadTooLarge {
+                kind: "quota_key",
+                ..
+            }
+        ),
+        "a policy that uses the key still bounds it: {err:?}"
+    );
+}
