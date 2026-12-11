@@ -782,6 +782,24 @@ An app that relied on at-least-once tool runs sets
 `AgentHarness::rerun_in_doubt(true)`. The guard then stays off, and a write
 can run twice.
 
+### What the model reads after a fault (phase 2)
+
+A fault never fails the run, and Harvest never runs the call again on its
+own. The call ends as an outcome, in every mode, and the model reads one
+result per call id:
+
+| Fault | Kind | The model reads |
+|---|---|---|
+| A timeout of a tool that is neither confined nor a trusted read (issue #3018) | `unknown`, cause `timeout` | the `outcome_unknown` text of [the in-activity timeout](#the-in-activity-timeout-of-a-tool-call-issue-3018) |
+| A timeout of a confined tool or a trusted read | `no_effect` | "the tool did not finish within" its budget |
+| A re-dispatch that the guard refuses (issue #3020) | `unknown`, cause `rerun` | the same `outcome_unknown` text |
+| A failed save after the tool ran (issue #3019) | `effect` | the tool output, led by `harness::NOT_SAVED_NOTE`: "[workspace] The file changes of this call were not saved; the workspace is as before the call." |
+| An interrupt of a started `interruptible` call (issue #3027) | `unknown`, cause `interrupted` | "the call was cancelled: a person interrupted this op" |
+
+`reversibility::OUTCOME_UNKNOWN` holds the error code `outcome_unknown`.
+Under `Enforce` the reconcile below can replace the text of a call in
+doubt. An interrupted call runs no reconcile.
+
 ### The reconcile of an unknown outcome (issue #3023)
 
 Under `Enforce`, a run that passed the `agent_reversibility_unknown` patch
@@ -855,6 +873,10 @@ then needs a person. The gate keys on the tool name only.
   The key goes when the map is empty. An overflow flag keeps it until
   `clear_all`, and an ask-once state keeps it until the next approval. A
   durable agent sets it again at each op, so it crosses continue-as-new.
+  Do not roll a worker back below phase 2 while a run carries it: an older
+  worker drops `AgentState.unresolved`, and the gate lifts with no answer.
+  The [upgrade guide](upgrading/agent-unknown-outcome.md#no-rollback-below-phase-2-while-agent_unknown_outcome-is-set)
+  says how to clear each run first.
 - Under `Shadow`, in a run that passed the patch, the workflow folds a
   shadow pending set (issue #3028). It never gates, drains no signal and
   is not stored, so each run and each op starts it empty. It only feeds
@@ -882,6 +904,27 @@ A struct literal breaks each time a field is added.
 | A model call | That one call is sent again. Providers take no idempotency key. |
 | A tool call | That one call starts again. It runs only when its tool is confined, a trusted read or idempotent, and reads `ToolContext::attempt` 2. Any other call reads `outcome_unknown` (issue #3020). Use `ToolContext::run_id`, `step` and `call_id` as an idempotency key. |
 | An approval wait | The wait resumes. Its deadline is durable. |
+
+The tool-call row rests on `ActivityContext::earlier_starts`, the number
+of earlier starts of the activity whose body may have run. It is at least
+`attempt - 1`:
+
+- On Postgres it also counts the starts before a DLQ redrive, read from
+  the history of the run.
+- On SQLite it adds the reclaims of the task, so a crash or a dropped drive
+  counts too.
+
+The same guard covers an orphan reclaim, a lease giveback and a DLQ redrive,
+on both backends and in every mode.
+[A re-dispatch of a tool call](#a-re-dispatch-of-a-tool-call-issue-3020)
+gives the rule. A call with an earlier start reads `ToolContext::attempt`
+as `earlier_starts + 1`. A call that the guard refuses reads
+`outcome_unknown`. `AgentHarness::rerun_in_doubt` turns the guard off for an
+app that needs at-least-once runs. Then a write can run twice.
+
+A crash inside `agent_tool_reconcile` runs that reconcile again. The
+reconcile only looks up the call by its key, so `Tool::reconcile` must be
+safe to repeat.
 
 The tests of `tests/crash_resume.rs` prove the model-call and tool-call rows.
 Each one runs its own binary as a child, which calls `abort` in the middle of
@@ -4611,7 +4654,8 @@ From phase 2 the activity also records `ToolOutcome.kind`: `no_effect`,
 `ToolOutcome.unknown` with its cause. A refusal of the harness, a failure
 of a confined tool or a trusted read, and `ErrorKind::Refused` from a
 compiled-in tool are `no_effect`. Any other tool error is `unknown`, because
-the tool may have acted first. A run that does not opt in records no kind.
+the tool may have acted first. A run that does not opt in records a kind
+only on a fault path: a timeout, a failed save or a refused re-run.
 
 A run that passed the `agent_reversibility_unknown` patch folds each call
 into its unit by that kind (issue #3022). A `no_effect` or
@@ -4719,10 +4763,18 @@ rule each change a decision. A turn with no `classes` is denied with
 [gate of the phase 2 record](design/DESIGN-2972-2-unknown-outcome.md#10-gate-and-what-it-ships)
 lists what phase 2 ships.
 
-- The ceiling still defaults to `Off`. Raise it to `Enforce` only after
-  the workers of the previous release drain. An opted-in run then records
+- The ceiling still defaults to `Off`. Raise it to `Shadow` or `Enforce`
+  only after the workers of the previous release drain, and register
+  `agent_tool_reconcile` on each worker first. An opted-in run then records
   the `agent_reversibility_unknown` patch, which an older worker does not
-  know.
+  know. The
+  [drain order](upgrading/agent-unknown-outcome.md#drain-before-the-opt-in-or-a-ceiling-above-off)
+  of the upgrade guide gives each step.
+- A rollback below phase 2 is unsupported while any run carries the search
+  attribute `agent_unknown_outcome`. An older worker drops
+  `AgentState.unresolved`, so the pending gate lifts with no answer. The
+  [rollback limit](upgrading/agent-unknown-outcome.md#no-rollback-below-phase-2-while-agent_unknown_outcome-is-set)
+  says how to clear each run first.
 - Turn `Enforce` on per task or per profile, and only from shadow data.
   The counters of [Counters and metrics](#counters-and-metrics) give the
   added approval load of an agent kind.

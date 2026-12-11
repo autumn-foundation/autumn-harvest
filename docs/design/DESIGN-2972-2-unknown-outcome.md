@@ -900,6 +900,24 @@ unsupported while any run has `agent_unknown_outcome` set.
 - The hook `AgentHarness::enforce_ceiling_for_tests` is gone. Each test
   that used it calls `reversibility_ceiling(RevMode::Enforce)`.
 
+**As built (#3032).**
+
+- The upgrade guide `docs/upgrading/agent-unknown-outcome.md` opens with
+  the drain order and the rollback limit. The adapter guide links both
+  from its `Enforce` section and from the pending gate.
+- An answer lifts its entry only when the workflow next decides a call of
+  the tool. After `not_landed` or `clear_all` the attribute stays until
+  the next approval. So the rollback steps keep the ceiling at `Enforce`
+  until each run clears, and then lower it to `Off`.
+- A worker below phase 2 sends no approval name and schedules no
+  reconcile. So a rollback also waits until no running execution holds
+  the marker of the patch. A durable agent meets that rule only in an
+  execution that starts after its last op under `Shadow` or `Enforce`.
+- `tests/reversibility_docs.rs` guards the drain order, the rollback limit,
+  the texts that the model reads and the section on the cost of a crash.
+  It reads the patch ids from the hub table and the texts from the public
+  constants, so it copies no list.
+
 ## 7. Verus proof targets
 
 The proofs go in `formal/verus/src/agent_reversibility.rs`. The kernel

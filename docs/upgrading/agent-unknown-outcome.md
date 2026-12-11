@@ -4,7 +4,79 @@ Phase 2 of issue #2972 lets the harness tell a tool call that changed
 nothing from one whose outcome is unknown.
 [`DESIGN-2972-2-unknown-outcome.md`](../design/DESIGN-2972-2-unknown-outcome.md)
 holds the design. Each change of the phase that an app can see has its own
-section here.
+numbered section here. Read the two sections below before you deploy the
+phase, and before you roll a worker back.
+
+## Drain before the opt-in or a ceiling above `Off`
+
+A run that passed the phase 2 patch records what a worker of the previous
+release does not know. The
+[hub drain precondition](../design/DESIGN-2972.md#23-drain-precondition-and-old-workers)
+is the rule for every phase of issue #2972. In phase 2 it reads:
+
+1. Deploy this release to every worker of the agent workflows, on Postgres
+   and on SQLite. Keep each ceiling at `Off`, and set no new opt-in.
+2. Register `agent_tool_reconcile` on each of these workers (section 9).
+   `activities()` and `sqlite::register` already hold it.
+3. Wait until no worker of the previous release runs.
+4. Set the opt-in on a task or a profile, and raise the ceiling to `Shadow`.
+   Raise it to `Enforce` only from the `Shadow` counters of that agent kind
+   (section 14).
+
+The order matters because an opted-in run whose mode is `Shadow` or
+`Enforce` asks the patch `agent_reversibility_unknown` (section 6). A
+worker of the previous release does not ask it. It also sends no approval
+name and schedules no reconcile, so it cannot replay such a history. Under
+a ceiling of `Off` the run asks no phase 2 patch.
+
+The fault paths of sections 4, 5 and 7 need no drain. They act inside the
+tool-call activity in every mode, and the
+[phase 2 record](../design/DESIGN-2972-2-unknown-outcome.md#61-always-on-activity-fixes)
+says why they carry no replay risk. The SQLite column of section 3 needs
+none either, because an older build still opens the file.
+
+## No rollback below phase 2 while `agent_unknown_outcome` is set
+
+A rollback of a worker below this release is unsupported while any run
+carries the search attribute `agent_unknown_outcome` (section 11).
+[Section 5.5 of the phase 2 record](../design/DESIGN-2972-2-unknown-outcome.md#55-unknown-outcome-and-reconcile)
+gives the reason:
+
+- An older worker drops `AgentState.unresolved` at the next checkpoint,
+  because `AgentState` does not refuse an unknown field.
+- Workflow code cannot read its own search attributes, so the run cannot
+  detect the loss.
+- The pending gate of each tool then lifts with no answer. The model can
+  call a tool in doubt again, and no person approves the call.
+
+List the runs that carry the attribute:
+
+- Postgres: `list_running_with_search_attrs` with
+  `{"agent_unknown_outcome": true}`, once for `agent_loop` and once for
+  `agent`.
+- SQLite: `list_executions` with
+  `ExecutionFilter::new().state("RUNNING").search_attribute("agent_unknown_outcome", json!(true))`.
+- The management API: `GET /workflows?state=RUNNING&filter=attrs.agent_unknown_outcome = true`.
+
+Then clear each run before the rollback:
+
+1. Keep the ceiling at `Enforce`. Only a run or a durable op under
+   `Enforce` that passed the patch drains an answer or writes
+   `AgentState.unresolved`. A durable agent under a lower ceiling keeps
+   each entry as it is.
+2. Answer each entry on its `tool_reconcile:` signal with the `reconcile`
+   answer route (section 13), or send `clear_all`.
+3. The workflow drains an answer when it decides the next call of the tool.
+   After `not_landed` or `clear_all`, the next call still asks once, and
+   the attribute stays until that approval.
+4. Lower each ceiling to `Off`. Then roll back only when no running
+   execution holds the marker of the patch. An `agent_loop` run must end.
+   The current execution of a durable agent must start after its last op
+   under `Shadow` or `Enforce`.
+
+A run that does not call the tool again keeps the attribute until it ends.
+When `AgentState.unresolved` holds only `ask_once` for a tool, each entry
+has an answer. The rollback then loses only the extra ask of the next call.
 
 ---
 
@@ -51,8 +123,9 @@ changes.
 
 **What to do.** In your own tools, return `AgentError::refused` for an
 input that the tool refuses before it acts. Return `ErrorKind::Tool` from a
-call that may have acted. A later step of the phase reads a `Refused` error
-of a built-in tool as a call that changed nothing.
+call that may have acted. The harness reads a `Refused` error of a
+compiled-in tool as a call that changed nothing, with the kind `no_effect`
+(issue #3017).
 
 ---
 
@@ -224,9 +297,9 @@ ceiling of `Shadow`. Its new runs record one more marker. A worker of an
 earlier release meets an unknown marker when it replays such a run, and
 the run diverges there.
 
-**What to do.** Keep the drain rule of the hub: deploy this release, let
-the workers of the earlier release drain, then raise the ceiling or set the
-opt-in. A tool that wants to name the approval behind its effect can read
+**What to do.** Follow the
+[drain order](#drain-before-the-opt-in-or-a-ceiling-above-off) above. A
+tool that wants to name the approval behind its effect can read
 `ToolContext.approval`.
 
 `AgentHarness::enforce_ceiling_for_tests` was a hidden test hook, not an
@@ -365,14 +438,15 @@ reads it.
   `Unresolved` is `#[non_exhaustive]`.
 
 **Who is affected.** Code that reads the state of a durable agent, and a
-test that compares a whole `AgentState`. `Enforce` stays refused until
-issue #3031, so no production agent holds an entry yet.
+test that compares a whole `AgentState`. Only an agent under `Enforce`
+holds an entry, and the harness allows `Enforce` from issue #3031 on.
 
 **What to do.** Nothing to build. Build an `AgentState` with
 `AgentState::default()` and set fields after it, because the struct is
 `#[non_exhaustive]`. A worker of an older release drops the field at the
-next checkpoint, so the entries are lost. Do not roll a worker back below
-this release while an agent holds an entry.
+next checkpoint, so the entries are lost.
+[The rollback limit](#no-rollback-below-phase-2-while-agent_unknown_outcome-is-set)
+above says what to do before a rollback.
 
 ## 11. The search attribute `agent_unknown_outcome` — API ADDITION
 
@@ -392,22 +466,14 @@ The constant is `UNKNOWN_OUTCOME_ATTR`, beside `AUTHORIZATION_ATTR`.
 - The upsert appends no event, and replay sends none. A run that never
   holds an entry writes no attribute.
 
-**Who is affected.** Nobody needs to act. `Enforce` stays refused until
-issue #3031, so no production run carries the attribute yet.
+**Who is affected.** An operator who answers pending entries, and an
+operator who plans a rollback. Only a run under `Enforce` carries the
+attribute, and the harness allows `Enforce` from issue #3031 on.
 
-**What to do.** List the runs that hold an entry before a rollback below
-this release. A worker of an older release drops `AgentState.unresolved`
-(section 10), and workflow code cannot read its own search attributes, so
-the run cannot detect the loss.
-
-- Postgres: `list_running_with_search_attrs` with
-  `{"agent_unknown_outcome": true}`, once for `agent_loop` and once for
-  `agent`.
-- SQLite: `list_executions` with
-  `ExecutionFilter::new().state("RUNNING").search_attribute("agent_unknown_outcome", json!(true))`.
-- The management API: `GET /workflows?state=RUNNING&filter=attrs.agent_unknown_outcome = true`.
-
-Answer each entry, or send `clear_all`, before the rollback.
+**What to do.** Use the attribute to find each run that waits for an
+answer. Before a rollback below this release, follow
+[the rollback limit](#no-rollback-below-phase-2-while-agent_unknown_outcome-is-set)
+above. It lists the queries on each backend.
 
 ## 12. The workflow sets the kind of its own outcomes — BEHAVIOUR CHANGE
 
@@ -508,7 +574,7 @@ phase 2. The phase 2 gate is now closed, so that variant is gone.
   `reversibility_ceiling(RevMode::Enforce)?`.
 - Drop a match arm on `CeilingRefused::EnforceNotYet`. Keep a wildcard
   arm, because the enum is `#[non_exhaustive]`.
-- Deploy this release and let the workers of the earlier release drain
+- Follow the [drain order](#drain-before-the-opt-in-or-a-ceiling-above-off)
   before you raise a ceiling. Turn `Enforce` on per task or per profile,
   and only from the `Shadow` counters of that agent kind.
 
