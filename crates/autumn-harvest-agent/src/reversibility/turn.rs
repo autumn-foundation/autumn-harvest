@@ -192,9 +192,22 @@ pub fn waived(
 ///
 /// The reason names the gated cell. The workflow compares a recorded
 /// `Enforce` decision with it to tell whether the table added the load.
+///
+/// The article goes before the scope name, so an `internal` or `external`
+/// cell reads "an" (issue #3030). Only an `Enforce` turn records this text.
+/// No released ceiling allows `Enforce`, so no stored history holds the old
+/// text.
 pub fn table_decision(gate: Gate, class: &CallClass) -> ToolDecision {
     let cell = match kernel::gated_class(Some(class)) {
-        Gated::Known(cell) => format!("a {} call of class {}", cell.scope, cell.class),
+        Gated::Known(cell) => {
+            let scope = cell.scope.as_str();
+            let article = if scope.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
+            format!("{article} {scope} call of class {}", cell.class)
+        }
         Gated::Top => "a call of an unknown class".to_owned(),
     };
     match gate {
@@ -964,9 +977,37 @@ mod tests {
         );
     }
 
+    /// Issue #3030. The table reason names the gated cell with the article
+    /// of its scope. An app read is no trusted source, so it gates as an
+    /// `Internal` call.
+    #[test]
+    fn the_table_reason_takes_the_article_of_the_scope() {
+        let reason = |scope, gate| {
+            let class = CallClass::new(scope, Reversibility::Irreversible, Basis::Declared);
+            match table_decision(gate, &class) {
+                ToolDecision::RequireApproval { reason } | ToolDecision::Deny { reason } => reason,
+                ToolDecision::Allow => String::new(),
+            }
+        };
+        let ask = "the reversibility table asks before";
+        assert_eq!(
+            reason(ToolEffect::ReadOnly, Gate::Ask),
+            format!("{ask} an internal call of class irreversible")
+        );
+        assert_eq!(
+            reason(ToolEffect::Write, Gate::Ask),
+            format!("{ask} a write call of class irreversible")
+        );
+        assert_eq!(
+            reason(ToolEffect::External, Gate::Deny),
+            "the reversibility table denies an external call of class irreversible"
+        );
+    }
+
     /// Record row 8, `Shadow` half. A turn with no classes counts as
     /// unclassified and keeps its decisions. Under `Enforce` each call that
-    /// the workflow does not run itself is denied (#3030 owns the run).
+    /// the workflow does not run itself is denied. The run of the row is
+    /// `unclassified` in `tests/agent_reversibility.rs` (issue #3030).
     #[test]
     fn a_turn_with_no_classes_counts_as_unclassified() {
         let inline = WorkflowRun::InlineDelegate.class(Case {

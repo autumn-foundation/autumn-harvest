@@ -932,6 +932,36 @@ because phase 2 first allows `Enforce`. The
 The phase 1 row marked `1, 2`, a pre-patch history with an approved call and
 a durable fan-out, also gates this phase.
 
+**As built (#3030).** Each phase 1 row that names `Enforce` now runs under
+the `Enforce` test hook of #3021. Each run replays strictly.
+
+- Row 1: `table_layer::enforce_run` in `agent_reversibility.rs`. Each call
+  of the turn parks. The app `by_name` Allow of `email` does not lower the
+  table Ask, and an app Deny stays a Deny.
+- Row 3 and phase 1 criterion 8.1: `units` in `agent_reversibility.rs`.
+  With each cell waived, the first email commits unit 1. The post is the
+  second pivot of unit 1, so it parks with the boundary text first. The
+  second email then parks with the boundary text of unit 2. This is the
+  `Shadow` analog of two asks and three units. The same module runs rows 4
+  and 6 under `Enforce`.
+- Row 8: `unclassified` in `agent_reversibility.rs`. A model-turn
+  activity that drops the reversibility input stands in for an old worker.
+- Row 11, the parking half: `op_units` in `agent_reversibility.rs`.
+- Row 12: `fan_out.rs`. Each child sends an email, so the second child
+  email is the second pivot.
+- Row 13: `durable_peers.rs`. The workflow runs a durable Ask itself, so
+  no waiver lowers its table cell. Its notice therefore holds the table
+  reason, after the boundary text when it is a second pivot. Under
+  `Enforce` a receiver refusal still counts in `receiver_refusals`.
+- Row 15 and phase 1 criterion 8.3: `draws.rs`, module `speculative`. The
+  trusted read is `load_skill`. The probe with a microVM sandbox runs at
+  the activity, under the `sandbox` feature.
+
+One `Enforce` path was wrong. The table reason wrote "a internal call" and
+"a external call". `table_decision` now takes the article of the scope.
+Only an `Enforce` turn records that text, and no released ceiling allows
+`Enforce`.
+
 | File | Case | Phase |
 |---|---|---|
 | `crates/autumn-harvest-agent/tests/agent_reversibility.rs` | An opted-in run under a ceiling of `Off` records the `agent_reversibility` marker and no phase 2 or phase 3 marker. | 2 |

@@ -2410,6 +2410,184 @@ mod table_layer {
             assert!(text.contains("does not know"), "{text}");
         }
     }
+
+    /// Record row 1, `Enforce` half (issue #3030). The turn of
+    /// [`shadow_run`] parks each call that `Shadow` counted as a would-be
+    /// Ask.
+    mod enforce_run {
+        use std::sync::Arc;
+
+        use autumn_harvest::event::WorkflowEvent;
+        use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+        use autumn_harvest_agent::reversibility::Reversibility;
+        use autumn_harvest_agent::{
+            AgentHarness, AgentTask, Approval, ContentPart, RevMode, Rule, ToolRules,
+            agent_loop_info, agent_tool_call_info, sqlite,
+        };
+        use autumn_harvest_sqlite::RunState;
+        use serde_json::{Value, json};
+
+        use super::{TOOLS, app_tool, every_call};
+        use crate::common::{TryFnModel, answer, runtime};
+        use crate::pending_gate::{Wait, drive};
+
+        /// The model: the calls of the turn, then an answer.
+        fn model() -> std::sync::Arc<TryFnModel> {
+            TryFnModel::new(|request| {
+                let answered = request
+                    .messages
+                    .iter()
+                    .flat_map(|message| message.content.iter())
+                    .any(|part| matches!(part, ContentPart::ToolResult { .. }));
+                if answered {
+                    answer("done", 1)
+                } else {
+                    every_call()
+                }
+            })
+        }
+
+        /// The rules of [`super::harness`]: ask before acting, and allow
+        /// `email` by name.
+        fn rules() -> ToolRules {
+            ToolRules::ask_before_acting().tool("email", Rule::Allow)
+        }
+
+        /// The tools of the turn under `rules`, with an `Enforce` ceiling.
+        fn enforce_harness(rules: ToolRules) -> AgentHarness {
+            TOOLS
+                .into_iter()
+                .fold(
+                    AgentHarness::new(model()).policy(Arc::new(rules)),
+                    |harness, (name, scope)| {
+                        harness.tool(app_tool(name, scope, Reversibility::Clean))
+                    },
+                )
+                .enforce_ceiling_for_tests()
+        }
+
+        /// The parked calls of a run whose policy is `rules`, after the
+        /// approval of each, with the report and a strict replay.
+        async fn run(rules: ToolRules) -> (Vec<Wait>, Value, usize) {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rt = runtime(&dir.path().join("agent.db"), enforce_harness(rules.clone()));
+            let mut task = AgentTask::new("go");
+            task.reversibility = Some(RevMode::Enforce);
+            let exec = sqlite::start(&mut rt, &task).unwrap();
+            let (end, waits) = drive(&mut rt, exec, |_, _, _| Approval::Approve).await;
+            let RunState::Completed(output) = end else {
+                panic!("the run completes: {end:?}");
+            };
+            let events = rt.load_history(exec).unwrap();
+            let ran = events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        WorkflowEvent::ActivityScheduled { name, .. }
+                            if *name == agent_tool_call_info().name
+                    )
+                })
+                .count();
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_loop_info()])
+                .with_state(enforce_harness(rules))
+                .with_execution_id(exec)
+                .replay_from_events(events)
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+            (waits, output, ran)
+        }
+
+        /// The table asks before the gated cell of an app call.
+        fn table(cell: &str) -> String {
+            format!("the reversibility table asks before {cell}")
+        }
+
+        /// The boundary text of the pivot rule when an approval ends `unit`
+        /// after one step.
+        fn boundary(unit: u32) -> String {
+            format!(
+                "point of no return: approving ends unit {unit}, and its 1 earlier step can no longer be undone; "
+            )
+        }
+
+        /// The table is its own `Strictest` layer under `Enforce`. Each
+        /// call of the turn asks, so each parks with a notice:
+        ///
+        /// - the table asks for `lookup`, `note` and `email`. An app read is
+        ///   no trusted source, so `lookup` gates as an `Internal` call;
+        /// - the app Ask of `save` keeps its reason, as a tie keeps the app
+        ///   decision;
+        /// - the app `by_name` Allow of `email` does not lower the table Ask.
+        ///
+        /// Each app call is P. So the first approved call commits unit 1,
+        /// and each later approval also ends its unit. Each call runs once,
+        /// the report counts what `Shadow` counts, and the run replays
+        /// strictly.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn each_reachable_cell_parks_under_enforce() {
+            let (waits, output, ran) = run(rules()).await;
+            let internal = table("an internal call of class irreversible");
+            let expected = [
+                ("c0", internal.clone()),
+                ("c1", format!("{}{internal}", boundary(1))),
+                (
+                    "c2",
+                    format!("{}save needs approval before it runs", boundary(2)),
+                ),
+                (
+                    "c3",
+                    format!(
+                        "{}{}",
+                        boundary(3),
+                        table("an external call of class irreversible")
+                    ),
+                ),
+            ];
+            let expected: Vec<Wait> = expected
+                .into_iter()
+                .map(|(id, reason)| (id.to_owned(), reason))
+                .collect();
+            assert_eq!(waits, expected);
+            assert_eq!(ran, 4, "each approved call runs once");
+            assert_eq!(
+                output["reversibility"],
+                json!({
+                    "calls": {"declared": {
+                        "read_only_clean": 1,
+                        "internal_clean": 1,
+                        "write_clean": 1,
+                        "external_clean": 1,
+                    }},
+                    "would_ask": {
+                        "internal_irreversible": 2,
+                        "external_irreversible": 1,
+                    },
+                    "enforce_starts": 1,
+                    "units": 4,
+                }),
+                "{output}"
+            );
+        }
+
+        /// An app Deny is the strictest layer. The table Ask of the same
+        /// call does not lower it, so the call neither parks nor runs.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn an_app_deny_stays_a_deny_under_enforce() {
+            let (waits, output, ran) =
+                run(rules().tool("note", Rule::Deny("notes are off".to_owned()))).await;
+            let ids: Vec<&str> = waits.iter().map(|(id, _)| id.as_str()).collect();
+            assert_eq!(ids, ["c0", "c2", "c3"], "the denied call parks nothing");
+            assert_eq!(ran, 3, "the denied call does not run");
+            let results = &output["messages"][2]["content"];
+            let note = results[1]["tool_result"]["content"].as_str().unwrap();
+            assert!(note.contains("notes are off"), "{note}");
+        }
+    }
 }
 
 /// The activity re-check of the live class of a call (issue #3000).
@@ -3436,13 +3614,14 @@ mod units {
     use autumn_harvest_agent::mesh::DELEGATE_TOOL;
     use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
     use autumn_harvest_agent::{
-        AgentHarness, AgentTask, ChatRequest, ChatRole, ContentPart, FnTool, Mandate, Peer,
-        RevMode, Tool, ToolEffect, agent_loop_info, sqlite,
+        AgentHarness, AgentTask, Approval, ChatRequest, ChatRole, ContentPart, FnTool, Mandate,
+        Peer, RevMode, Tool, ToolEffect, agent_loop_info, sqlite,
     };
     use autumn_harvest_sqlite::RunState;
     use serde_json::{Value, json};
 
     use crate::common::{Reply, TryFnModel, answer, calls, runtime};
+    use crate::pending_gate::{Wait, drive};
 
     /// The input of the child of the delegation.
     const CHILD_INPUT: &str = "write it";
@@ -3526,7 +3705,13 @@ mod units {
     /// A `Shadow` harness with each app tool, the inline peer `helper` and
     /// a waiver of each tool cell.
     fn harness(script: &'static [(&'static str, &'static str)]) -> AgentHarness {
-        TOOLS
+        harness_at(script, RevMode::Shadow)
+    }
+
+    /// The harness of [`harness`] with a ceiling of `mode`. An `Enforce`
+    /// ceiling takes the test hook of issue #3021.
+    fn harness_at(script: &'static [(&'static str, &'static str)], mode: RevMode) -> AgentHarness {
+        let harness = TOOLS
             .into_iter()
             .fold(
                 AgentHarness::new(model(script)),
@@ -3537,21 +3722,67 @@ mod units {
                         .unwrap()
                 },
             )
-            .peer(Peer::new("helper", "Writes."))
-            .reversibility_ceiling(RevMode::Shadow)
-            .unwrap()
+            .peer(Peer::new("helper", "Writes."));
+        if mode == RevMode::Enforce {
+            harness.enforce_ceiling_for_tests()
+        } else {
+            harness.reversibility_ceiling(mode).unwrap()
+        }
     }
 
     /// The `Shadow` task of a run with the inline peer `helper` and a
     /// waiver of each tool cell.
     fn task(attended: bool) -> AgentTask {
+        task_at(attended, RevMode::Shadow)
+    }
+
+    /// The task of [`task`] with the opt-in `mode`.
+    fn task_at(attended: bool, mode: RevMode) -> AgentTask {
         let mut task = AgentTask::new("go").mandate(Mandate::new("root").peers(["helper"]));
         if attended {
             task = task.attended();
         }
-        task.reversibility = Some(RevMode::Shadow);
+        task.reversibility = Some(mode);
         task.waivers = TOOLS.iter().map(|(name, _)| waiver(name)).collect();
         task
+    }
+
+    /// Run `script` under `Enforce` to its end, and approve each parked
+    /// call. Returns each wait and the counters of the report, after a
+    /// strict replay of the history.
+    async fn enforced(
+        script: &'static [(&'static str, &'static str)],
+        attended: bool,
+    ) -> (Vec<Wait>, Value) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness_at(script, RevMode::Enforce),
+        );
+        let exec = sqlite::start(&mut rt, &task_at(attended, RevMode::Enforce)).unwrap();
+        let (end, waits) = drive(&mut rt, exec, |_, _, _| Approval::Approve).await;
+        let RunState::Completed(output) = end else {
+            panic!("the run completes: {end:?}");
+        };
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness_at(script, RevMode::Enforce))
+            .with_execution_id(exec)
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+        (waits, output["reversibility"].clone())
+    }
+
+    /// The boundary text of an approval that ends `unit` after `steps`
+    /// shared steps.
+    fn boundary(unit: u32, steps: &str) -> String {
+        format!(
+            "point of no return: approving ends unit {unit}, and its {steps} can no longer be undone"
+        )
     }
 
     /// Run `script` under `Shadow` to its end. Returns the counters of the
@@ -3629,6 +3860,56 @@ mod units {
                 "units": 3,
             }),
         );
+    }
+
+    /// Record row 3 and phase 1 criterion 8.1, `Enforce` half (issue
+    /// #3030). An attended run sends an email, posts, then sends an email.
+    /// Each cell is waived, so the table allows each call:
+    ///
+    /// - the first email runs at once and commits unit 1;
+    /// - the post is a second pivot of unit 1, so it parks with the
+    ///   boundary text. Its approval starts unit 2, where the post is the
+    ///   first step;
+    /// - the second email is a second pivot of unit 2, so it parks with the
+    ///   boundary text of unit 2. Its approval starts unit 3.
+    ///
+    /// The `Shadow` analog counts the same two asks and three units.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn email_post_email_parks_at_each_second_pivot_under_enforce() {
+        static SCRIPT: [(&str, &str); 3] = [("e1", "email"), ("p1", "post"), ("e2", "email")];
+        let (waits, counted) = enforced(&SCRIPT, true).await;
+        let expected: Vec<Wait> = vec![
+            ("p1".to_owned(), boundary(1, "1 earlier step")),
+            ("e2".to_owned(), boundary(2, "1 earlier step")),
+        ];
+        assert_eq!(waits, expected);
+        let calls = calls_of(3, 0);
+        assert_eq!(
+            counted,
+            json!({
+                "calls": calls,
+                "attended_calls": calls,
+                "pivot_asks": 2,
+                "enforce_starts": 1,
+                "units": 3,
+            }),
+        );
+    }
+
+    /// Record rows 4 and 6 under `Enforce`. After a pivot, an app tool
+    /// that declares `retriable()` parks, because it counts as P. A child
+    /// email after a parent pivot parks in the parent unit too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_retriable_app_call_and_a_child_write_park_after_a_pivot() {
+        static RETRIABLE: [(&str, &str); 2] = [("e1", "email"), ("n1", "notify")];
+        static CHILD: [(&str, &str); 2] = [("e1", "email"), ("d1", DELEGATE_TOOL)];
+        for (script, parked) in [(&RETRIABLE, "n1"), (&CHILD, "child")] {
+            let (waits, counted) = enforced(script, false).await;
+            let expected: Vec<Wait> = vec![(parked.to_owned(), boundary(1, "1 earlier step"))];
+            assert_eq!(waits, expected);
+            assert_eq!(counted["pivot_asks"], json!(1), "{counted}");
+            assert_eq!(counted["units"], json!(2), "{counted}");
+        }
     }
 
     /// Record row 4, `Shadow` half. An app tool declares `retriable()` on
@@ -3809,16 +4090,19 @@ mod op_units {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use autumn_harvest_agent::approval::approval_call_id;
     use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
     use autumn_harvest_agent::{
         AgentError, AgentHarness, AgentHeartbeat, AgentId, AgentOp, AgentProfile, AgentState,
-        Control, ErrorKind, FnTool, Followups, RevMode, Tool, ToolEffect, Urgency, sqlite,
+        Approval, Control, ErrorKind, FnTool, Followups, RevMode, Tool, ToolEffect, Urgency,
+        sqlite,
     };
     use autumn_harvest_sqlite::{RunState, SqliteRuntime};
     use jiff::{SignedDuration, Timestamp};
     use serde_json::{Value, json};
 
     use crate::common::{Reply, ScriptedModel, answer, calls, runtime};
+    use crate::pending_gate::notice_reason;
 
     /// An app email tool. It declares `Irreversible` at `External`.
     fn email() -> Arc<dyn Tool> {
@@ -3847,13 +4131,23 @@ mod op_units {
     }
 
     /// A `Shadow` harness with the email tool, `replies` and `profile`.
-    fn harness(replies: Vec<Reply>, mut profile: AgentProfile) -> AgentHarness {
-        profile.reversibility = Some(RevMode::Shadow);
-        AgentHarness::new(ScriptedModel::new(replies))
+    fn harness(replies: Vec<Reply>, profile: AgentProfile) -> AgentHarness {
+        harness_at(replies, profile, RevMode::Shadow)
+    }
+
+    /// The harness of [`harness`], where the profile opts in to `mode` and
+    /// the ceiling is `mode`. An `Enforce` ceiling takes the test hook of
+    /// issue #3021.
+    fn harness_at(replies: Vec<Reply>, mut profile: AgentProfile, mode: RevMode) -> AgentHarness {
+        profile.reversibility = Some(mode);
+        let harness = AgentHarness::new(ScriptedModel::new(replies))
             .tool(email())
-            .agent(profile)
-            .reversibility_ceiling(RevMode::Shadow)
-            .unwrap()
+            .agent(profile);
+        if mode == RevMode::Enforce {
+            harness.enforce_ceiling_for_tests()
+        } else {
+            harness.reversibility_ceiling(mode).unwrap()
+        }
     }
 
     fn send_email(id: &str) -> Reply {
@@ -3898,6 +4192,13 @@ mod op_units {
     /// Run two heartbeat ticks that each send one email. Returns the state
     /// after the second tick.
     async fn two_ticks(waivers: Vec<Waiver>) -> AgentState {
+        two_ticks_at(waivers, RevMode::Shadow).await.0
+    }
+
+    /// Run two heartbeat ticks under `mode`, as [`two_ticks`] does. Approve
+    /// each parked call. Returns the state after the second tick and the
+    /// notice reason of each parked call, in order.
+    async fn two_ticks_at(waivers: Vec<Waiver>, mode: RevMode) -> (AgentState, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let replies = vec![
             send_email("t1"),
@@ -3908,23 +4209,51 @@ mod op_units {
         let beat = AgentHeartbeat::every(Duration::from_secs(60)).allow_actions();
         let mut profile = AgentProfile::new("watch").heartbeat(beat);
         profile.waivers = waivers;
-        let mut rt = runtime(&dir.path().join("agent.db"), harness(replies, profile));
+        let mut rt = runtime(
+            &dir.path().join("agent.db"),
+            harness_at(replies, profile, mode),
+        );
         let agent = AgentId::new("watch", "w-1").unwrap();
         let start = Timestamp::now();
+        let mut notices = Vec::new();
         sqlite::send(&mut rt, &agent, &AgentOp::Control(Control::Resume), None).unwrap();
-        drive_at(&mut rt, &agent, start).await;
-        drive_at(&mut rt, &agent, start + SignedDuration::from_secs(90)).await;
-        drive_at(&mut rt, &agent, start + SignedDuration::from_secs(300)).await;
+        for secs in [0, 90, 300] {
+            let at = start + SignedDuration::from_secs(secs);
+            drive_approving(&mut rt, &agent, at, &mut notices).await;
+        }
         let state = state(&rt, &agent).await;
         assert_eq!(state.ticks, 2);
-        state
+        (state, notices)
+    }
+
+    /// Drive the agent at the drive clock `at`, as [`drive_at`] does, and
+    /// approve each parked call. Pushes the notice reason of each parked
+    /// call to `notices`.
+    async fn drive_approving(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+        at: Timestamp,
+        notices: &mut Vec<String>,
+    ) {
+        let mut exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        loop {
+            match rt.run_until_blocked_as_of(exec, at).await.unwrap() {
+                RunState::ContinuedAsNew(next) => exec = next,
+                RunState::WaitingSignal(signal) if approval_call_id(&signal).is_some() => {
+                    notices.push(notice_reason(rt, exec, &signal));
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                _ => break,
+            }
+        }
     }
 
     /// The `Shadow` analog of record row 11. Each tick opens a fresh unit,
     /// so each email is the first pivot of its unit and the pivot rule
     /// never asks. With a `[heartbeat]` waiver the table allows each email.
-    /// Without it each email counts one would-be Ask of the table. #3030
-    /// owns the half where each tick parks with a notice.
+    /// Without it each email counts one would-be Ask of the table. The
+    /// `Enforce` test below holds the half where each tick parks with a
+    /// notice.
     #[tokio::test(flavor = "multi_thread")]
     async fn two_ticks_each_send_one_email_in_their_own_unit() {
         let waived = two_ticks(vec![waiver(WaiverSource::Heartbeat)]).await;
@@ -3939,6 +4268,34 @@ mod op_units {
                 "calls": two_emails(),
                 "would_ask": {"external_irreversible": 2},
                 "shadow_starts": 2,
+                "units": 2,
+            })
+        );
+    }
+
+    /// Record row 11, the parking half (issue #3030). Under `Enforce` two
+    /// heartbeat ticks each send one email in their own unit. With a
+    /// `[heartbeat]` waiver both pass, and nothing parks. Without it the
+    /// table asks, so each tick parks with a notice. Each email is the
+    /// first pivot of its unit, so no notice names a boundary.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_enforce_an_unwaived_tick_parks_with_a_notice() {
+        let (waived, notices) =
+            two_ticks_at(vec![waiver(WaiverSource::Heartbeat)], RevMode::Enforce).await;
+        assert_eq!(notices, Vec::<String>::new(), "a waived tick parks nothing");
+        assert_eq!(
+            counters(&waived),
+            json!({"calls": two_emails(), "enforce_starts": 2, "units": 2})
+        );
+        let (unwaived, notices) = two_ticks_at(Vec::new(), RevMode::Enforce).await;
+        let ask = "the reversibility table asks before an external call of class irreversible";
+        assert_eq!(notices, [ask, ask], "each tick parks once");
+        assert_eq!(
+            counters(&unwaived),
+            json!({
+                "calls": two_emails(),
+                "would_ask": {"external_irreversible": 2},
+                "enforce_starts": 2,
                 "units": 2,
             })
         );
@@ -5140,11 +5497,11 @@ mod pending_gate {
     }
 
     /// One approval wait of a run: the call id and the notice reason.
-    type Wait = (String, String);
+    pub type Wait = (String, String);
 
     /// Drive `exec` to its end. `answer` decides each approval wait from
     /// its call id and reason. It may send reconcile answers first.
-    async fn drive(
+    pub async fn drive(
         rt: &mut SqliteRuntime,
         exec: ExecutionId,
         mut answer: impl FnMut(&mut SqliteRuntime, &str, &str) -> Approval,
@@ -6453,5 +6810,127 @@ mod shadow_pending {
         assert_eq!(counted.get("pivot_asks"), None, "{counted}");
         assert_eq!(counted["units"], json!(2), "{counted}");
         assert_eq!(waits, 1, "{counted}");
+    }
+}
+
+/// Record row 8 (issue #3030). A model turn from an old worker drops the
+/// reversibility input, so it records no `classes`.
+#[cfg(feature = "sqlite")]
+mod unclassified {
+    use std::sync::Arc;
+
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentTask, ModelTurnRequest, RevMode, Rule, ToolEffect, ToolRules,
+        agent_loop_info, agent_model_turn_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use serde_json::{Value, json};
+
+    use crate::common::{Recorder, TryFnModel, answer, calls, recorded_tool, runtime};
+
+    /// The text of the first tool result of a request, if any.
+    fn first_result(request: &autumn_harvest_agent::ChatRequest) -> Option<String> {
+        request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|part| match part {
+                autumn_harvest_agent::ContentPart::ToolResult { content, .. } => {
+                    Some(content.clone())
+                }
+                _ => None,
+            })
+    }
+
+    /// A harness whose model calls the app `Internal` tool `note` once,
+    /// then answers with the text of the result. The app allows the call.
+    fn harness(recorder: &Arc<Recorder>, mode: RevMode) -> AgentHarness {
+        let model = TryFnModel::new(|request| {
+            first_result(request).map_or_else(
+                || calls(&[("c1", "note", json!({}))], 1),
+                |result| answer(&result, 1),
+            )
+        });
+        let harness = AgentHarness::new(model)
+            .tool(recorded_tool("note", ToolEffect::Internal, recorder))
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Internal, Rule::Allow),
+            ));
+        if mode == RevMode::Enforce {
+            harness.enforce_ceiling_for_tests()
+        } else {
+            harness.reversibility_ceiling(mode).unwrap()
+        }
+    }
+
+    /// Register a model-turn activity that acts as an old worker. It drops
+    /// the reversibility input before the turn, so the turn records no
+    /// class.
+    fn old_model_turn(rt: &mut SqliteRuntime, harness: AgentHarness) {
+        let harness = Arc::new(harness);
+        rt.register_activity_with_body(&agent_model_turn_info(), move |input| {
+            let mut request: ModelTurnRequest =
+                serde_json::from_value(input).map_err(|err| err.to_string())?;
+            request.rev = None;
+            let harness = Arc::clone(&harness);
+            let handle = tokio::runtime::Handle::current();
+            let turn =
+                tokio::task::block_in_place(|| handle.block_on(harness.model_turn(request)))?;
+            serde_json::to_value(turn).map_err(|err| err.to_string())
+        });
+    }
+
+    /// Run one call under `mode` with an old model-turn worker. Returns the
+    /// answer, the counters of the report and the number of tool runs,
+    /// after a strict replay.
+    async fn run(mode: RevMode) -> (Value, Value, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let mut rt = runtime(&dir.path().join("agent.db"), harness(&recorder, mode));
+        old_model_turn(&mut rt, harness(&recorder, mode));
+        let mut task = AgentTask::new("go");
+        task.reversibility = Some(mode);
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let RunState::Completed(output) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the run completes");
+        };
+        let replay = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness(&Arc::new(Recorder::default()), mode))
+            .with_execution_id(exec)
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(replay.status, ReplayStatus::ReplaySucceeded),
+            "{replay}"
+        );
+        let runs = recorder.runs().len();
+        (
+            output["text"].clone(),
+            output["reversibility"].clone(),
+            runs,
+        )
+    }
+
+    /// Under `Enforce` the workflow denies each call of a turn with no
+    /// classes. The tool does not run, and the model reads "call the tool
+    /// again". Under `Shadow` the tool runs, and the turn counts as
+    /// unclassified in both modes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_with_no_classes_denies_under_enforce_and_counts_under_shadow() {
+        let (text, counted, runs) = run(RevMode::Enforce).await;
+        assert_eq!(runs, 0, "the denied call does not run");
+        let text = text.as_str().unwrap();
+        assert!(text.contains("call the tool again"), "{text}");
+        assert_eq!(counted["unclassified_turns"], json!(1), "{counted}");
+
+        let (text, counted, runs) = run(RevMode::Shadow).await;
+        assert_eq!(runs, 1, "a Shadow run keeps the decision");
+        assert!(
+            !text.as_str().unwrap().contains("call the tool again"),
+            "{text}"
+        );
+        assert_eq!(counted["unclassified_turns"], json!(1), "{counted}");
     }
 }
