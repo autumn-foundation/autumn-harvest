@@ -290,7 +290,8 @@ impl SqliteRuntime {
     ///
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read fails.
     pub fn next_wake_since(&self, consumed: i64) -> SqliteResult<Option<i64>> {
-        crate::wake::next_wake_after(&self.conn, consumed, self.schedules_enabled, i64::MIN)
+        let now = (self.now_fn)().as_millisecond();
+        crate::wake::next_wake_after(&self.conn, consumed, self.schedules_enabled, i64::MIN, now)
     }
 
     /// As [`next_wake_since`](Self::next_wake_since), but only the deadlines
@@ -304,7 +305,8 @@ impl SqliteRuntime {
     ///
     /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the read fails.
     pub fn next_wake_after(&self, after: i64) -> SqliteResult<Option<i64>> {
-        crate::wake::next_wake_after(&self.conn, after, self.schedules_enabled, after)
+        let now = (self.now_fn)().as_millisecond();
+        crate::wake::next_wake_after(&self.conn, after, self.schedules_enabled, after, now)
     }
 
     /// Set the app state that `ctx.state::<T>()` returns (issue #2467).

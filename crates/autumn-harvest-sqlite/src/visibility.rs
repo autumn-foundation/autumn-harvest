@@ -484,6 +484,72 @@ impl SqliteReader {
     }
 }
 
+/// The operator reads of the admission options.
+impl SqliteReader {
+    /// Each start that a debounce holds, by type and key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn held_debounces(&self) -> SqliteResult<Vec<crate::HeldDebounce>> {
+        crate::runtime::admission_status::held_debounces(&self.conn)
+    }
+
+    /// Each open event batch, by type and key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn held_batches(&self) -> SqliteResult<Vec<crate::HeldBatch>> {
+        crate::runtime::admission_status::held_batches(&self.conn)
+    }
+
+    /// The held throttle starts of each key at `now`, the largest backlog
+    /// first. A start that expired at `now` is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn throttle_backlog(
+        &self,
+        now: jiff::Timestamp,
+    ) -> SqliteResult<Vec<crate::ThrottleBacklog>> {
+        crate::runtime::admission_status::throttle_backlog(&self.conn, now.as_millisecond())
+    }
+
+    /// The bucket of the static start throttle of `workflow_name`, or `None`
+    /// when no start or override made one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn throttle_bucket(
+        &self,
+        workflow_name: &str,
+    ) -> SqliteResult<Option<crate::ThrottleBucket>> {
+        let bucket = autumn_harvest::throttle::bucket_key(workflow_name, "");
+        crate::runtime::admission_status::throttle_bucket(&self.conn, &bucket)
+    }
+
+    /// The open runs of each concurrency key, as a supersede counts them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn concurrency_usage(&self) -> SqliteResult<Vec<crate::ConcurrencyUsage>> {
+        crate::runtime::admission_status::concurrency_usage(&self.conn)
+    }
+
+    /// The stock of each quota key, as a quota check counts it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`] if the query fails.
+    pub fn quota_usage(&self) -> SqliteResult<Vec<crate::QuotaUsage>> {
+        crate::runtime::admission_status::quota_usage(&self.conn)
+    }
+}
+
 /// The operator reads of the management API (issue #2468).
 impl SqliteReader {
     /// The number of runs per `(state, workflow_name)` group.

@@ -348,6 +348,16 @@ with a burst under one token or no refill. The Postgres build refuses the
 same policies. In the plugin, `HarvestSqlite::admit` gives the same
 admission as the start route.
 
+`set_throttle_override` replaces the rate or the burst of the static
+throttle bucket of a type until a TTL ends. The cap is one day, as on
+Postgres. A start, the fire pass and `next_wake_at` use the rate in effect.
+The end of an override is a wake time for a bucket with a held start.
+`clear_throttle_override` ends it at once.
+
+`SqliteReader` gives the operator views: `held_debounces`, `held_batches`,
+`throttle_backlog`, `throttle_bucket`, `concurrency_usage` and
+`quota_usage`. The plugin serves them on the Postgres admin routes.
+
 ---
 
 ## 7. The drive model

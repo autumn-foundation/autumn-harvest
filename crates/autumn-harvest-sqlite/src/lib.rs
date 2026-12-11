@@ -523,6 +523,11 @@
 //! concurrency limit of 0, or a throttle with a burst under one token or no
 //! refill. The Postgres build refuses the same policies.
 //!
+//! [`SqliteRuntime::set_throttle_override`](crate::SqliteRuntime::set_throttle_override)
+//! sets a TTL override on the static throttle of a type, as the Postgres
+//! admin route does. [`SqliteReader`] gives the operator
+//! views of the held starts and of the concurrency and quota keys.
+//!
 //! Two fields are gaps, because Postgres honors them. This backend accepts
 //! `sla` and runs no scanner, so no `harvest.workflow.sla_breached` metric
 //! comes. Issue #2946 ports the scanner. It drops `chain_execution_timeout`,
@@ -908,10 +913,12 @@ pub use crate::overlay_log::SqliteOverlayLog;
 pub use crate::query::{DEFAULT_QUERY_TIMEOUT, ReplayInput};
 pub use crate::retention::{PURGE_BATCH, PurgePolicy, PurgeReport};
 pub use crate::runtime::{
-    ActivityBody, ActivitySpec, Admission, AdmittedUpdate, BatchAdmission, DebounceAdmission,
-    ExecutionOutcome, LedgerActivityBody, PassReport, PendingKind, PendingStart, RunState,
+    ActivityBody, ActivitySpec, Admission, AdmittedUpdate, BatchAdmission, ConcurrencyUsage,
+    DebounceAdmission, ExecutionOutcome, HeldBatch, HeldDebounce, LedgerActivityBody,
+    MAX_THROTTLE_OVERRIDE_TTL, PassReport, PendingKind, PendingStart, QuotaUsage, RunState,
     SignalDelivery, SignalWithStart, SignalWithStartOutcome, SqliteRuntime, StartOptions,
-    StartOutcome, ThrottleAdmission, UNSUPPORTED_FEATURE_ERROR_TYPE,
+    StartOutcome, ThrottleAdmission, ThrottleBacklog, ThrottleBucket, ThrottleOverride,
+    UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
 pub use crate::statement_trace::StatementTrace;

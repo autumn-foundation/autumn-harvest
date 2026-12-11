@@ -1,7 +1,8 @@
-//! Workflow admission options on the SQLite start route.
+//! Workflow admission options on the SQLite start route and admin routes.
 //!
 //! A start that a debounce, a batch or a throttle holds answers `202`. A
-//! quota refusal answers the flat Postgres `429` body.
+//! quota refusal answers the flat Postgres `429` body. Each admin view and
+//! the throttle override routes answer the Postgres body.
 
 use std::path::Path;
 
@@ -35,6 +36,19 @@ async fn adm_capped(ctx: &WorkflowContext, input: Value) -> Result<Value, String
     Ok(input)
 }
 
+#[workflow(throttle(rate = "1/h", burst = 1))]
+async fn adm_paced(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _ = ctx;
+    Ok(input)
+}
+
+/// Waits for `go`, so it stays active.
+#[workflow(concurrency(key = "input.doc", limit = 2, on_conflict = "cancel_running"))]
+async fn adm_editing(ctx: &WorkflowContext, input: Value) -> Result<Value, String> {
+    let _: Value = ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
+    Ok(input)
+}
+
 fn app(dir: &Path) -> TestClient {
     TestApp::new()
         .config(super::config(dir))
@@ -45,7 +59,9 @@ fn app(dir: &Path) -> TestClient {
                     adm_debounced,
                     adm_batched,
                     adm_throttled,
-                    adm_capped
+                    adm_capped,
+                    adm_paced,
+                    adm_editing
                 ])
                 .api("/harvest"),
         )
@@ -130,4 +146,217 @@ async fn a_quota_refusal_answers_the_flat_429_body() {
     );
     let (status, _) = start(&client, "adm_capped", json!({ "tenant": "t2" })).await;
     assert_eq!(status, 201, "another key has its own quota");
+}
+
+async fn get(client: &TestClient, path: &str) -> (u16, Value) {
+    let response = client.get(&format!("/harvest{path}")).send().await;
+    (response.status.as_u16(), response.json())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_debounce_and_batch_views_list_each_held_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    start(&client, "adm_debounced", json!({ "k": "a" })).await;
+    start(&client, "adm_debounced", json!({ "k": "a" })).await;
+    start(&client, "adm_batched", json!({ "k": "b" })).await;
+
+    let (status, debounces) = get(&client, "/admin/debounce").await;
+    assert_eq!(status, 200, "{debounces}");
+    assert_eq!(debounces.as_array().unwrap().len(), 1, "{debounces}");
+    let row = &debounces[0];
+    assert_eq!(row["workflow_name"], "adm_debounced");
+    assert_eq!(row["debounce_key"], "a");
+    assert_eq!(row["pending_count"], 2);
+    assert_eq!(
+        (row["shard_id"].clone(), row["queue_name"].clone()),
+        (json!(0), json!("default"))
+    );
+    for field in [
+        "id",
+        "effective_fire_at",
+        "max_fire_at",
+        "created_at",
+        "updated_at",
+    ] {
+        assert!(row[field].is_string(), "{field}: {row}");
+    }
+
+    let (status, batches) = get(&client, "/batches/pending").await;
+    assert_eq!(status, 200, "{batches}");
+    let row = &batches[0];
+    assert_eq!(row["batch_key"], "b");
+    assert_eq!(
+        (row["current_size"].clone(), row["max_size"].clone()),
+        (json!(1), json!(2))
+    );
+    assert!(row["fire_at"].is_string(), "{row}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_override_paces_the_held_start_and_the_views_show_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    assert_eq!(start(&client, "adm_paced", json!(1)).await.0, 201);
+    assert_eq!(start(&client, "adm_paced", json!(2)).await.0, 202);
+
+    let (status, backlog) = get(&client, "/admin/start-throttle").await;
+    assert_eq!(status, 200, "{backlog}");
+    let row = &backlog[0];
+    assert_eq!(
+        (row["workflow_name"].clone(), row["deferred_count"].clone()),
+        (json!("adm_paced"), json!(1))
+    );
+    assert_eq!(row["declared_burst"], 1.0);
+    assert_eq!(row["override_active"], false);
+    let (status, before) = get(&client, "/admin/start-throttle/adm_paced/override").await;
+    assert_eq!(
+        (status, before["override_active"].clone()),
+        (200, json!(false)),
+        "{before}"
+    );
+
+    let response = client
+        .post("/harvest/admin/start-throttle/adm_paced/override")
+        .json(&json!({ "refill_per_sec": 20.0, "ttl_secs": 60 }))
+        .send()
+        .await;
+    let set: Value = response.json();
+    assert_eq!(response.status.as_u16(), 200, "{set}");
+    assert_eq!(set["override_active"], true);
+    assert_eq!(set["effective_refill_rate"], 20.0);
+    assert_eq!(set["declared_refill_rate"], 1.0 / 3_600.0);
+    assert!(set["expires_at"].is_string(), "{set}");
+
+    let (_, after) = get(&client, "/admin/start-throttle/adm_paced/override").await;
+    assert_eq!(after["override_active"], true, "{after}");
+    super::wait_for(
+        &client,
+        "/harvest/workflows?workflow_name=adm_paced",
+        |body| body.as_array().is_some_and(|runs| runs.len() == 2),
+    )
+    .await;
+
+    let response = client
+        .delete("/harvest/admin/start-throttle/adm_paced/override")
+        .send()
+        .await;
+    let cleared: Value = response.json();
+    assert_eq!(response.status.as_u16(), 200, "{cleared}");
+    assert_eq!(cleared["override_active"], false);
+    assert_eq!(cleared["override_refill_rate"], Value::Null);
+    assert_eq!(cleared["effective_refill_rate"], 1.0 / 3_600.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_override_routes_answer_the_postgres_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    let post = |name: &'static str, body: Value| {
+        let client = &client;
+        async move {
+            client
+                .post(&format!("/harvest/admin/start-throttle/{name}/override"))
+                .json(&body)
+                .send()
+                .await
+                .status
+                .as_u16()
+        }
+    };
+    let pacing = json!({ "refill_per_sec": 1.0, "ttl_secs": 60 });
+
+    assert_eq!(post("missing", pacing.clone()).await, 404);
+    assert_eq!(post("adm_capped", pacing.clone()).await, 404);
+    assert_eq!(post("adm_throttled", pacing.clone()).await, 409);
+    assert_eq!(
+        post("adm_paced", json!({ "refill_per_sec": 1.0, "ttl_secs": 0 })).await,
+        400
+    );
+    assert_eq!(
+        post("adm_paced", json!({ "burst": 0.5, "ttl_secs": 60 })).await,
+        400
+    );
+    assert_eq!(post("adm_paced", json!({ "ttl_secs": 60 })).await, 400);
+    assert_eq!(
+        post("adm_paced", json!({ "rate": 1.0, "ttl_secs": 60 })).await,
+        400
+    );
+    assert_eq!(
+        get(&client, "/admin/start-throttle/adm_throttled/override")
+            .await
+            .0,
+        409
+    );
+    let cleared = client
+        .delete("/harvest/admin/start-throttle/adm_paced/override")
+        .send()
+        .await;
+    let body: Value = cleared.json();
+    assert_eq!(
+        cleared.status.as_u16(),
+        200,
+        "a clear with no override is a no-op"
+    );
+    assert_eq!(body["override_active"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_concurrency_and_quota_views_count_the_open_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path());
+    assert_eq!(
+        start(&client, "adm_editing", json!({ "doc": "d1" }))
+            .await
+            .0,
+        201
+    );
+    assert_eq!(
+        start(&client, "adm_capped", json!({ "tenant": "t1" }))
+            .await
+            .0,
+        201
+    );
+
+    let (status, groups) = get(&client, "/admin/concurrency").await;
+    assert_eq!(status, 200, "{groups}");
+    let group = &groups[0];
+    assert_eq!(group["key"], "d1");
+    assert_eq!(group["task_type"], "workflow");
+    assert_eq!(
+        (group["max_concurrent"].clone(), group["in_flight"].clone()),
+        (json!(2), json!(1))
+    );
+    assert_eq!(group["pending"], 0);
+    let strategy = &group["workflows"][0];
+    assert_eq!(strategy["workflow_name"], "adm_editing");
+    assert_eq!(strategy["on_conflict"], "cancel_running");
+    assert_eq!(
+        (
+            strategy["code_limit"].clone(),
+            strategy["effective_limit"].clone()
+        ),
+        (json!(2), json!(2))
+    );
+
+    let (status, quotas) = get(&client, "/admin/quotas").await;
+    assert_eq!(status, 200, "{quotas}");
+    assert_eq!(quotas["status"], "complete");
+    assert_eq!(quotas["override_source"], "none");
+    let row = &quotas["quotas"][0];
+    assert_eq!(
+        (row["workflow_name"].clone(), row["quota_key"].clone()),
+        (json!("adm_capped"), json!("t1"))
+    );
+    assert_eq!(row["usage"]["active_executions"], 1);
+    assert_eq!(row["limits"]["max_active_executions"], 1);
+    assert_eq!(row["override"], Value::Null);
+    assert_eq!(row["shards"][0]["shard_id"], 0);
+    let types: Vec<&Value> = quotas["workflow_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .collect();
+    assert_eq!(types.len(), 1, "{quotas}");
+    assert_eq!(types[0]["workflow_name"], "adm_capped");
 }

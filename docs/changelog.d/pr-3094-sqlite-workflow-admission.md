@@ -34,12 +34,23 @@ The plugin start route answers `202` for a held start and the flat `429`
 body for a quota refusal, as on Postgres. `HarvestSqlite::admit` gives an
 embedder the same admission.
 
+The SQLite plugin serves the admission admin routes with the Postgres
+bodies: `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`,
+`/admin/quotas` and `/batches/pending`. `GET`, `POST` and `DELETE
+/admin/start-throttle/{workflow_name}/override` set, clear and read a TTL
+override of a static throttle. `SqliteRuntime::set_throttle_override` and
+`clear_throttle_override` give an embedder the same override, and
+`SqliteReader` gives the views. The route parity guard no longer lists a
+gap of this issue.
+
 **Invariants.** No new `WorkflowEvent` variant. `harvest_events` stays
 append-only. The SQLite schema adds four tables, two key columns and their
-partial indexes.
+partial indexes. The runtime parity guard classes each admission field as
+honored.
 
 **Tests.** `crates/autumn-harvest-sqlite/tests/integration/admission/` has
 a test file per option. Each one mirrors its Postgres test, and each new
 history replays with `ReplaySucceeded` on `WorkflowReplayer`.
-`tests/sqlite_plugin/admission_parity.rs` covers the HTTP answers. The
+`tests/sqlite_plugin/admission_parity.rs` covers the HTTP answers and the
+admin routes. The
 planning record is [`DESIGN-2936.md`](../design/DESIGN-2936.md).

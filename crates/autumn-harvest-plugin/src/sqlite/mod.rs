@@ -29,6 +29,7 @@
 //! build or the boot, and names the issue that ports it. A silent no-op would
 //! let an app believe a protection or a feature is on.
 
+mod admission;
 pub mod agent;
 mod answers;
 mod api;

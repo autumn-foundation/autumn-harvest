@@ -499,6 +499,7 @@ CREATE TABLE IF NOT EXISTS harvest_debounce (
     max_fire_at       INTEGER NOT NULL,    -- the cap that max_wait sets
     pending_count     INTEGER NOT NULL,
     created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,    -- the last admission
     PRIMARY KEY (workflow_name, debounce_key)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_debounce_fire
@@ -515,19 +516,24 @@ CREATE TABLE IF NOT EXISTS harvest_event_batches (
     fire_at           INTEGER NOT NULL,    -- fixed by the first admission
     max_size          INTEGER NOT NULL,
     created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,    -- the last admission
     PRIMARY KEY (workflow_name, batch_key)
 );
 CREATE INDEX IF NOT EXISTS idx_harvest_event_batches_fire
     ON harvest_event_batches (fire_at);
 
 -- The token bucket of each start throttle key. `tokens` is the balance at
--- `last_refilled_at`. A read adds the refill since then, up to `burst`.
+-- `last_refilled_at`. A read adds the refill since then, up to `burst`. An
+-- operator override replaces the rate or the burst until it expires.
 CREATE TABLE IF NOT EXISTS harvest_start_throttle_buckets (
-    bucket_key       TEXT    PRIMARY KEY,
-    tokens           REAL    NOT NULL,
-    refill_rate      REAL    NOT NULL,     -- tokens per second
-    burst            REAL    NOT NULL,
-    last_refilled_at INTEGER NOT NULL
+    bucket_key           TEXT    PRIMARY KEY,
+    tokens               REAL    NOT NULL,
+    refill_rate          REAL    NOT NULL,     -- tokens per second
+    burst                REAL    NOT NULL,
+    last_refilled_at     INTEGER NOT NULL,
+    override_refill_rate REAL,                 -- NULL = the declared rate
+    override_burst       REAL,                 -- NULL = the declared burst
+    override_expires_at  INTEGER               -- NULL = no override
 );
 
 -- The deferred throttled starts. A bucket admits its rows in `deferred_at`

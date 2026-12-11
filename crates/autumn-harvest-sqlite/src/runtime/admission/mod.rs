@@ -11,6 +11,7 @@
 mod admit;
 mod deferred;
 mod quota;
+pub mod status;
 mod throttle;
 
 use autumn_harvest::WorkflowInfo;
@@ -31,6 +32,11 @@ use super::outcome::StartOutcome;
 
 pub(in crate::runtime) use admit::{SlotGate, gate_slot, give_back_slot};
 pub use quota::llm_budget;
+pub use status::{
+    ConcurrencyUsage, HeldBatch, HeldDebounce, MAX_THROTTLE_OVERRIDE_TTL, QuotaUsage,
+    ThrottleBacklog, ThrottleOverride,
+};
+pub use throttle::ThrottleBucket;
 
 use super::spec::WorkflowPolicy;
 

@@ -39,23 +39,161 @@ pub(super) fn ensure_bucket(
     Ok(())
 }
 
-/// The balance of `bucket` at `now`, with its refill. `None` when the bucket
-/// does not exist.
+/// The stored state of one throttle bucket.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThrottleBucket {
+    /// The declared refill rate, in tokens per second.
+    pub refill_rate: f64,
+    /// The declared burst.
+    pub burst: f64,
+    /// The refill rate of the operator override, if one was set.
+    pub override_refill_rate: Option<f64>,
+    /// The burst of the operator override, if one was set.
+    pub override_burst: Option<f64>,
+    /// The end of the operator override. `None` when there is none.
+    pub override_expires_at: Option<Timestamp>,
+}
+
+impl ThrottleBucket {
+    /// Whether the override is in effect at `now`. An override that ends at
+    /// `now` is not, as on Postgres.
+    #[must_use]
+    pub fn override_active(&self, now: Timestamp) -> bool {
+        self.override_expires_at.is_some_and(|end| end > now)
+    }
+
+    /// The refill rate in effect at `now`.
+    #[must_use]
+    pub fn effective_refill_rate(&self, now: Timestamp) -> f64 {
+        match self.override_refill_rate {
+            Some(rate) if self.override_active(now) => rate,
+            _ => self.refill_rate,
+        }
+    }
+
+    /// The burst in effect at `now`.
+    #[must_use]
+    pub fn effective_burst(&self, now: Timestamp) -> f64 {
+        match self.override_burst {
+            Some(burst) if self.override_active(now) => burst,
+            _ => self.burst,
+        }
+    }
+}
+
+/// The columns of a bucket row that [`bucket_of`] reads.
+pub const BUCKET_COLUMNS: &str = "refill_rate, burst, override_refill_rate, \
+     override_burst, override_expires_at";
+
+/// The bucket of a row that selects [`BUCKET_COLUMNS`] from index `at`.
+pub fn bucket_of(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<ThrottleBucket> {
+    Ok(ThrottleBucket {
+        refill_rate: row.get(at)?,
+        burst: row.get(at + 1)?,
+        override_refill_rate: row.get(at + 2)?,
+        override_burst: row.get(at + 3)?,
+        override_expires_at: row.get::<_, Option<i64>>(at + 4)?.map(millis),
+    })
+}
+
+/// The balance of `bucket` at `now` and its effective burst. `None` when the
+/// bucket does not exist. The refill since `last_refilled_at` takes the rate
+/// in effect at `now`, as on Postgres.
 fn balance(conn: &Connection, bucket: &str, now: i64) -> SqliteResult<Option<(f64, f64)>> {
-    let row: Option<(f64, f64, f64, i64)> = conn
-        .prepare_cached(
-            "SELECT tokens, refill_rate, burst, last_refilled_at \
-               FROM harvest_start_throttle_buckets WHERE bucket_key = ?1",
-        )?
+    let row: Option<(f64, i64, ThrottleBucket)> = conn
+        .prepare_cached(&format!(
+            "SELECT tokens, last_refilled_at, {BUCKET_COLUMNS} \
+               FROM harvest_start_throttle_buckets WHERE bucket_key = ?1"
+        ))?
         .query_row(params![bucket], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((row.get(0)?, row.get(1)?, bucket_of(row, 2)?))
         })
         .optional()?;
-    Ok(row.map(|(tokens, rate, burst, last)| {
+    Ok(row.map(|(tokens, last, state)| {
+        let at = millis(now);
+        let burst = state.effective_burst(at);
         #[allow(clippy::cast_precision_loss)] // a span of milliseconds
         let elapsed = now.saturating_sub(last).max(0) as f64 / 1_000.0;
-        (burst.min(elapsed.mul_add(rate, tokens)), burst)
+        let refilled = elapsed.mul_add(state.effective_refill_rate(at), tokens);
+        (burst.min(refilled), burst)
     }))
+}
+
+/// Set the operator override of `bucket` at `now`, until `expires_at`.
+///
+/// A bucket that does not exist starts full, at the burst in effect. The
+/// balance of a bucket that exists is capped at the burst in effect. The
+/// declared rate and burst do not change. Returns the bucket after the write.
+pub fn set_override(
+    conn: &Connection,
+    bucket: &str,
+    policy: &ThrottlePolicy,
+    (refill_rate, burst): (Option<f64>, Option<f64>),
+    expires_at: Timestamp,
+    now: i64,
+) -> SqliteResult<ThrottleBucket> {
+    let tokens = balance(conn, bucket, now)?.map(|(tokens, _)| tokens);
+    let declared = conn
+        .prepare_cached("SELECT burst FROM harvest_start_throttle_buckets WHERE bucket_key = ?1")?
+        .query_row(params![bucket], |row| row.get::<_, f64>(0))
+        .optional()?
+        .unwrap_or(policy.burst);
+    let cap = burst.unwrap_or(declared);
+    let tokens = tokens.map_or(cap, |tokens| tokens.min(cap));
+    conn.prepare_cached(
+        "INSERT INTO harvest_start_throttle_buckets (bucket_key, tokens, refill_rate, burst, \
+           last_refilled_at, override_refill_rate, override_burst, override_expires_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT (bucket_key) DO UPDATE SET tokens = excluded.tokens, \
+           last_refilled_at = excluded.last_refilled_at, \
+           override_refill_rate = excluded.override_refill_rate, \
+           override_burst = excluded.override_burst, \
+           override_expires_at = excluded.override_expires_at",
+    )?
+    .execute(params![
+        bucket,
+        tokens,
+        policy.refill_per_sec,
+        policy.burst,
+        now,
+        refill_rate,
+        burst,
+        expires_at.as_millisecond()
+    ])?;
+    stored_bucket(conn, bucket)?.ok_or_else(|| {
+        crate::error::SqliteError::Corrupt(format!("the throttle bucket {bucket} is missing"))
+    })
+}
+
+/// Clear the operator override of `bucket` at `now`. The balance is capped
+/// at the declared burst. Returns the bucket after the write, or `None` when
+/// the bucket does not exist.
+pub fn clear_override(
+    conn: &Connection,
+    bucket: &str,
+    now: i64,
+) -> SqliteResult<Option<ThrottleBucket>> {
+    let Some((tokens, _)) = balance(conn, bucket, now)? else {
+        return Ok(None);
+    };
+    conn.prepare_cached(
+        "UPDATE harvest_start_throttle_buckets SET tokens = MIN(burst, ?2), \
+           last_refilled_at = ?3, override_refill_rate = NULL, override_burst = NULL, \
+           override_expires_at = NULL \
+         WHERE bucket_key = ?1",
+    )?
+    .execute(params![bucket, tokens, now])?;
+    stored_bucket(conn, bucket)
+}
+
+/// The stored state of `bucket`, or `None` when it does not exist.
+pub fn stored_bucket(conn: &Connection, bucket: &str) -> SqliteResult<Option<ThrottleBucket>> {
+    conn.prepare_cached(&format!(
+        "SELECT {BUCKET_COLUMNS} FROM harvest_start_throttle_buckets WHERE bucket_key = ?1"
+    ))?
+    .query_row(params![bucket], |row| bucket_of(row, 0))
+    .optional()
+    .map_err(Into::into)
 }
 
 /// Store the balance `tokens` of `bucket` at `now`.
@@ -198,7 +336,8 @@ pub(super) struct DueRow {
 /// first, so ready buckets share the scan. A row that a quota put back waits
 /// until its `deferred_at`. `?4` is a JSON array of the registered types,
 /// as in the debounce and batch scan. A row with no bucket stays a
-/// candidate, and its take fails.
+/// candidate, and its take fails. The balance takes the rate and the burst
+/// in effect at `?1`, so an operator override counts.
 const DUE_ROWS_SQL: &str = "\
 SELECT id, workflow_name, bucket_key, workflow_id, input, start_options FROM ( \
     SELECT s.id, s.workflow_name, s.bucket_key, s.workflow_id, s.input, s.start_options, \
@@ -208,7 +347,12 @@ SELECT id, workflow_name, bucket_key, workflow_id, input, start_options FROM ( \
       LEFT JOIN harvest_start_throttle_buckets b ON b.bucket_key = s.bucket_key \
      WHERE s.deferred_at <= ?1 AND s.workflow_name IN (SELECT value FROM json_each(?4)) \
        AND (b.bucket_key IS NULL \
-            OR MIN(b.burst, b.tokens + MAX(0, ?1 - b.last_refilled_at) * b.refill_rate / 1000.0) \
+            OR MIN(CASE WHEN b.override_expires_at > ?1 \
+                        THEN COALESCE(b.override_burst, b.burst) ELSE b.burst END, \
+                   b.tokens + MAX(0, ?1 - b.last_refilled_at) / 1000.0 \
+                     * CASE WHEN b.override_expires_at > ?1 \
+                            THEN COALESCE(b.override_refill_rate, b.refill_rate) \
+                            ELSE b.refill_rate END) \
                >= ?5) \
 ) WHERE n <= ?2 ORDER BY n, deferred_at, id LIMIT ?3";
 

@@ -265,6 +265,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::answers::routes(flags))
         .merge(read_routes(flags))
         .merge(super::ops::routes(flags))
+        .merge(super::admission::routes(flags))
         .merge(super::dags::routes(flags))
         .merge(super::ui::routes())
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route

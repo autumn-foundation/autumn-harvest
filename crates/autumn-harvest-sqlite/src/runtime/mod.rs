@@ -37,8 +37,13 @@ mod parity;
 #[cfg(test)]
 mod tests;
 
+pub use admission::status as admission_status;
 pub use admission::{
     Admission, BatchAdmission, DebounceAdmission, PendingKind, PendingStart, ThrottleAdmission,
+};
+pub use admission::{
+    ConcurrencyUsage, HeldBatch, HeldDebounce, MAX_THROTTLE_OVERRIDE_TTL, QuotaUsage,
+    ThrottleBacklog, ThrottleBucket, ThrottleOverride,
 };
 pub use admission::{admit_child, llm_budget};
 pub use outcome::{

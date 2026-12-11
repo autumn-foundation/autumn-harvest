@@ -69,7 +69,7 @@ pub(super) fn debounce(
         let count = count.saturating_add(1);
         conn.prepare_cached(
             "UPDATE harvest_debounce SET last_input = ?3, start_options = ?4, \
-               effective_fire_at = ?5, pending_count = ?6 \
+               effective_fire_at = ?5, pending_count = ?6, updated_at = ?7 \
              WHERE workflow_name = ?1 AND debounce_key = ?2",
         )?
         .execute(params![
@@ -78,7 +78,8 @@ pub(super) fn debounce(
             input_json,
             options_json,
             fire_at,
-            count
+            count,
+            now
         ])?;
         (id, fire_at, count)
     } else {
@@ -87,8 +88,8 @@ pub(super) fn debounce(
         conn.prepare_cached(
             "INSERT INTO harvest_debounce (workflow_name, debounce_key, workflow_id, \
                last_input, start_options, effective_fire_at, max_fire_at, pending_count, \
-               created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)",
+               created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8)",
         )?
         .execute(params![
             workflow_name,
@@ -156,10 +157,10 @@ pub(super) fn put_batch(
 ) -> SqliteResult<()> {
     conn.prepare_cached(
         "INSERT INTO harvest_event_batches (workflow_name, batch_key, workflow_id, \
-           buffered_payloads, start_options, fire_at, max_size, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+           buffered_payloads, start_options, fire_at, max_size, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8) \
          ON CONFLICT (workflow_name, batch_key) DO UPDATE SET \
-           buffered_payloads = excluded.buffered_payloads",
+           buffered_payloads = excluded.buffered_payloads, updated_at = excluded.updated_at",
     )?
     .execute(params![
         workflow_name,

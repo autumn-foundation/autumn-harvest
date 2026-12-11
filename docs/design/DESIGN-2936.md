@@ -105,3 +105,20 @@ has a SQLite test that mirrors its Postgres test, and
 3. Each new history replays with `ReplaySucceeded` on `WorkflowReplayer`.
 4. `docs/sqlite-backend.md`, `docs/sqlite-plugin.md` and the crate docs no
    longer list the refusal.
+
+## The admin routes
+
+The route parity guard came after the first plan. It lists eight Postgres
+routes of the admission options as gaps of this issue. Each one is a view or
+an override of an option, so this change ports them too.
+
+- The views read `SqliteReader`, never the driver. Each count uses the
+  filter of its admission check, so a view shows what the check sees.
+- A throttle override is three nullable columns on the bucket. The balance,
+  the fire scan and the wake read take the rate and the burst in effect, as
+  the Postgres `effective_available_tokens_expr` does.
+- The end of an override is a wake time for a bucket with a held start.
+  Without it, a held start waits on the override rate after the override
+  ends.
+- This backend stores no run default override, so `GET /admin/quotas`
+  reports `override_source: "none"`.

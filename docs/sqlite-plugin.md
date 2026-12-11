@@ -630,6 +630,8 @@ stores, so it can be a subset of the Postgres body.
 | `POST /admin/schedules/{id}/pause`, `/resume` | |
 | `POST /admin/schedules/{id}/trigger` | admin only. `?force=true` triggers a paused schedule |
 | `GET /admin/retention`, `POST /admin/retention/run-now` | admin only. [Retention](#schedules-and-retention) |
+| `GET /admin/concurrency`, `/admin/debounce`, `/admin/start-throttle`, `/admin/quotas`, `GET /batches/pending` | admin only. [Admission views](#admission-views) |
+| `GET`, `POST`, `DELETE /admin/start-throttle/{workflow_name}/override` | admin only. Each write adds one audit row |
 
 `GET /workflows/{id}/result` follows the Postgres polling contract. A run
 that is not terminal answers `204` with `Retry-After: 1`. A terminal run
@@ -664,6 +666,27 @@ marker follow Postgres. The write is best effort, as on Postgres: a failed
 write drops the lines of that cycle and never fails the cycle.
 
 Every other management route answers `501` and links the epic.
+
+### Admission views
+
+Each view reads the file through `SqliteReader` and answers the Postgres
+body. Each row carries `shard_id: 0`, and a held start names the queue
+`default`.
+
+- `GET /admin/concurrency` counts the open runs of each key, as a
+  supersede counts them. A `defer` holds no task here, so `pending` is 0.
+- `GET /admin/quotas` counts the runs and the history bytes that a quota
+  check counts. This backend stores no quota override. So `override` is
+  `null` and `override_source` is `none`. It has no dead letter queue, so
+  `dead_letters` is 0.
+- `GET /admin/debounce`, `GET /batches/pending` and `GET
+  /admin/start-throttle` list the held starts. The `id` of a debounce or a
+  batch is a UUID v5 of its type and key.
+
+An override of a start throttle replaces the declared rate or burst of the
+static bucket of a type until its `ttl_secs` ends. The cap is one day, as on
+Postgres. A start, the fire pass and the wake read use it. A type with a key
+expression answers `409`, and a type with no throttle answers `404`.
 
 ### Agent answers
 

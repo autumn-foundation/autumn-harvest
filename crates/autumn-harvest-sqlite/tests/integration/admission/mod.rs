@@ -12,6 +12,7 @@ mod debounce;
 mod llm_budget;
 mod max_input;
 mod quota;
+mod status;
 mod throttle;
 
 use std::sync::Arc;
@@ -51,6 +52,23 @@ pub fn runtime(infos: &[WorkflowInfo]) -> (SqliteRuntime, Clock) {
     let clock = Clock(Arc::new(AtomicI64::new(T0)));
     clock.install(&mut rt);
     (rt, clock)
+}
+
+/// A runtime on a file in `dir`, with `infos` registered and a clock at
+/// `T0`. The reader of the operator views opens the same file.
+pub fn file_runtime(
+    dir: &std::path::Path,
+    infos: &[WorkflowInfo],
+) -> (SqliteRuntime, Clock, autumn_harvest_sqlite::SqliteReader) {
+    let path = dir.join("harvest.db");
+    let mut rt = SqliteRuntime::open(&path).unwrap();
+    for info in infos {
+        rt.register_workflow(info);
+    }
+    let clock = Clock(Arc::new(AtomicI64::new(T0)));
+    clock.install(&mut rt);
+    let reader = autumn_harvest_sqlite::SqliteReader::open(&path).unwrap();
+    (rt, clock, reader)
 }
 
 /// Assert that the stored history of `exec` replays on the core replayer.
