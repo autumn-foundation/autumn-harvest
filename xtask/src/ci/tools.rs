@@ -79,7 +79,15 @@ pub fn fetch_tar_gz(url: &str, sha256: &str, dest: &Path) -> Result<()> {
     hash::verify_sha256_file(&archive, sha256)
         .with_context(|| format!("the SHA-256 of {url} does not match the pin"))?;
     std::fs::create_dir_all(dest)?;
-    archive::extract_tar_gz(&archive, dest)
+    // `tar` and not `smop::archive`: that feature also pulls in `zip` with
+    // its bzip2 and ppmd codecs, whose licenses cargo-deny refuses.
+    sh::cmd("tar")
+        .arg("-xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(dest)
+        .echo()
+        .run()
 }
 
 /// The download URL of the pinned Prometheus archive.

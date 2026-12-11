@@ -13,7 +13,7 @@ name = "xtask"
 path = "src/main.rs"
 
 [dependencies]
-smop = { version = "0.4.0", default-features = false, features = ["sh", "fs", "path", "env", "cli", "json", "toml", "glob", "time", "http", "hash", "archive"] }
+smop = { version = "0.4.0", default-features = false, features = ["sh", "fs", "path", "env", "cli", "json", "toml", "glob", "time", "http", "hash"] }
 regex = "1"
 fancy-regex = "0.21"
 proc-macro2 = { workspace = true }
