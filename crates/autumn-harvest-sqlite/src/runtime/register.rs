@@ -196,10 +196,9 @@ impl SqliteRuntime {
     /// Register an activity from its [`ActivityInfo`], but run an async
     /// `body` that gets the `ActivityContext` of its attempt.
     ///
-    /// The audit and the declared defaults are the same as for
-    /// [`register_activity`](Self::register_activity), and so is the
-    /// context: the attempt, the deadline, the earlier starts and the shared
-    /// state. The body is a closure, so it can hold its own values. A later
+    /// The audit, the declared defaults and the context are the same as for
+    /// [`register_activity`](Self::register_activity). The context holds the
+    /// attempt, the deadline, the earlier starts and the shared state. The body is a closure, so it can hold its own values. A later
     /// [`set_shared_state`](Self::set_shared_state) cannot drop them. A
     /// library that needs its value in each attempt uses this form.
     ///
