@@ -25,10 +25,11 @@ pub fn xtask_path() -> &'static Path {
     BIN.get_or_init(|| {
         // `cargo xtask ci run-suites` names its own binary here. A build of
         // xtask would relink that running binary, and Windows refuses that.
-        if let Some(bin) = std::env::var_os("HARVEST_XTASK_BIN").map(PathBuf::from) {
-            if bin.is_file() {
-                return bin;
-            }
+        if let Some(bin) = std::env::var_os("HARVEST_XTASK_BIN")
+            .map(PathBuf::from)
+            .filter(|bin| bin.is_file())
+        {
+            return bin;
         }
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let status = Command::new(cargo)
