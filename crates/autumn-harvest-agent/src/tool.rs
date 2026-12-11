@@ -111,6 +111,10 @@ pub struct ToolContext {
     /// It is 1 on the first run. A run after a crash, a reclaim or a redrive
     /// has 2 or more. So a tool can see that an earlier run may have acted.
     /// A reconcile gets the attempt after the one with the unknown outcome.
+    ///
+    /// The tool-call activity sets it to the earlier starts of its activity
+    /// plus 1 (issue #3020). Only a tool whose repeat is safe runs with 2 or
+    /// more, unless the app sets `AgentHarness::rerun_in_doubt`.
     pub attempt: u32,
     /// The name of the approval signal that released this call, if a person
     /// approved it (issue #3014).

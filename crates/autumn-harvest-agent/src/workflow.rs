@@ -4653,6 +4653,11 @@ fn resolve_tenant(read: Result<Option<String>, String>, task: Option<&str>) -> C
 /// #2913). The sandbox tool then stops when the run is cancelled, and refuses
 /// a run that cannot finish in time.
 ///
+/// The harness also gets the count of the earlier starts of the activity
+/// (issue #3020). A crash, a reclaim, a giveback or a redrive can start the
+/// call again. Then only a safe repeat runs, and any other call ends as an
+/// unknown outcome.
+///
 /// # Errors
 ///
 /// Returns an error only when no harness is installed.
@@ -4666,7 +4671,8 @@ pub async fn agent_tool_call(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
-    let call = harness.tool_call_with(request, cancel.clone(), deadline);
+    let call =
+        harness.tool_call_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
     forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
 }
 

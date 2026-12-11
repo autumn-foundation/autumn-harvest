@@ -232,3 +232,47 @@ opt-in. A tool that wants to name the approval behind its effect can read
 `AgentHarness::enforce_ceiling_for_tests` is a hidden test hook. It is not
 an API. Issue #3031 removes it when the harness allows an `Enforce`
 ceiling.
+
+## 7. A tool call does not run again after a re-dispatch — BEHAVIOUR CHANGE
+
+**What changed.** A crash, an orphan reclaim, a lease giveback or a DLQ
+redrive can start a tool call again (issue #3020). Before, the call then
+ran its tool again, because activity execution is at-least-once. A send or
+a payment could land twice.
+
+- `agent_tool_call` passes `ActivityContext::earlier_starts()` to the
+  harness, through the new `AgentHarness::tool_call_with_starts`. That
+  count includes the starts before a redrive on Postgres, and the reclaims
+  after a crash on SQLite.
+- A call with an earlier start runs only when a repeat is safe: its tool is
+  confined, a trusted read, or `idempotent()`. An app `ReadOnly` tool is
+  not a trusted read.
+- Any other call does not run. Its content is the `outcome_unknown` text
+  of section 4. Its `ToolOutcome.kind` is `unknown`, with the cause
+  `rerun`.
+- `ToolContext.attempt` is now `earlier_starts() + 1`, so a re-run reads 2
+  or more. A run after a connect wait is a new activity, so it reads 1.
+- On SQLite, `sqlite::register` puts the harness in the shared state of the
+  runtime. The runtime then runs the `#[activity]` body of the tool call,
+  so the call reads its context. A runtime whose shared state the app
+  holds runs the body with no context. That call counts no earlier start,
+  so it runs again after a crash, and `register` logs a warning.
+
+This applies in every mode, also to a run that does not opt in. A call that
+starts once records the same bytes as before.
+
+**Who is affected.**
+
+- An app whose tools relied on the re-run after a crash or a redrive, for
+  example a read declared `ReadOnly` or a write that is safe to repeat but
+  not declared `idempotent()`.
+- An app that calls `SqliteRuntime::set_shared_state` after
+  `sqlite::register`, or keeps a clone of the shared state map. Its tool
+  calls lose the guard on SQLite.
+
+**What to do.** Declare `idempotent()` on a tool whose repeat under the
+same key changes nothing. That tool runs again and reads its attempt. An
+app that needs the old at-least-once runs for every tool sets
+`AgentHarness::rerun_in_doubt(true)`. The guard then stays off, and a
+write can run twice. On SQLite, call `set_shared_state` before
+`sqlite::register`.

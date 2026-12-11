@@ -338,6 +338,7 @@ linux        autumn-harvest         integration                      testing    
 linux        autumn-harvest         integration                      testing                    worker_session_tests
 linux        autumn-harvest         integration                      testing                    workflow_sim_ingest_tests
 linux        autumn-harvest         integration                      wasm-activities            wasm_activities_tests
+linux        autumn-harvest-agent   agent_reversibility_postgres     postgres                   -
 linux        autumn-harvest-agent   agent_stores_postgres            postgres                   -
 linux        autumn-harvest-agent   consolidation_last_pass_perf     postgres                   -
 linux        autumn-harvest-agent   live_probe_postgres              eval,postgres              -

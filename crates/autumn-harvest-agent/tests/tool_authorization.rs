@@ -55,6 +55,9 @@ struct Seen {
     step: u32,
     end_user: Option<String>,
     waits: u32,
+    /// `ToolContext::attempt`: the earlier starts of the activity, plus 1
+    /// (issue #3020).
+    attempt: u32,
 }
 
 /// A GitHub tool that asks until the account is connected.
@@ -104,6 +107,7 @@ impl Account {
                             .as_ref()
                             .map(|p| p.end_user_id.as_str().to_owned()),
                         waits: ctx.authorization_waits,
+                        attempt: ctx.attempt,
                     });
                     if account.always_ask || !account.connected.load(Ordering::SeqCst) {
                         return Err(AgentError::authorization_required(
@@ -247,6 +251,10 @@ async fn a_call_that_asks_parks_and_runs_again_after_connect() {
         (&seen[1].run_id, &seen[1].call_id, seen[1].step)
     );
     assert_eq!((seen[0].waits, seen[1].waits), (0, 1));
+    // The run after the connect is a new activity, not a re-run of the
+    // first. It has no earlier start, so the re-run guard lets it run
+    // (V13, issue #3020).
+    assert_eq!((seen[0].attempt, seen[1].attempt), (1, 1));
     assert!(seen.iter().all(|s| s.end_user.as_deref() == Some("u-1")));
     assert_eq!(notices.seen().len(), 1, "the resume sends no notice");
     assert_replays(&rt, exec).await;
@@ -336,6 +344,8 @@ async fn a_tool_that_keeps_asking_stops_after_the_bound() {
     );
     let waits: Vec<u32> = account.seen().iter().map(|s| s.waits).collect();
     assert_eq!(waits, (0..=MAX_AUTHORIZATION_WAITS).collect::<Vec<_>>());
+    // Each run after a connect starts for the first time (issue #3020).
+    assert!(account.seen().iter().all(|s| s.attempt == 1));
     // Each wait has its own signal, so a late answer never ends the next.
     let mut unique = signals.clone();
     unique.dedup();

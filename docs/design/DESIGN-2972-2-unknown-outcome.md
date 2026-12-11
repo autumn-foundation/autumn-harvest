@@ -427,6 +427,31 @@ needs a tool that is not confined, not trusted `ReadOnly` and not
 `AgentHarness::rerun_in_doubt(true)` turns the guard off for an app that
 relied on at-least-once runs.
 
+**As built (#3020).**
+
+- `AgentHarness::tool_call_with_starts` takes `earlier_starts`.
+  `agent_tool_call` passes `ctx.earlier_starts()`, and `tool_call_with`
+  passes 0.
+- The guard reads `confined` and the trusted read from the class that the
+  outcome kind reads. That is the live class of an opted-in call, or the
+  class at the base vocab. So the guard and `classify_outcome` agree, and a
+  refused re-run is always `Unknown{Rerun}`.
+- The refused re-run is a fault path, so its kind is set in every mode
+  (M9). The model reads the `outcome_unknown` text of P1.
+- `ToolContext.attempt` is `earlier_starts + 1` on each path that builds a
+  context.
+- An app `ReadOnly` tool is not a trusted read, so it does not run again
+  either. The `ReadOnly` crash case of section 9 sets `rerun_in_doubt(true)`
+  to keep its re-run. A second case shows the refusal without it.
+- On SQLite the tool call runs as its `#[activity]` body, because the
+  closure form gets no context. `sqlite::register` puts the harness in the
+  shared state. A runtime whose shared state the app holds keeps the
+  closure, which counts no earlier start, and logs a warning.
+- The Postgres row of section 9 reads the recorded outcome of the redriven
+  call. The run does not go on after it, because the redrive of an
+  activity leaves the workflow task of the run `FAILED`. That gap is in the
+  engine redrive, not in the guard.
+
 A residual `start_to_close` timeout still fails the run. A
 `ForkEffects::Live` fork and a reset re-run effects under a new execution id,
 so under new keys. They are explicit operator choices. The `mutate` scope

@@ -1,10 +1,14 @@
 //! The agent loop on the embedded SQLite backend.
 //!
-//! The harness lives in process state, and `ctx.state::<T>()` is always `None`
-//! on this backend. [`register`] therefore wraps each harness method in a
-//! closure for `register_activity_with_body`. The closure
+//! The harness lives in process state. [`register`] therefore wraps most
+//! harness methods in a closure for `register_activity_with_body`. The closure
 //! runs the async body with `block_in_place` on the current Tokio runtime, so
 //! drive the runtime from a multi-thread Tokio runtime.
+//!
+//! The tool call is the exception (issue #3020). [`register`] adds the harness
+//! to the shared state of the runtime, and the runtime runs the `#[activity]`
+//! body of the tool call with a context. That context counts the earlier
+//! starts of the call, which the re-run guard reads.
 //!
 //! The model turn registers with `register_activity_with_ledger` instead
 //! (issue #2275). Its closure returns the cost ledger call of the turn, which
@@ -74,13 +78,16 @@ use crate::workflow::{
 /// database must register again before it resumes a run.
 ///
 /// It also adds the harness to the shared state of the runtime, so the
-/// workflow reads the reversibility ceiling (issue #2997). Call
-/// `SqliteRuntime::set_shared_state` before it, never after, because that
-/// call replaces the whole map. A runtime whose map the app still holds
-/// keeps the ceiling `Off`, and the call logs a warning.
+/// workflow reads the reversibility ceiling (issue #2997). The tool-call
+/// activity reads the harness there too, with the earlier starts of its
+/// task (issue #3020). Call `SqliteRuntime::set_shared_state` before it,
+/// never after, because that call replaces the whole map. A runtime whose
+/// map the app still holds keeps the ceiling `Off`. Its tool call counts no
+/// earlier start, so it runs again after a crash. The call logs a warning.
 pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
     let ceiling = harness.rev_ceiling();
-    if rt.insert_shared_state((*harness).clone()).is_err() && ceiling != RevMode::Off {
+    let shared = rt.insert_shared_state((*harness).clone()).is_ok();
+    if !shared && ceiling != RevMode::Off {
         tracing::warn!(
             ?ceiling,
             "the app holds the shared state of the runtime, so the reversibility ceiling stays off"
@@ -141,21 +148,7 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
             Ok((turn, calls))
         })
     });
-    let h = Arc::clone(&harness);
-    // SQLite checks `start_to_close` after the body ends, and an overrun
-    // fails the run. So the call takes that bound as its deadline from the
-    // start of the body, as on Postgres (issue #3018).
-    let attempt = agent_tool_call_info().default_start_to_close;
-    rt.register_activity_with_body(&agent_tool_call_info(), move |input| {
-        let deadline = attempt.and_then(|left| tokio::time::Instant::now().checked_add(left));
-        call(input, |request| {
-            h.tool_call_with(
-                request,
-                tokio_util::sync::CancellationToken::new(),
-                deadline,
-            )
-        })
-    });
+    register_tool_call(rt, &harness, shared);
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_memory_snapshot_info(), move |input| {
         call(input, |scope| h.memory_snapshot(scope))
@@ -181,6 +174,42 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
     register_refine(rt, &harness);
     rt.register_activity_with_body(&agent_precheck_info(), move |input| {
         call(input, |task| harness.precheck_tick(task))
+    });
+}
+
+/// Register the tool-call activity against `harness`.
+///
+/// With the harness in the `shared` state, the runtime runs the
+/// `#[activity]` body. Its context counts the earlier starts of the task,
+/// which a reclaim after a crash raises (issue #3020). The re-run guard of
+/// the harness reads that count, as on Postgres. Its deadline is the
+/// `start_to_close` of the attempt from the claim (issue #3018).
+///
+/// A runtime whose shared state the app holds has no harness there. It runs
+/// a closure with no context instead. That call counts no earlier start, so
+/// a re-run after a crash runs the tool again, and the call logs a warning.
+fn register_tool_call(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>, shared: bool) {
+    if shared {
+        rt.register_activity(&agent_tool_call_info());
+        return;
+    }
+    tracing::warn!(
+        "the app holds the shared state of the runtime, so a tool call that starts again after a crash runs again"
+    );
+    let h = Arc::clone(harness);
+    // SQLite checks `start_to_close` after the body ends, and an overrun
+    // fails the run. So the call takes that bound as its deadline from the
+    // start of the body, as on Postgres (issue #3018).
+    let attempt = agent_tool_call_info().default_start_to_close;
+    rt.register_activity_with_body(&agent_tool_call_info(), move |input| {
+        let deadline = attempt.and_then(|left| tokio::time::Instant::now().checked_add(left));
+        call(input, |request| {
+            h.tool_call_with(
+                request,
+                tokio_util::sync::CancellationToken::new(),
+                deadline,
+            )
+        })
     });
 }
 

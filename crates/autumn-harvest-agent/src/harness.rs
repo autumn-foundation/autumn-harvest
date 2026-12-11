@@ -34,8 +34,8 @@ use crate::policy::{
 };
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
-use crate::reversibility::kernel::CallPath;
-use crate::reversibility::outcome::{classified, refusal_trusted};
+use crate::reversibility::kernel::{CallPath, may_execute};
+use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
 use crate::reversibility::{
     BASE_VOCAB, CallClass, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind, RevMode,
     RevTurn, Waiver, WaiverRefused, check_ceiling, check_waiver, confined, recheck, recorded_class,
@@ -215,6 +215,9 @@ pub struct AgentHarness {
     /// The highest reversibility mode that a run of this worker may use
     /// (issue #2997). It is `Off` unless the app raises it.
     reversibility_ceiling: RevMode,
+    /// The re-run guard of a tool call is off (issue #3020). It is `false`
+    /// unless the app sets it.
+    rerun_in_doubt: bool,
     /// The app-level operator waivers (issue #3001). A task waiver counts
     /// only when this list or a registered profile holds an equal one.
     waivers: Vec<Waiver>,
@@ -246,6 +249,7 @@ impl AgentHarness {
             score_timeout: DEFAULT_SCORE_TIMEOUT,
             overlays: None,
             reversibility_ceiling: RevMode::Off,
+            rerun_in_doubt: false,
             waivers: Vec::new(),
             tools: Vec::new(),
             policy: Arc::new(AllowAll),
@@ -297,6 +301,23 @@ impl AgentHarness {
     #[must_use]
     pub const fn enforce_ceiling_for_tests(mut self) -> Self {
         self.reversibility_ceiling = RevMode::Enforce;
+        self
+    }
+
+    /// Run a tool call again after a re-dispatch, even when its earlier
+    /// start may have acted (issue #3020).
+    ///
+    /// A crash, a reclaim, a lease giveback or a redrive can start a tool
+    /// call again. By default the harness then runs only a call whose
+    /// repeat is safe: a confined tool, a trusted read or an idempotent
+    /// tool. Any other call ends as an unknown outcome with the cause
+    /// `Rerun`, and the model reads [`OUTCOME_UNKNOWN`].
+    ///
+    /// Set `true` only for an app that relies on at-least-once tool runs.
+    /// The guard then stays off in every mode, and a write can run twice.
+    #[must_use]
+    pub const fn rerun_in_doubt(mut self, rerun: bool) -> Self {
+        self.rerun_in_doubt = rerun;
         self
     }
 
@@ -1750,6 +1771,10 @@ impl AgentHarness {
     /// its tool is confined or a trusted read. The model then reads
     /// [`OUTCOME_UNKNOWN`], in every mode.
     ///
+    /// It is the first start of the call. A backend that counts the earlier
+    /// starts of the activity calls
+    /// [`tool_call_with_starts`](Self::tool_call_with_starts) instead.
+    ///
     /// # Errors
     ///
     /// The errors of [`tool_call`](Self::tool_call).
@@ -1758,6 +1783,32 @@ impl AgentHarness {
         request: ToolCallRequest,
         cancel: CancellationToken,
         deadline: Option<tokio::time::Instant>,
+    ) -> Result<ToolOutcome, String> {
+        self.tool_call_with_starts(request, cancel, deadline, 0)
+            .await
+    }
+
+    /// Run one tool call after `earlier_starts` earlier starts of its
+    /// activity (issue #3020).
+    ///
+    /// `agent_tool_call` passes `ActivityContext::earlier_starts`. The tool
+    /// reads `earlier_starts + 1` in [`ToolContext::attempt`].
+    ///
+    /// A re-run whose earlier start may have acted does not run. That is a
+    /// call with an earlier start whose tool is not confined, not a trusted
+    /// read and not idempotent. Its outcome is `Unknown` with the cause
+    /// `Rerun`, in every mode, and the model reads [`OUTCOME_UNKNOWN`].
+    /// [`rerun_in_doubt`](Self::rerun_in_doubt) turns the guard off.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`tool_call`](Self::tool_call).
+    pub async fn tool_call_with_starts(
+        &self,
+        request: ToolCallRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+        earlier_starts: u32,
     ) -> Result<ToolOutcome, String> {
         let mut builtins = self.builtins_labelled(
             request.memory_scope.as_ref(),
@@ -1790,12 +1841,18 @@ impl AgentHarness {
             .rev
             .as_ref()
             .map(|rev| recorded_class(Some(tool), rev.vocab));
+        let started = Started {
+            cancel,
+            deadline,
+            earlier_starts,
+        };
         let ended = self
-            .resolved_call(tool, live.as_ref(), request, cancel, deadline)
+            .resolved_call(tool, live.as_ref(), request, started)
             .await?;
         let mut outcome = ended.outcome;
-        // The timeout (P1, issue #3018) and the failed save (P2, issue
-        // #3019) are fault paths. They record their kind in every mode (M9).
+        // The timeout (P1, issue #3018), the failed save (P2, issue #3019)
+        // and the refused re-run (P3, issue #3020) are fault paths. They
+        // record their kind in every mode (M9).
         // A call with no opt-in reads the class of its tool for the trusted
         // bases, and records no class.
         let fault = ended.fault;
@@ -1810,7 +1867,8 @@ impl AgentHarness {
                 tool.reconciles(),
                 ended.attempt,
             );
-            if ended.path == CallPath::Timeout && kind == OutcomeKind::Unknown {
+            let unknown_text = matches!(ended.path, CallPath::Timeout | CallPath::Rerun);
+            if unknown_text && kind == OutcomeKind::Unknown {
                 outcome.content = self.unknown_content(tool.name());
             }
             outcome.kind = Some(kind);
@@ -1834,65 +1892,40 @@ impl AgentHarness {
     /// of an opted-in call.
     ///
     /// The second checks of the decision run first. The reversibility
-    /// re-check runs last, before `execute` (issue #3000). The result names
+    /// re-check runs last among them (issue #3000). The re-run guard then
+    /// runs before the open of the workspace (issue #3020). The result names
     /// the arm that ended the call, for its outcome kind (issue #3017).
     async fn resolved_call(
         &self,
         tool: &dyn Tool,
         live: Option<&CallClass>,
         request: ToolCallRequest,
-        cancel: CancellationToken,
-        deadline: Option<tokio::time::Instant>,
+        started: Started,
     ) -> Result<Ended, String> {
+        let Started {
+            cancel,
+            deadline,
+            earlier_starts,
+        } = started;
+        if let Some(refused) = self.second_checks(tool, live, &request) {
+            return Ok(refused);
+        }
         let call = request.call;
-        // A live probe runs only its effects (issue #2378). The check is in
-        // the activity, so no policy decision can change it.
-        if let Some(effects) = &request.probe_effects
-            && (!effects.contains(&tool.effect()) || tool.name() == MEMORY_TOOL)
-        {
-            // The memory of the scope belongs to the source. A note would
-            // show in the prompt of each later run, so a probe never writes
-            // one, as for the workspace head.
-            return Ok(Ended::refused(ToolOutcome::probe_refused(tool.effect())));
-        }
-        // A second check of the read-only rule. The decision and the call can
-        // run on workers with different tool lists, for example in a deploy.
-        if request.read_only && tool.effect() >= ToolEffect::Write {
-            return Ok(Ended::refused(
-                self.error_outcome("this run may only read data"),
-            ));
-        }
-        // The same reason applies to the effect set of a draw (issue #2439).
-        if let Some(effects) = &request.allowed_effects
-            && !effects.contains(&tool.effect())
-        {
-            return Ok(Ended::refused(
-                self.error_outcome(&effect_refusal(tool.effect())),
-            ));
-        }
-        // The same reason applies to the flow labels. A tool that gained a
-        // label after the decision did not pass the flow rules with it.
-        if let Some(recorded) = &request.labels
-            && !call_labels(Some(tool)).is_subset(recorded)
-        {
-            return Ok(Ended::refused(self.error_outcome(
-                "the tool labels changed after the decision; call the tool again",
-            )));
-        }
-        // The decision read the bound on another worker. Under `Enforce` a
-        // live class above it does not run. Under `Shadow` the call runs,
-        // and its outcome records the excess.
-        if let Some(refusal) = request
-            .rev
-            .as_ref()
-            .zip(live)
-            .and_then(|(rev, live)| recheck(rev, live))
-        {
-            return Ok(Ended::refused(self.error_outcome(refusal)));
-        }
         // A built-in wins a name clash, so this is the skill tool.
         if let Some(lookup) = request.skill.filter(|_| tool.name() == LOAD_SKILL_TOOL) {
             return Ok(self.skill_outcome(lookup, &call.arguments));
+        }
+        // A re-dispatch runs the call again (P3, issue #3020). The earlier
+        // start may have acted, so only a safe repeat runs. The guard runs
+        // before the open, so a refused re-run loads no workspace.
+        let attempt = earlier_starts.saturating_add(1);
+        if !self.may_run_again(tool, live, earlier_starts) {
+            return Ok(Ended {
+                outcome: self.error_outcome(RERUN_REFUSAL),
+                path: CallPath::Rerun,
+                attempt,
+                fault: true,
+            });
         }
         // A read-only run can read the files but never moves the head. A call
         // that changes them there is an error (issue #2692). A probe never moves it either, because the head belongs to the
@@ -1918,6 +1951,7 @@ impl AgentHarness {
             principal: request.principal,
             authorization_waits: request.authorization_waits,
             approval: request.approval,
+            attempt,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let ended = bounded(tool.execute(call.arguments, &ctx), budget, &call_cancel).await;
@@ -1969,6 +2003,92 @@ impl AgentHarness {
             attempt: ctx.attempt,
             fault,
         })
+    }
+
+    /// The second checks of the decision, in the tool-call activity. Each
+    /// refusal is a harness refusal before dispatch: basis 1.
+    ///
+    /// The decision and the call can run on workers with different tool
+    /// lists, for example in a deploy. So the activity checks again.
+    fn second_checks(
+        &self,
+        tool: &dyn Tool,
+        live: Option<&CallClass>,
+        request: &ToolCallRequest,
+    ) -> Option<Ended> {
+        // A live probe runs only its effects (issue #2378). The check is in
+        // the activity, so no policy decision can change it.
+        if let Some(effects) = &request.probe_effects
+            && (!effects.contains(&tool.effect()) || tool.name() == MEMORY_TOOL)
+        {
+            // The memory of the scope belongs to the source. A note would
+            // show in the prompt of each later run, so a probe never writes
+            // one, as for the workspace head.
+            return Some(Ended::refused(ToolOutcome::probe_refused(tool.effect())));
+        }
+        // A second check of the read-only rule. The decision and the call can
+        // run on workers with different tool lists, for example in a deploy.
+        if request.read_only && tool.effect() >= ToolEffect::Write {
+            return Some(Ended::refused(
+                self.error_outcome("this run may only read data"),
+            ));
+        }
+        // The same reason applies to the effect set of a draw (issue #2439).
+        if let Some(effects) = &request.allowed_effects
+            && !effects.contains(&tool.effect())
+        {
+            return Some(Ended::refused(
+                self.error_outcome(&effect_refusal(tool.effect())),
+            ));
+        }
+        // The same reason applies to the flow labels. A tool that gained a
+        // label after the decision did not pass the flow rules with it.
+        if let Some(recorded) = &request.labels
+            && !call_labels(Some(tool)).is_subset(recorded)
+        {
+            return Some(Ended::refused(self.error_outcome(
+                "the tool labels changed after the decision; call the tool again",
+            )));
+        }
+        // The decision read the bound on another worker. Under `Enforce` a
+        // live class above it does not run. Under `Shadow` the call runs,
+        // and its outcome records the excess.
+        if let Some(refusal) = request
+            .rev
+            .as_ref()
+            .zip(live)
+            .and_then(|(rev, live)| recheck(rev, live))
+        {
+            return Some(Ended::refused(self.error_outcome(refusal)));
+        }
+        None
+    }
+
+    /// Whether a call to `tool` may run after `earlier_starts` earlier
+    /// starts (V11, issue #3020).
+    ///
+    /// A first start always runs, and so does each start under
+    /// [`rerun_in_doubt`](Self::rerun_in_doubt). A re-run reads the trusted
+    /// bases from the class that its outcome kind reads. That is the live
+    /// class of an opted-in call, or the class at the base vocab.
+    fn may_run_again(
+        &self,
+        tool: &dyn Tool,
+        live: Option<&CallClass>,
+        earlier_starts: u32,
+    ) -> bool {
+        if earlier_starts == 0 || self.rerun_in_doubt {
+            return true;
+        }
+        let class = live
+            .cloned()
+            .unwrap_or_else(|| recorded_class(Some(tool), BASE_VOCAB));
+        may_execute(
+            earlier_starts,
+            class.confined,
+            trusted_read(&class),
+            tool.idempotent(),
+        )
     }
 
     /// The outcome of a call whose tool returned `output`, and its path.
@@ -2708,6 +2828,10 @@ fn workspace_failure(err: &AgentError) -> String {
 /// exists. [`ToolContext::new`] starts at the same value.
 const FIRST_ATTEMPT: u32 = 1;
 
+/// The error text of a refused re-run (issue #3020). The tool-call
+/// activity replaces it with the text of an unknown outcome.
+const RERUN_REFUSAL: &str = "the call started before and may have taken effect";
+
 /// A deadline shorter than this many reserves keeps a share of the time
 /// left as its reserve instead (issue #3018).
 const RESERVE_SHARE: u32 = 4;
@@ -2737,6 +2861,14 @@ async fn bounded<T>(
     Err(TimedOut)
 }
 
+/// The attempt of one tool call: its cancellation, its deadline and the
+/// count of the earlier starts of its activity (issue #3020).
+struct Started {
+    cancel: CancellationToken,
+    deadline: Option<tokio::time::Instant>,
+    earlier_starts: u32,
+}
+
 /// How one resolved call ended (issue #3017).
 ///
 /// The tool-call activity reads the kind of an opted-in call from `path`.
@@ -2747,8 +2879,8 @@ struct Ended {
     path: CallPath,
     /// The attempt of the call. Only an unknown outcome records it.
     attempt: u32,
-    /// The call ended on a fault path: the timeout P1 or the failed save
-    /// P2. Its kind is recorded in every mode (M9).
+    /// The call ended on a fault path: the timeout P1, the failed save P2
+    /// or the refused re-run P3. Its kind is recorded in every mode (M9).
     fault: bool,
 }
 

@@ -17,8 +17,8 @@
 //! A task with no opt-in, or with an opt-in of `Off`, asks nothing. So its
 //! history keeps the bytes of a run from before the patch. A run in flight
 //! at the deploy meets no marker where the patch asks, so it stays `Off`.
-//! In the same way, a run that read its mode before phase 2 meets no
-//! phase 2 marker, so it keeps the phase 1 behaviour to its end.
+//! A run that read its mode before phase 2 meets no phase 2 marker in the
+//! same way. So it keeps the phase 1 behaviour to its end.
 
 use autumn_harvest::context::WorkflowContext;
 
@@ -36,8 +36,10 @@ pub const REVERSIBILITY_PATCH: &str = "agent_reversibility";
 pub const REVERSIBILITY_PROBE: &str = "agent.reversibility.probe";
 
 /// The patch that gates the phase 2 commands of a run or an op (hub
-/// section 2.2, issue #3021): the reconcile activity, the pending gate, the
-/// outcome mapping and the approval name of a tool call.
+/// section 2.2, issue #3021).
+///
+/// The commands are the reconcile activity, the pending gate, the outcome
+/// mapping and the approval name of a tool call.
 ///
 /// A run asks it after the mode, only when the mode is not `Off`. So an
 /// opted-in run under a ceiling of `Off` records the mode marker only. A

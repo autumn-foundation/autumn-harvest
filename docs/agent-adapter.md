@@ -724,10 +724,14 @@ and the deadline of its attempt:
 activity does. A cancelled run stops with its cleanup grace. A run that
 cannot finish before the deadline is refused before it starts.
 
-The SQLite backend runs the tool call in a closure with no activity context.
-There the token of the activity never fires. The call takes the
-`start_to_close` of `agent_tool_call` as its deadline, counted from the
-start of the body, because SQLite checks that bound after the body ends.
+On the SQLite backend, `sqlite::register` puts the harness in the shared
+state of the runtime, and the runtime runs the `#[activity]` body of the
+tool call with a context (issue #3020). The deadline is the
+`start_to_close` of `agent_tool_call` from the claim. A runtime whose
+shared state the app holds runs the call in a closure with no activity
+context instead. There the token of the activity never fires. The call
+takes the same bound as its deadline, counted from the start of the body,
+because SQLite checks that bound after the body ends.
 
 ### The in-activity timeout of a tool call (issue #3018)
 
@@ -754,6 +758,30 @@ on the timed-out outcome too, because a fault changes the outcome anyway.
 The model can still call the tool again under a new call id. Only the
 `Enforce` pending gate of a later step asks before that call.
 
+### A re-dispatch of a tool call (issue #3020)
+
+A crash, an orphan reclaim, a lease giveback or a DLQ redrive can start a
+tool call again. `agent_tool_call` passes `ActivityContext::earlier_starts`
+to `AgentHarness::tool_call_with_starts`. A call with an earlier start
+runs only when a repeat is safe:
+
+- the tool is confined, such as the microVM sandbox with no network;
+- the tool is a trusted read, a `ReadOnly` built-in on the fixed list; or
+- the tool declares `idempotent()`.
+
+Any other call does not run, because its earlier start may have acted. It
+is `Unknown` with the cause `rerun`, and the model reads the
+`outcome_unknown` text above. The guard runs after the harness checks and
+before the open of the workspace. This applies in every mode.
+
+`ToolContext::attempt` is `earlier_starts + 1`. A tool that runs again
+reads 2 or more, and can look up its earlier effect by its key. A run after
+a connect wait is a new activity, so it reads 1.
+
+An app that relied on at-least-once tool runs sets
+`AgentHarness::rerun_in_doubt(true)`. The guard then stays off, and a write
+can run twice.
+
 Build a context with `ToolContext::new`, and set the other fields after it.
 A struct literal breaks each time a field is added.
 
@@ -763,17 +791,21 @@ A struct literal breaks each time a field is added.
 |---|---|
 | Nothing | Nothing runs again. |
 | A model call | That one call is sent again. Providers take no idempotency key. |
-| A tool call | That one call runs again. Use `ToolContext::run_id`, `step` and `call_id` as an idempotency key. |
+| A tool call | That one call starts again. It runs only when its tool is confined, a trusted read or idempotent, and reads `ToolContext::attempt` 2. Any other call reads `outcome_unknown` (issue #3020). Use `ToolContext::run_id`, `step` and `call_id` as an idempotency key. |
 | An approval wait | The wait resumes. Its deadline is durable. |
 
-Two tests prove the model-call and tool-call rows. Each one runs its own
-binary as a child, which calls `abort` in the middle of the loop. The parent
-opens the same database and finishes the run. A log that both processes write
-shows what ran in each process.
+The tests of `tests/crash_resume.rs` prove the model-call and tool-call rows.
+Each one runs its own binary as a child, which calls `abort` in the middle of
+the loop. The parent opens the same database and finishes the run. A log that
+both processes write shows what ran in each process.
 
 - `crash_mid_loop_resumes_without_rerunning_completed_calls` aborts inside the
-  second tool call. In the parent, only that tool call and the last model call
-  run.
+  second tool call, under `rerun_in_doubt(true)`. In the parent, only that
+  tool call and the last model call run.
+- `a_write_cut_off_by_a_crash_does_not_run_again` aborts inside a plain
+  write. In the parent, only the last model call runs, and the model reads
+  `outcome_unknown`. `an_idempotent_write_runs_again_at_attempt_two` runs the
+  call again.
 - `crash_inside_a_model_call_resends_only_that_call` aborts inside the second
   model call. In the parent, only that model call and what follows it run.
 

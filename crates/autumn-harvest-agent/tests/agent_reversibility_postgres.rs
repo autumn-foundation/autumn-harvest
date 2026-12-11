@@ -1,0 +1,373 @@
+//! The re-run guard of a tool call on a real Postgres worker (P3, issue
+//! #3020).
+//!
+//! A quarantine and a redrive start a tool call again. The redriven row
+//! starts at attempt 1, so `attempt` alone misses the earlier start.
+//! `ActivityContext::earlier_starts` counts it from the history, and the
+//! harness then refuses a second run of a plain write.
+//!
+//! The test builds a real history. A first worker runs the model turn, and
+//! the call parks for an approval. A second worker polls only the workflow
+//! queue, so the approved tool call waits on the `default` queue. The test
+//! claims it and appends its start as a worker that then dies. A sweep at
+//! threshold 1 quarantines it, and a redrive enqueues it again. A third
+//! worker then runs the redriven call.
+//!
+//! The test reads the recorded outcome of that call. The run does not go
+//! on after it. The redrive of an activity leaves the workflow task of the
+//! run `FAILED`, so no wake finds a parked task. That gap is in the engine,
+//! not in the guard.
+//!
+//! The test uses `HARVEST_TEST_DATABASE_URL` when it is set. Point it at a
+//! dedicated database, and pass `--test-threads=1`. The sweep scans the
+//! whole database. Without the variable, the test starts a Postgres
+//! container.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use autumn_harvest::event::WorkflowEvent;
+use autumn_harvest::models::TaskQueueItem;
+use autumn_harvest::payload_codec::PayloadCodecs;
+use autumn_harvest::queue;
+use autumn_harvest::schema::{harvest_dead_letters, harvest_task_queue};
+use autumn_harvest::telemetry::NoOpMetrics;
+use autumn_harvest::worker::{DbPool, Worker, WorkerRuntimeConfig};
+use autumn_harvest::{ExecutionId, HarvestBuilder, ShardId, WorkerConfig, migrate, store};
+use autumn_harvest_agent::postgres::{self, PostgresAgents, RunState};
+use autumn_harvest_agent::reversibility::{OUTCOME_UNKNOWN, OutcomeKind, UnknownCause};
+use autumn_harvest_agent::{
+    AgentHarness, AgentTask, Approval, Rule, ToolEffect, ToolOutcome, ToolRules,
+};
+use common::{Recorder, ScriptedModel, calls, recorded_tool};
+use diesel::prelude::*;
+use diesel_async::pooled_connection::AsyncDieselConnectionManager;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+use serde_json::{Value, json};
+use testcontainers::{ContainerAsync, ImageExt};
+use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::runners::AsyncRunner;
+
+/// How long a test waits for a worker.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// The queue of the agent activities, which name no queue of their own.
+const ACTIVITY_QUEUE: &str = "default";
+
+/// The name of the tool-call activity.
+const TOOL_CALL: &str = "agent_tool_call";
+
+/// A migrated database, and the container that serves it, if any.
+async fn database() -> (String, Option<ContainerAsync<Postgres>>) {
+    let (url, container) = if let Ok(url) = std::env::var("HARVEST_TEST_DATABASE_URL") {
+        (url, None)
+    } else {
+        let container = Postgres::default()
+            .with_tag("16")
+            .start()
+            .await
+            .expect("postgres container should start");
+        let host = container.get_host().await.expect("container host");
+        let port = container
+            .get_host_port_ipv4(5432)
+            .await
+            .expect("container port");
+        (
+            format!("postgres://postgres:postgres@{host}:{port}/postgres"),
+            Some(container),
+        )
+    };
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    migrate::apply_to_connection(&mut conn, &migrate::embedded())
+        .await
+        .expect("migrate");
+    (url, container)
+}
+
+fn pool(url: &str) -> DbPool {
+    let manager = AsyncDieselConnectionManager::<AsyncPgConnection>::new(url);
+    deadpool::managed::Pool::builder(manager)
+        .max_size(16)
+        .build()
+        .expect("pool")
+}
+
+/// A name that no earlier test or run used, so a reused database works.
+fn unique(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |at| at.as_nanos());
+    format!("{prefix}-{nanos}")
+}
+
+/// A running worker. Dropping it stops the worker.
+struct Running {
+    worker: Arc<Worker>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Running {
+    /// Stop the worker and wait for its end.
+    async fn stop(self) {
+        self.worker.shutdown();
+        let _ = tokio::time::timeout(LIMIT, async {
+            while !self.handle.is_finished() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.worker.shutdown();
+        self.handle.abort();
+    }
+}
+
+/// Start a worker of the agent workflows that polls `queues`, with
+/// `harness`.
+fn run_worker(url: &str, queues: &[&str], harness: AgentHarness) -> Running {
+    let mut config = WorkerConfig::default()
+        .with_queues(queues.iter().copied())
+        .with_shard_assignments([ShardId::new(0)]);
+    config.max_concurrent_workflows = 8;
+    config.max_concurrent_activities = 8;
+    let (registry, _dags, _schedules, config) = postgres::register(HarvestBuilder::new(), harness)
+        .worker(config)
+        .build()
+        .into_worker_parts();
+    let mut runtime = WorkerRuntimeConfig::from(config);
+    runtime.poll_interval = Duration::from_millis(25);
+    let worker = Arc::new(Worker::new(runtime, Arc::new(registry)).expect("worker"));
+    let handle = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        let pool = pool(url);
+        async move { worker.run(&pool).await }
+    });
+    Running { worker, handle }
+}
+
+/// A harness whose `send` tool is a plain write that asks for an approval.
+fn harness(model: Arc<ScriptedModel>, sends: &Arc<Recorder>) -> AgentHarness {
+    AgentHarness::new(model)
+        .tool(recorded_tool("send", ToolEffect::Write, sends))
+        .policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
+        ))
+}
+
+/// The task rows of the tool call of `exec`, oldest first.
+async fn tool_call_rows(conn: &mut AsyncPgConnection, exec: ExecutionId) -> Vec<TaskQueueItem> {
+    harvest_task_queue::table
+        .filter(harvest_task_queue::workflow_exec_id.eq(Some(exec.as_uuid())))
+        .filter(harvest_task_queue::task_type.eq("activity"))
+        .order(harvest_task_queue::created_at.asc())
+        .select(TaskQueueItem::as_select())
+        .load(conn)
+        .await
+        .expect("load the activity rows")
+        .into_iter()
+        .filter(|row| row.activity_name.as_deref() == Some(TOOL_CALL))
+        .collect()
+}
+
+/// Wait for the pending tool call of `exec`.
+async fn pending_tool_call(conn: &mut AsyncPgConnection, exec: ExecutionId) -> TaskQueueItem {
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    loop {
+        if let Some(row) = tool_call_rows(conn, exec)
+            .await
+            .into_iter()
+            .find(|row| row.state == "PENDING")
+        {
+            return row;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the tool call was not scheduled in time"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The outcome of each completed tool call in `events`.
+fn tool_outcomes(events: &[WorkflowEvent]) -> Vec<ToolOutcome> {
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityScheduled {
+                activity_id, name, ..
+            } if name == TOOL_CALL => Some(*activity_id),
+            _ => None,
+        })
+        .collect();
+    events
+        .iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::ActivityCompleted {
+                activity_id,
+                output,
+            } if calls.contains(activity_id) => {
+                Some(serde_json::from_value(output.clone()).expect("a tool outcome"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Claim `pending` as a worker that appends its start and dies. A sweep at
+/// threshold 1 then quarantines it. Returns the id of its dead letter.
+async fn start_and_quarantine(
+    conn: &mut AsyncPgConnection,
+    exec: ExecutionId,
+    pending: &TaskQueueItem,
+) -> autumn_harvest::uuid::Uuid {
+    // A worker claims the call, appends its start, and dies.
+    let dead = unique("rev-dead");
+    let claimed = queue::claim_task_by_id_on_shard(
+        conn,
+        pending.id,
+        &[ACTIVITY_QUEUE.to_owned()],
+        &dead,
+        "",
+        None,
+        &[],
+        &[],
+        None,
+    )
+    .await
+    .expect("claim the tool call")
+    .expect("the tool call is claimable");
+    let started = autumn_harvest::worker::append_activity_started_for_test(
+        conn,
+        &claimed,
+        exec,
+        TOOL_CALL,
+        &dead,
+        &PayloadCodecs::default(),
+    )
+    .await
+    .expect("append ActivityStarted");
+    assert!(started.is_some(), "the start appends ActivityStarted");
+
+    // A threshold of 1 quarantines the orphan on its first strike.
+    let summary = autumn_harvest::poison_pill::reclaim_orphaned_tasks(
+        conn,
+        1,
+        60,
+        None,
+        &NoOpMetrics,
+        &PayloadCodecs::default(),
+    )
+    .await
+    .expect("quarantine the orphan");
+    assert!(summary.quarantined >= 1, "the orphan is quarantined");
+    harvest_dead_letters::table
+        .filter(harvest_dead_letters::workflow_exec_id.eq(Some(exec.as_uuid())))
+        .select(harvest_dead_letters::id)
+        .first(conn)
+        .await
+        .expect("the quarantine writes a dead letter")
+}
+
+/// The record row of issue #3020. A tool call that a dead worker started,
+/// then a quarantine at threshold 1 and a redrive: the redriven call sees
+/// the earlier start and does not run the tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redriven_write_does_not_run_again() {
+    let (url, _container) = database().await;
+    let queue = unique("rev-redrive");
+    let sends = Arc::new(Recorder::default());
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let pg = PostgresAgents::single(pool(&url)).with_queue(&queue);
+
+    // The model turn runs, and the call parks for an approval.
+    let first = ScriptedModel::new(vec![calls(&[("s1", "send", json!({"to": "a"}))], 3)]);
+    let worker = run_worker(&url, &[&queue, ACTIVITY_QUEUE], harness(first, &sends));
+    let exec = postgres::start(&pg, &AgentTask::new("Send it."))
+        .await
+        .unwrap();
+    let RunState::WaitingSignal(signal) = postgres::wait_run(&pg, exec, LIMIT).await.unwrap()
+    else {
+        panic!("the run should wait for an approval");
+    };
+    worker.stop().await;
+
+    // A worker of the workflow queue only schedules the approved call.
+    let scheduler = run_worker(
+        &url,
+        &[&queue],
+        harness(ScriptedModel::new(Vec::new()), &sends),
+    );
+    postgres::decide(&pg, exec, &signal, &Approval::Approve)
+        .await
+        .unwrap();
+    let pending = pending_tool_call(&mut conn, exec).await;
+    scheduler.stop().await;
+
+    let dead_letter = start_and_quarantine(&mut conn, exec, &pending).await;
+    let outcome = autumn_harvest::dlq::redrive_dead_letter(&mut conn, dead_letter, None, None)
+        .await
+        .expect("redrive the dead letter");
+    assert!(
+        matches!(outcome, autumn_harvest::dlq::RedriveOutcome::Redriven(_)),
+        "{outcome:?}"
+    );
+    let redriven = pending_tool_call(&mut conn, exec).await;
+    assert!(redriven.activity_id.is_none(), "a redriven row has no id");
+    assert_eq!(redriven.attempt, 0, "a redriven row starts again");
+
+    // The redriven call sees the earlier start, so the write never runs.
+    let _worker = run_worker(
+        &url,
+        &[&queue, ACTIVITY_QUEUE],
+        harness(ScriptedModel::new(Vec::new()), &sends),
+    );
+    let outcome = settled_tool_call(&mut conn, exec).await;
+    assert!(sends.runs().is_empty(), "the write never ran");
+    assert!(outcome.is_error);
+    let content: Value = serde_json::from_str(&outcome.content).unwrap();
+    assert_eq!(content["error"], json!(OUTCOME_UNKNOWN), "{content}");
+
+    // The activity result records the unknown outcome with no opt-in.
+    assert_eq!(outcome.kind, Some(OutcomeKind::Unknown));
+    let facts = outcome.unknown.expect("the facts of the unknown outcome");
+    assert_eq!(facts.cause, UnknownCause::Rerun);
+    assert_eq!(
+        facts.attempt, 2,
+        "one earlier start, so the re-run is attempt 2"
+    );
+    let history = store::load_history(&mut conn, exec).await.unwrap();
+    let starts = history
+        .events
+        .iter()
+        .filter(|event| matches!(event, WorkflowEvent::ActivityStarted { .. }))
+        .count();
+    assert_eq!(
+        starts, 4,
+        "the model turn, the notice, the dead start and the redriven start"
+    );
+}
+
+/// Wait for the completed tool call of `exec`, and return its outcome.
+async fn settled_tool_call(conn: &mut AsyncPgConnection, exec: ExecutionId) -> ToolOutcome {
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    loop {
+        let history = store::load_history(conn, exec).await.unwrap();
+        if let Some(outcome) = tool_outcomes(&history.events).pop() {
+            return outcome;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the redriven tool call did not complete in time: {:#?}",
+            history.events
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

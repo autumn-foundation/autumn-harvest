@@ -129,6 +129,8 @@ mod reconcile;
 #[cfg(test)]
 mod refused_tests;
 #[cfg(test)]
+mod rerun_tests;
+#[cfg(test)]
 mod timeout_tests;
 mod turn;
 mod unit;

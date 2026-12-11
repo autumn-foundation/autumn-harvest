@@ -313,6 +313,12 @@ required-features = ["sqlite"]
 name = "postgres_agents"
 required-features = ["postgres"]
 
+# The re-run guard of a tool call after a quarantine and a redrive (issue
+# #3020).
+[[test]]
+name = "agent_reversibility_postgres"
+required-features = ["postgres"]
+
 [[test]]
 name = "episodes"
 required-features = ["sqlite"]
