@@ -123,7 +123,7 @@ impl SqliteRuntime {
             return Err(SqliteError::UnknownDag(dag_name.to_string()));
         }
         let input = conf.unwrap_or(Value::Null);
-        check_input_cap(&input)?;
+        check_input_cap(&input, self.input_cap(dag_name))?;
         let now = (self.now_fn)().as_millisecond();
         self.ensure_dag_schedule(dag_name, now)?;
         let config = self.start_config(dag_name, now)?;
@@ -155,6 +155,7 @@ impl SqliteRuntime {
             started_at: now,
             fields: RunFields::default(),
             input_check: None,
+            admission: self.workflow_policies.get(dag_name).map(|p| &p.admission),
         };
         let outcome = start_in_tx(
             &tx,

@@ -677,9 +677,11 @@ pub fn set_start_fields(
     Ok(())
 }
 
-/// Copy the fields a successor inherits from `from` to `to`: the memo and
-/// the search attributes (issue #2027), and the schedule (issue #2031). A
-/// continue-as-new and a workflow retry are the same logical run.
+/// Copy the fields a successor inherits from `from` to `to`.
+///
+/// They are the memo and the search attributes (issue #2027), the schedule
+/// (issue #2031), and the concurrency and quota keys. A continue-as-new and
+/// a workflow retry are the same logical run.
 pub fn copy_inherited_fields(
     conn: &Connection,
     from: ExecutionId,
@@ -687,8 +689,9 @@ pub fn copy_inherited_fields(
 ) -> SqliteResult<()> {
     conn.prepare_cached(
         "UPDATE harvest_executions SET \
-           (memo, search_attrs, schedule_name) = \
-           (SELECT memo, search_attrs, schedule_name FROM harvest_executions WHERE exec_id = ?1) \
+           (memo, search_attrs, schedule_name, concurrency_key, quota_key) = \
+           (SELECT memo, search_attrs, schedule_name, concurrency_key, quota_key \
+              FROM harvest_executions WHERE exec_id = ?1) \
          WHERE exec_id = ?2",
     )?
     .execute(params![from.to_string(), to.to_string()])?;

@@ -17,6 +17,7 @@ use super::ci_run_coverage::{
 
 const FUZZ_CARGO_TOML: &str = include_str!("../../../../fuzz/Cargo.toml");
 const FUZZ_SMOKE_RS: &str = include_str!("../../../../xtask/src/dev/fuzz_smoke.rs");
+const FUZZ_RS: &str = include_str!("../../../../xtask/src/ci/fuzz.rs");
 const NIGHTLY: &str = ".github/workflows/fuzz-nightly.yml";
 const CI: &str = ".github/workflows/ci.yml";
 
@@ -26,8 +27,11 @@ const CORPUS_PATH: &str = "fuzz/corpus/${{ matrix.target }}";
 /// The artifact name that the upload step must use.
 const CORPUS_ARTIFACT: &str = "fuzz-corpus-${{ matrix.target }}";
 
-/// The same artifact name, as the restore script spells it.
-const CORPUS_ARTIFACT_SH: &str = "fuzz-corpus-${TARGET}";
+/// The step that restores the corpus.
+const RESTORE_RUN: &str = "cargo xtask ci fuzz restore";
+
+/// The step that fuzzes the target.
+const FUZZ_RUN: &str = "cargo xtask ci fuzz run";
 
 /// The `name` of each `[[bin]]` in `fuzz/Cargo.toml`.
 fn cargo_targets(toml: &str) -> BTreeSet<String> {
@@ -89,33 +93,27 @@ fn matrix_targets(job: &serde_yaml::Value) -> BTreeSet<String> {
 ///
 /// The corpus lives in a run artifact, not in the actions cache. The CI
 /// build caches fill the cache, and GitHub evicted a corpus entry within
-/// minutes. The restore script downloads the newest artifact of the same
-/// name. It must skip artifacts of a fork run, so a fork cannot seed the
-/// nightly, and it needs `actions: read`. The upload must run also after a
+/// minutes. `cargo xtask ci fuzz restore` downloads the newest artifact of
+/// the same name. It skips artifacts of a fork run, so a fork cannot seed
+/// the nightly. Its unit tests prove that, and the fuzz step reads the seeds
+/// (see [`the_fuzz_commands_keep_the_corpus_cycle`]). It needs `actions:
+/// read`. The upload must run also after a
 /// failed step, so a crash does not discard the corpus that the run grew. It
 /// must overwrite, so a re-run attempt can upload again. The fuzz step must
 /// not hide its own failure.
 fn persists_the_corpus(job: &serde_yaml::Value) -> bool {
     let steps = steps(job);
-    let restore = steps.iter().position(|s| {
-        let run = str_at(s, &["run"]);
-        run.contains("gh run download")
-            && run.contains(CORPUS_ARTIFACT_SH)
-            && run.contains("fuzz/corpus/${TARGET}")
-            && run.contains("head_repository_id")
-    });
+    let restore = steps
+        .iter()
+        .position(|s| str_at(s, &["run"]).trim() == RESTORE_RUN);
     let save = steps.iter().position(|s| {
         str_at(s, &["uses"]).starts_with("actions/upload-artifact@")
             && str_at(s, &["with", "path"]) == CORPUS_PATH
             && str_at(s, &["with", "name"]) == CORPUS_ARTIFACT
     });
-    let fuzz = steps.iter().position(|s| {
-        let run = str_at(s, &["run"]);
-        ungated(s)
-            && run.contains(" fuzz run ")
-            && run.contains("corpus/")
-            && run.contains("seeds/")
-    });
+    let fuzz = steps
+        .iter()
+        .position(|s| ungated(s) && str_at(s, &["run"]).trim() == FUZZ_RUN);
     let (Some(r), Some(sv)) = (restore, save) else {
         return false;
     };
@@ -142,7 +140,7 @@ fn tolerates_a_lost_corpus(job: &serde_yaml::Value) -> bool {
     let steps = steps(job);
     let restore = steps
         .iter()
-        .find(|s| str_at(s, &["run"]).contains("gh run download"));
+        .find(|s| str_at(s, &["run"]).trim() == RESTORE_RUN);
     let save = steps.iter().find(|s| {
         str_at(s, &["uses"]).starts_with("actions/upload-artifact@")
             && str_at(s, &["with", "name"]) == CORPUS_ARTIFACT
@@ -150,12 +148,38 @@ fn tolerates_a_lost_corpus(job: &serde_yaml::Value) -> bool {
     let (Some(restore), Some(save)) = (restore, save) else {
         return false;
     };
-    let run = str_at(restore, &["run"]);
     str_at(restore, &["id"]) == "restore"
-        && run.contains("if ! gh run download")
-        && run.contains("lost=true")
-        && run.contains("$GITHUB_OUTPUT")
         && str_at(save, &["if"]).contains("steps.restore.outputs.lost != 'true'")
+}
+
+/// `xtask/src/ci/fuzz.rs` keeps each part of the corpus cycle that the
+/// workflow no longer spells out.
+///
+/// The restore reads only artifacts of this repository, and a failed listing
+/// or download writes `lost=true` instead of failing. The fuzz step reads the
+/// corpus and the seeds. The artifact name matches the upload step.
+#[test]
+fn the_fuzz_commands_keep_the_corpus_cycle() {
+    for needle in [
+        "pub const ARTIFACT_PREFIX: &str = \"fuzz-corpus-\";",
+        "\"head_repository_id\"",
+        "repo == repo_id",
+        ".args([\"run\", \"download\",",
+        "append_github_output(\"lost\", \"true\")",
+        "return lost(corpus, \"could not list the corpus artifacts\");",
+        "\"could not download the corpus of run {run_id}\"",
+        "corpus_dirs(&fuzz_dir, &target)",
+        ".args([\"fuzz\", \"run\", &target])",
+    ] {
+        assert!(
+            FUZZ_RS.contains(needle),
+            "xtask/src/ci/fuzz.rs must keep `{needle}`"
+        );
+    }
+    assert!(
+        CORPUS_ARTIFACT.starts_with("fuzz-corpus-"),
+        "the upload name must use the prefix that the restore reads"
+    );
 }
 
 #[test]
@@ -232,10 +256,15 @@ fn the_manual_smoke_job_uses_the_pinned_nightly() {
         !unpinned,
         "the `fuzz-smoke` job must fuzz with `+${{FUZZ_TOOLCHAIN}}`, not `+nightly`"
     );
+    // `cargo xtask dev fuzz-smoke` reads `FUZZ_TOOLCHAIN` and runs
+    // `cargo +<toolchain> fuzz run` on each target.
     let fuzzes = steps(job)
         .iter()
-        .any(|s| str_at(s, &["run"]).contains("cargo \"+${FUZZ_TOOLCHAIN}\" fuzz run"));
-    assert!(fuzzes, "the `fuzz-smoke` job must run `cargo fuzz`");
+        .any(|s| str_at(s, &["run"]).trim() == "cargo xtask dev fuzz-smoke");
+    assert!(
+        fuzzes,
+        "the `fuzz-smoke` job must run `cargo xtask dev fuzz-smoke`"
+    );
 }
 
 #[test]
@@ -272,9 +301,8 @@ fn fuzz_nightly_runs_on_a_cron_with_a_persisted_corpus() {
 fn corpus_check_rejects_a_broken_cycle() {
     let head =
         "    env:\n      TARGET: ${{ matrix.target }}\n    permissions:\n      actions: read\n";
-    let restore = "      - run: |\n          id=$(gh api x --jq 'select(.head_repository_id)')\n          \
-                   gh run download \"$id\" --name fuzz-corpus-${TARGET} --dir fuzz/corpus/${TARGET}\n";
-    let fuzz = "      - run: cargo +nightly fuzz run t corpus/t seeds/t\n";
+    let restore = "      - id: restore\n        run: cargo xtask ci fuzz restore\n";
+    let fuzz = "      - run: cargo xtask ci fuzz run\n";
     let save = "      - uses: actions/upload-artifact@v4\n        if: always()\n        with:\n          \
                 name: fuzz-corpus-${{ matrix.target }}\n          path: fuzz/corpus/${{ matrix.target }}\n          \
                 overwrite: true\n";
@@ -292,10 +320,10 @@ fn corpus_check_rejects_a_broken_cycle() {
         !job(&no_read, &format!("{restore}{fuzz}{save}")),
         "no `actions: read`"
     );
-    let trusts_forks = restore.replace("select(.head_repository_id)", "true");
+    let other_restore = restore.replace("fuzz restore", "fuzz build");
     assert!(
-        !job(head, &format!("{trusts_forks}{fuzz}{save}")),
-        "a restore that takes a fork's corpus"
+        !job(head, &format!("{other_restore}{fuzz}{save}")),
+        "a step that restores nothing"
     );
     let other_name = save.replace("name: fuzz-corpus-", "name: corpus-");
     assert!(
@@ -312,10 +340,10 @@ fn corpus_check_rejects_a_broken_cycle() {
         !job(head, &format!("{restore}{fuzz}{no_overwrite}")),
         "an upload that a re-run attempt cannot repeat"
     );
-    let no_seeds = fuzz.replace(" seeds/t", "");
+    let no_fuzz = fuzz.replace("fuzz run", "fuzz cmin");
     assert!(
-        !job(head, &format!("{restore}{no_seeds}{save}")),
-        "no seed corpus"
+        !job(head, &format!("{restore}{no_fuzz}{save}")),
+        "no fuzz step"
     );
     let soft_fuzz = format!("{fuzz}        continue-on-error: true\n");
     assert!(

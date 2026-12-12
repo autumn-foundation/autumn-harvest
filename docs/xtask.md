@@ -82,6 +82,27 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask ci coverage` | `xtask/src/ci/coverage/mod.rs` | `.github/ci/coverage.py` |
 | `cargo xtask ci pull-test-images` | `xtask/src/ci/pull_test_images.rs` | `.github/ci/pull-test-images.sh` |
 | `cargo xtask ci run-suites` | `xtask/src/ci/run_suites.rs` | `.github/ci/run-suites.sh` |
+| `cargo xtask ci changes` | `xtask/src/ci/changes.rs` | the `changes` filter step of `ci.yml` |
+| `cargo xtask ci runner free-disk` | `xtask/src/ci/runner.rs` | the Linux free-disk steps of `ci.yml`, `release.yml` and `release-pr.yml` |
+| `cargo xtask ci runner prune-test-binaries` | `xtask/src/ci/runner.rs` | the `find -delete` steps of `ci.yml` |
+| `cargo xtask ci runner allow-userns` | `xtask/src/ci/runner.rs` | the `sysctl` steps of `ci.yml` and `coverage-nightly.yml` |
+| `cargo xtask ci runner apt-install` | `xtask/src/ci/runner.rs` | the `apt-get` steps of `ci.yml` |
+| `cargo xtask ci runner kache-no-executables` | `xtask/src/ci/runner.rs` | the `GITHUB_ENV` steps of `ci.yml` |
+| `cargo xtask ci promtool` | `xtask/src/ci/tools.rs` | the promtool step of `ci.yml` |
+| `cargo xtask ci worker-chart` | `xtask/src/ci/tools.rs` | the helm lint and image contract step of `ci.yml` |
+| `cargo xtask ci openapi-validate` | `xtask/src/ci/tools.rs` | the OpenAPI validator step of `ci.yml` |
+| `cargo xtask ci smoke quickstart` | `xtask/src/ci/smoke.rs` | the README quickstart step of `ci.yml` |
+| `cargo xtask ci smoke scaffold` | `xtask/src/ci/smoke.rs` | the scaffold run step of `ci.yml` |
+| `cargo xtask ci smoke openapi-client` | `xtask/src/ci/smoke.rs` | the typed client step of `ci.yml` |
+| `cargo xtask ci demo` | `xtask/src/ci/demo.rs` | the offline demo steps of `ci.yml` |
+| `cargo xtask ci comment-hygiene` | `xtask/src/ci/gates.rs` | the comment hygiene step of `ci.yml` |
+| `cargo xtask ci schema-gate` | `xtask/src/ci/gates.rs` | the issue #794 schema gate step of `ci.yml` |
+| `cargo xtask ci jobs-passed` | `xtask/src/ci/gates.rs` | the `lint-compile` verdict step of `ci.yml` |
+| `cargo xtask ci expect-tests` | `xtask/src/ci/gates.rs` | the `tee`/`grep` doctest step of `ci.yml` |
+| `cargo xtask ci dst-seeds` | `xtask/src/ci/dst_seeds.rs` | the "Pick the seeds" steps of `dst-nightly.yml` |
+| `cargo xtask ci fuzz` | `xtask/src/ci/fuzz.rs` | the build, restore, fuzz and minimize steps of `fuzz-nightly.yml` |
+| `cargo xtask ci release` | `xtask/src/ci/release.rs` | the unprivileged steps of `release.yml`: tag gate, version, build, archive, SBOM, client and worker image. The sign, publish and release jobs run no repository code, so their steps stay in the workflow |
+| `cargo xtask ci release-pr` | `xtask/src/ci/release_pr.rs` | the merge, comment hygiene and schema checks of `release-pr.yml` |
 
 ## Example and doc guards
 
@@ -125,6 +146,7 @@ An audit also needs a row in [`docs/audits/README.md`](audits/README.md).
 | `cargo xtask sandbox build-guest-image` | `xtask/src/sandbox/build_guest_image.rs` | `scripts/sandbox/build-guest-image.sh` |
 | `cargo xtask sandbox image-path` | `xtask/src/sandbox/image_path.rs` | `scripts/sandbox/image-path.sh` |
 | `cargo xtask sandbox publish-image` | `xtask/src/sandbox/publish_image.rs` | `scripts/sandbox/publish-image.sh` |
+| `cargo xtask sandbox kvm` | `xtask/src/sandbox/kvm.rs` | the host steps of `sandbox-kvm.yml` |
 
 ## Benchmarks
 

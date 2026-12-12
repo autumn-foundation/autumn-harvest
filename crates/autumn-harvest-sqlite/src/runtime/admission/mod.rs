@@ -1,0 +1,413 @@
+//! The workflow admission options: concurrency, debounce, batch, throttle,
+//! quota and a raised input cap.
+//!
+//! A start that writes a run applies concurrency and quota in its own
+//! transaction. Debounce, batch and throttle can defer a start. A deferred
+//! start waits in its own table. A drive pass fires it when it is due.
+//!
+//! This backend has one writer. So the admission reads and the writes that
+//! follow them see one state, with no lock.
+
+mod admit;
+mod deferred;
+mod quota;
+pub mod status;
+mod throttle;
+
+use autumn_harvest::WorkflowInfo;
+use autumn_harvest::builder::DEFAULT_MAX_WORKFLOW_INPUT_BYTES;
+use autumn_harvest::concurrency::ConcurrencyPolicy;
+use autumn_harvest::debounce::DebouncePolicy;
+use autumn_harvest::event_batch::BatchPolicy;
+use autumn_harvest::quota::QuotaPolicy;
+use autumn_harvest::throttle::ThrottlePolicy;
+use autumn_harvest::{ExecutionId, concurrency};
+use jiff::Timestamp;
+use rusqlite::{Connection, params};
+use serde_json::Value;
+
+use crate::error::{SqliteError, SqliteResult};
+
+use super::outcome::StartOutcome;
+
+pub(in crate::runtime) use admit::{SlotGate, gate_slot, give_back_slot};
+pub use quota::llm_budget;
+pub use status::{
+    ConcurrencyUsage, HeldBatch, HeldDebounce, MAX_THROTTLE_OVERRIDE_TTL, QuotaUsage,
+    ThrottleBacklog, ThrottleOverride,
+};
+pub use throttle::ThrottleBucket;
+
+use super::spec::WorkflowPolicy;
+
+/// The admission options of one workflow type.
+#[derive(Debug, Clone, Default)]
+pub(super) struct AdmissionPolicy {
+    /// The per-key concurrency limit.
+    pub(super) concurrency: Option<ConcurrencyPolicy>,
+    /// The per-key quota.
+    pub(super) quota: Option<QuotaPolicy>,
+    /// The declared input cap. It raises the global cap. It never lowers it.
+    pub(super) max_input_bytes: Option<u64>,
+    /// The debounce of a start.
+    pub(super) debounce: Option<DebouncePolicy>,
+    /// The event batch of a start.
+    pub(super) batch: Option<BatchPolicy>,
+    /// The start throttle.
+    pub(super) throttle: Option<ThrottlePolicy>,
+}
+
+impl AdmissionPolicy {
+    /// The admission options that `info` declares.
+    pub(super) fn of(info: &WorkflowInfo) -> Self {
+        Self {
+            concurrency: info.concurrency,
+            quota: info.quota,
+            max_input_bytes: info.max_input_bytes,
+            debounce: info.debounce,
+            batch: info.batch.clone(),
+            throttle: info.throttle,
+        }
+    }
+
+    /// The input cap of the type: the larger of the declared cap and the
+    /// global cap.
+    pub(super) fn input_cap(&self) -> u64 {
+        self.max_input_bytes
+            .map_or(DEFAULT_MAX_WORKFLOW_INPUT_BYTES, |cap| {
+                cap.max(DEFAULT_MAX_WORKFLOW_INPUT_BYTES)
+            })
+    }
+
+    /// The first policy that can defer a plain start of `input`. The order
+    /// is debounce, throttle, batch, as in the core typed client. Only the
+    /// error name depends on this order.
+    pub(super) fn deferring_feature(&self, input: &Value) -> Option<&'static str> {
+        if self.debounce_key(input).is_some() {
+            return Some("debounce");
+        }
+        if self.throttle_key(input).is_some() {
+            return Some("throttle");
+        }
+        if self.batch_key(input).is_some() {
+            return Some("batch");
+        }
+        None
+    }
+
+    /// Whether a debounce of the type applies to `input`.
+    pub(super) fn resolves_debounce(&self, input: &Value) -> bool {
+        self.debounce_key(input).is_some()
+    }
+
+    /// The debounce key of `input`, if the type debounces it.
+    fn debounce_key(&self, input: &Value) -> Option<String> {
+        self.debounce
+            .and_then(|p| autumn_harvest::debounce::resolve_debounce_key(p.key_expr, input))
+    }
+
+    /// The batch key of `input`, if the type batches it.
+    fn batch_key(&self, input: &Value) -> Option<String> {
+        self.batch
+            .as_ref()
+            .and_then(|p| concurrency::resolve_concurrency_key(&p.key_expr, input))
+    }
+
+    /// The throttle key of `input`, if the type throttles it. An unkeyed
+    /// throttle gives the empty key. A key that does not resolve gives no
+    /// throttle.
+    fn throttle_key(&self, input: &Value) -> Option<String> {
+        let policy = self.throttle?;
+        policy.key_expr.map_or_else(
+            || Some(String::new()),
+            |expr| autumn_harvest::throttle::resolve_throttle_key(expr, input),
+        )
+    }
+
+    /// The concurrency and quota keys of a run with `input`.
+    ///
+    /// A quota policy with run LLM caps only gives no quota key.
+    ///
+    /// A type with a batch policy takes a JSON array of payloads. Its keys
+    /// resolve against the first payload. On Postgres the first admission
+    /// of a batch also fixes the keys of its run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::PayloadTooLarge`] for a quota key over
+    /// [`MAX_QUOTA_KEY_BYTES`](autumn_harvest::quota::MAX_QUOTA_KEY_BYTES).
+    pub(super) fn run_keys(&self, input: &Value) -> SqliteResult<RunKeys> {
+        let input = match input {
+            Value::Array(payloads) if self.batch.is_some() => {
+                payloads.first().unwrap_or(&Value::Null)
+            }
+            _ => input,
+        };
+        let concurrency = self
+            .concurrency
+            .and_then(|p| concurrency::resolve_concurrency_key(p.key_expr, input));
+        // A policy with run LLM caps only does not use the key, so its key
+        // cannot refuse a start. The Postgres start skips it the same way.
+        let quota = self
+            .quota
+            .filter(autumn_harvest::quota::QuotaPolicy::uses_key)
+            .and_then(|p| autumn_harvest::quota::resolve_quota_key(p.key_expr, input));
+        if let Some(key) = &quota
+            && let Some(observed) = autumn_harvest::quota::quota_key_over_cap(key)
+        {
+            return Err(SqliteError::PayloadTooLarge {
+                kind: "quota_key",
+                observed_bytes: observed,
+                cap_bytes: autumn_harvest::quota::MAX_QUOTA_KEY_BYTES,
+            });
+        }
+        Ok(RunKeys { concurrency, quota })
+    }
+}
+
+/// The reason that the admission options of `info` can never admit a
+/// start, or `None`. The Postgres build refuses the same shapes.
+///
+/// A zero concurrency limit holds every start. A throttle needs a burst of
+/// at least one token and a finite refill rate over zero. The throttle
+/// macro checks this, but a struct literal does not.
+pub(in crate::runtime) fn invalid_policy(info: &WorkflowInfo) -> Option<String> {
+    if info.concurrency.is_some_and(|p| p.limit == 0) {
+        return Some("the concurrency limit must be at least 1".to_string());
+    }
+    let throttle = info.throttle?;
+    if !throttle.burst.is_finite() || throttle.burst < 1.0 {
+        return Some(format!(
+            "the throttle burst must be a finite number >= 1.0, got {}",
+            throttle.burst
+        ));
+    }
+    if !throttle.refill_per_sec.is_finite() || throttle.refill_per_sec <= 0.0 {
+        return Some(format!(
+            "the throttle refill_per_sec must be a finite number > 0, got {}",
+            throttle.refill_per_sec
+        ));
+    }
+    None
+}
+
+/// The resolved admission keys of one run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct RunKeys {
+    /// The concurrency key. `None` when the type has no limit or the input
+    /// does not resolve it.
+    pub(super) concurrency: Option<String>,
+    /// The quota key, with the same rule.
+    pub(super) quota: Option<String>,
+}
+
+/// Apply the concurrency and quota options to the new run `exec`, after
+/// its insert and in the same transaction.
+///
+/// The call stores the keys of `exec`. A start under a `cancel_running`
+/// limit then asks the oldest runs of the key to cancel. The quota check
+/// comes last, so it does not count the runs that the start supersedes, as
+/// on Postgres. It counts every other open run of the key except `exec`.
+/// A refused run rolls back with the transaction, and so do its cancels.
+///
+/// A child, a successor and an attach never supersede. Only a start that
+/// creates a run passes `supersede`.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::QuotaExceeded`] when a cap is reached, or a
+/// persistence error.
+pub(super) fn admit_run(
+    conn: &Connection,
+    exec: ExecutionId,
+    workflow_name: &str,
+    policy: &AdmissionPolicy,
+    keys: &RunKeys,
+    supersede: bool,
+) -> SqliteResult<()> {
+    if keys.concurrency.is_none() && keys.quota.is_none() {
+        return Ok(());
+    }
+    conn.prepare_cached(
+        "UPDATE harvest_executions SET concurrency_key = ?2, quota_key = ?3 WHERE exec_id = ?1",
+    )?
+    .execute(params![
+        exec.to_string(),
+        keys.concurrency.as_deref(),
+        keys.quota.as_deref()
+    ])?;
+    if let (Some(limit), Some(key)) = (policy.concurrency, &keys.concurrency)
+        && supersede
+        && limit.on_conflict.is_cancel_running()
+    {
+        supersede_oldest(conn, exec, workflow_name, key, limit.limit)?;
+    }
+    if let (Some(quota), Some(key)) = (&policy.quota, &keys.quota)
+        && quota.has_any_cap()
+    {
+        quota::enforce(conn, exec, workflow_name, key, quota)?;
+    }
+    Ok(())
+}
+
+/// Apply the concurrency and quota options of `policy` to the new child
+/// run `exec`, inside the cycle transaction of its parent.
+///
+/// A child counts toward the quota and the concurrency limit of its key. It
+/// never supersedes a run.
+///
+/// # Errors
+///
+/// Returns [`SqliteError::QuotaExceeded`] or
+/// [`SqliteError::PayloadTooLarge`] for a refused child, or a persistence
+/// error. The caller then drops the cycle transaction.
+pub fn admit_child(
+    conn: &Connection,
+    policy: Option<&WorkflowPolicy>,
+    exec: ExecutionId,
+    workflow_name: &str,
+    input: &Value,
+) -> SqliteResult<()> {
+    let Some(policy) = policy.map(|p| &p.admission) else {
+        return Ok(());
+    };
+    let keys = policy.run_keys(input)?;
+    admit_run(conn, exec, workflow_name, policy, &keys, false)
+}
+
+/// The open runs of a key, oldest first. A run with a pending cancel is no
+/// longer counted: its next drive ends it.
+const OPEN_RUNS_OF_KEY_SQL: &str = "\
+SELECT exec_id FROM harvest_executions \
+ WHERE workflow_name = ?1 AND concurrency_key = ?2 AND exec_id <> ?3 \
+   AND state = 'RUNNING' AND cancel_reason IS NULL \
+ ORDER BY started_at, rowid";
+
+/// Ask the oldest open runs of `key` to cancel, so that the new run `exec`
+/// and at most `limit - 1` others stay open.
+///
+/// The cancel is cooperative. The next drive of each run ends it with
+/// [`SUPERSEDE_CANCEL_REASON`](concurrency::SUPERSEDE_CANCEL_REASON). One
+/// start sheds at most
+/// [`SUPERSEDE_SCAN_LIMIT`](concurrency::SUPERSEDE_SCAN_LIMIT) runs.
+fn supersede_oldest(
+    conn: &Connection,
+    exec: ExecutionId,
+    workflow_name: &str,
+    key: &str,
+    limit: u32,
+) -> SqliteResult<()> {
+    let others: Vec<String> = conn
+        .prepare_cached(OPEN_RUNS_OF_KEY_SQL)?
+        .query_map(params![workflow_name, key, exec.to_string()], |row| {
+            row.get(0)
+        })?
+        .collect::<Result<_, _>>()?;
+    let plan = concurrency::supersede_plan(others.len(), 0, limit);
+    for id in others.iter().take(plan.shed) {
+        let id: ExecutionId = id.parse().map_err(|_| SqliteError::corrupt("exec_id"))?;
+        crate::store::request_cancel(conn, id, concurrency::SUPERSEDE_CANCEL_REASON)?;
+    }
+    Ok(())
+}
+
+/// What [`SqliteRuntime::admit_start`](crate::SqliteRuntime::admit_start)
+/// did with a start.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Admission {
+    /// The start ran now. It created a run or returned an existing one.
+    Started(StartOutcome),
+    /// A debounce holds the start.
+    Debounced(DebounceAdmission),
+    /// An event batch holds the start, or the start flushed the batch.
+    Batched(BatchAdmission),
+    /// A start throttle holds the start until a token is free.
+    Throttled(ThrottleAdmission),
+}
+
+/// A start that a debounce holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DebounceAdmission {
+    /// The workflow id of the run that the fire starts. The first admission
+    /// of the key sets it.
+    pub workflow_id: String,
+    /// The resolved debounce key.
+    pub debounce_key: String,
+    /// The time of the fire. Each admission moves it, up to the `max_wait` cap.
+    pub fire_at: Timestamp,
+    /// The admissions that the row holds, this one included.
+    pub pending_count: u64,
+}
+
+/// A start that an event batch holds or flushes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BatchAdmission {
+    /// The workflow id of the run of the batch. The first admission sets it.
+    pub workflow_id: String,
+    /// The resolved batch key.
+    pub batch_key: String,
+    /// The time of the fire. The first admission sets it.
+    pub fire_at: Timestamp,
+    /// The payloads in the batch, this one included.
+    pub pending_count: u64,
+    /// The declared size that flushes the batch.
+    pub max_size: usize,
+    /// The run that this admission started, when it filled the batch.
+    pub flushed: Option<ExecutionId>,
+}
+
+/// A start that a start throttle holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ThrottleAdmission {
+    /// The workflow id of the run that the fire starts.
+    pub workflow_id: String,
+    /// The resolved throttle key. An unkeyed throttle gives `""`.
+    pub throttle_key: String,
+    /// The time at which the start was first held.
+    pub deferred_at: Timestamp,
+    /// The time after which the fire drops the start. `None` = no limit.
+    pub expires_at: Option<Timestamp>,
+    /// `true` when this admission wrote the row. `false` when a held start
+    /// with the same workflow id was already there.
+    pub fresh: bool,
+}
+
+/// The kind of a held start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PendingKind {
+    /// A debounce row.
+    Debounce,
+    /// An event batch row.
+    Batch,
+    /// A start throttle row.
+    Throttle,
+}
+
+/// One held start, as
+/// [`SqliteRuntime::pending_starts`](crate::SqliteRuntime::pending_starts)
+/// lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PendingStart {
+    /// The kind of the row.
+    pub kind: PendingKind,
+    /// The workflow type.
+    pub workflow_name: String,
+    /// The resolved debounce, batch or throttle key.
+    pub key: String,
+    /// The workflow id of the run that the fire starts.
+    pub workflow_id: String,
+    /// The admissions that the row holds. A throttle row holds one.
+    pub pending_count: u64,
+    /// The time of the fire. `None` for a throttle row: a free token fires
+    /// it.
+    pub fire_at: Option<Timestamp>,
+    /// The time after which the fire drops a throttle row. `None` for the
+    /// other kinds, and for a throttle with no `schedule_to_start`.
+    pub expires_at: Option<Timestamp>,
+}

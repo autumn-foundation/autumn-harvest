@@ -153,6 +153,8 @@ fn a_changelog_entry_names_the_example() {
     );
 }
 
+/// CI runs the example through `cargo xtask ci demo agent-strategies`,
+/// which checks the output for each strategy name.
 #[test]
 fn ci_runs_the_example_and_checks_each_strategy_name() {
     let ci = read(".github/workflows/ci.yml");
@@ -160,15 +162,24 @@ fn ci_runs_the_example_and_checks_each_strategy_name() {
         ci.contains("cargo test -p agent-strategies"),
         "ci.yml must run the example tests"
     );
-    let start = ci
-        .find(RUN_EXAMPLE)
-        .unwrap_or_else(|| panic!("ci.yml must run `{RUN_EXAMPLE}`"));
-    let step = &ci[start..];
-    let step = &step[..step.find("\n      - ").unwrap_or(step.len())];
+    assert!(
+        ci.contains("run: cargo xtask ci demo agent-strategies"),
+        "ci.yml must run `cargo xtask ci demo agent-strategies`"
+    );
+    let demo = read("xtask/src/ci/demo.rs");
+    let start = demo
+        .find("fn agent_strategies()")
+        .expect("xtask/src/ci/demo.rs must define `agent_strategies`");
+    let body = &demo[start..];
+    let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+    assert!(
+        body.contains("cargo_run(\"agent-strategies\""),
+        "the demo must run the agent-strategies example"
+    );
     for name in EXAMPLE_NAMES {
         assert!(
-            step.contains(&format!("grep -qF \"{name}: answer\"")),
-            "the CI step must check the output for `{name}`"
+            body.contains(&format!("\"{name}: answer\"")),
+            "the demo must check the output for `{name}`"
         );
     }
 }

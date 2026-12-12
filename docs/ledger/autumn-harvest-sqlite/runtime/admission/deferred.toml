@@ -1,0 +1,55 @@
+["debounce"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read", "write"]
+tables = ["harvest_debounce"]
+measured = "unmeasured"
+
+["delete_batch"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_event_batches"]
+measured = "unmeasured"
+
+["delete_debounce"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_debounce"]
+measured = "unmeasured"
+
+["due_starts"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_debounce", "harvest_event_batches"]
+measured = "unmeasured"
+
+["hold_until"]
+driver = "per_tick"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_debounce", "harvest_event_batches"]
+measured = "unmeasured"
+
+["open_batch"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_event_batches"]
+measured = "unmeasured"
+
+["pending_starts"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_debounce", "harvest_event_batches", "harvest_start_throttle"]
+measured = "unmeasured"
+
+["put_batch"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_event_batches"]
+measured = "unmeasured"

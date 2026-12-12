@@ -17,18 +17,12 @@ use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::schedule_patch::WorkflowSchedulePatch;
 use autumn_harvest::{ActivityInfo, WorkflowInfo};
 
-use super::features::{ACTIVITY_REFUSALS, WORKFLOW_REFUSALS};
+use super::features::ACTIVITY_REFUSALS;
 use crate::schedule::{OVERRIDE_REFUSALS, SCHEDULE_REFUSALS};
 
 /// Each refused or ignored option of the runtime, with the issue that ports
 /// it. Remove an entry when its gap closes. Never add one.
 const RUNTIME_GAPS: &[(&str, u32)] = &[
-    ("WorkflowInfo.concurrency", 2936),
-    ("WorkflowInfo.debounce", 2936),
-    ("WorkflowInfo.batch", 2936),
-    ("WorkflowInfo.throttle", 2936),
-    ("WorkflowInfo.quota", 2936),
-    ("WorkflowInfo.max_input_bytes", 2936),
     ("WorkflowInfo.sla", 2946),
     ("WorkflowInfo.chain_execution_timeout", 2019),
     ("ActivityInfo.schedule_to_start", 2937),
@@ -112,12 +106,12 @@ fn workflow_census() -> Vec<(&'static str, Field)> {
         execution_timeout => Honored,
         chain_execution_timeout => Ignored,
         sla => Ignored,
-        concurrency => Refused("concurrency"),
-        debounce => Refused("debounce"),
-        batch => Refused("batch"),
-        throttle => Refused("throttle"),
-        quota => Refused("quota"),
-        max_input_bytes => Refused("max_input_bytes"),
+        concurrency => Honored,
+        debounce => Honored,
+        batch => Honored,
+        throttle => Honored,
+        quota => Honored,
+        max_input_bytes => Honored,
         owner => Inert,
         runbook_url => Inert,
         severity => Inert,
@@ -217,7 +211,8 @@ fn surfaces() -> Vec<Surface> {
         Surface {
             name: "WorkflowInfo",
             census: workflow_census(),
-            refusals: WORKFLOW_REFUSALS.iter().map(|r| r.feature).collect(),
+            // No `WorkflowInfo` option is refused, so this surface has no table.
+            refusals: Vec::new(),
         },
         Surface {
             name: "ActivityInfo",

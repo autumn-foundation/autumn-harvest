@@ -219,6 +219,15 @@ pub fn start_child(
         child_id,
         &WorkflowEvent::workflow_started(input.clone(), started_at),
     )?;
+    // A child over its quota fails the cycle. The drive of the parent then
+    // waits and tries the cycle again.
+    crate::runtime::admit_child(
+        conn,
+        registry.policies.get(workflow_name),
+        child_id,
+        workflow_name,
+        input,
+    )?;
     Ok(true)
 }
 

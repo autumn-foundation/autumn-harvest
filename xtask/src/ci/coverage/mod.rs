@@ -16,6 +16,7 @@
 //! Python exception did.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use smop::prelude::*;
@@ -110,6 +111,22 @@ pub enum Step {
         /// A test job failed; show no verdict.
         #[arg(long)]
         partial: bool,
+    },
+    /// Merge the LCOV files of every downloaded artifact, summarize them
+    /// against the baseline, and add the Markdown to the job summary.
+    ///
+    /// `TESTS_PASSED` other than `true` marks the summary partial: a failed
+    /// test job cuts coverage short, so the summary then shows no verdict.
+    Report {
+        /// The directory of the downloaded artifacts, one per subdirectory.
+        #[arg(long, default_value = "lcov")]
+        lcov_dir: String,
+        /// The directory to write the merged LCOV and the summaries to.
+        #[arg(long, default_value = "coverage-report")]
+        out_dir: String,
+        /// The committed baseline.
+        #[arg(long)]
+        baseline: String,
     },
     /// Compare critical modules with their floors.
     Ratchet {
@@ -1059,6 +1076,11 @@ fn run_step(step: Step) -> Result<ExitCode> {
             }
             write_text(&markdown, &text)?;
         }
+        Step::Report {
+            lcov_dir,
+            out_dir,
+            baseline,
+        } => report(&lcov_dir, &out_dir, baseline)?,
         Step::Ratchet {
             baseline: baseline_path,
             summary,
@@ -1094,6 +1116,63 @@ fn run_step(step: Step) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The LCOV files one level under `dir`, in sorted order.
+pub fn artifact_lcovs(dir: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    let Ok(artifacts) = std::fs::read_dir(dir) else {
+        return Ok(files);
+    };
+    for artifact in artifacts {
+        let artifact = artifact?.path();
+        if !artifact.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(&artifact)? {
+            let file = file?.path();
+            if file.is_file() && file.extension().is_some_and(|e| e == "lcov") {
+                files.push(file.to_string_lossy().into_owned());
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn report(lcov_dir: &str, out_dir: &str, baseline: String) -> Result<()> {
+    let inputs = artifact_lcovs(Path::new(lcov_dir))?;
+    ensure!(
+        !inputs.is_empty(),
+        "no coverage-lcov-* artifact holds an LCOV file"
+    );
+    let partial = env::var_or("TESTS_PASSED", String::new())? != "true";
+    std::fs::create_dir_all(out_dir)?;
+    let lcov = format!("{out_dir}/coverage.lcov");
+    let markdown = format!("{out_dir}/summary.md");
+    run_step(Step::Merge {
+        root: String::new(),
+        output: lcov.clone(),
+        inputs,
+    })?;
+    run_step(Step::Summary {
+        input: lcov,
+        json: format!("{out_dir}/summary.json"),
+        markdown: markdown.clone(),
+        baseline: Some(baseline),
+        partial,
+    })?;
+    if let Some(summary) = env::var_opt::<PathBuf>("GITHUB_STEP_SUMMARY")? {
+        use std::io::Write as _;
+        let text = read_text(&markdown)?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&summary)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .with_context(|| format!("writing {}", summary.display()))?;
+    }
+    Ok(())
+}
+
 /// Runs `cargo xtask ci coverage`.
 ///
 /// Each `run` of the command groups returns a `Result`, so this one does too.
@@ -1110,7 +1189,7 @@ pub fn run(args: Args) -> Result<ExitCode> {
         }
         (false, None) => {
             eprintln!(
-                "error: the following arguments are required: <convert|merge|summary|ratchet>"
+                "error: the following arguments are required: <convert|merge|summary|report|ratchet>"
             );
             return Ok(ExitCode::from(2));
         }

@@ -79,7 +79,7 @@ const REQUIRED_WIRING: [(&str, &str); 5] = [
     (CI, "cargo xtask audit standalone-chapter-sync"),
     (
         CI,
-        "cargo test -p autumn-harvest-plugin --features metrics,webhooks --doc EmbeddingDocSnippets 2>&1 | tee embedding-doctests.log",
+        "cargo xtask ci expect-tests -- test -p autumn-harvest-plugin --features metrics,webhooks --doc EmbeddingDocSnippets",
     ),
     (CI, "run: cargo xtask dev run-standalone-chapter"),
 ];

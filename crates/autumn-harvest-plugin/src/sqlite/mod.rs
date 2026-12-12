@@ -29,6 +29,7 @@
 //! build or the boot, and names the issue that ports it. A silent no-op would
 //! let an app believe a protection or a feature is on.
 
+mod admission;
 pub mod agent;
 mod answers;
 mod api;
@@ -69,9 +70,10 @@ pub use wake::SCHEMA_SQL as TENANT_WAKES_SCHEMA_SQL;
 
 /// The `autumn-harvest-sqlite` types that [`HarvestSqlite`] takes and returns.
 pub use autumn_harvest_sqlite::{
-    AdmittedUpdate, ExecutionDescription, ExecutionFilter, ExecutionPage, ExecutionSummary,
-    HistoryFilter, HistoryPage, ListCursor, PagedEvent, SignalDelivery, SignalWithStartOutcome,
-    SqliteError, StartOptions, StartOutcome, Stored,
+    Admission, AdmittedUpdate, BatchAdmission, DebounceAdmission, ExecutionDescription,
+    ExecutionFilter, ExecutionPage, ExecutionSummary, HistoryFilter, HistoryPage, ListCursor,
+    PagedEvent, SignalDelivery, SignalWithStartOutcome, SqliteError, StartOptions, StartOutcome,
+    Stored, ThrottleAdmission,
 };
 
 use crate::api::HarvestApiState;

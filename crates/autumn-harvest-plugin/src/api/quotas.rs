@@ -69,7 +69,7 @@ pub(super) async fn list_quotas_handler(
 
 /// The stored quota override of one type, as `GET /admin/quotas` names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct QuotaOverrideView {
+pub struct QuotaOverrideView {
     pub(super) limits: ::autumn_harvest::quota::QuotaLimits,
     pub(super) reason: Option<String>,
     pub(super) updated_by: Option<String>,
@@ -161,7 +161,7 @@ fn cached_quota_overrides(
 /// type with no admission cap keeps its code caps. A type with no quota policy reports null caps.
 /// `override.applies` is `false` when the type has no admission cap, so the override changes
 /// nothing.
-pub(super) fn quota_limit_fields(
+pub fn quota_limit_fields(
     policy: Option<::autumn_harvest::quota::QuotaPolicy>,
     stored: Option<&QuotaOverrideView>,
 ) -> serde_json::Map<String, Value> {

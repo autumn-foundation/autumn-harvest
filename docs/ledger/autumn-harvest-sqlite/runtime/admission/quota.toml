@@ -1,0 +1,13 @@
+["llm_budget"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions", "harvest_llm_ledger"]
+measured = "unmeasured"
+
+["usage"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_executions"]
+measured = "unmeasured"

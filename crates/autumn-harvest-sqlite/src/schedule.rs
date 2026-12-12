@@ -549,12 +549,19 @@ pub fn load_due(conn: &Connection, workflow_name: &str, now: i64) -> SqliteResul
 ///
 /// A run past its deadline or with a pending cancel does not count. Its next
 /// drive ends it, and Postgres has already ended it.
+///
+/// A start that the throttle holds counts too, as on Postgres. It is a run
+/// that has not started yet. Without it, each slot of a fast schedule adds
+/// one more held start past the run limit. A held start past its
+/// `schedule_to_start` does not count, because it never starts.
 pub fn active_runs(conn: &Connection, workflow_name: &str, now: i64) -> SqliteResult<i64> {
     Ok(conn
         .prepare_cached(
-            "SELECT COUNT(*) FROM harvest_executions \
-         WHERE schedule_name = ?1 AND state = 'RUNNING' AND cancel_reason IS NULL \
-           AND (deadline_at IS NULL OR deadline_at > ?2)",
+            "SELECT (SELECT COUNT(*) FROM harvest_executions \
+              WHERE schedule_name = ?1 AND state = 'RUNNING' AND cancel_reason IS NULL \
+                AND (deadline_at IS NULL OR deadline_at > ?2)) \
+            + (SELECT COUNT(*) FROM harvest_start_throttle \
+              WHERE workflow_name = ?1 AND (expires_at IS NULL OR expires_at > ?2))",
         )?
         .query_row(params![workflow_name, now], |row| row.get(0))?)
 }
@@ -594,6 +601,12 @@ pub enum ScheduleTrigger {
     },
     /// The schedule is paused and the call did not force it. No run started.
     Paused,
+    /// The start throttle holds the run, as on Postgres. A fire starts it
+    /// with this id when a token is free.
+    Deferred {
+        /// The business id of the held run.
+        workflow_id: String,
+    },
 }
 
 /// A schedule as a trigger reads it.

@@ -64,6 +64,9 @@ mod start_walk;
 #[path = "sqlite_plugin/reserved_parity.rs"]
 mod reserved_parity;
 
+#[path = "sqlite_plugin/admission_parity.rs"]
+mod admission_parity;
+
 #[path = "sqlite_plugin/route_parity.rs"]
 mod route_parity;
 

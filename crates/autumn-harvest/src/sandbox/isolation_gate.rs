@@ -120,35 +120,43 @@ mod tests {
         assert!(found > 0, "ci.yml must run `cargo sandbox-test`");
     }
 
-    /// The sudo step of `sandbox-kvm.yml` runs the `root_` tests. `sudo`
-    /// clears the environment, so the step must set the variable inside
-    /// `sudo env`. Otherwise a missing namespace skips a root test.
+    /// The sudo step of `sandbox-kvm.yml` runs the `root_` tests through
+    /// `cargo xtask sandbox kvm root-tests`. `sudo` clears the environment,
+    /// so that command must set the variable inside `sudo env`. Otherwise a
+    /// missing namespace skips a root test.
     #[test]
     fn the_sudo_step_requires_isolation() {
         let workflow = workflow("sandbox-kvm.yml");
         let jobs = workflow["jobs"]
             .as_mapping()
             .expect("sandbox-kvm.yml has jobs");
-        let mut found = 0;
-        for job in jobs.values() {
-            let steps = job.get("steps").and_then(serde_yaml::Value::as_sequence);
-            for step in steps.into_iter().flatten() {
-                let run = step.get("run").and_then(serde_yaml::Value::as_str);
-                let Some(run) = run.filter(|run| run.contains("sudo env")) else {
-                    continue;
-                };
-                found += 1;
-                assert!(
-                    run.contains(" root_ --ignored"),
-                    "the sudo step must run the ignored `root_` tests"
-                );
-                assert!(
-                    run.contains(&format!("\"{REQUIRE_VAR}=1\"")),
-                    "the sudo step must pass {REQUIRE_VAR}=1 to `sudo env`"
-                );
-            }
-        }
+        let found = jobs
+            .values()
+            .filter_map(|job| job.get("steps").and_then(serde_yaml::Value::as_sequence))
+            .flatten()
+            .filter_map(|step| step.get("run").and_then(serde_yaml::Value::as_str))
+            .filter(|run| run.trim() == "cargo xtask sandbox kvm root-tests")
+            .count();
         assert_eq!(found, 1, "sandbox-kvm.yml must have one sudo test step");
+
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../xtask/src/sandbox/kvm.rs");
+        let source = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+        assert!(
+            source.contains(&format!("\"{REQUIRE_VAR}=1\"")),
+            "the root tests must pass {REQUIRE_VAR}=1 to `sudo env`"
+        );
+        for needle in [
+            "\"env\".into(),\n        REQUIRE_ISOLATION.into(),",
+            "[\"root_\", \"--ignored\", \"--test-threads=1\"]",
+            ".args(root_test_args(&binary))",
+        ] {
+            assert!(
+                source.contains(needle),
+                "the root tests must run the ignored `root_` tests under `sudo env`: {needle}"
+            );
+        }
     }
 
     /// A function in a source file: its name, its attributes and its body.

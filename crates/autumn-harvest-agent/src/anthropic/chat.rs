@@ -138,7 +138,7 @@ pub fn turn_key(before: &[Value], visible: &[Value]) -> String {
 /// state and adds only the visible blocks of its turn. So a request hashes
 /// each context entry once, not once for each later turn.
 #[derive(Clone)]
-struct KeyPrefix {
+pub(super) struct KeyPrefix {
     hash: Sha256,
     empty: bool,
 }
@@ -237,9 +237,28 @@ fn visible(blocks: &[Value]) -> Vec<Value> {
 /// `before` is the [`turn_context`] of the request that got the response.
 #[must_use]
 pub fn replayable(before: &[Value], body: &Value) -> Option<(String, Vec<Value>)> {
+    replayable_with(body, |shown| turn_key(before, shown))
+}
+
+/// [`replayable`], with the running hash of the context in place of the
+/// context. [`request_body_keyed`] returns that hash.
+///
+/// The body of the request already hashed its whole context. So the key of
+/// the answer adds only its own visible blocks, and the context is not
+/// hashed a second time.
+pub(super) fn replayable_keyed(context: &KeyPrefix, body: &Value) -> Option<(String, Vec<Value>)> {
+    replayable_with(body, |shown| context.key(shown))
+}
+
+/// The raw blocks of `body` under the key that `key` gives its visible
+/// blocks, when they hold more than those blocks.
+fn replayable_with(
+    body: &Value,
+    key: impl FnOnce(&[Value]) -> String,
+) -> Option<(String, Vec<Value>)> {
     let blocks = turn_blocks(body);
     let shown = visible(&blocks);
-    (blocks.len() > shown.len()).then(|| (turn_key(before, &shown), blocks))
+    (blocks.len() > shown.len()).then(|| (key(&shown), blocks))
 }
 
 /// What a turn key hashes before a turn: the system prompt, then the
@@ -318,32 +337,36 @@ pub fn request_body(
     body_with(request, model, fallbacks, |before, _, visible| {
         replay(before, visible)
     })
+    .0
 }
 
 /// [`request_body`], with `replay` given the [`turn_key`] of each assistant
 /// turn in place of its context.
 ///
 /// The keys come from one running hash of the context. So the request hashes
-/// each message once, not once for each later assistant turn.
+/// each message once, not once for each later assistant turn. The hash of
+/// the whole context comes back with the body, for the key of the answer in
+/// [`replayable_keyed`].
 pub(super) fn request_body_keyed(
     request: &ChatRequest,
     model: &str,
     fallbacks: bool,
     replay: impl Fn(&str) -> Option<Vec<Value>>,
-) -> Value {
+) -> (Value, KeyPrefix) {
     body_with(request, model, fallbacks, |_, prefix, visible| {
         replay(&prefix.key(visible))
     })
 }
 
 /// The body of [`request_body`]. `replay` gets the context before each
-/// assistant turn, its running hash and the visible blocks of the turn.
+/// assistant turn, its running hash and the visible blocks of the turn. The
+/// running hash of the whole [`turn_context`] comes back with the body.
 fn body_with(
     request: &ChatRequest,
     model: &str,
     fallbacks: bool,
     replay: impl Fn(&[Value], &KeyPrefix, &[Value]) -> Option<Vec<Value>>,
-) -> Value {
+) -> (Value, KeyPrefix) {
     let system = system_text(request);
     // The first entry is the system prompt, so a message at `index` of the
     // wire has the context `keyed[..=index]` before it.
@@ -396,7 +419,7 @@ fn body_with(
     if !tools.is_empty() {
         body["tools"] = json!(tools);
     }
-    body
+    (body, prefix)
 }
 
 /// The streamed form of `body`: `"stream": true`, and eager input streaming
@@ -639,7 +662,26 @@ mod tests {
         });
         assert_eq!(by_context.borrow().len(), 3, "three assistant turns");
         assert_eq!(by_key, by_context);
-        assert_eq!(keyed, plain);
+        assert_eq!(keyed.0, plain);
+    }
+
+    /// The running hash that the keyed body returns gives each answer the
+    /// key that [`replayable`] gives it from the whole [`turn_context`].
+    #[test]
+    fn the_answer_key_from_the_body_hash_is_the_key_from_the_context() {
+        let answer = json!({"type": "message", "stop_reason": "tool_use", "content": [
+            {"type": "thinking", "thinking": "Plan \u{2028}.", "signature": "sig"},
+            {"type": "text", "text": "Reading \"it\"."},
+            {"type": "tool_use", "id": "toolu_9", "name": "read_file", "input": {"path": "a"}},
+        ]});
+        for request in [request(), awkward_request()] {
+            let (_, context) = request_body_keyed(&request, DEFAULT_MODEL, true, |_| None);
+            let keyed = replayable_keyed(&context, &answer).unwrap();
+            assert_eq!(keyed, replayable(&turn_context(&request), &answer).unwrap());
+        }
+        let (_, context) = request_body_keyed(&request(), DEFAULT_MODEL, true, |_| None);
+        let plain = json!({"content": [{"type": "text", "text": "Hi."}]});
+        assert!(replayable_keyed(&context, &plain).is_none());
     }
 
     #[test]

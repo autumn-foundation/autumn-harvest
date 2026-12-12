@@ -291,7 +291,7 @@ pub(super) fn pacing_override_expiry(ttl_secs: u64) -> Result<jiff::Timestamp, A
 /// `effective_*`/`override_active` mirror [`queue::resolve_effective_rate_limit`]: what dispatch
 /// enforces right now, computed without a second query round-trip.
 #[derive(Debug, Serialize)]
-pub(super) struct PacingOverrideResponse {
+pub struct PacingOverrideResponse {
     key: String,
     declared_refill_rate: f64,
     declared_burst: f64,
@@ -304,7 +304,7 @@ pub(super) struct PacingOverrideResponse {
 }
 
 impl PacingOverrideResponse {
-    pub(super) fn build(
+    pub fn build(
         key: String,
         declared_refill_rate: f64,
         declared_burst: f64,

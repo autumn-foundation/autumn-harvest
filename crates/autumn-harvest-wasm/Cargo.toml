@@ -1,0 +1,46 @@
+[package]
+name = "autumn-harvest-wasm"
+description = "The wasmtime sandbox of autumn-harvest: deny-all guests with fuel, memory and wall-clock bounds, and journaled host calls"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage = "https://github.com/autumn-foundation/autumn-harvest"
+readme = "README.md"
+keywords = ["wasm", "sandbox", "wasmtime", "autumn"]
+categories = ["wasm", "virtualization"]
+
+[dependencies]
+# The floor and the feature set are the ones of `autumn-harvest`. See the
+# comment on its `wasmtime` entry for each RUSTSEC fix that sets the floor.
+# The proposal features stay on, so that the engine can turn each proposal
+# off. A feature left out here could still arrive through feature
+# unification, and the engine could then not refuse its proposal.
+# `gc` needs one collector to build an engine, so `gc-null` comes with it.
+# `cache` stays off: it is the only path to the vulnerable `zstd` 0.13.
+wasmtime = { version = "50.0.4", default-features = false, features = [
+    "backtrace",
+    "component-model",
+    "cranelift",
+    "gc",
+    "gc-null",
+    "parallel-compilation",
+    "runtime",
+    "stack-switching",
+    "std",
+    "threads",
+] }
+lru = "0.19.0"
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"
+thiserror = { workspace = true }
+tokio-util = "0.7"
+
+[dev-dependencies]
+wat = "1"
+
+[lints]
+workspace = true

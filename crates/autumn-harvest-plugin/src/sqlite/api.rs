@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest_sqlite::{
-    ExecutionDescription, ExecutionFilter, ExecutionSummary, HistoryFilter, ListCursor,
+    Admission, ExecutionDescription, ExecutionFilter, ExecutionSummary, HistoryFilter, ListCursor,
     SqliteError, StartOptions, Stored,
 };
 use autumn_web::error::AutumnError;
@@ -265,6 +265,7 @@ fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         .merge(super::answers::routes(flags))
         .merge(read_routes(flags))
         .merge(super::ops::routes(flags))
+        .merge(super::admission::routes(flags))
         .merge(super::dags::routes(flags))
         .merge(super::ui::routes())
         // `AppBuilder::nest` drops a nested fallback, so a catch-all route
@@ -417,7 +418,26 @@ pub(super) fn map_error(error: HarvestSqliteError) -> AutumnError {
         | SqliteError::PayloadTooDeep { .. }
         | SqliteError::QueryFailed { .. }
         | SqliteError::NonDeterministic { .. }
-        | SqliteError::RetryChainTooDeep { .. } => AutumnError::bad_request_msg(message),
+        | SqliteError::RetryChainTooDeep { .. }
+        | SqliteError::DeferrableStart { .. }
+        | SqliteError::InvalidAdmission(_) => AutumnError::bad_request_msg(message),
+        // A route with no flat body answers a quota refusal with this 429
+        // shape, as Postgres does.
+        SqliteError::QuotaExceeded {
+            workflow_name,
+            key,
+            resource,
+            limit,
+            current,
+        } => {
+            let mut details = std::collections::HashMap::new();
+            details.insert("workflow_name".to_owned(), vec![workflow_name]);
+            details.insert("key".to_owned(), vec![key]);
+            details.insert("resource".to_owned(), vec![resource.as_str().to_owned()]);
+            details.insert("limit".to_owned(), vec![limit.to_string()]);
+            details.insert("current".to_owned(), vec![current.to_string()]);
+            AutumnError::validation(details).with_status(StatusCode::TOO_MANY_REQUESTS)
+        }
         SqliteError::PayloadTooLarge { .. } => {
             AutumnError::bad_request_msg(message).with_status(StatusCode::PAYLOAD_TOO_LARGE)
         }
@@ -1076,6 +1096,30 @@ fn write_error(error: HarvestSqliteError) -> Response {
             )
                 .into_response();
         }
+        // A quota refusal is the flat Postgres `429` body of the start route.
+        HarvestSqliteError::Sqlite(SqliteError::QuotaExceeded {
+            workflow_name,
+            key,
+            resource,
+            limit,
+            current,
+        }) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(crate::api::quota_exceeded_body(
+                    &workflow_name,
+                    &key,
+                    resource,
+                    limit,
+                    current,
+                )),
+            )
+                .into_response();
+        }
+        // Conflicting admission options get the flat Postgres `400` body.
+        HarvestSqliteError::Sqlite(SqliteError::InvalidAdmission(message)) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response();
+        }
         other => return map_error(other).into_response(),
     };
     (
@@ -1158,37 +1202,99 @@ pub(super) async fn start(
     Ok(start_reply(&state.handle()?, &workflow_name, input, options).await)
 }
 
-/// Start a run, and answer the Postgres start response.
+/// Start a run, or hold it, and answer the Postgres start response.
 ///
 /// The start route and the MCP, webhook and connector triggers share it
-/// (issue #2471), so they answer one shape.
+/// (issue #2471), so they answer one shape. A start that a debounce, a
+/// batch or a throttle holds answers `202`, with the Postgres body.
 pub(super) async fn start_reply(
     handle: &HarvestSqlite,
     workflow_name: &str,
     input: Value,
     options: StartOptions,
 ) -> Response {
-    let started = match handle.start_with_state(workflow_name, input, options).await {
-        Ok(started) => started,
+    let admitted = match handle.admit_with_state(workflow_name, input, options).await {
+        Ok(admitted) => admitted,
         Err(error) => return write_error(error),
     };
-    let status = if started.outcome.created {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
-    };
-    // Postgres sends `started_fresh` only for an idempotency key or a
-    // `conflict_policy`. This backend refuses both, so the field is absent.
-    (
-        status,
-        Json(json!({
-            "execution_id": started.outcome.exec_id.to_string(),
-            "workflow_name": workflow_name,
-            "workflow_id": started.workflow_id,
-            "state": started.state,
-        })),
-    )
-        .into_response()
+    match (admitted.admission, admitted.started) {
+        (Admission::Debounced(held), _) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "debounced": true,
+                "workflow_name": workflow_name,
+                "workflow_id": held.workflow_id,
+                "debounce_key": held.debounce_key,
+                "fire_at": held.fire_at.to_string(),
+                "pending_count": held.pending_count,
+            })),
+        )
+            .into_response(),
+        (Admission::Batched(batch), Some(started)) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "batched": true,
+                "flushed": true,
+                "execution_id": started.outcome.to_string(),
+                "workflow_name": workflow_name,
+                "workflow_id": batch.workflow_id,
+                "state": started.state,
+            })),
+        )
+            .into_response(),
+        (Admission::Batched(batch), None) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "batched": true,
+                "flushed": false,
+                "workflow_name": workflow_name,
+                "workflow_id": batch.workflow_id,
+                "batch_key": batch.batch_key,
+                "fire_at": batch.fire_at.to_string(),
+                "pending_count": batch.pending_count,
+                "max_size": batch.max_size,
+            })),
+        )
+            .into_response(),
+        (Admission::Throttled(held), _) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "throttled": true,
+                "workflow_name": workflow_name,
+                "workflow_id": held.workflow_id,
+                "throttle_key": held.throttle_key,
+                "deferred_at": held.deferred_at.to_string(),
+            })),
+        )
+            .into_response(),
+        (Admission::Started(outcome), started) => {
+            let status = if outcome.created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            let (state, workflow_id) = started.map_or_else(
+                || ("RUNNING".to_owned(), None),
+                |s| (s.state, s.workflow_id),
+            );
+            // Postgres sends `started_fresh` only for an idempotency key or a
+            // `conflict_policy`. This backend refuses both, so the field is absent.
+            (
+                status,
+                Json(json!({
+                    "execution_id": outcome.exec_id.to_string(),
+                    "workflow_name": workflow_name,
+                    "workflow_id": workflow_id,
+                    "state": state,
+                })),
+            )
+                .into_response()
+        }
+        (other, _) => {
+            AutumnError::internal_server_error_msg(format!("unknown admission {other:?}"))
+                .into_response()
+        }
+    }
 }
 
 /// The body of `POST /workflows/{workflow_name}/signal-with-start`.

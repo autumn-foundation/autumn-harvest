@@ -9,7 +9,10 @@
 //! - the slot of an unpaused schedule, while the scheduler is on;
 //! - the retry backoff of a pending activity task of a running run;
 //! - the deadline of a running run;
-//! - the backoff of a running run (`start_at` and `local_retry_at`).
+//! - the backoff of a running run (`start_at` and `local_retry_at`);
+//! - the fire of a held debounce or batch start;
+//! - the first token of a start throttle bucket with a held start, and the
+//!   expiry of a held start.
 //!
 //! A backoff gates a drive only until it ends. A drive does not clear it.
 //! So a backoff that ended before the last drive started is no deadline.
@@ -20,6 +23,15 @@ use rusqlite::{Connection, params};
 use crate::error::SqliteResult;
 
 /// The earliest due time of each source.
+///
+/// A throttle bucket is due when its balance reaches one token. The time to
+/// that token is `(1 - tokens) / refill_rate` seconds, rounded up to the
+/// millisecond. A held start that a quota put back waits until its
+/// `deferred_at`, so a bucket is never due before its oldest row.
+///
+/// The rate is the rate in effect at `?4`, the time of the read. An operator
+/// override changes the rate when it ends. So the end of an override on a
+/// bucket with a held start is a deadline too.
 ///
 /// `running` reads the running runs once, through the state index. The
 /// index holds `cast(state as blob)`, so the filter uses the same form.
@@ -49,6 +61,26 @@ SELECT MIN(at) FROM (
     SELECT local_retry_at FROM running WHERE local_retry_at > ?1
     UNION ALL
     SELECT next_run_at FROM harvest_schedules WHERE ?2 AND paused = 0
+    UNION ALL
+    SELECT effective_fire_at FROM harvest_debounce
+    UNION ALL
+    SELECT fire_at FROM harvest_event_batches
+    UNION ALL
+    SELECT expires_at FROM harvest_start_throttle WHERE expires_at IS NOT NULL
+    UNION ALL
+    SELECT MAX(MIN(s.deferred_at), b.last_refilled_at + (
+               SELECT CAST(w AS INTEGER) + (w > CAST(w AS INTEGER))
+                 FROM (SELECT MAX(0.0, (1.0 - b.tokens) * 1000.0 / (
+                           CASE WHEN b.override_expires_at > ?4
+                                THEN COALESCE(b.override_refill_rate, b.refill_rate)
+                                ELSE b.refill_rate END)) AS w)))
+      FROM harvest_start_throttle s
+      JOIN harvest_start_throttle_buckets b ON b.bucket_key = s.bucket_key
+     GROUP BY s.bucket_key
+    UNION ALL
+    SELECT b.override_expires_at FROM harvest_start_throttle_buckets b
+     WHERE b.override_expires_at > ?4
+       AND EXISTS (SELECT 1 FROM harvest_start_throttle s WHERE s.bucket_key = b.bucket_key)
 ) WHERE at > ?3";
 
 /// The earliest time, in epoch milliseconds, at which a drive has due work
@@ -58,7 +90,7 @@ SELECT MIN(at) FROM (
 /// whose backoff ended before it. So a backoff counts only after
 /// `consumed`. `schedules` is `false` while the scheduler is off. A slot
 /// then fires nothing, so it is no deadline. Pass `i64::MIN` as `after` for
-/// every deadline.
+/// every deadline. `now` picks the throttle rates in effect.
 ///
 /// # Errors
 ///
@@ -69,9 +101,10 @@ pub fn next_wake_after(
     consumed: i64,
     schedules: bool,
     after: i64,
+    now: i64,
 ) -> SqliteResult<Option<i64>> {
     let mut stmt = conn.prepare_cached(NEXT_WAKE_AT_SQL)?;
-    Ok(stmt.query_row(params![consumed, schedules, after], |row| row.get(0))?)
+    Ok(stmt.query_row(params![consumed, schedules, after, now], |row| row.get(0))?)
 }
 
 #[cfg(test)]
@@ -87,7 +120,9 @@ mod tests {
         let plan: Vec<String> = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {NEXT_WAKE_AT_SQL}"))
             .unwrap()
-            .query_map(params![0_i64, true, 0_i64], |row| row.get::<_, String>(3))
+            .query_map(params![0_i64, true, 0_i64, 0_i64], |row| {
+                row.get::<_, String>(3)
+            })
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();

@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::error::SqliteResult;
 use crate::{queue, store};
 
+use super::admission;
 use super::outcome::StartOutcome;
 use super::start_tx::FreshRun;
 use super::support::duration_to_millis_ceil;
@@ -30,6 +31,10 @@ pub(super) fn delete_open_rows(conn: &Connection, exec: ExecutionId) -> SqliteRe
 /// `ctx.info().workflow_id` is never empty and is distinct per run (issue #698).
 /// The `input` is moved into the `WorkflowStarted` event (borrowed once for the
 /// row insert first), so it is serialized exactly once.
+///
+/// The concurrency and quota options of `fresh.admission` apply to the new
+/// run. A quota refusal returns an error, so the caller drops the
+/// transaction.
 pub(super) fn insert_fresh_execution(
     conn: &Connection,
     workflow_name: &str,
@@ -39,7 +44,12 @@ pub(super) fn insert_fresh_execution(
 ) -> SqliteResult<StartOutcome> {
     let exec = ExecutionId::new();
     let workflow_id = business_id.map_or_else(|| exec.to_string(), str::to_string);
+    // The keys come from the input before the insert takes it.
+    let keys = fresh.admission.map(|p| p.run_keys(&input)).transpose()?;
     insert_run(conn, exec, workflow_name, &workflow_id, input, fresh)?;
+    if let (Some(policy), Some(keys)) = (fresh.admission, &keys) {
+        admission::admit_run(conn, exec, workflow_name, policy, keys, true)?;
+    }
     Ok(StartOutcome {
         exec_id: exec,
         created: true,
@@ -207,6 +217,7 @@ pub(super) fn start_retry(
             started_at: plan.start_at,
             fields: RunFields::default(),
             input_check: None,
+            admission: None,
         },
     )?;
     // A retry is the same logical run. It keeps the memo, the search

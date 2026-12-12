@@ -2555,12 +2555,27 @@ fn prepending_a_disjoint_oneof_variant_stays_compatible() {
 
 const CI_YAML: &str = include_str!("../../../../.github/workflows/ci.yml");
 
-/// The gate step must exist in CI at all.
+/// The source of `cargo xtask ci schema-gate`, the gate that CI runs.
+const SCHEMA_GATE: &str = include_str!("../../../../xtask/src/ci/gates.rs");
+
+/// The source of `cargo xtask ci changes`, the docs-only filter of CI.
+const CHANGES_FILTER: &str = include_str!("../../../../xtask/src/ci/changes.rs");
+
+/// The gate step must exist in CI at all, and the gate must run the check.
 #[test]
 fn ci_runs_the_schema_gate() {
     assert!(
-        CI_YAML.contains("schema check --require-current --current"),
-        "ci.yml must run `harvest schema check --current` — without it the gate is decorative"
+        CI_YAML
+            .lines()
+            .any(|l| l.trim() == "run: cargo xtask ci schema-gate"),
+        "ci.yml must run `cargo xtask ci schema-gate`, without it the gate is decorative"
+    );
+    let words: Vec<&str> = SCHEMA_GATE.lines().map(str::trim).collect();
+    assert!(
+        words
+            .windows(2)
+            .any(|pair| pair == ["\"schema\",", "\"check\","]),
+        "`cargo xtask ci schema-gate` must run `harvest schema check`"
     );
 }
 
@@ -2573,23 +2588,25 @@ fn ci_runs_the_schema_gate() {
 /// written in between still fails.
 #[test]
 fn ci_requires_the_baseline_to_be_current() {
-    // Scan the INVOCATION, not the file. The step carries a comment that
-    // explains the flag. A bare `contains` would pass on that comment after
-    // the command itself lost the flag.
-    let invocations: Vec<&str> = CI_YAML
+    // Scan the INVOCATION, not the file. The doc comment of the gate explains
+    // the flag. A bare `contains` would pass on that comment after the call
+    // itself lost the flag.
+    let invocations: Vec<&str> = SCHEMA_GATE
         .lines()
         .map(str::trim)
-        .filter(|l| !l.starts_with('#') && l.contains("schema check"))
+        .filter(|l| !l.starts_with("//") && l.starts_with("schema_check(&["))
         .collect();
     assert!(
         !invocations.is_empty(),
-        "ci.yml must invoke `harvest schema check`"
+        "`cargo xtask ci schema-gate` must call `harvest schema check`"
     );
     assert!(
-        invocations.iter().any(|l| l.contains("--require-current")),
+        invocations
+            .iter()
+            .any(|l| l.contains("\"--require-current\"")),
         "the currency check must be on the COMMAND, not just described in a \
-         comment — an unabsorbed compatible delta otherwise leaves the baseline \
-         stale and a later removal becomes invisible: {invocations:?}"
+         comment. An unabsorbed compatible delta otherwise leaves the baseline \
+         stale, and a later removal becomes invisible: {invocations:?}"
     );
 }
 
@@ -2601,15 +2618,19 @@ fn ci_requires_the_baseline_to_be_current() {
 /// to catch precisely that drift.
 #[test]
 fn the_schema_baseline_is_not_classified_as_a_docs_only_change() {
-    let filter = CI_YAML
-        .split("Docs-only =")
-        .nth(1)
-        .expect("ci.yml must document its docs-only classification rule");
-    // Bound the window to the classification block so a mention elsewhere in the
-    // file cannot satisfy this assertion.
-    let block = &filter[..filter.len().min(1200)];
     assert!(
-        block.contains("docs/workflow-schema-contract.json"),
+        CI_YAML
+            .lines()
+            .any(|l| l.trim() == "run: cargo xtask ci changes"),
+        "ci.yml must decide docs-only with `cargo xtask ci changes`"
+    );
+    let block = CHANGES_FILTER
+        .split("const CODE_ANYWAY")
+        .nth(1)
+        .and_then(|rest| rest.split("];").next())
+        .expect("xtask/src/ci/changes.rs must list the CODE_ANYWAY paths");
+    assert!(
+        block.contains("docs/(workflow-schema-contract|"),
         "the docs-only filter must carve out `docs/workflow-schema-contract.json` so a \
          baseline-only PR still runs the schema gate; block was:\n{block}"
     );

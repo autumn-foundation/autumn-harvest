@@ -7,7 +7,8 @@ choice, ABI, guest interface, heartbeat/cancellation delivery, cold-start cost,
 security posture, storage/distribution, a GA recommendation, and open questions.
 
 All measurements and behaviours below are from the spike as shipped:
-`src/wasm_activities.rs` (runtime), `src/wasm_store.rs` (storage + dispatch seam),
+`src/wasm_activities.rs` (runtime; issue #3087 moved it to the
+`autumn-harvest-wasm` crate, see ADR 0024), `src/wasm_store.rs` (storage + dispatch seam),
 the builder/worker seam, and the tests enumerated at the end.
 
 ---

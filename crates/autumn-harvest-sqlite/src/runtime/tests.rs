@@ -437,10 +437,8 @@ fn check_depth_walks_a_huge_value_without_recursion() {
     tear_down(deep);
 }
 
-/// Pure-function coverage for [`unsupported_workflow_feature`] — the registration
-/// audit closing the "silently-dropped `WorkflowInfo`-level feature" class (issue
-/// #1069). Isolated from the `tests` module above because it pulls the macro
-/// prelude and several policy types the other tests do not need.
+/// Registration of each `WorkflowInfo` field. The runtime honors each field
+/// that changes execution or admission, so none of them panics.
 // The `#[workflow]` macro references the input param and holds no `.await`. So
 // a deliberately-minimal base workflow reads as an unused-underscore-binding /
 // unused-async through the expansion. The integration test files allow the same.
@@ -456,42 +454,31 @@ mod feature_gate_tests {
     use autumn_harvest::quota::QuotaPolicy;
     use autumn_harvest::throttle::ThrottlePolicy;
 
-    use crate::runtime::features::unsupported_workflow_feature;
-
-    // A minimal, registrable workflow: no execution/admission-affecting feature set.
-    // Its macro-generated `WorkflowInfo` is the clean base each case mutates.
+    // A minimal workflow with no execution or admission field set. Each case
+    // changes its macro-generated `WorkflowInfo`.
     #[workflow]
     async fn base_wf(ctx: &WorkflowContext, _n: i64) -> Result<i64, String> {
         let _ = ctx;
         Ok(0)
     }
 
-    fn rejected(feature_substr: &str, info: &WorkflowInfo) {
-        let (feature, hint) = unsupported_workflow_feature(info)
-            .unwrap_or_else(|| panic!("`{feature_substr}` must be rejected"));
-        assert!(
-            feature.contains(feature_substr),
-            "reported feature `{feature}` must name `{feature_substr}`",
-        );
-        assert!(
-            !hint.is_empty(),
-            "a rejected feature must carry an actionable hint"
-        );
+    /// Register `info` on a fresh runtime. A refusal would panic here.
+    fn registers(info: &WorkflowInfo) {
+        let mut rt = crate::runtime::SqliteRuntime::open_in_memory().unwrap();
+        rt.register_workflow(info);
     }
 
     #[test]
-    fn plain_workflow_is_registrable() {
-        assert!(
-            unsupported_workflow_feature(&base_wf_info()).is_none(),
-            "a plain workflow (name + handler only) must register",
-        );
-    }
-
-    #[test]
-    fn every_execution_affecting_field_is_rejected() {
+    fn every_admission_field_registers() {
         let mut info = base_wf_info();
         info.concurrency = Some(ConcurrencyPolicy::new("input.tenant_id", 10));
-        rejected("concurrency", &info);
+        info.quota = Some(QuotaPolicy::new("input.tenant_id").with_max_active_executions(100));
+        info.max_input_bytes = Some(8 * 1024 * 1024);
+        info.throttle = Some(
+            ThrottlePolicy::from_rate_str("100/m", Some(20.0), Some("input.k"), None)
+                .expect("valid rate"),
+        );
+        registers(&info);
 
         let mut info = base_wf_info();
         info.debounce = Some(DebouncePolicy {
@@ -499,7 +486,7 @@ mod feature_gate_tests {
             window: Duration::from_secs(30),
             max_wait: None,
         });
-        rejected("debounce", &info);
+        registers(&info);
 
         let mut info = base_wf_info();
         info.batch = Some(BatchPolicy {
@@ -507,40 +494,42 @@ mod feature_gate_tests {
             max_size: 10,
             max_wait: Duration::from_secs(30),
         });
-        rejected("batch", &info);
-
-        let mut info = base_wf_info();
-        info.throttle = Some(
-            ThrottlePolicy::from_rate_str("100/m", Some(20.0), Some("input.k"), None)
-                .expect("valid rate"),
-        );
-        rejected("throttle", &info);
-
-        let mut info = base_wf_info();
-        info.quota = Some(QuotaPolicy::new("input.tenant_id").with_max_active_executions(100));
-        rejected("quota", &info);
-
-        let mut info = base_wf_info();
-        info.max_input_bytes = Some(8 * 1024 * 1024);
-        rejected("max_input_bytes", &info);
+        registers(&info);
     }
 
     #[test]
-    fn a_capless_quota_is_rejected_too() {
-        // `#[workflow(quota(key = "..."))]` with no cap arg is a legal, if
-        // unusual, declaration (`QuotaPolicy::has_any_cap` can be false). The
-        // gate checks `info.quota.is_some()`, not the caps inside it, so an
-        // author-declared policy is rejected even before any cap is attached.
+    #[should_panic(expected = "the concurrency limit must be at least 1")]
+    fn a_zero_concurrency_limit_is_refused() {
         let mut info = base_wf_info();
-        info.quota = Some(QuotaPolicy::new("input.tenant_id"));
-        rejected("quota", &info);
+        info.concurrency = Some(ConcurrencyPolicy::new("input.k", 0));
+        registers(&info);
     }
 
     #[test]
-    fn pure_metadata_and_observability_are_accepted_inert() {
-        // sla (observability-only), owner/runbook/severity, description, schemas,
-        // and mcp all change NO execution semantics here, so they never block
-        // registration.
+    #[should_panic(expected = "the throttle burst must be a finite number >= 1.0")]
+    fn a_throttle_burst_under_one_token_is_refused() {
+        let mut info = base_wf_info();
+        let mut throttle =
+            ThrottlePolicy::from_rate_str("1/s", None, None, None).expect("valid rate");
+        throttle.burst = 0.5;
+        info.throttle = Some(throttle);
+        registers(&info);
+    }
+
+    #[test]
+    #[should_panic(expected = "the throttle refill_per_sec must be a finite number > 0")]
+    fn a_throttle_with_no_refill_is_refused() {
+        let mut info = base_wf_info();
+        let mut throttle =
+            ThrottlePolicy::from_rate_str("1/s", None, None, None).expect("valid rate");
+        throttle.refill_per_sec = 0.0;
+        info.throttle = Some(throttle);
+        registers(&info);
+    }
+
+    #[test]
+    fn pure_metadata_and_observability_register() {
+        // These fields change no execution here.
         let mut info = base_wf_info();
         info.sla = Some(Duration::from_secs(3600));
         info.owner = Some("payments-team");
@@ -550,16 +539,9 @@ mod feature_gate_tests {
         info.input_schema = Some(|| serde_json::json!({"type": "integer"}));
         info.output_schema = Some(|| serde_json::json!({"type": "integer"}));
         info.error_schema = Some(|| serde_json::json!({"type": "string"}));
-        info.mcp = true;
-        // Issue #802: declared activity/child dependencies are preflight-only
-        // registration metadata. This backend runs no preflight, and the fields
-        // change no execution semantics, so they are accepted inert.
         info.declared_activities = Some(&["some_activity"]);
         info.declared_children = Some(&["some_child"]);
-        assert!(
-            unsupported_workflow_feature(&info).is_none(),
-            "metadata/observability-only fields must be accepted (inert)",
-        );
+        registers(&info);
     }
 
     /// Run `f` and return everything it logged at `WARN` or above.
@@ -640,11 +622,11 @@ mod feature_gate_tests {
 
     // Issue #2029: the timeout and the workflow retry are honored.
     #[test]
-    fn execution_timeout_and_retry_policy_are_accepted() {
+    fn execution_timeout_and_retry_policy_register() {
         let mut info = base_wf_info();
         info.execution_timeout = Some(Duration::from_secs(30));
         info.retry_policy = Some(RetryPolicy::fixed(2, Duration::from_secs(1)));
-        assert!(unsupported_workflow_feature(&info).is_none());
+        registers(&info);
     }
 
     // ── Payload caps: direct "nothing persisted" proofs (issue #252) ───────────

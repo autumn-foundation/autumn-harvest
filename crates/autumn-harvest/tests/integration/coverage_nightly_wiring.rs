@@ -340,10 +340,11 @@ fn report_job_publishes_and_ratchets() {
     });
     let summary = position(&|s| {
         let run = str_at(s, &["run"]);
-        run.contains(&format!("{CARGO_COVERAGE} merge"))
-            && run.contains(&format!("{CARGO_COVERAGE} summary"))
+        // `report` merges every LCOV file, summarizes it against the
+        // baseline, and adds the Markdown to `$GITHUB_STEP_SUMMARY`.
+        run.contains(&format!("{CARGO_COVERAGE} report"))
             && run.contains(&format!("--baseline {BASELINE}"))
-            && run.contains("$GITHUB_STEP_SUMMARY")
+            && str_at(s, &["env", "TESTS_PASSED"]).contains(RATCHET_IF)
     });
     let upload = position(&|s| {
         str_at(s, &["uses"]).starts_with("actions/upload-artifact@")

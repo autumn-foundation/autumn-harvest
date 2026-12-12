@@ -145,35 +145,14 @@ impl SqliteRuntime {
         options: StartOptions,
     ) -> SqliteResult<StartOutcome> {
         // An unknown workflow is the first error, as on every other start path.
-        if !self.workflows.contains_key(workflow_name) {
-            return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
-        }
+        self.check_registered(workflow_name)?;
+        check_options(&options)?;
         let StartOptions {
             workflow_id,
             reuse_policy,
             memo,
             search_attributes,
         } = options;
-        for (key, value) in &search_attributes {
-            if value.is_object() || value.is_array() {
-                return Err(SqliteError::InvalidSearchAttribute(format!(
-                    "`{key}` must be a JSON string, number, boolean or null"
-                )));
-            }
-        }
-        // The memo shares the workflow-input cap. Postgres stores it in the
-        // same row, beside the input.
-        if let Some(memo) = &memo {
-            check_depth("memo", memo)?;
-            let observed = serde_json::to_string(memo)?.len() as u64;
-            if DEFAULT_MAX_WORKFLOW_INPUT_BYTES > 0 && observed > DEFAULT_MAX_WORKFLOW_INPUT_BYTES {
-                return Err(SqliteError::PayloadTooLarge {
-                    kind: "memo",
-                    observed_bytes: observed,
-                    cap_bytes: DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
-                });
-            }
-        }
         let fields = RunFields {
             memo: memo.as_ref(),
             search_attrs: (!search_attributes.is_empty()).then_some(&search_attributes),
@@ -272,6 +251,19 @@ impl SqliteRuntime {
         fields: RunFields<'_>,
     ) -> SqliteResult<StartOutcome> {
         self.check_start(workflow_name, &input)?;
+        self.refuse_deferrable(workflow_name, &input)?;
+        self.start_checked(workflow_name, workflow_id, input, policy, fields)
+    }
+
+    /// The start transaction of a start that passed its checks.
+    pub(super) fn start_checked(
+        &mut self,
+        workflow_name: &str,
+        workflow_id: Option<&str>,
+        input: Value,
+        policy: WorkflowIdReusePolicy,
+        fields: RunFields<'_>,
+    ) -> SqliteResult<StartOutcome> {
         // An overdue prior ends first, so the reuse policy sees it terminal.
         if let Some(id) = workflow_id.filter(|id| !id.trim().is_empty()) {
             self.seal_key_if_overdue(workflow_name, id)?;
@@ -291,6 +283,10 @@ impl SqliteRuntime {
                 started_at: now,
                 fields,
                 input_check: None,
+                admission: self
+                    .workflow_policies
+                    .get(workflow_name)
+                    .map(|p| &p.admission),
             },
         )?;
         tx.commit()?;
@@ -311,10 +307,10 @@ impl SqliteRuntime {
     }
 
     /// The checks of a plain start, before any write: a registered workflow
-    /// and the input cap.
+    /// and the input cap of its type.
     pub(super) fn check_start(&self, workflow_name: &str, input: &Value) -> SqliteResult<()> {
         self.check_registered(workflow_name)?;
-        check_input_cap(input)
+        check_input_cap(input, self.input_cap(workflow_name))
     }
 
     /// Returns `Ok` only when `workflow_name` has a registered handler.
@@ -324,4 +320,30 @@ impl SqliteRuntime {
         }
         Err(SqliteError::UnknownWorkflow(workflow_name.to_string()))
     }
+}
+
+/// The checks of the options of a start: primitive search attributes, and a
+/// memo within the global input cap and the depth cap.
+pub(super) fn check_options(options: &StartOptions) -> SqliteResult<()> {
+    for (key, value) in &options.search_attributes {
+        if value.is_object() || value.is_array() {
+            return Err(SqliteError::InvalidSearchAttribute(format!(
+                "`{key}` must be a JSON string, number, boolean or null"
+            )));
+        }
+    }
+    // The memo shares the global workflow-input cap. Postgres stores it in
+    // the same row, beside the input.
+    if let Some(memo) = &options.memo {
+        check_depth("memo", memo)?;
+        let observed = serde_json::to_string(memo)?.len() as u64;
+        if DEFAULT_MAX_WORKFLOW_INPUT_BYTES > 0 && observed > DEFAULT_MAX_WORKFLOW_INPUT_BYTES {
+            return Err(SqliteError::PayloadTooLarge {
+                kind: "memo",
+                observed_bytes: observed,
+                cap_bytes: DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
+            });
+        }
+    }
+    Ok(())
 }

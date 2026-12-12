@@ -1,6 +1,6 @@
 //! Payload, signal and key checks.
 
-use autumn_harvest::builder::{DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES, DEFAULT_MAX_WORKFLOW_INPUT_BYTES};
+use autumn_harvest::builder::DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES;
 use autumn_harvest::payload_depth::{MAX_PAYLOAD_DEPTH, nests_past_cap};
 use autumn_harvest::{ExecutionId, SignalHandlerInfo};
 use jiff::Timestamp;
@@ -22,22 +22,24 @@ pub(super) fn check_depth(kind: &'static str, value: &Value) -> SqliteResult<()>
     Ok(())
 }
 
-/// Returns `Ok` only when `input` fits the workflow-input cap.
-pub(super) fn check_input_cap(input: &Value) -> SqliteResult<()> {
+/// Returns `Ok` only when `input` fits the workflow-input cap `cap`.
+///
+/// `cap` is the input cap of the workflow type: the larger of its declared
+/// cap and the global cap.
+pub(super) fn check_input_cap(input: &Value, cap: u64) -> SqliteResult<()> {
     check_depth("workflow_input", input)?;
     // Enforce the workflow-input cap BEFORE any write (issue #252). The Postgres
     // start path rejects an oversized input with `PayloadTooLarge` before it
     // persists anything. Without this check, this backend stores and replays an
     // unbounded input that other backends reject. The size is the serialized-JSON
-    // byte length, as in the core. A zero cap means no cap. The default (2 MiB)
-    // is above zero, so the check is active.
-    if DEFAULT_MAX_WORKFLOW_INPUT_BYTES > 0 {
+    // byte length, as in the core. A zero cap means no cap.
+    if cap > 0 {
         let observed = serde_json::to_string(input).map_or(0, |s| s.len() as u64);
-        if observed > DEFAULT_MAX_WORKFLOW_INPUT_BYTES {
+        if observed > cap {
             return Err(SqliteError::PayloadTooLarge {
                 kind: "workflow_input",
                 observed_bytes: observed,
-                cap_bytes: DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
+                cap_bytes: cap,
             });
         }
     }

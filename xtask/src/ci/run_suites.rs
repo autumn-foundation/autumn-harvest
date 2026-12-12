@@ -657,6 +657,9 @@ pub fn run_dry_run_text(want: &str) -> Result<String> {
 }
 
 /// Runs the commands and collects the failures.
+/// The variable that gives each suite the path of the running xtask binary.
+pub const XTASK_BIN_ENV: &str = "HARVEST_XTASK_BIN";
+
 struct Runner {
     /// True under `DRY_RUN=1`.
     dry_run: bool,
@@ -688,6 +691,12 @@ impl Runner {
             return false;
         };
         let mut command = sh::cmd(program).args(args);
+        // The guard tests run this binary through `XTASK_BIN_ENV`. They do
+        // not build xtask again. On Windows a build that relinks the running
+        // `xtask.exe` fails with "Access is denied".
+        if let Ok(exe) = std::env::current_exe() {
+            command = command.env(XTASK_BIN_ENV, exe);
+        }
         for (key, value) in &inv.env {
             command = command.env(key, value);
         }
