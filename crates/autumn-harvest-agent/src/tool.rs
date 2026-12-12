@@ -12,7 +12,11 @@ use crate::authorization::Principal;
 use crate::error::AgentError;
 use crate::message::{RunId, SessionId, ToolDefinition};
 use crate::model::BoxFuture;
-use crate::reversibility::{Builtin, Classified, Confined, Reconciled, Reversibility};
+use crate::reversibility::kernel::KeyPurpose;
+use crate::reversibility::{
+    Builtin, Classified, CompensationStatus, Confined, Executed, Precondition, Reconciled,
+    Reversibility, TargetRef, UndoToken, effect_key,
+};
 use crate::workspace::WorkspaceHandle;
 
 /// What a tool can change. A policy uses it to gate calls.
@@ -60,6 +64,11 @@ impl std::fmt::Display for ToolEffect {
 /// that was in flight at a crash runs again, and the key lets the tool see
 /// that. The step is in the key because a provider can reuse a call id in a
 /// later step.
+///
+/// Do not join the three with a separator: a child run id holds a colon,
+/// so two calls can join to one text. Use
+/// [`effect_key`](Self::effect_key) and
+/// [`compensation_key`](Self::compensation_key) instead (issue #3035).
 ///
 /// Build one with [`ToolContext::new`] and set the other fields after. A
 /// struct literal breaks each time a field is added.
@@ -129,6 +138,21 @@ pub struct ToolContext {
     /// with a mode other than `Off` (issue #3021). Any other run keeps the
     /// request bytes of an older release, so its tool reads `None`.
     pub approval: Option<String>,
+    /// The predicate that the write of this call must hold, atomically
+    /// (issue #3035).
+    ///
+    /// Only the `agent_tool_effect` activity sets it, from the recorded
+    /// [`Classified::precondition`] of a tool with
+    /// [`Tool::captures`]. The tool echoes the precondition that it applied
+    /// in [`Executed::precondition_echo`].
+    pub precondition: Option<Precondition>,
+    /// The latest `valid_until` and `Remote` expiry that the harness
+    /// accepts for this call (#3033).
+    ///
+    /// It is set only for a tool with [`Tool::captures`] or
+    /// [`Tool::compensates`], in a run whose mode is not `Off`, with a
+    /// non-zero undo window. Any other call reads `None`.
+    pub undo_deadline: Option<autumn_harvest::jiff::Timestamp>,
 }
 
 impl ToolContext {
@@ -151,7 +175,40 @@ impl ToolContext {
             authorization_waits: 0,
             attempt: 1,
             approval: None,
+            precondition: None,
+            undo_deadline: None,
         }
+    }
+
+    /// The forward key of this call (issue #3035).
+    ///
+    /// It reads only the run id, the step and the call id. So it stays the
+    /// same across every re-run of the call, unlike the engine key of the
+    /// activity. Send it as the `Idempotency-Key` of the write, or use it
+    /// as the name of an object that the call creates.
+    #[must_use]
+    pub fn effect_key(&self) -> String {
+        effect_key(
+            KeyPurpose::Forward,
+            self.run_id.as_str(),
+            self.step,
+            &self.call_id,
+        )
+    }
+
+    /// The key of the compensation of this call (issue #3035).
+    ///
+    /// It never equals the forward key of any call. In
+    /// [`Tool::compensate`] the context names the forward call, so this is
+    /// the key of the inverse write.
+    #[must_use]
+    pub fn compensation_key(&self) -> String {
+        effect_key(
+            KeyPurpose::Undo,
+            self.run_id.as_str(),
+            self.step,
+            &self.call_id,
+        )
     }
 
     /// The time left before [`deadline`](Self::deadline), or `None` when the
@@ -263,7 +320,7 @@ pub trait Tool: std::any::Any + Send + Sync + std::fmt::Debug {
     /// [`reconciles`](Self::reconciles) is true, and only in a run under
     /// `Enforce` that passed the phase 2 patch. `ctx` holds the idempotency
     /// key of that call, and the next [`attempt`](ToolContext::attempt).
-    /// `capture` is `None` until phase 3.
+    /// `capture` is `None` until phase 3 passes the recorded capture.
     ///
     /// The default checks [`idempotent`](Self::idempotent), not
     /// `reconciles`. An idempotent tool runs the call again under the same
@@ -293,6 +350,88 @@ pub trait Tool: std::any::Any + Send + Sync + std::fmt::Debug {
         }
         let run = self.execute(input, ctx);
         Box::pin(async move { run.await.map(Reconciled::landed) })
+    }
+
+    /// Whether the tool can take back its own effect with
+    /// [`compensate`](Self::compensate) (issue #3035). The default is
+    /// `false`.
+    ///
+    /// Declare `true` only when `execute_effect` returns an undo token and
+    /// `compensate` consumes it. A declared class below `Irreversible`
+    /// counts only when the harness holds the undo or this is true.
+    fn compensates(&self) -> bool {
+        false
+    }
+
+    /// Whether the harness reads the class of a call with
+    /// [`classify`](Self::classify) before the call runs (issue #3035). The
+    /// default is `false`.
+    ///
+    /// The `agent_tool_capture` activity then records the capture after the
+    /// approval gate and before the dispatch. Only such a tool gets a
+    /// [`ToolContext::precondition`].
+    fn captures(&self) -> bool {
+        false
+    }
+
+    /// Read the class of one call at execution time, before it runs (issue
+    /// #3035).
+    ///
+    /// The harness calls it only when [`captures`](Self::captures) is
+    /// true. The capture can carry a before-image, a precondition and the
+    /// fence of the target. The harness accepts a class at most the bound
+    /// of the call.
+    ///
+    /// The default returns the static bound
+    /// [`reversibility`](Self::reversibility) with the basis `Declared`, no
+    /// precondition, no before-image, no fence and an empty target.
+    fn classify<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+        let _ = (input, ctx);
+        let class = self.reversibility();
+        Box::pin(async move { Ok(Classified::new(class, TargetRef::default())) })
+    }
+
+    /// Run the tool and return its result with an undo token (issue
+    /// #3035).
+    ///
+    /// The `agent_tool_effect` activity calls it for a request with a
+    /// precondition, a class or an undo intent. Apply
+    /// [`ToolContext::precondition`] atomically, and echo it in
+    /// [`Executed::precondition_echo`]. Build the token with
+    /// [`ToolContext::effect_key`] as its key.
+    ///
+    /// The default runs [`execute`](Self::execute) and returns no token
+    /// and no echo.
+    fn execute_effect<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        let run = self.execute(input, ctx);
+        Box::pin(async move { run.await.map(Executed::new) })
+    }
+
+    /// Take back the effect of one call with its undo `token` (issue
+    /// #3035).
+    ///
+    /// The harness calls it only for a token that it checked. `ctx` names
+    /// the forward call and its recorded principal.
+    /// [`ToolContext::compensation_key`] is the key of the inverse write.
+    /// Return a status, never tool text. A restore over a concurrent write
+    /// returns `Conflict` and overwrites nothing.
+    ///
+    /// The default returns [`CompensationStatus::Unsupported`].
+    fn compensate<'a>(
+        &'a self,
+        token: &'a UndoToken,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        let _ = (token, ctx);
+        Box::pin(async { Ok(CompensationStatus::Unsupported) })
     }
 
     /// The proof that every effect of the tool stays in the run's workspace
@@ -882,6 +1021,96 @@ mod tests {
         let ctx = ToolContext::new(RunId::new("r"), "c");
         let reconciled = futures::executor::block_on(Lookup.reconcile(json!({}), None, &ctx));
         assert_eq!(reconciled.unwrap(), Reconciled::not_landed());
+    }
+
+    /// Issue #3035. A tool that declares nothing keeps working: each phase 3
+    /// method has a safe default. `execute_effect` runs `execute` and
+    /// returns no token, and `compensate` gives `Unsupported`, also for a
+    /// token of an unknown version.
+    #[tokio::test]
+    async fn the_phase_3_methods_default_to_no_undo() {
+        use crate::reversibility::{CompensationStatus, Executed, Fence, TargetRef, UndoToken};
+
+        assert!(!Bare.compensates());
+        assert!(!Bare.captures());
+        let ctx = ToolContext::new(RunId::new("r"), "c");
+        let classified = Bare.classify(json!({}), &ctx).await.unwrap();
+        assert_eq!(classified.class(), Reversibility::Irreversible);
+        assert_eq!(classified.basis(), &crate::reversibility::Basis::Declared);
+        assert_eq!(
+            (
+                classified.precondition(),
+                classified.before(),
+                classified.fence()
+            ),
+            (None, None, Fence::None)
+        );
+        assert_eq!(classified.target(), &TargetRef::default());
+
+        let declared = echo().reversibility(Reversibility::Residue);
+        let classified = declared.classify(json!({}), &ctx).await.unwrap();
+        assert_eq!(classified.class(), Reversibility::Residue);
+
+        let executed = echo().execute_effect(json!({"a": 1}), &ctx).await.unwrap();
+        assert_eq!(executed, Executed::new(json!({"a": 1})));
+        let err = FnTool::new("fail", "Fail.", json!({}), |_input| async {
+            Err(AgentError::refused("no"))
+        })
+        .execute_effect(json!({}), &ctx)
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Refused);
+
+        let later: UndoToken = serde_json::from_value(json!({"v": 7, "key": "k"})).unwrap();
+        assert!(!later.is_supported());
+        for token in [
+            later,
+            UndoToken::new(
+                ctx.effect_key(),
+                TargetRef::default(),
+                crate::reversibility::Inverse::Discard,
+            ),
+        ] {
+            let status = Bare.compensate(&token, &ctx).await.unwrap();
+            assert_eq!(status, CompensationStatus::Unsupported);
+        }
+    }
+
+    /// Issue #3035. The keys read only the run, the step and the call id,
+    /// so a re-run of the call reads the same keys. The forward key never
+    /// equals the compensation key.
+    #[test]
+    fn the_keys_of_a_call_are_stable_across_re_runs() {
+        use crate::reversibility::{EFFECT_KEY_LEN, FORWARD_KEY_PREFIX, UNDO_KEY_PREFIX};
+
+        let first = ToolContext {
+            step: 3,
+            ..ToolContext::new(RunId::new("root:d1"), "toolu_1")
+        };
+        let rerun = ToolContext {
+            attempt: 2,
+            authorization_waits: 1,
+            approval: Some("tool_approval:3:0:toolu_1".to_owned()),
+            ..first.clone()
+        };
+        assert_eq!(first.effect_key(), rerun.effect_key());
+        assert_eq!(first.compensation_key(), rerun.compensation_key());
+        assert_ne!(first.effect_key(), first.compensation_key());
+        assert!(first.effect_key().starts_with(FORWARD_KEY_PREFIX));
+        assert!(first.compensation_key().starts_with(UNDO_KEY_PREFIX));
+        assert_eq!(first.effect_key().len(), EFFECT_KEY_LEN);
+
+        let shifted = ToolContext {
+            step: 1,
+            ..ToolContext::new(RunId::new("root"), "d1:3:toolu_1")
+        };
+        assert_ne!(first.effect_key(), shifted.effect_key());
+        let other_step = ToolContext {
+            step: 4,
+            ..first.clone()
+        };
+        assert_ne!(first.effect_key(), other_step.effect_key());
+        assert_eq!((first.precondition, first.undo_deadline), (None, None));
     }
 
     #[test]

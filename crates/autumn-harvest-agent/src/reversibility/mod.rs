@@ -115,6 +115,11 @@
 //! - The workflow gives a kind to each outcome that it makes itself: its
 //!   refusals, an interrupted call (P4) and a workflow-run tool (issue
 //!   #3027). The module `made` holds the rule, behind the same patch.
+//! - Phase 3 adds the effect keys of a call (issue #3035). [`effect_key`]
+//!   hashes the [`kernel::key_preimage`], which Verus proves injective
+//!   (V17). It fills [`Classified`] and [`UndoToken`] in place, and adds
+//!   [`Executed`], [`CompensationStatus`] and the undo signal payloads
+//!   [`UndoRequest`] and [`TreeUndoRequest`].
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -129,6 +134,7 @@ mod class;
 mod counters;
 mod demotion;
 pub mod kernel;
+mod key;
 pub(crate) mod landing;
 mod lint;
 pub(crate) mod made;
@@ -148,6 +154,8 @@ mod rerun_tests;
 #[cfg(test)]
 mod timeout_tests;
 mod turn;
+mod undo;
+mod undo_signal;
 mod unit;
 mod waiver;
 mod wire;
@@ -166,6 +174,9 @@ pub use demotion::{
     apply_clear_payload, is_demoted,
 };
 pub(crate) use demotion::{demote, demoted_class};
+pub use key::{
+    EFFECT_KEY_LEN, FENCE_KEY_PREFIX, FORWARD_KEY_PREFIX, UNDO_KEY_PREFIX, effect_key, key_prefix,
+};
 pub(crate) use lint::log_lint;
 pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
@@ -177,8 +188,8 @@ pub use pending::{
     ReconcileAnswer, ReconcileVerdict, SIGNAL_TOOL_RECONCILE, UNKNOWN_OUTCOME_ATTR,
     reconcile_signal,
 };
-pub use reconcile::{Classified, ReconcileRequest, Reconciled, UndoToken};
 pub(crate) use reconcile::{Found, found, merged};
+pub use reconcile::{ReconcileRequest, Reconciled};
 #[cfg(test)]
 pub(crate) use turn::UNCLASSIFIED;
 pub(crate) use turn::{
@@ -186,6 +197,15 @@ pub(crate) use turn::{
     table_term, waived, with_run_rules, with_table,
 };
 pub use turn::{RECEIVER_READ_ONLY, SPECULATIVE};
+pub use undo::{
+    BeforeImage, BeforeImageRef, Classified, CompensationStatus, Executed, Fence, Inverse,
+    MAX_TARGET_REF_BYTES, Precondition, TargetRef, TargetTooLong, UNDO_TOKEN_VERSION, UndoIntent,
+    UndoToken,
+};
+pub use undo_signal::{
+    CallRef, SIGNAL_TOOL_UNDO, TreeUndoRequest, UNDO_REQUEST_TREE, UndoRequest,
+    undo_authorization_signal, undo_signal,
+};
 pub use unit::{Phase, Role};
 pub use waiver::{
     Waiver, WaiverRefused, WaiverSource, check_waiver, mandate_waivers, mcp_key, native_key,

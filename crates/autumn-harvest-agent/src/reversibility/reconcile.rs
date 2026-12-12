@@ -1,10 +1,10 @@
-//! The result of a reconcile, and the two opaque phase 3 types (issue
-//! #3014).
+//! The result of a reconcile (issue #3014).
 //!
 //! [`Tool::reconcile`](crate::tool::Tool::reconcile) answers whether a call
 //! with an unknown outcome landed. The signature is fixed from phase 2 on
-//! (#3011). So [`Classified`] and [`UndoToken`] ship here as opaque names,
-//! and phase 3 fills them in place.
+//! (#3011). So [`Classified`](super::Classified) and [`UndoToken`] shipped as opaque names in
+//! phase 2. Phase 3 fills them in place in the module `undo` (issue
+//! #3035), and both keep their path.
 //!
 //! [`ReconcileRequest`] is the input of the `agent_tool_reconcile`
 //! activity (issue #3023). The workflow reads its result with [`found`]
@@ -15,41 +15,10 @@ use serde_json::Value;
 
 use super::kernel::{Verdict, merge};
 use super::outcome::OUTCOME_UNKNOWN;
+use super::undo::UndoToken;
 use super::wire::{OutcomeKind, UnknownOutcome};
 use crate::harness::{cut_bytes, truncate};
 use crate::types::{ToolCallRequest, ToolOutcome};
-
-/// The capture of a call, which phase 3 classifies before the call runs.
-///
-/// Phase 2 ships it as an opaque name, so the signature of
-/// [`Tool::reconcile`](crate::tool::Tool::reconcile) never changes (#3011).
-/// It has no public field, no constructor and no serde. So no code outside
-/// this crate can build one, and each phase 2 reconcile gets `None`:
-///
-/// ```compile_fail
-/// use autumn_harvest_agent::reversibility::Classified;
-///
-/// let _ = Classified {};
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Classified {}
-
-/// The token that takes back the effect of a call, which phase 3 checks.
-///
-/// Phase 2 ships it as an opaque name, so [`Reconciled::Landed`] keeps one
-/// type in every phase (#3011). No code outside this crate can build one.
-/// So no app tool can hand the harness a token before phase 3 can check
-/// it:
-///
-/// ```compile_fail
-/// use autumn_harvest_agent::reversibility::UndoToken;
-///
-/// let _ = UndoToken {};
-/// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct UndoToken {}
 
 /// What a reconcile found out about a call with an unknown outcome (issue
 /// #3014).
@@ -80,8 +49,9 @@ pub struct UndoToken {}
 /// assert_eq!(landed(&Reconciled::unknowable("no lookup")), None);
 /// ```
 ///
-/// Code outside this crate cannot build a variant with a struct literal,
-/// so it cannot set an undo:
+/// Code outside this crate cannot build a variant with a struct literal.
+/// It sets an undo with [`with_undo`](Self::with_undo), which the harness
+/// checks as it checks a token from `execute_effect`:
 ///
 /// ```compile_fail
 /// use autumn_harvest_agent::Reconciled;
@@ -96,8 +66,9 @@ pub enum Reconciled {
     Landed {
         /// The output of the call, as `execute` returns it.
         output: Value,
-        /// The undo of the call. Phase 2 drops it, and code outside this
-        /// crate can only set `None`.
+        /// The undo of the call. Phase 2 drops it. From phase 3 on, it
+        /// counts as an undo only after the harness checks it (issue
+        /// #3035).
         undo: Option<Box<UndoToken>>,
     },
     /// The call did not land, and it cannot land later.
@@ -122,6 +93,23 @@ impl Reconciled {
     #[must_use]
     pub const fn landed(output: Value) -> Self {
         Self::Landed { output, undo: None }
+    }
+
+    /// The same result, with the undo `token` when the call landed (issue
+    /// #3035). Any other result has no undo, so it stays as it is.
+    ///
+    /// The harness checks the token as it checks a token from
+    /// [`Tool::execute_effect`](crate::tool::Tool::execute_effect). A token
+    /// whose key is not the forward key of the call is refused.
+    #[must_use]
+    pub fn with_undo(self, token: UndoToken) -> Self {
+        match self {
+            Self::Landed { output, .. } => Self::Landed {
+                output,
+                undo: Some(Box::new(token)),
+            },
+            other => other,
+        }
     }
 
     /// The call did not land, and a fence keeps it from landing later.
@@ -275,9 +263,11 @@ fn unresolved(tool: &str, max: usize) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::{Classified, Reconciled, UndoToken};
+    use super::Reconciled;
+    use crate::reversibility::{Classified, UndoToken};
+    use crate::reversibility::{Inverse, TargetRef};
 
-    /// The two opaque types and the result cross threads and pin freely
+    /// The two filled types and the result cross threads and pin freely
     /// (#3011).
     const _: () = {
         const fn auto_traits<T: Send + Sync + Unpin>() {}
@@ -296,6 +286,22 @@ mod tests {
             }
         );
         assert_eq!(Reconciled::not_landed(), Reconciled::NotLanded {});
+        let token = UndoToken::new("ah1f-k", TargetRef::default(), Inverse::Discard);
+        assert_eq!(
+            Reconciled::landed(json!(1)).with_undo(token.clone()),
+            Reconciled::Landed {
+                output: json!(1),
+                undo: Some(Box::new(token.clone())),
+            }
+        );
+        assert_eq!(
+            Reconciled::not_landed().with_undo(token.clone()),
+            Reconciled::not_landed()
+        );
+        assert_eq!(
+            Reconciled::unknowable("x").with_undo(token),
+            Reconciled::unknowable("x")
+        );
         assert_eq!(
             Reconciled::unknowable("no lookup"),
             Reconciled::Unknowable {

@@ -3169,6 +3169,8 @@ async fn run_tool(
             .approval
             .filter(|_| tree.mode.unknown_outcome)
             .map(str::to_owned),
+        precondition: None,
+        undo_intent: None,
     };
     if wants_skill {
         request.skill = Some(skill::lookup(
@@ -3966,6 +3968,7 @@ fn inline_outcome(
         irreversible: Vec::new(),
         kind: None,
         unknown: None,
+        undo: None,
     };
     let ended = if completed {
         Made::Acted
@@ -4473,6 +4476,7 @@ fn merge_child(
         irreversible: Vec::new(),
         kind: None,
         unknown: None,
+        undo: None,
     }
 }
 
@@ -4736,6 +4740,7 @@ fn peer_outcome(
                     irreversible: Vec::new(),
                     kind: None,
                     unknown: None,
+                    undo: None,
                 }
             }
         }
@@ -4772,6 +4777,7 @@ fn peer_outcome(
                     irreversible: Vec::new(),
                     kind: None,
                     unknown: None,
+                    undo: None,
                 }
             } else {
                 ToolOutcome::error(&missing.legacy(&peer.name))
@@ -5032,6 +5038,7 @@ fn refused(refusal: Refusal, peer: &str) -> ToolOutcome {
         irreversible: Vec::new(),
         kind: None,
         unknown: None,
+        undo: None,
     }
 }
 

@@ -24,8 +24,8 @@ use crate::message::{
 };
 use crate::policy::ToolDecision;
 use crate::reversibility::{
-    CallClass, IrreversibleEffect, OutcomeKind, Residue, RevCall, RevCounters, RevMode, RevTurn,
-    UnknownOutcome, Waiver,
+    CallClass, IrreversibleEffect, OutcomeKind, Precondition, Residue, RevCall, RevCounters,
+    RevMode, RevTurn, UndoIntent, UndoToken, UnknownOutcome, Waiver,
 };
 use crate::skill::SkillText;
 use crate::sweep_tool::SweepTool;
@@ -1030,6 +1030,16 @@ pub struct ToolCallRequest {
     /// `None` when the call needed no approval. Phase 2 first sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
+    /// The predicate that the write must hold, copied from the recorded
+    /// capture (issue #3035). Only `agent_tool_effect` reads it, so an old
+    /// worker never runs the write unguarded. `None` for any other call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precondition: Option<Precondition>,
+    /// What the workflow expects of a call to a tool that compensates
+    /// (issue #3035). Only `agent_tool_effect` reads it. `None` for any
+    /// other call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_intent: Option<UndoIntent>,
 }
 
 /// What a run holds for one `load_skill` call (issue #2373).
@@ -1091,6 +1101,12 @@ pub struct ToolOutcome {
     /// other kind. Phase 2 first sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unknown: Option<UnknownOutcome>,
+    /// The undo of the call, as the tool returned it (issue #3035). It
+    /// counts as an undo only after the harness checks it. A token that
+    /// does not fit the result cap is dropped, so the call has no undo.
+    /// Phase 3 first sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<Box<UndoToken>>,
 }
 
 impl ToolOutcome {
@@ -1107,6 +1123,7 @@ impl ToolOutcome {
             irreversible: Vec::new(),
             kind: None,
             unknown: None,
+            undo: None,
         }
     }
 
@@ -1123,6 +1140,7 @@ impl ToolOutcome {
             irreversible: Vec::new(),
             kind: None,
             unknown: None,
+            undo: None,
         }
     }
 
@@ -1143,6 +1161,7 @@ impl ToolOutcome {
             irreversible: Vec::new(),
             kind: None,
             unknown: None,
+            undo: None,
         }
     }
 }

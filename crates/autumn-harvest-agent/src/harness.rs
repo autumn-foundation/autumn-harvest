@@ -3183,9 +3183,20 @@ fn fit_result(text: String, cap: u64) -> String {
 /// also drops the kind and its facts. The workflow then maps the missing
 /// kind by `is_error`, which is the stricter reading (K3). The outcome
 /// fits, because its content fit before the class and the kind were added.
+///
+/// An undo token takes at most the share of one result (issue #3035). A
+/// larger token is dropped at once, and a cap too small for the token drops
+/// it before the class. A dropped token fails closed: the call has no
+/// undo, and the caller counts the missing token.
 fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
-    if cap == 0 || (outcome.class.is_none() && outcome.kind.is_none()) {
+    if cap == 0 || (outcome.class.is_none() && outcome.kind.is_none() && outcome.undo.is_none()) {
         return;
+    }
+    if outcome.undo.as_ref().is_some_and(|undo| {
+        let share = u64::try_from(max_tool_result_bytes(cap)).unwrap_or(u64::MAX);
+        crate::bounds::json_len(undo) > share
+    }) {
+        outcome.undo = None;
     }
     loop {
         let excess = crate::bounds::json_len(outcome).saturating_sub(cap);
@@ -3193,6 +3204,9 @@ fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
             return;
         }
         if outcome.content.len() <= TRUNCATED.len() {
+            if outcome.undo.take().is_some() {
+                continue;
+            }
             if outcome.class.take().is_some() {
                 continue;
             }
@@ -3454,6 +3468,77 @@ mod tests {
             assert!(json_len(&tiny) <= 64, "{}", json_len(&tiny));
             assert_eq!((tiny.class, tiny.kind, tiny.unknown), (None, None, None));
         }
+    }
+
+    /// A token whose post-version holds `n` copies of `unit`.
+    fn token_of(unit: &str, n: usize) -> crate::reversibility::UndoToken {
+        use crate::reversibility::{Fence, Inverse, TargetRef, UndoToken};
+
+        UndoToken::new(
+            "ah1f-0000000000000000000000000000000000000000000000000000000000000000",
+            TargetRef::new(unit.repeat(8)).expect("a short ref"),
+            Inverse::Restore,
+        )
+        .with_post_version(unit.repeat(n))
+        .with_fence(Fence::VersionCas)
+    }
+
+    /// An undo token must not push a fitted outcome over the cap (issue
+    /// #3035). A token that fits its share stays with the class and the
+    /// kind. A larger token, or one with no room left, is dropped, so the
+    /// call has no undo and the run goes on. Escape-heavy text makes each
+    /// part largest.
+    #[test]
+    fn an_outcome_with_an_undo_fits_the_result_cap() {
+        let mut class = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Residue,
+            Basis::Declared,
+        );
+        class.declared = Some(Reversibility::Clean);
+        for (kind, facts) in widest_kinds() {
+            for cap in [512, 1024, 4096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+                let max = max_tool_result_bytes(cap);
+                for unit in ["x", "\u{0}", "\u{1f}", "é", "\"", "\\"] {
+                    for len in [max - 1, max, max + 1, 2 * max] {
+                        for n in [0, 4, max / 8, max, 4 * max] {
+                            let text: String = unit.repeat(len).chars().take(len).collect();
+                            let mut outcome = ToolOutcome::ok(fit_result(text, cap));
+                            outcome.class = Some(class.clone());
+                            outcome.kind = Some(kind);
+                            outcome.unknown = facts;
+                            let token = token_of(unit, n);
+                            let share = u64::try_from(max).unwrap_or(u64::MAX);
+                            let small = json_len(&token) <= share;
+                            outcome.undo = Some(Box::new(token.clone()));
+                            fit_recorded(&mut outcome, cap);
+                            let at = format!("{cap} {unit:?} {len} {n}");
+                            assert!(json_len(&outcome) <= cap, "{at}");
+                            if small {
+                                assert_eq!(outcome.undo.as_deref(), Some(&token), "{at}");
+                            } else {
+                                assert_eq!(outcome.undo, None, "{at}");
+                            }
+                            assert_eq!(outcome.class.as_ref(), Some(&class), "{at}");
+                            assert_eq!(outcome.kind, Some(kind), "{at}");
+                        }
+                    }
+                }
+            }
+        }
+        // A cap with no room for the token drops it before the class.
+        let mut tiny = ToolOutcome::ok("x".repeat(40));
+        tiny.class = Some(class);
+        tiny.undo = Some(Box::new(token_of("x", 0)));
+        fit_recorded(&mut tiny, 160);
+        assert!(json_len(&tiny) <= 160, "{}", json_len(&tiny));
+        assert_eq!(tiny.undo, None);
+        // A token alone, with no class and no kind, is fitted too.
+        let mut bare = ToolOutcome::ok("x".repeat(400));
+        bare.undo = Some(Box::new(token_of("\"", 2_000)));
+        fit_recorded(&mut bare, 512);
+        assert!(json_len(&bare) <= 512);
+        assert_eq!(bare.undo, None);
     }
 
     #[test]

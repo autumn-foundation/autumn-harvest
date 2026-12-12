@@ -479,6 +479,25 @@ pub proof fn theorem_only_clear_all_clears_the_overflow_flag < E > (tool: Pendin
 pub proof fn theorem_the_fold_keeps_at_most_four_entries < E > (tool: PendingView < E >, event: PendingEvent < E >,) requires tool.entries.len() <= MAX_PENDING, ensures spec_fold(tool, event).entries.len() <= MAX_PENDING,
 pub open spec fn spec_fold_all < E > (tool: PendingView < E >, events: Seq < PendingEvent < E >>) -> PendingView < E, > decreases events.len(), { if events.len() == 0 { tool } else { spec_fold_all(spec_fold(tool, events [0]), events.drop_first()) } }
 pub proof fn theorem_an_overflow_gates_until_clear_all < E > (tool: PendingView < E >, events: Seq < PendingEvent < E >>,) ensures (tool.overflowed && forall | i: int | 0 <= i < events.len() ==>! (#[trigger] events [i] is ClearAll)) ==> (spec_fold_all(tool, events).overflowed && spec_gates(spec_fold_all(tool, events),)), tool.entries.len() <= MAX_PENDING ==> spec_fold_all(tool, events).entries.len() <= MAX_PENDING, decreases events.len(),
+pub enum KeyPurpose { Forward, Undo, Fence, }
+impl Clone for KeyPurpose {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for KeyPurpose {
+}
+pub open spec fn spec_purpose_byte(purpose: KeyPurpose) -> u8 { match purpose { KeyPurpose::Forward => 0, KeyPurpose::Undo => 1, KeyPurpose::Fence => 2, } }
+pub fn purpose_byte(purpose: KeyPurpose) -> (r: u8) ensures r == spec_purpose_byte(purpose),
+pub open spec fn spec_be64(value: u64) -> Seq < u8 > { seq ! [(value >> 56u64) as u8, (value >> 48u64) as u8, (value >> 40u64) as u8, (value >> 32u64) as u8, (value >> 24u64) as u8, (value >> 16u64) as u8, (value >> 8u64) as u8, value as u8,] }
+pub open spec fn spec_be32(value: u32) -> Seq < u8 > { seq ! [(value >> 24u32) as u8, (value >> 16u32) as u8, (value >> 8u32) as u8, value as u8,] }
+pub open spec fn spec_preimage(purpose: KeyPurpose, run_id: Seq < u8 >, step: u32, call_id: Seq < u8 >) -> Seq < u8 > { seq ! [0x41u8, 0x48u8, 1u8, spec_purpose_byte(purpose)] + spec_be64(run_id.len() as u64) + run_id + spec_be32(step) + spec_be64(call_id.len() as u64) + call_id }
+fn push_u64(out:& mut Vec < u8 >, value: u64) ensures final(out) @== old(out) @+ spec_be64(value),
+fn push_u32(out:& mut Vec < u8 >, value: u32) ensures final(out) @== old(out) @+ spec_be32(value),
+fn push_bytes(out:& mut Vec < u8 >, bytes:& [u8]) ensures final(out) @== old(out) @+ bytes @,
+pub fn key_preimage(purpose: KeyPurpose, run_id:& [u8], step: u32, call_id:& [u8]) -> (r: Vec < u8 >) ensures r @== spec_preimage(purpose, run_id @, step, call_id @),
+proof fn lemma_be64_injective(a: u64, b: u64) requires spec_be64(a) == spec_be64(b), ensures a == b,
+proof fn lemma_be32_injective(a: u32, b: u32) requires spec_be32(a) == spec_be32(b), ensures a == b,
+pub proof fn theorem_the_key_preimage_is_injective(p1: KeyPurpose, r1: Seq < u8 >, s1: u32, c1: Seq < u8 >, p2: KeyPurpose, r2: Seq < u8 >, s2: u32, c2: Seq < u8 >,) requires r1.len() <= u64::MAX, c1.len() <= u64::MAX, r2.len() <= u64::MAX, c2.len() <= u64::MAX, spec_preimage(p1, r1, s1, c1) == spec_preimage(p2, r2, s2, c2), ensures p1 == p2, r1 == r2, s1 == s2, c1 == c2,
+pub proof fn theorem_a_forward_key_never_equals_an_undo_key(r1: Seq < u8 >, s1: u32, c1: Seq < u8 >, r2: Seq < u8 >, s2: u32, c2: Seq < u8 >,) ensures spec_preimage(KeyPurpose::Forward, r1, s1, c1) != spec_preimage(KeyPurpose::Undo, r2, s2, c2),
 
 ## formal/verus/src/agent_sampling.rs
 pub const MAX_PARALLEL_CHILDREN: u32 = 16;

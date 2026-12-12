@@ -302,6 +302,24 @@ pub enum CompensationStatus { Restored, AlreadyRestored, Fenced, NotLanded,
 No token, `Classified` or `Executed` field holds a secret. This is the rule
 of `AuthorizationRequest`.
 
+**As built (#3035).** These shapes fill what the record leaves open:
+
+- `compensate` takes `ctx: &ToolContext`. It names the forward call and
+  its recorded principal. `ctx.compensation_key()` is the undo key.
+- `Executed` has no serde. Its public fields are `output`, `undo`,
+  `precondition_echo`, `residue` and `irreversible`.
+- `UndoIntent` is a unit enum: `Token`, with the catch-all `Unknown`.
+- `TargetRef` is a transparent string. `TargetRef::new` refuses more than
+  512 bytes. A longer decoded ref reads as invalid.
+- The live undo payload is `UndoRequest { requested_by }`. The tree
+  payload is `TreeUndoRequest { calls: Vec<CallRef { exec, step, call_id
+  }>, requested_by }`.
+- `undo_authorization_signal(call_ref, wait)` takes the call ref as text.
+  A live run passes `{round}:{position}:{call_id}`.
+- `fit_recorded` drops a token larger than one result share. With no room
+  left, it drops the token before the class. A dropped token fails
+  closed.
+
 **Capture point.**
 
 - A workspace call gets no capture activity. Its before-image is the

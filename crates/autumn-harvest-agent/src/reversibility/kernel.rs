@@ -66,8 +66,12 @@
 //! 5. [`fold_pending`] moves the [`PendingTool`] state of a tool, and
 //!    [`gates`] tells whether the next call of the tool asks.
 //!
+//! Issue #3035 adds [`key_preimage`], the preimage of an effect key.
+//! Section 7 of `docs/design/DESIGN-2972-3-compensation.md` states V17: the
+//! preimage is injective, and a forward key never equals an undo key.
+//!
 //! Each function does no I/O. Each is `const` except [`fold_pending`],
-//! which moves a `Vec`. A Verus copy of each function that reads no
+//! [`key_preimage`] and the helpers of the preimage, which move a `Vec`. A Verus copy of each function that reads no
 //! [`Basis`] must equal its body, so edit both together.
 
 use crate::tool::ToolEffect;
@@ -1162,17 +1166,121 @@ pub fn fold_pending<E>(mut tool: PendingTool<E>, event: PendingEvent<E>) -> Pend
     tool
 }
 
+/// The purpose of an effect key (issue #3035).
+///
+/// The purpose is one byte of the key preimage. So a forward key never
+/// equals the undo key or the fence key of any call (V17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyPurpose {
+    /// The key of the forward call.
+    Forward,
+    /// The key of the compensation of a call.
+    Undo,
+    /// The key of a fencing write for a call.
+    Fence,
+}
+
+/// The preimage byte of `purpose`. `formal/verus/src/agent_reversibility.rs`
+/// proves the function.
+#[must_use]
+pub const fn purpose_byte(purpose: KeyPurpose) -> u8 {
+    match purpose {
+        KeyPurpose::Forward => 0,
+        KeyPurpose::Undo => 1,
+        KeyPurpose::Fence => 2,
+    }
+}
+
+/// Append `value` as eight big-endian bytes.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[allow(clippy::cast_possible_truncation)]
+fn push_u64(out: &mut Vec<u8>, value: u64) {
+    out.push((value >> 56) as u8);
+    out.push((value >> 48) as u8);
+    out.push((value >> 40) as u8);
+    out.push((value >> 32) as u8);
+    out.push((value >> 24) as u8);
+    out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8);
+    out.push(value as u8);
+}
+
+/// Append `value` as four big-endian bytes.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[allow(clippy::cast_possible_truncation)]
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.push((value >> 24) as u8);
+    out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8);
+    out.push(value as u8);
+}
+
+/// Append each byte of `bytes`, in order.
+///
+/// The loop is plain, so the Verus copy can state each step.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        i += 1;
+    }
+}
+
+/// The preimage of the effect key of one call (V17, issue #3035).
+///
+/// The bytes are `"AH"`, the version 1 and the [`purpose_byte`]. Then come
+/// the length of `run_id` as a big-endian `u64`, `run_id`, `step` as a
+/// big-endian `u32`, the length of `call_id` as a `u64` and `call_id`.
+///
+/// Each variable part carries its length, so the preimage is injective over
+/// `(purpose, run_id, step, call_id)`. A key joined with `:` is not,
+/// because a child run id holds a colon. The hash of
+/// [`effect_key`](crate::reversibility::effect_key) adds collision
+/// resistance only. `formal/verus/src/agent_reversibility.rs` proves the
+/// function.
+///
+/// Each byte goes in with its own `push`, because the Verus copy states the
+/// sequence after each step. So the body keeps `Vec::new` and the pushes.
+#[must_use]
+#[allow(clippy::vec_init_then_push)]
+pub fn key_preimage(purpose: KeyPurpose, run_id: &[u8], step: u32, call_id: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(0x41);
+    out.push(0x48);
+    out.push(1);
+    out.push(purpose_byte(purpose));
+    push_u64(&mut out, run_id.len() as u64);
+    push_bytes(&mut out, run_id);
+    push_u32(&mut out, step);
+    push_u64(&mut out, call_id.len() as u64);
+    push_bytes(&mut out, call_id);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Cell, Gate, Gated, Landed, Ledger, advance, boundary, cell_gate, clamp, emit, exceeds,
-        fan_out_bound, final_gate, frozen, gated, gated_class, inside, join, leq, open_unit,
-        opened, outcome_role, phase_rank, pivot_gate, receiver_refuses, record, resumed, role,
-        role_of, role_rank, scope_rank, settle, speculative_refuses, stricter, strike, table,
-        trusted_retriable, verified, violate, violated,
+        Cell, Gate, Gated, KeyPurpose, Landed, Ledger, advance, boundary, cell_gate, clamp, emit,
+        exceeds, fan_out_bound, final_gate, frozen, gated, gated_class, inside, join, key_preimage,
+        leq, open_unit, opened, outcome_role, phase_rank, pivot_gate, receiver_refuses, record,
+        resumed, role, role_of, role_rank, scope_rank, settle, speculative_refuses, stricter,
+        strike, table, trusted_retriable, verified, violate, violated,
     };
     use crate::reversibility::{Basis, CallClass, Phase, RevMode, Reversibility, Role};
     use crate::tool::ToolEffect;
+
+    /// Issue #3035 (K6). Two tuples that join to the same text with `:`
+    /// give different preimages, so their keys differ.
+    #[test]
+    fn two_tuples_that_join_alike_give_different_preimages() {
+        let naive = |run: &str, step: u32, call: &str| format!("{run}:{step}:{call}");
+        assert_eq!(naive("r", 2, "3:c"), naive("r:2", 3, "c"));
+        assert_ne!(
+            key_preimage(KeyPurpose::Forward, b"r", 2, b"3:c"),
+            key_preimage(KeyPurpose::Forward, b"r:2", 3, b"c")
+        );
+    }
 
     /// Issue #3006. `Enforce` caps the fan-out bound at 1, so each
     /// delegation runs inline on the shared tree. A recorded `Unknown` mode

@@ -79,6 +79,14 @@
 //!   `ClearAll`. A person's `NotLanded` sets `ask_once`, which only an
 //!   approval clears. The fold keeps at most four entries.
 //!
+//! Phase 3 adds V17 of section 7 of
+//! `docs/design/DESIGN-2972-3-compensation.md` (issue #3035):
+//!
+//! - V17. The effect key preimage `key_preimage` is injective over
+//!   `(purpose, run_id, step, call_id)`. A forward preimage never equals
+//!   an undo preimage. The engine hashes the preimage with SHA-256, which
+//!   adds collision resistance only.
+//!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
 //! moves the phase as the kernel composes it. The model of a run is a
@@ -3020,6 +3028,255 @@ pub proof fn theorem_an_overflow_gates_until_clear_all<E>(
         assert forall|i: int| 0 <= i < rest.len() implies rest[i] == events[i + 1] by {}
         theorem_an_overflow_gates_until_clear_all(spec_fold(tool, events[0]), rest);
     }
+}
+
+/// `crate::reversibility::kernel::KeyPurpose`: the purpose of an effect
+/// key (issue #3035).
+pub enum KeyPurpose {
+    Forward,
+    Undo,
+    Fence,
+}
+
+impl Clone for KeyPurpose {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for KeyPurpose {}
+
+/// The preimage byte of a purpose.
+pub open spec fn spec_purpose_byte(purpose: KeyPurpose) -> u8 {
+    match purpose {
+        KeyPurpose::Forward => 0,
+        KeyPurpose::Undo => 1,
+        KeyPurpose::Fence => 2,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs purpose_byte
+pub fn purpose_byte(purpose: KeyPurpose) -> (r: u8)
+    ensures
+        r == spec_purpose_byte(purpose),
+{
+    match purpose {
+        KeyPurpose::Forward => 0,
+        KeyPurpose::Undo => 1,
+        KeyPurpose::Fence => 2,
+    }
+}
+
+/// Eight big-endian bytes of a `u64`.
+pub open spec fn spec_be64(value: u64) -> Seq<u8> {
+    seq![
+        (value >> 56u64) as u8,
+        (value >> 48u64) as u8,
+        (value >> 40u64) as u8,
+        (value >> 32u64) as u8,
+        (value >> 24u64) as u8,
+        (value >> 16u64) as u8,
+        (value >> 8u64) as u8,
+        value as u8,
+    ]
+}
+
+/// Four big-endian bytes of a `u32`.
+pub open spec fn spec_be32(value: u32) -> Seq<u8> {
+    seq![
+        (value >> 24u32) as u8,
+        (value >> 16u32) as u8,
+        (value >> 8u32) as u8,
+        value as u8,
+    ]
+}
+
+/// The preimage of an effect key (V17).
+pub open spec fn spec_preimage(purpose: KeyPurpose, run_id: Seq<u8>, step: u32, call_id: Seq<u8>) -> Seq<u8> {
+    seq![0x41u8, 0x48u8, 1u8, spec_purpose_byte(purpose)]
+        + spec_be64(run_id.len() as u64)
+        + run_id
+        + spec_be32(step)
+        + spec_be64(call_id.len() as u64)
+        + call_id
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs push_u64
+fn push_u64(out: &mut Vec<u8>, value: u64)
+    ensures
+        final(out)@ == old(out)@ + spec_be64(value),
+{
+    out.push((value >> 56) as u8);
+    out.push((value >> 48) as u8);
+    out.push((value >> 40) as u8);
+    out.push((value >> 32) as u8);
+    out.push((value >> 24) as u8);
+    out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8);
+    out.push(value as u8);
+    proof {
+        assert(out@ =~= old(out)@ + spec_be64(value));
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs push_u32
+fn push_u32(out: &mut Vec<u8>, value: u32)
+    ensures
+        final(out)@ == old(out)@ + spec_be32(value),
+{
+    out.push((value >> 24) as u8);
+    out.push((value >> 16) as u8);
+    out.push((value >> 8) as u8);
+    out.push(value as u8);
+    proof {
+        assert(out@ =~= old(out)@ + spec_be32(value));
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs push_bytes
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    ensures
+        final(out)@ == old(out)@ + bytes@,
+{
+    let mut i = 0;
+    while i < bytes.len()
+        invariant
+            i <= bytes.len(),
+            out@ == old(out)@ + bytes@.subrange(0, i as int),
+        decreases bytes.len() - i,
+    {
+        out.push(bytes[i]);
+        proof {
+            assert(bytes@.subrange(0, i + 1) =~= bytes@.subrange(0, i as int).push(bytes@[i as int]));
+        }
+        i += 1;
+    }
+    proof {
+        assert(bytes@.subrange(0, bytes@.len() as int) =~= bytes@);
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs key_preimage
+pub fn key_preimage(purpose: KeyPurpose, run_id: &[u8], step: u32, call_id: &[u8]) -> (r: Vec<u8>)
+    ensures
+        r@ == spec_preimage(purpose, run_id@, step, call_id@),
+{
+    let mut out = Vec::new();
+    out.push(0x41);
+    out.push(0x48);
+    out.push(1);
+    out.push(purpose_byte(purpose));
+    push_u64(&mut out, run_id.len() as u64);
+    push_bytes(&mut out, run_id);
+    push_u32(&mut out, step);
+    push_u64(&mut out, call_id.len() as u64);
+    push_bytes(&mut out, call_id);
+    proof {
+        assert(out@ =~= spec_preimage(purpose, run_id@, step, call_id@));
+    }
+    out
+}
+
+/// Eight big-endian bytes give back their `u64`.
+proof fn lemma_be64_injective(a: u64, b: u64)
+    requires
+        spec_be64(a) == spec_be64(b),
+    ensures
+        a == b,
+{
+    assert(spec_be64(a)[0] == spec_be64(b)[0]);
+    assert(spec_be64(a)[1] == spec_be64(b)[1]);
+    assert(spec_be64(a)[2] == spec_be64(b)[2]);
+    assert(spec_be64(a)[3] == spec_be64(b)[3]);
+    assert(spec_be64(a)[4] == spec_be64(b)[4]);
+    assert(spec_be64(a)[5] == spec_be64(b)[5]);
+    assert(spec_be64(a)[6] == spec_be64(b)[6]);
+    assert(spec_be64(a)[7] == spec_be64(b)[7]);
+    assert(a == b) by (bit_vector)
+        requires
+            (a >> 56u64) as u8 == (b >> 56u64) as u8,
+            (a >> 48u64) as u8 == (b >> 48u64) as u8,
+            (a >> 40u64) as u8 == (b >> 40u64) as u8,
+            (a >> 32u64) as u8 == (b >> 32u64) as u8,
+            (a >> 24u64) as u8 == (b >> 24u64) as u8,
+            (a >> 16u64) as u8 == (b >> 16u64) as u8,
+            (a >> 8u64) as u8 == (b >> 8u64) as u8,
+            a as u8 == b as u8,
+    ;
+}
+
+/// Four big-endian bytes give back their `u32`.
+proof fn lemma_be32_injective(a: u32, b: u32)
+    requires
+        spec_be32(a) == spec_be32(b),
+    ensures
+        a == b,
+{
+    assert(spec_be32(a)[0] == spec_be32(b)[0]);
+    assert(spec_be32(a)[1] == spec_be32(b)[1]);
+    assert(spec_be32(a)[2] == spec_be32(b)[2]);
+    assert(spec_be32(a)[3] == spec_be32(b)[3]);
+    assert(a == b) by (bit_vector)
+        requires
+            (a >> 24u32) as u8 == (b >> 24u32) as u8,
+            (a >> 16u32) as u8 == (b >> 16u32) as u8,
+            (a >> 8u32) as u8 == (b >> 8u32) as u8,
+            a as u8 == b as u8,
+    ;
+}
+
+/// V17. The preimage is injective over `(purpose, run_id, step, call_id)`.
+/// Each variable part carries its length, so two tuples that join alike
+/// with `:` still differ.
+pub proof fn theorem_the_key_preimage_is_injective(
+    p1: KeyPurpose, r1: Seq<u8>, s1: u32, c1: Seq<u8>,
+    p2: KeyPurpose, r2: Seq<u8>, s2: u32, c2: Seq<u8>,
+)
+    requires
+        r1.len() <= u64::MAX,
+        c1.len() <= u64::MAX,
+        r2.len() <= u64::MAX,
+        c2.len() <= u64::MAX,
+        spec_preimage(p1, r1, s1, c1) == spec_preimage(p2, r2, s2, c2),
+    ensures
+        p1 == p2,
+        r1 == r2,
+        s1 == s2,
+        c1 == c2,
+{
+    let a = spec_preimage(p1, r1, s1, c1);
+    let b = spec_preimage(p2, r2, s2, c2);
+    assert(a[3] == spec_purpose_byte(p1));
+    assert(b[3] == spec_purpose_byte(p2));
+    assert(a.subrange(4, 12) =~= spec_be64(r1.len() as u64));
+    assert(b.subrange(4, 12) =~= spec_be64(r2.len() as u64));
+    lemma_be64_injective(r1.len() as u64, r2.len() as u64);
+    let n = r1.len() as int;
+    assert(a.subrange(12, 12 + n) =~= r1);
+    assert(b.subrange(12, 12 + n) =~= r2);
+    assert(a.subrange(12 + n, 16 + n) =~= spec_be32(s1));
+    assert(b.subrange(12 + n, 16 + n) =~= spec_be32(s2));
+    lemma_be32_injective(s1, s2);
+    assert(a.subrange(16 + n, 24 + n) =~= spec_be64(c1.len() as u64));
+    assert(b.subrange(16 + n, 24 + n) =~= spec_be64(c2.len() as u64));
+    lemma_be64_injective(c1.len() as u64, c2.len() as u64);
+    let m = c1.len() as int;
+    assert(a.subrange(24 + n, 24 + n + m) =~= c1);
+    assert(b.subrange(24 + n, 24 + n + m) =~= c2);
+}
+
+/// V17. A forward preimage never equals an undo preimage, whatever the two
+/// tuples are.
+pub proof fn theorem_a_forward_key_never_equals_an_undo_key(
+    r1: Seq<u8>, s1: u32, c1: Seq<u8>, r2: Seq<u8>, s2: u32, c2: Seq<u8>,
+)
+    ensures
+        spec_preimage(KeyPurpose::Forward, r1, s1, c1) != spec_preimage(KeyPurpose::Undo, r2, s2, c2),
+{
+    assert(spec_preimage(KeyPurpose::Forward, r1, s1, c1)[3] != spec_preimage(KeyPurpose::Undo, r2, s2, c2)[3]);
 }
 
 } // verus!

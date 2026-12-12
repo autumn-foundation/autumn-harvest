@@ -977,6 +977,8 @@ fn workspace_request(name: &str, path: &str, read_only: bool) -> ToolCallRequest
         authorization_waits: 0,
         rev: None,
         approval: None,
+        precondition: None,
+        undo_intent: None,
     }
 }
 

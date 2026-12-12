@@ -78,6 +78,8 @@ fn request(name: &str, read_only: bool, probe: Option<&[ToolEffect]>) -> ToolCal
         authorization_waits: 0,
         rev: None,
         approval: None,
+        precondition: None,
+        undo_intent: None,
     }
 }
 
