@@ -40,8 +40,8 @@ use autumn_harvest::policy::WorkflowSchedule;
 use autumn_harvest::retention::{RetentionConfig, RetentionStatus, RetentionTickResult};
 use autumn_harvest::{ExecutionId, UpdateHandlerInfo};
 use autumn_harvest_sqlite::{
-    AdmittedUpdate, PurgePolicy, SignalDelivery, SignalWithStart, SignalWithStartOutcome,
-    SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
+    Admission, AdmittedUpdate, PurgePolicy, SignalDelivery, SignalWithStart,
+    SignalWithStartOutcome, SqliteError, SqliteResult, SqliteRuntime, StartOptions, StartOutcome,
 };
 use autumn_web::fleet_layout::FleetDbKey;
 use serde_json::Value;
@@ -380,6 +380,32 @@ pub struct Started<T> {
     pub workflow_id: Option<String>,
 }
 
+/// The result of an admitted start, and the state of the run that it
+/// started, if any.
+#[derive(Debug)]
+pub struct Admitted {
+    /// What the runtime did with the start.
+    pub admission: Admission,
+    /// The run that the start created or found, or that a full batch
+    /// started. `None` while a debounce, a batch or a throttle holds it.
+    pub started: Option<Started<ExecutionId>>,
+}
+
+impl Admitted {
+    /// Read the state of the run of `admission`, if it has one.
+    fn read(runtime: &SqliteRuntime, admission: Admission) -> Self {
+        let exec = match &admission {
+            Admission::Started(outcome) => Some(outcome.exec_id),
+            Admission::Batched(batch) => batch.flushed,
+            _ => None,
+        };
+        Self {
+            started: exec.map(|exec| Started::read(runtime, exec, exec)),
+            admission,
+        }
+    }
+}
+
 impl<T> Started<T> {
     /// Read the state and the business id of `exec` right after a write.
     ///
@@ -453,6 +479,13 @@ pub enum Command {
         input: Value,
         options: StartOptions,
         reply: oneshot::Sender<SqliteResult<Started<StartOutcome>>>,
+    },
+    /// Start a run, or hold it under the admission options of its type.
+    Admit {
+        workflow_name: String,
+        input: Value,
+        options: StartOptions,
+        reply: oneshot::Sender<SqliteResult<Admitted>>,
     },
     /// Return any run of the key, or else start one (issue #2470).
     StartOnce {
@@ -830,24 +863,8 @@ fn touch(wake: Option<&mut WakeReport>) {
 /// Run one command. A dropped reply means the caller left; the write stays.
 async fn handle(runtime: &mut SqliteRuntime, command: Command) {
     match command {
-        Command::Start {
-            workflow_name,
-            input,
-            options,
-            reply,
-        } => {
-            let started = runtime
-                .start_workflow_with_options(&workflow_name, input, options)
-                .map(|outcome| Started::read(runtime, outcome.exec_id, outcome));
-            let _ = reply.send(started);
-        }
-        Command::StartOnce {
-            workflow_name,
-            input,
-            options,
-            reply,
-        } => {
-            let _ = reply.send(start_once(runtime, &workflow_name, input, options));
+        command @ (Command::Start { .. } | Command::Admit { .. } | Command::StartOnce { .. }) => {
+            handle_start(runtime, command);
         }
         Command::SignalWithStart { request, reply } => {
             let _ = reply.send(signal_with_start(runtime, request));
@@ -931,6 +948,43 @@ async fn handle(runtime: &mut SqliteRuntime, command: Command) {
     }
 }
 
+/// Handle a command that starts or holds a run.
+fn handle_start(runtime: &mut SqliteRuntime, command: Command) {
+    match command {
+        Command::Start {
+            workflow_name,
+            input,
+            options,
+            reply,
+        } => {
+            let started = runtime
+                .start_workflow_with_options(&workflow_name, input, options)
+                .map(|outcome| Started::read(runtime, outcome.exec_id, outcome));
+            let _ = reply.send(started);
+        }
+        Command::Admit {
+            workflow_name,
+            input,
+            options,
+            reply,
+        } => {
+            let admitted = runtime
+                .admit_start(&workflow_name, input, options)
+                .map(|admission| Admitted::read(runtime, admission));
+            let _ = reply.send(admitted);
+        }
+        Command::StartOnce {
+            workflow_name,
+            input,
+            options,
+            reply,
+        } => {
+            let _ = reply.send(start_once(runtime, &workflow_name, input, options));
+        }
+        _ => {}
+    }
+}
+
 /// Run one job. A panic in it must not end the driver. The job's reply
 /// drops, so its caller gets `Stopped` for that call only.
 fn run_job(runtime: &mut SqliteRuntime, job: Job) {
@@ -1009,6 +1063,8 @@ fn live_attempt(runtime: &SqliteRuntime, exec: ExecutionId) -> SqliteResult<Exec
 /// runs a start twice. The driver runs one command at a time, so no write
 /// comes between the check and the start.
 ///
+/// A debounce, a batch or a throttle never holds the start, as on Postgres.
+///
 /// # Errors
 ///
 /// Returns [`SqliteError::BlankWorkflowId`] when the key has no id. A start
@@ -1032,7 +1088,7 @@ fn start_once(
             created: false,
         });
     }
-    runtime.start_workflow_with_options(workflow_name, input, options)
+    runtime.start_workflow_undeferred(workflow_name, input, options)
 }
 
 /// Run a signal-with-start, and read the state that it left.
@@ -1204,6 +1260,30 @@ mod tests {
             .await
             .map_err(|error| error.to_string())?;
         Ok(n)
+    }
+
+    /// Debounced on `input.k`.
+    #[workflow(debounce(key = "input.k", window = "1h"))]
+    async fn held(ctx: &WorkflowContext, input: serde_json::Value) -> Result<i64, String> {
+        let _ = ctx;
+        Ok(input["k"].as_i64().unwrap_or(0))
+    }
+
+    /// The outbox relay starts a run at once, as on Postgres. A debounce of
+    /// the type does not hold it, and a plain start is still refused.
+    #[test]
+    fn start_once_skips_the_options_that_hold_a_start() {
+        let mut runtime = SqliteRuntime::open_in_memory().expect("open");
+        runtime.register_workflow(&held_info());
+        let options = StartOptions::new().workflow_id("o-1");
+        let input = serde_json::json!({ "k": 1 });
+        let started = start_once(&mut runtime, "held", input, options).unwrap();
+        assert!(started.created);
+        assert_eq!(runtime.pending_starts().unwrap().len(), 0);
+        assert!(matches!(
+            runtime.start_workflow("held", serde_json::json!({ "k": 2 })),
+            Err(SqliteError::DeferrableStart { .. })
+        ));
     }
 
     /// `StartOnce` returns any run of the key, a sealed one too. It starts

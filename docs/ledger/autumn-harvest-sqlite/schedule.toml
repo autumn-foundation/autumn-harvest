@@ -4,7 +4,7 @@
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_executions"]
+tables = ["harvest_executions", "harvest_start_throttle"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/schedule.md"
 

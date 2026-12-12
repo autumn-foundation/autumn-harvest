@@ -1,6 +1,7 @@
 //! The embedded, single-writer runtime: registration, start/signal ingress, the
 //! decision loop, and the two atomic-persist sites (dispatch + terminal).
 
+mod admission;
 mod apply;
 mod block;
 mod cancel;
@@ -36,6 +37,15 @@ mod parity;
 #[cfg(test)]
 mod tests;
 
+pub use admission::status as admission_status;
+pub use admission::{
+    Admission, BatchAdmission, DebounceAdmission, PendingKind, PendingStart, ThrottleAdmission,
+};
+pub use admission::{
+    ConcurrencyUsage, HeldBatch, HeldDebounce, MAX_THROTTLE_OVERRIDE_TTL, QuotaUsage,
+    ThrottleBacklog, ThrottleBucket, ThrottleOverride,
+};
+pub use admission::{admit_child, llm_budget};
 pub use outcome::{
     AdmittedUpdate, ExecutionOutcome, PassReport, RunState, SignalDelivery, SignalWithStart,
     SignalWithStartOutcome, StartOptions, StartOutcome, UNSUPPORTED_FEATURE_ERROR_TYPE,

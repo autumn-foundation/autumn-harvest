@@ -1,6 +1,6 @@
 //! Command names and unsupported-feature checks.
 
-use autumn_harvest::{ActivityInfo, WorkflowCommand, WorkflowInfo};
+use autumn_harvest::{ActivityInfo, WorkflowCommand};
 
 use crate::refusal::{Refusal, first};
 
@@ -42,84 +42,6 @@ pub(super) const fn command_name(cmd: &WorkflowCommand) -> &'static str {
     }
 }
 
-/// Audit a [`WorkflowInfo`] at [`register_workflow`](crate::SqliteRuntime::register_workflow)
-/// for a declared feature this v0.1 backend does not implement.
-///
-/// Returns the first such `(feature, hint)` found, or `None` if the workflow is
-/// registrable.
-///
-/// [`register_workflow`](crate::SqliteRuntime::register_workflow) keeps `name`,
-/// `handler`, `execution_timeout` and `retry_policy` (issue #2029). Every other
-/// `WorkflowInfo` field would otherwise be dropped silently. This audit is the
-/// single registration choke point for that class (issue #1069). It rejects
-/// an execution- or admission-affecting field that is `Some(_)`, or a raised
-/// cap. Such a field can then never take silently wrong effect. The command
-/// layer rejects out-of-subset `WorkflowCommand`s ([`command_name`]) and
-/// `ScheduleActivity` fields ([`apply_schedule_activity`](super::schedule_activity::apply_schedule_activity)) in the same way.
-///
-/// The partition (see the crate-level "Unsupported `WorkflowInfo`-level features"
-/// section for the full audit):
-///
-/// - **REJECTED** — changes lifecycle or admission semantics if ignored:
-///   `concurrency` (#247), `debounce` (#499), `batch` (#518), and `throttle`
-///   (#607). Also `quota` (#946). A raised `max_input_bytes` (#252) lowers the
-///   effective input cap versus the declared contract if dropped.
-/// - **IGNORED, a gap** — `sla` (#487): no scanner, so no `sla_breached`
-///   metric. The run executes correctly.
-/// - **ACCEPTED, inert** — pure metadata / observability. Execution never
-///   consults them here, so ignoring them is harmless:
-///   - `owner` / `runbook_url` / `severity` (#372).
-///   - `description` + `input_schema` / `output_schema` / `error_schema` (#373):
-///     HTTP-edge discovery/validation, and this backend has no HTTP edge.
-///   - `mcp` (#597): HTTP-edge tool exposure. A bare runtime logs a `WARN` for
-///     it at registration (issue #2488).
-///   - `module` (diagnostics).
-/// - **HONORED**: `name` (registration key), `handler` (dispatch fn),
-///   `execution_timeout` (#243) and the workflow-level `retry_policy` (#523).
-///   Issue #2029 added the last two.
-pub(super) fn unsupported_workflow_feature(
-    info: &WorkflowInfo,
-) -> Option<(&'static str, &'static str)> {
-    first(WORKFLOW_REFUSALS, info).map(|r| (r.feature, r.hint))
-}
-
-/// The `WorkflowInfo` refusals, most impactful first. The check reports
-/// the first match. Each hint points at the supported alternative, or states that
-/// none exists. So an author gets an actionable failure at setup, not a
-/// silent runtime divergence.
-pub(super) const WORKFLOW_REFUSALS: &[Refusal<WorkflowInfo>] = &[
-    Refusal::new("concurrency", |i: &WorkflowInfo| i.concurrency.is_some()).hint(
-        "Per-key concurrency limits require the shared Postgres task queue's \
-         claim-time advisory lock, which the single-writer backend has no analog for.",
-    ),
-    Refusal::new("debounce", |i: &WorkflowInfo| i.debounce.is_some()).hint(
-        "Trigger-burst debounce is a pre-start admission-gate feature with no \
-         equivalent on this backend.",
-    ),
-    Refusal::new("batch", |i: &WorkflowInfo| i.batch.is_some()).hint(
-        "Trigger batching is a pre-start admission-gate feature with no equivalent \
-         on this backend.",
-    ),
-    Refusal::new("throttle", |i: &WorkflowInfo| i.throttle.is_some()).hint(
-        "Start-throttle pacing is a pre-start admission-gate feature with no \
-         equivalent on this backend.",
-    ),
-    Refusal::new("quota", |i: &WorkflowInfo| i.quota.is_some()).hint(
-        "Per-tenant resource quota enforcement needs an admission-time advisory \
-         lock (`lock_quota_key`) on the shared Postgres backend, which the \
-         single-writer backend has no analog for.",
-    ),
-    Refusal::new("max_input_bytes", |i: &WorkflowInfo| {
-        i.max_input_bytes.is_some()
-    })
-    .hint(
-        "A per-workflow raised input cap is not threaded into this backend's replay \
-         caps, so the global default cap would apply — silently REJECTING an input \
-         the workflow declared as acceptable. Rejected so the divergence surfaces at \
-         setup rather than as a surprising runtime PayloadTooLarge.",
-    ),
-];
-
 /// Audit an [`ActivityInfo`] at
 /// [`register_activity`](crate::SqliteRuntime::register_activity) for a declared,
 /// dispatch-time default this v0.1 backend does not implement.
@@ -130,7 +52,7 @@ pub(super) const WORKFLOW_REFUSALS: &[Refusal<WorkflowInfo>] = &[
 /// This closes the **third** author-declared-feature ingress surface (issue
 /// #1069). The first two are the `ScheduleActivity` **command** fields
 /// ([`apply_schedule_activity`](super::schedule_activity::apply_schedule_activity)) and the **`WorkflowInfo`** fields
-/// ([`unsupported_workflow_feature`]). A `#[activity(...)]` can declare defaults
+/// ([`register_workflow`](crate::SqliteRuntime::register_workflow)). A `#[activity(...)]` can declare defaults
 /// the Postgres worker enforces *from `ActivityInfo` at dispatch*. The
 /// `ScheduleActivity` command does NOT carry them. They are
 /// `default_schedule_to_close`, `default_heartbeat_timeout`,

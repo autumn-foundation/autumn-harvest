@@ -298,15 +298,16 @@ impl ActivityContext {
     /// A failed read gives a retryable payload of type
     /// [`ERROR_TYPE_LLM_BUDGET_CHECK_FAILED`](crate::llm_budget::ERROR_TYPE_LLM_BUDGET_CHECK_FAILED).
     ///
-    /// A context with no database, such as a test context or a local
-    /// activity, always passes. The check reads the policy in this process.
+    /// An embedded backend gives the spend with `with_llm_budget`. Any other
+    /// context with no database, such as a test context, always passes. The
+    /// check reads the policy in this process.
     /// A worker that does not register the workflow type passes, and logs one
     /// warning.
     ///
     /// # Errors
     ///
     /// Returns an activity error payload, for use with `?` in the body.
-    // Without `db`, the body has no await: it always passes.
+    // Without `db`, the body has no await.
     #[cfg_attr(
         not(feature = "db"),
         allow(clippy::unused_async, clippy::unused_async_trait_impl)
@@ -339,6 +340,20 @@ impl ActivityContext {
                         .into_error_payload(),
                 );
             }
+        }
+        if let Some(snapshot) = &self.llm_budget
+            && let Some(violation) =
+                crate::llm_budget::check_llm_budget(&snapshot.spend, &snapshot.policy)
+        {
+            use crate::failure::IntoActivityErrorString as _;
+
+            self.metrics
+                .record_quota_rejected(self.workflow_type(), violation.resource.as_str());
+            return Err(
+                crate::llm_budget::LlmBudgetExceeded::from_violation(violation)
+                    .into_failure()
+                    .into_error_payload(),
+            );
         }
         Ok(())
     }

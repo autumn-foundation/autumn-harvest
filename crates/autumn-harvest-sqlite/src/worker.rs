@@ -217,12 +217,14 @@ pub async fn drain_ready(
             }
             ActivityRunner::Handler(handler) => {
                 let ctx = activity_context(exec_id, owner, &task, claim_now, max_attempts);
+                let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
                 let (result, calls) = run_handler(conn, handler, ctx, &task).await;
                 llm_calls = calls;
                 result
             }
             ActivityRunner::Context(body) => {
                 let ctx = activity_context(exec_id, owner, &task, claim_now, max_attempts);
+                let ctx = with_llm_budget(conn, exec_id, owner, ctx, claim_now)?;
                 let (result, calls) = run_handler(conn, body.as_ref(), ctx, &task).await;
                 llm_calls = calls;
                 result
@@ -459,6 +461,9 @@ pub struct RunOwner<'a> {
     pub workflow_type: &'a str,
     /// The app state that `ctx.state::<T>()` reads (issue #2467).
     pub state: &'a SharedState,
+    /// The quota of the workflow type. Its LLM caps bound each activity
+    /// attempt of the run.
+    pub quota: Option<autumn_harvest::quota::QuotaPolicy>,
 }
 
 /// The heartbeat channel capacity. The drain empties it on every poll, so a
@@ -514,6 +519,24 @@ fn activity_context(
         None
     });
     (ctx, rx)
+}
+
+/// Add the LLM budget of the run to the context of one attempt.
+///
+/// The spend is read once, at claim. A local activity is not checked, as on
+/// Postgres.
+fn with_llm_budget(
+    conn: &Connection,
+    exec_id: ExecutionId,
+    owner: &RunOwner<'_>,
+    (ctx, rx): (ActivityContext, mpsc::Receiver<Value>),
+    claim_now: i64,
+) -> crate::error::SqliteResult<(ActivityContext, mpsc::Receiver<Value>)> {
+    let budget = crate::runtime::llm_budget(conn, exec_id, owner.quota.as_ref(), claim_now)?;
+    Ok(match budget {
+        Some(snapshot) => (ctx.with_llm_budget(snapshot), rx),
+        None => (ctx, rx),
+    })
 }
 
 /// The attempt deadline: the earlier of `claim_ms + start_to_close_ms` and
@@ -1783,6 +1806,7 @@ mod tests {
             workflow_id: "wf-test",
             workflow_type: "test_workflow",
             state: &TEST_STATE,
+            quota: None,
         }
     }
 

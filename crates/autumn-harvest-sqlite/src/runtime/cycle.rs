@@ -404,8 +404,10 @@ impl SqliteRuntime {
                 started_at: now,
                 fields: RunFields::default(),
                 input_check: None,
+                admission: None,
             },
         )?;
+        // The successor keeps the admission keys. It is exempt from the quota.
         store::copy_inherited_fields(&tx, exec, successor)?;
         queue::move_undelivered_signals(&tx, exec, successor)?;
         tx.commit()?;
