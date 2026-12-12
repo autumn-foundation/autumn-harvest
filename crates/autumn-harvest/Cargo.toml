@@ -58,12 +58,20 @@ metrics-rs = ["dep:metrics"]
 schema = ["dep:schemars"]
 # Sandboxed WebAssembly activities (issue #965). Pulls wasmtime + wat only when
 # explicitly enabled; requires the `db` feature (activity events are persisted).
+# The sandbox itself is the `autumn-harvest-wasm` crate (issue #3087).
 #
 # MSRV: wasmtime 50 needs Rust >= 1.97, which is the workspace MSRV. This optional
 # R&D-spike feature is out of the default build and the MSRV CI check (`cargo check
 # --workspace`, default features, never compiles wasmtime). See
 # docs/rnd/wasm-activities-spike.md.
-wasm-activities = ["dep:wasmtime", "dep:wat", "db", "dep:ed25519-dalek", "dep:aws-lc-rs"]
+wasm-activities = [
+    "dep:autumn-harvest-wasm",
+    "dep:wasmtime",
+    "dep:wat",
+    "db",
+    "dep:ed25519-dalek",
+    "dep:aws-lc-rs",
+]
 # Sandboxed code activities. An activity runs code that an agent wrote in a
 # Firecracker microVM, or in a Linux process sandbox for development. Off by
 # default. It needs no database. `libc` is already in the lockfile, so the
@@ -102,6 +110,8 @@ owner-disk-cache = ["db", "dep:rusqlite"]
 
 [dependencies]
 autumn-harvest-macros = { version = "0.11.0", path = "../autumn-harvest-macros" }
+# The wasmtime sandbox of `wasm-activities` (issue #3087). It has no database.
+autumn-harvest-wasm = { version = "0.11.0", path = "../autumn-harvest-wasm", optional = true }
 tokio = { workspace = true }
 async-trait = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }

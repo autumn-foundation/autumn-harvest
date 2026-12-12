@@ -2,8 +2,9 @@
 
 **Status: R&D spike, behind the `wasm-activities` Cargo feature.** This page
 answers issue #2014. It describes a working prototype and gives a go / no-go
-verdict. The prototype is `crates/autumn-harvest/src/wasm_journal.rs`. The plan and
-its risk analysis are in `docs/design/DESIGN-2014.md`.
+verdict. The prototype is `crates/autumn-harvest-wasm/src/host_call.rs` (issue #3087
+moved it out of the engine crate). The plan and its risk analysis are in
+`docs/design/DESIGN-2014.md`.
 
 ## The question
 
@@ -159,8 +160,8 @@ same position.
 
 ## 3. What the tests prove
 
-The tests are unit tests in `src/wasm_journal.rs`. CI runs them in the
-`Run all-features lib tests` step.
+The tests are unit tests in `src/host_call.rs` of the `autumn-harvest-wasm`
+crate. CI runs them with the workspace tests.
 
 | Claim | Test |
 |-------|------|
@@ -197,6 +198,10 @@ The tests are unit tests in `src/wasm_journal.rs`. CI runs them in the
 | The escape count matches `serde_json` and allocates nothing. | `escaped_len_matches_serde_json` |
 | A handler panic becomes a `WasmTrap`. | `a_panicking_handler_is_contained_as_a_wasm_trap` |
 | The handler gets a stable `seq`, also on resume. | `the_handler_receives_the_journal_sequence_number` |
+| A host can raise the budgets only up to their ceilings, and never under their floors. | `host_call_limits_refuse_zero_and_values_over_a_ceiling` |
+| Wider budgets serve a response over the default bound (issue #3087). | `wider_limits_serve_a_response_over_the_default_bound` |
+| Message truncation ends for every bound, even one too small for any message. | `bounded_message_ends_for_every_cap` |
+| At the smallest bound, an oversized response journals an error that replays. | `the_smallest_limit_journals_an_oversized_response_that_replays` |
 | A cancelled run skips the handler. | `a_cancelled_run_skips_the_handler` |
 | A guest trap keeps its finished calls in the journal. | `a_guest_trap_keeps_the_calls_it_made_in_the_journal` |
 | A failed response write keeps the call in the journal. The retry does not repeat it. | `a_failed_response_write_keeps_the_call_in_the_journal` |
@@ -206,8 +211,8 @@ The tests are unit tests in `src/wasm_journal.rs`. CI runs them in the
 The last test has `#[ignore]`. Run it with this command:
 
 ```sh
-cargo test -p autumn-harvest --features wasm-activities --lib \
-  wasm_journal::tests::host_call_overhead_microbenchmark -- --ignored --nocapture
+cargo test -p autumn-harvest-wasm --lib \
+  host_call::tests::host_call_overhead_microbenchmark -- --ignored --nocapture
 ```
 
 ## 4. Cost

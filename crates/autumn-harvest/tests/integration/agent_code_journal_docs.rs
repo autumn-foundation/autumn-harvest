@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use super::docs_guard_support::{check_stanza, issue_refs, prose_sentences, section, step_stanza};
 
 const REPORT: &str = "docs/rnd/agent-code-host-call-journal.md";
-const SOURCE: &str = "crates/autumn-harvest/src/wasm_journal.rs";
+const SOURCE: &str = "crates/autumn-harvest-wasm/src/host_call.rs";
 const FILTER: &str = "--test integration agent_code_journal_docs::";
 const MAX_SENTENCE_WORDS: usize = 25;
 

@@ -1030,6 +1030,28 @@ pub proof fn theorem_a_failure_keeps_the_files(f: Files, fails: Seq < bool >, ba
 pub proof fn theorem_a_clean_failure_restores_each_file(f: Files, fails: Seq < bool >, back: Seq < bool >) requires start(f), ! set_aside(f, fails, back).moved, forall | j: int | 0 <= j < f.sides.len() ==>! #[trigger] fails_at(back, j), ensures set_aside(f, fails, back).files.main == f.main, set_aside(f, fails, back).files.sides =~= f.sides,
 pub proof fn theorem_a_clean_run_moves(f: Files, fails: Seq < bool >, back: Seq < bool >) requires start(f), forall | m: int | 0 <= m ==>! #[trigger] fails_at(fails, m), ensures set_aside(f, fails, back).moved,
 
+## formal/verus/src/wasm_sandbox.rs
+pub const KERNEL_MAX_HOST_CALLS: u64 = 256;
+pub const KERNEL_MAX_NAME_BYTES: u64 = 128;
+pub const KERNEL_MAX_CALL_BYTES: u64 = 65536;
+pub const KERNEL_MAX_JOURNAL_BYTES: u64 = 1048576;
+pub const KERNEL_ENTRY_FRAMING_BYTES: u64 = 96;
+pub enum OutputCheck { TooLarge, OutOfBounds, Within { start: u64, end: u64 }, }
+pub enum ReplayStep { Serve, Diverge, }
+proof fn lemma_div_parts(want: int, interval: int) requires 0 <= want, 0 < interval, ensures want == interval * (want / interval) + want % interval, 0 <= want % interval < interval, 0 <= want / interval,
+pub fn deadline_ticks_nanos(want: u128, interval: u128) -> (r: u64) ensures r >= 1, interval == 0 ==> r == u64::MAX, interval > 0 && r < u64::MAX ==> (r as int) * (interval as int) >= (want as int),
+pub fn guest_budget_nanos(deadline: Option < u128 >, elapsed: u128, ceiling: u128) -> (r: Option < u128, >) ensures deadline is None ==> r == Some(ceiling), deadline is Some ==> (r is None <==> elapsed >= deadline -> 0), r is Some ==> r -> 0 <= ceiling, deadline is Some && r is Some ==> elapsed + r -> 0 <= deadline -> 0, deadline is Some && r is Some && ceiling > 0 ==> r -> 0 > 0,
+pub fn guest_range(ptr: u64, len: u64, mem_len: u64) -> (r: Option < (u64, u64) >) ensures r is Some <==> (ptr as int) + (len as int) <= (mem_len as int), r is Some ==> (r -> 0).0 == ptr && ((r -> 0).1 as int) == (ptr as int) + (len as int), r is Some ==> (r -> 0).0 <= (r -> 0).1 <= mem_len,
+pub fn check_output(ptr: u64, len: u64, mem_len: u64, max: u64) -> (r: OutputCheck) ensures len > max <==> r is TooLarge, r is OutOfBounds <==> (len <= max && (ptr as int) + (len as int) > (mem_len as int)), r is Within ==> r -> start == ptr && r -> end as int == ptr as int + len as int, r is Within ==> r -> end <= mem_len && r -> end - r -> start <= max,
+pub fn unpack_output(bits: u64) -> (r: (u64, u64)) ensures r.0 < 4294967296, r.1 < 4294967296, r.0 as int * 4294967296 + r.1 as int == bits as int,
+pub const KERNEL_CALL_BYTES_CEILING: u64 = 4194304;
+pub const KERNEL_JOURNAL_BYTES_CEILING: u64 = 268435456;
+pub struct CallBudget { pub calls: u64, pub call_bytes: u64, pub journal_bytes: u64, }
+pub open spec fn reserve(name_len: int, req_len: int, call_bytes: int) -> int { KERNEL_ENTRY_FRAMING_BYTES as int + (6 * name_len + 2) + (2 * req_len + 2) + (2 * call_bytes + 2) }
+pub fn host_call_fits(cursor: u64, recorded: u64, bytes: u64, name_len: u64, req_len: u64, budget: CallBudget,) -> (r: bool) ensures r ==> cursor < budget.calls, r ==> name_len <= KERNEL_MAX_NAME_BYTES && req_len <= budget.call_bytes, r ==> budget.call_bytes <= KERNEL_CALL_BYTES_CEILING && budget.journal_bytes <= KERNEL_JOURNAL_BYTES_CEILING, r && cursor >= recorded ==> bytes as int + reserve(name_len as int, req_len as int, budget.call_bytes as int,) <= budget.journal_bytes as int,
+pub fn replay_step(same_call: bool, recorded_denied: bool, granted: bool) -> (r: ReplayStep) ensures r is Serve <==> same_call && (recorded_denied || granted),
+pub proof fn theorem_fitting_calls_keep_the_journal_in_budget(bytes: int, name_len: int, req_len: int, call_bytes: int, journal_bytes: int, added: int,) requires 0 <= bytes, 0 <= added <= reserve(name_len, req_len, call_bytes), bytes + reserve(name_len, req_len, call_bytes) <= journal_bytes, ensures bytes + added <= journal_bytes,
+
 ## formal/verus/src/worker_queues.rs
 pub enum QueueSource { Code, Explicit, Role, }
 impl Clone for QueueSource {
