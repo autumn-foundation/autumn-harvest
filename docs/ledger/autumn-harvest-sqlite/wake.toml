@@ -6,6 +6,6 @@
 driver = "per_tick"
 backend = ["sqlite"]
 kind = ["read"]
-tables = ["harvest_executions", "harvest_schedules", "harvest_tasks", "harvest_timers"]
+tables = ["harvest_debounce", "harvest_event_batches", "harvest_executions", "harvest_schedules", "harvest_start_throttle", "harvest_start_throttle_buckets", "harvest_tasks", "harvest_timers"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/wake.md"

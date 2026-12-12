@@ -63,6 +63,7 @@ impl ActivityContext {
             heartbeat_timeout: None,
             last_heartbeat_payload: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llm_calls: crate::llm_ledger::LlmCallSlot::new(),
+            llm_budget: None,
             progress_sink: std::sync::OnceLock::new(),
             progress_index: std::sync::atomic::AtomicU64::new(0),
         }
@@ -124,6 +125,7 @@ impl ActivityContext {
             heartbeat_timeout: None,
             last_heartbeat_payload,
             llm_calls: crate::llm_ledger::LlmCallSlot::new(),
+            llm_budget: None,
             progress_sink: std::sync::OnceLock::new(),
             progress_index: std::sync::atomic::AtomicU64::new(0),
         }
@@ -167,6 +169,7 @@ impl ActivityContext {
             heartbeat_timeout: None,
             last_heartbeat_payload: std::sync::Arc::new(std::sync::Mutex::new(None)),
             llm_calls: crate::llm_ledger::LlmCallSlot::new(),
+            llm_budget: None,
             progress_sink: std::sync::OnceLock::new(),
             progress_index: std::sync::atomic::AtomicU64::new(0),
         }
@@ -446,6 +449,21 @@ impl ActivityContext {
             ));
         }
         None
+    }
+
+    /// Set the LLM budget of the run and the spend read at claim.
+    ///
+    /// An embedded backend calls it, so
+    /// [`Self::check_llm_budget`] can refuse a step. The spend does not
+    /// change during the attempt, because the ledger writes a call only when
+    /// its attempt completes.
+    ///
+    /// Not for activity authors.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_llm_budget(mut self, snapshot: crate::llm_budget::LlmBudgetSnapshot) -> Self {
+        self.llm_budget = Some(snapshot);
+        self
     }
 
     /// Set the error message from the most recent failed attempt.

@@ -277,6 +277,50 @@ pub enum SqliteError {
         cap_depth: usize,
     },
 
+    /// A start would pass a quota cap of its workflow type.
+    ///
+    /// The runtime writes no run. `current` is the usage before this start.
+    /// This mirrors
+    /// [`HarvestError::QuotaExceeded`](autumn_harvest::HarvestError::QuotaExceeded).
+    #[error(
+        "quota exceeded for workflow '{workflow_name}' key '{key}': \
+         {resource} at {current}/{limit}"
+    )]
+    QuotaExceeded {
+        /// The workflow type of the refused start.
+        workflow_name: String,
+        /// The resolved quota key.
+        key: String,
+        /// The stock that reached its cap.
+        resource: autumn_harvest::quota::QuotaResource,
+        /// The cap.
+        limit: u64,
+        /// The usage before this start.
+        current: u64,
+    },
+
+    /// A plain start of a workflow whose debounce, throttle or batch policy
+    /// can defer it.
+    ///
+    /// Use [`admit_start`](crate::SqliteRuntime::admit_start). It returns the
+    /// deferral. The typed Postgres client refuses the same start.
+    #[error(
+        "workflow '{workflow}' has a {feature} policy that can defer this start; \
+         use admit_start"
+    )]
+    DeferrableStart {
+        /// The workflow type.
+        workflow: String,
+        /// The policy that can defer the start: `debounce`, `throttle` or
+        /// `batch`.
+        feature: &'static str,
+    },
+
+    /// An admission that its policies refuse, such as a key over its byte cap
+    /// or a debounce and a batch on one type.
+    #[error("invalid admission: {0}")]
+    InvalidAdmission(String),
+
     /// A start carrying the [`RejectDuplicate`](autumn_harvest::WorkflowIdReusePolicy::RejectDuplicate)
     /// reuse policy collided with an existing, non-sealed execution for the same
     /// `(workflow_name, workflow_id)` key (issue #1068).

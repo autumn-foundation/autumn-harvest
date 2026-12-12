@@ -412,7 +412,7 @@ An agent loop can spend without limit. A budget caps the LLM tokens or the cost 
 - The check reads the policy in its own process. Register the workflow type on each worker that runs its LLM steps. A worker without it passes the check and logs one warning for each type.
 - A check with a tenant cap reads the runs of the tenant that are active or ended in the window, and their ledger rows. A tenant with many calls a day pays for that on each step. A policy with only run caps skips that read.
 - A step that does not call the check is not budgeted. A local activity has no database in its context, so the check always passes there.
-- The SQLite backend rejects a workflow that declares `quota`, so a budget does not build there.
+- The SQLite backend reads the spend from its own ledger when it claims an activity. The check then compares that snapshot with the caps.
 - A refused step is not parked: parking needs a wake when the window moves.
 
 *Limiter.* No limit is keyed on tokens. `adaptive_limit.rs` (decision 12) is the current limiter. A token-keyed limit must build on it, after the assay #14 apparatus grades that design. See `docs/design/DESIGN-1997.md` §0.5.

@@ -210,6 +210,8 @@ impl SqliteRuntime {
     /// - [`SqliteError::PayloadTooLarge`] for an oversized input or payload.
     /// - [`SqliteError::PayloadTooDeep`] for an input or payload nested too deep.
     /// - [`SqliteError::InvalidSignal`] for a broken key rule.
+    /// - [`SqliteError::DeferrableStart`] when the call would create a run
+    ///   that a debounce holds.
     /// - A persistence error.
     pub fn signal_with_start(
         &mut self,
@@ -239,6 +241,9 @@ impl SqliteRuntime {
         // signal after the key probe (issue #2467).
         let input_check = self.workflow_infos.get(workflow_name).cloned();
         let signal_check = self.signal_check(workflow_name, signal_name).cloned();
+        // A created run must not skip a debounce. An attach creates no run,
+        // so it passes. A batch and a throttle do not apply, as on Postgres.
+        let deferrable = self.refuse_debounced(workflow_name, &input);
         let tx = self.conn.transaction()?;
         if let Some(holder) = key_in_chain(&tx, workflow_name, workflow_id, signal_name, key)? {
             return Ok(SignalWithStartOutcome {
@@ -259,8 +264,15 @@ impl SqliteRuntime {
                 started_at: now,
                 fields: RunFields::default(),
                 input_check: input_check.as_ref(),
+                admission: self
+                    .workflow_policies
+                    .get(workflow_name)
+                    .map(|p| &p.admission),
             },
         )?;
+        if started.created {
+            deferrable?;
+        }
         let signal_delivered = stage_keyed(
             &tx,
             started.exec_id,

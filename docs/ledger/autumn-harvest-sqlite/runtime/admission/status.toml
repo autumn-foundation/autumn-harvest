@@ -1,0 +1,34 @@
+["concurrency_usage"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_executions"]
+measured = "unmeasured"
+
+["held_batches"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_event_batches"]
+measured = "unmeasured"
+
+["held_debounces"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_debounce"]
+measured = "unmeasured"
+
+["quota_usage"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_events", "harvest_executions"]
+measured = "unmeasured"
+
+["throttle_backlog"]
+driver = "per_request"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_start_throttle", "harvest_start_throttle_buckets"]
+measured = "unmeasured"

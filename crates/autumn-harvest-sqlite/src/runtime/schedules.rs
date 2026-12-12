@@ -8,6 +8,7 @@ use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
 use crate::{schedule, store};
 
 use super::SqliteRuntime;
+use super::admission::{self, SlotGate};
 use super::checks::check_input_cap;
 use super::run_rows::RunFields;
 use super::start_tx::{FreshRun, StartMatrix, start_in_tx};
@@ -179,6 +180,8 @@ impl SqliteRuntime {
     ///   keeps the pause.
     /// - `overlap` overrides the stored policy for this call. Under `skip`, a
     ///   schedule at its run limit starts no run.
+    /// - The start throttle takes a token. With none free, it holds the run
+    ///   and the call returns [`ScheduleTrigger::Deferred`].
     ///
     /// # Errors
     ///
@@ -199,6 +202,7 @@ impl SqliteRuntime {
         }
         let now = (self.now_fn)().as_millisecond();
         let config = self.start_config(workflow_name, now)?;
+        let cap = self.input_cap(workflow_name);
         let tx = self.conn.transaction()?;
         let Some(manual) = schedule::load_manual(&tx, workflow_name)? else {
             return Err(SqliteError::ScheduleNotFound(workflow_name.to_string()));
@@ -217,12 +221,32 @@ impl SqliteRuntime {
         if !self.workflows.contains_key(workflow_name) {
             return Err(SqliteError::UnknownWorkflow(workflow_name.to_string()));
         }
-        check_input_cap(&manual.input)?;
+        check_input_cap(&manual.input, cap)?;
+        let admission = self
+            .workflow_policies
+            .get(workflow_name)
+            .map(|p| &p.admission);
+        // The start throttle paces a trigger as it paces a slot. Without it,
+        // a repeated trigger bypasses the declared rate. A failed start rolls
+        // back the transaction, and with it the token.
+        let gate = admission::gate_slot(
+            &tx,
+            admission,
+            workflow_name,
+            &workflow_id,
+            &manual.input,
+            now,
+        )?;
+        if matches!(gate, SlotGate::Held) {
+            tx.commit()?;
+            return Ok(ScheduleTrigger::Deferred { workflow_id });
+        }
         let fresh = FreshRun {
             config: &config,
             started_at: now,
             fields: RunFields::default(),
             input_check: None,
+            admission,
         };
         let outcome = start_in_tx(
             &tx,

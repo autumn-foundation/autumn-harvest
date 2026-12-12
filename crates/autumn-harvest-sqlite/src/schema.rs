@@ -60,6 +60,9 @@
 //! - `harvest_llm_ledger` — the agent cost ledger (issue #2275). One row per
 //!   LLM call of a completed activity attempt, keyed `(exec_id, event_seq,
 //!   call_index)`. See [`llm_ledger`](crate::llm_ledger).
+//! - `harvest_debounce`, `harvest_event_batches`, `harvest_start_throttle`
+//!   and `harvest_start_throttle_buckets` — the deferred starts of the
+//!   admission options. See [`admission`](crate::runtime::admission).
 //!
 //! Two triggers keep `harvest_events` append-only (issue #2031). They refuse
 //! every `UPDATE`, and an `INSERT` over a stored `(exec_id, seq)`. See
@@ -176,9 +179,13 @@ CREATE TABLE IF NOT EXISTS harvest_executions (
     local_retry_at INTEGER,                -- the epoch-millisecond end of a local
                                            -- activity's retry backoff (issue #2029).
                                            -- A drive before it waits.
-    schedule_name TEXT                     -- the schedule that started this run
+    schedule_name TEXT,                    -- the schedule that started this run
                                            -- (issue #2031). A successor copies it.
                                            -- NULL = not a scheduled run.
+    concurrency_key TEXT,                  -- the resolved concurrency key. A
+                                           -- successor copies it. NULL = no key.
+    quota_key TEXT                         -- the resolved quota key. A successor
+                                           -- copies it. NULL = no key.
 );
 
 -- Non-unique lookup index for the (workflow_name, workflow_id) reuse-policy probe
@@ -520,6 +527,76 @@ CREATE TABLE IF NOT EXISTS harvest_workflow_logs (
     occurred_at INTEGER NOT NULL,          -- epoch microseconds
     PRIMARY KEY (exec_id, seq)
 );
+
+-- The pending debounced starts. One row per (workflow_name, debounce_key).
+-- A new admission moves the fire time and keeps the last input. The fire
+-- starts the run and deletes the row in one transaction. Times are epoch
+-- milliseconds.
+CREATE TABLE IF NOT EXISTS harvest_debounce (
+    workflow_name     TEXT    NOT NULL,
+    debounce_key      TEXT    NOT NULL,
+    workflow_id       TEXT    NOT NULL,    -- the id of the first admission
+    last_input        TEXT    NOT NULL,
+    start_options     TEXT    NOT NULL,    -- the reuse policy, memo and search
+                                           -- attributes of the last admission
+    effective_fire_at INTEGER NOT NULL,
+    max_fire_at       INTEGER NOT NULL,    -- the cap that max_wait sets
+    pending_count     INTEGER NOT NULL,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,    -- the last admission
+    PRIMARY KEY (workflow_name, debounce_key)
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_debounce_fire
+    ON harvest_debounce (effective_fire_at);
+
+-- The open event batches. One row per (workflow_name, batch_key). The run of
+-- a batch gets the buffered payloads as one JSON array, in arrival order.
+CREATE TABLE IF NOT EXISTS harvest_event_batches (
+    workflow_name     TEXT    NOT NULL,
+    batch_key         TEXT    NOT NULL,
+    workflow_id       TEXT    NOT NULL,    -- the id of the first admission
+    buffered_payloads TEXT    NOT NULL,    -- a JSON array
+    start_options     TEXT    NOT NULL,    -- the options of the first admission
+    fire_at           INTEGER NOT NULL,    -- fixed by the first admission
+    max_size          INTEGER NOT NULL,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL,    -- the last admission
+    PRIMARY KEY (workflow_name, batch_key)
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_event_batches_fire
+    ON harvest_event_batches (fire_at);
+
+-- The token bucket of each start throttle key. `tokens` is the balance at
+-- `last_refilled_at`. A read adds the refill since then, up to `burst`. An
+-- operator override replaces the rate or the burst until it expires.
+CREATE TABLE IF NOT EXISTS harvest_start_throttle_buckets (
+    bucket_key           TEXT    PRIMARY KEY,
+    tokens               REAL    NOT NULL,
+    refill_rate          REAL    NOT NULL,     -- tokens per second
+    burst                REAL    NOT NULL,
+    last_refilled_at     INTEGER NOT NULL,
+    override_refill_rate REAL,                 -- NULL = the declared rate
+    override_burst       REAL,                 -- NULL = the declared burst
+    override_expires_at  INTEGER               -- NULL = no override
+);
+
+-- The deferred throttled starts. A bucket admits its rows in `deferred_at`
+-- order, then `id` order.
+CREATE TABLE IF NOT EXISTS harvest_start_throttle (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    workflow_name TEXT    NOT NULL,
+    throttle_key  TEXT    NOT NULL,
+    bucket_key    TEXT    NOT NULL,
+    workflow_id   TEXT    NOT NULL,
+    input         TEXT    NOT NULL,
+    start_options TEXT    NOT NULL,
+    deferred_at   INTEGER NOT NULL,
+    expires_at    INTEGER                  -- NULL = no schedule_to_start
+);
+CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_bucket
+    ON harvest_start_throttle (bucket_key, deferred_at, id);
+CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_id
+    ON harvest_start_throttle (workflow_name, workflow_id);
 "
 );
 
@@ -733,10 +810,28 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "ALTER TABLE harvest_executions ADD COLUMN schedule_name TEXT",
     )?;
     conn.execute_batch(SCHEDULE_AND_RETENTION_INDEXES)?;
+    add_admission_keys(conn)?;
     add_recorded_at(conn)?;
     add_schedule_code(conn)?;
     add_signal_key(conn)?;
     widen_ledger_model_check(conn)
+}
+
+/// Add the admission keys of a run, and their indexes, to an older file.
+///
+/// A run stores its concurrency and quota keys, so an admission counts the
+/// open runs of a key.
+fn add_admission_keys(conn: &Connection) -> SqliteResult<()> {
+    for column in ["concurrency_key", "quota_key"] {
+        add_column_if_absent(
+            conn,
+            "harvest_executions",
+            column,
+            &format!("ALTER TABLE harvest_executions ADD COLUMN {column} TEXT"),
+        )?;
+    }
+    conn.execute_batch(ADMISSION_KEY_INDEXES)?;
+    Ok(())
 }
 
 /// The model check that [`SCHEMA`] holds today. A ledger table without it
@@ -866,6 +961,15 @@ const SCHEDULE_AND_RETENTION_INDEXES: &str = "\
         ON harvest_executions (schedule_name, state) WHERE schedule_name IS NOT NULL; \
     CREATE INDEX IF NOT EXISTS idx_harvest_executions_closed \
         ON harvest_executions (closed_at, exec_id) WHERE closed_at IS NOT NULL;";
+
+/// The indexes of the admission keys. The supersede and the quota reads
+/// filter on the type and the key. A run with no key is outside each index.
+const ADMISSION_KEY_INDEXES: &str = "\
+    CREATE INDEX IF NOT EXISTS idx_harvest_executions_concurrency \
+        ON harvest_executions (workflow_name, concurrency_key) \
+        WHERE concurrency_key IS NOT NULL; \
+    CREATE INDEX IF NOT EXISTS idx_harvest_executions_quota \
+        ON harvest_executions (workflow_name, quota_key) WHERE quota_key IS NOT NULL;";
 
 /// The partial unique index that enforces a signal idempotency key (issue
 /// #2028). A NULL key is outside the index, so an unkeyed signal always

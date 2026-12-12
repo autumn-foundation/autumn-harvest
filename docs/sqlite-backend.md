@@ -195,13 +195,11 @@ rt.register_workflow(&process_order_info());
 rt.register_activity(&reserve_inventory_info());
 ```
 
-- **`register_workflow(&WorkflowInfo)`** retains the workflow's `name`,
-  `handler`, `execution_timeout` and workflow-level `retry_policy` (issue
-  #2029). If `#[workflow(...)]` declares a feature this v0.1 backend cannot
-  honor, registration **panics at setup time** and names it. These features
-  are `concurrency`, `debounce`, `batch`, `throttle`, `quota` and a raised
-  `max_input_bytes`. Registration accepts `sla` and runs no scanner, a gap
-  that the parity guard lists.
+- **`register_workflow(&WorkflowInfo)`** honors each field that changes
+  execution or admission: `execution_timeout` and the workflow-level
+  `retry_policy` (issue #2029), and the admission options. See
+  [Workflow admission options](#workflow-admission-options). It accepts
+  `sla` and runs no scanner, a gap that the parity guard lists.
 - **`register_activity(&ActivityInfo)`** is the default. It runs the
   `#[activity]` body with an `ActivityContext`. It honors the
   declared `#[activity(...)]` defaults it can (`schedule_to_close`, the full
@@ -333,6 +331,54 @@ a warning, and the last good checkpoint stays.
 
 Postgres applies the same cap to activity results, external completions and
 heartbeats (issue #2225).
+
+### Workflow admission options
+
+The runtime honors each admission option of `#[workflow(...)]`, as Postgres
+does.
+
+| Option | Effect on this backend |
+| --- | --- |
+| `concurrency` | A start stores the key on the run. Under `cancel_running`, a new run asks the oldest open runs of its type and key to cancel, until the limit holds. The quota does not count a run that the start supersedes. An attach, a child and a successor never supersede. A `defer` limit always holds, because one workflow task runs at a time. |
+| `quota` | A new run that reaches a cap returns `SqliteError::QuotaExceeded` and writes nothing. A child over its quota makes its parent wait 500 ms to 3 s. A continue-as-new and a retry keep the key and are exempt. The dead letter stock is zero: this backend has no dead letter queue. The LLM caps bound each activity attempt. A held start that a quota refuses at its fire waits 5 s. A schedule slot that a quota refuses stays due. |
+| `max_input_bytes` | Raises the input cap of the type. It never lowers the global cap. Each start path, the workflow context and replay use it. |
+| `debounce` | `admit_start` holds the start. The last input wins. The fire comes after the quiet window, or at the `max_wait` cap. |
+| `batch` | `admit_start` adds the payload to the open batch of its key. The run gets a JSON array of the payloads, and its keys come from the first payload. A full batch starts its run at once. `max_size` must be 1 to 1000, and `max_wait` at most 24 hours. |
+| `throttle` | `admit_start` takes a token, or holds the start in order until a token is free. A schedule slot and a manual trigger take a token too. A held slot counts toward the run limit of its schedule. |
+
+```rust
+use autumn_harvest_sqlite::{Admission, StartOptions};
+
+match rt.admit_start("sync_user", json!({ "user": 7 }), StartOptions::new())? {
+    Admission::Started(outcome) => println!("started {}", outcome.exec_id),
+    Admission::Debounced(held) => println!("fires at {}", held.fire_at),
+    other => println!("held: {other:?}"),
+}
+```
+
+A drive pass fires each held start when it is due. `next_wake_at` reports
+that time. `pending_starts` lists the held starts. A plain start, such as
+`start_workflow`, that an option can hold returns
+`SqliteError::DeferrableStart`. The typed Postgres client refuses the same
+start. A signal-with-start that creates a run refuses a debounce only, as on
+Postgres. The plugin outbox relay starts at once, as the Postgres relay
+does. Two options that apply to one input return
+`SqliteError::InvalidAdmission`, with the Postgres message.
+
+`register_workflow` panics on a concurrency limit of 0, or on a throttle
+with a burst under one token or no refill. The Postgres build refuses the
+same policies. In the plugin, `HarvestSqlite::admit` gives the same
+admission as the start route.
+
+`set_throttle_override` replaces the rate or the burst of the static
+throttle bucket of a type until a TTL ends. The cap is one day, as on
+Postgres. A start, the fire pass and `next_wake_at` use the rate in effect.
+The end of an override is a wake time for a bucket with a held start.
+`clear_throttle_override` ends it at once.
+
+`SqliteReader` gives the operator views: `held_debounces`, `held_batches`,
+`throttle_backlog`, `throttle_bucket`, `concurrency_usage` and
+`quota_usage`. The plugin serves them on the Postgres admin routes.
 
 ---
 
@@ -1542,8 +1588,6 @@ backends, and each gap below has an issue under epic #2019. Most gaps are
 rejected by name until their issue ships. So a partial, silently-wrong
 implementation does not ship. The silent gaps follow the list.
 
-- Workflow admission options (`concurrency`, `debounce`, `batch`,
-  `throttle`, `quota`, a raised `max_input_bytes`): #2936.
 - Activity dispatch options (`heartbeat_timeout`, `schedule_to_start`,
   `circuit_breaker`, `rate_limit_*`, `max_concurrent`, `requires`, raised
   caps): #2937.

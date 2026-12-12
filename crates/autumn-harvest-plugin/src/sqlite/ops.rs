@@ -924,6 +924,11 @@ async fn trigger_inner(
             "triggered_at": triggered_at,
             "outcome": "skipped_overlap",
         }))),
+        ScheduleTrigger::Deferred { workflow_id } => Ok(Json(json!({
+            "workflow_id": workflow_id,
+            "triggered_at": triggered_at,
+            "outcome": "deferred",
+        }))),
         ScheduleTrigger::Paused => Err(AutumnError::bad_request_msg(format!(
             "schedule {id} is paused; pass ?force=true to trigger a paused schedule"
         ))

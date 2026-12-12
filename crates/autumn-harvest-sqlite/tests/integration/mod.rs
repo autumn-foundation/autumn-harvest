@@ -8,6 +8,7 @@
 mod activity_context;
 mod activity_info_features;
 mod activity_start_to_close;
+mod admission;
 mod append_only_guard;
 mod atomicity;
 mod cancel_terminate;

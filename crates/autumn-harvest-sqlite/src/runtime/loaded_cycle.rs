@@ -1,9 +1,6 @@
 //! The body of one decision cycle.
 
-use autumn_harvest::builder::{
-    DEFAULT_MAX_ACTIVITY_INPUT_BYTES, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
-    DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
-};
+use autumn_harvest::builder::{DEFAULT_MAX_ACTIVITY_INPUT_BYTES, DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES};
 use autumn_harvest::context::DEFAULT_CURRENT_DETAILS_CAP_BYTES;
 use autumn_harvest::executor::{LentCycle, run_workflow_lending_history};
 use autumn_harvest::frame::boxed;
@@ -136,6 +133,19 @@ impl SqliteRuntime {
         let mut loaded = self.history_cache.load(&self.conn, exec)?;
         let result =
             boxed(|| self.drive_loaded_cycle(exec, now, failure_now, row, &mut loaded)).await;
+        // A child over its quota rolls the cycle back. The run waits a short,
+        // jittered backoff, then the cycle runs again, as on Postgres.
+        let result = match result {
+            Err(SqliteError::QuotaExceeded { .. }) => {
+                store::set_local_retry_at(
+                    &self.conn,
+                    exec,
+                    now.saturating_add(quota_backoff(exec, now)),
+                )?;
+                Ok(RunState::WaitingTimer)
+            }
+            other => other,
+        };
         if matches!(
             result,
             Ok(RunState::Completed(_)
@@ -240,6 +250,7 @@ impl SqliteRuntime {
         (span_meta.execution_timeout, span_meta.deadline_at) = config.context_deadline();
         let declarative = self.declarative_updates(&workflow_name);
         let declarative: Vec<&UpdateHandlerInfo> = declarative.iter().collect();
+        let input_cap = self.input_cap(&workflow_name);
         let queries = self
             .query_handlers
             .get(&workflow_name)
@@ -267,7 +278,8 @@ impl SqliteRuntime {
                 &workflow_name,   // the load-bearing name → ctx.info().workflow_type
                 DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
                 DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
-                DEFAULT_MAX_WORKFLOW_INPUT_BYTES,
+                // The declared cap of the type raises the global cap.
+                input_cap,
                 DEFAULT_CURRENT_DETAILS_CAP_BYTES,
                 // Issue #2468: the durable log sink. `None` keeps `ctx.logger()`
                 // tracing only.
@@ -560,6 +572,10 @@ impl SqliteRuntime {
                         worker_id: &worker_id,
                         max_sessions: self.max_sessions,
                     },
+                    quota: self
+                        .workflow_policies
+                        .get(&workflow_name)
+                        .and_then(|p| p.admission.quota),
                 };
                 boxed(|| {
                     self.drive_suspension(
@@ -698,4 +714,14 @@ impl SqliteRuntime {
         }
         self.classify_block(exec, commands)
     }
+}
+
+/// The wait of a run whose child a quota refused: 500 ms to 3 s. The jitter
+/// comes from the run and the time, so runs of one key do not retry
+/// together.
+fn quota_backoff(exec: ExecutionId, now: i64) -> i64 {
+    const MIN_MS: u128 = 500;
+    const SPREAD_MS: u128 = 2_501;
+    let seed = exec.as_uuid().as_u128() ^ u128::from(now.unsigned_abs());
+    i64::try_from(MIN_MS + seed % SPREAD_MS).unwrap_or(3_000)
 }

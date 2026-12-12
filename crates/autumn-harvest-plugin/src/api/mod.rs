@@ -126,6 +126,8 @@ pub(crate) use children::{
     sort_workflow_child_rows, workflow_child_is_after_cursor, workflow_child_matches_filters,
 };
 pub use completion_triggers::CreateCompletionTriggerRequest;
+#[cfg(feature = "sqlite")]
+pub(crate) use concurrency::{admin_concurrency_limits, effective_admin_on_conflict};
 pub use contract::{
     management_api_request_fields, management_api_response_fields, management_api_routes,
 };
@@ -149,6 +151,8 @@ pub use eligibility::{
 };
 pub(crate) use errors::map_error;
 #[cfg(feature = "sqlite")]
+pub(crate) use errors::quota_exceeded_body;
+#[cfg(feature = "sqlite")]
 pub(crate) use history_export::parse_history_export_query;
 #[cfg(feature = "sqlite")]
 pub(crate) use history_export_load::history_export_error_response;
@@ -171,6 +175,10 @@ pub(crate) use parsing::{
     parse_reuse_policy, parse_workflow_result_wait_query, truncate_operator_reason,
 };
 pub(crate) use progress_stream::PROGRESS_STREAM_KEEPALIVE;
+#[cfg(feature = "sqlite")]
+pub(crate) use quotas::quota_limit_fields;
+#[cfg(feature = "sqlite")]
+pub(crate) use rate_limits::PacingOverrideResponse;
 pub use reserved_names::{
     AGENT_ANSWER_KEY_PREFIX, AnswerRouteForm, RESERVED_SIGNAL_NAMESPACE, RESERVED_WORKFLOW_TYPE,
     RefusalAudit, ReservedSignal, ReservedWorkflowType, agent_answer_idempotency_key,

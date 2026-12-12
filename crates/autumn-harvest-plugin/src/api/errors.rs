@@ -11,7 +11,7 @@ use autumn_web::reexports::axum;
 /// response. Each must also insert a route-specific audit record and refund a
 /// throttle token, which the shared [`map_error`] fallback cannot do. One
 /// builder keeps their three wire shapes from drifting apart.
-pub(super) fn quota_exceeded_body(
+pub fn quota_exceeded_body(
     workflow_name: &str,
     key: &str,
     resource: autumn_harvest::quota::QuotaResource,

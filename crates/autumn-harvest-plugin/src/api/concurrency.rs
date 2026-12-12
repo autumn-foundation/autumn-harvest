@@ -112,7 +112,7 @@ pub(super) async fn concurrency_status(
 /// Only a `workflow` group reports them, because the workflow limit caps only
 /// workflow tasks. A type with no code policy reports none. The effective
 /// limit follows the same rule as a start.
-pub(super) fn admin_concurrency_limits(
+pub fn admin_concurrency_limits(
     task_type: &str,
     code: Option<autumn_harvest::concurrency::ConcurrencyPolicy>,
     override_limit: Option<u32>,
@@ -144,7 +144,7 @@ pub(super) fn admin_concurrency_limits(
 /// workflow declares `cancel_running`. Reporting the workflow's strategy there
 /// would advertise behaviour that the engine does not enforce for that group.
 /// Only a `task_type = "workflow"` row reports the declared policy.
-pub(super) fn effective_admin_on_conflict(
+pub fn effective_admin_on_conflict(
     task_type: &str,
     declared: autumn_harvest::concurrency::ConcurrencyOnConflict,
 ) -> autumn_harvest::concurrency::ConcurrencyOnConflict {
