@@ -158,8 +158,9 @@ impl AgentHarness {
     /// 3. The key of the token must equal the forward key of the call,
     ///    recomputed from its run id, step and call id.
     /// 4. The tool must be in the recorded mandate and known to this
-    ///    worker. A tool that does not compensate, or that uses the
-    ///    workspace, gives `Unsupported`.
+    ///    worker. A tool that does not compensate gives `Unsupported`. The
+    ///    token of a workspace tool covers its target outside the
+    ///    workspace only. A head move undoes its files (issue #3051).
     /// 5. The effect of the tool must not be wider than the recorded scope
     ///    of the forward call, and must stay in its recorded effect sets.
     ///    The tool labels must not grow.
@@ -374,7 +375,9 @@ impl AgentHarness {
             return Err(CompensationStatus::refused(TOOL_MISSING));
         };
         // A workspace undo is a head move, never a compensate (issue #3043).
-        if !tool.compensates() || tool.uses_workspace() {
+        // So the token of a workspace tool covers its other target only,
+        // for example the board of `swarm_claim` (issue #3051).
+        if !tool.compensates() {
             return Err(CompensationStatus::Unsupported);
         }
         if wider(tool.effect(), rev.scope, forward) {

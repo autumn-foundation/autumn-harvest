@@ -26,8 +26,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AgentError, ErrorKind};
 use crate::model::BoxFuture;
-use crate::reversibility::{Builtin, Reversibility};
+use crate::reversibility::{
+    Builtin, CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UndoToken,
+};
 use crate::tool::{Tool, ToolContext, ToolEffect};
+
+mod undo;
+
+pub use self::undo::{
+    MemoryChange, MemoryEntry, MemoryUndo, MemoryUndone, Tracked, appended, apply_tracked_op,
+    rerun_change, undo_op,
+};
 
 /// The name of the built-in memory tool.
 pub const MEMORY_TOOL: &str = "memory";
@@ -72,6 +81,11 @@ pub struct MemoryBlock {
     /// with no labels has no key.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, BTreeSet<String>>,
+    /// The legacy [`EditKey`] of the tracked edit that wrote each entry, by
+    /// entry text (issue #3051). Only a tracked edit sets one. The undo of
+    /// an `add` removes an entry only when it carries the key of the call.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub writers: BTreeMap<String, String>,
 }
 
 impl MemoryBlock {
@@ -88,6 +102,7 @@ impl MemoryBlock {
             entries: Vec::new(),
             limit_chars,
             labels: BTreeMap::new(),
+            writers: BTreeMap::new(),
         }
     }
 
@@ -220,6 +235,8 @@ pub fn apply_labelled_op(
     block
         .labels
         .retain(|entry, set| present.contains(entry) && !set.is_empty());
+    // A writer goes with its text, so an undo never reads a stale one.
+    block.writers.retain(|entry, _| present.contains(entry));
     Ok(())
 }
 
@@ -742,6 +759,73 @@ pub trait MemoryStore: Send + Sync + std::fmt::Debug {
                 .map(Guarded::Applied)
         })
     }
+
+    /// Whether the store can undo a tracked edit (issue #3051). The default
+    /// is `false`.
+    ///
+    /// Return `true` only when [`apply_tracked`](Self::apply_tracked) and
+    /// [`undo_edit`](Self::undo_edit) are both implemented. The memory tool
+    /// then declares that it compensates. Each other edit of such a store
+    /// must go through [`apply_labelled_op`]. It drops the writer of a text
+    /// that it removes, so a stale writer never guards an undo.
+    fn compensates(&self) -> bool {
+        false
+    }
+
+    /// Apply one edit as [`apply_labelled`](Self::apply_labelled) does, and
+    /// tell what it changed (issue #3051).
+    ///
+    /// Call [`apply_tracked_op`] in the same transaction as the key, so the
+    /// entry carries the legacy key `key` as its writer. Store
+    /// [`appended`] of the change with the key. A stored key changes
+    /// nothing: return the change that [`rerun_change`] gives, with the
+    /// current generation.
+    ///
+    /// The default calls `apply_labelled` and tells no change, so the call
+    /// keeps no token.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`apply_labelled`](Self::apply_labelled).
+    fn apply_tracked<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Tracked, AgentError>> {
+        Box::pin(async move {
+            let block = self.apply_labelled(scope, op, key, labels).await?;
+            Ok(Tracked::new(block, None))
+        })
+    }
+
+    /// Undo the tracked edit `undo` of the call with the legacy key
+    /// `writer`, once for the undo key `key` (issue #3051).
+    ///
+    /// Call [`undo_op`] with the current generation, and store `key` with
+    /// its result in the same transaction. A stored key changes nothing and
+    /// returns the stored result.
+    ///
+    /// The default refuses, so a store that cannot undo never reports an
+    /// undo that did not happen.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot undo or cannot write.
+    fn undo_edit<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        undo: &'a MemoryUndo,
+        writer: &'a EditKey,
+        key: &'a EditKey,
+    ) -> BoxFuture<'a, Result<MemoryUndone, AgentError>> {
+        let _ = (scope, undo, writer, key);
+        Box::pin(std::future::ready(Err(AgentError::new(
+            ErrorKind::Config,
+            "this memory store cannot undo an edit: implement MemoryStore::undo_edit",
+        ))))
+    }
 }
 
 /// A [`MemoryStore`] in process memory. Its contents go when the process
@@ -757,9 +841,30 @@ pub struct InMemoryMemoryStore {
 #[derive(Default)]
 struct State {
     scopes: HashMap<MemoryScope, Vec<MemoryBlock>>,
-    applied: HashMap<(MemoryScope, EditKey), Option<AgentError>>,
+    applied: HashMap<(MemoryScope, EditKey), Done>,
     /// The generation of each scope. A clear moves it on.
     generations: HashMap<MemoryScope, u64>,
+}
+
+/// What one applied key stored.
+#[derive(Default)]
+struct Done {
+    /// The error of a failed edit. A retry returns it.
+    error: Option<AgentError>,
+    /// Whether a tracked `add` appended (issue #3051).
+    appended: Option<bool>,
+    /// The result of an undo (issue #3051).
+    undone: Option<MemoryUndone>,
+}
+
+impl Done {
+    /// The record of an edit that ended with `result`.
+    fn of<T>(result: &Result<T, AgentError>) -> Self {
+        Self {
+            error: result.as_ref().err().cloned(),
+            ..Self::default()
+        }
+    }
 }
 
 impl std::fmt::Debug for InMemoryMemoryStore {
@@ -867,6 +972,34 @@ impl MemoryStore for InMemoryMemoryStore {
         )))
     }
 
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn apply_tracked<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Tracked, AgentError>> {
+        Box::pin(std::future::ready(
+            self.tracked_now(scope, &op, key, labels),
+        ))
+    }
+
+    fn undo_edit<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        undo: &'a MemoryUndo,
+        writer: &'a EditKey,
+        key: &'a EditKey,
+    ) -> BoxFuture<'a, Result<MemoryUndone, AgentError>> {
+        Box::pin(std::future::ready(Ok(
+            self.undo_now(scope, undo, writer, key)
+        )))
+    }
+
     fn ensure_block<'a>(
         &'a self,
         scope: &'a MemoryScope,
@@ -917,18 +1050,120 @@ impl InMemoryMemoryStore {
         let done = (scope.clone(), key.clone());
         let stop = || guard.and_then(|guard| guard.stop(blocks, generation));
         let result = match applied.get(&done) {
-            Some(Some(error)) => Err(error.clone()),
-            Some(None) => current(blocks, op).map(Guarded::Applied),
+            Some(Done {
+                error: Some(error), ..
+            }) => Err(error.clone()),
+            Some(_) => current(blocks, op).map(Guarded::Applied),
             None if let Some(stop) = stop() => Ok(stop),
             None => {
                 let result = apply_to(blocks, op, labels);
-                applied.insert(done, result.as_ref().err().cloned());
+                applied.insert(done, Done::of(&result));
                 result.map(Guarded::Applied)
             }
         };
         drop(state);
         result
     }
+
+    /// Apply one tracked edit once for each key (issue #3051).
+    fn tracked_now(
+        &self,
+        scope: &MemoryScope,
+        op: &MemoryOp,
+        key: &EditKey,
+        labels: &BTreeSet<String>,
+    ) -> Result<Tracked, AgentError> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let State {
+            scopes,
+            applied,
+            generations,
+        } = &mut *state;
+        let generation = generations.get(scope).copied().unwrap_or_default();
+        let blocks = scopes
+            .entry(scope.clone())
+            .or_insert_with(|| self.template.clone());
+        let done = (scope.clone(), key.clone());
+        let undo = |change: Option<MemoryChange>| {
+            change.map(|change| MemoryUndo::new(op.block(), Some(generation), change))
+        };
+        let result = match applied.get(&done) {
+            Some(Done {
+                error: Some(error), ..
+            }) => Err(error.clone()),
+            Some(held) => current(blocks, op)
+                .map(|block| Tracked::new(block, undo(rerun_change(op, held.appended)))),
+            None => {
+                let result = tracked_to(blocks, op, labels, key);
+                let mut held = Done::of(&result);
+                held.appended = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|(_, change)| appended(change));
+                applied.insert(done, held);
+                result.map(|(block, change)| Tracked::new(block, undo(Some(change))))
+            }
+        };
+        drop(state);
+        result
+    }
+
+    /// Undo one tracked edit once for each undo key (issue #3051).
+    fn undo_now(
+        &self,
+        scope: &MemoryScope,
+        undo: &MemoryUndo,
+        writer: &EditKey,
+        key: &EditKey,
+    ) -> MemoryUndone {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let State {
+            scopes,
+            applied,
+            generations,
+        } = &mut *state;
+        let generation = generations.get(scope).copied().unwrap_or_default();
+        let done = (scope.clone(), key.clone());
+        if let Some(undone) = applied.get(&done).and_then(|held| held.undone) {
+            return undone;
+        }
+        // A scope with no blocks holds no entry of the edit, so the undo
+        // keeps no template copy.
+        let undone = scopes.get_mut(scope).map_or_else(
+            || undo_op(&mut self.template.clone(), undo, writer, Some(generation)),
+            |blocks| undo_op(blocks, undo, writer, Some(generation)),
+        );
+        applied.insert(
+            done,
+            Done {
+                undone: Some(undone),
+                ..Done::default()
+            },
+        );
+        drop(state);
+        undone
+    }
+}
+
+/// Apply the tracked `op` to the block it names, with the labels of the
+/// writing run and the legacy key `writer` (issue #3051). Returns the block
+/// after the edit and what it changed.
+///
+/// # Errors
+///
+/// Returns a `Refused` error for an unknown block, and the errors of
+/// [`apply_tracked_op`].
+pub fn tracked_to(
+    blocks: &mut [MemoryBlock],
+    op: &MemoryOp,
+    labels: &BTreeSet<String>,
+    writer: &EditKey,
+) -> Result<(MemoryBlock, MemoryChange), AgentError> {
+    let Some(block) = blocks.iter_mut().find(|block| block.label == op.block()) else {
+        return Err(unknown_block(op.block(), blocks));
+    };
+    let change = apply_tracked_op(block, op, labels, writer)?;
+    Ok((block.clone(), change))
 }
 
 /// The block that `op` names, unchanged.
@@ -1053,10 +1288,16 @@ impl Tool for MemoryTool {
     }
 
     /// An edit persists, and later runs read it. Phase 3 of issue #2972
-    /// ships its compensation. Until then the clamp reads the class as
-    /// `Irreversible` (issue #2990).
+    /// ships its compensation (issue #3051). Until the clamp lifts, it
+    /// reads the class as `Irreversible` (issue #2990).
     fn reversibility(&self) -> Reversibility {
         Reversibility::Residue
+    }
+
+    /// The tool compensates only on a store that can undo a tracked edit
+    /// (issue #3051).
+    fn compensates(&self) -> bool {
+        self.store.compensates()
     }
 
     /// An edit names the key of its call, so a repeat lands once.
@@ -1089,6 +1330,93 @@ impl Tool for MemoryTool {
             Ok(edit_result(&block))
         })
     }
+
+    /// Apply the edit as a tracked edit, and return its undo token (issue
+    /// #3051).
+    ///
+    /// The store dedupes on the legacy [`EditKey`], as `execute` does, so
+    /// a re-run matches the write of an old worker. An `add` that changed
+    /// nothing returns [`Inverse::Discard`]. An edit whose change the store
+    /// cannot tell returns no token, which fails closed.
+    fn execute_effect<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        Box::pin(async move {
+            let op: MemoryOp = serde_json::from_value(input)
+                .map_err(|err| AgentError::refused(format!("not a valid memory edit: {err}")))?;
+            let key = EditKey::for_call(ctx);
+            let tracked = self
+                .store
+                .apply_tracked(&self.scope, op, &key, &self.labels)
+                .await?;
+            let executed = Executed::new(edit_result(&tracked.block));
+            Ok(
+                match tracked
+                    .undo
+                    .as_ref()
+                    .and_then(|undo| memory_token(undo, ctx))
+                {
+                    Some(token) => executed.with_undo(token),
+                    None => executed,
+                },
+            )
+        })
+    }
+
+    /// Undo one tracked edit (issue #3051).
+    ///
+    /// The store finds the entry by the legacy key of the forward call,
+    /// which `ctx` names, never by a key in the token. It applies the undo
+    /// once for [`ToolContext::compensation_key`], so a retry changes
+    /// nothing more.
+    fn compensate<'a>(
+        &'a self,
+        token: &'a UndoToken,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        Box::pin(async move {
+            let data = match token.inverse() {
+                Inverse::Discard => return Ok(CompensationStatus::AlreadyRestored),
+                Inverse::Native { data } => data,
+                _ => return Ok(CompensationStatus::Unsupported),
+            };
+            let undo: MemoryUndo = serde_json::from_value(data.clone())
+                .map_err(|err| AgentError::refused(format!("not a memory undo: {err}")))?;
+            if undo.change == MemoryChange::Unknown {
+                return Ok(CompensationStatus::Unsupported);
+            }
+            let writer = EditKey::for_call(ctx);
+            let key = EditKey::new(ctx.compensation_key());
+            let undone = self
+                .store
+                .undo_edit(&self.scope, &undo, &writer, &key)
+                .await?;
+            Ok(undone.into())
+        })
+    }
+}
+
+/// The token of the tracked edit `undo` of the call that `ctx` names
+/// (issue #3051).
+///
+/// The token names the block, never the scope, and its key is the effect
+/// key of the call. An `add` that changed nothing gets
+/// [`Inverse::Discard`]. Every other change keeps its undo in
+/// [`Inverse::Native`]. The store applies an undo once for its key, so the
+/// inverse is idempotent. A block label over the target cap gives no
+/// token.
+fn memory_token(undo: &MemoryUndo, ctx: &ToolContext) -> Option<UndoToken> {
+    let target = TargetRef::new(format!("memory:{}", undo.block)).ok()?;
+    let inverse = if undo.change == MemoryChange::Unchanged {
+        Inverse::Discard
+    } else {
+        Inverse::Native {
+            data: serde_json::to_value(undo).ok()?,
+        }
+    };
+    Some(UndoToken::new(ctx.effect_key(), target, inverse).with_idempotent_inverse())
 }
 
 #[cfg(test)]

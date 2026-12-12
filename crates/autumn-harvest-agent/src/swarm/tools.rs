@@ -13,6 +13,7 @@
 use std::sync::Arc;
 
 use autumn_harvest::swarm_board::{ItemQuery, ItemRow, MergeRow, PostRow};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Verdict;
@@ -20,7 +21,9 @@ use super::board::{ClaimOutcome, Swarm};
 use super::kernel::FenceRefusal;
 use crate::error::AgentError;
 use crate::model::BoxFuture;
-use crate::reversibility::{Builtin, Reversibility};
+use crate::reversibility::{
+    Builtin, CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UndoToken,
+};
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use crate::workspace::Workspace;
 
@@ -98,6 +101,21 @@ struct SwarmTool {
     kind: Kind,
 }
 
+/// The undo of a claim that took an item: the item and the epoch of the
+/// claim (issue #3051). It is the data of the [`Inverse::Native`] of the
+/// token.
+///
+/// A claim stamps no key on the board. Its epoch is its key: the board
+/// moves the epoch on at each new claim, so the pair names one claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimUndo {
+    /// The item that the claim took.
+    item: String,
+    /// The epoch of the claim.
+    epoch: u64,
+}
+
 /// The member of the call: its session.
 ///
 /// Each call reads it before it acts, so a call with no session is refused
@@ -112,7 +130,8 @@ fn member(ctx: &ToolContext) -> Result<String, AgentError> {
         })
 }
 
-/// The idempotency key of the call.
+/// The idempotency key of the call. It is the legacy key of the board:
+/// a post and a submit stamp it on their write (issue #3051).
 fn call_key(ctx: &ToolContext) -> String {
     format!("{}:{}:{}", ctx.run_id.as_str(), ctx.step, ctx.call_id)
 }
@@ -259,26 +278,69 @@ impl SwarmTool {
     }
 
     async fn claim(&self, input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
+        self.claimed(input, ctx).await.map(|(output, _)| output)
+    }
+
+    /// Run a claim. Returns its result and the epoch of the claim that it
+    /// took. A claim that kept an older claim, or that took nothing, took
+    /// no epoch.
+    async fn claimed(
+        &self,
+        input: &Value,
+        ctx: &ToolContext,
+    ) -> Result<(Value, Option<ClaimUndo>), AgentError> {
         let member = member(ctx)?;
         let item = text(input, "item")?;
         let mut workspace = with_workspace(ctx, |files| files.clone())?;
         let outcome = self.swarm.claim(&member, item, &mut workspace).await?;
-        let (verdict, row) = match outcome {
-            ClaimOutcome::Claimed(row) => ("claimed", row),
-            ClaimOutcome::Kept(row) => ("kept", row),
+        let (verdict, row, took) = match outcome {
+            ClaimOutcome::Claimed(row) => {
+                let took = ClaimUndo {
+                    item: row.item.clone(),
+                    epoch: row.epoch,
+                };
+                ("claimed", row, Some(took))
+            }
+            ClaimOutcome::Kept(row) => ("kept", row, None),
             ClaimOutcome::Refused { refusal, item } => {
-                return Ok(json!({
+                let output = json!({
                     "verdict": refusal.as_str(),
                     "item": summary(&item, &member),
-                }));
+                });
+                return Ok((output, None));
             }
         };
         with_workspace(ctx, |files| *files = workspace)?;
-        Ok(json!({
+        let output = json!({
             "verdict": verdict,
             "item": detail(&row, &member),
             "root": self.swarm.policy().prefix(),
-        }))
+        });
+        Ok((output, took))
+    }
+
+    /// The target of a claim of `item`, or `None` over the target cap.
+    fn claim_target(&self, item: &str) -> Option<TargetRef> {
+        TargetRef::new(format!("swarm:{}:{item}", self.swarm.id().as_str())).ok()
+    }
+
+    /// Release the claim of the call that `ctx` names at the epoch of
+    /// `undo` (issue #3051).
+    ///
+    /// The release is fenced by the member and the epoch. Epochs never go
+    /// back, so it can never release an older or a later claim. A fence
+    /// that refuses means that the claim is gone already.
+    async fn release_claim(
+        &self,
+        undo: &ClaimUndo,
+        ctx: &ToolContext,
+    ) -> Result<CompensationStatus, AgentError> {
+        let member = member(ctx)?;
+        let released = self.swarm.release(&member, &undo.item, undo.epoch).await?;
+        Ok(match released {
+            Ok(_) => CompensationStatus::Restored,
+            Err(_) => CompensationStatus::AlreadyRestored,
+        })
     }
 
     async fn renew(&self, input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
@@ -478,6 +540,71 @@ impl Tool for SwarmTool {
             Kind::Claim => Reversibility::Residue,
             Kind::Post | Kind::Renew | Kind::Release | Kind::Submit => Reversibility::Irreversible,
         }
+    }
+
+    /// Only a claim compensates: a release at the claimed epoch takes it
+    /// back (issue #3051). Its token covers the board. The harness undoes
+    /// the checkout in the workspace by a head move (issue #3043).
+    fn compensates(&self) -> bool {
+        self.kind == Kind::Claim
+    }
+
+    /// A claim returns a token. A claim that took an item gets a release
+    /// at its epoch. A claim that kept an older claim, or that took
+    /// nothing, gets [`Inverse::Discard`], so its undo never touches the
+    /// older claim. Every other op runs as `execute` does, with no token.
+    fn execute_effect<'a>(
+        &'a self,
+        input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        Box::pin(async move {
+            if self.kind != Kind::Claim {
+                return self.execute(input, ctx).await.map(Executed::new);
+            }
+            let (output, took) = self.claimed(&input, ctx).await?;
+            let item = text(&input, "item")?;
+            let token = self.claim_target(item).and_then(|target| {
+                let inverse = match &took {
+                    Some(undo) => Inverse::Native {
+                        data: serde_json::to_value(undo).ok()?,
+                    },
+                    None => Inverse::Discard,
+                };
+                Some(UndoToken::new(ctx.effect_key(), target, inverse).with_idempotent_inverse())
+            });
+            let executed = Executed::new(output);
+            Ok(match token {
+                Some(token) => executed.with_undo(token),
+                None => executed,
+            })
+        })
+    }
+
+    /// Release the claim of the token at its epoch (issue #3051). The
+    /// member is the session of the forward call, which `ctx` names. A
+    /// token of another swarm is refused.
+    fn compensate<'a>(
+        &'a self,
+        token: &'a UndoToken,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        Box::pin(async move {
+            if self.kind != Kind::Claim {
+                return Ok(CompensationStatus::Unsupported);
+            }
+            let data = match token.inverse() {
+                Inverse::Discard => return Ok(CompensationStatus::AlreadyRestored),
+                Inverse::Native { data } => data,
+                _ => return Ok(CompensationStatus::Unsupported),
+            };
+            let undo: ClaimUndo = serde_json::from_value(data.clone())
+                .map_err(|err| AgentError::refused(format!("not a claim undo: {err}")))?;
+            if self.claim_target(&undo.item).as_ref() != Some(token.target()) {
+                return Err(AgentError::refused("the token names another swarm or item"));
+            }
+            self.release_claim(&undo, ctx).await
+        })
     }
 
     /// A post and a submit name the key of their call, so a re-run of one

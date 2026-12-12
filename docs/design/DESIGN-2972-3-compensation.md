@@ -1184,6 +1184,72 @@ swarm board stamps `call_key` on each write. Both keep that legacy key in v1
 ([section 5.2](#52-effect-keys-and-legacy-keys)). The memory and swarm
 compensations look up an entry by the legacy key, not by `effect_key()`.
 
+**As built (#3051).** The memory store tool and `swarm_claim` compensate.
+The class clamp still holds until #3052, so each of them stays P or R in a
+unit. No migration, no new query and no new `WorkflowEvent` variant.
+
+- `MemoryBlock` takes `writers`, the legacy key of the tracked edit that
+  wrote each entry, by entry text. It is serde-default and skipped when
+  empty. Only a tracked edit sets one. An untracked edit drops the writer
+  of each text that it removes, so a stale writer never guards an undo.
+- `MemoryStore` takes three provided methods. `compensates()` is `false`
+  by default. `apply_tracked` applies an edit with `apply_tracked_op` and
+  returns a `Tracked` with its `MemoryUndo`. Its default calls
+  `apply_labelled` and returns no undo. `undo_edit` applies `undo_op` once
+  for an undo key. Its default refuses. `InMemoryMemoryStore` and
+  `DbMemoryStore`, so the SQLite and Postgres stores, implement all three.
+  `MemoryTool::compensates()` returns the value of its store.
+- `MemoryTool::execute_effect` runs the tracked edit under the legacy
+  `EditKey::for_call`. An `add` that changed nothing returns a token with
+  `Inverse::Discard`, whose compensation is `AlreadyRestored`. Every other
+  change returns `Inverse::Native` with its `MemoryUndo`. The undo of a
+  `replace` or a `remove` holds the old entry: its text, labels, writer
+  and place. The token sits in the erased output of the effect, so an
+  erasure reaches the old text. The plain `execute` stays untracked, so a
+  run with no opt-in writes the same bytes.
+- `MemoryTool::compensate` recomputes the legacy key from the forward call
+  that `ctx` names. It never reads a key from the token. The store applies
+  the undo once for `EditKey(ctx.compensation_key())`, so the inverse is
+  idempotent. An `ah1u-` key holds no `:`, so it never equals a legacy key.
+- The undo of an `add` removes only the entry that carries the legacy key.
+  With no such entry, it is `AlreadyRestored`. The undo of a `replace` puts
+  the old entry back in place of the entry that carries the key. The undo
+  of a `remove` puts the old entry back at its place. A text that is back
+  already gives `AlreadyRestored`.
+- A clear moves the scope generation on. The undo of a `replace` or a
+  `remove` after a clear gives `Conflict`, so it never brings back text
+  that a reset or an erasure removed. So does an old entry that no longer
+  fits the size limit.
+- A no-op `add` still adds the labels of its run to the entry, as before.
+  Its undo keeps them, because an undo never drops a label.
+- A re-run reads the stored key. The store keeps whether a tracked `add`
+  appended with its key, so the re-run returns the same change. A key that
+  an old worker or an untracked write stored holds no such fact. So does
+  the key of a `replace` or a `remove`, whose old entry lives only in the
+  token. Such a re-run writes nothing and returns no token, which fails
+  closed. The store never keeps an old text outside the token, so a removed
+  entry does not stay in the store.
+- A token over the result share is dropped by `fit_recorded`, and the edit
+  stays with no undo (lesson a).
+- `swarm_claim` returns a token from `execute_effect`. A claim that took
+  the item holds `Inverse::Native` with the item and the epoch. A claim
+  that kept an older claim, or that took nothing, holds `Inverse::Discard`,
+  so its undo never touches the older claim.
+- A claim stamps no key on the board. Its epoch is its key, because the
+  board moves the epoch on at each new claim. The compensation releases
+  the claim at that epoch, as the member of the forward session. The fence
+  matches holder and epoch, so it never releases an older or a later
+  claim. A refused fence gives `AlreadyRestored`. The inverse is
+  idempotent. A claim is not idempotent, so no re-run reaches it after an
+  earlier start (V11).
+- `swarm_claim` uses the workspace. The harness check of #3038 refused a
+  workspace tool. It now refuses only a tool that does not compensate. The
+  token of a workspace tool covers its target outside the workspace. The
+  registry undoes its files by the head move of #3043, and only after the
+  token status is a success.
+- The other swarm tools keep no token, because `compensates()` is false
+  for each of them.
+
 ## 6. Replay and upgrade
 
 - The `agent_reversibility_compensation` patch gates `agent_tool_capture`,
@@ -1281,7 +1347,7 @@ byte-identical histories for a run with no opt-in.
 | same | Two concurrent undo requests for one tree attach to one run, newest-first. The run continues as new after 64 compensations. The attach is in mod `compensation_run`. The C-step cases are in `reversibility/compensation_tests.rs` (#3048). | 3 |
 | same | The compensation run fails, and a person restarts it. No token compensates twice. A transport error after the inverse landed gives `InDoubt`, with no retry. | 3 |
 | same | A live undo appends the fixed-text note, and the model reads it before the next turn. | 3 |
-| same | A memory `add` of text that is already there returns `Inverse::Discard`. Its undo leaves the older entry in place. | 3 |
+| same | A memory `add` of text that is already there returns `Inverse::Discard`. Its undo leaves the older entry in place. A `replace` and a `remove` restore the text with its labels. A claim undo releases only its own epoch, and a kept claim keeps the older claim. A re-run matches by legacy key. These are in mod `legacy_keys`, with the store suite cases in `tests/agent_stores_suite/mod.rs` on SQLite and Postgres (#3051). | 3 |
 | same | A `KeyedCreate` forward, a concurrent edit of the object, then undo: `Conflict`, and the object stays. | 3 |
 | same | `compensate` raises `authorization_required`: an attended run waits on `undo_authorization:*`; an unattended trigger records `NeedsAuthorization`. Both use the forward principal. The activity half is in mod `undo_authorization`. The workflow waits are in `reversibility/authorization_tests.rs`, because a workflow C step needs the `Confined` basis under the class clamp (#3050). | 3 |
 | `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs` | A live `tool_undo` on the generic signal route and on the by-id signal route each gets `403`. No compensation runs, and the registry is unchanged. | 3 |

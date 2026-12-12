@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use autumn_harvest_agent::episode::{Appended, Episode, EpisodeStore, PassMark};
-use autumn_harvest_agent::memory::MemoryOp;
+use autumn_harvest_agent::memory::{MemoryChange, MemoryOp, MemoryUndone};
 use autumn_harvest_agent::transcript::WindowOwner;
 use autumn_harvest_agent::{
     AgentStop, ChatMessage, ChatRole, EditKey, ErrorKind, MemoryBlock, MemoryScope, MemoryStore,
@@ -68,6 +68,8 @@ pub async fn run_all(make: MakeStores<'_>) {
     a_memory_edit_applies_once_across_a_reopen(make).await;
     a_failed_memory_edit_keeps_its_error(make).await;
     a_labelled_memory_edit_keeps_its_labels(make).await;
+    a_tracked_memory_edit_undoes_once_across_a_reopen(make).await;
+    a_tracked_rerun_matches_its_legacy_key_across_a_reopen(make).await;
     ensure_block_adds_a_block_once(make).await;
     a_memory_clear_removes_the_scope(make).await;
     a_window_round_trips(make).await;
@@ -275,6 +277,111 @@ pub async fn a_labelled_memory_edit_keeps_its_labels(make: MakeStores<'_>) {
     let blocks = make().memory.load(&scope).await.unwrap();
     let memory = blocks.iter().find(|block| block.label == "memory").unwrap();
     assert_eq!(memory.labels.get("from a web page"), Some(&labels));
+}
+
+/// The `memory` block of `scope`.
+async fn memory_block(make: MakeStores<'_>, scope: &MemoryScope) -> MemoryBlock {
+    let blocks = make().memory.load(scope).await.unwrap();
+    blocks
+        .into_iter()
+        .find(|block| block.label == "memory")
+        .unwrap()
+}
+
+/// A tracked `replace` keeps the old entry in its undo, and stamps its
+/// legacy key (issue #3051). The undo restores the text and its labels
+/// once for its key, through new handles.
+pub async fn a_tracked_memory_edit_undoes_once_across_a_reopen(make: MakeStores<'_>) {
+    assert!(make().memory.compensates());
+    let scope = MemoryScope::new(unique("agent:suite/u"));
+    let labels: BTreeSet<String> = ["mail".to_owned()].into();
+    make()
+        .memory
+        .apply_labelled(&scope, add("likes tea"), &EditKey::new("older"), &labels)
+        .await
+        .unwrap();
+    let replace = MemoryOp::Replace {
+        block: "memory".to_owned(),
+        old: "tea".to_owned(),
+        text: "likes coffee".to_owned(),
+    };
+    let writer = EditKey::new("run:1:c1");
+    let web: BTreeSet<String> = ["web".to_owned()].into();
+    let tracked = make()
+        .memory
+        .apply_tracked(&scope, replace, &writer, &web)
+        .await
+        .unwrap();
+    let undo = tracked.undo.expect("the store tells the change");
+    assert!(matches!(undo.change, MemoryChange::Replaced { .. }));
+    assert_eq!(
+        memory_block(make, &scope).await.writers["likes coffee"],
+        "run:1:c1"
+    );
+
+    let key = EditKey::new("ah1u-undo");
+    let undone = make()
+        .memory
+        .undo_edit(&scope, &undo, &writer, &key)
+        .await
+        .unwrap();
+    assert_eq!(undone, MemoryUndone::Restored);
+    let block = memory_block(make, &scope).await;
+    assert_eq!(block.entries, ["likes tea"]);
+    assert_eq!(block.labels.get("likes tea"), Some(&labels));
+
+    make()
+        .memory
+        .apply(&scope, add("likes coffee"), &EditKey::new("later"))
+        .await
+        .unwrap();
+    let again = make()
+        .memory
+        .undo_edit(&scope, &undo, &writer, &key)
+        .await
+        .unwrap();
+    assert_eq!(again, MemoryUndone::Restored, "the stored result");
+    let block = memory_block(make, &scope).await;
+    assert_eq!(
+        block.entries,
+        ["likes tea", "likes coffee"],
+        "nothing more changed"
+    );
+}
+
+/// A tracked `add` that runs again under its legacy key writes once and
+/// tells the same change, through new handles (issue #3051). A key that an
+/// untracked write stored tells no change.
+pub async fn a_tracked_rerun_matches_its_legacy_key_across_a_reopen(make: MakeStores<'_>) {
+    let scope = MemoryScope::new(unique("agent:suite/v"));
+    let none = BTreeSet::new();
+    let writer = EditKey::new("run:2:c1");
+    let first = make()
+        .memory
+        .apply_tracked(&scope, add("likes tea"), &writer, &none)
+        .await
+        .unwrap();
+    let rerun = make()
+        .memory
+        .apply_tracked(&scope, add("likes tea"), &writer, &none)
+        .await
+        .unwrap();
+    assert_eq!(rerun, first);
+    assert_eq!(first.undo.unwrap().change, MemoryChange::Appended);
+    assert_eq!(memory_block(make, &scope).await.entries, ["likes tea"]);
+
+    let old = EditKey::new("run:3:c1");
+    make()
+        .memory
+        .apply(&scope, add("likes milk"), &old)
+        .await
+        .unwrap();
+    let over_old = make()
+        .memory
+        .apply_tracked(&scope, add("likes milk"), &old, &none)
+        .await
+        .unwrap();
+    assert_eq!(over_old.undo, None, "an untracked write tells no change");
 }
 
 /// `ensure_block` on a new scope gives only that block, once.

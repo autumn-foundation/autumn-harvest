@@ -5274,3 +5274,33 @@ retention at W or longer for the source workflow type, for
 `agent_compensation` and for each tenant override that matches either. A
 deleted source gives `Expired`. A legal hold extends retention, never the
 window. A window of zero needs no retention for undo.
+
+### Memory and claim undo (phase 3)
+
+The memory store tool and `swarm_claim` compensate (issue #3051). Each
+keeps its legacy key, so a crash re-run on a new worker still matches a
+write that an old worker made. Record section 5.5 of
+[DESIGN-2972-3-compensation.md](design/DESIGN-2972-3-compensation.md)
+holds the rules.
+
+- The memory tool compensates only on a store whose
+  `MemoryStore::compensates` is true. `InMemoryMemoryStore`,
+  `SqliteMemoryStore` and `PostgresMemoryStore` are. An app store must
+  implement `apply_tracked` and `undo_edit` before it returns true. The
+  defaults keep no token and refuse an undo.
+- A tracked edit stamps its legacy key on the entry that it writes, in
+  `MemoryBlock::writers`. The undo of an `add` removes only that entry. An
+  `add` of text that is already there returns `Inverse::Discard`, and its
+  undo leaves the older entry.
+- The undo of a `replace` or a `remove` puts back the old text with its
+  flow labels and its place. After a clear of the scope it gives
+  `Conflict` and restores nothing.
+- A re-run of a `replace` or a `remove`, and a re-run over the write of an
+  old worker, keep no token. The edit still lands once.
+- The undo of a claim releases it at its epoch, as the member of the
+  forward session. A claim of an item that the member already held returns
+  `Inverse::Discard`, so its undo keeps the older claim. The harness undoes
+  the checkout in the workspace by a head move.
+
+The class clamp still reads both tools as `Irreversible` until it lifts,
+so a live undo of either gets `unit_committed` for now.

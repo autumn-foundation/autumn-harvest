@@ -12045,3 +12045,513 @@ mod compensation_run {
         assert_eq!(tool.inverses.load(Ordering::SeqCst), 0, "no inverse ran");
     }
 }
+
+/// The memory store tool and `swarm_claim` compensate under their legacy
+/// keys (issue #3051, phase 3 record sections 5.2 and 5.5).
+///
+/// Each case runs the forward through the effect activity and the undo
+/// through the compensate activity of the harness. The class clamp still
+/// holds, so no workflow case can undo either tool in an open unit yet.
+#[cfg(feature = "sqlite")]
+mod legacy_keys {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    use autumn_harvest::payload_codec::PayloadCodecs;
+    use autumn_harvest_agent::memory::{EditKey, MemoryOp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{CompensationStatus, Inverse, UndoToken};
+    use autumn_harvest_agent::swarm::{
+        CLAIM_TOOL, Files, InMemorySwarmStore, NewItem, Score, Swarm, SwarmId, SwarmJudge,
+        SwarmTools,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, InMemoryMemoryStore, InMemoryWorkspaceBlobs, MemoryScope,
+        MemoryStore, ToolCallRequest, ToolOutcome, Workspace, WorkspaceMount, WorkspaceStore,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::common::ScriptedModel;
+
+    const RUN: &str = "run-1";
+    const STEP: u32 = 3;
+    const CALL: &str = "m1";
+    const SCOPE: &str = "agent:legacy";
+
+    fn scope() -> MemoryScope {
+        MemoryScope::new(SCOPE)
+    }
+
+    /// The legacy key of the forward call, as an old worker writes it.
+    fn legacy_key() -> EditKey {
+        EditKey::new(format!("{RUN}:{STEP}:{CALL}"))
+    }
+
+    fn harness(store: &Arc<InMemoryMemoryStore>) -> AgentHarness {
+        AgentHarness::new(ScriptedModel::new(Vec::new()))
+            .memory(Arc::clone(store) as Arc<dyn MemoryStore>)
+    }
+
+    /// An opted-in memory call with `arguments`, from a run with the flow
+    /// labels `labels`.
+    fn request(arguments: &Value, labels: &[&str]) -> ToolCallRequest {
+        serde_json::from_value(json!({
+            "run_id": RUN,
+            "step": STEP,
+            "call": {"id": CALL, "name": "memory", "arguments": arguments},
+            "memory_scope": SCOPE,
+            "flow_labels": labels,
+            "principal": {"end_user_id": "u-1"},
+            "rev": {
+                "bound": "irreversible",
+                "scope": "internal",
+                "retriable": true,
+                "speculative": false,
+                "mode": "shadow",
+                "vocab": 1
+            },
+            "undo_intent": "token"
+        }))
+        .expect("the request decodes")
+    }
+
+    fn add(text: &str) -> Value {
+        json!({"action": "add", "block": "memory", "text": text})
+    }
+
+    /// Run the forward through the effect activity after `starts` earlier
+    /// starts.
+    async fn forward(
+        harness: &AgentHarness,
+        request: &ToolCallRequest,
+        starts: u32,
+    ) -> ToolOutcome {
+        let outcome = harness
+            .tool_effect_with_starts(request.clone(), CancellationToken::new(), None, starts)
+            .await
+            .expect("an outcome");
+        assert!(!outcome.is_error, "{outcome:?}");
+        outcome
+    }
+
+    async fn undo(
+        harness: &AgentHarness,
+        request: &ToolCallRequest,
+        token: &UndoToken,
+    ) -> CompensationStatus {
+        harness
+            .compensate_call_with_starts(request, token, CancellationToken::new(), None, 0)
+            .await
+            .expect("a status")
+            .status
+    }
+
+    fn token_of(outcome: &ToolOutcome) -> UndoToken {
+        outcome
+            .undo
+            .as_deref()
+            .cloned()
+            .expect("the effect keeps the token")
+    }
+
+    /// The entries and the labels of the `memory` block.
+    async fn block(
+        store: &InMemoryMemoryStore,
+    ) -> (Vec<String>, BTreeMap<String, BTreeSet<String>>) {
+        let blocks = store.load(&scope()).await.expect("the scope loads");
+        let block = blocks
+            .into_iter()
+            .find(|block| block.label == "memory")
+            .expect("the memory block");
+        (block.entries, block.labels)
+    }
+
+    /// An entry of an earlier run, with the labels `labels`.
+    async fn seed(store: &InMemoryMemoryStore, key: &str, text: &str, labels: &[&str]) {
+        let labels: BTreeSet<String> = labels.iter().map(|label| (*label).to_owned()).collect();
+        let op = MemoryOp::Add {
+            block: "memory".to_owned(),
+            text: text.to_owned(),
+        };
+        store
+            .apply_labelled(&scope(), op, &EditKey::new(key), &labels)
+            .await
+            .expect("the seed lands");
+    }
+
+    fn set(labels: &[&str]) -> BTreeSet<String> {
+        labels.iter().map(|label| (*label).to_owned()).collect()
+    }
+
+    /// Issue #3051, the failing test first. An `add` of text that an
+    /// earlier run wrote changes nothing. Its token holds `Discard`, and
+    /// its undo leaves the older entry in place.
+    #[tokio::test]
+    async fn a_no_op_add_returns_discard_and_its_undo_keeps_the_older_entry() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        seed(&store, "older:0:x", "tea", &[]).await;
+        let worker = harness(&store);
+        let call = request(&add("tea"), &[]);
+        let outcome = forward(&worker, &call, 0).await;
+        let token = token_of(&outcome);
+        assert_eq!(token.inverse(), &Inverse::Discard);
+        assert_eq!(
+            undo(&worker, &call, &token).await,
+            CompensationStatus::AlreadyRestored
+        );
+        assert_eq!(block(&store).await.0, ["tea"], "the older entry stays");
+    }
+
+    /// Issue #3051. An `add` that appended removes its entry under the
+    /// writer key of the call. A later entry with the same text, from
+    /// another run, stays when the undo runs again.
+    #[tokio::test]
+    async fn an_add_is_undone_by_its_writer_key_and_only_once() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        seed(&store, "older:0:x", "coffee", &[]).await;
+        let worker = harness(&store);
+        let call = request(&add("tea"), &[]);
+        let token = token_of(&forward(&worker, &call, 0).await);
+        assert!(
+            matches!(token.inverse(), Inverse::Native { .. }),
+            "{token:?}"
+        );
+        assert_eq!(block(&store).await.0, ["coffee", "tea"]);
+        assert_eq!(
+            undo(&worker, &call, &token).await,
+            CompensationStatus::Restored
+        );
+        assert_eq!(block(&store).await.0, ["coffee"]);
+
+        seed(&store, "later:0:y", "tea", &[]).await;
+        // The store applied the undo key once, so a repeat returns the
+        // stored result and changes nothing.
+        assert_eq!(
+            undo(&worker, &call, &token).await,
+            CompensationStatus::Restored
+        );
+        assert_eq!(
+            block(&store).await.0,
+            ["coffee", "tea"],
+            "the later entry stays"
+        );
+    }
+
+    /// Issue #3051. A `replace` and a `remove` restore the old text with
+    /// its own flow labels. The labels of the forward run go with the text
+    /// that it wrote.
+    #[tokio::test]
+    async fn a_replace_and_a_remove_restore_the_text_and_its_labels() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        seed(&store, "older:0:x", "tea", &["untrusted"]).await;
+        seed(&store, "older:0:y", "milk", &["mail"]).await;
+        let worker = harness(&store);
+
+        let replace = request(
+            &json!({"action": "replace", "block": "memory", "old": "tea", "text": "green tea"}),
+            &["web"],
+        );
+        let token = token_of(&forward(&worker, &replace, 0).await);
+        let (entries, labels) = block(&store).await;
+        assert_eq!(entries, ["green tea", "milk"]);
+        assert_eq!(labels["green tea"], set(&["untrusted", "web"]));
+        assert_eq!(
+            undo(&worker, &replace, &token).await,
+            CompensationStatus::Restored
+        );
+        let (entries, labels) = block(&store).await;
+        assert_eq!(entries, ["tea", "milk"]);
+        assert_eq!(
+            labels["tea"],
+            set(&["untrusted"]),
+            "the restore keeps the labels"
+        );
+        assert!(!labels.contains_key("green tea"));
+
+        let mut remove = request(
+            &json!({"action": "remove", "block": "memory", "old": "tea"}),
+            &[],
+        );
+        remove.call.id = "m2".to_owned();
+        let token = token_of(&forward(&worker, &remove, 0).await);
+        assert_eq!(block(&store).await.0, ["milk"]);
+        assert_eq!(
+            undo(&worker, &remove, &token).await,
+            CompensationStatus::Restored
+        );
+        let (entries, labels) = block(&store).await;
+        assert_eq!(entries, ["tea", "milk"], "the entry goes back to its place");
+        assert_eq!(labels["tea"], set(&["untrusted"]));
+        assert_eq!(labels["milk"], set(&["mail"]));
+    }
+
+    /// Issue #3051. A re-run of the call finds its write by the legacy
+    /// key. It writes nothing more and returns the same token.
+    #[tokio::test]
+    async fn a_rerun_matches_the_write_by_its_legacy_key() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let worker = harness(&store);
+        let call = request(&add("tea"), &[]);
+        let first = token_of(&forward(&worker, &call, 0).await);
+        let rerun = token_of(&forward(&worker, &call, 1).await);
+        // The harness bounds each token on its own clock, so only the
+        // bound may differ.
+        assert_eq!(rerun.key(), first.key());
+        assert_eq!(rerun.inverse(), first.inverse());
+        assert_eq!(rerun.target(), first.target());
+        assert_eq!(block(&store).await.0, ["tea"], "the re-run wrote nothing");
+        assert_eq!(
+            undo(&worker, &call, &rerun).await,
+            CompensationStatus::Restored
+        );
+        assert_eq!(block(&store).await.0, Vec::<String>::new());
+    }
+
+    /// Issue #3051. An old worker wrote the edit under the legacy key and
+    /// kept no writer key. The re-run on a new worker matches the key and
+    /// writes nothing more. It cannot tell what the old write changed, so
+    /// it keeps no token.
+    #[tokio::test]
+    async fn a_rerun_over_an_old_worker_write_keeps_no_token() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let op = MemoryOp::Add {
+            block: "memory".to_owned(),
+            text: "tea".to_owned(),
+        };
+        store
+            .apply_labelled(&scope(), op, &legacy_key(), &BTreeSet::new())
+            .await
+            .expect("the old write lands");
+        let worker = harness(&store);
+        let outcome = forward(&worker, &request(&add("tea"), &[]), 1).await;
+        assert_eq!(outcome.undo, None, "no token from an unknown write");
+        assert_eq!(block(&store).await.0, ["tea"]);
+    }
+
+    /// Issue #3051. A clear after a `remove` erases the scope. The undo
+    /// never brings the removed text back.
+    #[tokio::test]
+    async fn an_undo_after_a_clear_restores_nothing() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        seed(&store, "older:0:x", "tea", &[]).await;
+        let worker = harness(&store);
+        let remove = request(
+            &json!({"action": "remove", "block": "memory", "old": "tea"}),
+            &[],
+        );
+        let token = token_of(&forward(&worker, &remove, 0).await);
+        store.clear(&scope()).await.expect("the clear runs");
+        assert_eq!(
+            undo(&worker, &remove, &token).await,
+            CompensationStatus::Conflict
+        );
+        assert_eq!(
+            block(&store).await.0,
+            Vec::<String>::new(),
+            "the text stays erased"
+        );
+    }
+
+    /// Issue #3051 (lesson a). A token over the result cap is dropped, and
+    /// the run goes on. The edit stays, with no undo.
+    #[tokio::test]
+    async fn a_token_over_the_result_cap_is_dropped_and_the_edit_stays() {
+        let store = Arc::new(InMemoryMemoryStore::new());
+        let text = "\"<&>\"\\".repeat(80);
+        seed(&store, "older:0:x", &text, &[]).await;
+        let worker = harness(&store).max_result_bytes(700);
+        let remove = request(
+            &json!({"action": "remove", "block": "memory", "old": text}),
+            &[],
+        );
+        let outcome = forward(&worker, &remove, 0).await;
+        assert_eq!(outcome.undo, None, "the token does not fit");
+        assert_eq!(
+            block(&store).await.0,
+            Vec::<String>::new(),
+            "the edit stays"
+        );
+        let fits = harness(&store);
+        seed(&store, "older:0:y", &text, &[]).await;
+        let mut again = remove.clone();
+        again.call.id = "m2".to_owned();
+        assert!(
+            forward(&fits, &again, 0).await.undo.is_some(),
+            "a default cap keeps it"
+        );
+    }
+
+    /// Issue #3051. An opted-in run sends its memory call to the effect
+    /// activity with an undo intent, and records the token. A run with no
+    /// opt-in keeps the plain call with no token. Both replay strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_memory_call_records_its_token_and_replays() {
+        use autumn_harvest_agent::{AgentTask, RevMode};
+
+        use crate::capture::{assert_replays, fresh_db, outputs, run, scheduled_count};
+        use crate::common::{answer, calls};
+
+        let worker = |store: &Arc<InMemoryMemoryStore>| {
+            let model = ScriptedModel::new(vec![
+                calls(&[("m1", "memory", add("tea"))], 1),
+                answer("done", 1),
+            ]);
+            AgentHarness::new(model)
+                .memory(Arc::clone(store) as Arc<dyn MemoryStore>)
+                .reversibility_ceiling(RevMode::Shadow)
+                .expect("the ceiling is allowed")
+        };
+        for opted in [Some(RevMode::Shadow), None] {
+            let (_dir, db) = fresh_db();
+            let store = Arc::new(InMemoryMemoryStore::new());
+            let mut task = AgentTask::new("remember tea").memory(scope());
+            task.reversibility = opted;
+            let (exec, _, events) = run(&db, worker(&store), &task).await;
+            assert_eq!(block(&store).await.0, ["tea"], "{opted:?}");
+            if opted.is_some() {
+                assert_eq!(scheduled_count(&events, "agent_tool_call"), 0);
+                let outcome = &outputs(&events, "agent_tool_effect")[0];
+                let token: UndoToken =
+                    serde_json::from_value(outcome["undo"].clone()).expect("a token");
+                assert!(
+                    matches!(token.inverse(), Inverse::Native { .. }),
+                    "{token:?}"
+                );
+            } else {
+                assert_eq!(scheduled_count(&events, "agent_tool_effect"), 0);
+                let outcome = &outputs(&events, "agent_tool_call")[0];
+                assert!(outcome.get("undo").is_none(), "{outcome}");
+                let blocks = store.load(&scope()).await.expect("the scope loads");
+                assert!(
+                    blocks.iter().all(|block| block.writers.is_empty()),
+                    "a plain call stamps no writer, so the stored bytes stay"
+                );
+            }
+            assert_replays(worker(&store), exec, events).await;
+        }
+    }
+
+    /// A judge that scores every tree 0. Only the seed calls it.
+    #[derive(Debug)]
+    struct ZeroJudge;
+
+    impl SwarmJudge for ZeroJudge {
+        fn score<'a>(
+            &'a self,
+            _swarm: &'a SwarmId,
+            _files: &'a Files,
+        ) -> BoxFuture<'a, Result<Score, AgentError>> {
+            Box::pin(std::future::ready(Ok(Score::new(0))))
+        }
+    }
+
+    /// One swarm with the item `one`, and a harness with its tools.
+    async fn swarm_harness() -> (Arc<Swarm>, AgentHarness) {
+        let blobs = Arc::new(InMemoryWorkspaceBlobs::default());
+        let workspaces = Arc::new(WorkspaceStore::new(
+            Arc::clone(&blobs) as _,
+            PayloadCodecs::default(),
+        ));
+        let swarm = Swarm::new(
+            SwarmId::new("legacy").expect("an id"),
+            Arc::new(InMemorySwarmStore::new()),
+            workspaces,
+            Arc::new(ZeroJudge),
+        );
+        swarm.seed(&Files::default()).await.expect("the seed lands");
+        swarm
+            .add_item(
+                &NewItem::new("one", "lane", "fix one", "make it good"),
+                "ops",
+            )
+            .await
+            .expect("the item lands");
+        let swarm = Arc::new(swarm);
+        let harness = AgentHarness::new(ScriptedModel::new(Vec::new()))
+            .tools(SwarmTools::new(Arc::clone(&swarm)).tools())
+            .workspace(WorkspaceStore::new(blobs, PayloadCodecs::default()));
+        (swarm, harness)
+    }
+
+    /// An opted-in claim of `one` by the member `ada`.
+    fn claim_request() -> ToolCallRequest {
+        let mut call: ToolCallRequest = serde_json::from_value(json!({
+            "run_id": RUN,
+            "step": STEP,
+            "session_id": "ada",
+            "call": {"id": "c1", "name": CLAIM_TOOL, "arguments": {"item": "one"}},
+            "principal": {"end_user_id": "u-1"},
+            "rev": {
+                "bound": "irreversible",
+                "scope": "write",
+                "retriable": false,
+                "speculative": false,
+                "mode": "shadow",
+                "vocab": 1
+            },
+            "undo_intent": "token"
+        }))
+        .expect("the request decodes");
+        call.workspace = Some(WorkspaceMount {
+            scope: WorkspaceMount::agent_scope("ada"),
+            head: None,
+            generation: 1,
+        });
+        call
+    }
+
+    /// Issue #3051. A claim undo releases the claim at its own epoch. A
+    /// later claim of another member stays when the undo runs again.
+    #[tokio::test]
+    async fn a_claim_undo_releases_only_its_own_epoch() {
+        let (swarm, worker) = swarm_harness().await;
+        let call = claim_request();
+        let token = token_of(&forward(&worker, &call, 0).await);
+        let claimed = swarm.item("one").await.expect("a read").expect("the item");
+        assert_eq!(claimed.holder.as_deref(), Some("ada"));
+        assert_eq!(
+            undo(&worker, &call, &token).await,
+            CompensationStatus::Restored
+        );
+        let open = swarm.item("one").await.expect("a read").expect("the item");
+        assert_eq!(open.status, "open");
+
+        let mut files = Workspace::default();
+        swarm
+            .claim("bob", "one", &mut files)
+            .await
+            .expect("bob claims");
+        let again = undo(&worker, &call, &token).await;
+        assert_eq!(again, CompensationStatus::AlreadyRestored);
+        let held = swarm.item("one").await.expect("a read").expect("the item");
+        assert_eq!(held.holder.as_deref(), Some("bob"), "the later claim stays");
+        assert_eq!(held.status, "claimed");
+        assert!(held.epoch > claimed.epoch);
+    }
+
+    /// Issue #3051. A claim of an item that the member already holds keeps
+    /// the older claim. Its token holds `Discard`, and its undo leaves the
+    /// older claim in place.
+    #[tokio::test]
+    async fn a_kept_claim_returns_discard_and_its_undo_keeps_the_older_claim() {
+        let (swarm, worker) = swarm_harness().await;
+        let mut files = Workspace::default();
+        swarm
+            .claim("ada", "one", &mut files)
+            .await
+            .expect("ada claims");
+        let older = swarm.item("one").await.expect("a read").expect("the item");
+        let call = claim_request();
+        let token = token_of(&forward(&worker, &call, 0).await);
+        assert_eq!(token.inverse(), &Inverse::Discard);
+        assert_eq!(
+            undo(&worker, &call, &token).await,
+            CompensationStatus::AlreadyRestored
+        );
+        let held = swarm.item("one").await.expect("a read").expect("the item");
+        assert_eq!(held.holder.as_deref(), Some("ada"));
+        assert_eq!(held.epoch, older.epoch, "the older claim stays");
+        assert_eq!(held.status, "claimed");
+    }
+}
