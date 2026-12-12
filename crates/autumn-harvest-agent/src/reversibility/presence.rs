@@ -8,8 +8,8 @@
 //!   == v0`, or the key name absent. The reconcile applies a fence under
 //!   [`ToolContext::fence_key`](crate::tool::ToolContext::fence_key).
 //! - A token of a `Landed` compensates only after a proof of presence by
-//!   key: the object is at a name that holds the forward key, or the write
-//!   that gave the post-call version stamped the key.
+//!   key. Either the object is at a name that holds the forward key, or
+//!   the write that gave the post-call version stamped the key.
 //! - Similar content and an id from the untrusted result prove nothing.
 //!
 //! The kernel functions [`kept_verdict`] and [`if_present`] hold the rule,

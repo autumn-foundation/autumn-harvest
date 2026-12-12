@@ -4931,6 +4931,30 @@ The registry lives in one run or one durable op. An undo signal that
 arrives after the last turn stays unread. The post-terminal route of issue
 #3049 covers that case.
 
+### Workspace undo (phase 3)
+
+A call that moves the workspace head joins the registry too, with a link:
+the head before the call and the head after it (issue #3043). History holds
+both, so the call needs no token and no capture.
+
+- A live undo of workspace calls moves the head once, back to the head
+  before the oldest call of the suffix. That can be the head at the op
+  start, of an older generation. No activity runs for it, and the next
+  call loads that head.
+- The newest link of the suffix must end at the head, and each older link
+  must end where the next one starts. Otherwise the step gets
+  `Refused { code: "not_tail" }`, and the head stays. An undo of a call
+  that is not the newest never restores that call alone: its newer calls
+  go with it.
+- A workspace token takes no clock. The `retain` at the end of a durable
+  op ends it. A later undo of it gets `Expired`, and the head stays.
+  `AgentState::expired_undos` keeps the names, up to 256.
+- The suffix needs an open unit, as each undo does. A confined sandbox is
+  Local, so its undo stays open. Under the class clamp each other
+  workspace tool is P, so its undo gets `unit_committed`.
+- A workspace token is never admitted after its run or op ends. No
+  retention pin exists, so a cross-op undo would read a deleted head.
+
 ### Proof of presence by key (phase 3)
 
 A zombie forward can land after a readback, so a reconcile of a

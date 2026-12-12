@@ -500,15 +500,22 @@ The model has one op, and the store never loses a blob on its own.
 #### `AgentWorkspaceRetention` — model (h)
 
 `formal/tla/AgentWorkspaceRetention.tla` models retention across ops and
-lives. Each op commits a snapshot, which becomes the head, resets the
-workspace, or ends the life. The op end runs a retention activity with the
-head as its input, or a reset activity. The workflow waits for the first
-completed attempt. An older attempt can still run at any later time. A
-stale attempt whose lease the engine reclaimed is such a late attempt.
+lives. Each op runs up to `Calls` calls, resets the workspace, or ends the
+life. Each call writes a snapshot, which becomes the head. The head before
+a call is the before-image of its workspace token (issue #3043). An undo
+within the op moves the head back to one before-image in one move, the
+op-start head included. The op end runs a retention activity with the
+head as its input when the head changed, or a reset activity. The tokens
+of the op end there. The workflow waits for the first completed attempt.
+An older attempt can still run at any later time. A stale attempt whose
+lease the engine reclaimed is such a late attempt.
 
 | Action | Code |
 |---|---|
-| `Commit` | `WorkspaceStore::save` in the tool-call activity, then `adopt_workspace`. |
+| `Begin` | A durable op mounts the workspace at its new generation. |
+| `Write` | `WorkspaceStore::save` in the tool-call activity, then `adopt_workspace`. The registry adds a workspace link. |
+| `Undo` | A live `tool_undo`: the suffix pass of `compensate_suffix` and its one head move. |
+| `End` | The op end: `fold_segment` ends the open workspace tokens, then `agent_workspace_retain` runs when the head changed. |
 | `Reset` | `Control::ResetWorkspace`, which runs `agent_workspace_reset`. |
 | `NewLife` | A delete, then a new run. `agent_workspace_floor` gives the floor. |
 | `Complete` | The first completed attempt of an activity. |
@@ -516,11 +523,13 @@ stale attempt whose lease the engine reclaimed is such a late attempt.
 
 | Config | Switch | Result |
 |---|---|---|
-| `AgentWorkspaceRetention.cfg` | None: `KeyBy = "generation"`, `FloorBy = "store"`, `MarkReset = TRUE`. | Pass. |
+| `AgentWorkspaceRetention.cfg` | None: `KeyBy = "generation"`, `FloorBy = "store"`, `MarkReset = TRUE`, `TokenEnd = "retain"`. | Pass. |
 | `AgentWorkspaceRetentionContentKeys.cfg` | `KeyBy = "content"` | Violates `HeadPresent`. |
 | `AgentWorkspaceRetentionClockFloor.cfg` | `FloorBy = "clock"` | Violates `HeadPresent`. |
 | `AgentWorkspaceRetentionNoMarker.cfg` | `MarkReset = FALSE` | Violates `HeadPresent`. |
+| `AgentWorkspaceRetentionTokenOutlivesRetain.cfg` | `TokenEnd = "never"` | Violates `BeforeImagesPresent`. |
 | `AgentWorkspaceRetentionReach.cfg` | None. | Violates `NoStaleRun`. |
+| `AgentWorkspaceRetentionRestoreReach.cfg` | None. | Violates `NoOldRestore`. |
 
 With content keys, a stale retention keeps its old input head and deletes
 every other key, the newer head too. A key that holds the generation of
@@ -533,6 +542,18 @@ can read low, and the new life then reuses old generations. A late attempt
 of the old life deletes the new head. The design reads the floor from the
 store: the highest key, or the marker that a reset leaves at its bound.
 Without the marker, a reset that empties the store gives a floor of 0.
+
+`BeforeImagesPresent` says that the before-image of each live token is in
+the store, so an undo can move the head to it. An undo of the first call of
+an op moves the head to the op-start head, which has an older generation
+than the keys of the op. A stale retention of op N-1 keeps that head,
+because it is its input. A stale retention of an older op deletes only keys
+of its own generation or older. The op-start head is its input or newer. So
+no attempt deletes a live before-image. The tokens of an op end at its
+retention, because the retention of the op deletes the op-start head. With
+`TokenEnd = "never"` a token outlives it, as a cross-op undo with no pin
+would, and the next retention deletes its before-image (K7 of
+`docs/design/DESIGN-2972.md`).
 
 #### `OverrideCarry` — model (i)
 

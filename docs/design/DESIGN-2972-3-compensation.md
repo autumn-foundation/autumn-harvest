@@ -611,6 +611,36 @@ again, or escalates it.
   generation. The TLA model gets that action.
 - In v1 a workspace token is never admitted after its run or op ends.
 
+**As built (#3043).**
+
+- A workspace call gets no token in `ToolOutcome.undo`. The registry adds
+  a `WorkspaceLink` from history instead: the head in the recorded request
+  and the head after the recorded result. A call that left the head adds
+  no link. The post-terminal admission reads tokens only, so it never
+  admits a workspace call.
+- The pass walks the links newest first with `registry::HeadWalk`. A link
+  must end at the head that the walk expects. A restored link makes the
+  walk expect its before. After the pass the workflow sets the head once,
+  to the before of the oldest restored link. No activity and no event
+  carry the move. The drained signal and the recorded results rebuild it
+  on replay.
+- A link that does not chain gives `Refused { code: "not_tail" }`. The
+  head then stays, and the pass stops. The suffix rule of #3041 already
+  sends each newer call with a named one, and every head move of a run
+  that passed the patch adds a link. So no live path reaches `not_tail`
+  today. The unit tests of `registry.rs` prove the guard.
+- A link alone gives `Restored`. An entry with a link and a token restores
+  its link only when its inverse succeeds.
+- `fold_segment` ends each open link that has no token when the op moved
+  the head, so its `retain` runs next. It keeps the undo names in
+  `AgentState::expired_undos`, up to `registry::MAX_EXPIRED_UNDOS` (256).
+  The next op answers an undo of one with `Expired`. An entry with a
+  remote token keeps its own window, so it is not listed.
+- `AgentWorkspaceRetention.tla` splits an op into `Begin`, `Write`,
+  `Undo` and `End`. `BeforeImagesPresent` holds in the design. A token
+  that outlives its `retain` breaks it
+  (`AgentWorkspaceRetentionTokenOutlivesRetain.cfg`).
+
 **Post-terminal undo: `agent_compensation`.**
 
 - Admission needs a terminal root that is not `CONTINUED_AS_NEW` or
@@ -912,6 +942,7 @@ section][h4] states the contract regeneration and indexes every target.
 TLA, phase 3: `formal/tla/AgentWorkspaceRetention.tla` gets the action
 "head := op-start head within the op". No `retain` or `reset` attempt, a stale
 one included, deletes the head or the before-image of a live in-op token.
+Issue #3043 adds the action `Undo` and the invariant `BeforeImagesPresent`.
 
 ## 8. Acceptance criteria
 

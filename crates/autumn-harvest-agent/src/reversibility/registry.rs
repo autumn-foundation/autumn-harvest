@@ -20,6 +20,13 @@
 //! - A `NotLanded` of a token with no remote fence queues one readback,
 //!   by [`kernel::readback_due`] (issue #3042). The workflow runs it after
 //!   [`READBACK_SECS`], and compensates a late landing or escalates it.
+//! - A call that moved the workspace head adds a [`WorkspaceLink`]: the
+//!   head before the call and the head after it (issue #3043). The pass
+//!   walks the links down from the head with a [`HeadWalk`]. Each link must
+//!   end at the head that the walk expects, so the suffix moves the head
+//!   once, to the head before its oldest link. A link that does not chain
+//!   gives [`NOT_TAIL`], and nothing moves. A link takes no clock. The
+//!   window of its token ends when the `retain` of its op runs.
 //! - [`undo_note`] gives the fixed text that the model reads after a live
 //!   undo. It names only the call refs and their statuses. It holds no
 //!   requester text, so a prompt cannot enter through it.
@@ -36,7 +43,8 @@ use super::compensate::{
 use super::kernel::{self, TokenState};
 use super::pivot::UnitState;
 use super::undo::{CompensationStatus, UndoToken};
-use super::undo_signal::undo_signal;
+use super::undo_signal::{undo_place, undo_signal};
+use crate::workspace::WorkspaceRef;
 
 /// The start-to-close timeout of a forward call, in seconds: the policy of
 /// `agent_tool_call` and `agent_tool_effect` (issue #3042).
@@ -60,6 +68,19 @@ pub const READBACK_SECS: u64 = 2 * TOOL_TIMEOUT_SECS + READBACK_SLACK_SECS;
 /// The workflow then refuses the whole backward undo, and no inverse runs.
 pub const UNIT_COMMITTED: &str = "unit_committed";
 
+/// The code of a workspace undo whose links do not end at the head (issue
+/// #3043).
+///
+/// A suffix undo of workspace calls moves the head once. The newest link of
+/// the suffix must end at the head, and each older link must end where the
+/// next one starts. Otherwise the move would drop a newer change that the
+/// undo does not name. So the workflow refuses it, and the head stays.
+pub const NOT_TAIL: &str = "not_tail";
+
+/// The most undo names of expired workspace tokens that a durable agent
+/// keeps (issue #3043). A full list drops its oldest name.
+pub const MAX_EXPIRED_UNDOS: usize = 256;
+
 /// The first words of the note that a live undo appends to the transcript
 /// (issue #3041).
 ///
@@ -70,8 +91,9 @@ pub const UNDO_NOTE_HEAD: &str = "[harvest] An undo ran before this turn.";
 /// The fixed codes that a note may name. A code that a newer binary
 /// recorded reads as a plain refusal, so no recorded text reaches the
 /// model.
-const NOTE_CODES: [&str; 10] = [
+const NOTE_CODES: [&str; 11] = [
     UNIT_COMMITTED,
+    NOT_TAIL,
     UNDO_SOURCE_MISSING,
     SOURCE_UNREADABLE,
     KEY_MISMATCH,
@@ -91,7 +113,21 @@ const MAX_NOTE_LINES: usize = 16;
 /// characters, reads as its round and position only.
 const MAX_NOTE_CALL_ID: usize = 64;
 
-/// One call of the run that recorded an undo token (issue #3041).
+/// The workspace part of an entry: the head before the call and the head
+/// that its recorded result made (issue #3043).
+///
+/// History holds both. The request of the call records the head before
+/// it, and the result records the new head. So the link holds refs only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceLink {
+    /// The head before the call. `None` is an empty workspace.
+    pub before: Option<WorkspaceRef>,
+    /// The head after the call.
+    pub post: WorkspaceRef,
+}
+
+/// One call of the run that recorded an undo token or moved the workspace
+/// head (issues #3041 and #3043).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The tool round of the tree. The undo signal name holds it.
@@ -105,8 +141,11 @@ pub struct Entry {
     pub step: u32,
     /// The number of the unit that the call ran in.
     pub unit: u32,
+    /// Whether the outcome holds an undo token. An entry with no token has
+    /// a workspace link only.
+    pub token: bool,
     /// Whether the token holds a `valid_until`. A token with no bound
-    /// never compensates (V21).
+    /// never compensates (V21). A workspace link takes no clock.
     pub bounded: bool,
     /// The fold of the recorded statuses of the token (V20).
     pub state: TokenState,
@@ -117,6 +156,15 @@ pub struct Entry {
     pub fenced: bool,
     /// The status of the readback of the token, once it ran (issue #3042).
     pub readback: Option<CompensationStatus>,
+    /// The workspace head that the call moved, if any (issue #3043).
+    pub link: Option<WorkspaceLink>,
+}
+
+impl Entry {
+    /// The undo signal name of the entry.
+    pub fn name(&self) -> String {
+        undo_signal(self.round, self.position, &self.call_id)
+    }
 }
 
 /// The answer of [`Registry::plan`] to an undo back to one step.
@@ -133,17 +181,64 @@ pub enum Plan {
 /// Each run and each durable op starts it empty. Inline children share it
 /// with the tree. Only a run that passed the phase 3 patch adds to it, so
 /// any other run keeps it empty and drains no undo signal.
+///
+/// A durable op also gets the undo names of the workspace tokens whose op
+/// ran its `retain` (issue #3043). An undo of one of them gets `Expired`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Registry {
     entries: Vec<Entry>,
     /// The index of each entry whose readback is due, in queue order.
     readbacks: Vec<usize>,
+    /// The undo names of the expired workspace tokens of earlier ops.
+    expired: Vec<String>,
 }
 
 impl Registry {
-    /// Whether no call recorded a token.
+    /// A registry that answers each name of `expired` with `Expired`
+    /// (issue #3043).
+    pub fn with_expired(expired: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            expired: expired.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Whether no call recorded a token or moved the head, and no name
+    /// expired. Such a registry reads no undo signal.
     pub const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.expired.is_empty()
+    }
+
+    /// The undo names of the expired workspace tokens of earlier ops.
+    pub fn expired(&self) -> &[String] {
+        &self.expired
+    }
+
+    /// The note line of an undo of the expired name `name` (issue #3043).
+    /// `None` for a name that is not an undo name.
+    pub fn expired_line(name: &str) -> Option<NoteLine> {
+        let (round, position, call_id) = undo_place(name)?;
+        Some(NoteLine {
+            round,
+            position,
+            call_id,
+            status: CompensationStatus::Expired,
+        })
+    }
+
+    /// The undo name of each open entry that holds a workspace link and no
+    /// token (issue #3043).
+    ///
+    /// The `retain` at the end of a durable op ends the window of these
+    /// tokens, so a later undo of one of them gets `Expired`. An entry
+    /// with a remote token keeps its own window, so it is not listed.
+    pub fn open_workspace_names(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.link.is_some() && !entry.token)
+            .filter(|entry| entry.state == TokenState::Open)
+            .map(Entry::name)
+            .collect()
     }
 
     /// The entry at `index`.
@@ -152,26 +247,34 @@ impl Registry {
     }
 
     /// Add the call at `round` and `position` of unit `unit`, whose
-    /// recorded outcome holds `token`.
+    /// recorded outcome holds `token` or moved the head by `link`.
+    ///
+    /// A call with neither adds nothing.
     pub fn note(
         &mut self,
         place: (u32, usize),
         call_id: &str,
         step: u32,
         unit: u32,
-        token: &UndoToken,
+        undo: (Option<&UndoToken>, Option<WorkspaceLink>),
     ) {
+        let (token, link) = undo;
+        if token.is_none() && link.is_none() {
+            return;
+        }
         self.entries.push(Entry {
             round: place.0,
             position: place.1,
             call_id: call_id.to_owned(),
             step,
             unit,
-            bounded: token.valid_until().is_some(),
+            token: token.is_some(),
+            bounded: token.is_some_and(|token| token.valid_until().is_some()),
             state: TokenState::Open,
             last: None,
-            fenced: kernel::remote_fence(token.fence()),
+            fenced: token.is_some_and(|token| kernel::remote_fence(token.fence())),
             readback: None,
+            link,
         });
     }
 
@@ -180,12 +283,7 @@ impl Registry {
         self.entries
             .iter()
             .enumerate()
-            .map(|(index, entry)| {
-                (
-                    index,
-                    undo_signal(entry.round, entry.position, &entry.call_id),
-                )
-            })
+            .map(|(index, entry)| (index, entry.name()))
             .collect()
     }
 
@@ -258,6 +356,54 @@ impl Registry {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.readback = Some(status.clone());
         }
+    }
+}
+
+/// The walk of one pass down the workspace head chain (issue #3043).
+///
+/// The walk starts at the head of the run. The pass reads the suffix
+/// newest first, and each open link must end at the head that the walk
+/// expects. A link that does is restored: the walk then expects the head
+/// before it. So the links of one pass chain, and [`HeadWalk::into_head`]
+/// gives one head move for the whole suffix. The guard is `head == newest
+/// post`, and each before equals the previous post.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadWalk {
+    /// The head that the next link must end at.
+    head: Option<WorkspaceRef>,
+    /// Whether a link was restored.
+    moved: bool,
+}
+
+impl HeadWalk {
+    /// A walk from the head `head` of the run.
+    pub const fn new(head: Option<WorkspaceRef>) -> Self {
+        Self { head, moved: false }
+    }
+
+    /// Whether `link` ends at the head that the walk expects. An undo of a
+    /// link that does not is a non-tail undo, so the pass refuses it with
+    /// [`NOT_TAIL`].
+    pub fn admits(&self, link: &WorkspaceLink) -> bool {
+        self.head.as_ref() == Some(&link.post)
+    }
+
+    /// Restore `link`: the walk then expects the head before it. The
+    /// caller checks [`HeadWalk::admits`] first.
+    pub fn restore(&mut self, link: &WorkspaceLink) {
+        self.head.clone_from(&link.before);
+        self.moved = true;
+    }
+
+    /// Whether a link was restored, so the pass moves the head.
+    pub const fn moved(&self) -> bool {
+        self.moved
+    }
+
+    /// The head that the walk expects now. After a restore it is the head
+    /// before the oldest restored link: the target of the one head move.
+    pub fn into_head(self) -> Option<WorkspaceRef> {
+        self.head
     }
 }
 
@@ -362,12 +508,16 @@ pub fn undo_note(lines: &[NoteLine], stopped: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{NoteLine, Plan, Registry, UNDO_NOTE_HEAD, UNIT_COMMITTED, undo_note};
+    use super::{
+        HeadWalk, NOT_TAIL, NoteLine, Plan, Registry, UNDO_NOTE_HEAD, UNIT_COMMITTED,
+        WorkspaceLink, undo_note,
+    };
     use crate::reversibility::kernel::TokenState;
     use crate::reversibility::pivot::UnitState;
     use crate::reversibility::{
         CompensationStatus, Inverse, Phase, TargetRef, UndoToken, undo_signal,
     };
+    use crate::workspace::WorkspaceRef;
 
     fn token(bounded: bool) -> UndoToken {
         let token = UndoToken::new(
@@ -394,9 +544,9 @@ mod tests {
 
     fn registry() -> Registry {
         let mut registry = Registry::default();
-        registry.note((0, 0), "c1", 1, 1, &token(true));
-        registry.note((1, 0), "c2", 2, 1, &token(false));
-        registry.note((1, 1), "c3", 2, 1, &token(true));
+        registry.note((0, 0), "c1", 1, 1, (Some(&token(true)), None));
+        registry.note((1, 0), "c2", 2, 1, (Some(&token(false)), None));
+        registry.note((1, 1), "c3", 2, 1, (Some(&token(true)), None));
         registry
     }
 
@@ -449,6 +599,119 @@ mod tests {
             Some(TokenState::Settled)
         );
         assert!(!registry.entry(1).is_some_and(|entry| entry.bounded));
+    }
+
+    /// A workspace head at generation `generation` with digest byte `d`.
+    fn at(generation: u64, d: char) -> WorkspaceRef {
+        WorkspaceRef {
+            digest: d.to_string().repeat(64),
+            bytes: 1,
+            files: 1,
+            generation,
+        }
+    }
+
+    fn link(before: Option<WorkspaceRef>, post: &WorkspaceRef) -> WorkspaceLink {
+        WorkspaceLink {
+            before,
+            post: post.clone(),
+        }
+    }
+
+    /// Issue #3043. Three chained links walk down from the head in one
+    /// pass. The walk gives one move: the head before the oldest link,
+    /// which is the op-start head of an older generation.
+    #[test]
+    fn a_chained_suffix_gives_one_move_to_the_oldest_before() {
+        let start = at(1, 'a');
+        let (h1, h2, h3) = (at(2, 'b'), at(2, 'c'), at(2, 'd'));
+        let links = [
+            link(Some(start.clone()), &h1),
+            link(Some(h1.clone()), &h2),
+            link(Some(h2), &h3),
+        ];
+        let mut walk = HeadWalk::new(Some(h3));
+        for link in links.iter().rev() {
+            assert!(walk.admits(link), "{link:?}");
+            walk.restore(link);
+        }
+        assert!(walk.moved());
+        assert_eq!(walk.into_head(), Some(start));
+        assert!(!HeadWalk::new(Some(h1)).moved(), "no link, no move");
+    }
+
+    /// Issue #3043. A link that does not end at the head is a non-tail
+    /// undo. The walk refuses it and gives no move. So does a link whose
+    /// newer link starts at another head.
+    #[test]
+    fn a_link_that_does_not_end_at_the_head_is_refused() {
+        let start = at(1, 'a');
+        let (h1, h2, other) = (at(2, 'b'), at(2, 'c'), at(2, 'e'));
+        let walk = HeadWalk::new(Some(h2.clone()));
+        assert!(
+            !walk.admits(&link(Some(start.clone()), &h1)),
+            "not the tail"
+        );
+        let mut broken = HeadWalk::new(Some(h2.clone()));
+        broken.restore(&link(Some(other), &h2));
+        assert!(
+            !broken.admits(&link(Some(start), &h1)),
+            "the newer link starts at another head"
+        );
+        assert!(!HeadWalk::new(None).admits(&link(None, &h1)), "no head");
+        assert_eq!(NOT_TAIL, "not_tail");
+    }
+
+    /// Issue #3043. A link takes no clock, and only an open link with no
+    /// token expires at the `retain` of its op. An expired name reads back
+    /// its place with `Expired`.
+    #[test]
+    fn an_open_workspace_link_expires_and_its_name_reads_back() {
+        let mut registry = Registry::default();
+        let h1 = at(2, 'b');
+        registry.note((0, 0), "w1", 1, 1, (None, Some(link(None, &h1))));
+        registry.note(
+            (0, 1),
+            "w2",
+            1,
+            1,
+            (None, Some(link(Some(h1.clone()), &at(2, 'c')))),
+        );
+        registry.note(
+            (0, 2),
+            "t3",
+            1,
+            1,
+            (Some(&token(true)), Some(link(None, &h1))),
+        );
+        registry.note((0, 3), "none", 1, 1, (None, None));
+        assert_eq!(
+            registry.names().len(),
+            3,
+            "a call with neither adds nothing"
+        );
+        assert!(
+            !registry
+                .entry(0)
+                .is_some_and(|entry| entry.bounded || entry.token)
+        );
+        registry.record(1, &CompensationStatus::Restored);
+        let names = registry.open_workspace_names();
+        assert_eq!(names, [undo_signal(0, 0, "w1")]);
+        let carried = Registry::with_expired(names.clone());
+        assert!(!carried.is_empty());
+        assert_eq!(carried.expired(), names.as_slice());
+        let line = Registry::expired_line(&names[0]).expect("an undo name");
+        assert_eq!(
+            (
+                line.round,
+                line.position,
+                line.call_id.as_str(),
+                line.status
+            ),
+            (0, 0, "w1", CompensationStatus::Expired)
+        );
+        assert_eq!(Registry::expired_line("tool_approval:0:0:w1"), None);
     }
 
     /// The note names refs and fixed texts only. A recorded code that is

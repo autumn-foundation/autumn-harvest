@@ -83,7 +83,8 @@ use crate::reversibility::metrics;
 use crate::reversibility::pending::{self, pending_decision};
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::registry::{
-    Entry as RegistryEntry, NoteLine, Plan, READBACK_SECS, Registry, undo_note,
+    Entry as RegistryEntry, HeadWalk, NOT_TAIL, NoteLine, Plan, READBACK_SECS, Registry,
+    WorkspaceLink, undo_note,
 };
 use crate::reversibility::{
     Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, COMPENSATE_ATTEMPTS, CallClass, CallRef,
@@ -880,7 +881,7 @@ async fn drive_tree(
         // cancel alone compensates nothing.
         let ends = stop != AgentStop::Completed || progress.followup.is_none();
         if ends && speculative(task) && tree.mode.compensation {
-            end_compensation(ctx, tree).await?;
+            end_compensation(ctx, tree, progress.workspace.as_mut()).await?;
         }
         // A `NotLanded` of an unfenced token reads its target again before
         // the run ends (issue #3042). A run with no such status waits on no
@@ -3225,9 +3226,11 @@ async fn run_tool(
     // Only a `Shadow` run with the patch keeps the facts of its shadow
     // entry (issue #3028).
     let shadow = shadows(tree.mode).then(|| Called::of(&request));
+    // The request records the head before the call (issue #3043).
+    let before = request.workspace.clone();
     let (outcome, path) =
         authorized_call(ctx, run, progress, slot, tree.mode, route, &mut request).await?;
-    let (step, call_id) = (request.step, request.call.id.clone());
+    let called = (request.step, request.call.id.clone(), before);
     // A reconcile gets the request that the workflow dispatched last, with
     // its connect waits (issue #3023).
     let outcome = if reconciles(tree.mode) {
@@ -3239,14 +3242,50 @@ async fn run_tool(
     if let Some(call) = shadow {
         note_shadow(tree, slot, call, &outcome, path);
     }
-    // A recorded token adds one entry to the registry (issue #3041). Only a
-    // run that passed the phase 3 patch reads it.
-    if let (true, Some(token)) = (tree.mode.compensation, outcome.undo.as_deref()) {
-        let unit = tree.unit.seq;
-        tree.registry
-            .note((slot.round, slot.position), &call_id, step, unit, token);
-    }
+    note_entry(tree, progress, slot, called, &outcome);
     Ok((outcome, path))
+}
+
+/// Add the call at `slot` to the registry of `tree` (issues #3041 and
+/// #3043).
+///
+/// A recorded token adds one entry. So does a call that moved the
+/// workspace head. `called` holds the step and the id of the call, and the
+/// mount of its request, which records the head before the call. That head
+/// is the before-image of the workspace token. Only a run that passed the
+/// phase 3 patch adds an entry.
+fn note_entry(
+    tree: &mut Tree,
+    progress: &Progress,
+    slot: Slot<'_>,
+    called: (u32, String, Option<WorkspaceMount>),
+    outcome: &ToolOutcome,
+) {
+    if !tree.mode.compensation {
+        return;
+    }
+    let (step, call_id, before) = called;
+    let link = workspace_link(before.as_ref(), progress.workspace.as_ref());
+    let undo = (outcome.undo.as_deref(), link);
+    let unit = tree.unit.seq;
+    tree.registry
+        .note((slot.round, slot.position), &call_id, step, unit, undo);
+}
+
+/// The workspace link of a call: the head before it and the head after
+/// it, when the call moved the head (issue #3043). A run with no
+/// workspace, and a call that left the head, give `None`.
+fn workspace_link(
+    before: Option<&WorkspaceMount>,
+    after: Option<&WorkspaceMount>,
+) -> Option<WorkspaceLink> {
+    let (Some(before), Some(post)) = (before, after.and_then(|mount| mount.head.as_ref())) else {
+        return None;
+    };
+    (before.head.as_ref() != Some(post)).then(|| WorkspaceLink {
+        before: before.head.clone(),
+        post: post.clone(),
+    })
 }
 
 /// The tool-call request of `call` at `slot`, before the skill lookup.
@@ -3579,7 +3618,7 @@ async fn add_undo_note(
 ) -> Result<(), String> {
     if tree.mode.compensation
         && !tree.registry.is_empty()
-        && let Some(note) = live_undo(ctx, tree).await?
+        && let Some(note) = live_undo(ctx, tree, progress.workspace.as_mut()).await?
     {
         progress
             .messages
@@ -3596,28 +3635,55 @@ async fn add_undo_note(
 /// their suffix covers each of them. A payload that does not decode as an
 /// [`UndoRequest`] undoes nothing. The note never holds the requester.
 ///
+/// The registry of a durable op also holds the undo names of the workspace
+/// tokens that an earlier `retain` ended (issue #3043). An undo of one of
+/// them gets `Expired`, and nothing moves.
+///
 /// # Errors
 ///
 /// Returns the engine error of a failed drain or of a cancel.
-async fn live_undo(ctx: &WorkflowContext, tree: &mut Tree) -> Result<Option<String>, String> {
+async fn live_undo(
+    ctx: &WorkflowContext,
+    tree: &mut Tree,
+    workspace: Option<&mut WorkspaceMount>,
+) -> Result<Option<String>, String> {
     let mut named: Option<usize> = None;
     for (index, name) in tree.registry.names() {
-        for payload in ctx
-            .drain_signals_raw(&name)
-            .map_err(|err| err.to_string())?
-        {
-            if serde_json::from_value::<UndoRequest>(payload).is_ok() {
-                named = Some(named.map_or(index, |oldest| oldest.min(index)));
-            } else {
-                tracing::warn!(signal = %name, "an undo payload that does not decode undoes nothing");
-            }
+        if undo_asked(ctx, &name)? {
+            named = Some(named.map_or(index, |oldest| oldest.min(index)));
         }
     }
-    let Some(named) = named else {
-        return Ok(None);
+    let mut expired = Vec::new();
+    for name in tree.registry.expired().to_vec() {
+        if undo_asked(ctx, &name)? {
+            expired.extend(Registry::expired_line(&name));
+        }
+    }
+    let (mut lines, stopped) = match named {
+        Some(named) => compensate_suffix(ctx, tree, workspace, named).await?,
+        None if expired.is_empty() => return Ok(None),
+        None => (Vec::new(), false),
     };
-    let (lines, stopped) = compensate_suffix(ctx, tree, named).await?;
+    lines.extend(expired);
     Ok(Some(undo_note(&lines, stopped)))
+}
+
+/// Drain the undo signal `name`. Returns whether a request that decodes
+/// arrived.
+///
+/// # Errors
+///
+/// Returns the engine error of a failed drain.
+fn undo_asked(ctx: &WorkflowContext, name: &str) -> Result<bool, String> {
+    let mut asked = false;
+    for payload in ctx.drain_signals_raw(name).map_err(|err| err.to_string())? {
+        if serde_json::from_value::<UndoRequest>(payload).is_ok() {
+            asked = true;
+        } else {
+            tracing::warn!(signal = %name, "an undo payload that does not decode undoes nothing");
+        }
+    }
+    Ok(asked)
 }
 
 /// Compensate each open token of `tree` at a probe end or a fork end
@@ -3626,11 +3692,15 @@ async fn live_undo(ctx: &WorkflowContext, tree: &mut Tree) -> Result<Option<Stri
 /// # Errors
 ///
 /// Returns the engine error of a cancel.
-async fn end_compensation(ctx: &WorkflowContext, tree: &mut Tree) -> Result<(), String> {
+async fn end_compensation(
+    ctx: &WorkflowContext,
+    tree: &mut Tree,
+    workspace: Option<&mut WorkspaceMount>,
+) -> Result<(), String> {
     let Some(oldest) = tree.registry.oldest_open() else {
         return Ok(());
     };
-    let (lines, _) = compensate_suffix(ctx, tree, oldest).await?;
+    let (lines, _) = compensate_suffix(ctx, tree, workspace, oldest).await?;
     for line in &lines {
         tracing::info!(
             call = %line.call_id,
@@ -3695,6 +3765,15 @@ async fn readbacks(ctx: &WorkflowContext, tree: &mut Tree, run_id: &str) -> Resu
 /// - each other token runs one `agent_tool_compensate` activity. Its input
 ///   holds refs only, with this execution as the root.
 ///
+/// A step with a workspace link walks down the head chain with a
+/// [`HeadWalk`] (issue #3043). Its link must end at the head that the walk
+/// expects, or the step gets [`NOT_TAIL`] and runs nothing. A link alone
+/// gives `Restored`. A step with a token as well restores its link only
+/// when its inverse succeeds. After the pass the head moves once, to the
+/// head before the oldest restored link. No activity runs for it, because
+/// history is the fence of the workspace: the drained signal and the
+/// recorded results rebuild the move on replay.
+///
 /// The pass stops at the first status that is not a success. Returns the
 /// line of each step that the pass reached, newest first, and whether it
 /// stopped before the end of the suffix.
@@ -3705,6 +3784,7 @@ async fn readbacks(ctx: &WorkflowContext, tree: &mut Tree, run_id: &str) -> Resu
 async fn compensate_suffix(
     ctx: &WorkflowContext,
     tree: &mut Tree,
+    workspace: Option<&mut WorkspaceMount>,
     named: usize,
 ) -> Result<(Vec<NoteLine>, bool), String> {
     let steps = match tree.registry.plan(named, &tree.unit) {
@@ -3723,6 +3803,7 @@ async fn compensate_suffix(
     let total = steps.len();
     let mut lines = Vec::with_capacity(total);
     let mut pass = Pass::Running;
+    let mut walk = HeadWalk::new(workspace.as_ref().and_then(|mount| mount.head.clone()));
     for index in steps {
         if !kernel::pass_runs(pass) {
             break;
@@ -3733,19 +3814,56 @@ async fn compensate_suffix(
         let status = if let Some(settled) = tree.registry.settled(index) {
             settled
         } else {
-            let status = if entry.bounded {
-                compensate_entry(ctx, &root, &entry).await?
-            } else {
-                CompensationStatus::Expired
-            };
+            let status = suffix_step(ctx, &root, &entry, &mut walk).await?;
             tree.registry.record(index, &status);
             status
         };
         pass = kernel::pass_step(pass, status.kernel());
         lines.push(NoteLine::of(&entry, status));
     }
+    // One head move for the whole suffix (issue #3043).
+    if let Some(mount) = workspace
+        && walk.moved()
+    {
+        mount.head = walk.into_head();
+    }
     let stopped = !kernel::pass_runs(pass) && lines.len() < total;
     Ok((lines, stopped))
+}
+
+/// The status of one open step of a pass, and its link on `walk` (issue
+/// #3043).
+///
+/// A link that does not end at the head that the walk expects gives
+/// [`NOT_TAIL`], and no inverse runs. A token runs its inverse, or gives
+/// `Expired` with no bound. A link alone gives `Restored`. A link is
+/// restored only when the status of the step is a success.
+///
+/// # Errors
+///
+/// Returns the engine error of a cancel.
+async fn suffix_step(
+    ctx: &WorkflowContext,
+    root: &str,
+    entry: &RegistryEntry,
+    walk: &mut HeadWalk,
+) -> Result<CompensationStatus, String> {
+    if let Some(link) = &entry.link
+        && !walk.admits(link)
+    {
+        return Ok(CompensationStatus::refused(NOT_TAIL));
+    }
+    let status = match (entry.token, entry.bounded) {
+        (true, true) => compensate_entry(ctx, root, entry).await?,
+        (true, false) => CompensationStatus::Expired,
+        (false, _) => CompensationStatus::Restored,
+    };
+    if let Some(link) = &entry.link
+        && kernel::compensated(status.kernel())
+    {
+        walk.restore(link);
+    }
+    Ok(status)
 }
 
 /// Run one `agent_tool_compensate` activity for `entry` in the tree of

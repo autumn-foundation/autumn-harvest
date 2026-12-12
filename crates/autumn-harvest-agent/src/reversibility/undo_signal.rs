@@ -40,6 +40,20 @@ pub fn undo_signal(round: u32, position: usize, call_id: &str) -> String {
     format!("{TOOL_UNDO_PREFIX}{round}:{position}:{call_id}")
 }
 
+/// The place of the call that the undo signal `name` names: its round,
+/// position and call id (issue #3043). `None` for any other name.
+///
+/// It reads what [`undo_signal`] writes. A call id may hold a colon, so it
+/// takes the rest of the name.
+pub fn undo_place(name: &str) -> Option<(u32, usize, String)> {
+    let rest = name.strip_prefix(TOOL_UNDO_PREFIX)?;
+    let mut parts = rest.splitn(3, ':');
+    let round = parts.next()?.parse().ok()?;
+    let position = parts.next()?.parse().ok()?;
+    let call_id = parts.next()?;
+    Some((round, position, call_id.to_owned()))
+}
+
 /// The signal name that answers wait `wait` of the compensation of
 /// `call_ref`.
 ///
@@ -165,12 +179,29 @@ mod tests {
 
     use super::{
         CallRef, SIGNAL_TOOL_UNDO, TreeUndoRequest, UNDO_REQUEST_TREE, UndoRequest,
-        undo_authorization_signal, undo_signal,
+        undo_authorization_signal, undo_place, undo_signal,
     };
     use crate::reserved::{
         AnswerKind, RESERVED_SIGNAL_PREFIXES, TOOL_UNDO_PREFIX, UNDO_AUTHORIZATION_PREFIX,
         UNDO_REQUEST_PREFIX, reserved_signal_prefix,
     };
+
+    /// The place of an undo name reads back what the builder wrote, a call
+    /// id with a colon included. Any other name has no place (issue #3043).
+    #[test]
+    fn an_undo_name_reads_back_its_place() {
+        assert_eq!(
+            undo_place(&undo_signal(3, 1, "toolu_9")),
+            Some((3, 1, "toolu_9".to_owned()))
+        );
+        assert_eq!(
+            undo_place(&undo_signal(0, 7, "a:b")),
+            Some((0, 7, "a:b".to_owned()))
+        );
+        for other in ["tool_undo:x:1:c", "tool_undo:1", "tool_approval:1:2:c", ""] {
+            assert_eq!(undo_place(other), None, "{other}");
+        }
+    }
 
     /// Each undo name builder returns a name in its reserved namespace, so
     /// no generic signal ingress delivers it (hub section 1.6). The
