@@ -12,13 +12,15 @@
 //!    through the contained-panic path (hub M7);
 //! 5. the later patches, only when the mode is not `Off`. A root run asks
 //!    the value patches of [`VALUE_PATCHES`] first. Their leading run gives
-//!    the vocab. Each run then asks the phase patch [`UNKNOWN_PATCH`].
+//!    the vocab. Each run then asks the phase patch [`UNKNOWN_PATCH`], and
+//!    then the phase patch [`COMPENSATION_PATCH`].
 //!
 //! A task with no opt-in, or with an opt-in of `Off`, asks nothing. So its
 //! history keeps the bytes of a run from before the patch. A run in flight
 //! at the deploy meets no marker where the patch asks, so it stays `Off`.
 //! A run that read its mode before phase 2 meets no phase 2 marker in the
-//! same way. So it keeps the phase 1 behaviour to its end.
+//! same way. So it keeps the phase 1 behaviour to its end. A run that read
+//! its mode before phase 3 keeps the phase 2 behaviour in the same way.
 
 use autumn_harvest::context::WorkflowContext;
 
@@ -46,6 +48,16 @@ pub const REVERSIBILITY_PROBE: &str = "agent.reversibility.probe";
 /// fan-out child and a draw ask it too, because each one runs tool calls
 /// under the mode of its parent.
 pub const UNKNOWN_PATCH: &str = "agent_reversibility_unknown";
+
+/// The patch that gates the phase 3 commands of a run or an op (hub
+/// section 2.2, issue #3036).
+///
+/// The commands are `agent_tool_capture`, `agent_tool_effect`, the
+/// registry and `tool_undo`. A run asks it right after [`UNKNOWN_PATCH`],
+/// only when that patch passed. A run that read its mode under phase 1
+/// then never asks it, because phase 3 builds on the phase 2 commands. A
+/// fan-out child and a draw ask it too, as they ask [`UNKNOWN_PATCH`].
+pub const COMPENSATION_PATCH: &str = "agent_reversibility_compensation";
 
 /// The side effect that records the effective mode of a run or an op.
 ///
@@ -75,6 +87,10 @@ pub struct RevRun {
     /// the run reads it. It is `false` when the mode is `Off`, and for a
     /// run that read its mode before phase 2.
     pub unknown_outcome: bool,
+    /// Whether the run passed [`COMPENSATION_PATCH`]. Each phase 3 command
+    /// of the run reads it. It is `true` only when `unknown_outcome` is
+    /// `true`. It is `false` for a run that read its mode before phase 3.
+    pub compensation: bool,
 }
 
 impl RevRun {
@@ -83,6 +99,7 @@ impl RevRun {
         mode: RevMode::Off,
         vocab: BASE_VOCAB,
         unknown_outcome: false,
+        compensation: false,
     };
 
     /// Whether the run tracks reversibility at all.
@@ -181,7 +198,8 @@ fn leading_patches(ctx: &WorkflowContext) -> usize {
 /// `opt_in` is the opt-in of the task or of the profile. `ceiling` reads
 /// the ceiling of the harness, only inside the side effect, so replay never
 /// calls it. A `child` is a fan-out child or a draw. It asks no value patch
-/// and uses vocab 1 (hub section 1.3). It still asks [`UNKNOWN_PATCH`].
+/// and uses vocab 1 (hub section 1.3). It still asks [`UNKNOWN_PATCH`] and
+/// [`COMPENSATION_PATCH`].
 ///
 /// # Errors
 ///
@@ -218,10 +236,12 @@ pub fn read_mode(
                 vocab_of(leading_patches(ctx))
             };
             let unknown_outcome = ctx.patched(UNKNOWN_PATCH);
+            let compensation = unknown_outcome && ctx.patched(COMPENSATION_PATCH);
             Ok(RevRun {
                 mode,
                 vocab,
                 unknown_outcome,
+                compensation,
             })
         }
         RevMode::Unknown => unknown_mode(),
@@ -327,14 +347,12 @@ mod tests {
         assert_eq!(RevRun::OFF.task_value(), None);
         let shadow = RevRun {
             mode: RevMode::Shadow,
-            vocab: BASE_VOCAB,
-            unknown_outcome: false,
+            ..RevRun::OFF
         };
         assert_eq!(shadow.task_value(), Some(RevMode::Shadow));
         let enforce = RevRun {
             mode: RevMode::Enforce,
-            vocab: BASE_VOCAB,
-            unknown_outcome: false,
+            ..RevRun::OFF
         };
         assert_eq!(enforce.task_value(), Some(RevMode::Enforce));
     }

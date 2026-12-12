@@ -165,6 +165,7 @@ fn tool_turn(step: u32) -> ModelTurn {
         interruptible: Vec::new(),
         classes: Vec::new(),
         waived: Vec::new(),
+        captures: Vec::new(),
     }
 }
 
@@ -185,6 +186,7 @@ fn final_turn(rounds: u32) -> ModelTurn {
         interruptible: Vec::new(),
         classes: Vec::new(),
         waived: Vec::new(),
+        captures: Vec::new(),
     }
 }
 

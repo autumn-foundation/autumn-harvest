@@ -334,6 +334,23 @@ of `AuthorizationRequest`.
   pivot accounting the execution-time class before the call. It refuses the
   call as `NoEffect` when the capture fails or is too large.
 
+**As built (#3036).**
+
+- The workflow learns `captures()` from the recorded model turn. A run that
+  passed the patch sets `RevTurn.compensation`. The model-turn activity then
+  lists each capturing call in `ModelTurn.captures`.
+- The activity repeats the harness checks before `classify`. A refused
+  check, a failed `classify`, an invalid capture and a capture over
+  `capture_limit` each give a fixed refusal code.
+- `MAX_CAPTURE_BYTES` is 128 KiB. Base64 growth keeps it under the offload
+  threshold of 256 KiB. A lower result cap lowers the limit.
+- A retryable tool error or a timeout fails the attempt. The activity makes
+  at most three attempts. A failed activity refuses the call.
+- `Captured` holds its `Classified` inline. A box deref is a raw pointer in
+  MIR, and `harvest-verify` cannot prove a workflow that reads one.
+- The workflow does not use the capture yet. Issue #3037 binds its
+  precondition.
+
 **Precondition binding.**
 
 - The workflow copies `Classified.precondition`, never the before-image,

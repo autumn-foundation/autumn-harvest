@@ -380,6 +380,7 @@ mod tests {
             mode,
             vocab: 1,
             unknown_outcome: patched,
+            compensation: false,
         }
     }
 

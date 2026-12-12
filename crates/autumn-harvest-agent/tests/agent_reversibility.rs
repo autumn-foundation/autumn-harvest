@@ -1568,11 +1568,12 @@ mod mode_read {
     }
 
     /// An opted-in run whose mode is not `Off` asks the phase 2 patch right
-    /// after the mode (hub section 2.1, step 5). A durable agent asks it at
-    /// each op start. A fan-out child reads the mode of its parent, so it
-    /// asks the patch too. Each history replays strictly.
+    /// after the mode, then the phase 3 patch (hub section 2.1, step 5,
+    /// issue #3036). A durable agent asks both at each op start. A fan-out
+    /// child reads the mode of its parent, so it asks both too. Each history
+    /// replays strictly.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_opted_in_run_that_is_on_records_the_unknown_patch() {
+    async fn an_opted_in_run_that_is_on_records_the_phase_patches() {
         let cases = [
             (shadow_harness(), RevMode::Shadow, "shadow"),
             (enforce_harness(), RevMode::Enforce, "enforce"),
@@ -1584,7 +1585,7 @@ mod mode_read {
             let (exec, events) = run_loop(&mut rt, &root_task(Some(opt_in))).await;
             assert_eq!(
                 rev_markers(&events),
-                [PATCH_MARKER, UNKNOWN_MARKER],
+                [PATCH_MARKER, UNKNOWN_MARKER, COMPENSATION_MARKER],
                 "{mode}"
             );
             assert_eq!(recorded_modes(&events), [json!(mode)]);
@@ -1597,7 +1598,7 @@ mod mode_read {
                 let child = rt.load_history(child).unwrap();
                 assert_eq!(
                     rev_markers(&child),
-                    [PATCH_MARKER, UNKNOWN_MARKER],
+                    [PATCH_MARKER, UNKNOWN_MARKER, COMPENSATION_MARKER],
                     "{mode}"
                 );
             }
@@ -1608,7 +1609,7 @@ mod mode_read {
             let (exec, events) = run_agent(&mut rt, &id).await;
             assert_eq!(
                 rev_markers(&events),
-                [PATCH_MARKER, UNKNOWN_MARKER],
+                [PATCH_MARKER, UNKNOWN_MARKER, COMPENSATION_MARKER],
                 "{mode}"
             );
             assert_eq!(recorded_modes(&events), [json!("shadow")]);
@@ -1635,6 +1636,58 @@ mod mode_read {
             assert_eq!(requests[0].get("rev").is_some(), opted, "{name}");
             assert!(requests[0].get("approval").is_none(), "{name}");
             for harness in [shadow_harness(), enforce_harness()] {
+                let report =
+                    replay_on(harness, exec, run["workflow_id"].as_str(), events.clone()).await;
+                assert_replayed(&report);
+            }
+        }
+    }
+
+    /// The marker of the phase 3 patch (hub section 2.2, issue #3036).
+    const COMPENSATION_MARKER: &str = "patch:agent_reversibility_compensation";
+
+    /// A history that this branch recorded at `acafad40`, before the phase 3
+    /// patch. It holds five runs of the script of this module, whose `write`
+    /// tool captures. The opted-in runs read `Shadow`, and `loop_enforce`
+    /// reads `Enforce`. Each records the phase 1 and phase 2 markers only,
+    /// and no run schedules a capture.
+    const PRE_COMPENSATION_HISTORY: &str = include_str!("fixtures/pre_3036_history.json");
+
+    /// Hub section 5, criterion 1, phase 3 share (issue #3036). A history
+    /// from before the phase 3 patch replays strictly on a phase 3 worker,
+    /// whatever its ceiling. Its `write` tool captures, but the run meets no
+    /// phase 3 marker, so it schedules no capture on replay (M5).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_history_from_before_the_compensation_patch_replays_strictly() {
+        assert!(!PRE_COMPENSATION_HISTORY.contains(COMPENSATION_MARKER));
+        assert!(!PRE_COMPENSATION_HISTORY.contains("agent_tool_capture"));
+        let doc: Value = serde_json::from_str(PRE_COMPENSATION_HISTORY).unwrap();
+        let runs = [
+            "loop_plain",
+            "loop_opted",
+            "loop_enforce",
+            "agent_plain",
+            "agent_opted",
+        ];
+        for name in runs {
+            let run = &doc[name];
+            let exec: ExecutionId = serde_json::from_value(run["execution_id"].clone()).unwrap();
+            let events: Vec<WorkflowEvent> = serde_json::from_value(run["events"].clone()).unwrap();
+            let opted = !name.ends_with("plain");
+            let expected: &[&str] = if opted {
+                &[PATCH_MARKER, UNKNOWN_MARKER]
+            } else {
+                &[]
+            };
+            assert_eq!(rev_markers(&events), expected, "{name}");
+            assert_eq!(tool_requests(&events).len(), 1, "{name}");
+            let captor = || -> Arc<dyn autumn_harvest_agent::Tool> {
+                crate::capture::Captor::new(crate::capture::Mode::Plain)
+            };
+            for ceiling in [RevMode::Shadow, RevMode::Enforce] {
+                let harness = harness_with(captor())
+                    .reversibility_ceiling(ceiling)
+                    .unwrap();
                 let report =
                     replay_on(harness, exec, run["workflow_id"].as_str(), events.clone()).await;
                 assert_replayed(&report);
@@ -7153,7 +7206,8 @@ mod enforce_ceiling {
             markers,
             [
                 "patch:agent_reversibility",
-                "patch:agent_reversibility_unknown"
+                "patch:agent_reversibility_unknown",
+                "patch:agent_reversibility_compensation"
             ]
         );
 
@@ -7180,5 +7234,520 @@ mod enforce_ceiling {
             matches!(report.status, ReplayStatus::ReplaySucceeded),
             "{report}"
         );
+    }
+}
+
+/// The capture of a before-image (issue #3036, phase 3 record sections 5.4
+/// and 6).
+#[cfg(feature = "sqlite")]
+mod capture {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{BeforeImage, Classified, Reversibility, TargetRef};
+    use autumn_harvest_agent::{AgentError, ErrorKind, Tool, ToolContext, ToolEffect};
+    use serde_json::{Value, json};
+
+    /// How the `write` tool of this module behaves.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Mode {
+        /// The capture reads the state, and the call writes it.
+        Plain,
+        /// `classify` fails with a tool error.
+        FailingCapture,
+        /// `classify` returns a before-image of `n` bytes of escape-heavy
+        /// text.
+        Huge(usize),
+        /// The tool opts in to the workspace.
+        Workspace,
+        /// `execute` writes the state, then never returns.
+        HangAfterWrite,
+    }
+
+    /// An app `Write` tool that captures its target before each call.
+    ///
+    /// The target is one counter. `classify` reads it into an inline
+    /// before-image, and `execute` writes the input `n` into it.
+    #[derive(Debug)]
+    pub struct Captor {
+        mode: Mutex<Mode>,
+        state: AtomicI64,
+        classified: AtomicUsize,
+        executed: AtomicUsize,
+        inputs: Mutex<Vec<Value>>,
+    }
+
+    impl Captor {
+        pub fn new(mode: Mode) -> Arc<Self> {
+            Arc::new(Self {
+                mode: Mutex::new(mode),
+                state: AtomicI64::new(0),
+                classified: AtomicUsize::new(0),
+                executed: AtomicUsize::new(0),
+                inputs: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn set_mode(&self, mode: Mode) {
+            *self.mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+        }
+
+        fn mode(&self) -> Mode {
+            *self.mode.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub fn state(&self) -> i64 {
+            self.state.load(Ordering::SeqCst)
+        }
+
+        pub fn classified(&self) -> usize {
+            self.classified.load(Ordering::SeqCst)
+        }
+
+        pub fn executed(&self) -> usize {
+            self.executed.load(Ordering::SeqCst)
+        }
+
+        /// The input that each capture read.
+        pub fn inputs(&self) -> Vec<Value> {
+            self.inputs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Tool for Captor {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the counter."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn uses_workspace(&self) -> bool {
+            self.mode() == Mode::Workspace
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn classify<'a>(
+            &'a self,
+            input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            self.classified.fetch_add(1, Ordering::SeqCst);
+            self.inputs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(input);
+            let before = match self.mode() {
+                Mode::FailingCapture => {
+                    let err = AgentError::new(ErrorKind::Tool, "the store is down");
+                    return Box::pin(std::future::ready(Err(err)));
+                }
+                Mode::Huge(bytes) => json!("\u{1}\"".repeat(bytes / 2)),
+                _ => json!({"n": self.state()}),
+            };
+            let target = TargetRef::new("counter:1").expect("a short target");
+            let classified = Classified::new(Reversibility::Irreversible, target)
+                .with_before(BeforeImage::inline(before));
+            Box::pin(std::future::ready(Ok(classified)))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            self.executed.fetch_add(1, Ordering::SeqCst);
+            self.state
+                .store(input["n"].as_i64().unwrap_or(0), Ordering::SeqCst);
+            if self.mode() == Mode::HangAfterWrite {
+                return Box::pin(std::future::pending());
+            }
+            Box::pin(std::future::ready(Ok(json!({"written": input["n"]}))))
+        }
+    }
+
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::{
+        AgentHarness, AgentTask, Approval, RevMode, Rule, ToolRules, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+
+    use crate::common::{ScriptedModel, answer, calls, report, runtime, tool_results};
+
+    /// The name of the capture activity in a history.
+    const CAPTURE: &str = "agent_tool_capture";
+
+    /// The name of the tool-call activity in a history.
+    const TOOL_CALL: &str = "agent_tool_call";
+
+    /// The marker of the phase 3 patch.
+    const COMPENSATION_MARKER: &str = "patch:agent_reversibility_compensation";
+
+    fn fresh_db() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("agent.db");
+        (dir, path)
+    }
+
+    /// One write of `n = 7`, then an answer.
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({"n": 7}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    /// A harness with `captor` and a ceiling of `ceiling`. `rule` decides
+    /// each write.
+    fn harness(captor: &Arc<Captor>, ceiling: RevMode, rule: Rule) -> AgentHarness {
+        harness_on(model(), captor, ceiling, rule)
+    }
+
+    /// A harness as [`harness`] whose model is `model`. A resumed run keeps
+    /// the script of the model across the crash.
+    fn harness_on(
+        model: Arc<ScriptedModel>,
+        captor: &Arc<Captor>,
+        ceiling: RevMode,
+        rule: Rule,
+    ) -> AgentHarness {
+        let tool: Arc<dyn Tool> = Arc::clone(captor) as Arc<dyn Tool>;
+        AgentHarness::new(model)
+            .tool(tool)
+            .policy(Arc::new(ToolRules::new().effect(ToolEffect::Write, rule)))
+            .reversibility_ceiling(ceiling)
+            .expect("the ceiling is allowed")
+    }
+
+    fn task(reversibility: Option<RevMode>) -> AgentTask {
+        let mut task = AgentTask::new("write the counter");
+        task.reversibility = reversibility;
+        task
+    }
+
+    /// The index of the first event of `events` that `pick` matches.
+    fn index_of(events: &[WorkflowEvent], pick: impl Fn(&WorkflowEvent) -> bool) -> Option<usize> {
+        events.iter().position(pick)
+    }
+
+    /// The activity id and the name of each scheduled activity.
+    fn scheduled(events: &[WorkflowEvent]) -> Vec<(String, String)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled {
+                    activity_id, name, ..
+                } => Some((activity_id.to_string(), name.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The number of activities named `name` that `events` schedule.
+    fn scheduled_count(events: &[WorkflowEvent], name: &str) -> usize {
+        scheduled(events).iter().filter(|(_, n)| n == name).count()
+    }
+
+    /// The outputs of each completed activity named `name`, in order.
+    fn outputs(events: &[WorkflowEvent], name: &str) -> Vec<Value> {
+        let ids: Vec<String> = scheduled(events)
+            .into_iter()
+            .filter(|(_, n)| n == name)
+            .map(|(id, _)| id)
+            .collect();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityCompleted {
+                    activity_id,
+                    output,
+                    ..
+                } if ids.contains(&activity_id.to_string()) => Some(output.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The number of markers named `marker` in `events`.
+    fn marker_count(events: &[WorkflowEvent], marker: &str) -> usize {
+        events
+            .iter()
+            .filter(|event| matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if name == marker))
+            .count()
+    }
+
+    /// Replay `events` strictly on a worker that holds `harness`.
+    async fn assert_replays(harness: AgentHarness, exec: ExecutionId, events: Vec<WorkflowEvent>) {
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness)
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    /// Run `task` on `db` until it completes. Each approval wait, such as
+    /// the table Ask of `Enforce`, is approved.
+    async fn run(
+        db: &Path,
+        harness: AgentHarness,
+        task: &AgentTask,
+    ) -> (ExecutionId, Vec<String>, Vec<WorkflowEvent>) {
+        let mut rt = runtime(db, harness);
+        let exec = sqlite::start(&mut rt, task).unwrap();
+        loop {
+            match rt.run_until_blocked(exec).await.unwrap() {
+                RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                    sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                state => {
+                    let results = tool_results(&report(state));
+                    return (exec, results, rt.load_history(exec).unwrap());
+                }
+            }
+        }
+    }
+
+    /// Issue #3036, the failing test first. The capture of a capturing
+    /// tool is recorded before its dispatch. A crash after `execute` wrote
+    /// the target loses nothing: the resumed run reads the recorded
+    /// capture, with the state before the write, and never captures again.
+    /// A capture inside the call would have read the state after the write
+    /// (O10).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_capture_is_recorded_before_dispatch_and_survives_a_crash_after_execute() {
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::HangAfterWrite);
+        let script = model();
+        let exec = {
+            let worker = harness_on(Arc::clone(&script), &captor, RevMode::Shadow, Rule::Allow);
+            let mut rt = runtime(&db, worker);
+            let exec = sqlite::start(&mut rt, &task(Some(RevMode::Shadow))).unwrap();
+            // The tool writes the target, then hangs. Dropping the drive
+            // leaves its task running, as a crash of the process does.
+            let drive = tokio::time::timeout(Duration::from_secs(2), rt.run_until_blocked(exec));
+            assert!(drive.await.is_err(), "the call hangs after its write");
+            exec
+        };
+        assert_eq!(captor.state(), 7, "the write landed before the crash");
+        assert_eq!((captor.classified(), captor.executed()), (1, 1));
+
+        // A new process opens the database, reclaims the call and resumes.
+        captor.set_mode(Mode::Plain);
+        let worker = harness_on(script, &captor, RevMode::Shadow, Rule::Allow);
+        let mut rt: SqliteRuntime = runtime(&db, worker);
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert_eq!(
+            (captor.classified(), captor.executed()),
+            (1, 1),
+            "the resume neither captures nor writes again"
+        );
+
+        let events = rt.load_history(exec).unwrap();
+        assert_eq!(marker_count(&events, COMPENSATION_MARKER), 1);
+        assert_eq!(scheduled_count(&events, CAPTURE), 1);
+        let captured = outputs(&events, CAPTURE);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0]["kind"], json!("classified"), "{}", captured[0]);
+        assert_eq!(
+            captured[0]["classified"]["before"]["value"],
+            json!({"n": 0}),
+            "the before-image is the state before the write: {}",
+            captured[0]
+        );
+        let ids = scheduled(&events);
+        let capture_id = ids.iter().find(|(_, n)| n == CAPTURE).unwrap().0.clone();
+        let completed = index_of(&events, |event| {
+            matches!(event, WorkflowEvent::ActivityCompleted { activity_id, .. } if activity_id.to_string() == capture_id)
+        })
+        .expect("the capture completed");
+        let dispatched = index_of(&events, |event| {
+            matches!(event, WorkflowEvent::ActivityScheduled { name, .. } if name == TOOL_CALL)
+        })
+        .expect("the call was dispatched");
+        assert!(completed < dispatched, "the capture is recorded first");
+        // The re-dispatched call may have acted, so it ends as unknown.
+        let called = outputs(&events, TOOL_CALL);
+        assert_eq!(called.len(), 1);
+        assert_eq!(called[0]["kind"], json!("unknown"), "{}", called[0]);
+        assert_eq!(
+            called[0]["unknown"]["cause"],
+            json!("rerun"),
+            "{}",
+            called[0]
+        );
+        assert_replays(harness(&captor, RevMode::Shadow, Rule::Allow), exec, events).await;
+    }
+
+    /// Issue #3036. A capture that fails runs nothing. The call ends as
+    /// `NoEffect`, and the model reads a fixed refusal.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_capture_runs_nothing() {
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::FailingCapture);
+        for ceiling in [RevMode::Shadow, RevMode::Enforce] {
+            let worker = harness(&captor, ceiling, Rule::Allow);
+            let (exec, results, events) = run(&db, worker, &task(Some(ceiling))).await;
+            assert_eq!(captor.executed(), 0, "{ceiling:?}");
+            assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "{ceiling:?}");
+            let captured = outputs(&events, CAPTURE);
+            assert_eq!(
+                captured,
+                [json!({"kind": "refused", "code": "capture_failed"})],
+                "{ceiling:?}"
+            );
+            assert!(results[0].contains("capture_failed"), "{results:?}");
+            assert_replays(harness(&captor, ceiling, Rule::Allow), exec, events).await;
+        }
+    }
+
+    /// Issue #3036, lesson (a). A capture that does not fit the cap runs
+    /// nothing. The before-image is escape-heavy, so its JSON is far longer
+    /// than its text. The default cap refuses it at the capture limit, below
+    /// the offload threshold. A small result cap refuses a smaller one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_capture_too_large_runs_nothing() {
+        let cases = [(0, 200_000), (4096, 2000)];
+        for (cap, bytes) in cases {
+            let (_dir, db) = fresh_db();
+            let captor = Captor::new(Mode::Huge(bytes));
+            let mut worker = harness(&captor, RevMode::Shadow, Rule::Allow);
+            if cap > 0 {
+                worker = worker.max_result_bytes(cap);
+            }
+            let (_, results, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+            assert_eq!(captor.executed(), 0, "cap {cap}");
+            assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "cap {cap}");
+            assert_eq!(
+                outputs(&events, CAPTURE),
+                [json!({"kind": "refused", "code": "capture_too_large"})],
+                "cap {cap}"
+            );
+            assert!(results[0].contains("capture_too_large"), "{results:?}");
+        }
+    }
+
+    /// Issue #3036. A workspace tool gets no capture: its before-image is
+    /// the head that the request carries.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_workspace_tool_gets_no_capture() {
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::Workspace);
+        let worker = harness(&captor, RevMode::Shadow, Rule::Allow);
+        let (_, _, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+        assert_eq!(marker_count(&events, COMPENSATION_MARKER), 1);
+        assert_eq!(scheduled_count(&events, CAPTURE), 0);
+        assert_eq!(captor.classified(), 0);
+        assert_eq!(captor.executed(), 1);
+    }
+
+    /// Hub section 5, criterion 1 (issue #3036). A run with no opt-in, an
+    /// explicit `Off` and an opt-in under an `Off` ceiling ask no phase 3
+    /// patch and schedule no capture. Their model turns record no capture
+    /// list.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_is_off_schedules_no_capture() {
+        let cases = [
+            (RevMode::Shadow, None),
+            (RevMode::Shadow, Some(RevMode::Off)),
+            (RevMode::Off, Some(RevMode::Shadow)),
+        ];
+        for (ceiling, opt_in) in cases {
+            let (_dir, db) = fresh_db();
+            let captor = Captor::new(Mode::Plain);
+            let worker = harness(&captor, ceiling, Rule::Allow);
+            let (exec, _, events) = run(&db, worker, &task(opt_in)).await;
+            assert_eq!(marker_count(&events, COMPENSATION_MARKER), 0);
+            assert_eq!(scheduled_count(&events, CAPTURE), 0);
+            assert_eq!((captor.classified(), captor.executed()), (0, 1));
+            for turn in outputs(&events, "agent_model_turn") {
+                assert!(turn.get("captures").is_none(), "{turn}");
+            }
+            assert_replays(harness(&captor, ceiling, Rule::Allow), exec, events).await;
+        }
+    }
+
+    /// Issue #3036. The capture runs after the approval gate, so it reads
+    /// the arguments of an `Edit`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_capture_runs_after_the_approval_gate() {
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::Plain);
+        let mut rt = runtime(&db, harness(&captor, RevMode::Shadow, Rule::Ask));
+        let exec = sqlite::start(&mut rt, &task(Some(RevMode::Shadow))).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the run waits on its approval");
+        };
+        assert_eq!(captor.classified(), 0, "no capture before the gate");
+        let edit = Approval::Edit {
+            arguments: json!({"n": 9}),
+        };
+        sqlite::decide(&mut rt, exec, &signal, &edit).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert_eq!(captor.inputs(), [json!({"n": 9})]);
+        assert_eq!(captor.state(), 9);
+        let events = rt.load_history(exec).unwrap();
+        assert_eq!(scheduled_count(&events, CAPTURE), 1);
+        assert_replays(harness(&captor, RevMode::Shadow, Rule::Ask), exec, events).await;
+    }
+
+    /// Issue #3036. A durable agent op reads the phase 3 patch at its start,
+    /// so its call is captured before the dispatch too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_agent_op_captures_before_the_dispatch() {
+        use autumn_harvest_agent::{AgentId, AgentOp, AgentProfile};
+
+        let (_dir, db) = fresh_db();
+        let captor = Captor::new(Mode::Plain);
+        let mut profile = AgentProfile::new("captor");
+        profile.reversibility = Some(RevMode::Shadow);
+        let worker = harness(&captor, RevMode::Shadow, Rule::Allow).agent(profile);
+        let mut rt = runtime(&db, worker);
+        let agent = AgentId::new("captor", "acct-1").unwrap();
+        sqlite::send(
+            &mut rt,
+            &agent,
+            &AgentOp::message("write the counter"),
+            None,
+        )
+        .unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        let events = rt.load_history(exec).unwrap();
+        assert_eq!(marker_count(&events, COMPENSATION_MARKER), 1);
+        let names: Vec<String> = scheduled(&events)
+            .into_iter()
+            .map(|(_, name)| name)
+            .filter(|name| name == CAPTURE || name == TOOL_CALL)
+            .collect();
+        assert_eq!(names, [CAPTURE, TOOL_CALL]);
+        assert_eq!((captor.classified(), captor.executed()), (1, 1));
     }
 }

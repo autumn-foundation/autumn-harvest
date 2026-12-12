@@ -37,9 +37,11 @@ use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
 use crate::reversibility::kernel::{CallPath, may_execute, refused_path};
 use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
 use crate::reversibility::{
-    BASE_VOCAB, CallClass, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind,
-    ReconcileRequest, Reconciled, RevMode, RevTurn, Waiver, WaiverRefused, check_ceiling,
-    check_waiver, confined, recheck, recorded_class, waived, with_run_rules, with_table,
+    BASE_VOCAB, CAPTURE_FAILED, CAPTURE_REFUSED, CAPTURE_TOO_LARGE, CallClass, CaptureRequest,
+    Captured, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind, ReconcileRequest,
+    Reconciled, RevMode, RevTurn, Waiver, WaiverRefused, capture_limit, check_capture,
+    check_ceiling, check_waiver, confined, recheck, recorded_class, waived, with_run_rules,
+    with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -1384,6 +1386,11 @@ impl AgentHarness {
             if request.interruptible {
                 turn.interruptible = self.interruptible_calls(&turn, &builtins);
             }
+            // Only a run that passed the phase 3 patch lists its captures,
+            // so any other turn keeps its bytes (issue #3036).
+            if request.rev.as_ref().is_some_and(|rev| rev.compensation) {
+                turn.captures = self.capturing_calls(&turn, &builtins);
+            }
             // The cache serves and keeps only an answer whose whole turn fits.
             // The check uses the turn before the cut below. A cached turn that
             // exceeds the cap would end every identical run as
@@ -1592,6 +1599,25 @@ impl AgentHarness {
                     .is_some_and(Tool::interruptible)
             })
             .collect()
+    }
+
+    /// The indexes of the calls of `turn` whose tool captures its target
+    /// before it runs (issue #3036). An unknown tool does not capture.
+    ///
+    /// A workspace tool is never listed. Its before-image is the pre-call
+    /// head that the request carries, so it needs no capture activity.
+    fn capturing_calls(&self, turn: &ModelTurn, builtins: &[Arc<dyn Tool>]) -> Vec<u32> {
+        let mut indexes = Vec::new();
+        for (index, call) in turn.calls().iter().enumerate() {
+            let captures = self
+                .visible(builtins)
+                .find(|tool| tool.name() == call.name)
+                .is_some_and(|tool| tool.captures() && !tool.uses_workspace());
+            if let (true, Ok(index)) = (captures, u32::try_from(index)) {
+                indexes.push(index);
+            }
+        }
+        indexes
     }
 
     /// Send `chat` to `client` within the model time budget, and send each
@@ -2317,6 +2343,107 @@ impl AgentHarness {
         outcome
     }
 
+    /// Capture one call before it runs (issue #3036).
+    ///
+    /// The activity repeats the harness checks of the call first: the
+    /// opt-in, the mandate, the tool name, the capture flag and the second
+    /// checks. Only then does it ask [`Tool::classify`], with the edited
+    /// arguments of the call. The capture gets no workspace and no
+    /// precondition.
+    ///
+    /// The result is a [`Captured`]. A refused check is a refusal with a
+    /// fixed code. So is a tool error that is not retryable. So is a capture
+    /// that breaks a rule of the shapes. A capture over [`capture_limit`] is
+    /// refused as [`CAPTURE_TOO_LARGE`], so its before-image is never
+    /// recorded. The workflow then runs nothing.
+    ///
+    /// # Errors
+    ///
+    /// A retryable [`ErrorKind`] and a capture past its budget return a
+    /// retryable error, so the retry policy of the activity runs it again.
+    /// The workflow reads a failed activity as a refusal.
+    pub async fn tool_capture(
+        &self,
+        request: CaptureRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Captured, String> {
+        let CaptureRequest { call: request } = request;
+        let mut builtins = self.builtins_labelled(
+            request.memory_scope.as_ref(),
+            std::iter::empty(),
+            &request.flow_labels,
+        );
+        if request.skill.is_some() {
+            builtins.push(Arc::new(SkillTool));
+        }
+        let name = request.call.name.clone();
+        let refused = |code: &str, why: &str| {
+            tracing::info!(tool = %name, reason = %why, code, "the capture was refused");
+            Ok(Captured::refused(code))
+        };
+        // Only an opted-in call is captured. The workflow sends the class
+        // bound of each such call.
+        let Some(rev) = request.rev.as_ref() else {
+            return refused(CAPTURE_REFUSED, "the call did not opt in");
+        };
+        if !permits(&builtins, request.allowed_tools.as_ref(), &name) {
+            return refused(CAPTURE_REFUSED, "the tool is not in the mandate");
+        }
+        let Some(tool) = self.visible(&builtins).find(|tool| tool.name() == name) else {
+            return refused(CAPTURE_REFUSED, "the tool is unknown");
+        };
+        // The turn listed the call, but the live tool can differ in a
+        // deploy. A tool that no longer captures runs nothing.
+        if !tool.captures() || tool.uses_workspace() {
+            return refused(CAPTURE_REFUSED, "the tool does not capture");
+        }
+        let live = recorded_class(Some(tool), rev.vocab);
+        if self.second_checks(tool, Some(&live), &request).is_some() {
+            return refused(CAPTURE_REFUSED, "a harness check refused the call");
+        }
+        // The capture keeps the cancel grace and the report reserve of its
+        // own attempt, as a reconcile does. A capture that ignores its
+        // cancellation then still ends inside `start_to_close`.
+        let budget = self.stage_budget(deadline, RECONCILE_RESERVE);
+        let call_cancel = cancel.child_token();
+        let call = request.call;
+        let ctx = ToolContext {
+            session_id: request.session_id,
+            step: request.step,
+            cancel: call_cancel.clone(),
+            deadline: deadline.map(|_| tokio::time::Instant::now() + budget),
+            principal: request.principal,
+            authorization_waits: request.authorization_waits,
+            approval: request.approval,
+            ..ToolContext::new(RunId::new(request.run_id), call.id)
+        };
+        let answer = bounded(tool.classify(call.arguments, &ctx), budget, &call_cancel).await;
+        match answer {
+            Ok(Ok(classified)) => {
+                if let Err(code) = check_capture(&classified) {
+                    return refused(code, "the capture breaks a rule of its shape");
+                }
+                let captured = Captured::classified(classified);
+                if crate::bounds::json_len(&captured) > capture_limit(self.max_result_bytes) {
+                    return refused(CAPTURE_TOO_LARGE, "the capture does not fit its limit");
+                }
+                Ok(captured)
+            }
+            Ok(Err(err)) if err.kind().is_retryable() => Err(ActivityFailure::retryable(
+                CAPTURE_FAILED_TYPE,
+                err.to_string(),
+            )
+            .into_error_payload()),
+            Ok(Err(err)) => refused(CAPTURE_FAILED, &err.to_string()),
+            Err(TimedOut) => Err(ActivityFailure::retryable(
+                CAPTURE_FAILED_TYPE,
+                format!("the capture did not finish within {budget:?}"),
+            )
+            .into_error_payload()),
+        }
+    }
+
     #[cfg(feature = "eval")]
     pub(crate) const fn workspace_store_opt(&self) -> Option<&WorkspaceStore> {
         self.workspace.as_ref()
@@ -2959,6 +3086,13 @@ impl Live<'_> {
 /// that ran past its budget (issue #3023). The retry policy of
 /// `agent_tool_reconcile` runs it again.
 pub const RECONCILE_FAILED: &str = "ReconcileFailed";
+
+/// The error type of a transient capture failure (issue #3036).
+///
+/// A capture past its budget gives it too. The retry policy of
+/// `agent_tool_capture` runs it again. The workflow reads a capture that
+/// still fails as a refusal, so the call runs nothing.
+pub const CAPTURE_FAILED_TYPE: &str = "CaptureFailed";
 
 /// The retryable failure of a workspace load or save over its time budget.
 /// The error type of a tool call whose workspace store timed out (issue
@@ -3634,6 +3768,7 @@ mod tests {
             interruptible: Vec::new(),
             classes: Vec::new(),
             waived: Vec::new(),
+            captures: Vec::new(),
         }
     }
 

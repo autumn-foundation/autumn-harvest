@@ -3562,6 +3562,7 @@ mod tests {
             mode: RevMode::Shadow,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3624,6 +3625,7 @@ mod tests {
             mode: RevMode::Shadow,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3674,6 +3676,7 @@ mod tests {
             mode: RevMode::Shadow,
             vocab: 1,
             unknown_outcome: false,
+            compensation: false,
         };
         let id = AgentId::new("support", "acct-1").unwrap();
         let profile = AgentProfile::new("support");
@@ -3723,6 +3726,7 @@ mod tests {
             mode,
             vocab: 1,
             unknown_outcome,
+            compensation: false,
         };
         let entry: crate::reversibility::Unresolved = serde_json::from_value(serde_json::json!({
             "signal": "tool_reconcile:0:0:c1",

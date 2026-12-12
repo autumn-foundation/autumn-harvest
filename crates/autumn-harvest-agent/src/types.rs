@@ -882,6 +882,14 @@ pub struct ModelTurn {
     /// drops it widens no grant. Phase 1 first sets it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waived: Vec<u32>,
+    /// The indexes of the calls of [`content`](Self::content) whose tool
+    /// captures its target before it runs (issue #3036). The workflow
+    /// schedules `agent_tool_capture` for each of them.
+    ///
+    /// Only a run that passed the phase 3 patch sets it. A workspace tool is
+    /// never listed, because the request already carries its before-image.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captures: Vec<u32>,
 }
 
 impl ModelTurn {
@@ -906,6 +914,7 @@ impl ModelTurn {
             cost_usd_micros: None,
             classes: Vec::new(),
             waived: Vec::new(),
+            captures: Vec::new(),
         }
     }
 
@@ -928,6 +937,7 @@ impl ModelTurn {
             cost_usd_micros: self.cost_usd_micros,
             classes: Vec::new(),
             waived: Vec::new(),
+            captures: Vec::new(),
         }
     }
 
@@ -1448,6 +1458,7 @@ mod tests {
             interruptible: Vec::new(),
             classes: Vec::new(),
             waived: Vec::new(),
+            captures: Vec::new(),
         };
         assert_eq!(turn.text(), "ab");
         let calls = turn.calls();

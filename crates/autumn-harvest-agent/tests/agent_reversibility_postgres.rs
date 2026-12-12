@@ -493,3 +493,138 @@ async fn a_pending_run_is_listed_by_its_attribute() {
         "each approved send ran once"
     );
 }
+
+/// A `Write` tool that captures its counter before each call (issue
+/// #3036).
+#[derive(Debug, Default)]
+struct Counter {
+    value: std::sync::atomic::AtomicI64,
+    captures: AtomicUsize,
+}
+
+impl autumn_harvest_agent::Tool for Counter {
+    fn name(&self) -> &'static str {
+        "count"
+    }
+
+    fn description(&self) -> &'static str {
+        "Set the counter."
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
+    }
+
+    fn captures(&self) -> bool {
+        true
+    }
+
+    fn classify<'a>(
+        &'a self,
+        _input: serde_json::Value,
+        _ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::reversibility::Classified, AgentError>,
+    > {
+        use autumn_harvest_agent::reversibility::{
+            BeforeImage, Classified, Reversibility, TargetRef,
+        };
+        self.captures.fetch_add(1, Ordering::SeqCst);
+        let before = json!({"n": self.value.load(Ordering::SeqCst)});
+        let target = TargetRef::new("counter:pg").expect("a short target");
+        let classified = Classified::new(Reversibility::Irreversible, target)
+            .with_before(BeforeImage::inline(before));
+        Box::pin(std::future::ready(Ok(classified)))
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: serde_json::Value,
+        _ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+        self.value
+            .store(input["n"].as_i64().unwrap_or(0), Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(json!("set"))))
+    }
+}
+
+/// Issue #3036. On a Postgres worker, an opted-in run records the
+/// `agent_tool_capture` result before it dispatches the call. The capture
+/// holds the counter before the write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_capture_is_recorded_before_the_dispatch_on_postgres() {
+    let (url, _container) = database().await;
+    let queue = unique("rev-capture");
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let pg = PostgresAgents::single(pool(&url)).with_queue(&queue);
+    let counter = Arc::new(Counter::default());
+    let model = ScriptedModel::new(vec![
+        calls(&[("c1", "count", json!({"n": 5}))], 3),
+        common::answer("done", 1),
+    ]);
+    let harness = AgentHarness::new(model)
+        .tool(Arc::clone(&counter) as Arc<dyn autumn_harvest_agent::Tool>)
+        .policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+        ))
+        .reversibility_ceiling(RevMode::Shadow)
+        .expect("a Shadow ceiling");
+    let _worker = run_worker(&url, &[&queue, ACTIVITY_QUEUE], harness);
+    let mut task = AgentTask::new("Set the counter.");
+    task.reversibility = Some(RevMode::Shadow);
+    let exec = postgres::start(&pg, &task).await.unwrap();
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    loop {
+        match postgres::wait_run(&pg, exec, LIMIT).await.unwrap() {
+            RunState::Completed(_) => break,
+            RunState::WaitingSignal(_) | RunState::Running => {}
+            other => panic!("the run should complete: {other:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run did not end"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(counter.captures.load(Ordering::SeqCst), 1);
+    assert_eq!(counter.value.load(Ordering::SeqCst), 5);
+
+    let events = store::load_history(&mut conn, exec).await.unwrap().events;
+    let mut capture_id = None;
+    let mut captured = None;
+    let mut order = Vec::new();
+    for event in &events {
+        match event {
+            WorkflowEvent::ActivityScheduled {
+                activity_id, name, ..
+            } if name == "agent_tool_capture" || name == TOOL_CALL => {
+                order.push(name.clone());
+                if name == "agent_tool_capture" {
+                    capture_id = Some(*activity_id);
+                }
+            }
+            WorkflowEvent::ActivityCompleted {
+                activity_id,
+                output,
+                ..
+            } if Some(*activity_id) == capture_id => {
+                order.push("capture_completed".to_owned());
+                captured = Some(output.clone());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        order,
+        ["agent_tool_capture", "capture_completed", TOOL_CALL],
+        "the capture is recorded before the dispatch"
+    );
+    let captured = captured.expect("the capture completed");
+    assert_eq!(captured["kind"], json!("classified"), "{captured}");
+    assert_eq!(captured["classified"]["before"]["value"], json!({"n": 0}));
+}

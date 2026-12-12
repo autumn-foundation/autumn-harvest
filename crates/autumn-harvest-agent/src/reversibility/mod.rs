@@ -120,6 +120,10 @@
 //!   (V17). It fills [`Classified`] and [`UndoToken`] in place, and adds
 //!   [`Executed`], [`CompensationStatus`] and the undo signal payloads
 //!   [`UndoRequest`] and [`TreeUndoRequest`].
+//! - A run that passed the `agent_reversibility_compensation` patch records
+//!   a capture before each call of a tool with `captures()` (issue #3036).
+//!   [`CaptureRequest`] is the input of `agent_tool_capture`, and
+//!   [`Captured`] its result. A refused or oversized capture runs nothing.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -128,6 +132,9 @@
 
 mod builtin;
 mod call;
+mod capture;
+#[cfg(test)]
+mod capture_tests;
 #[cfg(test)]
 mod carrier_tests;
 mod class;
@@ -167,6 +174,11 @@ pub use builtin::{
 };
 pub use call::{EXCEEDS_BOUND, UNREADABLE_BOUND};
 pub(crate) use call::{recheck, rev_call};
+pub use capture::{
+    CAPTURE_FAILED, CAPTURE_INVALID, CAPTURE_REFUSED, CAPTURE_TOO_LARGE, CaptureRequest, Captured,
+    MAX_CAPTURE_BYTES, capture_limit,
+};
+pub(crate) use capture::{check as check_capture, read as read_capture, refusal_text};
 pub use class::{Basis, CallClass, Residue, Reversibility};
 pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
 pub use demotion::{

@@ -297,6 +297,7 @@ fn a_model_turn_request_omits_an_unset_turn_input() {
             attended: true,
             waivers: Box::new([sample_waiver()]),
             speculative: false,
+            compensation: false,
         }),
         ..request
     };
