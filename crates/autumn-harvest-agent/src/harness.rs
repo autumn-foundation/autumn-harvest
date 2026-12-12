@@ -3889,6 +3889,8 @@ mod admission;
 mod compensate;
 mod discard;
 
+pub(crate) use compensate::{Attempt, Caller};
+
 #[cfg(test)]
 mod tests {
     use super::*;

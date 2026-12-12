@@ -30,7 +30,7 @@
 //! rules. Input, history and output hold refs, statuses and timestamps
 //! only. The token and the forward call stay in the source run.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
 
 use autumn_harvest::error::HarvestError;
@@ -39,14 +39,16 @@ use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::prelude::*;
 use tokio_util::sync::CancellationToken;
 
-use crate::reversibility::compensation::{Fold, requested_calls};
+use crate::authorization::{self, AskStep, DEFAULT_AUTHORIZATION_TIMEOUT_SECS, ResumeStep};
+use crate::reversibility::compensation::{Fold, requested};
 use crate::reversibility::kernel::{Pass, pass_runs, pass_step};
 use crate::reversibility::{
     Admission, AdmitPass, AdmitRequest, COMPENSATION_ATTR, COMPENSATIONS_PER_RUN, CallRef,
     CloseRequest, Closed, CompensateRequest, Compensated, CompensationInput, CompensationReport,
-    CompensationStatus, MAX_ADMIT_CALLS, MAX_QUEUED_CALLS, UNDO_REQUEST_TREE,
+    CompensationStatus, MAX_ADMIT_CALLS, MAX_QUEUED_CALLS, UNDO_REQUEST_TREE, UndoPark,
+    undo_authorization_name,
 };
-use crate::workflow::{agent_tool_compensate_info, harness};
+use crate::workflow::{agent_tool_compensate_info, await_answer, harness};
 
 /// The state of one run of [`agent_compensation`]. Each field is rebuilt
 /// from history on replay, and the continue-as-new input carries it.
@@ -65,6 +67,9 @@ struct TreeRun {
     clock: Option<Timestamp>,
     /// The compensate activities of this run.
     compensations: u32,
+    /// The named calls that a person asked to undo (issue #3050). Their
+    /// compensation may wait for the user to connect an account.
+    attended: BTreeSet<CallRef>,
 }
 
 impl TreeRun {
@@ -82,6 +87,20 @@ impl TreeRun {
             close_by: input.close_by,
             clock: input.clock,
             compensations: 0,
+            attended: input.attended.into_iter().collect(),
+        }
+    }
+
+    /// Take the requests `payloads`: queue their calls, and mark each call
+    /// that a person asked for (issue #3050). A full queue takes no call,
+    /// so the marks stay within the bound of the queue.
+    fn take(&mut self, payloads: Vec<serde_json::Value>) {
+        let (calls, attended) = requested(payloads);
+        self.queue(calls);
+        for call in attended {
+            if self.queued.contains(&call) {
+                self.attended.insert(call);
+            }
         }
     }
 
@@ -160,6 +179,7 @@ impl TreeRun {
         input.queued = self.queued.iter().cloned().collect();
         input.close_by = self.close_by;
         input.clock = self.clock;
+        input.attended = self.attended.iter().cloned().collect();
         input
     }
 
@@ -194,7 +214,7 @@ pub async fn agent_compensation(
     let drained = ctx
         .drain_signals_raw(UNDO_REQUEST_TREE)
         .map_err(|err| err.to_string())?;
-    run.queue(requested_calls(drained));
+    run.take(drained);
     // An operator lists the runs of one tree by this attribute. The upsert
     // appends no event. It follows the first drain. A signal that waits at
     // the cursor makes the cycle read as a replay, and a replay drops the
@@ -207,7 +227,7 @@ pub async fn agent_compensation(
         let drained = ctx
             .drain_signals_raw(UNDO_REQUEST_TREE)
             .map_err(|err| err.to_string())?;
-        run.queue(requested_calls(drained));
+        run.take(drained);
         if run.queued.is_empty() {
             let Some(wait) = run.wait() else {
                 return Ok(run.report());
@@ -220,7 +240,7 @@ pub async fn agent_compensation(
                 close(ctx, &mut run).await?;
                 return Ok(run.report());
             };
-            run.queue(requested_calls(vec![payload]));
+            run.take(vec![payload]);
             continue;
         }
         let request = AdmitRequest::new(run.root.clone(), run.batch());
@@ -286,6 +306,7 @@ async fn compensate_pass(
     admitted: AdmitPass,
 ) -> Result<Ended, String> {
     let mut pass = Pass::Running;
+    let attended = run.attended.contains(&admitted.named);
     for step in admitted.steps {
         if !pass_runs(pass) {
             break;
@@ -302,8 +323,8 @@ async fn compensate_pass(
             status
         } else {
             run.admit(&step.call, step.valid_until);
-            let status = compensate(ctx, &run.root, &step.call).await?;
-            run.compensations = run.compensations.saturating_add(1);
+            let (status, activities) = compensate(ctx, &run.root, &step.call, attended).await?;
+            run.compensations = run.compensations.saturating_add(activities);
             run.record(&step.call, status.clone());
             status
         };
@@ -315,11 +336,30 @@ async fn compensate_pass(
     if admitted.cut && pass_runs(pass) {
         Ok(Ended::Again(admitted.named))
     } else {
+        // A named call that no request queues again needs no mark. So the
+        // marks stay within the bound of the queue (issue #3050).
+        if !run.queued.contains(&admitted.named) {
+            run.attended.remove(&admitted.named);
+        }
         Ok(Ended::Done)
     }
 }
 
-/// Run one `agent_tool_compensate` for `call` and read its status.
+/// Run one `agent_tool_compensate` for `call` and read its status. Returns
+/// the status and the number of compensate activities that ran.
+///
+/// The inverse runs under the recorded principal of the forward call. When
+/// it raises `authorization_required` and a person asked for the undo
+/// (`attended`), the run parks on [`undo_authorization_name`] of the call
+/// (issue #3050). The harness sends the notice to the end user of the
+/// forward call, so this history holds no request and no end user.
+/// `Connected` runs the inverse again on a new activity. The tool asks
+/// before it acts, so the re-run never runs an inverse twice (V13). The
+/// kernel bounds the waits.
+///
+/// An unattended undo records `NeedsAuthorization`, and so does any other
+/// end of a wait. That status leaves the token open, so a later request
+/// can compensate it.
 ///
 /// # Errors
 ///
@@ -330,18 +370,38 @@ async fn compensate(
     ctx: &WorkflowContext,
     root: &str,
     call: &CallRef,
-) -> Result<CompensationStatus, String> {
-    let request = CompensateRequest::new(root, call.clone());
-    match ctx
-        .execute_activity::<_, serde_json::Value>(&agent_tool_compensate_info(), request)
-        .await
-    {
-        Ok(result) => Ok(serde_json::from_value::<Compensated>(result)
-            .map_or(CompensationStatus::InDoubt, |ended| ended.status)),
-        Err(HarvestError::PayloadTooLarge { .. } | HarvestError::PayloadTooDeep { .. }) => {
-            Ok(CompensationStatus::InDoubt)
+    attended: bool,
+) -> Result<(CompensationStatus, u32), String> {
+    let mut wait = 0;
+    let mut activities: u32 = 0;
+    loop {
+        let parks = authorization::ask_step(wait, attended) == AskStep::Wait;
+        let park = parks.then(|| UndoPark::new(wait, DEFAULT_AUTHORIZATION_TIMEOUT_SECS));
+        let request = CompensateRequest::new(root, call.clone()).with_park(park);
+        let in_doubt = Compensated::new(CompensationStatus::InDoubt);
+        let ended = match ctx
+            .execute_activity::<_, serde_json::Value>(&agent_tool_compensate_info(), request)
+            .await
+        {
+            Ok(result) => serde_json::from_value::<Compensated>(result).unwrap_or(in_doubt),
+            Err(HarvestError::PayloadTooLarge { .. } | HarvestError::PayloadTooDeep { .. }) => {
+                in_doubt
+            }
+            Err(other) => return Err(other.to_string()),
+        };
+        activities = activities.saturating_add(1);
+        if !(ended.parked && parks) {
+            return Ok((ended.status, activities));
         }
-        Err(other) => Err(other.to_string()),
+        let name = undo_authorization_name(call, wait);
+        let timeout = DEFAULT_AUTHORIZATION_TIMEOUT_SECS;
+        let (end, _) = await_answer(ctx, false, &name, timeout).await?;
+        match authorization::resume_step(end) {
+            ResumeStep::Retry => wait = wait.saturating_add(1),
+            ResumeStep::Refuse => {
+                return Ok((CompensationStatus::NeedsAuthorization, activities));
+            }
+        }
     }
 }
 

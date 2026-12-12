@@ -411,3 +411,28 @@ fn a_recorded_result_decodes_to_the_same_value() {
     assert_eq!(newer.status, CompensationStatus::Unknown);
     assert!(newer.status.settles());
 }
+
+/// Issue #3050, lessons a and e. A parked result fits the outcome envelope
+/// and keeps its flag across a decode. A result that is not parked and a
+/// request with no wait write no new field, so their bytes do not change.
+#[test]
+fn a_parked_result_fits_and_an_unattended_request_keeps_its_bytes() {
+    let parked = serde_json::to_string(&Compensated::parked()).expect("it encodes");
+    assert!(
+        parked.len() as u64 <= super::MAX_COMPENSATED_BYTES,
+        "{parked}"
+    );
+    let back: Compensated = serde_json::from_str(&parked).expect("it decodes");
+    assert_eq!(back, Compensated::parked());
+    let plain =
+        serde_json::to_value(Compensated::new(CompensationStatus::Restored)).expect("it encodes");
+    assert_eq!(plain, json!({"status": {"kind": "restored"}}));
+
+    let unattended = serde_json::to_value(request()).expect("it encodes");
+    assert_eq!(unattended.get("park"), None, "{unattended}");
+    let attended = request().with_park(Some(super::UndoPark::new(1, 60)));
+    let wire = serde_json::to_value(&attended).expect("it encodes");
+    assert_eq!(wire["park"], json!({"waits": 1, "timeout_secs": 60}));
+    let back: CompensateRequest = serde_json::from_value(wire).expect("it decodes");
+    assert_eq!(back, attended);
+}

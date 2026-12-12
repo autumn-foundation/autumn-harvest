@@ -58,11 +58,24 @@ pub fn undo_place(name: &str) -> Option<(u32, usize, String)> {
 /// The signal name that answers wait `wait` of the compensation of
 /// `call_ref`.
 ///
-/// A live run passes the ref `{round}:{position}:{call_id}` of the call.
-/// The name holds refs only, never a requester or tool text.
+/// The harness passes the ref of [`undo_authorization_name`]. The name
+/// holds refs only, never a requester or tool text.
 #[must_use]
 pub fn undo_authorization_signal(call_ref: &str, wait: u32) -> String {
     format!("{UNDO_AUTHORIZATION_PREFIX}{call_ref}:{wait}")
+}
+
+/// The signal name that answers wait `wait` of the compensation of `call`
+/// (issue #3050).
+///
+/// The call ref is `{exec}:{step}:{call_id}`, so the name is the same for a
+/// live run and for a post-terminal run. The run that waits receives the
+/// answer. A call id may hold a colon, and the wait comes last, so the
+/// name stays unique.
+#[must_use]
+pub fn undo_authorization_name(call: &CallRef, wait: u32) -> String {
+    let call_ref = format!("{}:{}:{}", call.exec, call.step, call.call_id);
+    undo_authorization_signal(&call_ref, wait)
 }
 
 /// The payload of an [`undo_signal`] (issue #3035).

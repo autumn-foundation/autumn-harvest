@@ -144,6 +144,8 @@
 //! [`Tool::fence`]: crate::tool::Tool::fence
 //! [`Tool::fence_case`]: crate::tool::Tool::fence_case
 
+#[cfg(all(test, feature = "sqlite"))]
+mod authorization_tests;
 mod builtin;
 mod call;
 mod capture;
@@ -222,7 +224,7 @@ pub(crate) use compensate::Forward;
 pub use compensate::{
     COMPENSATE_ATTEMPTS, COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated, EFFECT_WIDER,
     KEY_MISMATCH, LABELS_CHANGED, MAX_COMPENSATED_BYTES, NOT_OPTED_IN, SOURCE_UNREADABLE,
-    TARGET_INVALID, TOOL_MISSING, TOOL_REFUSED, UNDO_SOURCE_MISSING,
+    TARGET_INVALID, TOOL_MISSING, TOOL_REFUSED, UNDO_SOURCE_MISSING, UndoPark,
 };
 pub(crate) use compensate::{FindForward, from_tool as compensation_from_tool};
 pub use compensation::{
@@ -290,7 +292,7 @@ pub use undo::{
 };
 pub use undo_signal::{
     CallRef, SIGNAL_TOOL_UNDO, TreeUndoRequest, UNDO_REQUEST_TREE, UndoRequest,
-    undo_authorization_signal, undo_signal,
+    undo_authorization_name, undo_authorization_signal, undo_signal,
 };
 pub use unit::{Phase, Role};
 pub use waiver::{

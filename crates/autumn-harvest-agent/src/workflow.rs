@@ -58,8 +58,8 @@ use crate::fan_out_plan::{Fit, Step, fan_out_plan};
 use crate::flow::Released;
 use crate::followup::{self, FOLLOWUP_TOOL, Followups, Planned};
 use crate::harness::{
-    AgentHarness, CacheTenant, REASON_CUT_BYTES, TRUNCATED, cut_bytes, max_tool_result_bytes,
-    truncate, truncate_flagged,
+    AgentHarness, Attempt, CacheTenant, Caller, REASON_CUT_BYTES, TRUNCATED, cut_bytes,
+    max_tool_result_bytes, truncate, truncate_flagged,
 };
 use crate::heartbeat::{HeartbeatTask, agent_heartbeat_info};
 use crate::loop_guard::{LoopTracker, LoopVerdict, warning_note};
@@ -91,10 +91,10 @@ use crate::reversibility::{
     CaptureRequest, Captured, Case, Classified, CompensateRequest, Compensated, CompensationStatus,
     Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own, ReconcileRequest, RevCounters,
     RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE, UNKNOWN_OUTCOME_ATTR, UndoIntent,
-    UndoRequest, UndoToken, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds,
-    demote, found_with_undo, is_demoted, mandate_waivers, merged, native_key, read_capture,
+    UndoPark, UndoRequest, UndoToken, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource,
+    bounds, demote, found_with_undo, is_demoted, mandate_waivers, merged, native_key, read_capture,
     read_mode, read_turn, reconcile_signal, refusal_text, rev_call, routes_to_effect, run_rule,
-    segment_waivers, table_term, workflow_run,
+    segment_waivers, table_term, undo_authorization_name, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -884,7 +884,7 @@ async fn drive_tree(
         // cancel alone compensates nothing.
         let ends = stop != AgentStop::Completed || progress.followup.is_none();
         if ends && speculative(task) && tree.mode.compensation {
-            end_compensation(ctx, tree, progress).await?;
+            end_compensation(ctx, tree, progress, UndoWaits::of(run)).await?;
         }
         // A `NotLanded` of an unfenced token reads its target again before
         // the run ends (issue #3042). A run with no such status waits on no
@@ -1153,7 +1153,12 @@ pub(crate) async fn run_segment(
             }
         }
         // The note of a live undo reaches the model in this turn (issue #3041).
-        add_undo_note(ctx, progress, tree).await?;
+        // An interrupt can end its connect wait (issue #3050).
+        let interrupted = progress.interrupted;
+        add_undo_note(ctx, UndoWaits::of(run), progress, tree).await?;
+        if progress.interrupted && !interrupted {
+            return Ok(AgentStop::Interrupted);
+        }
         // A delegation adds the child usage after a turn. A tree over its cap
         // makes no further call. A run with no delegation never starts a turn
         // over its cap, so this check changes nothing for it.
@@ -3699,12 +3704,13 @@ async fn reconcile_call(
 /// Returns the error of [`live_undo`].
 async fn add_undo_note(
     ctx: &WorkflowContext,
+    waits: UndoWaits,
     progress: &mut Progress,
     tree: &mut Tree,
 ) -> Result<(), String> {
     if tree.mode.compensation
         && !tree.registry.is_empty()
-        && let Some(note) = live_undo(ctx, tree, progress).await?
+        && let Some(note) = live_undo(ctx, tree, progress, waits).await?
     {
         progress
             .messages
@@ -3732,6 +3738,7 @@ async fn live_undo(
     ctx: &WorkflowContext,
     tree: &mut Tree,
     progress: &mut Progress,
+    waits: UndoWaits,
 ) -> Result<Option<String>, String> {
     let mut named: Option<usize> = None;
     for (index, name) in tree.registry.names() {
@@ -3746,7 +3753,7 @@ async fn live_undo(
         }
     }
     let (mut lines, stopped) = match named {
-        Some(named) => compensate_suffix(ctx, tree, progress, named).await?,
+        Some(named) => compensate_suffix(ctx, tree, progress, named, waits).await?,
         None if expired.is_empty() => return Ok(None),
         None => (Vec::new(), false),
     };
@@ -3782,11 +3789,12 @@ async fn end_compensation(
     ctx: &WorkflowContext,
     tree: &mut Tree,
     progress: &mut Progress,
+    waits: UndoWaits,
 ) -> Result<(), String> {
     let Some(oldest) = tree.registry.oldest_open() else {
         return Ok(());
     };
-    let (lines, _) = compensate_suffix(ctx, tree, progress, oldest).await?;
+    let (lines, _) = compensate_suffix(ctx, tree, progress, oldest, waits).await?;
     for line in &lines {
         tracing::info!(
             call = %line.call_id,
@@ -3875,6 +3883,7 @@ async fn compensate_suffix(
     tree: &mut Tree,
     progress: &mut Progress,
     named: usize,
+    waits: UndoWaits,
 ) -> Result<(Vec<NoteLine>, bool), String> {
     let steps = match tree.registry.plan(named, &tree.unit) {
         Plan::Steps(steps) => steps,
@@ -3907,7 +3916,8 @@ async fn compensate_suffix(
         let status = if let Some(settled) = tree.registry.settled(index) {
             settled
         } else {
-            let status = suffix_step(ctx, &root, &entry, (&mut walk, &mut *progress)).await?;
+            let status =
+                suffix_step(ctx, &root, &entry, (&mut walk, &mut *progress), waits).await?;
             tree.registry.record(index, &status);
             status
         };
@@ -3940,6 +3950,7 @@ async fn suffix_step(
     root: &str,
     entry: &RegistryEntry,
     (walk, progress): (&mut HeadWalk, &mut Progress),
+    waits: UndoWaits,
 ) -> Result<CompensationStatus, String> {
     if let Some(link) = &entry.link
         && !walk.admits(link)
@@ -3952,7 +3963,7 @@ async fn suffix_step(
         return Ok(restore_held(progress, held));
     }
     let status = match (entry.token, entry.bounded) {
-        (true, true) => compensate_entry(ctx, root, entry).await?,
+        (true, true) => compensate_waiting(ctx, root, entry, waits, progress).await?,
         (true, false) => CompensationStatus::Expired,
         (false, _) => CompensationStatus::Restored,
     };
@@ -4023,19 +4034,105 @@ async fn compensate_entry(
     entry: &RegistryEntry,
 ) -> Result<CompensationStatus, String> {
     let request = CompensateRequest::new(root, CallRef::new(root, entry.step, &entry.call_id));
+    Ok(run_compensate(ctx, request).await?.status)
+}
+
+/// Run one `agent_tool_compensate` activity for `request` and read its
+/// result (issue #3041).
+///
+/// A failed, timed-out or unscheduled activity, and a result that does not
+/// decode, read as `InDoubt`, and never as parked.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed activity, such as a cancel.
+async fn run_compensate(
+    ctx: &WorkflowContext,
+    request: CompensateRequest,
+) -> Result<Compensated, String> {
+    let in_doubt = Compensated::new(CompensationStatus::InDoubt);
     match ctx
         .execute_activity::<_, serde_json::Value>(&agent_tool_compensate_info(), request)
         .await
     {
-        Ok(result) => Ok(serde_json::from_value::<Compensated>(result)
-            .map_or(CompensationStatus::InDoubt, |ended| ended.status)),
+        Ok(result) => Ok(serde_json::from_value::<Compensated>(result).unwrap_or(in_doubt)),
         Err(
             HarvestError::ActivityFailed { .. }
             | HarvestError::Timeout { .. }
             | HarvestError::PayloadTooLarge { .. }
             | HarvestError::PayloadTooDeep { .. },
-        ) => Ok(CompensationStatus::InDoubt),
+        ) => Ok(in_doubt),
         Err(other) => Err(other.to_string()),
+    }
+}
+
+/// Whether a live run can wait for a person to connect an account, and
+/// how (issue #3050).
+#[derive(Debug, Clone, Copy)]
+struct UndoWaits {
+    /// A person can answer: the run is no probe, and it is not unattended.
+    can_wait: bool,
+    /// The run is a segment of a durable agent, so an interrupt ends a wait.
+    live: bool,
+    /// How long one wait lasts, in seconds.
+    timeout_secs: u64,
+}
+
+impl UndoWaits {
+    /// The waits of `run`. They follow the rule of a forward call.
+    const fn of(run: Run<'_>) -> Self {
+        Self {
+            can_wait: run.task.probe.is_none() && !run.task.unattended,
+            live: run.live,
+            timeout_secs: run.task.authorization_timeout_secs,
+        }
+    }
+}
+
+/// Compensate `entry` in the tree of `root`, and wait for a person when
+/// the inverse needs a connected account (issue #3050).
+///
+/// The inverse runs under the recorded principal of the forward call. When
+/// it raises `authorization_required`, a run that `waits` lets wait parks
+/// on [`undo_authorization_name`] of the call. The harness sends the
+/// notice to the end user of the forward call. `Connected` runs the
+/// inverse again on a new activity. The tool asks before it acts, so the
+/// re-run never runs an inverse twice (V13). The kernel bounds the waits.
+///
+/// A run that cannot wait records `NeedsAuthorization`, and so does any
+/// other end of a wait. That status leaves the token open. An interrupt
+/// of a durable agent ends the wait and marks the op as interrupted.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed activity, such as a cancel.
+async fn compensate_waiting(
+    ctx: &WorkflowContext,
+    root: &str,
+    entry: &RegistryEntry,
+    waits: UndoWaits,
+    progress: &mut Progress,
+) -> Result<CompensationStatus, String> {
+    let call = CallRef::new(root, entry.step, &entry.call_id);
+    let mut wait = 0;
+    loop {
+        let parks = authorization::ask_step(wait, waits.can_wait) == AskStep::Wait;
+        let park = parks.then(|| UndoPark::new(wait, waits.timeout_secs));
+        let request = CompensateRequest::new(root, call.clone()).with_park(park);
+        let ended = run_compensate(ctx, request).await?;
+        if !(ended.parked && parks && authorization_gate(ctx)?) {
+            return Ok(ended.status);
+        }
+        let name = undo_authorization_name(&call, wait);
+        let (end, _) = await_answer(ctx, waits.live, &name, waits.timeout_secs).await?;
+        if end == WaitEnd::Interrupted {
+            progress.interrupted = true;
+            return Ok(CompensationStatus::NeedsAuthorization);
+        }
+        match authorization::resume_step(end) {
+            ResumeStep::Retry => wait = wait.saturating_add(1),
+            ResumeStep::Refuse => return Ok(CompensationStatus::NeedsAuthorization),
+        }
     }
 }
 
@@ -4270,7 +4367,6 @@ async fn await_authorization(
         wait.waits,
         &wait.call.id,
     );
-    let timeout = Duration::from_secs(task.authorization_timeout_secs);
     let parked = ParkedAuthorization {
         run_id: RunId::new(progress.run_id.clone()),
         execution_id: ctx.execution_id(),
@@ -4296,7 +4392,24 @@ async fn await_authorization(
                 .await,
         )?;
     }
-    let payload = if run.live {
+    await_answer(ctx, run.live, &name, task.authorization_timeout_secs).await
+}
+
+/// Wait for the answer to the connect wait `name`, for at most
+/// `timeout_secs` seconds, and read how the wait ended (issues #2954 and
+/// #3050).
+///
+/// Returns how the wait ended, and the text for the model when the call
+/// does not run again. A `live` run, a durable agent, also races an
+/// interrupt and shows the status `waiting_authorization`.
+pub(crate) async fn await_answer(
+    ctx: &WorkflowContext,
+    live: bool,
+    name: &str,
+    timeout_secs: u64,
+) -> Result<(WaitEnd, String), String> {
+    let timeout = Duration::from_secs(timeout_secs);
+    let payload = if live {
         let status = |name: &str| {
             let attrs = [("agent_status".to_owned(), Some(serde_json::json!(name)))];
             if let Err(err) = ctx.upsert_search_attrs(attrs) {
@@ -4306,7 +4419,7 @@ async fn await_authorization(
         status("waiting_authorization");
         let winner = ctx
             .race()
-            .signal(&name)
+            .signal(name)
             .signal(INTERRUPT_SIGNAL)
             .timer(timeout)
             .run()
@@ -4319,7 +4432,7 @@ async fn await_authorization(
             _ => None,
         }
     } else {
-        ctx.receive_signal_timeout(&name, timeout)
+        ctx.receive_signal_timeout(name, timeout)
             .await
             .map_err(|err| err.to_string())?
     };
@@ -4335,10 +4448,7 @@ async fn await_authorization(
         ),
         Decision::TimedOut => (
             WaitEnd::TimedOut,
-            format!(
-                "no answer arrived within {}s",
-                task.authorization_timeout_secs
-            ),
+            format!("no answer arrived within {timeout_secs}s"),
         ),
     })
 }
@@ -6094,12 +6204,20 @@ pub(crate) async fn tool_compensate_in(
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
-    let call = harness.tool_compensate_with_starts(
-        request,
-        cancel.clone(),
+    // The run that waits for a connect answer is the run of this activity,
+    // never a run that the input names (issue #3050).
+    let caller = Caller {
+        execution_id: ctx.execution_id(),
+        agent_id: (ctx.workflow_type() == AGENT_WORKFLOW_NAME)
+            .then(|| AgentId::parse(ctx.workflow_id()).ok())
+            .flatten(),
+    };
+    let attempt = Attempt {
+        cancel: cancel.clone(),
         deadline,
-        ctx.earlier_starts(),
-    );
+        earlier_starts: ctx.earlier_starts(),
+    };
+    let call = harness.tool_compensate_for(request, Some(caller), attempt);
     forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
 }
 

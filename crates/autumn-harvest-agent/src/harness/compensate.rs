@@ -9,6 +9,9 @@
 use tokio_util::sync::CancellationToken;
 
 use super::{AgentHarness, RECONCILE_RESERVE, TimedOut, bounded, permits};
+use crate::agent::AgentId;
+use crate::authorization::{self, AskStep, AuthorizationRequest};
+use crate::delivery::ParkedAuthorization;
 use crate::error::ErrorKind;
 use crate::flow::call_labels;
 use crate::message::RunId;
@@ -19,9 +22,11 @@ use crate::reversibility::{
     COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated, CompensationStatus, EFFECT_WIDER,
     KEY_MISMATCH, LABELS_CHANGED, NOT_OPTED_IN, SOURCE_UNREADABLE, TARGET_INVALID, TOOL_MISSING,
     TOOL_REFUSED, UNDO_SOURCE_MISSING, UndoToken, compensation_from_tool, effect_key,
+    undo_authorization_name,
 };
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use crate::types::ToolCallRequest;
+use autumn_harvest::ExecutionId;
 use autumn_harvest::failure::{ActivityFailure, IntoActivityErrorString};
 use autumn_harvest::time::Timestamp;
 
@@ -59,6 +64,37 @@ impl AgentHarness {
         deadline: Option<tokio::time::Instant>,
         earlier_starts: u32,
     ) -> Result<Compensated, String> {
+        let attempt = Attempt {
+            cancel,
+            deadline,
+            earlier_starts,
+        };
+        self.tool_compensate_for(request, None, attempt).await
+    }
+
+    /// The body of the `agent_tool_compensate` activity of the run `caller`
+    /// (issue #3050).
+    ///
+    /// It does what
+    /// [`tool_compensate_with_starts`](Self::tool_compensate_with_starts)
+    /// does. An inverse that raises `authorization_required` asks a person
+    /// only when the request carries an [`UndoPark`](crate::reversibility::UndoPark) and `caller` names the
+    /// run that waits. The harness then sends one notice to the end user of
+    /// the recorded forward call, for the signal
+    /// [`undo_authorization_name`] of the call. The result is
+    /// [`Compensated::parked`]. Every other ask records `NeedsAuthorization`
+    /// and leaves the token open.
+    pub(crate) async fn tool_compensate_for(
+        &self,
+        request: CompensateRequest,
+        caller: Option<Caller>,
+        attempt: Attempt,
+    ) -> Result<Compensated, String> {
+        let Attempt {
+            cancel,
+            deadline,
+            earlier_starts,
+        } = attempt;
         let found = if let Some(source) = &self.undo_source {
             // The read keeps the cancel grace and the report reserve, so a
             // hung read still ends inside `start_to_close`.
@@ -77,15 +113,22 @@ impl AgentHarness {
             Ok(forward) => forward,
             Err(status) => return Ok(Compensated::new(source_status(status, earlier_starts))),
         };
-        let compensated = self
-            .compensate_call_with_starts(
-                &forward.request,
-                &forward.token,
-                cancel,
-                deadline,
-                earlier_starts,
-            )
+        let waits = request.park.map_or(0, |park| park.waits);
+        let attempt = Attempt {
+            cancel,
+            deadline,
+            earlier_starts,
+        };
+        let answered = self
+            .compensate_forward(&forward.request, &forward.token, attempt, waits)
             .await?;
+        let compensated = match answered {
+            Answered::Done(compensated) => compensated,
+            Answered::Asked(asked) => {
+                self.ask_person(&request, &forward.request, *asked, caller)
+                    .await
+            }
+        };
         // A settled token never compensates again, so its remote copies
         // serve nothing more. The harness deletes them (issue #3047). A
         // failed delete keeps the status: the target deletes each copy at
@@ -151,6 +194,35 @@ impl AgentHarness {
         deadline: Option<tokio::time::Instant>,
         earlier_starts: u32,
     ) -> Result<Compensated, String> {
+        let attempt = Attempt {
+            cancel,
+            deadline,
+            earlier_starts,
+        };
+        Ok(
+            match self.compensate_forward(forward, token, attempt, 0).await? {
+                Answered::Done(compensated) => compensated,
+                Answered::Asked(_) => Compensated::new(CompensationStatus::NeedsAuthorization),
+            },
+        )
+    }
+
+    /// The checks and the inverse of
+    /// [`compensate_call_with_starts`](Self::compensate_call_with_starts),
+    /// after `waits` earlier connect waits (issue #3050). An authorization
+    /// ask returns what the tool needs, so the caller can decide who asks.
+    async fn compensate_forward(
+        &self,
+        forward: &ToolCallRequest,
+        token: &UndoToken,
+        attempt: Attempt,
+        waits: u32,
+    ) -> Result<Answered, String> {
+        let Attempt {
+            cancel,
+            deadline,
+            earlier_starts,
+        } = attempt;
         let idempotent = token.idempotent_inverse();
         // The earlier start may have run the inverse. A re-run of an inverse
         // that is not idempotent then never acts, and never reports a
@@ -166,11 +238,11 @@ impl AgentHarness {
         let checked = self.checked(forward, token, &builtins);
         let tool = match checked {
             Ok(tool) => tool,
-            Err(status) if runs => return Ok(Compensated::new(status)),
-            Err(_) => return Ok(Compensated::new(CompensationStatus::InDoubt)),
+            Err(status) if runs => return Ok(Answered::status(status)),
+            Err(_) => return Ok(Answered::status(CompensationStatus::InDoubt)),
         };
         if !runs {
-            return Ok(Compensated::new(CompensationStatus::InDoubt));
+            return Ok(Answered::status(CompensationStatus::InDoubt));
         }
         // The inverse keeps the cancel grace and the report reserve of its
         // attempt, as a reconcile does. An inverse that ignores its
@@ -184,16 +256,21 @@ impl AgentHarness {
             deadline: deadline.map(|_| tokio::time::Instant::now() + budget),
             principal: forward.principal.clone(),
             attempt: earlier_starts.saturating_add(1),
+            authorization_waits: waits,
             ..ToolContext::new(RunId::new(forward.run_id.clone()), forward.call.id.clone())
         };
         let answer = bounded(tool.compensate(token, &ctx), budget, &call_cancel).await;
         let (retryable, why) = match answer {
-            Ok(Ok(status)) => return Ok(Compensated::new(compensation_from_tool(status))),
+            Ok(Ok(status)) => return Ok(Answered::status(compensation_from_tool(status))),
             Ok(Err(err)) if err.authorization().is_some() => {
-                return Ok(Compensated::new(CompensationStatus::NeedsAuthorization));
+                let asked = err.authorization().cloned();
+                return Ok(asked.map_or_else(
+                    || Answered::status(CompensationStatus::NeedsAuthorization),
+                    |asked| Answered::Asked(Box::new(asked)),
+                ));
             }
             Ok(Err(err)) if err.kind() == ErrorKind::Refused => {
-                return Ok(Compensated::refused(TOOL_REFUSED));
+                return Ok(Answered::status(CompensationStatus::refused(TOOL_REFUSED)));
             }
             Ok(Err(err)) => (err.kind().is_retryable(), err.to_string()),
             Err(TimedOut) => (
@@ -206,8 +283,60 @@ impl AgentHarness {
             AfterFailure::Retry => {
                 Err(ActivityFailure::retryable(COMPENSATE_FAILED_TYPE, why).into_error_payload())
             }
-            AfterFailure::InDoubt => Ok(Compensated::new(CompensationStatus::InDoubt)),
+            AfterFailure::InDoubt => Ok(Answered::status(CompensationStatus::InDoubt)),
         }
+    }
+
+    /// The result of an inverse that asked for `asked` (issue #3050).
+    ///
+    /// The harness asks a person only for a request with an [`UndoPark`](crate::reversibility::UndoPark)
+    /// that the kernel lets wait, from a known `caller`. The notice goes to
+    /// the end user of the recorded `forward` call, never to a principal
+    /// of the input. A failed notice still parks the call, as for a forward
+    /// call: the app can read the open wait and answer it.
+    ///
+    /// Any other ask escalates. The harness logs it for a person, and the
+    /// result is `NeedsAuthorization`. That status leaves the token open,
+    /// so a later request can compensate it once the account is connected.
+    async fn ask_person(
+        &self,
+        request: &CompensateRequest,
+        forward: &ToolCallRequest,
+        asked: AuthorizationRequest,
+        caller: Option<Caller>,
+    ) -> Compensated {
+        let tool = &forward.call.name;
+        let needs = Compensated::new(CompensationStatus::NeedsAuthorization);
+        let (Some(park), Some(caller)) = (request.park, caller) else {
+            tracing::warn!(tool = %tool, "a compensation needs an account and no person can answer; the token stays open");
+            return needs;
+        };
+        if authorization::ask_step(park.waits, true) == AskStep::Refuse {
+            tracing::warn!(tool = %tool, waits = park.waits, "the inverse still asks after its connect waits; the token stays open");
+            return needs;
+        }
+        let asked = match asked.checked() {
+            Ok(asked) => asked,
+            Err(why) => {
+                tracing::warn!(tool = %tool, reason = %why, "the authorization request of an inverse is not valid");
+                return needs;
+            }
+        };
+        let wait = ParkedAuthorization {
+            run_id: RunId::new(forward.run_id.clone()),
+            execution_id: caller.execution_id,
+            agent_id: caller.agent_id,
+            session_id: forward.session_id.clone(),
+            principal: forward.principal.clone(),
+            signal: undo_authorization_name(&request.call, park.waits),
+            tool: tool.clone(),
+            request: asked,
+            timeout_secs: park.timeout_secs,
+        };
+        if let Err(err) = self.notify_authorization(wait).await {
+            tracing::warn!(tool = %tool, error = %err, "the connect notice of an inverse was not sent");
+        }
+        Compensated::parked()
     }
 
     /// The tool that compensates `token` of `forward`, or the status of the
@@ -264,6 +393,44 @@ impl AgentHarness {
             return Err(CompensationStatus::Expired);
         }
         Ok(tool)
+    }
+}
+
+/// The run that runs a compensate activity, and so waits for a connect
+/// answer (issue #3050). The activity reads it from its own context, never
+/// from its input.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    /// The execution that waits. The app sends the answer to it.
+    pub execution_id: ExecutionId,
+    /// The durable agent of the execution, if any.
+    pub agent_id: Option<AgentId>,
+}
+
+/// One attempt of a compensate activity: its cancel, its deadline and its
+/// earlier starts.
+pub struct Attempt {
+    /// The cancel of the attempt.
+    pub cancel: CancellationToken,
+    /// The end of the attempt, if it has one.
+    pub deadline: Option<tokio::time::Instant>,
+    /// The earlier starts of the activity.
+    pub earlier_starts: u32,
+}
+
+/// How the checks and the inverse of one compensation ended.
+enum Answered {
+    /// A result to record.
+    Done(Compensated),
+    /// The inverse asked for a connected account. The tool asks before it
+    /// acts, by contract, so nothing landed.
+    Asked(Box<AuthorizationRequest>),
+}
+
+impl Answered {
+    /// A result with `status`.
+    const fn status(status: CompensationStatus) -> Self {
+        Self::Done(Compensated::new(status))
     }
 }
 

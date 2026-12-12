@@ -11369,6 +11369,289 @@ mod undo_source {
     }
 }
 
+/// Issue #3050. A compensation that needs the user to connect an account.
+///
+/// The `agent_tool_compensate` activity runs on SQLite against a real
+/// forward call of an app tool. Its inverse raises
+/// `authorization_required`. An attended request parks: the harness sends
+/// one notice to the end user of the recorded forward call, for the run of
+/// the activity. An unattended request records `NeedsAuthorization` and
+/// sends nothing. Both run the inverse under the forward principal. The
+/// crate test `reversibility/authorization_tests.rs` holds the workflow
+/// waits of both cases. A C step of a workflow run needs the `Confined`
+/// basis while the class clamp holds.
+#[cfg(feature = "sqlite")]
+mod undo_authorization {
+    #![allow(clippy::used_underscore_binding)]
+
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest::prelude::*;
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        CallRef, CompensateRequest, Compensated, CompensationStatus, Executed, Inverse, TargetRef,
+        UndoPark, UndoToken, undo_authorization_name,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, AuthorizationNotice, AuthorizationRequest, Delivery,
+        MAX_AUTHORIZATION_WAITS, Principal, Report, RevMode, Rule, Tool, ToolContext, ToolEffect,
+        ToolRules, agent_tool_compensate_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+    use serde_json::{Value, json};
+
+    use crate::capture::fresh_db;
+    use crate::common::{ScriptedModel, answer, calls, runtime};
+    use crate::undo_source::write_ref;
+
+    /// The end user of the forward call.
+    const USER: &str = "user-7";
+
+    /// An app `Write` tool whose inverse always asks for a connected
+    /// account. It records the principal and the connect waits that each
+    /// inverse saw.
+    #[derive(Debug, Default)]
+    struct Asking {
+        seen: Mutex<Vec<(Option<Principal>, u32)>>,
+    }
+
+    impl Asking {
+        fn seen(&self) -> Vec<(Option<Principal>, u32)> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Tool for Asking {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the record."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({"written": true}))))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let target = TargetRef::new("record:1").expect("a short target");
+            let until = Timestamp::now() + SignedDuration::from_hours(1);
+            let token =
+                UndoToken::new(ctx.effect_key(), target, Inverse::Restore).with_valid_until(until);
+            let executed = Executed::new(json!({"written": true})).with_undo(token);
+            Box::pin(std::future::ready(Ok(executed)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            _token: &'a UndoToken,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((ctx.principal.clone(), ctx.authorization_waits));
+            let ask = AuthorizationRequest::new("crm").connect_url("https://app.example/c");
+            Box::pin(std::future::ready(Err(AgentError::authorization_required(
+                ask,
+            ))))
+        }
+    }
+
+    /// A delivery that keeps each authorization notice.
+    #[derive(Debug, Default)]
+    struct Notices(Mutex<Vec<AuthorizationNotice>>);
+
+    impl Notices {
+        fn all(&self) -> Vec<AuthorizationNotice> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Delivery for Notices {
+        fn deliver<'a>(&'a self, _report: &'a Report) -> BoxFuture<'a, Result<(), AgentError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn notify_authorization<'a>(
+            &'a self,
+            notice: &'a AuthorizationNotice,
+        ) -> BoxFuture<'a, Result<(), AgentError>> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(notice.clone());
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    /// Runs one compensate and returns its result.
+    #[workflow]
+    async fn one_compensate(
+        ctx: &WorkflowContext,
+        request: CompensateRequest,
+    ) -> Result<Compensated, String> {
+        ctx.execute_activity(&agent_tool_compensate_info(), request)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    fn harness(tool: &Arc<Asking>, notices: &Arc<Notices>, db: &std::path::Path) -> AgentHarness {
+        let model = ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({}))], 1),
+            answer("done", 1),
+        ]);
+        AgentHarness::new(model as Arc<dyn autumn_harvest_agent::AgentModel>)
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .delivery(Arc::clone(notices) as Arc<dyn Delivery>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Shadow)
+            .expect("the ceiling is allowed")
+            .undo_source(Arc::new(sqlite::Sources::open(db)))
+    }
+
+    /// Run one forward write for [`USER`]. Returns its run and its ref.
+    async fn forward(rt: &mut SqliteRuntime) -> (ExecutionId, CallRef) {
+        let mut task = AgentTask::new("write the record").principal(Principal::end_user(USER));
+        task.reversibility = Some(RevMode::Shadow);
+        let exec = sqlite::start(rt, &task).expect("it starts");
+        let state = rt.run_until_blocked(exec).await.expect("it drives");
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let events = rt.load_history(exec).expect("the history loads");
+        (exec, write_ref(&events, exec))
+    }
+
+    /// Run the activity for `request` in its own run. Returns the run and
+    /// the result.
+    async fn compensate(
+        rt: &mut SqliteRuntime,
+        request: &CompensateRequest,
+    ) -> (ExecutionId, Compensated) {
+        let input = serde_json::to_value(request).expect("it encodes");
+        let exec = rt
+            .start_workflow("one_compensate", input)
+            .expect("it starts");
+        let state = rt.run_until_blocked(exec).await.expect("it drives");
+        let RunState::Completed(value) = state else {
+            panic!("expected a completed run, got {state:?}");
+        };
+        (exec, serde_json::from_value(value).expect("it decodes"))
+    }
+
+    /// The acceptance row of issue #3050. An attended compensate parks: one
+    /// notice goes to the end user of the forward call, for the run of the
+    /// activity, on `undo_authorization_name`. An unattended compensate
+    /// records `NeedsAuthorization` and sends nothing. Each inverse ran
+    /// under the forward principal, and each token stays open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_attended_compensate_parks_and_an_unattended_one_records_needs_authorization() {
+        let (_dir, db) = fresh_db();
+        let tool = Arc::new(Asking::default());
+        let notices = Arc::new(Notices::default());
+        let mut rt = runtime(&db, harness(&tool, &notices, &db));
+        rt.register_workflow(&one_compensate_info());
+        let (root, call) = forward(&mut rt).await;
+
+        let attended = CompensateRequest::new(root.to_string(), call.clone())
+            .with_park(Some(UndoPark::new(0, 600)));
+        let (waiter, ended) = compensate(&mut rt, &attended).await;
+        assert_eq!(ended, Compensated::parked());
+        assert!(!ended.status.settles(), "the token stays open");
+        let seen = notices.all();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let wait = &seen[0].wait;
+        assert_eq!(wait.principal, Some(Principal::end_user(USER)));
+        assert_eq!(wait.execution_id, waiter, "the run of the activity waits");
+        assert_eq!(wait.signal, undo_authorization_name(&call, 0));
+        assert!(wait.signal.starts_with("undo_authorization:"));
+        assert_eq!(wait.request.integration, "crm");
+        assert_eq!(wait.timeout_secs, 600);
+
+        let unattended = CompensateRequest::new(root.to_string(), call.clone());
+        let (_, ended) = compensate(&mut rt, &unattended).await;
+        assert_eq!(
+            ended,
+            Compensated::new(CompensationStatus::NeedsAuthorization)
+        );
+        assert_eq!(
+            notices.all().len(),
+            1,
+            "an unattended compensate sends nothing"
+        );
+
+        // The kernel bounds the waits. A request past them asks no person.
+        let spent = CompensateRequest::new(root.to_string(), call)
+            .with_park(Some(UndoPark::new(MAX_AUTHORIZATION_WAITS, 600)));
+        let (_, ended) = compensate(&mut rt, &spent).await;
+        assert_eq!(
+            ended,
+            Compensated::new(CompensationStatus::NeedsAuthorization)
+        );
+        assert_eq!(notices.all().len(), 1);
+
+        let user = Some(Principal::end_user(USER));
+        assert_eq!(
+            tool.seen(),
+            [
+                (user.clone(), 0),
+                (user.clone(), 0),
+                (user, MAX_AUTHORIZATION_WAITS)
+            ],
+            "each inverse ran under the forward principal"
+        );
+    }
+
+    /// A client cannot choose the principal. The input holds refs only, so
+    /// a request that names a principal or a signal does not decode.
+    #[test]
+    fn a_request_that_names_a_principal_does_not_decode() {
+        let forged = json!({
+            "root": "0190f5a8-0000-7000-8000-000000000001",
+            "call": {"exec": "0190f5a8-0000-7000-8000-000000000001", "step": 0, "call_id": "w1"},
+            "park": {"waits": 0, "timeout_secs": 60},
+            "principal": {"end_user_id": "someone-else"},
+        });
+        assert!(serde_json::from_value::<CompensateRequest>(forged).is_err());
+        let forged_park = json!({
+            "root": "0190f5a8-0000-7000-8000-000000000001",
+            "call": {"exec": "0190f5a8-0000-7000-8000-000000000001", "step": 0, "call_id": "w1"},
+            "park": {"waits": 0, "timeout_secs": 60, "signal": "tool_approval:0:0:w1"},
+        });
+        assert!(serde_json::from_value::<CompensateRequest>(forged_park).is_err());
+    }
+}
+
 /// The remote copies of a before-image on SQLite (issue #3047). A
 /// compensation that settles the token deletes the copy. A capture whose
 /// copy expires after the undo deadline is refused, and the harness deletes

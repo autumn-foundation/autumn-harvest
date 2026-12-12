@@ -5068,6 +5068,33 @@ request. The new admission reads the failed compensate as `InDoubt`, so
 its inverse never runs twice. The input, the history and the report of the
 run hold refs, statuses and timestamps only.
 
+### Connect waits of a compensation (phase 3)
+
+An inverse can need a connected account of the end user (issue #3050).
+It returns `AgentError::authorization_required`, before it acts, as a
+forward call does. The inverse runs under the recorded principal of the
+forward call, never under a principal of the request.
+
+- A live run that can wait parks the undo. So does a post-terminal undo
+  that a person asked for through the route, which stamps `requested_by`.
+  The harness sends one `AuthorizationNotice` through the `Delivery` of
+  the worker, to the end user of the forward call.
+- The notice names the signal `reversibility::undo_authorization_name(call,
+  wait)` and the run that waits. Send `AuthorizationAnswer::Connected` on
+  it through the `authorization` answer route. A generic signal route
+  refuses the name with `403`.
+- `Connected` runs the inverse again on a new activity, with
+  `ToolContext::authorization_waits` one higher. Any other answer, or no
+  answer in time, records `NeedsAuthorization`.
+- A probe, an unattended run and an `undo_tree` call with no actor never
+  wait. They record `NeedsAuthorization` and log it at `warn`.
+- `NeedsAuthorization` leaves the token open. Connect the account, then
+  ask for the undo again.
+- A call waits at most `MAX_AUTHORIZATION_WAITS` times.
+
+`pending_authorizations` does not list an undo wait. Read the notice
+from the `Delivery`.
+
 ### Workspace undo (phase 3)
 
 A call that moves the workspace head joins the registry too, with a link:

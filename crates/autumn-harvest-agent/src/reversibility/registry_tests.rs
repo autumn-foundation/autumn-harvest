@@ -54,7 +54,7 @@ impl Script {
         })
     }
 
-    fn requests(&self) -> Vec<ChatRequest> {
+    pub(super) fn requests(&self) -> Vec<ChatRequest> {
         self.requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -227,7 +227,7 @@ impl Tool for Ledger {
 /// so it keeps the unit open. The run waits on it, so a test can send an
 /// undo while the run is live.
 #[derive(Debug)]
-struct Pause;
+pub(super) struct Pause;
 
 impl Tool for Pause {
     fn name(&self) -> &'static str {
@@ -288,7 +288,7 @@ pub(super) fn task() -> AgentTask {
 }
 
 /// The text of the last message of `messages`, when it is a user text.
-fn last_user_text(messages: &[ChatMessage]) -> Option<String> {
+pub(super) fn last_user_text(messages: &[ChatMessage]) -> Option<String> {
     let last = messages.last()?;
     if last.role != ChatRole::User {
         return None;
@@ -353,7 +353,11 @@ async fn run_with_undo(
 }
 
 /// Replay `events` strictly on a worker that holds `harness`.
-async fn assert_replays(harness: AgentHarness, exec: ExecutionId, events: Vec<WorkflowEvent>) {
+pub(super) async fn assert_replays(
+    harness: AgentHarness,
+    exec: ExecutionId,
+    events: Vec<WorkflowEvent>,
+) {
     let report = WorkflowReplayer::new()
         .register(vec![agent_loop_info()])
         .with_state(harness)

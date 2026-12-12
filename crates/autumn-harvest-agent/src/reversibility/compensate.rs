@@ -101,6 +101,11 @@ pub struct CompensateRequest {
     pub root: String,
     /// The call to compensate.
     pub call: CallRef,
+    /// How the caller can wait for the user to connect an account (issue
+    /// #3050). `None` means that the caller cannot wait. An unattended
+    /// request writes no field, so its bytes do not change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub park: Option<UndoPark>,
 }
 
 impl CompensateRequest {
@@ -110,6 +115,47 @@ impl CompensateRequest {
         Self {
             root: root.into(),
             call,
+            park: None,
+        }
+    }
+
+    /// The same request, with the connect wait `park` of the caller (issue
+    /// #3050).
+    #[must_use]
+    pub const fn with_park(mut self, park: Option<UndoPark>) -> Self {
+        self.park = park;
+        self
+    }
+}
+
+/// How a compensation may wait for the user to connect an account (issue
+/// #3050).
+///
+/// The caller sets it only when a person can answer: a live run that can
+/// wait, or a post-terminal undo that a person asked for. The harness then
+/// sends one notice to the end user of the recorded forward call, never to
+/// a principal of the input. The caller waits on
+/// [`undo_authorization_name`](super::undo_authorization_name) of the call
+/// and of `waits`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct UndoPark {
+    /// The earlier connect waits of this compensation. The inverse reads
+    /// it as [`ToolContext::authorization_waits`](crate::ToolContext).
+    pub waits: u32,
+    /// How long the caller waits for the answer, in seconds. The notice
+    /// states the deadline from it.
+    pub timeout_secs: u64,
+}
+
+impl UndoPark {
+    /// A wait after `waits` earlier waits, of `timeout_secs` seconds.
+    #[must_use]
+    pub const fn new(waits: u32, timeout_secs: u64) -> Self {
+        Self {
+            waits,
+            timeout_secs,
         }
     }
 }
@@ -122,13 +168,31 @@ impl CompensateRequest {
 pub struct Compensated {
     /// The status of the compensation.
     pub status: CompensationStatus,
+    /// Whether the harness sent the connect notice of a `NeedsAuthorization`
+    /// (issue #3050). The caller then waits for the answer. A result that
+    /// is not parked writes no field, so its bytes do not change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parked: bool,
 }
 
 impl Compensated {
     /// A result with `status`.
     #[must_use]
     pub const fn new(status: CompensationStatus) -> Self {
-        Self { status }
+        Self {
+            status,
+            parked: false,
+        }
+    }
+
+    /// A `NeedsAuthorization` whose connect notice went to the end user of
+    /// the forward call (issue #3050). The caller waits for the answer.
+    #[must_use]
+    pub const fn parked() -> Self {
+        Self {
+            status: CompensationStatus::NeedsAuthorization,
+            parked: true,
+        }
     }
 
     /// A refusal with the fixed `code`.

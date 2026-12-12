@@ -899,7 +899,7 @@ serializer on Postgres and SQLite.
 - The route decodes a `TreeUndoRequest`, stamps the audit actor as
   `requested_by` over any client value, and encodes it again.
   `reversibility::tree_request_refusal` refuses an empty request, more than
-  1024 calls, and a call that `requested_calls` would drop, with `400`
+  1024 calls, and a call that `requested` would drop, with `400`
   `invalid_undo_request` (lesson d). The run keeps its own check, through
   the same `valid_call`.
 - The route refuses a child root with `400` `not_root`. This fixes a gap of
@@ -1037,6 +1037,52 @@ the window.
 `undo_authorization:` is a reserved signal namespace too
 ([hub section 1.6][h16]). Of the management API routes, only the
 `authorization` answer routes deliver its `AuthorizationAnswer`.
+
+**As built (#3050).** A compensation that needs the user to connect an
+account parks, or records `NeedsAuthorization`. No route and no recorded
+type is new.
+
+- The signal name is `undo_authorization_name(call, wait)`. Its call ref is
+  `{exec}:{step}:{call_id}`, for a live run and for a post-terminal run.
+  This replaces the `{round}:{position}:{call_id}` ref of "As built
+  (#3035)". The harness knows only the `CallRef`, and it builds the name.
+- `CompensateRequest` takes an optional `UndoPark { waits, timeout_secs }`.
+  Only a caller that a person can answer sets it. An unattended request
+  writes no field, so its bytes do not change.
+- `Compensated` takes `parked`, a serde-default flag. A parked result is
+  55 bytes, inside `MAX_COMPENSATED_BYTES` (lesson a). It holds no request
+  and no end user.
+- The harness sends the notice itself. It builds `ParkedAuthorization`
+  from the recorded forward call: its run id, session and principal. The
+  activity names the run that waits from its own context, never from its
+  input. So no history copies the request, the reason or the end user. The
+  notice goes out only when the request has an `UndoPark`, the kernel
+  `ask_step` lets it wait, and `AuthorizationRequest::checked` passes. A
+  failed notice still parks, as for a forward call.
+- The input refuses an unknown field, so a request cannot name a principal
+  or a signal.
+- A live run parks when `ask_step(waits, can_wait)` waits, with the
+  `can_wait` rule of a forward call: no probe, and not unattended. It asks
+  `authorization_gate`, then waits through `await_answer`, the wait half of
+  `await_authorization`. A durable agent also races an interrupt. An
+  interrupt marks the op as interrupted.
+- A post-terminal run parks for a named call that a request with a
+  `requested_by` named. The route stamps one. An engine call through
+  `undo_tree` with no actor is unattended. The run carries the marks in
+  `CompensationInput.attended`, within the bound of its queue. It waits
+  with `receive_signal_timeout` for `DEFAULT_AUTHORIZATION_TIMEOUT_SECS`.
+  It does not ask `authorization_gate`, because the workflow type is new.
+- `Connected` runs the inverse again on a new activity, with
+  `ToolContext.authorization_waits` one higher. The tool asks before it
+  acts, so `earlier_starts` is 0 and `may_compensate` admits it (V13).
+- Each other end records `NeedsAuthorization`. That status leaves the
+  token open, so a later request compensates it. The harness logs the
+  ask at `warn` for a person. That is the escalation, and the open token
+  is the capability residue.
+- The readback of issue #3042 stays unattended.
+- An undo wait is not a forward connect wait. `pending_authorizations`
+  reads the notice activity of a run, so it does not list an undo wait.
+  The app reads the notice from its `Delivery` instead.
 
 The post-terminal route needs the answer grant of [hub section 1.6][h16].
 It joins `CLASSIFIED_ROUTES` as `Mutating`, so a custom role can name it.
@@ -1237,7 +1283,7 @@ byte-identical histories for a run with no opt-in.
 | same | A live undo appends the fixed-text note, and the model reads it before the next turn. | 3 |
 | same | A memory `add` of text that is already there returns `Inverse::Discard`. Its undo leaves the older entry in place. | 3 |
 | same | A `KeyedCreate` forward, a concurrent edit of the object, then undo: `Conflict`, and the object stays. | 3 |
-| same | `compensate` raises `authorization_required`: an attended run waits on `undo_authorization:*`; an unattended trigger records `NeedsAuthorization`. Both use the forward principal. | 3 |
+| same | `compensate` raises `authorization_required`: an attended run waits on `undo_authorization:*`; an unattended trigger records `NeedsAuthorization`. Both use the forward principal. The activity half is in mod `undo_authorization`. The workflow waits are in `reversibility/authorization_tests.rs`, because a workflow C step needs the `Confined` basis under the class clamp (#3050). | 3 |
 | `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs` | A live `tool_undo` on the generic signal route and on the by-id signal route each gets `403`. No compensation runs, and the registry is unchanged. | 3 |
 | same | The same `tool_undo` through the `undo` answer route compensates. The recorded payload carries `requested_by` from the actor. | 3 |
 | same | A generic start of `agent_compensation`, a signal-with-start of `agent_compensation:<root>` and a fork of an `agent_compensation` run with a new input each get `403` `reserved_workflow_type`. No compensation starts. A fork and a rerun of a live compensation run get the same `403` (#3049). | 3 |
@@ -1245,7 +1291,7 @@ byte-identical histories for a run with no opt-in.
 | same | The `undo` and `authorization` answer routes each refuse an `undo_request:` name with `400`. | 3 |
 | `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces/compensation.rs` | The post-terminal route needs the grant, refuses a malformed, unknown or child root and a bad request, starts one run per tree, stamps the actor, and writes one audit row per request. A generic forge never reaches the run (#3049). | 3 |
 | `crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` | The SQLite post-terminal route starts a compensation. A SQLite generic start of `agent_compensation` gets `403`. It is in `sqlite_plugin/reserved_parity.rs` (#3049). | 3 |
-| same | A forged `undo_authorization` `Connected` on each generic route gets `403`. The compensation stays parked. | 3 |
+| same | A forged `undo_authorization` `Connected` on each generic route gets `403`. The compensation stays parked. It is in `sqlite_plugin/reserved_parity.rs`, over a stand-in run that parks on the name. The `authorization` route resumes it (#3050). | 3 |
 | same | The post-terminal route refuses a caller with the `mutate` scope, and admits a custom role that names it. The role case is the shared check `the_compensation_route_needs_the_answer_grant` of `tests/support/role_contract.rs`, run on both backends (#3049). | 3 |
 | same | `state0 → do → undo → state0` for each `Clean` built-in that the workflow runs: state memory, `save_progress`, `schedule_followup` and an inline `delegate`. A second undo of the call gets `AlreadyRestored`, and strict replay passes (#3044). The no-network microVM sandbox row is in `agent_workspace.rs`. | 3 |
 | `crates/autumn-harvest-agent/tests/crash_resume.rs` | A crash after the remote write: reconcile finds the key stamp, and compensation restores once across replays. A crash before the write: the fencing write bumps the version, and a delayed zombie fails. | 3 |

@@ -30,7 +30,7 @@ use crate::types::{AgentReport, ToolCallRequest};
 
 /// The ref of each call of `exec` that ran through `agent_tool_effect`, in
 /// call order.
-fn refs(events: &[WorkflowEvent], exec: ExecutionId) -> Vec<CallRef> {
+pub(super) fn refs(events: &[WorkflowEvent], exec: ExecutionId) -> Vec<CallRef> {
     events
         .iter()
         .filter_map(|event| match event {
@@ -75,7 +75,7 @@ fn past_every_bound() -> Timestamp {
 }
 
 /// Drive `run` past its close, and read its report.
-async fn close(rt: &mut SqliteRuntime, run: ExecutionId) -> CompensationReport {
+pub(super) async fn close(rt: &mut SqliteRuntime, run: ExecutionId) -> CompensationReport {
     let state = rt
         .run_until_blocked_as_of(run, past_every_bound())
         .await
@@ -86,7 +86,7 @@ async fn close(rt: &mut SqliteRuntime, run: ExecutionId) -> CompensationReport {
     serde_json::from_value(value).expect("the report decodes")
 }
 
-fn status(report: &CompensationReport, call: &CallRef) -> CompensationStatus {
+pub(super) fn status(report: &CompensationReport, call: &CallRef) -> CompensationStatus {
     report
         .statuses
         .iter()
@@ -98,7 +98,7 @@ fn status(report: &CompensationReport, call: &CallRef) -> CompensationStatus {
 }
 
 /// The run waits on the next request behind the timer of its close.
-fn assert_waits(state: &RunState) {
+pub(super) fn assert_waits(state: &RunState) {
     assert!(
         matches!(state, RunState::WaitingSignal(name) if name == UNDO_REQUEST_TREE),
         "{state:?}"
@@ -106,7 +106,11 @@ fn assert_waits(state: &RunState) {
 }
 
 /// Replay `events` of the compensation run `run` strictly.
-async fn assert_replays(harness: AgentHarness, run: ExecutionId, events: Vec<WorkflowEvent>) {
+pub(super) async fn assert_replays(
+    harness: AgentHarness,
+    run: ExecutionId,
+    events: Vec<WorkflowEvent>,
+) {
     let report = WorkflowReplayer::new()
         .register(vec![agent_compensation_info()])
         .with_state(harness)

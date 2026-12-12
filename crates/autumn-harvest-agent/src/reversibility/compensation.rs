@@ -180,6 +180,10 @@ pub struct CompensationInput {
     /// The activity clock of the last admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<Timestamp>,
+    /// The queued named calls that a person asked to undo (issue #3050).
+    /// Only their compensation waits for the user to connect an account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attended: Vec<CallRef>,
 }
 
 impl CompensationInput {
@@ -193,6 +197,7 @@ impl CompensationInput {
             queued: Vec::new(),
             close_by: None,
             clock: None,
+            attended: Vec::new(),
         }
     }
 }
@@ -840,29 +845,43 @@ pub fn tree_request_refusal(request: &super::TreeUndoRequest) -> Option<String> 
         })
 }
 
-/// The calls of the requests `payloads`, in arrival order, with no repeat.
+/// The calls of the requests `payloads`, in arrival order, with no repeat,
+/// and the calls that a person asked for (issue #3050).
 ///
 /// A payload that does not decode names no call. Nor does a ref whose run
 /// is not an execution id, or whose call id is empty or longer than
 /// [`MAX_CALL_ID_BYTES`] (lesson d).
-pub fn requested_calls(payloads: Vec<Value>) -> Vec<CallRef> {
+///
+/// A person asked for each call of a request with a `requested_by`. The
+/// post-terminal route stamps its audit actor there. An engine call that
+/// stamps no actor is unattended, so its compensation never waits for the
+/// user to connect an account.
+pub fn requested(payloads: Vec<Value>) -> (Vec<CallRef>, Vec<CallRef>) {
     let mut calls: Vec<CallRef> = Vec::new();
+    let mut attended: Vec<CallRef> = Vec::new();
     for payload in payloads {
         let Ok(request) = serde_json::from_value::<super::TreeUndoRequest>(payload) else {
             tracing::warn!("an undo request of a tree did not decode");
             continue;
         };
+        let person = request
+            .requested_by
+            .as_deref()
+            .is_some_and(|by| !by.is_empty());
         for call in request.calls {
             if !valid_call(&call) {
                 tracing::warn!("an undo request of a tree names a call that is not valid");
                 continue;
+            }
+            if person && !attended.contains(&call) {
+                attended.push(call.clone());
             }
             if !calls.contains(&call) {
                 calls.push(call);
             }
         }
     }
-    calls
+    (calls, attended)
 }
 
 #[cfg(test)]
@@ -905,7 +924,26 @@ mod tests {
         let long = CallRef::new(good.exec.clone(), 1, "x".repeat(MAX_CALL_ID_BYTES + 1));
         let foreign = CallRef::new("not-a-run", 1, "w1");
         let payload = json!({ "calls": [good, long, foreign, good] });
-        assert_eq!(requested_calls(vec![payload, json!("junk")]), [good]);
+        assert_eq!(requested(vec![payload, json!("junk")]).0, [good]);
+    }
+
+    /// Issue #3050. A request with a `requested_by` marks its valid calls
+    /// as asked for by a person. A request with no actor, or an empty one,
+    /// marks none. A dropped call is never marked.
+    #[test]
+    fn only_a_request_with_an_actor_marks_its_calls_attended() {
+        let (one, two) = (call(1), call(2));
+        let foreign = CallRef::new("not-a-run", 1, "w1");
+        let person = serde_json::to_value(
+            TreeUndoRequest::new(vec![one.clone(), foreign]).requested_by("ops"),
+        )
+        .expect("encodes");
+        let engine =
+            serde_json::to_value(TreeUndoRequest::new(vec![two.clone()])).expect("encodes");
+        let empty = json!({ "calls": [two], "requested_by": "" });
+        let (calls, attended) = requested(vec![person, engine, empty]);
+        assert_eq!(calls, [one.clone(), two]);
+        assert_eq!(attended, [one]);
     }
 
     /// Issue #3049, lesson d. The route refuses a request that names no
@@ -937,11 +975,7 @@ mod tests {
             assert_ne!(why, "", "a refusal names its reason");
         }
         let payload = json!({ "calls": [good, empty] });
-        assert_eq!(
-            requested_calls(vec![payload]),
-            [good],
-            "the run drops it too"
-        );
+        assert_eq!(requested(vec![payload]).0, [good], "the run drops it too");
     }
 
     /// Lesson a. The admission cuts the oldest steps of a pass until its

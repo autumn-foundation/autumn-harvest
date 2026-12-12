@@ -75,9 +75,9 @@ fn assert_bad_request(status: StatusCode, body: &Value, code: &str) {
 }
 
 /// The route needs the answer grant: a `mutate` token gets `403` before
-/// the handler runs. A malformed id, an unknown root, a child root and a
-/// request that does not decode or names no valid call each get a refusal
-/// with one failed row. No compensation starts.
+/// the handler runs. Each of these gets a refusal with one failed row: a
+/// malformed id, an unknown root and a child root. So does a request that
+/// does not decode or names no valid call. No compensation starts.
 #[tokio::test]
 async fn the_compensation_route_needs_the_grant_and_a_valid_request() {
     let fixture = Fixture::new().await;
@@ -247,7 +247,7 @@ async fn the_compensation_route_starts_one_run_per_tree_and_stamps_the_actor() {
 }
 
 /// A generic ingress never sends `undo_request:tree`, and never starts or
-/// attaches the compensation. After the route started it, a forge on the
+/// attaches the compensation. The route then starts it. A forge on the
 /// signal route, the by-id signal route and signal-with-start each gets
 /// `403`, and the run holds the route signal only.
 #[tokio::test]

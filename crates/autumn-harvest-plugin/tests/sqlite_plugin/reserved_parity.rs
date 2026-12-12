@@ -14,7 +14,9 @@ use std::path::Path;
 
 use autumn_harvest::audit::{AGENT_ANSWER_ROUTES, CLASSIFIED_ROUTES};
 use autumn_harvest::prelude::*;
-use autumn_harvest_agent::reversibility::{NOT_ROOT, UNDO_REQUEST_TREE, compensation_workflow_id};
+use autumn_harvest_agent::reversibility::{
+    CallRef, NOT_ROOT, UNDO_REQUEST_TREE, compensation_workflow_id, undo_authorization_name,
+};
 use autumn_harvest_agent::{AnswerKind, RESERVED_SIGNAL_PREFIXES};
 use autumn_harvest_plugin::HarvestPlugin;
 use autumn_harvest_plugin::api::{
@@ -71,6 +73,22 @@ async fn parked_undo(ctx: &WorkflowContext, _input: Value) -> Result<Value, Stri
         .map_err(|error| error.to_string())
 }
 
+/// The connect wait of `parked_undo_authorization` (issue #3050): wait 0
+/// of the compensation of call `w1` at step 1 of a run.
+fn undo_authorization_wait() -> String {
+    let call = CallRef::new("0190f5a8-0000-7000-8000-000000000001", 1, "w1");
+    undo_authorization_name(&call, 0)
+}
+
+/// Parks on the connect wait of a compensation, as a compensation whose
+/// inverse needs a connected account does, and returns the answer.
+#[workflow]
+async fn parked_undo_authorization(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal(&undo_authorization_wait())
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// A workflow of the reserved type. It is registered, so each refusal
 /// replaces a start that would succeed, not a `404`. The post-terminal
 /// route starts it (issue #3049). It returns its input and the request
@@ -108,6 +126,7 @@ fn plugin() -> HarvestPlugin {
             parked_authorization,
             parked_reconcile,
             parked_undo,
+            parked_undo_authorization,
             agent_compensation,
             parent_run
         ])
@@ -591,6 +610,57 @@ async fn the_undo_route_stamps_the_actor_on_sqlite() {
             .route_or_command
             .ends_with(&format!("/agent-answers/undo/{UNDO_WAIT}")),
         "{answered:?}"
+    );
+}
+
+/// The acceptance row of issue #3050 on SQLite. A forged `Connected` for a
+/// parked compensation gets `403` on the signal route and on the by-id
+/// signal route, and the run stays parked. The `undo` route refuses the
+/// name, because it is an authorization name. The `authorization` route
+/// then delivers the answer, and the run resumes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_authorization_route_resumes_a_parked_compensation_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let exec = start_parked(&client, "parked_undo_authorization", "ua-1").await;
+    let name = undo_authorization_wait();
+    let connected = json!({ "outcome": "connected" });
+
+    let forge = format!("/workflows/{exec}/signal/{name}");
+    let (status, body) = post(&client, &forge, &connected).await;
+    assert_name_refused(status, &body, "undo_authorization:", false);
+    assert_eq!(body["answer_kind"], "authorization", "{body}");
+    let forge = format!("/workflows/by-id/parked_undo_authorization/ua-1/signal/{name}");
+    let (status, body) = post(&client, &forge, &connected).await;
+    assert_name_refused(status, &body, "undo_authorization:", true);
+    let wrong_kind = format!("/workflows/{exec}/agent-answers/undo/{name}");
+    let (status, body) = post(&client, &wrong_kind, &json!({})).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error_code"], ANSWER_KIND_MISMATCH, "{body}");
+    assert_eq!(
+        signals_of(&client, &exec).await,
+        0,
+        "a forge never reaches the parked compensation"
+    );
+    let parked = client
+        .get(&format!("/harvest/workflows/{exec}"))
+        .send()
+        .await
+        .json::<Value>();
+    assert_eq!(parked["execution"]["state"], "RUNNING", "{parked}");
+
+    let path = format!("/workflows/{exec}/agent-answers/authorization/{name}");
+    let (status, ack) = post(&client, &path, &connected).await;
+    assert_eq!(status, 202, "{ack}");
+    assert_eq!(ack["signal_delivered"], true, "{ack}");
+    let done = super::wait_completed(&client, &exec).await;
+    assert_eq!(
+        done["output"], connected,
+        "the route resumes the compensation"
+    );
+    assert_eq!(
+        refusals(dir.path(), "workflow.signal", RESERVED_SIGNAL_NAMESPACE),
+        2
     );
 }
 
