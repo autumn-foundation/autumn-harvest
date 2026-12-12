@@ -83,13 +83,13 @@ use crate::reversibility::metrics;
 use crate::reversibility::pending::{self, pending_decision};
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
-    Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, CallClass, CaptureRequest, Captured, Case,
-    Classified, Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own, ReconcileRequest,
-    RevCounters, RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE, UNKNOWN_OUTCOME_ATTR,
-    UndoIntent, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds, demote, found,
-    is_demoted, mandate_waivers, merged, native_key, read_capture, read_mode, read_turn,
-    reconcile_signal, refusal_text, rev_call, routes_to_effect, run_rule, segment_waivers,
-    table_term, workflow_run,
+    Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, COMPENSATE_ATTEMPTS, CallClass, CaptureRequest,
+    Captured, Case, Classified, CompensateRequest, Compensated, Demotion, Found, Modifiers,
+    NO_DECISION, OutcomeKind, Own, ReconcileRequest, RevCounters, RevMode, RevRun, RevTurn, Role,
+    RunRules, SPECULATIVE, UNKNOWN_OUTCOME_ATTR, UndoIntent, UnknownCause, Unresolved, Unresolveds,
+    Waiver, WaiverSource, bounds, demote, found, is_demoted, mandate_waivers, merged, native_key,
+    read_capture, read_mode, read_turn, reconcile_signal, refusal_text, rev_call, routes_to_effect,
+    run_rule, segment_waivers, table_term, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -5506,6 +5506,58 @@ pub(crate) async fn tool_capture_in(
     forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
 }
 
+/// The compensation of one undo token, as an activity (issue #3038).
+///
+/// The registry of issue #3041 and the run `agent_compensation` of issue
+/// #3048 schedule it. Its input holds refs only. The harness reads the
+/// recorded forward call through its undo source and checks the token.
+/// The inverse then runs under the recorded principal of the forward
+/// call. The activity returns a status with a fixed code, never tool text.
+///
+/// The harness gets the earlier starts of the activity. A re-dispatch of an
+/// inverse that is not idempotent gives `InDoubt` and runs nothing (V20).
+/// Only an inverse that the token declares idempotent fails with a
+/// retryable error, so only it uses the retry policy. Each other failure
+/// gives `InDoubt` with no retry.
+///
+/// An old worker has no handler for this activity. It releases the task by
+/// capability miss, so it never runs an inverse.
+///
+/// # Errors
+///
+/// Returns an error when no harness is installed, and a retryable error for
+/// a transient failure of an idempotent inverse.
+#[activity(
+    start_to_close = "10m",
+    retry = RetryPolicy::exponential(COMPENSATE_ATTEMPTS, Duration::from_secs(1))
+)]
+pub async fn agent_tool_compensate(
+    ctx: &ActivityContext,
+    request: CompensateRequest,
+) -> Result<Compensated, String> {
+    tool_compensate_in(harness(ctx)?, ctx, request).await
+}
+
+/// The body of [`agent_tool_compensate`] on `harness`, as [`tool_call_in`]
+/// is.
+pub(crate) async fn tool_compensate_in(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: CompensateRequest,
+) -> Result<Compensated, String> {
+    let cancel = CancellationToken::new();
+    let deadline = ctx
+        .time_remaining()
+        .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let call = harness.tool_compensate_with_starts(
+        request,
+        cancel.clone(),
+        deadline,
+        ctx.earlier_starts(),
+    );
+    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+}
+
 /// The most attempts of one capture. A capture is a read, so a retry acts
 /// on nothing.
 const CAPTURE_ATTEMPTS: u32 = 3;
@@ -5685,6 +5737,7 @@ pub fn activities() -> Vec<ActivityInfo> {
         agent_tool_reconcile_info(),
         agent_tool_capture_info(),
         agent_tool_effect_info(),
+        agent_tool_compensate_info(),
         agent_memory_snapshot_info(),
         agent_deliver_info(),
         agent_approval_notice_info(),

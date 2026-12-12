@@ -1,0 +1,204 @@
+//! The compensation of one undo token (issue #3038).
+//!
+//! Section 5.4 of `docs/design/DESIGN-2972-3-compensation.md` holds the
+//! rules. One `agent_tool_compensate` activity runs the inverse of one
+//! recorded call at most once:
+//!
+//! - The harness checks the token against the recorded forward call
+//!   first. It recomputes the forward key, and it refuses a tool whose
+//!   effect is wider than the effect of the forward call.
+//! - The inverse runs under the recorded principal of the forward call,
+//!   never under a principal of the input.
+//! - [`may_compensate`](super::kernel::may_compensate) is the re-run guard.
+//!   A re-dispatch of an inverse that is not idempotent gives `InDoubt`
+//!   and runs nothing.
+//! - [`after_failure`](super::kernel::after_failure) maps a failed inverse.
+//!   Only a transient failure of an idempotent inverse retries.
+//! - The result is a status with a fixed code, never tool text. So no
+//!   payload copy lands outside the erased source run.
+//!
+//! The input holds refs only. The source reader of issue #3046 finds the
+//! forward call from them.
+
+use serde::{Deserialize, Serialize};
+
+use super::kernel::{self, Compensation};
+use super::undo::{CompensationStatus, UndoToken};
+use super::undo_signal::CallRef;
+use crate::model::BoxFuture;
+use crate::types::ToolCallRequest;
+
+/// The failure type of a compensate whose idempotent inverse failed for a
+/// transient cause. The retry policy of the activity runs it again.
+pub const COMPENSATE_FAILED_TYPE: &str = "CompensateFailed";
+
+/// The most attempts of one compensate. Only an idempotent inverse uses
+/// more than one.
+pub const COMPENSATE_ATTEMPTS: u32 = 3;
+
+/// The code of a compensate with no source reader installed (issue
+/// #3034). The token stays open.
+pub const UNDO_SOURCE_MISSING: &str = "undo_source_missing";
+
+/// The code of a source that the reader could not read or decode (issue
+/// #3034). The token stays open.
+pub const SOURCE_UNREADABLE: &str = "source_unreadable";
+
+/// The code of a token whose key is not the forward key of its recorded
+/// call.
+pub const KEY_MISMATCH: &str = "key_mismatch";
+
+/// The code of a token whose target breaks its cap.
+pub const TARGET_INVALID: &str = "target_invalid";
+
+/// The code of a forward call that did not opt in, so it holds no bound.
+pub const NOT_OPTED_IN: &str = "not_opted_in";
+
+/// The code of a tool that is not in the mandate of the forward call, or
+/// that this worker does not know.
+pub const TOOL_MISSING: &str = "tool_missing";
+
+/// The code of a tool whose effect is wider than the recorded effect of
+/// the forward call.
+pub const EFFECT_WIDER: &str = "effect_wider";
+
+/// The code of a tool whose labels grew after the forward call.
+pub const LABELS_CHANGED: &str = "labels_changed";
+
+/// The code of a refusal that the tool returned. The harness keeps no
+/// code of the tool, because a code is tool text.
+pub const TOOL_REFUSED: &str = "tool_refused";
+
+/// The codes of a refusal that leaves its token open. The harness could not
+/// read the source, so the inverse never ran.
+const OPEN_CODES: [&str; 2] = [UNDO_SOURCE_MISSING, SOURCE_UNREADABLE];
+
+/// The longest JSON of a [`Compensated`] that the harness returns, in
+/// bytes. The outcome envelope of a tool call is 64 bytes, and the result
+/// cap of a harness is at least that.
+pub const MAX_COMPENSATED_BYTES: u64 = 64;
+
+/// The input of one `agent_tool_compensate` activity (issue #3038).
+///
+/// It holds refs only: the root of the run tree and the call. A live undo
+/// passes the root as `call.exec`. The principal and the effect bound come
+/// from the recorded forward call, never from the input. An unknown field
+/// fails the decode, so a worker that does not know a later field runs
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct CompensateRequest {
+    /// The execution id of the root of the run tree.
+    pub root: String,
+    /// The call to compensate.
+    pub call: CallRef,
+}
+
+impl CompensateRequest {
+    /// The compensation of `call` in the tree of `root`.
+    #[must_use]
+    pub fn new(root: impl Into<String>, call: CallRef) -> Self {
+        Self {
+            root: root.into(),
+            call,
+        }
+    }
+}
+
+/// The result of one `agent_tool_compensate` activity (issue #3038).
+///
+/// It holds a status and a fixed code, never tool text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Compensated {
+    /// The status of the compensation.
+    pub status: CompensationStatus,
+}
+
+impl Compensated {
+    /// A result with `status`.
+    #[must_use]
+    pub const fn new(status: CompensationStatus) -> Self {
+        Self { status }
+    }
+
+    /// A refusal with the fixed `code`.
+    #[must_use]
+    pub fn refused(code: &str) -> Self {
+        Self::new(CompensationStatus::refused(code))
+    }
+}
+
+impl CompensationStatus {
+    /// A refusal with the fixed `code` (issue #3038).
+    #[must_use]
+    pub fn refused(code: &str) -> Self {
+        Self::Refused {
+            code: code.to_owned(),
+        }
+    }
+
+    /// The status as the kernel reads it (issue #3038).
+    ///
+    /// A refusal for [`UNDO_SOURCE_MISSING`] or [`SOURCE_UNREADABLE`] reads
+    /// [`Compensation::RefusedOpen`]. Each other refusal reads
+    /// [`Compensation::Refused`].
+    #[must_use]
+    pub fn kernel(&self) -> Compensation {
+        match self {
+            Self::Restored => Compensation::Restored,
+            Self::AlreadyRestored => Compensation::AlreadyRestored,
+            Self::Fenced => Compensation::Fenced,
+            Self::NotLanded => Compensation::NotLanded,
+            Self::Expired => Compensation::Expired,
+            Self::Conflict => Compensation::Conflict,
+            Self::Erased => Compensation::Erased,
+            Self::NeedsAuthorization => Compensation::NeedsAuthorization,
+            Self::Refused { code } if OPEN_CODES.contains(&code.as_str()) => {
+                Compensation::RefusedOpen
+            }
+            Self::Refused { .. } => Compensation::Refused,
+            Self::Unsupported => Compensation::Unsupported,
+            Self::InDoubt => Compensation::InDoubt,
+            Self::Unknown => Compensation::Unknown,
+        }
+    }
+
+    /// Whether the status settles its token, so no compensate of the token
+    /// runs again (V20, issue #3038).
+    #[must_use]
+    pub fn settles(&self) -> bool {
+        kernel::settles(self.kernel())
+    }
+}
+
+/// The finder of the recorded forward call of a [`CompensateRequest`]
+/// (issue #3038).
+///
+/// The sealed `UndoSource` of issue #3046 implements it over the Postgres
+/// and SQLite readers. No code outside the crate implements it, so no app
+/// can hand the harness a made-up principal or a token from before an
+/// erasure.
+pub trait FindForward: Send + Sync + std::fmt::Debug {
+    /// The recorded request of the call of `request` and the token of its
+    /// recorded outcome. A source that gives no such call returns its
+    /// status instead, such as `Erased` or a refusal with a fixed code.
+    fn find<'a>(
+        &'a self,
+        request: &'a CompensateRequest,
+    ) -> BoxFuture<'a, Result<(ToolCallRequest, UndoToken), CompensationStatus>>;
+}
+
+/// The status that the harness records for a status that the tool
+/// returned.
+///
+/// A refusal keeps no code of the tool, because a code is tool text. An
+/// unknown status reads as `InDoubt`, because the inverse may have landed.
+pub fn from_tool(status: CompensationStatus) -> CompensationStatus {
+    match status {
+        CompensationStatus::Refused { .. } => CompensationStatus::refused(TOOL_REFUSED),
+        CompensationStatus::Unknown => CompensationStatus::InDoubt,
+        known => known,
+    }
+}

@@ -498,6 +498,41 @@ proof fn lemma_be64_injective(a: u64, b: u64) requires spec_be64(a) == spec_be64
 proof fn lemma_be32_injective(a: u32, b: u32) requires spec_be32(a) == spec_be32(b), ensures a == b,
 pub proof fn theorem_the_key_preimage_is_injective(p1: KeyPurpose, r1: Seq < u8 >, s1: u32, c1: Seq < u8 >, p2: KeyPurpose, r2: Seq < u8 >, s2: u32, c2: Seq < u8 >,) requires r1.len() <= u64::MAX, c1.len() <= u64::MAX, r2.len() <= u64::MAX, c2.len() <= u64::MAX, spec_preimage(p1, r1, s1, c1) == spec_preimage(p2, r2, s2, c2), ensures p1 == p2, r1 == r2, s1 == s2, c1 == c2,
 pub proof fn theorem_a_forward_key_never_equals_an_undo_key(r1: Seq < u8 >, s1: u32, c1: Seq < u8 >, r2: Seq < u8 >, s2: u32, c2: Seq < u8 >,) ensures spec_preimage(KeyPurpose::Forward, r1, s1, c1) != spec_preimage(KeyPurpose::Undo, r2, s2, c2),
+pub enum Compensation { Restored, AlreadyRestored, Fenced, NotLanded, Expired, Conflict, Erased, NeedsAuthorization, Refused, RefusedOpen, Unsupported, InDoubt, Unknown, }
+impl Clone for Compensation {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Compensation {
+}
+pub enum TokenState { Open, Settled, }
+impl Clone for TokenState {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for TokenState {
+}
+pub enum AfterFailure { Retry, InDoubt, }
+impl Clone for AfterFailure {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for AfterFailure {
+}
+pub open spec fn spec_settles(status: Compensation) -> bool { ! (status == Compensation::NeedsAuthorization || status == Compensation::RefusedOpen) }
+pub fn settles(status: Compensation) -> (r: bool) ensures r == spec_settles(status),
+pub open spec fn spec_fold_token(state: TokenState, status: Compensation) -> TokenState { if state == TokenState::Settled || spec_settles(status) { TokenState::Settled } else { TokenState::Open } }
+pub fn fold_token(state: TokenState, status: Compensation) -> (r: TokenState) ensures r == spec_fold_token(state, status),
+pub open spec fn spec_may_compensate(state: TokenState, earlier_starts: u32, inverse_idempotent: bool,) -> bool { state == TokenState::Open && spec_may_execute(earlier_starts, false, false, inverse_idempotent) }
+pub fn may_compensate(state: TokenState, earlier_starts: u32, inverse_idempotent: bool) -> (r: bool) ensures r == spec_may_compensate(state, earlier_starts, inverse_idempotent),
+pub open spec fn spec_after_failure(retryable: bool, inverse_idempotent: bool) -> AfterFailure { if retryable && inverse_idempotent { AfterFailure::Retry } else { AfterFailure::InDoubt } }
+pub fn after_failure(retryable: bool, inverse_idempotent: bool) -> (r: AfterFailure) ensures r == spec_after_failure(retryable, inverse_idempotent),
+pub open spec fn spec_fold_tokens(state: TokenState, statuses: Seq < Compensation >) -> TokenState decreases statuses.len(), { if statuses.len() == 0 { state } else { spec_fold_tokens(spec_fold_token(state, statuses [0]), statuses.drop_first()) } }
+pub open spec fn spec_token_rank(state: TokenState) -> int { match state { TokenState::Open => 0, TokenState::Settled => 1, } }
+pub proof fn theorem_in_doubt_and_each_terminal_status_settle(status: Compensation) ensures spec_settles(Compensation::InDoubt), spec_settles(Compensation::Unknown), spec_settles(Compensation::Restored), spec_settles(Compensation::Expired), spec_settles(Compensation::Erased), spec_settles(Compensation::Refused), ! spec_settles(Compensation::RefusedOpen), ! spec_settles(Compensation::NeedsAuthorization), spec_settles(status) ==> spec_fold_token(TokenState::Open, status) == TokenState::Settled,
+pub proof fn theorem_a_settled_token_never_compensates_again(earlier_starts: u32, inverse_idempotent: bool,) ensures ! spec_may_compensate(TokenState::Settled, earlier_starts, inverse_idempotent),
+pub proof fn theorem_the_fold_never_goes_back(state: TokenState, status: Compensation) ensures spec_token_rank(spec_fold_token(state, status)) >= spec_token_rank(state), spec_fold_token(TokenState::Settled, status) == TokenState::Settled,
+pub proof fn lemma_a_settled_fold_stays_settled(statuses: Seq < Compensation >) ensures spec_fold_tokens(TokenState::Settled, statuses) == TokenState::Settled, decreases statuses.len(),
+pub proof fn theorem_one_settling_status_settles_the_whole_fold(state: TokenState, statuses: Seq < Compensation >, i: int,) requires 0 <= i < statuses.len(), spec_settles(statuses [i]), ensures spec_fold_tokens(state, statuses) == TokenState::Settled, ! spec_may_compensate(spec_fold_tokens(state, statuses), 0, true), decreases statuses.len(),
+pub proof fn theorem_a_carried_fold_equals_the_whole_fold(state: TokenState, earlier: Seq < Compensation >, later: Seq < Compensation >,) ensures spec_fold_tokens(spec_fold_tokens(state, earlier), later) == spec_fold_tokens(state, earlier + later), decreases earlier.len(),
+pub proof fn theorem_a_plain_inverse_runs_at_most_once(earlier_starts: u32, retryable: bool) ensures earlier_starts > 0 ==>! spec_may_compensate(TokenState::Open, earlier_starts, false), spec_may_compensate(TokenState::Open, 0, false), spec_after_failure(retryable, false) == AfterFailure::InDoubt, spec_after_failure(retryable, true) == AfterFailure::Retry ==> retryable,
 
 ## formal/verus/src/agent_sampling.rs
 pub const MAX_PARALLEL_CHILDREN: u32 = 16;

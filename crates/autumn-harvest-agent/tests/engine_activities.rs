@@ -455,6 +455,7 @@ fn the_engine_registration_builds() {
             "agent_tool_reconcile",
             "agent_tool_capture",
             "agent_tool_effect",
+            "agent_tool_compensate",
             "agent_memory_snapshot",
             "agent_deliver",
             "agent_approval_notice",

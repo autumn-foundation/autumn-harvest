@@ -210,6 +210,10 @@ pub struct AgentHarness {
     proposer: Option<Arc<dyn OverlayProposer>>,
     proposer_timeout: Duration,
     refine_sources: Option<Arc<dyn crate::refine::RefineSources>>,
+    /// The finder of the forward call of a compensation (issue #3038). The
+    /// source reader of issue #3046 installs it. With none, each
+    /// compensation gives `undo_source_missing`.
+    undo_source: Option<Arc<dyn crate::reversibility::FindForward>>,
     #[cfg(feature = "eval")]
     composer: Option<Arc<dyn crate::refine::OverlayComposer>>,
     #[cfg(feature = "eval")]
@@ -246,6 +250,7 @@ impl AgentHarness {
             proposer: None,
             proposer_timeout: DEFAULT_PROPOSER_TIMEOUT,
             refine_sources: None,
+            undo_source: None,
             #[cfg(feature = "eval")]
             composer: None,
             #[cfg(feature = "eval")]
@@ -3683,6 +3688,8 @@ pub(crate) fn truncate_flagged(text: &str, limit: usize) -> (String, bool) {
         Some((end, _)) => (format!("{}{TRUNCATED}", &text[..end]), true),
     }
 }
+
+mod compensate;
 
 #[cfg(test)]
 mod tests {

@@ -556,6 +556,46 @@ again, or escalates it.
   run fails, so a person can restart it.
 - The search attribute `agent_compensation_of` names the root.
 
+**As built (#3038).**
+
+- The input is `CompensateRequest { root, call: CallRef }`. `call.exec`
+  is the exec of the record. The result is `Compensated { status }`, a
+  struct, so a later field such as an authorization request is additive.
+- `AgentHarness::compensate_call_with_starts(forward, token, ...)` holds
+  the checks and the inverse. The source reader passes the recorded
+  request and token. `tool_compensate_with_starts` is the activity body.
+  It reads through a crate-private finder that #3046 installs. With none,
+  it gives `undo_source_missing`.
+- The checks run in this order: version, target cap, opt-in, key,
+  mandate, `compensates()` without the workspace, effect, labels, clock.
+  The effect check refuses a tool above `rev.scope`, outside
+  `allowed_effects` or `probe_effects`, or a write in a read-only run.
+- The inverse is idempotent only when its token says so:
+  `UndoToken::with_idempotent_inverse`, a serde-default field. A token
+  of an old tool reads `false`, which is the strict reading.
+- A refusal after an earlier start gives `InDoubt`, as `refused_path`
+  does for a forward call. A clock miss is one such refusal.
+- A tool error of kind `Refused` gives `Refused { code: "tool_refused" }`.
+  A tool status `Refused` keeps no tool code, and a tool status `Unknown`
+  reads `InDoubt`. Each other error and a timeout go through
+  `after_failure`.
+- `rerun_in_doubt` does not reach the compensate guard. It is a forward
+  setting.
+- `kernel::settles` decides which statuses settle a token. All settle
+  except `undo_source_missing`, `source_unreadable` and
+  `NeedsAuthorization`. The tool asks before it acts, by contract, so a
+  re-run after an answer is a new activity (V13). `Unknown` settles.
+- `kernel::fold_token` never goes back. So the fold over every earlier
+  run, or the fold that a continue-as-new carries, gives one answer. A
+  reset fork that lost a later status cannot reopen a token, provided
+  the fold reads the source run of the reset. That read is #3048 work.
+- The activity policy is `exponential(3, 1s)`. A token that is not
+  idempotent never returns a retryable error, so it never retries. A
+  per-call override (`execute_activity_raw_with_opts`) is not needed.
+- The inverse budget keeps the cancel grace and the report reserve, as
+  the reconcile does. A hung inverse ends inside its deadline.
+- Each `Compensated` is at most 64 bytes, the outcome envelope.
+
 **Undo window (#3033).**
 
 ```rust

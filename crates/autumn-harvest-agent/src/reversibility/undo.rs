@@ -406,6 +406,8 @@ pub struct UndoToken {
     fence: Fence,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     residue: Vec<Residue>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    idempotent: bool,
 }
 
 impl UndoToken {
@@ -427,6 +429,7 @@ impl UndoToken {
             valid_until: None,
             fence: Fence::None,
             residue: Vec::new(),
+            idempotent: false,
         }
     }
 
@@ -466,6 +469,20 @@ impl UndoToken {
     #[must_use]
     pub fn with_residue(mut self, residue: Residue) -> Self {
         self.residue.push(residue);
+        self
+    }
+
+    /// The same token, with an inverse that is idempotent under the undo key
+    /// (issue #3038).
+    ///
+    /// Declare it only when a repeat of the inverse under
+    /// [`ToolContext::compensation_key`](crate::tool::ToolContext::compensation_key)
+    /// changes nothing. The harness then runs the inverse again after an
+    /// earlier start, and retries a transient failure. A token with no
+    /// declaration never runs its inverse twice.
+    #[must_use]
+    pub const fn with_idempotent_inverse(mut self) -> Self {
+        self.idempotent = true;
         self
     }
 
@@ -528,6 +545,13 @@ impl UndoToken {
     #[must_use]
     pub fn residue(&self) -> &[Residue] {
         &self.residue
+    }
+
+    /// Whether the tool declared the inverse idempotent under the undo key
+    /// (issue #3038).
+    #[must_use]
+    pub const fn idempotent_inverse(&self) -> bool {
+        self.idempotent
     }
 }
 

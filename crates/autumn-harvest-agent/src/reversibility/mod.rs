@@ -128,6 +128,10 @@
 //!   intent, to `agent_tool_effect` (issue #3037). The request carries the
 //!   precondition of the capture. A missing or different echo records a
 //!   [`Violation`] on the outcome.
+//! - `agent_tool_compensate` runs the inverse of one token at most once
+//!   (issue #3038). [`CompensateRequest`] is its input, and [`Compensated`]
+//!   its result. The kernel fold [`kernel::fold_token`] settles a token for
+//!   good, and [`kernel::may_compensate`] guards a re-dispatch (V20).
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -142,6 +146,9 @@ mod capture_tests;
 #[cfg(test)]
 mod carrier_tests;
 mod class;
+mod compensate;
+#[cfg(test)]
+mod compensate_tests;
 mod counters;
 mod demotion;
 mod effect;
@@ -187,6 +194,12 @@ pub use capture::{
 };
 pub(crate) use capture::{check as check_capture, read as read_capture, refusal_text};
 pub use class::{Basis, CallClass, Residue, Reversibility};
+pub use compensate::{
+    COMPENSATE_ATTEMPTS, COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated, EFFECT_WIDER,
+    KEY_MISMATCH, LABELS_CHANGED, MAX_COMPENSATED_BYTES, NOT_OPTED_IN, SOURCE_UNREADABLE,
+    TARGET_INVALID, TOOL_MISSING, TOOL_REFUSED, UNDO_SOURCE_MISSING,
+};
+pub(crate) use compensate::{FindForward, from_tool as compensation_from_tool};
 pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
 pub use demotion::{
     ClearRefused, ClearTarget, DemotionClear, SIGNAL_DEMOTION_CLEAR, apply_clear,

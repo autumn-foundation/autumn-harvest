@@ -218,9 +218,10 @@ async fn the_plain_call_refuses_a_precondition_and_an_undo_intent() {
 }
 
 /// Issue #3037, lesson (d) of the phase 3 brief. The effect activity
-/// refuses a request with no opt-in, an `Unknown` precondition, a
-/// precondition for a tool that does not capture and an `Unknown` undo
-/// intent. Each refusal is `NoEffect`, and the tool never runs.
+/// refuses a request with no opt-in, and an `Unknown` precondition. It
+/// also refuses a precondition for a tool that does not capture, and an
+/// `Unknown` undo intent. Each refusal is `NoEffect`, and the tool never
+/// runs.
 #[tokio::test]
 async fn the_effect_refuses_each_request_that_it_cannot_guard() {
     let capturing = Writer::new(Echo::Same, true, true);

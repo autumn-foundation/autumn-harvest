@@ -8209,3 +8209,642 @@ mod effect {
         }
     }
 }
+
+/// Issue #3038. The compensation of one undo token by
+/// `agent_tool_compensate`, at most once.
+#[cfg(feature = "sqlite")]
+mod compensate {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use autumn_harvest::failure::parse_typed_payload;
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::kernel::{self, Compensation, KeyPurpose, TokenState};
+    use autumn_harvest_agent::reversibility::{
+        COMPENSATE_FAILED_TYPE, Compensated, CompensationStatus, EFFECT_WIDER, Inverse,
+        KEY_MISMATCH, LABELS_CHANGED, MAX_COMPENSATED_BYTES, NOT_OPTED_IN, TARGET_INVALID,
+        TOOL_MISSING, TOOL_REFUSED, TargetRef, UndoToken, effect_key,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AuthorizationRequest, ErrorKind, Principal, Tool,
+        ToolCallRequest, ToolContext, ToolEffect,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::common::ScriptedModel;
+
+    /// How the inverse of [`Undoer`] ends.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Ends {
+        /// It restores the counter and returns `Restored`.
+        Restores,
+        /// It restores the counter, then fails with `kind`.
+        FailsAfterLanding(ErrorKind),
+        /// It returns a refusal with a long code of the tool.
+        RefusesWith(String),
+        /// It asks the end user to connect an account, before it acts.
+        Asks,
+        /// It restores the counter, then never returns.
+        Hangs,
+    }
+
+    /// An app `Write` tool whose inverse restores a counter.
+    ///
+    /// Each run of the inverse counts, with the principal and the undo key
+    /// that it read.
+    #[derive(Debug)]
+    pub struct Undoer {
+        effect: ToolEffect,
+        compensates: bool,
+        ends: Ends,
+        labels: Vec<String>,
+        value: AtomicI64,
+        inverses: AtomicUsize,
+        seen: Mutex<Vec<(Option<Principal>, String, u32)>>,
+    }
+
+    impl Undoer {
+        pub fn new(ends: Ends) -> Arc<Self> {
+            Self::with(ToolEffect::Write, true, ends)
+        }
+
+        pub fn with(effect: ToolEffect, compensates: bool, ends: Ends) -> Arc<Self> {
+            Arc::new(Self {
+                effect,
+                compensates,
+                ends,
+                labels: Vec::new(),
+                value: AtomicI64::new(7),
+                inverses: AtomicUsize::new(0),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn labelled(ends: Ends, labels: Vec<&'static str>) -> Arc<Self> {
+            Arc::new(Self {
+                effect: ToolEffect::Write,
+                compensates: true,
+                ends,
+                labels: labels.into_iter().map(str::to_owned).collect(),
+                value: AtomicI64::new(7),
+                inverses: AtomicUsize::new(0),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn inverses(&self) -> usize {
+            self.inverses.load(Ordering::SeqCst)
+        }
+
+        pub fn value(&self) -> i64 {
+            self.value.load(Ordering::SeqCst)
+        }
+
+        /// The principal, the undo key and the attempt of each inverse.
+        pub fn seen(&self) -> Vec<(Option<Principal>, String, u32)> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Tool for Undoer {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the counter."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            self.effect
+        }
+
+        fn labels(&self) -> &[String] {
+            &self.labels
+        }
+
+        fn compensates(&self) -> bool {
+            self.compensates
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({}))))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            _token: &'a UndoToken,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            if self.ends == Ends::Asks {
+                let ask = AuthorizationRequest::new("crm");
+                return Box::pin(std::future::ready(Err(AgentError::authorization_required(
+                    ask,
+                ))));
+            }
+            self.inverses.fetch_add(1, Ordering::SeqCst);
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((ctx.principal.clone(), ctx.compensation_key(), ctx.attempt));
+            self.value.store(0, Ordering::SeqCst);
+            let ended = match &self.ends {
+                Ends::Restores | Ends::Asks => Ok(CompensationStatus::Restored),
+                Ends::FailsAfterLanding(kind) => {
+                    Err(AgentError::new(*kind, "the connection reset"))
+                }
+                Ends::RefusesWith(code) => Ok(CompensationStatus::Refused { code: code.clone() }),
+                Ends::Hangs => return Box::pin(std::future::pending()),
+            };
+            Box::pin(std::future::ready(ended))
+        }
+    }
+
+    const RUN: &str = "run-1";
+    const STEP: u32 = 2;
+    const CALL: &str = "w1";
+
+    fn harness(tool: &Arc<Undoer>) -> AgentHarness {
+        AgentHarness::new(ScriptedModel::new(Vec::new())).tool(Arc::clone(tool) as Arc<dyn Tool>)
+    }
+
+    /// The recorded forward request of the call, as its history holds it.
+    fn forward() -> ToolCallRequest {
+        forward_with(&json!({}))
+    }
+
+    /// The forward request with the fields of `extra` set.
+    fn forward_with(extra: &Value) -> ToolCallRequest {
+        let mut wire = json!({
+            "run_id": RUN,
+            "step": STEP,
+            "call": {"id": CALL, "name": "write", "arguments": {"n": 7}},
+            "principal": {"end_user_id": "u-1"},
+            "rev": {
+                "bound": "irreversible",
+                "scope": "write",
+                "retriable": false,
+                "speculative": false,
+                "mode": "shadow",
+                "vocab": 0
+            },
+            "undo_intent": "token"
+        });
+        for (key, value) in extra.as_object().expect("an object") {
+            if value.is_null() {
+                wire.as_object_mut().expect("an object").remove(key);
+            } else {
+                wire[key] = value.clone();
+            }
+        }
+        serde_json::from_value(wire).expect("the forward request decodes")
+    }
+
+    /// A token of the forward call, valid for an hour.
+    fn token() -> UndoToken {
+        token_keyed(&effect_key(KeyPurpose::Forward, RUN, STEP, CALL))
+    }
+
+    fn token_keyed(key: &str) -> UndoToken {
+        let target = TargetRef::new("counter:1").expect("a short target");
+        UndoToken::new(key, target, Inverse::Restore)
+            .with_valid_until(Timestamp::now() + SignedDuration::from_hours(1))
+    }
+
+    async fn compensate(
+        harness: &AgentHarness,
+        forward: &ToolCallRequest,
+        token: &UndoToken,
+        earlier_starts: u32,
+    ) -> Result<Compensated, String> {
+        harness
+            .compensate_call_with_starts(
+                forward,
+                token,
+                CancellationToken::new(),
+                None,
+                earlier_starts,
+            )
+            .await
+    }
+
+    fn status(result: Result<Compensated, String>) -> CompensationStatus {
+        result.expect("a status, not an activity error").status
+    }
+
+    fn refused(code: &str) -> CompensationStatus {
+        CompensationStatus::Refused {
+            code: code.to_owned(),
+        }
+    }
+
+    /// Issue #3038, the failing test first (V20). The engine re-dispatches
+    /// a compensate whose inverse landed, after a crash or a reclaim. The
+    /// re-run gives `InDoubt`, and the inverse ran once.
+    #[tokio::test]
+    async fn a_redispatch_after_the_inverse_landed_is_in_doubt_and_the_inverse_ran_once() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let first = status(compensate(&worker, &forward(), &token(), 0).await);
+        assert_eq!(first, CompensationStatus::Restored);
+        assert_eq!((tool.inverses(), tool.value()), (1, 0));
+
+        let again = status(compensate(&worker, &forward(), &token(), 1).await);
+        assert_eq!(again, CompensationStatus::InDoubt);
+        assert_eq!(tool.inverses(), 1, "the inverse ran once");
+        assert!(
+            again.settles(),
+            "InDoubt never schedules a second compensate"
+        );
+    }
+
+    /// Issue #3038. An inverse that the tool declares idempotent under the
+    /// undo key runs again after an earlier start.
+    #[tokio::test]
+    async fn an_idempotent_inverse_runs_again_after_an_earlier_start() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let token = token().with_idempotent_inverse();
+        for earlier_starts in [0, 1, 2] {
+            let ended = status(compensate(&worker, &forward(), &token, earlier_starts).await);
+            assert_eq!(ended, CompensationStatus::Restored);
+        }
+        assert_eq!(tool.inverses(), 3);
+        let attempts: Vec<u32> = tool.seen().into_iter().map(|(_, _, a)| a).collect();
+        assert_eq!(attempts, [1, 2, 3]);
+    }
+
+    /// Issue #3038. The inverse runs under the recorded principal of the
+    /// forward call and under its undo key.
+    #[tokio::test]
+    async fn the_inverse_runs_under_the_forward_principal_and_the_undo_key() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let _ = status(compensate(&worker, &forward(), &token(), 0).await);
+        let undo = effect_key(KeyPurpose::Undo, RUN, STEP, CALL);
+        assert_eq!(
+            tool.seen(),
+            [(Some(Principal::end_user("u-1")), undo, 1)],
+            "the principal of the record, and the undo key"
+        );
+    }
+
+    /// Issue #3038 (section 5.3). The harness recomputes the forward key of
+    /// the recorded call and refuses a token with another key. An undo key
+    /// and the key of another call are both refused, and no inverse runs.
+    #[tokio::test]
+    async fn a_token_whose_key_is_not_the_forward_key_is_refused() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let keys = [
+            effect_key(KeyPurpose::Undo, RUN, STEP, CALL),
+            effect_key(KeyPurpose::Forward, RUN, STEP + 1, CALL),
+            effect_key(KeyPurpose::Forward, "run-2", STEP, CALL),
+            String::new(),
+        ];
+        for key in keys {
+            let ended = status(compensate(&worker, &forward(), &token_keyed(&key), 0).await);
+            assert_eq!(ended, refused(KEY_MISMATCH), "{key}");
+        }
+        assert_eq!(tool.inverses(), 0);
+    }
+
+    /// Issue #3038 (section 5.4, principal). A tool whose effect is now
+    /// wider than the recorded effect of the forward call is refused. So is
+    /// a tool outside the recorded effect set, or with a new label.
+    #[tokio::test]
+    async fn a_wider_effect_is_refused() {
+        let wider = Undoer::with(ToolEffect::External, true, Ends::Restores);
+        let ended = status(compensate(&harness(&wider), &forward(), &token(), 0).await);
+        assert_eq!(ended, refused(EFFECT_WIDER));
+        assert_eq!(wider.inverses(), 0);
+
+        let tool = Undoer::new(Ends::Restores);
+        let outside = forward_with(&json!({"allowed_effects": ["read_only"]}));
+        let ended = status(compensate(&harness(&tool), &outside, &token(), 0).await);
+        assert_eq!(ended, refused(EFFECT_WIDER));
+
+        let read_only = forward_with(&json!({"read_only": true}));
+        let ended = status(compensate(&harness(&tool), &read_only, &token(), 0).await);
+        assert_eq!(ended, refused(EFFECT_WIDER));
+
+        let labelled = Undoer::labelled(Ends::Restores, vec!["pii"]);
+        let recorded = forward_with(&json!({"labels": []}));
+        let ended = status(compensate(&harness(&labelled), &recorded, &token(), 0).await);
+        assert_eq!(ended, refused(LABELS_CHANGED));
+        assert_eq!(tool.inverses() + labelled.inverses(), 0);
+    }
+
+    /// Issue #3038. A transport error after the inverse landed gives
+    /// `InDoubt` with no retry, for an inverse that is not idempotent. Only
+    /// an idempotent inverse fails the attempt with a retryable error.
+    #[tokio::test]
+    async fn a_transport_error_after_the_inverse_landed_is_in_doubt_with_no_retry() {
+        for kind in [
+            ErrorKind::Transport,
+            ErrorKind::Unavailable,
+            ErrorKind::Tool,
+        ] {
+            let tool = Undoer::new(Ends::FailsAfterLanding(kind));
+            let ended = status(compensate(&harness(&tool), &forward(), &token(), 0).await);
+            assert_eq!(ended, CompensationStatus::InDoubt, "{kind:?}");
+            assert_eq!(tool.inverses(), 1);
+        }
+
+        let tool = Undoer::new(Ends::FailsAfterLanding(ErrorKind::Transport));
+        let token = token().with_idempotent_inverse();
+        let err = compensate(&harness(&tool), &forward(), &token, 0)
+            .await
+            .expect_err("an idempotent inverse retries");
+        let failure = parse_typed_payload(&err).expect("a typed failure");
+        assert_eq!(failure.error_type, COMPENSATE_FAILED_TYPE);
+        assert!(!failure.non_retryable);
+
+        // A failure that is not transient never retries, even when the
+        // inverse is idempotent.
+        let tool = Undoer::new(Ends::FailsAfterLanding(ErrorKind::Tool));
+        let ended = status(compensate(&harness(&tool), &forward(), &token, 0).await);
+        assert_eq!(ended, CompensationStatus::InDoubt);
+    }
+
+    /// Issue #3038 (lesson f). An inverse that never returns ends inside
+    /// the deadline of its attempt, with the cancel grace. It may have
+    /// landed, so the status is `InDoubt`.
+    #[tokio::test]
+    async fn a_hung_inverse_ends_inside_its_deadline_as_in_doubt() {
+        let tool = Undoer::new(Ends::Hangs);
+        let worker = harness(&tool);
+        let left = Duration::from_secs(2);
+        let started = tokio::time::Instant::now();
+        let deadline = started + left;
+        let ended = worker
+            .compensate_call_with_starts(
+                &forward(),
+                &token(),
+                CancellationToken::new(),
+                Some(deadline),
+                0,
+            )
+            .await;
+        assert!(started.elapsed() < left, "{:?}", started.elapsed());
+        assert_eq!(status(ended), CompensationStatus::InDoubt);
+    }
+
+    /// Issue #3038. A harness refusal after an earlier start gives
+    /// `InDoubt`, because the earlier start may have run the inverse. On a
+    /// first start it is the refusal.
+    #[tokio::test]
+    async fn a_refusal_after_an_earlier_start_is_in_doubt() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let past = token_keyed(&effect_key(KeyPurpose::Forward, RUN, STEP, CALL))
+            .with_valid_until(Timestamp::now() - SignedDuration::from_secs(1));
+        let first = status(compensate(&worker, &forward(), &past, 0).await);
+        assert_eq!(first, CompensationStatus::Expired);
+        let again = status(compensate(&worker, &forward(), &past, 1).await);
+        assert_eq!(
+            again,
+            CompensationStatus::InDoubt,
+            "a clock miss after a start"
+        );
+        assert_eq!(tool.inverses(), 0);
+    }
+
+    /// Issue #3038 (V21, #3033). A token with no `valid_until` gives
+    /// `Expired`, and no inverse runs.
+    #[tokio::test]
+    async fn a_token_with_no_valid_until_is_expired() {
+        let tool = Undoer::new(Ends::Restores);
+        let target = TargetRef::new("counter:1").expect("a short target");
+        let key = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
+        let open = UndoToken::new(key, target, Inverse::Restore);
+        let ended = status(compensate(&harness(&tool), &forward(), &open, 0).await);
+        assert_eq!(ended, CompensationStatus::Expired);
+        assert_eq!(tool.inverses(), 0);
+    }
+
+    /// Issue #3038 (section 5.4). Each check of the token and the tool comes
+    /// before the inverse.
+    #[tokio::test]
+    async fn each_check_refuses_before_the_inverse() {
+        let tool = Undoer::new(Ends::Restores);
+        let worker = harness(&tool);
+        let mut newer = serde_json::to_value(token()).expect("the token encodes");
+        newer["v"] = json!(2);
+        let newer: UndoToken = serde_json::from_value(newer).expect("a newer token decodes");
+        assert_eq!(
+            status(compensate(&worker, &forward(), &newer, 0).await),
+            CompensationStatus::Unsupported
+        );
+
+        let mut long = serde_json::to_value(token()).expect("the token encodes");
+        long["target"] = json!("t".repeat(600));
+        let long: UndoToken = serde_json::from_value(long).expect("a long target decodes");
+        assert_eq!(
+            status(compensate(&worker, &forward(), &long, 0).await),
+            refused(TARGET_INVALID)
+        );
+
+        let no_rev = forward_with(&json!({"rev": null}));
+        assert_eq!(
+            status(compensate(&worker, &no_rev, &token(), 0).await),
+            refused(NOT_OPTED_IN)
+        );
+
+        let outside = forward_with(&json!({"allowed_tools": ["other"]}));
+        assert_eq!(
+            status(compensate(&worker, &outside, &token(), 0).await),
+            refused(TOOL_MISSING)
+        );
+        let unknown = forward_with(&json!({"call": {"id": CALL, "name": "gone", "arguments": {}}}));
+        assert_eq!(
+            status(compensate(&worker, &unknown, &token(), 0).await),
+            refused(TOOL_MISSING)
+        );
+        assert_eq!(tool.inverses(), 0);
+
+        let plain = Undoer::with(ToolEffect::Write, false, Ends::Restores);
+        assert_eq!(
+            status(compensate(&harness(&plain), &forward(), &token(), 0).await),
+            CompensationStatus::Unsupported
+        );
+        assert_eq!(plain.inverses(), 0);
+    }
+
+    /// Issue #3038. A status of the tool keeps no tool text: a refusal gets
+    /// a fixed code. Each status fits the outcome envelope (lesson a).
+    #[tokio::test]
+    async fn a_tool_refusal_keeps_no_tool_text_and_each_status_fits() {
+        let code = "\u{1}\"".repeat(4096);
+        let tool = Undoer::new(Ends::RefusesWith(code));
+        let ended = compensate(&harness(&tool), &forward(), &token(), 0)
+            .await
+            .expect("a status");
+        assert_eq!(ended.status, refused(TOOL_REFUSED));
+        assert!(ended.status.settles());
+
+        let codes = [
+            KEY_MISMATCH,
+            TARGET_INVALID,
+            NOT_OPTED_IN,
+            TOOL_MISSING,
+            EFFECT_WIDER,
+            LABELS_CHANGED,
+            TOOL_REFUSED,
+            autumn_harvest_agent::reversibility::UNDO_SOURCE_MISSING,
+            autumn_harvest_agent::reversibility::SOURCE_UNREADABLE,
+        ];
+        let mut statuses: Vec<CompensationStatus> =
+            codes.iter().map(|code| refused(code)).collect();
+        statuses.extend([
+            CompensationStatus::Restored,
+            CompensationStatus::AlreadyRestored,
+            CompensationStatus::Fenced,
+            CompensationStatus::NotLanded,
+            CompensationStatus::Expired,
+            CompensationStatus::Conflict,
+            CompensationStatus::Erased,
+            CompensationStatus::NeedsAuthorization,
+            CompensationStatus::Unsupported,
+            CompensationStatus::InDoubt,
+        ]);
+        for status in statuses {
+            let wire = serde_json::to_vec(&Compensated::new(status.clone())).expect("it encodes");
+            assert!(
+                wire.len() as u64 <= MAX_COMPENSATED_BYTES,
+                "{status:?} takes {} bytes",
+                wire.len()
+            );
+        }
+    }
+
+    /// Issue #3038. An authorization ask gives `NeedsAuthorization`. The
+    /// tool asks before it acts, so the token stays open (V13).
+    #[tokio::test]
+    async fn an_authorization_ask_leaves_the_token_open() {
+        let tool = Undoer::new(Ends::Asks);
+        let ended = status(compensate(&harness(&tool), &forward(), &token(), 0).await);
+        assert_eq!(ended, CompensationStatus::NeedsAuthorization);
+        assert!(!ended.settles());
+        assert_eq!(tool.inverses(), 0);
+    }
+
+    /// Issue #3038. The SQLite runtime registers `agent_tool_compensate`.
+    /// This build installs no undo source, so the activity gives
+    /// `undo_source_missing`, the token stays open and no inverse runs.
+    mod on_sqlite {
+        #![allow(clippy::used_underscore_binding)]
+
+        use std::sync::Arc;
+
+        use autumn_harvest::prelude::*;
+        use autumn_harvest_agent::reversibility::{
+            CallRef, CompensateRequest, Compensated, CompensationStatus, UNDO_SOURCE_MISSING,
+        };
+        use autumn_harvest_agent::{agent_tool_compensate_info, sqlite};
+        use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+
+        use super::{Ends, Undoer, harness};
+
+        /// Runs one compensate and returns its result.
+        #[workflow]
+        async fn one_compensate(
+            ctx: &WorkflowContext,
+            request: CompensateRequest,
+        ) -> Result<Compensated, String> {
+            ctx.execute_activity(&agent_tool_compensate_info(), request)
+                .await
+                .map_err(|err| err.to_string())
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn the_activity_runs_and_reports_a_missing_source() {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let tool = Undoer::new(Ends::Restores);
+            let mut rt = SqliteRuntime::open(dir.path().join("agent.db")).expect("it opens");
+            rt.register_workflow(&one_compensate_info());
+            sqlite::register(&mut rt, Arc::new(harness(&tool)));
+            let request = CompensateRequest::new("root-1", CallRef::new("root-1", 2, "w1"));
+            let exec = rt
+                .start_workflow(
+                    "one_compensate",
+                    serde_json::to_value(request).expect("it encodes"),
+                )
+                .expect("it starts");
+            let state = rt.run_until_blocked(exec).await.expect("it drives");
+            let RunState::Completed(value) = state else {
+                panic!("expected a completed run, got {state:?}");
+            };
+            let ended: Compensated = serde_json::from_value(value).expect("it decodes");
+            assert_eq!(
+                ended.status,
+                CompensationStatus::Refused {
+                    code: UNDO_SOURCE_MISSING.to_owned()
+                }
+            );
+            assert!(!ended.status.settles(), "the token stays open");
+            assert_eq!(tool.inverses(), 0);
+        }
+    }
+
+    /// V20 for recorded statuses. A token that any recorded status settled
+    /// never compensates again, whatever follows, also after a restart or a
+    /// reset that lost a later status.
+    #[test]
+    fn a_settled_token_never_compensates_again() {
+        let open = [
+            refused(autumn_harvest_agent::reversibility::UNDO_SOURCE_MISSING),
+            refused(autumn_harvest_agent::reversibility::SOURCE_UNREADABLE),
+            CompensationStatus::NeedsAuthorization,
+        ];
+        for status in &open {
+            assert!(!status.settles(), "{status:?}");
+            assert_eq!(
+                kernel::fold_token(TokenState::Open, status.kernel()),
+                TokenState::Open
+            );
+        }
+        let settled = [
+            CompensationStatus::Restored,
+            CompensationStatus::InDoubt,
+            CompensationStatus::Expired,
+            CompensationStatus::Unknown,
+            refused(KEY_MISMATCH),
+        ];
+        for status in &settled {
+            assert!(status.settles(), "{status:?}");
+            let state = kernel::fold_token(TokenState::Open, status.kernel());
+            assert_eq!(state, TokenState::Settled);
+            for later in &open {
+                assert_eq!(
+                    kernel::fold_token(state, later.kernel()),
+                    TokenState::Settled
+                );
+            }
+            for earlier_starts in [0, 1] {
+                for idempotent in [false, true] {
+                    assert!(!kernel::may_compensate(state, earlier_starts, idempotent));
+                }
+            }
+        }
+        assert_eq!(
+            CompensationStatus::Unknown.kernel(),
+            Compensation::Unknown,
+            "a status of a newer binary settles"
+        );
+    }
+}

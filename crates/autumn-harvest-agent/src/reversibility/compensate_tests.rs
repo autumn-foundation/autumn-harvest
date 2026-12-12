@@ -1,0 +1,341 @@
+//! The compensate activity body and its kernel (issue #3038).
+//!
+//! `agent_tool_compensate` reads the forward call through the undo source
+//! of the harness, then runs the inverse at most once. Section 5.4 of
+//! `docs/design/DESIGN-2972-3-compensation.md` holds the rules.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use autumn_harvest::context::ActivityContext;
+use autumn_harvest::jiff::{SignedDuration, Timestamp};
+use serde_json::{Value, json};
+
+use super::kernel::{
+    AfterFailure, Compensation, KeyPurpose, TokenState, after_failure, fold_token, may_compensate,
+    may_execute, settles,
+};
+use super::{
+    CallRef, CompensateRequest, Compensated, CompensationStatus, FindForward, Inverse,
+    SOURCE_UNREADABLE, TargetRef, UNDO_SOURCE_MISSING, UndoToken, effect_key,
+};
+use crate::error::{AgentError, ErrorKind};
+use crate::harness::AgentHarness;
+use crate::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
+use crate::tool::{Tool, ToolContext, ToolEffect};
+use crate::types::ToolCallRequest;
+use crate::workflow::tool_compensate_in;
+
+/// A model that a compensate never calls.
+#[derive(Debug)]
+struct NoModel;
+
+impl AgentModel for NoModel {
+    fn chat<'a>(
+        &'a self,
+        _request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let err = AgentError::new(ErrorKind::Config, "a compensate asks no model");
+        Box::pin(std::future::ready(Err(err)))
+    }
+}
+
+/// A `Write` tool whose inverse counts each run.
+#[derive(Debug, Default)]
+struct Inverter {
+    runs: AtomicUsize,
+}
+
+impl Tool for Inverter {
+    fn name(&self) -> &'static str {
+        "write_x"
+    }
+
+    fn description(&self) -> &'static str {
+        "Write x."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
+    }
+
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(std::future::ready(Ok(json!({}))))
+    }
+
+    fn compensate<'a>(
+        &'a self,
+        _token: &'a UndoToken,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+    }
+}
+
+/// A finder that answers each request with `answer`, and keeps each
+/// request.
+#[derive(Debug)]
+struct Finder {
+    answer: Result<(ToolCallRequest, UndoToken), CompensationStatus>,
+    asked: Mutex<Vec<CompensateRequest>>,
+}
+
+impl FindForward for Finder {
+    fn find<'a>(
+        &'a self,
+        request: &'a CompensateRequest,
+    ) -> BoxFuture<'a, Result<(ToolCallRequest, UndoToken), CompensationStatus>> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(request.clone());
+        Box::pin(std::future::ready(self.answer.clone()))
+    }
+}
+
+fn forward() -> ToolCallRequest {
+    serde_json::from_value(json!({
+        "run_id": "run-1",
+        "step": 1,
+        "call": {"id": "c1", "name": "write_x", "arguments": {}},
+        "rev": {
+            "bound": "irreversible",
+            "scope": "write",
+            "retriable": false,
+            "speculative": false,
+            "mode": "shadow",
+            "vocab": 0
+        }
+    }))
+    .expect("the forward request decodes")
+}
+
+fn token() -> UndoToken {
+    let key = effect_key(KeyPurpose::Forward, "run-1", 1, "c1");
+    UndoToken::new(key, TargetRef::new("x").expect("short"), Inverse::Restore)
+        .with_valid_until(Timestamp::now() + SignedDuration::from_hours(1))
+}
+
+fn request() -> CompensateRequest {
+    CompensateRequest::new("run-1", CallRef::new("run-1", 1, "c1"))
+}
+
+fn harness(tool: &Arc<Inverter>, finder: Arc<Finder>) -> AgentHarness {
+    AgentHarness::new(Arc::new(NoModel))
+        .tool(Arc::clone(tool) as Arc<dyn Tool>)
+        .with_undo_source(finder)
+}
+
+/// Run the activity body on a claim after `earlier_starts` earlier starts.
+async fn activity(harness: &AgentHarness, earlier_starts: u32) -> Compensated {
+    let ctx = ActivityContext::new_test().with_earlier_starts(earlier_starts);
+    tool_compensate_in(harness, &ctx, request())
+        .await
+        .expect("a status")
+}
+
+/// V20. The activity reads the earlier starts of its claim. The first
+/// claim runs the inverse. A re-claim gives `InDoubt` and runs nothing.
+#[tokio::test]
+async fn the_activity_runs_the_inverse_on_the_first_claim_only() {
+    let tool = Arc::new(Inverter::default());
+    let finder = Arc::new(Finder {
+        answer: Ok((forward(), token())),
+        asked: Mutex::new(Vec::new()),
+    });
+    let worker = harness(&tool, Arc::clone(&finder));
+    assert_eq!(
+        activity(&worker, 0).await.status,
+        CompensationStatus::Restored
+    );
+    assert_eq!(
+        activity(&worker, 1).await.status,
+        CompensationStatus::InDoubt
+    );
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 1);
+    let asked = finder
+        .asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(asked, [request(), request()], "the finder reads refs only");
+}
+
+/// Issue #3034. A status of the source returns before any check and before
+/// the inverse, also after an earlier start. A read failure stays open.
+#[tokio::test]
+async fn a_source_status_returns_before_the_inverse() {
+    for status in [
+        CompensationStatus::Erased,
+        CompensationStatus::Expired,
+        CompensationStatus::refused(SOURCE_UNREADABLE),
+    ] {
+        let tool = Arc::new(Inverter::default());
+        let finder = Arc::new(Finder {
+            answer: Err(status.clone()),
+            asked: Mutex::new(Vec::new()),
+        });
+        let worker = harness(&tool, finder);
+        assert_eq!(activity(&worker, 0).await.status, status);
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// With no finder installed, each request gives `undo_source_missing`, and
+/// the token stays open.
+#[tokio::test]
+async fn no_source_gives_undo_source_missing() {
+    let tool = Arc::new(Inverter::default());
+    let worker = AgentHarness::new(Arc::new(NoModel)).tool(Arc::clone(&tool) as Arc<dyn Tool>);
+    let ended = activity(&worker, 0).await.status;
+    assert_eq!(ended, CompensationStatus::refused(UNDO_SOURCE_MISSING));
+    assert!(!ended.settles());
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
+}
+
+/// `rerun_in_doubt` turns off the guard of a forward call only. The
+/// at-most-once rule of a token still holds.
+#[tokio::test]
+async fn rerun_in_doubt_never_reaches_the_compensate_guard() {
+    let tool = Arc::new(Inverter::default());
+    let finder = Arc::new(Finder {
+        answer: Ok((forward(), token())),
+        asked: Mutex::new(Vec::new()),
+    });
+    let worker = harness(&tool, finder).rerun_in_doubt(true);
+    assert_eq!(
+        activity(&worker, 1).await.status,
+        CompensationStatus::InDoubt
+    );
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
+}
+
+/// Every kernel status, in declaration order.
+const ALL: [Compensation; 13] = [
+    Compensation::Restored,
+    Compensation::AlreadyRestored,
+    Compensation::Fenced,
+    Compensation::NotLanded,
+    Compensation::Expired,
+    Compensation::Conflict,
+    Compensation::Erased,
+    Compensation::NeedsAuthorization,
+    Compensation::Refused,
+    Compensation::RefusedOpen,
+    Compensation::Unsupported,
+    Compensation::InDoubt,
+    Compensation::Unknown,
+];
+
+/// V20 over the full input space. Only a source read failure and an
+/// authorization ask leave a token open. A settled token stays settled and
+/// never compensates again.
+#[test]
+fn the_fold_settles_a_token_for_good() {
+    for status in ALL {
+        let open = matches!(
+            status,
+            Compensation::RefusedOpen | Compensation::NeedsAuthorization
+        );
+        assert_eq!(settles(status), !open, "{status:?}");
+        assert_eq!(fold_token(TokenState::Settled, status), TokenState::Settled);
+        let next = fold_token(TokenState::Open, status);
+        assert_eq!(next == TokenState::Settled, settles(status));
+    }
+    for earlier_starts in [0, 1, u32::MAX] {
+        for idempotent in [false, true] {
+            assert!(!may_compensate(
+                TokenState::Settled,
+                earlier_starts,
+                idempotent
+            ));
+            assert_eq!(
+                may_compensate(TokenState::Open, earlier_starts, idempotent),
+                may_execute(earlier_starts, false, false, idempotent)
+            );
+        }
+    }
+    assert!(may_compensate(TokenState::Open, 0, false));
+    assert!(!may_compensate(TokenState::Open, 1, false));
+}
+
+/// V20. Only a transient failure of an idempotent inverse retries.
+#[test]
+fn only_a_transient_failure_of_an_idempotent_inverse_retries() {
+    assert_eq!(after_failure(true, true), AfterFailure::Retry);
+    for (retryable, idempotent) in [(true, false), (false, true), (false, false)] {
+        assert_eq!(after_failure(retryable, idempotent), AfterFailure::InDoubt);
+    }
+}
+
+/// Each status maps to its kernel status. Only the two open codes read
+/// `RefusedOpen`.
+#[test]
+fn each_status_maps_to_its_kernel_status() {
+    let cases = [
+        (CompensationStatus::Restored, Compensation::Restored),
+        (
+            CompensationStatus::AlreadyRestored,
+            Compensation::AlreadyRestored,
+        ),
+        (CompensationStatus::Fenced, Compensation::Fenced),
+        (CompensationStatus::NotLanded, Compensation::NotLanded),
+        (CompensationStatus::Expired, Compensation::Expired),
+        (CompensationStatus::Conflict, Compensation::Conflict),
+        (CompensationStatus::Erased, Compensation::Erased),
+        (
+            CompensationStatus::NeedsAuthorization,
+            Compensation::NeedsAuthorization,
+        ),
+        (
+            CompensationStatus::refused(UNDO_SOURCE_MISSING),
+            Compensation::RefusedOpen,
+        ),
+        (
+            CompensationStatus::refused(SOURCE_UNREADABLE),
+            Compensation::RefusedOpen,
+        ),
+        (
+            CompensationStatus::refused("key_mismatch"),
+            Compensation::Refused,
+        ),
+        (CompensationStatus::Unsupported, Compensation::Unsupported),
+        (CompensationStatus::InDoubt, Compensation::InDoubt),
+        (CompensationStatus::Unknown, Compensation::Unknown),
+    ];
+    for (status, kernel) in cases {
+        assert_eq!(status.kernel(), kernel, "{status:?}");
+    }
+}
+
+/// A recorded `Compensated` keeps its status and code across a decode
+/// (lesson e).
+#[test]
+fn a_recorded_result_decodes_to_the_same_value() {
+    for status in [
+        CompensationStatus::refused(SOURCE_UNREADABLE),
+        CompensationStatus::InDoubt,
+        CompensationStatus::NeedsAuthorization,
+    ] {
+        let wire = serde_json::to_value(Compensated::new(status.clone())).expect("it encodes");
+        let back: Compensated = serde_json::from_value(wire).expect("it decodes");
+        assert_eq!(back.status, status);
+    }
+    let newer: Compensated =
+        serde_json::from_value(json!({"status": {"kind": "rolled_forward"}})).expect("decodes");
+    assert_eq!(newer.status, CompensationStatus::Unknown);
+    assert!(newer.status.settles());
+}

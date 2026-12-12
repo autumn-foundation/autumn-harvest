@@ -162,7 +162,8 @@ Section 2 shows how `FnTool::shared` makes a tool such as `lookup`.
 `workflows()` returns `agent_loop`, `agent_heartbeat` and the durable
 `agent` (section 15). `activities()` returns `agent_model_turn`,
 `agent_tool_call`, `agent_tool_reconcile` (section 5), `agent_tool_capture`,
-`agent_tool_effect` (section 29), `agent_memory_snapshot`, `agent_deliver`,
+`agent_tool_effect`, `agent_tool_compensate` (section 29),
+`agent_memory_snapshot`, `agent_deliver`,
 `agent_approval_notice` (section 5), `agent_authorization_notice`
 (section 5), `agent_precheck`,
 `agent_discover_peers`, `agent_profile`, `agent_profile_overlay`
@@ -1778,6 +1779,7 @@ fork names the source. A worker that holds the same tools runs the fork.
 | `agent_tool_call` | Runs a tool only when its effect is in the set. Any other tool gets `{"error": "probe_effect_refused", "effect": ...}`, and `Tool::execute` does not run. The check is in the activity, so a permissive policy cannot bypass it. |
 | `agent_tool_reconcile` | Repeats the effect check. A tool outside the set is not asked, and its call stays unresolved. |
 | `agent_tool_effect` | Repeats the effect check of `agent_tool_call`. A tool outside the set does not run. |
+| `agent_tool_compensate` | Repeats the effect check against the recorded forward call. A tool outside its set gives `Refused { code: "effect_wider" }`, and no inverse runs. |
 | The `memory` tool | Refused. A note would show in each later run of the scope. |
 | The policy | Runs as in the source. Nobody answers a probe, so the approval wait is one second. A gated call times out to a deny. |
 | `agent_deliver` | Never runs. The probe input also sets `deliver` to `false`. |
@@ -4869,3 +4871,29 @@ counts in the unit and in total, and it demotes the tool:
   erase a demotion that came after another clear. `RevCounters.demotions_cleared` counts each
   clear that applied.
 - An op with no opt-in neither reads nor writes the map.
+
+### Compensation of one token (phase 3)
+
+The activity `agent_tool_compensate` runs the inverse of one undo token
+at most once (issue #3038). Its input holds refs only: the root of the
+run tree and the call. The harness reads the recorded forward call and
+its token, then checks them before the inverse:
+
+- The key of the token must equal the forward key of the recorded call.
+- The tool must still compensate, and its effect must not be wider than
+  the recorded effect of the forward call.
+- A token with no `valid_until`, or a past one, gives `Expired`.
+
+The inverse runs `Tool::compensate` under the recorded principal of the
+forward call. `ToolContext::compensation_key` is then the undo key. The
+result is a status with a fixed code, never tool text.
+
+A re-dispatch of the activity, after a crash or a reclaim, gives
+`InDoubt` and runs nothing. A failure of the inverse gives `InDoubt` with
+no retry. A token built with `UndoToken::with_idempotent_inverse` opts
+out of both: its inverse runs again after an earlier start, and a
+transient failure retries up to three times. Declare it only when a
+repeat under the undo key changes nothing.
+
+The source reader ships with issue #3046. Until then each compensation
+gives `Refused { code: "undo_source_missing" }`, and the token stays open.

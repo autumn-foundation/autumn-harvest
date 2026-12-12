@@ -70,6 +70,13 @@
 //! Section 7 of `docs/design/DESIGN-2972-3-compensation.md` states V17: the
 //! preimage is injective, and a forward key never equals an undo key.
 //!
+//! Issue #3038 adds the at-most-once rule of a compensation (V20).
+//! [`fold_token`] folds the recorded statuses of a token into its
+//! [`TokenState`], and a settled token never opens again.
+//! [`may_compensate`] admits a compensate only for an open token, and a
+//! re-run only for an idempotent inverse. [`after_failure`] gives
+//! `InDoubt` for each failure that a retry could repeat.
+//!
 //! Each function does no I/O. Each is `const` except [`fold_pending`],
 //! [`key_preimage`] and the helpers of the preimage, which move a `Vec`. A Verus copy of each function that reads no
 //! [`Basis`] must equal its body, so edit both together.
@@ -1256,6 +1263,146 @@ pub fn key_preimage(purpose: KeyPurpose, run_id: &[u8], step: u32, call_id: &[u8
     push_u64(&mut out, call_id.len() as u64);
     push_bytes(&mut out, call_id);
     out
+}
+
+/// A compensation status as the kernel reads it (V20, issue #3038).
+///
+/// [`CompensationStatus`](crate::reversibility::CompensationStatus) maps to
+/// it. A refusal splits in two by its fixed code. `RefusedOpen` is a source
+/// that no reader could read, so the inverse never ran. `Unknown` is the
+/// catch-all of the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Compensation {
+    /// The before-image is back.
+    Restored,
+    /// The target was already at the before-image.
+    AlreadyRestored,
+    /// The forward never landed, and a fencing write keeps it out.
+    Fenced,
+    /// The forward did not land.
+    NotLanded,
+    /// The undo window closed, or the source is gone.
+    Expired,
+    /// Another writer changed the target.
+    Conflict,
+    /// The source run was erased.
+    Erased,
+    /// The tool asked for an authorization before it acted.
+    NeedsAuthorization,
+    /// The harness or the tool refused the compensation for good.
+    Refused,
+    /// The harness could not read the source. The inverse did not run.
+    RefusedOpen,
+    /// The tool cannot compensate the token.
+    Unsupported,
+    /// The inverse may have landed.
+    InDoubt,
+    /// A status of a newer binary.
+    Unknown,
+}
+
+/// The state of one undo token in the compensation fold (V20, issue
+/// #3038).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenState {
+    /// No recorded status settles the token. A compensate may run.
+    Open,
+    /// A recorded status settles the token. No compensate runs again.
+    Settled,
+}
+
+/// Whether a recorded `status` settles its token (V20, issue #3038).
+///
+/// Each status settles, except two. A source that no reader could read
+/// leaves the token open, because the inverse did not run. An authorization
+/// ask leaves it open too, because a tool asks before it acts, by contract.
+/// So `InDoubt` and an unknown status settle: the inverse may have landed.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn settles(status: Compensation) -> bool {
+    match status {
+        Compensation::NeedsAuthorization | Compensation::RefusedOpen => false,
+        Compensation::Restored
+        | Compensation::AlreadyRestored
+        | Compensation::Fenced
+        | Compensation::NotLanded
+        | Compensation::Expired
+        | Compensation::Conflict
+        | Compensation::Erased
+        | Compensation::Refused
+        | Compensation::Unsupported
+        | Compensation::InDoubt
+        | Compensation::Unknown => true,
+    }
+}
+
+/// The state of a token after one more recorded `status` (V20, issue
+/// #3038).
+///
+/// The fold never goes back. A settled token stays settled, whatever status
+/// follows. So a fold over the statuses of every earlier run gives the same
+/// answer as a fold that a continue-as-new input carries. A run that lost
+/// a recorded status, for example by a reset, cannot reopen a token that
+/// another run settled.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn fold_token(state: TokenState, status: Compensation) -> TokenState {
+    match state {
+        TokenState::Settled => TokenState::Settled,
+        TokenState::Open => {
+            if settles(status) {
+                TokenState::Settled
+            } else {
+                TokenState::Open
+            }
+        }
+    }
+}
+
+/// Whether a compensate of a token may run on this claim (V20, issue
+/// #3038).
+///
+/// A settled token never runs again. An open token runs on the first start
+/// of its activity. A re-run runs only for an inverse that is idempotent
+/// under the undo key. The inverse writes outside the harness, so it is
+/// never confined and never a trusted read.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn may_compensate(
+    state: TokenState,
+    earlier_starts: u32,
+    inverse_idempotent: bool,
+) -> bool {
+    match state {
+        TokenState::Open => may_execute(earlier_starts, false, false, inverse_idempotent),
+        TokenState::Settled => false,
+    }
+}
+
+/// What a compensate does after its inverse failed or timed out (issue
+/// #3038).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AfterFailure {
+    /// The activity fails with a retryable error, and its retry policy runs
+    /// the inverse again.
+    Retry,
+    /// The inverse may have landed. The status is `InDoubt`, and no retry
+    /// runs.
+    InDoubt,
+}
+
+/// What a compensate does after its inverse failed (V20, issue #3038).
+///
+/// Only a transient failure of an idempotent inverse retries. Any other
+/// failure may come after the inverse landed, so it gives `InDoubt`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn after_failure(retryable: bool, inverse_idempotent: bool) -> AfterFailure {
+    if retryable && inverse_idempotent {
+        AfterFailure::Retry
+    } else {
+        AfterFailure::InDoubt
+    }
 }
 
 #[cfg(test)]

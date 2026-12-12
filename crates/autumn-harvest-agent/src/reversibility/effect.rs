@@ -8,8 +8,8 @@
 //! activity releases the task by capability miss. It never runs the write
 //! unguarded (R12).
 //!
-//! This module holds the pure rules of that activity: the checks of the
-//! request before the tool runs, and the check of the echo after it.
+//! This module holds the pure rules of that activity. It checks the
+//! request before the tool runs, and it checks the echo after it.
 
 use serde::{Deserialize, Serialize};
 

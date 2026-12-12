@@ -86,6 +86,13 @@
 //!   `(purpose, run_id, step, call_id)`. A forward preimage never equals
 //!   an undo preimage. The engine hashes the preimage with SHA-256, which
 //!   adds collision resistance only.
+//! - V20. A token compensates at most once, for recorded statuses (issue
+//!   #3038). `fold_token` never goes back, so one settling status of any
+//!   earlier run settles the whole fold. A continue-as-new that carries
+//!   the fold reads the same state. `may_compensate` refuses a settled
+//!   token, and a re-run of an inverse that is not idempotent.
+//!   `after_failure` retries only a transient failure of an idempotent
+//!   inverse. Issue #2975 owns an attempt with no recorded result.
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -3277,6 +3284,292 @@ pub proof fn theorem_a_forward_key_never_equals_an_undo_key(
         spec_preimage(KeyPurpose::Forward, r1, s1, c1) != spec_preimage(KeyPurpose::Undo, r2, s2, c2),
 {
     assert(spec_preimage(KeyPurpose::Forward, r1, s1, c1)[3] != spec_preimage(KeyPurpose::Undo, r2, s2, c2)[3]);
+}
+
+/// `crate::reversibility::kernel::Compensation`: a recorded compensation
+/// status. `RefusedOpen` is a source that no reader could read. `Unknown`
+/// is the catch-all of the wire.
+pub enum Compensation {
+    Restored,
+    AlreadyRestored,
+    Fenced,
+    NotLanded,
+    Expired,
+    Conflict,
+    Erased,
+    NeedsAuthorization,
+    Refused,
+    RefusedOpen,
+    Unsupported,
+    InDoubt,
+    Unknown,
+}
+
+impl Clone for Compensation {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Compensation {}
+
+/// `crate::reversibility::kernel::TokenState`: the state of one undo token
+/// in the compensation fold.
+pub enum TokenState {
+    Open,
+    Settled,
+}
+
+impl Clone for TokenState {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for TokenState {}
+
+/// `crate::reversibility::kernel::AfterFailure`: what a compensate does
+/// after its inverse failed.
+pub enum AfterFailure {
+    Retry,
+    InDoubt,
+}
+
+impl Clone for AfterFailure {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for AfterFailure {}
+
+/// A recorded status settles its token (V20): every status but a source
+/// read failure and an authorization ask.
+pub open spec fn spec_settles(status: Compensation) -> bool {
+    !(status == Compensation::NeedsAuthorization || status == Compensation::RefusedOpen)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs settles
+pub fn settles(status: Compensation) -> (r: bool)
+    ensures
+        r == spec_settles(status),
+{
+    match status {
+        Compensation::NeedsAuthorization | Compensation::RefusedOpen => false,
+        Compensation::Restored
+        | Compensation::AlreadyRestored
+        | Compensation::Fenced
+        | Compensation::NotLanded
+        | Compensation::Expired
+        | Compensation::Conflict
+        | Compensation::Erased
+        | Compensation::Refused
+        | Compensation::Unsupported
+        | Compensation::InDoubt
+        | Compensation::Unknown => true,
+    }
+}
+
+/// The state of a token after one more recorded status (V20).
+pub open spec fn spec_fold_token(state: TokenState, status: Compensation) -> TokenState {
+    if state == TokenState::Settled || spec_settles(status) {
+        TokenState::Settled
+    } else {
+        TokenState::Open
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fold_token
+pub fn fold_token(state: TokenState, status: Compensation) -> (r: TokenState)
+    ensures
+        r == spec_fold_token(state, status),
+{
+    match state {
+        TokenState::Settled => TokenState::Settled,
+        TokenState::Open => {
+            if settles(status) {
+                TokenState::Settled
+            } else {
+                TokenState::Open
+            }
+        }
+    }
+}
+
+/// A compensate of a token may run on this claim (V20).
+pub open spec fn spec_may_compensate(
+    state: TokenState,
+    earlier_starts: u32,
+    inverse_idempotent: bool,
+) -> bool {
+    state == TokenState::Open && spec_may_execute(earlier_starts, false, false, inverse_idempotent)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs may_compensate
+pub fn may_compensate(state: TokenState, earlier_starts: u32, inverse_idempotent: bool) -> (r:
+    bool)
+    ensures
+        r == spec_may_compensate(state, earlier_starts, inverse_idempotent),
+{
+    match state {
+        TokenState::Open => may_execute(earlier_starts, false, false, inverse_idempotent),
+        TokenState::Settled => false,
+    }
+}
+
+/// What a compensate does after its inverse failed (V20).
+pub open spec fn spec_after_failure(retryable: bool, inverse_idempotent: bool) -> AfterFailure {
+    if retryable && inverse_idempotent {
+        AfterFailure::Retry
+    } else {
+        AfterFailure::InDoubt
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs after_failure
+pub fn after_failure(retryable: bool, inverse_idempotent: bool) -> (r: AfterFailure)
+    ensures
+        r == spec_after_failure(retryable, inverse_idempotent),
+{
+    if retryable && inverse_idempotent {
+        AfterFailure::Retry
+    } else {
+        AfterFailure::InDoubt
+    }
+}
+
+/// The state of a token after each recorded status in order. The statuses
+/// of every earlier run of a tree come first, then those of this run.
+pub open spec fn spec_fold_tokens(state: TokenState, statuses: Seq<Compensation>) -> TokenState
+    decreases statuses.len(),
+{
+    if statuses.len() == 0 {
+        state
+    } else {
+        spec_fold_tokens(spec_fold_token(state, statuses[0]), statuses.drop_first())
+    }
+}
+
+/// The rank of a token state. The fold never lowers it.
+pub open spec fn spec_token_rank(state: TokenState) -> int {
+    match state {
+        TokenState::Open => 0,
+        TokenState::Settled => 1,
+    }
+}
+
+/// V20. `InDoubt`, an unknown status and every terminal status settle
+/// their token. Only a source read failure and an authorization ask leave
+/// it open.
+pub proof fn theorem_in_doubt_and_each_terminal_status_settle(status: Compensation)
+    ensures
+        spec_settles(Compensation::InDoubt),
+        spec_settles(Compensation::Unknown),
+        spec_settles(Compensation::Restored),
+        spec_settles(Compensation::Expired),
+        spec_settles(Compensation::Erased),
+        spec_settles(Compensation::Refused),
+        !spec_settles(Compensation::RefusedOpen),
+        !spec_settles(Compensation::NeedsAuthorization),
+        spec_settles(status) ==> spec_fold_token(TokenState::Open, status) == TokenState::Settled,
+{
+}
+
+/// V20. A settled token never schedules a second compensate, on any claim
+/// and for any inverse.
+pub proof fn theorem_a_settled_token_never_compensates_again(
+    earlier_starts: u32,
+    inverse_idempotent: bool,
+)
+    ensures
+        !spec_may_compensate(TokenState::Settled, earlier_starts, inverse_idempotent),
+{
+}
+
+/// V20. The fold never goes back: one step never lowers the rank, and a
+/// settled token stays settled whatever status follows.
+pub proof fn theorem_the_fold_never_goes_back(state: TokenState, status: Compensation)
+    ensures
+        spec_token_rank(spec_fold_token(state, status)) >= spec_token_rank(state),
+        spec_fold_token(TokenState::Settled, status) == TokenState::Settled,
+{
+}
+
+/// V20. A settled token stays settled after any run of statuses.
+pub proof fn lemma_a_settled_fold_stays_settled(statuses: Seq<Compensation>)
+    ensures
+        spec_fold_tokens(TokenState::Settled, statuses) == TokenState::Settled,
+    decreases statuses.len(),
+{
+    if statuses.len() > 0 {
+        lemma_a_settled_fold_stays_settled(statuses.drop_first());
+    }
+}
+
+/// V20, across a restart of `agent_compensation`. When any recorded status
+/// of any earlier run settles the token, the fold over all of them is
+/// settled. A later status, a reset or a continue-as-new cannot reopen it.
+pub proof fn theorem_one_settling_status_settles_the_whole_fold(
+    state: TokenState,
+    statuses: Seq<Compensation>,
+    i: int,
+)
+    requires
+        0 <= i < statuses.len(),
+        spec_settles(statuses[i]),
+    ensures
+        spec_fold_tokens(state, statuses) == TokenState::Settled,
+        !spec_may_compensate(spec_fold_tokens(state, statuses), 0, true),
+    decreases statuses.len(),
+{
+    let next = spec_fold_token(state, statuses[0]);
+    if i == 0 {
+        lemma_a_settled_fold_stays_settled(statuses.drop_first());
+    } else {
+        assert(statuses.drop_first()[i - 1] == statuses[i]);
+        theorem_one_settling_status_settles_the_whole_fold(next, statuses.drop_first(), i - 1);
+    }
+}
+
+/// V20, across a continue-as-new. A run that carries the folded state of
+/// the earlier statuses reads the same state as a fold over all of them.
+pub proof fn theorem_a_carried_fold_equals_the_whole_fold(
+    state: TokenState,
+    earlier: Seq<Compensation>,
+    later: Seq<Compensation>,
+)
+    ensures
+        spec_fold_tokens(spec_fold_tokens(state, earlier), later) == spec_fold_tokens(state, earlier + later),
+    decreases earlier.len(),
+{
+    if earlier.len() == 0 {
+        assert(earlier + later =~= later);
+    } else {
+        let next = spec_fold_token(state, earlier[0]);
+        assert((earlier + later).drop_first() =~= earlier.drop_first() + later);
+        theorem_a_carried_fold_equals_the_whole_fold(next, earlier.drop_first(), later);
+    }
+}
+
+/// V20, across a re-dispatch and a retry after the inverse landed. An
+/// inverse that is not idempotent never runs again after an earlier start,
+/// and none of its failures retries. The first start of an open token runs.
+pub proof fn theorem_a_plain_inverse_runs_at_most_once(earlier_starts: u32, retryable: bool)
+    ensures
+        earlier_starts > 0 ==> !spec_may_compensate(TokenState::Open, earlier_starts, false),
+        spec_may_compensate(TokenState::Open, 0, false),
+        spec_after_failure(retryable, false) == AfterFailure::InDoubt,
+        spec_after_failure(retryable, true) == AfterFailure::Retry ==> retryable,
+{
 }
 
 } // verus!
