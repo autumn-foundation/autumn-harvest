@@ -81,6 +81,10 @@ pub const NOT_A_START: &[(&str, &str)] = &[
         "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}",
         "answers a pending call of a run that exists",
     ),
+    (
+        "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}",
+        "undoes a call of a run that exists",
+    ),
     ("PATCH /dags/{dag_name}", "edits a DAG and starts no run"),
     (
         "POST /dags/{dag_name}/runs/{run_exec_id}/retry",

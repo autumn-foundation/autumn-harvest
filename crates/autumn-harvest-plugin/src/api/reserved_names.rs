@@ -126,6 +126,12 @@ pub const fn answer_route(kind: AnswerKind, form: AnswerRouteForm) -> &'static s
         (AnswerKind::Reconcile, AnswerRouteForm::BusinessId) => {
             "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}"
         }
+        (AnswerKind::Undo, AnswerRouteForm::Execution) => {
+            "POST /workflows/{id}/agent-answers/undo/{signal_name}"
+        }
+        (AnswerKind::Undo, AnswerRouteForm::BusinessId) => {
+            "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}"
+        }
     }
 }
 
@@ -491,11 +497,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_undo_name_names_the_undo_route() {
+        // Issue #3045: the refusal of a live undo names the `undo` route.
+        let refusal = ReservedSignal::check("tool_undo:1:0:c1", AnswerRouteForm::BusinessId)
+            .expect("a reserved name");
+        assert_eq!(refusal.kind, Some(AnswerKind::Undo));
+        let body = body_json(refusal.response()).await;
+        assert_eq!(
+            body["answer_route"],
+            "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_name_that_no_route_accepts_names_no_route() {
-        for prefix in ["tool_undo:", "undo_request:"] {
-            let name = format!("{prefix}1");
+        for name in ["undo_request:1", "undo_request:tree"] {
             let refusal =
-                ReservedSignal::check(&name, AnswerRouteForm::Execution).expect("a reserved name");
+                ReservedSignal::check(name, AnswerRouteForm::Execution).expect("a reserved name");
             assert_eq!(refusal.kind, None);
             assert!(refusal.message().contains("no management API route"));
             let response = refusal.response();

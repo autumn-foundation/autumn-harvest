@@ -24,10 +24,10 @@ use autumn_harvest_plugin::api::{
 };
 
 /// How long a test waits for the agent worker.
-const LIMIT: Duration = Duration::from_secs(60);
+pub const LIMIT: Duration = Duration::from_secs(60);
 
 /// The approval payload that releases a call.
-fn approve() -> Value {
+pub fn approve() -> Value {
     json!({"verdict": "approve"})
 }
 
@@ -37,26 +37,26 @@ fn connected() -> Value {
 }
 
 /// The id form of the answer route of `kind`.
-fn answer_uri(exec: &str, kind: &str, name: &str) -> String {
+pub fn answer_uri(exec: &str, kind: &str, name: &str) -> String {
     format!("/workflows/{exec}/agent-answers/{kind}/{name}")
 }
 
 /// The by-id form of the answer route of `kind`.
-fn answer_by_id_uri(workflow_name: &str, workflow_id: &str, kind: &str, name: &str) -> String {
+pub fn answer_by_id_uri(workflow_name: &str, workflow_id: &str, kind: &str, name: &str) -> String {
     format!("/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/{kind}/{name}")
 }
 
 /// One stored signal row.
-#[derive(Debug, PartialEq)]
-struct StoredSignal {
-    name: String,
-    payload: Value,
-    key: Option<String>,
+#[derive(Debug, PartialEq, Eq)]
+pub struct StoredSignal {
+    pub name: String,
+    pub payload: Value,
+    pub key: Option<String>,
 }
 
 impl Fixture {
     /// The signal rows of `exec_id`, oldest first.
-    async fn signals(&self, exec_id: ExecutionId) -> Vec<StoredSignal> {
+    pub async fn signals(&self, exec_id: ExecutionId) -> Vec<StoredSignal> {
         #[derive(diesel::QueryableByName)]
         struct Row {
             #[diesel(sql_type = diesel::sql_types::Text)]
@@ -85,7 +85,7 @@ impl Fixture {
     }
 
     /// The business id of the run `exec_id`.
-    async fn workflow_id(&self, exec_id: ExecutionId) -> String {
+    pub async fn workflow_id(&self, exec_id: ExecutionId) -> String {
         #[derive(diesel::QueryableByName)]
         struct Row {
             #[diesel(sql_type = diesel::sql_types::Text)]
@@ -102,7 +102,7 @@ impl Fixture {
 }
 
 /// Assert a `400` of an answer route under `code`.
-fn assert_bad_answer(status: StatusCode, body: &Value, code: &str, kind: &str) {
+pub fn assert_bad_answer(status: StatusCode, body: &Value, code: &str, kind: &str) {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error_code"], code, "{body}");
     assert_eq!(body["answer_kind"], kind, "{body}");
@@ -697,7 +697,7 @@ impl AgentModel for ScriptedModel {
 }
 
 /// A running agent worker. Dropping it stops the worker.
-struct Running {
+pub struct Running {
     worker: Arc<Worker>,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -710,7 +710,7 @@ impl Drop for Running {
 }
 
 /// Start a worker of the agent workflows on `queue` and `default`.
-fn run_agent_worker(pool: &DbPool, queue: &str, harness: AgentHarness) -> Running {
+pub fn run_agent_worker(pool: &DbPool, queue: &str, harness: AgentHarness) -> Running {
     let mut config = WorkerConfig::default()
         .with_queues([queue, "default"])
         .with_shard_assignments([ShardId::new(0)]);
@@ -940,7 +940,7 @@ async fn pending(fixture: &Fixture, exec: ExecutionId) -> bool {
 }
 
 /// The next approval wait of `exec` after the wait `previous`.
-async fn next_wait(pg: &PostgresAgents, exec: ExecutionId, previous: Option<&str>) -> String {
+pub async fn next_wait(pg: &PostgresAgents, exec: ExecutionId, previous: Option<&str>) -> String {
     let deadline = tokio::time::Instant::now() + LIMIT;
     loop {
         match agents::wait_run(pg, exec, LIMIT).await.expect("the state") {
@@ -957,7 +957,7 @@ async fn next_wait(pg: &PostgresAgents, exec: ExecutionId, previous: Option<&str
 }
 
 /// The payloads that `exec` received on `signal`, oldest first.
-async fn received(fixture: &Fixture, exec: ExecutionId, signal: &str) -> Vec<Value> {
+pub async fn received(fixture: &Fixture, exec: ExecutionId, signal: &str) -> Vec<Value> {
     let mut conn = fixture.conn().await;
     autumn_harvest::store::load_history(&mut conn, exec)
         .await
@@ -975,7 +975,7 @@ async fn received(fixture: &Fixture, exec: ExecutionId, signal: &str) -> Vec<Val
 }
 
 /// Approve the wait `signal` of `exec` on the approval route.
-async fn approve_wait(fixture: &Fixture, exec: &str, signal: &str) {
+pub async fn approve_wait(fixture: &Fixture, exec: &str, signal: &str) {
     let uri = answer_uri(exec, "approval", signal);
     let (status, body) = fixture
         .send(Call::new(&uri, approve(), &fixture.callers[1]))

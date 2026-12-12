@@ -44,11 +44,12 @@ New route families added in **0.5.0** (all in the contract; each has a CLI verb)
 - `GET` and `PUT /agents/{kind}/profile/policy`, `POST .../policy/reset` and `GET .../policy/changes` — the refine policy of an agent kind (#2394).
 - `GET /dags/{dag_name}/runs/{run_exec_id}` — DAG run graph view (#690).
 - `POST /workflows/{id}/agent-answers/approval/{signal_name}`,
-  `.../authorization/{signal_name}`, `.../demotion/{signal_name}` and
-  `.../reconcile/{signal_name}`, plus their by-id forms — the answer of an
-  agent wait, the clear of a tool demotion and the verdict on an unknown
-  outcome. They need the answer grant. See
-  [Agent answers](#agent-answers-issue-2972) (#2972, #3005, #3029).
+  `.../authorization/{signal_name}`, `.../demotion/{signal_name}`,
+  `.../reconcile/{signal_name}` and `.../undo/{signal_name}`, plus their
+  by-id forms — the answer of an agent wait, the clear of a tool demotion,
+  the verdict on an unknown outcome and the live undo of a call. They need
+  the answer grant. See
+  [Agent answers](#agent-answers-issue-2972) (#2972, #3005, #3029, #3045).
 
 ## Authorization: token scopes and the authorizer hook
 
@@ -361,6 +362,7 @@ All routes are prefixed `P = /workflows/by-id/{workflow_name}/{workflow_id}`:
 | `POST` | `P/agent-answers/authorization/{signal_name}` | `POST /workflows/{id}/agent-answers/authorization/{signal_name}` | **answer grant** |
 | `POST` | `P/agent-answers/demotion/{signal_name}` | `POST /workflows/{id}/agent-answers/demotion/{signal_name}` | **answer grant** |
 | `POST` | `P/agent-answers/reconcile/{signal_name}` | `POST /workflows/{id}/agent-answers/reconcile/{signal_name}` | **answer grant** |
+| `POST` | `P/agent-answers/undo/{signal_name}` | `POST /workflows/{id}/agent-answers/undo/{signal_name}` | **answer grant** |
 | `GET`  | `P/query/{query_name}` | `GET /workflows/{id}/query/{query_name}` | read-only |
 | `POST` | `P/query/{query_name}` | `POST /workflows/{id}/query/{query_name}` | read-only |
 | `POST` | `P/cancel` | `POST /workflows/{id}/cancel` | **admin** |
@@ -1107,6 +1109,7 @@ kind has two routes, and the kind is a literal path segment:
 | `authorization` | `POST /workflows/{id}/agent-answers/authorization/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/authorization/{signal_name}` | `tool_authorization:`, `undo_authorization:` | `AuthorizationAnswer`: `{"outcome":"connected"}` or `{"outcome":"declined","reason":".."}` |
 | `demotion` | `POST /workflows/{id}/agent-answers/demotion/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}` | `tool_demotion:` | `DemotionClear`: `{"target":{"kind":"native","tool":"send","violations":2},"reason":".."}` |
 | `reconcile` | `POST /workflows/{id}/agent-answers/reconcile/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}` | `tool_reconcile:` | `ReconcileAnswer`: `{"verdict":"landed"}`, `{"verdict":"not_landed"}` or `{"verdict":"clear_all"}` |
+| `undo` | `POST /workflows/{id}/agent-answers/undo/{signal_name}`, `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}` | `tool_undo:` | `UndoRequest`: `{}` |
 
 **The grant.** Each route is `Mutating`, is in `audit::ADMIN_SCOPE_ROUTES`
 and takes `require_admin` as a route layer. The answer grant is the `admin`
@@ -1153,7 +1156,7 @@ harvest agents answer <exec-id> approval tool_approval:0:1:write_1 \
 ```
 
 `harvest workflow signal` with a reserved name prints the `403` and names
-this command. The SQLite API serves the same eight routes.
+this command. The SQLite API serves the same answer routes.
 
 **Demotion clears (issue #3005).** A tool whose live class is above its
 declared bound gets a demotion entry in the state of its durable agent. The
@@ -1199,6 +1202,30 @@ delivers the verdict on that write.
 ```bash
 harvest agents answer <exec-id> reconcile tool_reconcile:3:0:call_1 \
   --payload-json '{"verdict":"landed"}'
+```
+
+**Live undo (issue #3045).** A run that opted in to phase 3 reversibility
+keeps a registry of each call that it can undo. A person undoes one call
+of a live run with the signal `tool_undo:{round}:{position}:{call_id}`.
+The `undo` kind delivers it.
+
+- The body is an `UndoRequest`. The signal name names the call, so the
+  body needs no field: send `{}`.
+- The route sets `requested_by` to the audit actor. It overwrites any
+  value that the client sent. The run keeps the actor in its history and
+  never shows it to the model.
+- The run reads the request before its next turn. It undoes the suffix
+  from the newest open call back to the named call, newest first. After a
+  pivot, the whole undo gets `unit_committed`, and nothing runs. A request
+  that arrives after the last turn stays unread.
+- A forged `tool_undo:` name on a generic signal route gets `403`
+  `reserved_signal_namespace`, and nothing reaches the registry.
+- The `undo` and `authorization` routes refuse an `undo_request:` name
+  with `400` `answer_kind_mismatch`. No answer route accepts that prefix.
+
+```bash
+harvest agents answer --by-id agent support/ada undo tool_undo:3:0:call_1 \
+  --payload-json '{}'
 ```
 
 ## Schedule herd forecast

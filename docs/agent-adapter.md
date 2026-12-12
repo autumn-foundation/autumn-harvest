@@ -902,6 +902,40 @@ harvest agents answer "$EXEC" reconcile tool_reconcile:3:0:call_1 \
 Build a context with `ToolContext::new`, and set the other fields after it.
 A struct literal breaks each time a field is added.
 
+### Undo a call of a live run (issue #3045)
+
+A run that passed the phase 3 patch can undo a call while it is live. The
+signal is `reversibility::undo_signal(round, position, call_id)`, which
+gives `tool_undo:<round>:<position>:<call_id>`. The round and the position
+place the call in the run tree, as for an approval. The payload is an
+`UndoRequest`. Section 29 holds what the run then does.
+
+`tool_undo:` is a reserved prefix, so no generic signal ingress delivers it.
+Only these paths send an undo:
+
+| From | How |
+|---|---|
+| App code | The engine signal call, such as `signal_by_workflow_id` of the SQLite handle. The embedder sets `requested_by` itself. |
+| The management API | `POST /workflows/{id}/agent-answers/undo/{signal_name}`, or the by-id form `POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}`. The body is the `UndoRequest`, such as `{}`. |
+| The CLI | `harvest agents answer <exec> undo <signal_name> --payload-json '{}'` |
+| Vantage | The "Undo call" button of the "Answer agent wait" form, for an admin session |
+
+- The `undo` route needs the answer grant, as the other answer routes do.
+  It serves Postgres and SQLite.
+- The route sets `requested_by` to its audit actor, over any value that
+  the client sent. The run keeps the actor in its history. The note that
+  the model reads never names it.
+- The route accepts a `tool_undo:` name only. An `undo_request:` name gets
+  `400` `answer_kind_mismatch` here and on the `authorization` route. Only
+  the post-terminal route of issue #3049 sends that prefix.
+- A body that does not decode as an `UndoRequest` gets `400`
+  `undecodable_answer`, and no signal goes in.
+
+```sh
+harvest agents answer --by-id agent support/ada undo tool_undo:3:0:call_1 \
+  --payload-json '{}'
+```
+
 ## 6. What a crash costs
 
 | In flight at the crash | On resume |
@@ -2318,7 +2352,8 @@ so a list of the agents due to wake reads only those agents.
 **Answers (issue #2972).** `harvest agents answer` answers a wait under a
 reserved signal name. The kind `approval` takes an `Approval`, such as
 `{"verdict":"approve"}`. The kind `authorization` takes an
-`AuthorizationAnswer`, such as `{"outcome":"connected"}`. The route needs
+`AuthorizationAnswer`, such as `{"outcome":"connected"}`. The kind `undo`
+takes an `UndoRequest`, such as `{}` (issue #3045). The route needs
 the `admin` scope, or a role that names it. The `--idempotency-key` value
 goes to the `?idempotency_key=` parameter. `harvest workflow signal` keeps
 the generic route. For a reserved name it prints the `403` and names
@@ -4908,9 +4943,9 @@ it from history, so nothing new is recorded for it.
 
 - Undo one call of a live run with the signal
   `reversibility::undo_signal(round, position, call_id)` and an
-  `UndoRequest` payload. The run reads it before its next turn. Issue
-  #3045 adds the `undo` answer routes. Until then an embedder sends the
-  signal through the engine.
+  `UndoRequest` payload. The run reads it before its next turn. The `undo`
+  answer route delivers it under the answer grant (issue #3045), and
+  [section 5](#undo-a-call-of-a-live-run-issue-3045) shows the paths.
 - The undo covers the suffix from the newest call with a token back to
   the named call. It runs newest first, one `agent_tool_compensate` for
   each open token, and stops at the first status that is not a success.

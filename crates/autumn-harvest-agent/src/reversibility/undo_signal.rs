@@ -6,7 +6,8 @@
 //! `docs/design/DESIGN-2972.md` holds the namespaces.
 //!
 //! - A person undoes a call of a live run with [`undo_signal`]. Its payload
-//!   is an [`UndoRequest`].
+//!   is an [`UndoRequest`]. The `undo` answer route delivers it (issue
+//!   #3045).
 //! - A compensation that needs the user to connect an account waits on
 //!   [`undo_authorization_signal`]. Its payload is an
 //!   [`AuthorizationAnswer`](crate::AuthorizationAnswer).
@@ -204,15 +205,19 @@ mod tests {
     }
 
     /// Each undo name builder returns a name in its reserved namespace, so
-    /// no generic signal ingress delivers it (hub section 1.6). The
-    /// `authorization` route accepts the undo authorization. No route
-    /// accepts `tool_undo:` before issue #3045 adds the `undo` kind. No
-    /// route ever accepts `undo_request:`.
+    /// no generic signal ingress delivers it (hub section 1.6). The `undo`
+    /// route accepts `tool_undo:` (issue #3045), and the `authorization`
+    /// route accepts the undo authorization. No route ever accepts
+    /// `undo_request:`.
     #[test]
     fn each_undo_name_builder_returns_a_reserved_name() {
         assert_eq!(format!("{SIGNAL_TOOL_UNDO}:"), TOOL_UNDO_PREFIX);
         let cases = [
-            (undo_signal(3, 1, "toolu_9"), TOOL_UNDO_PREFIX, None),
+            (
+                undo_signal(3, 1, "toolu_9"),
+                TOOL_UNDO_PREFIX,
+                Some(AnswerKind::Undo),
+            ),
             (
                 undo_authorization_signal("3:1:toolu_9", 0),
                 UNDO_AUTHORIZATION_PREFIX,

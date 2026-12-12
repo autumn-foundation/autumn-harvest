@@ -58,6 +58,18 @@ async fn parked_reconcile(ctx: &WorkflowContext, _input: Value) -> Result<Value,
         .map_err(|error| error.to_string())
 }
 
+/// The live undo of `parked_undo` (issue #3045).
+const UNDO_WAIT: &str = "tool_undo:0:0:c1";
+
+/// Parks on a live undo, as a run drains one before its next turn, and
+/// returns the request.
+#[workflow]
+async fn parked_undo(ctx: &WorkflowContext, _input: Value) -> Result<Value, String> {
+    ctx.wait_for_signal(UNDO_WAIT)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// A workflow of the reserved type. It is registered, so each refusal
 /// replaces a start that would succeed, not a `404`.
 #[workflow]
@@ -80,6 +92,7 @@ fn plugin() -> HarvestPlugin {
             parked_approval,
             parked_authorization,
             parked_reconcile,
+            parked_undo,
             agent_compensation
         ])
         .api("/harvest")
@@ -500,6 +513,71 @@ async fn the_reconcile_route_stamps_the_actor_on_sqlite() {
     );
 }
 
+/// The undo route (issue #3045) refuses an approval name and each
+/// `undo_request:` name with `400`, as the authorization route refuses an
+/// `undo_request:` name. It refuses a body that is not an `UndoRequest`. A
+/// forge on the generic signal route gets `403`. Nothing is delivered. The
+/// route then delivers the request by business id, with the audit actor as
+/// `requested_by` over the value that the client sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_undo_route_stamps_the_actor_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = app(dir.path(), "dev");
+    let exec = start_parked(&client, "parked_undo", "u-1").await;
+    let request = json!({ "requested_by": "forged", "extra": 1 });
+
+    for (kind, name) in [
+        ("undo", APPROVAL_WAIT),
+        ("undo", "undo_request:tree"),
+        ("authorization", "undo_request:tree"),
+    ] {
+        let path = format!("/workflows/{exec}/agent-answers/{kind}/{name}");
+        let (status, body) = post(&client, &path, &request).await;
+        assert_eq!(status, 400, "{path}: {body}");
+        assert_eq!(body["error_code"], ANSWER_KIND_MISMATCH, "{body}");
+        assert_eq!(body["answer_kind"], kind, "{body}");
+    }
+    let base = format!("/workflows/{exec}/agent-answers/undo");
+    for undecodable in [json!("undo"), json!({ "requested_by": 7 })] {
+        let (status, body) = post(&client, &format!("{base}/{UNDO_WAIT}"), &undecodable).await;
+        assert_eq!(status, 400, "{undecodable}: {body}");
+        assert_eq!(body["error_code"], UNDECODABLE_ANSWER, "{body}");
+    }
+    let forge = format!("/workflows/{exec}/signal/{UNDO_WAIT}");
+    let (status, body) = post(&client, &forge, &request).await;
+    assert_name_refused(status, &body, "tool_undo:", false);
+    assert_eq!(body["answer_kind"], "undo", "{body}");
+    assert_eq!(
+        signals_of(&client, &exec).await,
+        0,
+        "a refusal delivers nothing"
+    );
+
+    let path = format!("/workflows/by-id/parked_undo/u-1/agent-answers/undo/{UNDO_WAIT}");
+    let (status, ack) = post(&client, &path, &request).await;
+    assert_eq!(status, 202, "{ack}");
+    assert_eq!(ack["execution_id"], exec.as_str(), "{ack}");
+    let done = super::wait_completed(&client, &exec).await;
+    assert_eq!(
+        done["output"],
+        json!({ "requested_by": "anonymous" }),
+        "the route stamps the audit actor"
+    );
+
+    let rows = audit_rows(dir.path(), "workflow.agent_answer");
+    assert_eq!(rows.len(), 6, "one row per answer request: {rows:?}");
+    let answered = rows
+        .iter()
+        .find(|row| row.status == "succeeded")
+        .expect("one row of the answer");
+    assert!(
+        answered
+            .route_or_command
+            .ends_with(&format!("/agent-answers/undo/{UNDO_WAIT}")),
+        "{answered:?}"
+    );
+}
+
 /// The by-id authorization route reaches a run by its business id, the
 /// address of a durable agent. An unknown id gets `404` and a failed row.
 #[tokio::test(flavor = "multi_thread")]
@@ -644,6 +722,7 @@ fn answer_payload(kind: AnswerKind) -> Value {
             json!({ "target": { "kind": "native", "tool": "send", "violations": 1 } })
         }
         AnswerKind::Reconcile => json!({ "verdict": "landed" }),
+        AnswerKind::Undo => json!({}),
     }
 }
 

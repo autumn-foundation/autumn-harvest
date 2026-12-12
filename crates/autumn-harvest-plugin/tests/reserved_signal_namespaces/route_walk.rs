@@ -107,6 +107,7 @@ fn answer_payload(kind: AnswerKind) -> Value {
             json!({"target": {"kind": "native", "tool": "send", "violations": 1}})
         }
         AnswerKind::Reconcile => json!({"verdict": "landed"}),
+        AnswerKind::Undo => json!({}),
     }
 }
 

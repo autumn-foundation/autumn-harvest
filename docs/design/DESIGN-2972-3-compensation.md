@@ -683,6 +683,28 @@ users.
   history, so an erasure of that history reaches it. No activity input, no
   event and no snapshot field holds a copy.
 
+**As built (#3045).** The `undo` answer routes deliver the live undo.
+
+- `AnswerKind::Undo` has the route segment `undo` and accepts
+  `tool_undo:` only. No kind accepts `undo_request:`, so the `undo` and
+  `authorization` routes refuse it with `400` `answer_kind_mismatch`.
+- `POST /workflows/{id}/agent-answers/undo/{signal_name}` and its by-id
+  form serve Postgres and SQLite. Each takes the admin gate as a route
+  layer, so it needs the answer grant. `audit::AGENT_ANSWER_ROUTES` lists
+  both, and each request writes one `workflow.agent_answer` row.
+- The route decodes an `UndoRequest` and encodes it again with the audit
+  actor as `requested_by`. So a field that the binary does not know is
+  dropped, and a forged requester is overwritten. A body that does not
+  decode gets `400` `undecodable_answer`, and no signal goes in.
+- The workflow reads only whether a request decodes. It never shows
+  `requested_by` to the model, so the actor stays in history as audit
+  data.
+- `harvest agents answer` takes the kind `undo`, and the Vantage answer
+  form has an "Undo call" button.
+- Under the class clamp, a tool with a token is a pivot, so a route undo
+  of it gets `unit_committed`. The Postgres test proves the delivery and
+  the note. A SQLite test restores a state memory edit through the route.
+
 **Post-terminal undo: `agent_compensation`.**
 
 - Admission needs a terminal root that is not `CONTINUED_AS_NEW` or

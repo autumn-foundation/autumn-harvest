@@ -72,6 +72,8 @@ mod answers;
 mod route_walk;
 #[path = "support/start_walk.rs"]
 mod start_walk;
+#[path = "reserved_signal_namespaces/undo.rs"]
+mod undo;
 #[path = "reserved_signal_namespaces/vantage_walk.rs"]
 mod vantage_walk;
 

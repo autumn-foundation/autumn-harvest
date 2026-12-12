@@ -18,6 +18,10 @@
 //! open. Each undo arrives while a pause waits, so the drain before the next
 //! turn reads it.
 //!
+//! The last case sends its undo through the `undo` answer route of the
+//! management API (issue #3045). A forge on the generic signal route gets
+//! `403`, and the route stamps the audit actor as `requested_by`.
+//!
 //! The wait times out rather than taking a reject on purpose. On replay, the
 //! timer branch of an approval race that never fired scans to the end of
 //! history. It stashes each later signal on its way, so an earlier drain
@@ -187,7 +191,7 @@ fn harness(model: Arc<Script>, notices: Arc<Notices>) -> AgentHarness {
 /// An app on SQLite that hosts the agent kind.
 struct Rig {
     _dir: tempfile::TempDir,
-    _client: TestClient,
+    client: TestClient,
     handle: HarvestSqlite,
     notices: Arc<Notices>,
 }
@@ -210,7 +214,7 @@ impl Rig {
             .clone();
         Self {
             _dir: dir,
-            _client: client,
+            client,
             handle,
             notices,
         }
@@ -268,6 +272,45 @@ impl Rig {
             )
             .await
             .expect("the undo is sent");
+    }
+
+    /// Post `body` to the management API path `path`. Returns the status and
+    /// the JSON body.
+    async fn post(&self, path: &str, body: &Value) -> (u16, Value) {
+        let response = self
+            .client
+            .post(&format!("/harvest{path}"))
+            .json(body)
+            .send()
+            .await;
+        let status = response.status.as_u16();
+        let body = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    /// The payloads of each `name` signal that a run of the agent `id`
+    /// received, oldest run first.
+    async fn received(&self, id: &AgentId, name: &str) -> Vec<Value> {
+        let filter = autumn_harvest_plugin::sqlite::ExecutionFilter::new()
+            .workflow_name(AGENT_WORKFLOW_NAME)
+            .workflow_id(id.as_str());
+        let page = self.handle.list(filter).await.expect("list");
+        let mut payloads = Vec::new();
+        for exec in page
+            .executions
+            .iter()
+            .filter_map(autumn_harvest_plugin::sqlite::ExecutionSummary::execution_id)
+        {
+            let events = self.handle.history(exec).await.expect("history");
+            payloads.extend(events.into_iter().filter_map(|event| match event {
+                autumn_harvest::event::WorkflowEvent::SignalReceived {
+                    signal_name,
+                    payload,
+                } if signal_name == name => Some(payload),
+                _ => None,
+            }));
+        }
+        payloads
     }
 
     /// Undo the call `named` twice. Each undo arrives while the op waits on
@@ -504,6 +547,65 @@ async fn an_inline_delegate_is_undone_through_harness_history() {
         notes[1].contains("call d1 (round 0, position 0): already restored"),
         "{}",
         notes[1]
+    );
+    rig.assert_replays(&id).await;
+}
+
+/// Issue #3045. A live undo through the `undo` answer route restores a
+/// state memory edit of a durable agent.
+///
+/// A forge on the generic by-id signal route gets `403` while the first
+/// pause waits, and reaches no registry. The route undo arrives while the
+/// second pause waits. The op then ends with the state from before the
+/// edit, and one note names the call as restored. The recorded request
+/// names the audit actor, over the value that the client sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_memory_edit_is_undone_through_the_undo_route() {
+    let rig = Rig::new(vec![
+        call("m1", MEMORY_TOOL, remember("likes tea")),
+        answer("noted"),
+        call("m2", MEMORY_TOOL, remember("likes coffee")),
+        pause_call("p1"),
+        pause_call("p2"),
+        answer("undone"),
+    ]);
+    let id = AgentId::new("desk", "route").unwrap();
+    rig.say(&id, "tea").await;
+    let state0 = rig.settled(&id, 1).await;
+    assert_eq!(entries(&state0), ["likes tea"], "the edit shows");
+
+    rig.say(&id, "coffee").await;
+    let undo = undo_signal(1, 0, "m2");
+    let by_id = format!("/workflows/by-id/{AGENT_WORKFLOW_NAME}/desk%2Froute");
+    let forged = json!({"requested_by": "forged"});
+    rig.paused(&approval_signal(2, 0, "p1")).await;
+    let (status, body) = rig.post(&format!("{by_id}/signal/{undo}"), &forged).await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["error_code"], "reserved_signal_namespace", "{body}");
+    assert_eq!(body["answer_kind"], "undo", "{body}");
+
+    rig.paused(&approval_signal(3, 0, "p2")).await;
+    let path = format!("{by_id}/agent-answers/undo/{undo}");
+    let (status, body) = rig.post(&path, &forged).await;
+    assert_eq!(status, 202, "{body}");
+    let state = rig.settled(&id, 2).await;
+    assert_eq!(entries(&state), entries(&state0), "state0 again");
+    let notes = undo_notes(&state);
+    assert_eq!(notes.len(), 1, "the forge reached no registry: {notes:?}");
+    assert!(
+        notes[0].contains("call m2 (round 1, position 0): restored"),
+        "{}",
+        notes[0]
+    );
+    assert!(
+        !notes[0].contains("anonymous"),
+        "no requester: {}",
+        notes[0]
+    );
+    assert_eq!(
+        rig.received(&id, &undo).await,
+        vec![json!({"requested_by": "anonymous"})],
+        "the route stamps the audit actor"
     );
     rig.assert_replays(&id).await;
 }

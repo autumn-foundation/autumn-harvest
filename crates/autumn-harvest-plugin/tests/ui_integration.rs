@@ -5865,7 +5865,7 @@ async fn answer_form_answers_an_approval_for_an_admin_session() {
         html.contains(&format!(r#"action="{exec_id}/agent-answers/approval""#)),
         "an admin sees the answer form: {html}"
     );
-    for kind in ["authorization", "demotion", "reconcile"] {
+    for kind in ["authorization", "demotion", "reconcile", "undo"] {
         assert!(
             html.contains(&format!(r#"formaction="{exec_id}/agent-answers/{kind}""#)),
             "the form has a button for each kind: {html}"
