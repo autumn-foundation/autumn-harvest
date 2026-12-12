@@ -445,3 +445,25 @@ fn a_nested_tombstone_counts_as_erased() {
     };
     assert!(!holds_tombstone(&clean));
 }
+
+/// Issue #3049. Only the topmost run names a tree, so one compensation run
+/// exists per tree. A request whose root is a child run refuses each call
+/// with `not_root`, and each token stays open for a request at the true
+/// root.
+#[tokio::test]
+async fn admission_refuses_a_root_that_has_a_parent() {
+    let (root, child) = (exec(), exec());
+    let runs = Runs::default()
+        .with(root, run(None, vec![started()]))
+        .with(child, run(Some(root), written(&child.to_string())));
+    let call = CallRef::new(child.to_string(), 1, "c1");
+    let request = super::AdmitRequest::new(child.to_string(), vec![call.clone()]);
+    let admission = super::compensation::admit(&runs, &request, Timestamp::now(), 1 << 20).await;
+    let status = CompensationStatus::refused(super::NOT_ROOT);
+    assert_eq!(
+        admission.refused,
+        [super::Settled::new(call, status.clone())]
+    );
+    assert_eq!(admission.passes, []);
+    assert!(!status.settles(), "the token stays open");
+}

@@ -71,12 +71,14 @@ pub const TOOL_REFUSED: &str = "tool_refused";
 
 /// The codes of a refusal that leaves its token open. The harness could not
 /// read the source, the root of the tree still runs, or the admission could
-/// not return the pass (issue #3048). So the inverse never ran.
-const OPEN_CODES: [&str; 4] = [
+/// not return the pass (issue #3048). Or the request named a child run as
+/// its root (issue #3049). So the inverse never ran.
+const OPEN_CODES: [&str; 5] = [
     UNDO_SOURCE_MISSING,
     SOURCE_UNREADABLE,
     super::compensation::ROOT_RUNNING,
     super::compensation::ADMISSION_TOO_LARGE,
+    super::compensation::NOT_ROOT,
 ];
 
 /// The longest JSON of a [`Compensated`] that the harness returns, in

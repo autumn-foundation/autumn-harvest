@@ -317,7 +317,7 @@ it.
 | Scope | Reaches | Denied (`403`) |
 |---|---|---|
 | `read` | Every `ReadOnly` and `PublicSafe` route. | Every mutating route. |
-| `mutate` | Every route except the admin-only ones. | `POST /admin/tokens`, `DELETE /admin/tokens/{id}`, and the agent answer routes `POST .../agent-answers/{approval,authorization,demotion,reconcile,undo}/{signal_name}`. |
+| `mutate` | Every route except the admin-only ones. | `POST /admin/tokens`, `DELETE /admin/tokens/{id}`, the agent answer routes `POST .../agent-answers/{approval,authorization,demotion,reconcile,undo}/{signal_name}`, and `POST /workflows/{id}/agent-compensation`. |
 | `admin` | Every route. | Nothing. |
 
 The `read` gate uses the same `audit::CLASSIFIED_ROUTES` taxonomy as the
@@ -341,6 +341,8 @@ signal ingress refuses a reserved answer name with `403`
 either. A token has no role, so a token relay needs an `admin` token. A
 relay that needs a narrow grant signs in through the role layer. See
 [the upgrade note](upgrading/agent-answer-routes.md#3-the-answer-grant).
+The compensation route `POST /workflows/{id}/agent-compensation` (issue
+#3049) runs the undo of a run tree, so it takes the same grant.
 
 Every scope deny writes an `authz.deny` audit row. See
 [Deny audit](#deny-audit-issue-1803).

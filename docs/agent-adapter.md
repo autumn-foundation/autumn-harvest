@@ -936,6 +936,46 @@ harvest agents answer --by-id agent support/ada undo tool_undo:3:0:call_1 \
   --payload-json '{}'
 ```
 
+### Undo calls of a terminal run tree (issue #3049)
+
+After the root of a run tree ends, the workflow `agent_compensation` undoes
+its calls. Section 29 holds what that run does. The workflow type and the
+`undo_request:` prefix are reserved, so no generic start or signal route
+reaches the run. Only these paths start it:
+
+| From | How |
+|---|---|
+| App code | `postgres::undo_tree(pg, root, &request)` or `sqlite::undo_tree(rt, root, &request)`. The embedder sets `requested_by` itself. |
+| The management API | `POST /workflows/{id}/agent-compensation`. The id is the root execution. The body is a `TreeUndoRequest`. |
+
+- The route needs the answer grant: the admin scope, or a custom role that
+  names `audit::AGENT_COMPENSATION_ROUTE`. A `mutate` token and the
+  `harvest-operator` role get `403`. It serves Postgres and SQLite.
+- The route calls signal-with-start with `AllowDuplicate`, the business id
+  `compensation_workflow_id(root)` and the signal `undo_request:tree`. A
+  request attaches to the run in flight with `200`. A request after its
+  close starts a fresh run with `201`.
+- The route sets `requested_by` to its audit actor, over any value that
+  the client sent. Each request writes one `workflow.agent_answer` audit
+  row, a refusal included.
+- The id must name a stored root: a run with no parent. A child run gets
+  `400` `not_root`, because a second compensation run of one tree could
+  compensate a token twice. An unknown id gets `404`.
+- A body that does not decode gets `400` `undecodable_answer`. A body that
+  names no call, more than 1,024 calls, or a call with a bad execution id
+  or call id gets `400` `invalid_undo_request`. Nothing starts.
+- The route does not check that the root ended. The run records
+  `root_running` for a root that still runs, and its tokens stay open.
+- The route takes no idempotency key. The run folds every recorded status
+  of the tree, so a repeated request never compensates a token twice.
+
+```sh
+curl -X POST "$HARVEST/workflows/$ROOT/agent-compensation" \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"calls":[{"exec":"'"$ROOT"'","step":3,"call_id":"call_1"}]}'
+```
+
 ## 6. What a crash costs
 
 | In flight at the crash | On resume |
@@ -5000,14 +5040,17 @@ of one tree.
   `reversibility::TreeUndoRequest` that names calls by refs. The helper
   calls signal-with-start with `AllowDuplicate`. A second request attaches
   to the run in flight, and a request after its close starts a fresh run.
-  The post-terminal route of issue #3049 calls the same helper under the
-  answer grant, and stamps `requested_by`.
+  The post-terminal route of issue #3049 sends the same signal-with-start
+  under the answer grant, and stamps `requested_by`.
+  [Section 5](#undo-calls-of-a-terminal-run-tree-issue-3049) shows it.
 - The source run names its open tokens in `AgentReport.open_undos`. A run
   that failed or was cancelled has no report, so it admits no token.
 - The admission refuses a root that still runs (`root_running`), a root
   that continued as new (`root_continued`), a root that moved shards
   (`root_migrated`) and a durable agent (`durable_agent`). A durable agent
   takes its undo through its live signal only.
+- The admission refuses a root that has a parent with `not_root`. So one
+  tree has one compensation run, and one fold of its statuses.
 - A named call whose unit a pivot committed gives `unit_committed`. A
   token with no bound, or a past one, gives `Expired`.
 - The undo of a named call covers the suffix of the open tokens of its

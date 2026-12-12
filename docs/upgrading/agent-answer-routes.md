@@ -34,6 +34,10 @@ case-sensitive, it includes the colon, and it does not trim the name.
 | `undo_request:` | none | no |
 | `tool_demotion:` | `demotion` | yes |
 
+No answer route accepts `undo_request:`. Issue #3049 adds
+`POST /workflows/{id}/agent-compensation`, which sends it to the
+compensation run of a run tree under the same grant.
+
 `autumn_harvest_agent::RESERVED_SIGNAL_PREFIXES` holds the list. Each
 generic signal ingress refuses a name under one of them with `403`:
 

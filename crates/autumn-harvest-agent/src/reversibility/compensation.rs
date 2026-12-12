@@ -41,7 +41,7 @@ use serde_json::Value;
 use super::compensate::{CompensateRequest, Compensated, SOURCE_UNREADABLE};
 use super::kernel::{self, TokenState};
 use super::registry::UNIT_COMMITTED;
-use super::source::{Read, forward_call, read_source};
+use super::source::{Read, SourceRun, forward_call, read_source};
 use super::undo::CompensationStatus;
 use super::undo_signal::CallRef;
 use crate::agent::AGENT_WORKFLOW_NAME;
@@ -86,6 +86,13 @@ pub const ADMISSION_TOO_LARGE: &str = "admission_too_large";
 /// The code of a request whose root still runs. The token stays open, so a
 /// request after the root ends can still undo it.
 pub const ROOT_RUNNING: &str = "root_running";
+
+/// The code of a request whose root is a child run (issue #3049).
+///
+/// Only the topmost run of a tree names it, so one compensation run exists
+/// per tree. The token stays open, so a request at the true root can still
+/// undo it.
+pub const NOT_ROOT: &str = "not_root";
 
 /// The code of a request whose root continued as new (R27). A later run
 /// of the root may still use the target.
@@ -463,9 +470,17 @@ fn open_undos(events: &[WorkflowEvent]) -> Result<Option<Vec<OpenUndo>>, Compens
         .map_err(|_| CompensationStatus::refused(SOURCE_UNREADABLE))
 }
 
-/// The code of the stored state `state` and workflow `name` of a root that
-/// admits no post-terminal undo (V21). `None` admits it.
-fn root_refusal(state: &str, name: &str) -> Option<&'static str> {
+/// The code of a root that admits no post-terminal undo (V21). `None`
+/// admits it.
+///
+/// A child run is no root (issue #3049). Its tree has a serializer of its
+/// own, under the id of the topmost run. A second one under the child would
+/// not read the statuses of the first, so a token could compensate twice.
+fn root_refusal(root: &SourceRun) -> Option<&'static str> {
+    if root.parent.is_some() {
+        return Some(NOT_ROOT);
+    }
+    let (state, name) = (root.state.as_str(), root.workflow_name.as_str());
     let terminal = autumn_harvest::erase::is_terminal_state(state);
     let continued = state == "CONTINUED_AS_NEW";
     let migrated = matches!(state, "MIGRATED" | "MIGRATING");
@@ -544,7 +559,7 @@ pub async fn admit(
             return admission;
         }
     };
-    if let Some(code) = root_refusal(&root.state, &root.workflow_name) {
+    if let Some(code) = root_refusal(&root) {
         refuse_all(&mut admission, &CompensationStatus::refused(code));
         fit(&mut admission, limit);
         return admission;
@@ -786,10 +801,49 @@ async fn earlier_runs(
     Ok(found)
 }
 
+/// Whether the run keeps the call `call` of a request (lesson d). The ref
+/// names its run by an execution id, and a call id of 1 to
+/// [`MAX_CALL_ID_BYTES`] bytes.
+fn valid_call(call: &CallRef) -> bool {
+    call.exec.parse::<ExecutionId>().is_ok()
+        && !call.call_id.is_empty()
+        && call.call_id.len() <= MAX_CALL_ID_BYTES
+}
+
+/// Why a route refuses the undo request `request` of a tree, or `None`
+/// (issue #3049, lesson d).
+///
+/// A request names 1 to [`MAX_QUEUED_CALLS`] calls, and the run keeps each
+/// one. The run applies the same rule to each request that it reads, so an
+/// engine call that skips the route names no other call. The actor is not
+/// checked, because the route stamps its own.
+#[must_use]
+pub fn tree_request_refusal(request: &super::TreeUndoRequest) -> Option<String> {
+    if request.calls.is_empty() {
+        return Some("the request names no call".to_owned());
+    }
+    if request.calls.len() > MAX_QUEUED_CALLS {
+        return Some(format!(
+            "the request names {} calls, and the limit is {MAX_QUEUED_CALLS}",
+            request.calls.len()
+        ));
+    }
+    request
+        .calls
+        .iter()
+        .position(|call| !valid_call(call))
+        .map(|at| {
+            format!(
+                "call {at} must name its run by an execution id, and a call id of 1 to \
+             {MAX_CALL_ID_BYTES} bytes"
+            )
+        })
+}
+
 /// The calls of the requests `payloads`, in arrival order, with no repeat.
 ///
 /// A payload that does not decode names no call. Nor does a ref whose run
-/// is not an execution id, or whose call id is longer than
+/// is not an execution id, or whose call id is empty or longer than
 /// [`MAX_CALL_ID_BYTES`] (lesson d).
 pub fn requested_calls(payloads: Vec<Value>) -> Vec<CallRef> {
     let mut calls: Vec<CallRef> = Vec::new();
@@ -799,8 +853,7 @@ pub fn requested_calls(payloads: Vec<Value>) -> Vec<CallRef> {
             continue;
         };
         for call in request.calls {
-            let named_run = call.exec.parse::<ExecutionId>().is_ok();
-            if !named_run || call.call_id.len() > MAX_CALL_ID_BYTES {
+            if !valid_call(&call) {
                 tracing::warn!("an undo request of a tree names a call that is not valid");
                 continue;
             }
@@ -816,6 +869,7 @@ pub fn requested_calls(payloads: Vec<Value>) -> Vec<CallRef> {
 mod tests {
     use serde_json::json;
 
+    use super::super::TreeUndoRequest;
     use super::*;
 
     fn call(at: u32) -> CallRef {
@@ -852,6 +906,42 @@ mod tests {
         let foreign = CallRef::new("not-a-run", 1, "w1");
         let payload = json!({ "calls": [good, long, foreign, good] });
         assert_eq!(requested_calls(vec![payload, json!("junk")]), [good]);
+    }
+
+    /// Issue #3049, lesson d. The route refuses a request that names no
+    /// call, too many calls, or a call that the run would drop. A valid
+    /// request passes, whatever actor it names.
+    #[test]
+    fn a_route_refuses_a_request_with_no_valid_call() {
+        let good = call(1);
+        let request = |calls: Vec<CallRef>| TreeUndoRequest::new(calls).requested_by("forger");
+        assert_eq!(tree_request_refusal(&request(vec![good.clone()])), None);
+        let at_cap = (0..MAX_QUEUED_CALLS)
+            .map(|n| call(u32::try_from(n).unwrap()))
+            .collect();
+        assert_eq!(tree_request_refusal(&request(at_cap)), None);
+        let over = (0..=MAX_QUEUED_CALLS)
+            .map(|n| call(u32::try_from(n).unwrap()))
+            .collect();
+        let empty = CallRef::new(good.exec.clone(), 1, "");
+        let long = CallRef::new(good.exec.clone(), 1, "x".repeat(MAX_CALL_ID_BYTES + 1));
+        let foreign = CallRef::new("not-a-run", 1, "w1");
+        for refused in [
+            request(Vec::new()),
+            request(over),
+            request(vec![good.clone(), empty.clone()]),
+            request(vec![long]),
+            request(vec![foreign]),
+        ] {
+            let why = tree_request_refusal(&refused).expect("refused");
+            assert_ne!(why, "", "a refusal names its reason");
+        }
+        let payload = json!({ "calls": [good, empty] });
+        assert_eq!(
+            requested_calls(vec![payload]),
+            [good],
+            "the run drops it too"
+        );
     }
 
     /// Lesson a. The admission cuts the oldest steps of a pass until its

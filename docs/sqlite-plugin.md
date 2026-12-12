@@ -685,6 +685,9 @@ wait (issue #2972). The SQLite API follows the Postgres rules of
   admin gate as a route layer, so it needs the answer grant: the `admin`
   scope or a role that names the route. The by-id form reaches a durable
   agent by its business id.
+- `POST /workflows/{id}/agent-compensation` starts the post-terminal
+  undo of a run tree (#3049), under the same gate. It refuses a child root
+  with `400` `not_root`, and stamps `requested_by` with the audit actor.
 - Each refusal writes one failed audit row to the Harvest file, under the
   operation of its route. Each answer request writes one
   `workflow.agent_answer` row. A tenant route names the tenant in the row.

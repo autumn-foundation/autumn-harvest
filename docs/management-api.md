@@ -1222,11 +1222,62 @@ The `undo` kind delivers it.
   `reserved_signal_namespace`, and nothing reaches the registry.
 - The `undo` and `authorization` routes refuse an `undo_request:` name
   with `400` `answer_kind_mismatch`. No answer route accepts that prefix.
+  The compensation route below sends it.
 
 ```bash
 harvest agents answer --by-id agent support/ada undo tool_undo:3:0:call_1 \
   --payload-json '{}'
 ```
+
+### Post-terminal undo of a run tree (issue #3049)
+
+`POST /workflows/{id}/agent-compensation` undoes calls of an agent run tree
+after its root ended. The id is the root execution. The route starts or
+reaches the one `agent_compensation` run of the tree. Each generic start
+route refuses that type with `403` `reserved_workflow_type`, and each
+generic signal route refuses an `undo_request:` name with `403`
+`reserved_signal_namespace`. So this route is the only management API path
+to that run.
+
+**The grant.** The route is `Mutating`, is in `audit::ADMIN_SCOPE_ROUTES`
+and takes `require_admin` as a route layer, as each answer route does. A
+custom role that names `POST /workflows/{id}/agent-compensation` passes. A
+`mutate` token and the `harvest-operator` role get `403`.
+
+**The body.** A `TreeUndoRequest` names 1 to 1,024 calls. Each call names
+its run, the step of the call in that run, and its call id.
+
+```json
+{"calls": [{"exec": "<execution uuid>", "step": 3, "call_id": "call_1"}]}
+```
+
+**The checks, in order.**
+
+1. The id must be an execution UUID. Otherwise it gets `400`.
+2. The body must decode as a `TreeUndoRequest`. Otherwise it gets `400`
+   `undecodable_answer`. A body that names no valid call gets `400`
+   `invalid_undo_request`.
+3. The id must name a stored run. Otherwise it gets `404`.
+4. That run must have no parent. A child run gets `400` `not_root`. One
+   tree has one compensation run, so no token compensates twice.
+
+**The delivery.** The route calls signal-with-start with
+`id_reuse_policy` `allow_duplicate`, the business id
+`agent_compensation:{root}`, the input `{"root": "<root>"}` and the signal
+`undo_request:tree`. It sets `requested_by` to the audit actor, over any
+value that the client sent. A request that attaches to the run in flight
+gets `200`. A request after its close starts a fresh run with `201`. The
+body is the signal-with-start response above.
+
+The route takes no idempotency key. The run folds every recorded status of
+the tree, so a repeated request never compensates a token twice. The route
+does not check that the root ended: the run records `root_running`, and the
+tokens stay open.
+
+**The audit row.** Each request writes one `workflow.agent_answer` row with
+the actor, a refusal included. On Postgres, a body that is not JSON fails
+in the request extractor, before the handler runs, and writes no row. The
+SQLite API serves the same route.
 
 ## Schedule herd forecast
 

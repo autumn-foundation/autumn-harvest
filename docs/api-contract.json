@@ -4434,6 +4434,82 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/workflows/{id}/agent-compensation",
+      "category": "workflow",
+      "read_only": false,
+      "description": "Undo calls of an agent run tree after it ended (issue #3049). The id is the root execution: the topmost run of the tree. The route calls signal-with-start with id_reuse_policy allow_duplicate, the workflow type agent_compensation, the business id agent_compensation:{root} and the signal undo_request:tree. So a request attaches to the compensation run of the tree that is in flight, and a request after its close starts a fresh run. One compensation run exists per tree. Each generic start route refuses the type agent_compensation with 403 (error_code reserved_workflow_type), and each generic signal route refuses an undo_request: name with 403 (error_code reserved_signal_namespace). So this route is the only management API route that starts the run or sends its request. It needs the answer grant: the admin scope, or a custom role that names this route. A mutate-scoped token and the harvest-operator role get 403. The route delivers the decoded TreeUndoRequest, not the raw body. It sets requested_by to the audit actor and overwrites any value that the client sent. The run admits a call only when the root is terminal, not continued as new or migrated, and not a durable agent, and when the token of the call stayed open in an open unit. It compensates each pass newest first and stops at the first status that is not a success. A root that still runs records root_running, and its tokens stay open. Each request writes one workflow.agent_answer audit row.",
+      "idempotency": "Not keyed. A repeated request attaches to the run in flight, or starts a fresh one after its close. The run folds the recorded status of each token over every run of the tree, so a token that a status settled never compensates again.",
+      "params": [
+        {
+          "name": "id",
+          "in": "path",
+          "type": "string",
+          "required": true,
+          "description": "The root execution UUID: the topmost run of the tree."
+        }
+      ],
+      "request_body": {
+        "required": true,
+        "free_form": false,
+        "description": "A TreeUndoRequest. It names 1 to 1024 calls. Each call names its run by an execution UUID in the tree, the step of the call in that run, and a call id of 1 to 128 bytes.",
+        "fields": [
+          {
+            "name": "calls",
+            "required": true,
+            "description": "The calls to undo. Each is {exec, step, call_id}."
+          },
+          {
+            "name": "requested_by",
+            "required": false,
+            "description": "Ignored. The route sets it to the audit actor."
+          }
+        ]
+      },
+      "success_response": {
+        "status": 201,
+        "note": "Returns 200 when the request attaches to the compensation run of the tree that is in flight.",
+        "fields": [
+          "execution_id",
+          "workflow_name",
+          "workflow_id",
+          "state",
+          "started_fresh",
+          "signal_delivered"
+        ]
+      },
+      "error_responses": [
+        {
+          "status": 400,
+          "description": "The id is not an execution UUID, the root is a child run (error_code not_root), the body does not decode as a TreeUndoRequest (error_code undecodable_answer), or it names no valid call (error_code invalid_undo_request). Nothing starts."
+        },
+        {
+          "status": 401,
+          "description": "Unauthenticated request."
+        },
+        {
+          "status": 403,
+          "description": "The caller lacks the answer grant: a mutate-scoped token, the harvest-operator role, a role that does not name this route, or an authorizer denial."
+        },
+        {
+          "status": 404,
+          "description": "No stored run has the root id, or the process registers no agent_compensation workflow."
+        },
+        {
+          "status": 413,
+          "description": "The request exceeds max_signal_payload_bytes."
+        },
+        {
+          "status": 500,
+          "description": "Database error."
+        },
+        {
+          "status": 503,
+          "description": "A gate blocks the start, or a shard lookup failed."
+        }
+      ]
+    },
+    {
       "method": "GET",
       "path": "/workflows/{id}/query/{query_name}",
       "category": "workflow",

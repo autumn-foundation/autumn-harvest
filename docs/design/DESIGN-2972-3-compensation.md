@@ -822,7 +822,7 @@ users.
 - The search attribute `agent_compensation_of` names the root.
 
 **As built (#3048).** The serializer ships. The post-terminal route of
-#3049 calls it.
+#3049 starts it.
 
 - `agent_compensation` takes `CompensationInput { root }`, under the id
   `compensation_workflow_id(root)`. `postgres::undo_tree` and
@@ -882,6 +882,36 @@ users.
   and a restart admits no settled token.
 - Adding `open_undos` breaks a struct literal of `AgentReport` outside the
   crate. The changelog fragment says so.
+
+**As built (#3049).** `POST /workflows/{id}/agent-compensation` starts the
+serializer on Postgres and SQLite.
+
+- `audit::AGENT_COMPENSATION_ROUTE` names the route. It is `Mutating`, in
+  `ADMIN_SCOPE_ROUTES`, and audited under `workflow.agent_answer`. Each
+  backend mounts it behind its admin gate, so it needs the answer grant. A
+  custom role that names the route passes.
+- The route sends the same signal-with-start as `undo_tree`:
+  `AllowDuplicate`, `compensation_workflow_id(root)`, the input
+  `CompensationInput::new(root)` and `undo_request:tree`. The Postgres
+  handler calls the checked body of the generic route,
+  `signal_with_start_checked`, past its reserved-type refusal. SQLite calls
+  `signal_with_start_outcome`. No generic ingress changes.
+- The route decodes a `TreeUndoRequest`, stamps the audit actor as
+  `requested_by` over any client value, and encodes it again.
+  `reversibility::tree_request_refusal` refuses an empty request, more than
+  1024 calls, and a call that `requested_calls` would drop, with `400`
+  `invalid_undo_request` (lesson d). The run keeps its own check, through
+  the same `valid_call`.
+- The route refuses a child root with `400` `not_root`. This fixes a gap of
+  #3048: the admission accepted a child as the root. A second run per tree
+  would hold a second fold, so a token could compensate twice. The
+  admission now refuses a root with a parent with the open code `NOT_ROOT`,
+  before `kernel::root_undoable`. That check is outside the proven kernel.
+- The route takes no idempotency key and does not read the root state. A
+  repeat attaches or starts fresh, and the fold settles each token once. A
+  live root gets `root_running` from the admission.
+- The plugin installs no undo source. A plugin compensation run admits no
+  token until the embedder installs one (#3046).
 
 **As built (#3038).**
 
@@ -1210,12 +1240,13 @@ byte-identical histories for a run with no opt-in.
 | same | `compensate` raises `authorization_required`: an attended run waits on `undo_authorization:*`; an unattended trigger records `NeedsAuthorization`. Both use the forward principal. | 3 |
 | `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces.rs` | A live `tool_undo` on the generic signal route and on the by-id signal route each gets `403`. No compensation runs, and the registry is unchanged. | 3 |
 | same | The same `tool_undo` through the `undo` answer route compensates. The recorded payload carries `requested_by` from the actor. | 3 |
-| same | A generic start of `agent_compensation`, a signal-with-start of `agent_compensation:<root>` and a fork of an `agent_compensation` run with a new input each get `403` `reserved_workflow_type`. No compensation starts. | 3 |
+| same | A generic start of `agent_compensation`, a signal-with-start of `agent_compensation:<root>` and a fork of an `agent_compensation` run with a new input each get `403` `reserved_workflow_type`. No compensation starts. A fork and a rerun of a live compensation run get the same `403` (#3049). | 3 |
 | same | An `undo_request:tree` signal on the generic signal route, on the by-id signal route and through signal-with-start each gets `403`. No compensation starts or resumes. | 3 |
 | same | The `undo` and `authorization` answer routes each refuse an `undo_request:` name with `400`. | 3 |
-| `crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` | The SQLite post-terminal route starts a compensation. A SQLite generic start of `agent_compensation` gets `403`. | 3 |
+| `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces/compensation.rs` | The post-terminal route needs the grant, refuses a malformed, unknown or child root and a bad request, starts one run per tree, stamps the actor, and writes one audit row per request. A generic forge never reaches the run (#3049). | 3 |
+| `crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` | The SQLite post-terminal route starts a compensation. A SQLite generic start of `agent_compensation` gets `403`. It is in `sqlite_plugin/reserved_parity.rs` (#3049). | 3 |
 | same | A forged `undo_authorization` `Connected` on each generic route gets `403`. The compensation stays parked. | 3 |
-| same | The post-terminal route refuses a caller with the `mutate` scope, and admits a custom role that names it. | 3 |
+| same | The post-terminal route refuses a caller with the `mutate` scope, and admits a custom role that names it. The role case is the shared check `the_compensation_route_needs_the_answer_grant` of `tests/support/role_contract.rs`, run on both backends (#3049). | 3 |
 | same | `state0 → do → undo → state0` for each `Clean` built-in that the workflow runs: state memory, `save_progress`, `schedule_followup` and an inline `delegate`. A second undo of the call gets `AlreadyRestored`, and strict replay passes (#3044). The no-network microVM sandbox row is in `agent_workspace.rs`. | 3 |
 | `crates/autumn-harvest-agent/tests/crash_resume.rs` | A crash after the remote write: reconcile finds the key stamp, and compensation restores once across replays. A crash before the write: the fencing write bumps the version, and a delayed zombie fails. | 3 |
 | `crates/autumn-harvest-agent/tests/agent_workspace.rs` | A suffix undo of three calls is one head move. The workflow refuses a non-tail single undo. After `retain` the undo returns `Expired`. A stale `retain` of op N-1 after a restore deletes nothing live. A second undo of a restored sandbox call gets `AlreadyRestored` (#3044). | 3 |

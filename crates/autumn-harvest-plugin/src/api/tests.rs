@@ -6917,6 +6917,15 @@ fn requires_admin_scope_matches_the_agent_answer_routes() {
         &post,
         "/workflows/by-id/agent/a/signal/tool_approval:0:0:c1"
     ));
+    // Issue #3049: the post-terminal undo route needs the same grant.
+    assert!(requires_admin_scope(
+        &post,
+        "/workflows/x/agent-compensation"
+    ));
+    assert!(!requires_admin_scope(
+        &axum::http::Method::GET,
+        "/workflows/x/agent-compensation"
+    ));
 }
 
 #[test]

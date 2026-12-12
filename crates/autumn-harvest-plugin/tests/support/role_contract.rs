@@ -33,6 +33,10 @@ pub fn roles() -> HarvestRoles {
                 .with_scope(TokenScope::Read)
                 .allow_route("POST /dead-letters/replay"),
         )
+        .role(
+            HarvestRole::new("undo-requester")
+                .allow_route(autumn_harvest::audit::AGENT_COMPENSATION_ROUTE),
+        )
         .build()
         .expect("valid roles")
 }
@@ -221,6 +225,41 @@ pub async fn the_operator_is_denied_the_vantage_answer_form(backend: &impl RoleB
         .await;
         assert!(role_denied(&out), "{path}: {out:?}");
     }
+}
+
+/// The post-terminal undo route needs the answer grant (issue #3049).
+///
+/// `harvest-operator` has the `mutate` scope, so the role layer refuses it.
+/// A custom role that names the route reaches the handler. The handler
+/// refuses the empty request with `400`, which shows that it ran.
+pub async fn the_compensation_route_needs_the_answer_grant(backend: &impl RoleBackend) {
+    let path = "/workflows/00000000-0000-4000-8000-000000000001/agent-compensation";
+    let out = call(
+        backend.app(Source::Session(ROLE_OPERATOR)),
+        Method::POST,
+        &at(path),
+        &[],
+    )
+    .await;
+    assert!(role_denied(&out), "{out:?}");
+    let out = call(
+        backend.app(Source::Session("undo-requester")),
+        Method::POST,
+        &at(path),
+        &[],
+    )
+    .await;
+    assert!(admitted(&out), "{out:?}");
+    assert_eq!(out.0, StatusCode::BAD_REQUEST, "{out:?}");
+    assert!(out.1.contains("invalid_undo_request"), "{out:?}");
+    let out = call(
+        backend.app(Source::Session("undo-requester")),
+        Method::POST,
+        &at("/dead-letters/replay"),
+        &[],
+    )
+    .await;
+    assert!(role_denied(&out), "the role names one route: {out:?}");
 }
 
 pub async fn no_roles_and_unknown_roles_are_denied(backend: &impl RoleBackend) {

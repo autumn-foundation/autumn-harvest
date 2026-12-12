@@ -19,8 +19,14 @@
 //! Each request writes one `workflow.agent_answer` row to the audit store
 //! of the file. The row names the actor. Its route holds the decoded signal
 //! name in place of the `{signal_name}` placeholder.
+//!
+//! The post-terminal undo route `POST /workflows/{id}/agent-compensation`
+//! lives here too (issue #3049). It takes the same grant and writes the same
+//! audit row, and it serves the Postgres checks and bodies.
 
-use autumn_harvest::audit::{OP_WORKFLOW_AGENT_ANSWER, STATUS_FAILED, STATUS_SUCCEEDED};
+use autumn_harvest::audit::{
+    AGENT_COMPENSATION_ROUTE, OP_WORKFLOW_AGENT_ANSWER, STATUS_FAILED, STATUS_SUCCEEDED,
+};
 use autumn_harvest::models::NewAuditRecord;
 use autumn_harvest_agent::AnswerKind;
 use autumn_web::error::AutumnError;
@@ -36,14 +42,18 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::api::{
-    ApiState, ByIdSignal, Caller, audit_route, deliver_by_key, deliver_to_exec, parse_exec,
-    raw_idempotency_key,
+    ApiState, ByIdSignal, Caller, audit_route, deliver_by_key, deliver_to_exec, map_error,
+    parse_exec, raw_idempotency_key, signal_with_start_outcome,
 };
+use super::driver::SignalWithStartParams;
 use crate::api::{
     ANSWER_KIND_MISMATCH, AnswerRouteForm, HarvestApiState, INVALID_IDEMPOTENCY_KEY, RefusalAudit,
     UNDECODABLE_ANSWER, agent_answer_idempotency_key, answer_route, audit_refusal, audited_route,
-    bad_answer, decode_answer_payload, refuse_answer_kind,
+    bad_answer, bad_tree_request, compensation_input, decode_answer_payload, decode_tree_request,
+    not_a_root, refuse_answer_kind,
 };
+use autumn_harvest_agent::AGENT_COMPENSATION_WORKFLOW;
+use autumn_harvest_agent::reversibility::{NOT_ROOT, UNDO_REQUEST_TREE, compensation_workflow_id};
 
 /// The answer routes. Each takes the answer grant as a route layer.
 pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
@@ -87,7 +97,11 @@ pub(super) fn routes(flags: &HarvestApiState) -> Router<ApiState> {
         )
         .route(
             "/workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}",
-            post(undo_by_id).route_layer(admin),
+            post(undo_by_id).route_layer(admin.clone()),
+        )
+        .route(
+            "/workflows/{id}/agent-compensation",
+            post(compensation).route_layer(admin),
         )
 }
 
@@ -351,6 +365,114 @@ async fn undo_by_id(
         body,
     };
     answer(&state, request).await
+}
+
+#[derive(Deserialize)]
+struct RootParams {
+    id: String,
+}
+
+/// `POST /workflows/{id}/agent-compensation` (issue #3049).
+///
+/// It serves the Postgres checks, bodies and audit row. The root must be a
+/// stored run with no parent. The body must be a `TreeUndoRequest` that
+/// names a valid call. The route stamps the audit actor as `requested_by`.
+/// Then it calls signal-with-start with `AllowDuplicate`, so a request
+/// attaches to the compensation of the tree that is in flight.
+async fn compensation(
+    State(state): State<ApiState>,
+    Path(RootParams { id }): Path<RootParams>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller = Caller::of(&headers, &state);
+    let route = audit_route(&state, AGENT_COMPENSATION_ROUTE);
+    let audit = caller.refusal(OP_WORKFLOW_AGENT_ANSWER, Some(&id), &route);
+    let refuse = |code: String, response: Response| Refusal {
+        state: &state,
+        audit: &audit,
+        code,
+        response,
+    };
+
+    let root = match parse_exec(&id) {
+        Ok(root) => root,
+        Err(error) => {
+            return refuse("malformed execution id".to_owned(), error.into_response())
+                .write()
+                .await;
+        }
+    };
+    let decoded = serde_json::from_slice::<Value>(body.as_ref())
+        .map_err(|error| (UNDECODABLE_ANSWER, format!("the body is not JSON: {error}")))
+        .and_then(|payload| decode_tree_request(payload, &caller.actor));
+    let payload = match decoded {
+        Ok(payload) => payload,
+        Err((code, message)) => {
+            return refuse(code.to_owned(), bad_tree_request(code, &message))
+                .write()
+                .await;
+        }
+    };
+    let handle = match state.handle() {
+        Ok(handle) => handle,
+        Err(error) => {
+            return refuse(error.to_string(), error.into_response())
+                .write()
+                .await;
+        }
+    };
+    let parent = match handle.describe(root).await {
+        Ok(_) => handle.parent(root).await,
+        Err(error) => Err(error),
+    };
+    match parent {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return refuse(NOT_ROOT.to_owned(), not_a_root(&id)).write().await;
+        }
+        Err(error) => {
+            let text = error.to_string();
+            return refuse(text, map_error(error).into_response()).write().await;
+        }
+    }
+
+    let root = root.to_string();
+    let input = match compensation_input(&root) {
+        Ok(input) => input,
+        Err(message) => {
+            let response = AutumnError::internal_server_error_msg(message.clone()).into_response();
+            return refuse(message, response).write().await;
+        }
+    };
+    let request = SignalWithStartParams {
+        workflow_name: AGENT_COMPENSATION_WORKFLOW.to_owned(),
+        workflow_id: compensation_workflow_id(&root),
+        input,
+        reuse_policy: autumn_harvest::WorkflowIdReusePolicy::AllowDuplicate,
+        signal_name: UNDO_REQUEST_TREE.to_owned(),
+        signal_payload: payload,
+        idempotency_key: None,
+    };
+    let (response, error) = signal_with_start_outcome(&handle, request).await;
+    audit_delivery(&state, &audit, error.as_deref()).await;
+    response
+}
+
+/// One refusal of the post-terminal undo route, with its audit row.
+struct Refusal<'a> {
+    state: &'a ApiState,
+    audit: &'a RefusalAudit<'a>,
+    code: String,
+    response: Response,
+}
+
+impl Refusal<'_> {
+    /// Write the failed audit row, then give the response.
+    async fn write(self) -> Response {
+        audit_refusal(&self.state.flags, self.audit, &self.code).await;
+        self.response
+    }
 }
 
 /// The payload of `kind` in its decoded form, or the `400` of a body that

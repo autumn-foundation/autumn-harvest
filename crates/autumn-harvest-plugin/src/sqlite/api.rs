@@ -1294,11 +1294,24 @@ pub(super) async fn signal_with_start_reply(
     handle: &HarvestSqlite,
     request: SignalWithStartParams,
 ) -> Response {
+    signal_with_start_outcome(handle, request).await.0
+}
+
+/// Run a signal-with-start, and answer the Postgres response with the text
+/// of a failure. The post-terminal undo route audits that text (issue
+/// #3049).
+pub(super) async fn signal_with_start_outcome(
+    handle: &HarvestSqlite,
+    request: SignalWithStartParams,
+) -> (Response, Option<String>) {
     let workflow_name = request.workflow_name.clone();
     let workflow_id = request.workflow_id.clone();
     let started = match handle.signal_with_start_state(request).await {
         Ok(started) => started,
-        Err(error) => return write_error(error),
+        Err(error) => {
+            let text = error.to_string();
+            return (write_error(error), Some(text));
+        }
     };
     let outcome = started.outcome;
     let status = if outcome.started_fresh {
@@ -1306,7 +1319,7 @@ pub(super) async fn signal_with_start_reply(
     } else {
         StatusCode::OK
     };
-    (
+    let response = (
         status,
         Json(json!({
             "execution_id": outcome.exec_id.to_string(),
@@ -1317,7 +1330,8 @@ pub(super) async fn signal_with_start_reply(
             "signal_delivered": outcome.signal_delivered,
         })),
     )
-        .into_response()
+        .into_response();
+    (response, None)
 }
 
 /// The exactly-once key: the `Idempotency-Key` header, then the

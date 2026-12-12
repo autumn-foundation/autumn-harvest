@@ -12,8 +12,8 @@
 //!    the requests name.
 //! 2. The activity [`agent_compensation_admit`] reads the tree through the
 //!    sealed undo source. It folds the statuses of each earlier run of the
-//!    tree, refuses a root that admits no undo, and gives one pass for each
-//!    run that a request names (V21).
+//!    tree. It refuses a root that admits no undo. It gives one pass for
+//!    each run that a request names (V21).
 //! 3. Each pass runs newest first through `agent_tool_compensate`, and
 //!    stops at the first status that is not a success (V22). A token that
 //!    an earlier run settled keeps its status and runs nothing (V20).
@@ -196,9 +196,9 @@ pub async fn agent_compensation(
         .map_err(|err| err.to_string())?;
     run.queue(requested_calls(drained));
     // An operator lists the runs of one tree by this attribute. The upsert
-    // appends no event. It follows the first drain, because a signal that
-    // waits at the cursor makes the cycle read as a replay, and a replay
-    // drops the upsert.
+    // appends no event. It follows the first drain. A signal that waits at
+    // the cursor makes the cycle read as a replay, and a replay drops the
+    // upsert.
     let attr = serde_json::Value::String(run.root.clone());
     if let Err(err) = ctx.upsert_search_attrs([(COMPENSATION_ATTR.to_owned(), Some(attr))]) {
         tracing::warn!(error = %err, "the compensation search attribute was not set");
@@ -248,7 +248,7 @@ pub async fn agent_compensation(
             }
         }
         // A pass that did not end goes back to the front of the queue by
-        // its named call: the cap or the result cap cut it. Each pass after
+        // its named call. The cap or the result cap cut it. Each pass after
         // a cap cut goes back too. The next admission reads each suffix
         // again, and a settled token keeps its status (V20).
         again.extend(passes.map(|pass| pass.named));

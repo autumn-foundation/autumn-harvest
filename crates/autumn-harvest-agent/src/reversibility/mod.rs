@@ -229,8 +229,8 @@ pub use compensation::{
     ADMISSION_TOO_LARGE, Admission, AdmitPass, AdmitRequest, AdmitStep, COMPENSATION_ATTR,
     COMPENSATION_ID_PREFIX, COMPENSATIONS_PER_RUN, CloseRequest, Closed, CompensationInput,
     CompensationReport, DURABLE_AGENT, MAX_ADMISSION_BYTES, MAX_ADMIT_CALLS, MAX_CALL_ID_BYTES,
-    MAX_QUEUED_CALLS, OpenUndo, ROOT_CONTINUED, ROOT_MIGRATED, ROOT_RUNNING, Settled,
-    admission_limit, compensation_workflow_id,
+    MAX_QUEUED_CALLS, NOT_ROOT, OpenUndo, ROOT_CONTINUED, ROOT_MIGRATED, ROOT_RUNNING, Settled,
+    admission_limit, compensation_workflow_id, tree_request_refusal,
 };
 pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
 pub use demotion::{

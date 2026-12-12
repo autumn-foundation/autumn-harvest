@@ -534,7 +534,7 @@ Statements: 1. Tables with no usable index: none.
 |---|---|---|
 | 1 | `INSERT INTO harvest_rate_limit_buckets (key, refill_rate, burst, tokens, last_refilled_at, create...` | `harvest_rate_limit_buckets`: ModifyTable |
 
-## `signal_with_start_workflow`
+## `signal_with_start_checked`
 
 Statements: 2. Tables with no usable index: none.
 

@@ -68,6 +68,8 @@ use tower::ServiceExt;
 
 #[path = "reserved_signal_namespaces/answers.rs"]
 mod answers;
+#[path = "reserved_signal_namespaces/compensation.rs"]
+mod compensation;
 #[path = "reserved_signal_namespaces/route_walk.rs"]
 mod route_walk;
 #[path = "support/start_walk.rs"]
@@ -1152,6 +1154,49 @@ async fn a_rerun_and_a_fork_refuse_a_run_of_the_reserved_type() {
         runs,
         "only the seeded run exists"
     );
+}
+
+/// A fork of a live compensation run with a new input or a new id would
+/// start a second serializer of its tree (issue #3049). So the fork and the
+/// rerun of a running run of the reserved type each get `403`, as for a
+/// terminal one. No run starts.
+#[tokio::test]
+async fn a_fork_of_a_live_compensation_run_is_refused() {
+    let fixture = Fixture::new().await;
+    let workflow_id = format!("agent_compensation:{}", uuid::Uuid::new_v4());
+    let exec_id = fixture
+        .seed_run(AGENT_COMPENSATION_WORKFLOW, &workflow_id, "RUNNING")
+        .await;
+    let exec = exec_id.to_string();
+    let runs = fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await;
+
+    for caller in &fixture.callers[1..] {
+        for body in [
+            json!({"workflow_id": "comp-fork-live", "effects": "live"}),
+            json!({"effects": "live", "input": {"root": exec}}),
+        ] {
+            let uri = format!("/workflows/{exec}/fork");
+            assert_type_refused(
+                &fixture,
+                Call::new(&uri, body, caller),
+                &type_refused(OP_WORKFLOW_FORK, Some(&exec)),
+            )
+            .await;
+        }
+        let uri = format!("/workflows/{exec}/rerun");
+        assert_type_refused(
+            &fixture,
+            Call::new(&uri, json!({"input": {"root": exec}}), caller),
+            &type_refused(OP_WORKFLOW_RERUN, Some(&exec)),
+        )
+        .await;
+    }
+    assert_eq!(
+        fixture.runs_of_type(AGENT_COMPENSATION_WORKFLOW).await,
+        runs,
+        "only the seeded run exists"
+    );
+    assert_eq!(fixture.signal_rows(exec_id).await, 0, "nothing reaches it");
 }
 
 /// A patch of a schedule of the reserved type gets `403` and writes

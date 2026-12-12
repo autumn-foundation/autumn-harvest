@@ -733,6 +733,8 @@ pub const CLASSIFIED_ROUTES: &[(&str, RouteClass)] = &[
         "POST /workflows/{id}/agent-answers/undo/{signal_name}",
         RouteClass::Mutating,
     ),
+    // Issue #3049: the post-terminal undo starts a compensation run.
+    (AGENT_COMPENSATION_ROUTE, RouteClass::Mutating),
     // Update appends UpdateAdmitted to history and wakes the workflow — mutating.
     // Audit disposition: excluded (synchronous RPC; the event history is the record).
     (
@@ -1058,7 +1060,8 @@ pub const CLASSIFIED_ROUTES: &[(&str, RouteClass)] = &[
 ///   call, ends a connect wait, clears a demotion, lifts a pending entry or
 ///   undoes a call. So a `mutate` caller must not send one.
 ///   [`AGENT_ANSWER_ROUTES`] lists these routes. A custom role can still
-///   name the routes of one answer kind.
+///   name the routes of one answer kind. The post-terminal undo route
+///   [`AGENT_COMPENSATION_ROUTE`] needs the same grant (issue #3049).
 ///
 /// No management route publishes a workflow module today. A future publish
 /// route runs code, so it belongs here. A guard test fails if a mutating
@@ -1076,7 +1079,17 @@ pub const ADMIN_SCOPE_ROUTES: &[&str] = &[
     "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}",
     "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}",
     "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/undo/{signal_name}",
+    AGENT_COMPENSATION_ROUTE,
 ];
+
+/// The post-terminal undo route of an agent run tree (issue #3049).
+///
+/// It is the only management API route that starts `agent_compensation` or
+/// sends its request signal. Like the answer routes of
+/// [`AGENT_ANSWER_ROUTES`], it is a classified mutation, it needs the answer
+/// grant, and it is audited under [`OP_WORKFLOW_AGENT_ANSWER`]. A guard test
+/// checks all three.
+pub const AGENT_COMPENSATION_ROUTE: &str = "POST /workflows/{id}/agent-compensation";
 
 /// The answer routes of the agent answer kinds (issue #2972).
 ///
@@ -1454,6 +1467,7 @@ pub const ALL_MUTATION_ROUTES: &[(&str, Option<&str>)] = &[
         "POST /workflows/{id}/agent-answers/undo/{signal_name}",
         Some(OP_WORKFLOW_AGENT_ANSWER),
     ),
+    (AGENT_COMPENSATION_ROUTE, Some(OP_WORKFLOW_AGENT_ANSWER)),
     ("GET /workflows/{id}/query/{query_name}", None),
     ("POST /workflows/{id}/query/{query_name}", None),
     ("GET /workflows/{id}/queries", None),
@@ -2902,6 +2916,36 @@ mod tests {
                 assert!(AGENT_ANSWER_ROUTES.contains(route), "{route}");
             }
         }
+    }
+
+    #[test]
+    fn the_compensation_route_is_an_admin_scoped_audited_mutation() {
+        // Issue #3049: only the answer grant starts a post-terminal undo,
+        // and each request writes one `workflow.agent_answer` row.
+        let route = AGENT_COMPENSATION_ROUTE;
+        assert!(
+            CLASSIFIED_ROUTES
+                .iter()
+                .any(|(r, c)| *r == route && *c == RouteClass::Mutating),
+            "{route} must be a classified Mutating route"
+        );
+        assert!(
+            ADMIN_SCOPE_ROUTES.contains(&route),
+            "{route} must be in ADMIN_SCOPE_ROUTES"
+        );
+        assert!(
+            ALL_MUTATION_ROUTES
+                .iter()
+                .any(|(r, op)| *r == route && *op == Some(OP_WORKFLOW_AGENT_ANSWER)),
+            "{route} must be audited under {OP_WORKFLOW_AGENT_ANSWER}"
+        );
+        // A second route that starts the reserved type must not appear.
+        let starts: Vec<&str> = CLASSIFIED_ROUTES
+            .iter()
+            .map(|(r, _)| *r)
+            .filter(|r| r.contains("agent-compensation"))
+            .collect();
+        assert_eq!(starts, [route]);
     }
 
     #[test]

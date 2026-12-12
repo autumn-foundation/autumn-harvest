@@ -143,6 +143,11 @@ async fn the_operator_is_denied_the_vantage_answer_form() {
     role_contract::the_operator_is_denied_the_vantage_answer_form(&Standalone).await;
 }
 
+#[tokio::test]
+async fn the_compensation_route_needs_the_answer_grant() {
+    role_contract::the_compensation_route_needs_the_answer_grant(&Standalone).await;
+}
+
 // ── The agent answer routes (issue #2972) ────────────────────────────────────
 
 /// A run id that parses, so an admitted answer reaches the store lookup.
