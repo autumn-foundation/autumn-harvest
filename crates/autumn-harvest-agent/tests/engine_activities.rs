@@ -434,7 +434,7 @@ fn the_engine_registration_builds() {
         .build();
     // The `eval` feature adds the refine run `agent_refine` (issue #2380).
     let refine = usize::from(cfg!(feature = "eval"));
-    assert_eq!(built.workflow_count(), 8 + refine);
+    assert_eq!(built.workflow_count(), 9 + refine);
     assert!(built.state::<AgentHarness>().is_some());
     let names: Vec<&str> = activities().iter().map(|a| a.name).collect();
     let refine_steps = [
@@ -456,6 +456,8 @@ fn the_engine_registration_builds() {
             "agent_tool_capture",
             "agent_tool_effect",
             "agent_tool_compensate",
+            "agent_compensation_admit",
+            "agent_compensation_close",
             "agent_memory_snapshot",
             "agent_deliver",
             "agent_approval_notice",
@@ -504,6 +506,7 @@ fn the_engine_registration_builds() {
             autumn_harvest_agent::sampling::SWEEP_WORKFLOW_NAME,
             autumn_harvest_agent::CONSOLIDATE_WORKFLOW_NAME,
             autumn_harvest_agent::CONSOLIDATE_ALL_WORKFLOW_NAME,
+            autumn_harvest_agent::AGENT_COMPENSATION_WORKFLOW,
         ]
     );
 }

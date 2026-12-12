@@ -1300,6 +1300,12 @@ pub struct AgentReport {
     /// Phase 1 of issue #2972 first sets it. The box keeps the report small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reversibility: Option<Box<RevCounters>>,
+    /// The calls of the run whose undo token stayed open in an open unit to
+    /// the end of the run, in call order (issue #3048). A post-terminal
+    /// undo admits only these. Only a run that passed the phase 3 patch
+    /// sets it, so any other report keeps its bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_undos: Vec<crate::reversibility::OpenUndo>,
 }
 
 pub(crate) fn without_system(messages: &[ChatMessage]) -> Vec<ChatMessage> {

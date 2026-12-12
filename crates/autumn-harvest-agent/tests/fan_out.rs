@@ -471,6 +471,7 @@ fn child_report(input: &Value) -> Value {
         answer_rejections: Vec::new(),
         parked_until_ms: None,
         reversibility: None,
+        open_undos: Vec::new(),
     })
 }
 

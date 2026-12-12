@@ -11148,8 +11148,8 @@ mod undo_source {
     /// An app `Write` tool that returns a token for each call and counts
     /// each inverse.
     #[derive(Debug, Default)]
-    struct Undoable {
-        inverses: AtomicUsize,
+    pub struct Undoable {
+        pub inverses: AtomicUsize,
     }
 
     impl Tool for Undoable {
@@ -11205,7 +11205,7 @@ mod undo_source {
     }
 
     /// Two runs, each one write and then an answer.
-    fn model() -> Arc<ScriptedModel> {
+    pub fn model() -> Arc<ScriptedModel> {
         ScriptedModel::new(vec![
             calls(&[("w1", "write", json!({}))], 1),
             answer("done", 1),
@@ -11215,7 +11215,7 @@ mod undo_source {
     }
 
     /// A harness whose undo source reads `db`.
-    fn harness(model: &Arc<ScriptedModel>, tool: &Arc<Undoable>, db: &Path) -> AgentHarness {
+    pub fn harness(model: &Arc<ScriptedModel>, tool: &Arc<Undoable>, db: &Path) -> AgentHarness {
         AgentHarness::new(Arc::clone(model) as Arc<dyn autumn_harvest_agent::AgentModel>)
             .tool(Arc::clone(tool) as Arc<dyn Tool>)
             .policy(Arc::new(
@@ -11226,14 +11226,14 @@ mod undo_source {
             .undo_source(Arc::new(sqlite::Sources::open(db)))
     }
 
-    fn task() -> AgentTask {
+    pub fn task() -> AgentTask {
         let mut task = AgentTask::new("write the record");
         task.reversibility = Some(RevMode::Shadow);
         task
     }
 
     /// The ref of the recorded write `w1` of `exec`, read from its history.
-    fn write_ref(events: &[WorkflowEvent], exec: ExecutionId) -> CallRef {
+    pub fn write_ref(events: &[WorkflowEvent], exec: ExecutionId) -> CallRef {
         let step = events
             .iter()
             .find_map(|event| match event {
@@ -11253,7 +11253,7 @@ mod undo_source {
     /// Tombstone every payload field of `exec`, as the Postgres erasure
     /// does. The append-only guard refuses each `UPDATE`, so the fixture
     /// turns it off for one transaction.
-    fn erase(db: &Path, exec: ExecutionId) {
+    pub fn erase(db: &Path, exec: ExecutionId) {
         let mut conn = rusqlite::Connection::open(db).expect("the file opens");
         let exec = exec.to_string();
         let rows: Vec<(i64, String)> = {
@@ -11382,7 +11382,7 @@ mod remote_copy {
     use autumn_harvest::event::WorkflowEvent;
     use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
     use autumn_harvest_agent::reversibility::{
-        CAPTURE_LATE_EXPIRY, CallRef, CompensateRequest, CompensationStatus,
+        CAPTURE_LATE_EXPIRY, CallRef, CloseRequest, CompensateRequest, CompensationStatus,
     };
     use autumn_harvest_agent::{
         AgentHarness, AgentTask, RevMode, Rule, Tool, ToolCallRequest, ToolEffect, ToolOutcome,
@@ -11508,6 +11508,33 @@ mod remote_copy {
         assert_replays(harness(&model, &tool, &db), exec, events).await;
     }
 
+    /// The close of `agent_compensation` deletes the remote copy of a
+    /// call that no status settled (issue #3048). It runs no inverse.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_compensation_close_discards_the_remote_copy() {
+        let (_dir, db) = fresh_db();
+        let tool = Copier::new(CopyExpiry::AtDeadline);
+        let model = model();
+        let worker = harness(&model, &tool, &db);
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let events = rt.load_history(exec).unwrap();
+        let call = crate::undo_source::write_ref(&events, exec);
+        let closed = worker
+            .compensation_close(
+                CloseRequest::new(exec.to_string(), vec![call]),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("a close");
+        assert_eq!(closed.left, 0);
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 0, "no inverse ran");
+        assert_eq!(tool.deleted(), [Copier::locator(&exec.to_string())]);
+    }
+
     /// A copy that expires after the undo deadline is refused at capture.
     /// The call runs nothing, and the harness deletes the copy at once.
     #[tokio::test(flavor = "multi_thread")]
@@ -11532,5 +11559,206 @@ mod remote_copy {
         );
         assert_eq!(tool.deleted(), [Copier::locator(&exec.to_string())]);
         assert_replays(harness(&model, &tool, &db), exec, events).await;
+    }
+}
+
+/// Issue #3048. The run `agent_compensation` serializes the post-terminal
+/// undo of one tree. Its admission refuses a durable agent, a root that
+/// continued as new and a token whose unit a pivot committed (V21). Two
+/// requests attach to one run, and an erased source gives `Erased`.
+#[cfg(feature = "sqlite")]
+mod compensation_run {
+    #![allow(clippy::used_underscore_binding)]
+
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::prelude::*;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{
+        COMPENSATION_ATTR, CallRef, CompensationReport, CompensationStatus, DURABLE_AGENT,
+        ROOT_CONTINUED, Settled, TreeUndoRequest, UNIT_COMMITTED, compensation_workflow_id,
+    };
+    use autumn_harvest_agent::{
+        AgentHarness, AgentId, AgentOp, AgentProfile, agent_compensation_info, sqlite,
+    };
+    use autumn_harvest_sqlite::{RunState, SqliteRuntime};
+
+    use crate::capture::fresh_db;
+    use crate::common::runtime;
+    use crate::undo_source::{Undoable, erase, harness, model, task, write_ref};
+
+    /// A root that continues as new once. Its first run ends sealed as
+    /// `CONTINUED_AS_NEW`.
+    #[workflow]
+    async fn hop(ctx: &WorkflowContext, round: u32) -> Result<u32, String> {
+        if round == 0 {
+            ctx.continue_as_new(serde_json::json!(1))
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+        Ok(round)
+    }
+
+    /// Run one agent task to its end. Returns its run and the ref of its
+    /// write.
+    async fn run_write(rt: &mut SqliteRuntime) -> (ExecutionId, CallRef) {
+        let exec = sqlite::start(rt, &task()).expect("the run starts");
+        let state = rt.run_until_blocked(exec).await.expect("the run drives");
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let events = rt.load_history(exec).expect("the history loads");
+        (exec, write_ref(&events, exec))
+    }
+
+    /// Ask the compensation run of `root` to undo `calls`. Returns the run
+    /// that holds the request.
+    fn request(rt: &mut SqliteRuntime, root: ExecutionId, calls: Vec<CallRef>) -> ExecutionId {
+        sqlite::undo_tree(rt, root, &TreeUndoRequest::new(calls))
+            .expect("the request is recorded")
+            .exec_id
+    }
+
+    /// Drive the compensation run `run` to its end and read its report.
+    async fn report(rt: &mut SqliteRuntime, run: ExecutionId) -> CompensationReport {
+        let state = rt.run_until_blocked(run).await.expect("the run drives");
+        let RunState::Completed(value) = state else {
+            panic!("expected a completed compensation run, got {state:?}");
+        };
+        serde_json::from_value(value).expect("the report decodes")
+    }
+
+    fn refused(call: &CallRef, code: &str) -> Settled {
+        Settled::new(call.clone(), CompensationStatus::refused(code))
+    }
+
+    /// Replay `events` of the compensation run `run` strictly.
+    async fn assert_replays(harness: AgentHarness, run: ExecutionId, events: Vec<WorkflowEvent>) {
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_compensation_info()])
+            .with_state(harness)
+            .with_execution_id(run)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    /// The acceptance row of issue #3048 (V21). The admission refuses a
+    /// durable agent, a root that continued as new and a token whose unit
+    /// a pivot committed. No inverse runs, and each run replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn admission_refuses_a_durable_agent_a_continued_root_and_a_committed_unit() {
+        let (_dir, db) = fresh_db();
+        let tool = Arc::new(Undoable::default());
+        let model = model();
+        let durable = harness(&model, &tool, &db).agent(AgentProfile::new("support"));
+        let mut rt = runtime(&db, durable);
+        rt.register_workflow(&hop_info());
+
+        // Under the class clamp an app write is a pivot, so it commits its
+        // unit. Its token is not open at the end of the run.
+        let (root, call) = run_write(&mut rt).await;
+        let run = request(&mut rt, root, vec![call.clone()]);
+        let ended = report(&mut rt, run).await;
+        assert_eq!(ended.statuses, [refused(&call, UNIT_COMMITTED)]);
+        assert_eq!(ended.compensations, 0);
+        let events = rt.load_history(run).expect("the history loads");
+        assert_replays(harness(&model, &tool, &db), run, events).await;
+
+        // A durable agent takes its undo through its live signal only.
+        let agent = AgentId::new("support", "acct-1").expect("a valid id");
+        sqlite::send(&mut rt, &agent, &AgentOp::message("hello"), None).expect("it sends");
+        sqlite::drive(&mut rt, &agent).await.expect("it drives");
+        let live = sqlite::current_run(&rt, &agent)
+            .expect("the index reads")
+            .expect("the agent runs");
+        let durable_call = CallRef::new(live.to_string(), 1, "w1");
+        let run = request(&mut rt, live, vec![durable_call.clone()]);
+        let ended = report(&mut rt, run).await;
+        assert_eq!(ended.statuses, [refused(&durable_call, DURABLE_AGENT)]);
+
+        // A root that continued as new may still use the target.
+        let hopped = rt
+            .start_workflow("hop", serde_json::json!(0))
+            .expect("the root starts");
+        let _ = rt.run_until_blocked(hopped).await.expect("the root drives");
+        let hop_call = CallRef::new(hopped.to_string(), 1, "w1");
+        let run = request(&mut rt, hopped, vec![hop_call.clone()]);
+        let ended = report(&mut rt, run).await;
+        assert_eq!(ended.statuses, [refused(&hop_call, ROOT_CONTINUED)]);
+
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 0, "no inverse ran");
+    }
+
+    /// Two requests for one tree attach to one run under the business id
+    /// `agent_compensation:<root>` (O18). The run lists the root in its
+    /// search attribute, and reads each request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_requests_attach_to_one_run() {
+        let (_dir, db) = fresh_db();
+        let tool = Arc::new(Undoable::default());
+        let model = model();
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let (root, call) = run_write(&mut rt).await;
+        let other = CallRef::new(root.to_string(), call.step, "w-other");
+
+        let first = sqlite::undo_tree(&mut rt, root, &TreeUndoRequest::new(vec![call.clone()]))
+            .expect("the first request is recorded");
+        let second = sqlite::undo_tree(&mut rt, root, &TreeUndoRequest::new(vec![other.clone()]))
+            .expect("the second request is recorded");
+        assert!(first.started_fresh);
+        assert!(!second.started_fresh, "the second request attaches");
+        assert_eq!(first.exec_id, second.exec_id);
+
+        let ended = report(&mut rt, first.exec_id).await;
+        assert_eq!(ended.root, root.to_string());
+        assert_eq!(ended.statuses.len(), 2, "{:?}", ended.statuses);
+        assert!(ended.statuses.contains(&refused(&call, UNIT_COMMITTED)));
+
+        let described = rt.describe(first.exec_id).expect("the run reads");
+        assert_eq!(
+            described.summary.workflow_id.value().map(String::as_str),
+            Some(compensation_workflow_id(&root.to_string()).as_str())
+        );
+        let attrs = described
+            .summary
+            .search_attributes
+            .value()
+            .expect("the run holds attributes");
+        assert_eq!(
+            attrs.get(COMPENSATION_ATTR),
+            Some(&serde_json::Value::String(root.to_string()))
+        );
+
+        // A request after the close starts a fresh run.
+        let third = sqlite::undo_tree(&mut rt, root, &TreeUndoRequest::new(vec![call]))
+            .expect("the third request is recorded");
+        assert!(third.started_fresh);
+        assert_ne!(third.exec_id, first.exec_id);
+    }
+
+    /// The admission reads the source run through the sealed undo source.
+    /// An erased source gives `Erased` before any decode, and no inverse
+    /// runs.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erased_source_gives_erased() {
+        let (_dir, db) = fresh_db();
+        let tool = Arc::new(Undoable::default());
+        let model = model();
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let (root, call) = run_write(&mut rt).await;
+        erase(&db, root);
+
+        let run = request(&mut rt, root, vec![call.clone()]);
+        let ended = report(&mut rt, run).await;
+        assert_eq!(
+            ended.statuses,
+            [Settled::new(call, CompensationStatus::Erased)]
+        );
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 0, "no inverse ran");
     }
 }

@@ -426,6 +426,9 @@ impl Progress {
             answer_rejections: self.rejections.clone(),
             parked_until_ms: self.parked_until,
             reversibility: self.rev_total(tree).map(Box::new),
+            // Only a run that passed the phase 3 patch holds a token, so
+            // any other run lists nothing (issue #3048).
+            open_undos: tree.registry.open_undos(&tree.unit),
         }
     }
 
@@ -6245,9 +6248,12 @@ pub async fn agent_discover_peers(
     Ok(harness(ctx)?.discover_peers(&names))
 }
 
-/// The workflows to register on a `HarvestBuilder`: `agent_loop`,
-/// `agent_heartbeat`, the durable `agent`, the strategy runs `agent_draws`,
-/// `agent_sample` and `agent_sweep`, and the pass `agent_consolidate`.
+/// The workflows to register on a `HarvestBuilder`.
+///
+/// They are `agent_loop`, `agent_heartbeat`, the durable `agent`, the
+/// strategy runs `agent_draws`, `agent_sample` and `agent_sweep`, and the
+/// pass `agent_consolidate`. The post-terminal undo `agent_compensation`
+/// joins them (issue #3048).
 ///
 /// With the `eval` feature, it also holds the refine run `agent_refine`
 /// (issue #2380).
@@ -6263,6 +6269,7 @@ pub fn workflows() -> Vec<WorkflowInfo> {
         crate::sampling::agent_sweep_info(),
         crate::consolidate::agent_consolidate_info(),
         crate::consolidate_all::agent_consolidate_all_info(),
+        crate::compensation::agent_compensation_info(),
     ];
     #[cfg(feature = "eval")]
     list.push(crate::refine::agent_refine_info());
@@ -6280,6 +6287,8 @@ pub fn activities() -> Vec<ActivityInfo> {
         agent_tool_capture_info(),
         agent_tool_effect_info(),
         agent_tool_compensate_info(),
+        crate::compensation::agent_compensation_admit_info(),
+        crate::compensation::agent_compensation_close_info(),
         agent_memory_snapshot_info(),
         agent_deliver_info(),
         agent_approval_notice_info(),

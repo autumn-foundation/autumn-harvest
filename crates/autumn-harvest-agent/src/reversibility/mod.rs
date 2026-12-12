@@ -155,6 +155,9 @@ mod class;
 mod compensate;
 #[cfg(test)]
 mod compensate_tests;
+pub(crate) mod compensation;
+#[cfg(all(test, feature = "sqlite"))]
+mod compensation_tests;
 pub mod conformance;
 mod counters;
 mod demotion;
@@ -222,6 +225,13 @@ pub use compensate::{
     TARGET_INVALID, TOOL_MISSING, TOOL_REFUSED, UNDO_SOURCE_MISSING,
 };
 pub(crate) use compensate::{FindForward, from_tool as compensation_from_tool};
+pub use compensation::{
+    ADMISSION_TOO_LARGE, Admission, AdmitPass, AdmitRequest, AdmitStep, COMPENSATION_ATTR,
+    COMPENSATION_ID_PREFIX, COMPENSATIONS_PER_RUN, CloseRequest, Closed, CompensationInput,
+    CompensationReport, DURABLE_AGENT, MAX_ADMISSION_BYTES, MAX_ADMIT_CALLS, MAX_CALL_ID_BYTES,
+    MAX_QUEUED_CALLS, OpenUndo, ROOT_CONTINUED, ROOT_MIGRATED, ROOT_RUNNING, Settled,
+    admission_limit, compensation_workflow_id,
+};
 pub use counters::{BasisCells, CellCounts, RevCounters, UnknownCounts};
 pub use demotion::{
     ClearRefused, ClearTarget, DemotionClear, SIGNAL_DEMOTION_CLEAR, apply_clear,

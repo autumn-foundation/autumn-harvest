@@ -70,8 +70,14 @@ pub const LABELS_CHANGED: &str = "labels_changed";
 pub const TOOL_REFUSED: &str = "tool_refused";
 
 /// The codes of a refusal that leaves its token open. The harness could not
-/// read the source, so the inverse never ran.
-const OPEN_CODES: [&str; 2] = [UNDO_SOURCE_MISSING, SOURCE_UNREADABLE];
+/// read the source, the root of the tree still runs, or the admission could
+/// not return the pass (issue #3048). So the inverse never ran.
+const OPEN_CODES: [&str; 4] = [
+    UNDO_SOURCE_MISSING,
+    SOURCE_UNREADABLE,
+    super::compensation::ROOT_RUNNING,
+    super::compensation::ADMISSION_TOO_LARGE,
+];
 
 /// The longest JSON of a [`Compensated`] that the harness returns, in
 /// bytes. The outcome envelope of a tool call is 64 bytes, and the result
@@ -181,6 +187,14 @@ impl CompensationStatus {
 /// can hand the harness a made-up principal or a token from before an
 /// erasure.
 pub trait FindForward: Send + Sync + std::fmt::Debug {
+    /// The sealed reader under the finder, if it has one (issue #3048).
+    /// The admission of a post-terminal undo reads the root and the
+    /// earlier runs of the tree through it. A finder with no reader admits
+    /// nothing.
+    fn source(&self) -> Option<&dyn super::source::UndoSource> {
+        None
+    }
+
     /// The recorded forward call of `request`. A source that gives no such
     /// call returns its status instead, such as `Erased` or a refusal with
     /// a fixed code.

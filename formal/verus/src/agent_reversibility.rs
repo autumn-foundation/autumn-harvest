@@ -4431,4 +4431,109 @@ pub proof fn theorem_the_window_bounds_each_kept_copy(
 {
 }
 
+/// A post-terminal undo may act on the tree of this root (V21, issue
+/// #3048).
+pub open spec fn spec_root_undoable(
+    terminal: bool,
+    continued: bool,
+    migrated: bool,
+    durable: bool,
+) -> bool {
+    terminal && !continued && !migrated && !durable
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs root_undoable
+pub fn root_undoable(terminal: bool, continued: bool, migrated: bool, durable: bool) -> (r: bool)
+    ensures
+        r == spec_root_undoable(terminal, continued, migrated, durable),
+{
+    terminal && !continued && !migrated && !durable
+}
+
+/// A post-terminal undo admits this token (V21, issue #3048).
+pub open spec fn spec_token_undoable(
+    unit_open: bool,
+    state: TokenState,
+    valid_until: Option<i64>,
+    now: i64,
+) -> bool {
+    unit_open && state == TokenState::Open && (valid_until matches Some(until) && until > now)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs token_undoable
+pub fn token_undoable(unit_open: bool, state: TokenState, valid_until_ms: Option<i64>, now_ms: i64) -> (r:
+    bool)
+    ensures
+        r == spec_token_undoable(unit_open, state, valid_until_ms, now_ms),
+{
+    unit_open && match state {
+        TokenState::Open => match valid_until_ms {
+            Some(until) => until > now_ms,
+            None => false,
+        },
+        TokenState::Settled => false,
+    }
+}
+
+/// V21. Admission refuses a root that is not terminal, a root that
+/// continued as new or moved shards, and a durable agent. Only a root that
+/// ended for good admits.
+pub proof fn theorem_admission_refuses_a_live_continued_or_durable_root(
+    terminal: bool,
+    continued: bool,
+    migrated: bool,
+    durable: bool,
+)
+    ensures
+        !spec_root_undoable(false, continued, migrated, durable),
+        !spec_root_undoable(terminal, true, migrated, durable),
+        !spec_root_undoable(terminal, continued, true, durable),
+        !spec_root_undoable(terminal, continued, migrated, true),
+        spec_root_undoable(true, false, false, false),
+{
+}
+
+/// V21. Admission refuses a token of a committed unit, a token whose bound
+/// is absent or past, and a token that an earlier status settled.
+pub proof fn theorem_admission_refuses_a_committed_unbounded_or_settled_token(
+    unit_open: bool,
+    state: TokenState,
+    valid_until: Option<i64>,
+    now: i64,
+)
+    ensures
+        !spec_token_undoable(false, state, valid_until, now),
+        !spec_token_undoable(unit_open, state, None, now),
+        !spec_token_undoable(unit_open, TokenState::Settled, valid_until, now),
+        valid_until matches Some(until) && until <= now ==> !spec_token_undoable(
+            unit_open,
+            state,
+            valid_until,
+            now,
+        ),
+        spec_token_undoable(unit_open, state, valid_until, now) ==> (valid_until matches Some(
+            until,
+        ) && until > now),
+{
+}
+
+/// V20 and V21. A token that admission takes after the fold of every
+/// earlier run is open in that fold. A token that any earlier status
+/// settled is never admitted again, so a restart of the compensation run
+/// compensates no token twice.
+pub proof fn theorem_a_restart_takes_no_settled_token(
+    earlier: Seq<Compensation>,
+    i: int,
+    valid_until: Option<i64>,
+    now: i64,
+)
+    requires
+        0 <= i < earlier.len(),
+        spec_settles(earlier[i]),
+    ensures
+        !spec_token_undoable(true, spec_fold_tokens(TokenState::Open, earlier), valid_until, now),
+{
+    theorem_one_settling_status_settles_the_whole_fold(TokenState::Open, earlier, i);
+}
+
 } // verus!

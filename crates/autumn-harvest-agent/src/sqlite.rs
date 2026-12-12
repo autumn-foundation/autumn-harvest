@@ -101,6 +101,7 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
     register_sampling(rt, &harness);
     rt.register_workflow(&agent_consolidate_info());
     rt.register_workflow(&agent_consolidate_all_info());
+    register_compensation(rt, &harness);
     register_episodes(rt, &harness);
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_profile_info(), move |input| {
@@ -267,6 +268,39 @@ fn register_tool_compensate(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>)
             encode(tool_compensate_in(&h, ctx, request).await?)
         })
     });
+}
+
+/// Register the post-terminal undo run and its two activities (issue
+/// #3048). Each activity reads the tree through the undo source of the
+/// harness.
+fn register_compensation(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
+    rt.register_workflow(&crate::compensation::agent_compensation_info());
+    let h = Arc::clone(harness);
+    rt.register_activity_with_body(
+        &crate::compensation::agent_compensation_admit_info(),
+        move |input| {
+            call(input, |request| {
+                let h = Arc::clone(&h);
+                async move {
+                    h.compensation_admit(request, tokio_util::sync::CancellationToken::new(), None)
+                        .await
+                }
+            })
+        },
+    );
+    let h = Arc::clone(harness);
+    rt.register_activity_with_body(
+        &crate::compensation::agent_compensation_close_info(),
+        move |input| {
+            call(input, |request| {
+                let h = Arc::clone(&h);
+                async move {
+                    h.compensation_close(request, tokio_util::sync::CancellationToken::new(), None)
+                        .await
+                }
+            })
+        },
+    );
 }
 
 /// The input of an activity.
@@ -538,6 +572,49 @@ impl SourceRead for Sources {
         Box::pin(std::future::ready(
             self.stored(exec).map_err(|err| err.to_string()),
         ))
+    }
+
+    fn runs<'a>(
+        &'a self,
+        workflow_name: &'a str,
+        workflow_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionId>, String>> {
+        Box::pin(std::future::ready(self.runs_of(workflow_name, workflow_id)))
+    }
+}
+
+impl Sources {
+    /// Each run of `workflow_name` under `workflow_id`, oldest start first
+    /// (issue #3048). It pages the execution list, so no query is new.
+    fn runs_of(&self, workflow_name: &str, workflow_id: &str) -> Result<Vec<ExecutionId>, String> {
+        let reader = SqliteReader::open(&self.path).map_err(|err| err.to_string())?;
+        let filter = ExecutionFilter::new()
+            .workflow_name(workflow_name)
+            .workflow_id(workflow_id);
+        let mut found = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page =
+                cursor.map_or_else(|| filter.clone(), |cursor| filter.clone().before(cursor));
+            let listed = reader
+                .list_executions(&page)
+                .map_err(|err| err.to_string())?;
+            for summary in &listed.executions {
+                // A run that the read cannot name could hold a status, so
+                // the read fails closed.
+                let exec = summary
+                    .execution_id()
+                    .ok_or_else(|| "a run of the tree has no readable id".to_owned())?;
+                let started = summary.started_at.value().copied();
+                found.push((started, exec));
+            }
+            match listed.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        found.sort_by_key(|(at, exec)| (*at, exec.as_uuid()));
+        Ok(found.into_iter().map(|(_at, exec)| exec).collect())
     }
 }
 
@@ -924,6 +1001,37 @@ fn signal(
         signal_name: ENTITY_OP_SIGNAL,
         signal_payload: payload,
         idempotency_key,
+    })
+}
+
+/// Ask the compensation run of the tree of `root` to undo the calls of
+/// `request` (issue #3048). Drive the run with
+/// `SqliteRuntime::run_until_blocked`.
+///
+/// It calls signal-with-start with the business id
+/// `agent_compensation:<root>` and `AllowDuplicate`. So a request attaches
+/// to the run that is in flight, and a request after its close starts a
+/// fresh run. The post-terminal route stamps `requested_by` from its audit
+/// actor. An embedder that calls this helper stamps it itself.
+///
+/// # Errors
+///
+/// Returns an error when the runtime cannot record the signal.
+pub fn undo_tree(
+    rt: &mut SqliteRuntime,
+    root: ExecutionId,
+    request: &crate::reversibility::TreeUndoRequest,
+) -> SqliteResult<SignalWithStartOutcome> {
+    let root = root.to_string();
+    let id = crate::reversibility::compensation_workflow_id(&root);
+    rt.signal_with_start(SignalWithStart {
+        workflow_name: crate::reserved::AGENT_COMPENSATION_WORKFLOW,
+        workflow_id: &id,
+        input: serde_json::to_value(crate::reversibility::CompensationInput::new(root))?,
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        signal_name: crate::reversibility::UNDO_REQUEST_TREE,
+        signal_payload: serde_json::to_value(request)?,
+        idempotency_key: None,
     })
 }
 

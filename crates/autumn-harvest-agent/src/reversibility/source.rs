@@ -94,6 +94,19 @@ mod sealed {
         ///
         /// Returns the text of a failed read or decode.
         fn run(&self, exec: ExecutionId) -> BoxFuture<'_, Result<Option<SourceRun>, String>>;
+
+        /// Each stored run of `workflow_name` under the business id
+        /// `workflow_id`, oldest start first (issue #3048). The admission of
+        /// a compensation reads the earlier runs of its tree with it.
+        ///
+        /// # Errors
+        ///
+        /// Returns the text of a failed read.
+        fn runs<'a>(
+            &'a self,
+            workflow_name: &'a str,
+            workflow_id: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<ExecutionId>, String>>;
     }
 }
 
@@ -112,6 +125,10 @@ pub trait UndoSource: sealed::Read {}
 pub struct Installed(pub Arc<dyn UndoSource>);
 
 impl FindForward for Installed {
+    fn source(&self) -> Option<&dyn UndoSource> {
+        Some(self.0.as_ref())
+    }
+
     fn find<'a>(
         &'a self,
         request: &'a CompensateRequest,

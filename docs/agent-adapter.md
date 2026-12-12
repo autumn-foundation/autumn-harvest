@@ -4984,8 +4984,46 @@ it from history, so nothing new is recorded for it.
   way, newest first. A cancel alone compensates nothing.
 
 The registry lives in one run or one durable op. An undo signal that
-arrives after the last turn stays unread. The post-terminal route of issue
-#3049 covers that case.
+arrives after the last turn stays unread. The post-terminal undo below
+covers that case.
+
+### Post-terminal undo of a run tree (phase 3)
+
+The workflow `agent_compensation` undoes calls of a run tree after its
+root ended (issue #3048). One run serves one tree, under the business id
+`reversibility::compensation_workflow_id(root)`. The search attribute
+`agent_compensation_of` names the root, so an operator can list the runs
+of one tree.
+
+- Ask with `postgres::undo_tree(pg, root, &request)` or
+  `sqlite::undo_tree(rt, root, &request)`, and a
+  `reversibility::TreeUndoRequest` that names calls by refs. The helper
+  calls signal-with-start with `AllowDuplicate`. A second request attaches
+  to the run in flight, and a request after its close starts a fresh run.
+  The post-terminal route of issue #3049 calls the same helper under the
+  answer grant, and stamps `requested_by`.
+- The source run names its open tokens in `AgentReport.open_undos`. A run
+  that failed or was cancelled has no report, so it admits no token.
+- The admission refuses a root that still runs (`root_running`), a root
+  that continued as new (`root_continued`), a root that moved shards
+  (`root_migrated`) and a durable agent (`durable_agent`). A durable agent
+  takes its undo through its live signal only.
+- A named call whose unit a pivot committed gives `unit_committed`. A
+  token with no bound, or a past one, gives `Expired`.
+- The undo of a named call covers the suffix of the open tokens of its
+  run, newest first, and stops at the first status that is not a success.
+- The admission folds the statuses of every earlier run of the tree. A
+  restarted run never compensates a token that an earlier run settled.
+- The run waits on the next request up to the latest bound that it
+  admitted. At that close it records `Expired` for each call that no
+  status settled, and deletes its remote copies. It never runs an inverse
+  at the close.
+- After 64 compensations the run continues as new and carries its fold.
+
+A compensate that fails for good fails the run. Restart it with a new
+request. The new admission reads the failed compensate as `InDoubt`, so
+its inverse never runs twice. The input, the history and the report of the
+run hold refs, statuses and timestamps only.
 
 ### Workspace undo (phase 3)
 

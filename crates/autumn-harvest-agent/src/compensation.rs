@@ -1,0 +1,425 @@
+//! The post-terminal undo of a run tree (issue #3048).
+//!
+//! [`agent_compensation`] is the one serializer of the compensations of a
+//! tree (O18). Its business id is `agent_compensation:<root>`, and the
+//! post-terminal route starts it through signal-with-start with
+//! `AllowDuplicate`. So a second request attaches to the run that is in
+//! flight, and a request after the close starts a fresh run.
+//!
+//! One run takes these steps:
+//!
+//! 1. It drains each [`UNDO_REQUEST_TREE`] signal and queues the calls that
+//!    the requests name.
+//! 2. The activity [`agent_compensation_admit`] reads the tree through the
+//!    sealed undo source. It folds the statuses of each earlier run of the
+//!    tree, refuses a root that admits no undo, and gives one pass for each
+//!    run that a request names (V21).
+//! 3. Each pass runs newest first through `agent_tool_compensate`, and
+//!    stops at the first status that is not a success (V22). A token that
+//!    an earlier run settled keeps its status and runs nothing (V20).
+//! 4. With no request left, the run waits on the signal behind a durable
+//!    timer to the latest bound that it admitted. At that close it records
+//!    `Expired` for each admitted call that no status settled. The activity
+//!    [`agent_compensation_close`] deletes their remote copies, and the run
+//!    completes.
+//! 5. After [`COMPENSATIONS_PER_RUN`] compensations the run continues as
+//!    new. A pass that the cap cuts goes back to the queue by its named
+//!    call. The input carries the fold, the open calls and the queue.
+//!
+//! Section 5.4 of `docs/design/DESIGN-2972-3-compensation.md` holds the
+//! rules. Input, history and output hold refs, statuses and timestamps
+//! only. The token and the forward call stay in the source run.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use autumn_harvest::error::HarvestError;
+use autumn_harvest::jiff::Timestamp;
+use autumn_harvest::policy::RetryPolicy;
+use autumn_harvest::prelude::*;
+use tokio_util::sync::CancellationToken;
+
+use crate::reversibility::compensation::{Fold, requested_calls};
+use crate::reversibility::kernel::{Pass, pass_runs, pass_step};
+use crate::reversibility::{
+    Admission, AdmitPass, AdmitRequest, COMPENSATION_ATTR, COMPENSATIONS_PER_RUN, CallRef,
+    CloseRequest, Closed, CompensateRequest, Compensated, CompensationInput, CompensationReport,
+    CompensationStatus, MAX_ADMIT_CALLS, MAX_QUEUED_CALLS, UNDO_REQUEST_TREE,
+};
+use crate::workflow::{agent_tool_compensate_info, harness};
+
+/// The state of one run of [`agent_compensation`]. Each field is rebuilt
+/// from history on replay, and the continue-as-new input carries it.
+struct TreeRun {
+    /// The root execution of the tree.
+    root: String,
+    /// The fold of every recorded status.
+    fold: Fold,
+    /// The admitted calls that no status settled, in admission order.
+    open: Vec<CallRef>,
+    /// The named calls that no admission read yet.
+    queued: VecDeque<CallRef>,
+    /// The latest bound of an admitted token.
+    close_by: Option<Timestamp>,
+    /// The activity clock of the last admission.
+    clock: Option<Timestamp>,
+    /// The compensate activities of this run.
+    compensations: u32,
+}
+
+impl TreeRun {
+    /// The run that `input` starts.
+    fn new(input: CompensationInput) -> Self {
+        let mut fold = Fold::default();
+        for settled in input.settled {
+            fold.record(&settled.call, settled.status);
+        }
+        Self {
+            root: input.root,
+            fold,
+            open: input.open,
+            queued: input.queued.into(),
+            close_by: input.close_by,
+            clock: input.clock,
+            compensations: 0,
+        }
+    }
+
+    /// Queue each call of `calls` that the queue does not hold yet. A full
+    /// queue takes no call (lesson d), and a later request can name it
+    /// again.
+    fn queue(&mut self, calls: Vec<CallRef>) {
+        for call in calls {
+            if self.queued.contains(&call) {
+                continue;
+            }
+            if self.queued.len() >= MAX_QUEUED_CALLS {
+                tracing::warn!(root = %self.root, "the undo queue of the tree is full");
+                return;
+            }
+            self.queued.push_back(call);
+        }
+    }
+
+    /// Put `calls` back at the front of the queue, in their order.
+    fn requeue(&mut self, calls: Vec<CallRef>) {
+        for call in calls.into_iter().rev() {
+            self.queued.retain(|queued| *queued != call);
+            self.queued.push_front(call);
+        }
+    }
+
+    /// The next calls of the queue, at most [`MAX_ADMIT_CALLS`].
+    fn batch(&mut self) -> Vec<CallRef> {
+        let take = self.queued.len().min(MAX_ADMIT_CALLS);
+        self.queued.drain(..take).collect()
+    }
+
+    /// Record `status` of `call`, and drop the call from the open list once
+    /// the status settles it.
+    fn record(&mut self, call: &CallRef, status: CompensationStatus) {
+        self.fold.record(call, status);
+        if self.fold.settled(call).is_some() {
+            self.open.retain(|open| open != call);
+        }
+    }
+
+    /// Admit `call` with the bound `valid_until`. The close moves to the
+    /// latest bound.
+    fn admit(&mut self, call: &CallRef, valid_until: Option<Timestamp>) {
+        if !self.open.contains(call) {
+            self.open.push(call.clone());
+        }
+        if let Some(until) = valid_until {
+            self.close_by = Some(self.close_by.map_or(until, |seen| seen.max(until)));
+        }
+    }
+
+    /// The wait to the close, from the clock of the last admission. `None`
+    /// when the run admitted no token, so it can end now.
+    ///
+    /// A run whose admitted tokens all settled still waits. A request that
+    /// arrives before the close then attaches to it, so one serializer
+    /// holds the tree for the whole window.
+    fn wait(&self) -> Option<Duration> {
+        let close_by = self.close_by?;
+        let clock = self.clock?;
+        let left = close_by.duration_since(clock).as_secs().max(0);
+        // A timer counts whole seconds. One more second keeps the close
+        // after the bound of each admitted token.
+        Some(Duration::from_secs(
+            u64::try_from(left).unwrap_or(0).saturating_add(1),
+        ))
+    }
+
+    /// The input that carries this run into its next run.
+    fn carry(&self) -> CompensationInput {
+        let mut input = CompensationInput::new(self.root.clone());
+        input.settled = self.fold.statuses();
+        input.open.clone_from(&self.open);
+        input.queued = self.queued.iter().cloned().collect();
+        input.close_by = self.close_by;
+        input.clock = self.clock;
+        input
+    }
+
+    /// The report of the run.
+    fn report(&self) -> CompensationReport {
+        CompensationReport {
+            root: self.root.clone(),
+            statuses: self.fold.statuses(),
+            compensations: self.compensations,
+        }
+    }
+}
+
+/// The post-terminal undo of one run tree (issue #3048).
+///
+/// See the [module docs](self). The run never retries an `InDoubt`, and a
+/// compensate that fails for good fails the run. A person then restarts
+/// the tree through the post-terminal route, and the admission of the new
+/// run reads the failed compensate as `InDoubt`. So no token compensates
+/// twice.
+///
+/// # Errors
+///
+/// Returns the error of an activity that failed for good, or of an engine
+/// command.
+#[workflow]
+pub async fn agent_compensation(
+    ctx: &WorkflowContext,
+    input: CompensationInput,
+) -> Result<CompensationReport, String> {
+    let mut run = TreeRun::new(input);
+    let drained = ctx
+        .drain_signals_raw(UNDO_REQUEST_TREE)
+        .map_err(|err| err.to_string())?;
+    run.queue(requested_calls(drained));
+    // An operator lists the runs of one tree by this attribute. The upsert
+    // appends no event. It follows the first drain, because a signal that
+    // waits at the cursor makes the cycle read as a replay, and a replay
+    // drops the upsert.
+    let attr = serde_json::Value::String(run.root.clone());
+    if let Err(err) = ctx.upsert_search_attrs([(COMPENSATION_ATTR.to_owned(), Some(attr))]) {
+        tracing::warn!(error = %err, "the compensation search attribute was not set");
+    }
+    loop {
+        let drained = ctx
+            .drain_signals_raw(UNDO_REQUEST_TREE)
+            .map_err(|err| err.to_string())?;
+        run.queue(requested_calls(drained));
+        if run.queued.is_empty() {
+            let Some(wait) = run.wait() else {
+                return Ok(run.report());
+            };
+            let next = ctx
+                .wait_for_signal_timeout(UNDO_REQUEST_TREE, wait)
+                .await
+                .map_err(|err| err.to_string())?;
+            let Some(payload) = next else {
+                close(ctx, &mut run).await?;
+                return Ok(run.report());
+            };
+            run.queue(requested_calls(vec![payload]));
+            continue;
+        }
+        let request = AdmitRequest::new(run.root.clone(), run.batch());
+        let admission: Admission = ctx
+            .execute_activity(&agent_compensation_admit_info(), request)
+            .await
+            .map_err(|err| err.to_string())?;
+        run.clock = Some(admission.now);
+        for settled in admission.earlier {
+            run.record(&settled.call, settled.status);
+        }
+        for settled in admission.refused {
+            run.record(&settled.call, settled.status);
+        }
+        let mut passes = admission.passes.into_iter();
+        let mut again = Vec::new();
+        for pass in passes.by_ref() {
+            match compensate_pass(ctx, &mut run, pass).await? {
+                Ended::Done => {}
+                Ended::Again(named) => again.push(named),
+                Ended::Capped(named) => {
+                    again.push(named);
+                    break;
+                }
+            }
+        }
+        // A pass that did not end goes back to the front of the queue by
+        // its named call: the cap or the result cap cut it. Each pass after
+        // a cap cut goes back too. The next admission reads each suffix
+        // again, and a settled token keeps its status (V20).
+        again.extend(passes.map(|pass| pass.named));
+        run.requeue(again);
+        if run.compensations >= COMPENSATIONS_PER_RUN {
+            let carried = serde_json::to_value(run.carry()).map_err(|err| err.to_string())?;
+            ctx.continue_as_new(carried)
+                .await
+                .map_err(|err| err.to_string())?;
+            return Ok(run.report());
+        }
+    }
+}
+
+/// How one pass ended.
+enum Ended {
+    /// The pass ended: each step ran, or a status stopped it.
+    Done,
+    /// Each step of a pass that the result cap cut was a success. The run
+    /// queues the named call again for the rest.
+    Again(CallRef),
+    /// The cap of [`COMPENSATIONS_PER_RUN`] cut the pass. The run queues
+    /// the named call again for its next run.
+    Capped(CallRef),
+}
+
+/// Run one pass, newest first (V22). It stops at the first status that is
+/// not a success, and the older steps stay open.
+///
+/// The pass also stops before a compensate that would pass the cap of
+/// [`COMPENSATIONS_PER_RUN`].
+async fn compensate_pass(
+    ctx: &WorkflowContext,
+    run: &mut TreeRun,
+    admitted: AdmitPass,
+) -> Result<Ended, String> {
+    let mut pass = Pass::Running;
+    for step in admitted.steps {
+        if !pass_runs(pass) {
+            break;
+        }
+        let runs = run.fold.settled(&step.call).is_none() && step.status.is_none();
+        if runs && run.compensations >= COMPENSATIONS_PER_RUN {
+            return Ok(Ended::Capped(admitted.named));
+        }
+        let status = if let Some(settled) = run.fold.settled(&step.call) {
+            // A token that a status settled never compensates again (V20).
+            settled.clone()
+        } else if let Some(status) = step.status {
+            run.record(&step.call, status.clone());
+            status
+        } else {
+            run.admit(&step.call, step.valid_until);
+            let status = compensate(ctx, &run.root, &step.call).await?;
+            run.compensations = run.compensations.saturating_add(1);
+            run.record(&step.call, status.clone());
+            status
+        };
+        pass = pass_step(pass, status.kernel());
+    }
+    // A cut pass that stopped at a status stays stopped. Only one whose
+    // steps were each a success goes on, so a status that leaves its token
+    // open never loops.
+    if admitted.cut && pass_runs(pass) {
+        Ok(Ended::Again(admitted.named))
+    } else {
+        Ok(Ended::Done)
+    }
+}
+
+/// Run one `agent_tool_compensate` for `call` and read its status.
+///
+/// # Errors
+///
+/// A compensate that failed for good fails the run. Its inverse may have
+/// landed, so the run never schedules it again. A restarted run reads the
+/// failure as `InDoubt`.
+async fn compensate(
+    ctx: &WorkflowContext,
+    root: &str,
+    call: &CallRef,
+) -> Result<CompensationStatus, String> {
+    let request = CompensateRequest::new(root, call.clone());
+    match ctx
+        .execute_activity::<_, serde_json::Value>(&agent_tool_compensate_info(), request)
+        .await
+    {
+        Ok(result) => Ok(serde_json::from_value::<Compensated>(result)
+            .map_or(CompensationStatus::InDoubt, |ended| ended.status)),
+        Err(HarvestError::PayloadTooLarge { .. } | HarvestError::PayloadTooDeep { .. }) => {
+            Ok(CompensationStatus::InDoubt)
+        }
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// Close the run (issue #3033). Each admitted call that no status settled
+/// gets `Expired`, and the close activity deletes its remote copies.
+///
+/// # Errors
+///
+/// Returns the error of an engine command, such as a cancel. A failed
+/// close activity leaves each copy to its target, which deletes it at its
+/// expiry.
+async fn close(ctx: &WorkflowContext, run: &mut TreeRun) -> Result<(), String> {
+    let calls = std::mem::take(&mut run.open);
+    if calls.is_empty() {
+        return Ok(());
+    }
+    let request = CloseRequest::new(run.root.clone(), calls.clone());
+    match ctx
+        .execute_activity::<_, Closed>(&agent_compensation_close_info(), request)
+        .await
+    {
+        Ok(_) | Err(HarvestError::ActivityFailed { .. } | HarvestError::Timeout { .. }) => {}
+        Err(other) => return Err(other.to_string()),
+    }
+    for call in &calls {
+        run.record(call, CompensationStatus::Expired);
+    }
+    Ok(())
+}
+
+/// The admission of a post-terminal undo, as an activity (V21, issue
+/// #3048).
+///
+/// It reads the tree through the sealed undo source of the harness, so its
+/// input and its result hold refs, statuses and timestamps only. A read
+/// failure is a status in the result, never an activity error.
+///
+/// # Errors
+///
+/// Returns an error when no harness is installed.
+#[activity(
+    start_to_close = "2m",
+    retry = RetryPolicy::exponential(3, Duration::from_secs(1))
+)]
+pub async fn agent_compensation_admit(
+    ctx: &ActivityContext,
+    request: AdmitRequest,
+) -> Result<Admission, String> {
+    let cancel = CancellationToken::new();
+    let deadline = ctx
+        .time_remaining()
+        .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    harness(ctx)?
+        .compensation_admit(request, cancel, deadline)
+        .await
+}
+
+/// The close of a post-terminal undo, as an activity (issue #3048).
+///
+/// It deletes the remote copies of the before-images of the admitted calls
+/// that no status settled. It never runs an inverse.
+///
+/// # Errors
+///
+/// Returns an error when no harness is installed.
+#[activity(
+    start_to_close = "2m",
+    retry = RetryPolicy::exponential(3, Duration::from_secs(1))
+)]
+pub async fn agent_compensation_close(
+    ctx: &ActivityContext,
+    request: CloseRequest,
+) -> Result<Closed, String> {
+    let cancel = CancellationToken::new();
+    let deadline = ctx
+        .time_remaining()
+        .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    harness(ctx)?
+        .compensation_close(request, cancel, deadline)
+        .await
+}

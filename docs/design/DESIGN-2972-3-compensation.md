@@ -821,6 +821,68 @@ users.
   run fails, so a person can restart it.
 - The search attribute `agent_compensation_of` names the root.
 
+**As built (#3048).** The serializer ships. The post-terminal route of
+#3049 calls it.
+
+- `agent_compensation` takes `CompensationInput { root }`, under the id
+  `compensation_workflow_id(root)`. `postgres::undo_tree` and
+  `sqlite::undo_tree` call signal-with-start with `AllowDuplicate`. Each
+  stamps no actor. The route of #3049 stamps `requested_by`.
+- The source run names its open tokens in the new field
+  `AgentReport.open_undos`: each call with an open token in an open unit at
+  the end, by `Registry::open_undos`. Only a run past the patch holds a
+  token, so a run with no opt-in records the same bytes.
+- A run with no report, such as a failed or a cancelled run, admits no
+  token. That fails closed.
+- Two activities are new: `agent_compensation_admit` and
+  `agent_compensation_close`. Each runs inside the stage budget of its
+  attempt. The admission returns refs, statuses and timestamps only.
+- The admission reads each run of the tree first, the asking run included.
+  A run that does not decode refuses every call with `source_unreadable`,
+  and each token stays open.
+- The admission then reads the root. `kernel::root_undoable` refuses a
+  live root (`root_running`, which leaves the token open), a continued root
+  (`root_continued`), a moved root (`root_migrated`) and a durable agent
+  (`durable_agent`).
+- A named call that `open_undos` does not list gets `unit_committed`, or
+  the status of the token search, such as `no_token`. The undo of a named
+  call covers the suffix of the open tokens of its run, newest first.
+  `kernel::token_undoable` gives `Expired` to a token with no bound or a
+  past one.
+- The fold of an earlier run reads three places: its input, its report and
+  each `agent_tool_compensate`. A compensate that failed for good reads
+  `InDoubt`. A compensate with no result is left to #2975.
+- The run waits on `undo_request:tree` behind a timer to the latest
+  admitted bound, plus one second. It waits even when each admitted token
+  settled, so a later request attaches to it. A run that admitted no token
+  ends at once.
+- At the close the close activity deletes the copies of each open call,
+  and the run records `Expired` for it. It never runs an inverse.
+- The cap of 64 compensations cuts a pass. The cut pass goes back to the
+  queue by its named call, and the run continues as new. The next
+  admission reads the suffix again, and a settled token keeps its status.
+- A token that a status settled with a success has no step. A token that
+  a status settled otherwise ends the pass. The admission returns the
+  statuses of the calls of the request and of their suffixes only.
+- The JSON of an admission stays within `admission_limit` of the result
+  cap, at most 128 KiB (lesson a). The oldest steps of the last pass go
+  first, and the pass is marked `cut`. A cut pass whose steps each
+  succeeded goes back to the queue. With no room for one step, the named
+  call gets `admission_too_large`, and the token stays open.
+- A request names no call whose run is not an execution id, or whose call
+  id is longer than 128 bytes (lesson d). A run queues at most 1024 calls,
+  and one admission reads at most 64.
+- The search attribute is set after the first drain. A signal at the
+  cursor makes the cycle read as a replay, and a replay drops the upsert.
+- `execution::list_runs_by_workflow_id` is new. It lists the runs of one
+  business id, index-backed, with a Ledger profile. SQLite pages the
+  existing execution list, so no SQLite query is new.
+- `ROOT_RUNNING` joins the codes that leave a token open.
+- V21 is proven: `root_undoable` and `token_undoable` mirror the kernel,
+  and a restart admits no settled token.
+- Adding `open_undos` breaks a struct literal of `AgentReport` outside the
+  crate. The changelog fragment says so.
+
 **As built (#3038).**
 
 - The input is `CompensateRequest { root, call: CallRef }`. `call.exec`
@@ -1138,9 +1200,9 @@ byte-identical histories for a run with no opt-in.
 | `crates/autumn-harvest/tests/integration/erasure_hook_db_tests.rs` | Each of the three erase entry points runs the hook for each node before its tombstone. A hook error fails the erasure and changes nothing (#3047). | 3 |
 | same | `undo_window(ZERO)` keeps the clamp and mints no non-workspace token. A workspace suffix undo still works (#3033). | 3 |
 | same | A source deleted by retention gives `Expired`. An erased source gives `Erased`, before any clock check (#3033). | 3 |
-| same | `agent_compensation` closes at `close_by` and discards each `Remote` copy (#3033). | 3 |
-| same | Admission refuses a post-terminal undo for a durable-agent run, a `CONTINUED_AS_NEW` root and a committed unit. | 3 |
-| same | Two concurrent undo requests for one tree attach to one run, newest-first. The run continues as new after 64 compensations. | 3 |
+| same | `agent_compensation` closes at `close_by` and discards each `Remote` copy (#3033). The close is in `reversibility/compensation_tests.rs` (#3048). | 3 |
+| same | Admission refuses a post-terminal undo for a durable-agent run, a `CONTINUED_AS_NEW` root and a committed unit. It is in mod `compensation_run`, with an erased source (#3048). | 3 |
+| same | Two concurrent undo requests for one tree attach to one run, newest-first. The run continues as new after 64 compensations. The attach is in mod `compensation_run`. The C-step cases are in `reversibility/compensation_tests.rs` (#3048). | 3 |
 | same | The compensation run fails, and a person restarts it. No token compensates twice. A transport error after the inverse landed gives `InDoubt`, with no retry. | 3 |
 | same | A live undo appends the fixed-text note, and the model reads it before the next turn. | 3 |
 | same | A memory `add` of text that is already there returns `Inverse::Discard`. Its undo leaves the older entry in place. | 3 |

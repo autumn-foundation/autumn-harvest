@@ -25,6 +25,9 @@
 //! `postgres::Sources` (issue #3046). An erased source gives `Erased`
 //! before any decode. A reader with the wrong codecs fails closed.
 //!
+//! A test sends two post-terminal undo requests for one tree, and both
+//! attach to one `agent_compensation` run (issue #3048).
+//!
 //! The test uses `HARVEST_TEST_DATABASE_URL` when it is set. Point it at a
 //! dedicated database, and pass `--test-threads=1`. The sweep scans the
 //! whole database. Without the variable, the test starts a Postgres
@@ -49,9 +52,10 @@ use autumn_harvest::worker::{DbPool, Worker, WorkerRuntimeConfig};
 use autumn_harvest::{ExecutionId, HarvestBuilder, ShardId, WorkerConfig, migrate, store};
 use autumn_harvest_agent::postgres::{self, PostgresAgents, RunState};
 use autumn_harvest_agent::reversibility::{
-    CallRef, CompensateRequest, CompensationStatus, Executed, Inverse, NOT_IN_TREE,
-    OUTCOME_UNKNOWN, OutcomeKind, Precondition, SOURCE_UNREADABLE, TargetRef, UndoToken,
-    UnknownCause, reconcile_signal,
+    CallRef, CompensateRequest, CompensationReport, CompensationStatus, Executed, Inverse,
+    NOT_IN_TREE, OUTCOME_UNKNOWN, OutcomeKind, Precondition, SOURCE_UNREADABLE, Settled, TargetRef,
+    TreeUndoRequest, UNIT_COMMITTED, UndoToken, UnknownCause, compensation_workflow_id,
+    reconcile_signal,
 };
 use autumn_harvest_agent::{
     AgentError, AgentHarness, AgentTask, Approval, ErrorKind, FnTool, RevMode, Rule, ToolEffect,
@@ -1103,6 +1107,82 @@ async fn an_erased_postgres_source_gives_erased_with_no_decode() {
         .expect("a status");
     assert_eq!(ended.status, CompensationStatus::refused(NOT_IN_TREE));
     assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+}
+
+/// Issue #3048 on Postgres. Two requests for one tree attach to one
+/// `agent_compensation` run. Its admission refuses a token whose unit a
+/// pivot committed, and no inverse runs. A request after the close starts
+/// a fresh run, and `list_runs_by_workflow_id` lists both runs, oldest
+/// first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tree_undo_attaches_to_one_compensation_run_on_postgres() {
+    let (url, _container) = database().await;
+    let queue = unique("rev-tree");
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let pg = PostgresAgents::single(pool(&url)).with_queue(&queue);
+    let tool = Arc::new(Undoable::default());
+    let script = ScriptedModel::new(vec![
+        calls(&[("w1", "write", json!({}))], 1),
+        common::answer("done", 1),
+    ]);
+    let worker_harness = || {
+        undo_harness(Arc::clone(&script), &tool)
+            .undo_source(Arc::new(postgres::Sources::new(pg.clone())))
+    };
+    let worker = run_worker(&url, &[&queue, ACTIVITY_QUEUE], worker_harness());
+    let root = written_runs(&pg, 1).await[0];
+    let call = write_ref(&mut conn, root, root).await;
+
+    // No worker runs while the two requests land, so the second one finds
+    // the first run in flight.
+    worker.stop().await;
+    let other = CallRef::new(root.to_string(), call.step, "w-other");
+    let first = postgres::undo_tree(&pg, root, &TreeUndoRequest::new(vec![call.clone()]))
+        .await
+        .expect("the first request is recorded");
+    let second = postgres::undo_tree(&pg, root, &TreeUndoRequest::new(vec![other.clone()]))
+        .await
+        .expect("the second request is recorded");
+    assert!(first.started_fresh);
+    assert!(!second.started_fresh, "the second request attaches");
+    assert_eq!(first.exec_id, second.exec_id);
+    let _worker = run_worker(&url, &[&queue, ACTIVITY_QUEUE], worker_harness());
+    let state = postgres::wait_run(&pg, first.exec_id, LIMIT)
+        .await
+        .expect("the run ends");
+    let RunState::Completed(value) = state else {
+        panic!("expected a completed compensation run, got {state:?}");
+    };
+    let report: CompensationReport = serde_json::from_value(value).expect("a report");
+    assert_eq!(report.statuses.len(), 2, "{:?}", report.statuses);
+    assert!(report.statuses.contains(&Settled::new(
+        call.clone(),
+        CompensationStatus::refused(UNIT_COMMITTED)
+    )));
+    assert_eq!(tool.inverses.load(Ordering::SeqCst), 0, "no inverse ran");
+
+    let third = postgres::undo_tree(&pg, root, &TreeUndoRequest::new(vec![call]))
+        .await
+        .expect("the third request is recorded");
+    let _ = postgres::wait_run(&pg, third.exec_id, LIMIT)
+        .await
+        .expect("the run ends");
+    let id = compensation_workflow_id(&root.to_string());
+    let runs = autumn_harvest::execution::list_runs_by_workflow_id(
+        &mut conn,
+        "agent_compensation",
+        &id,
+        autumn_harvest::execution::MAX_RUNS_BY_WORKFLOW_ID,
+    )
+    .await
+    .expect("the runs list");
+    assert!(
+        third.started_fresh,
+        "a request after the close starts a fresh run"
+    );
+    let listed: Vec<ExecutionId> = runs.iter().map(|run| run.exec_id).collect();
+    assert_eq!(listed, [first.exec_id, third.exec_id], "oldest first");
+    assert_eq!(tool.inverses.load(Ordering::SeqCst), 0);
 }
 
 /// The #3034 row. A reader with identity codecs over encoded rows gives

@@ -13,9 +13,9 @@
 //! - A tool that may keep a copy declares
 //!   [`Tool::discards_before_image`](crate::tool::Tool::discards_before_image).
 //!   A copy of any other tool caps the class at `Residue`.
-//! - The harness asks the tool to delete a copy on a compensation that
-//!   settles the token, on the erasure of the source run, and when it
-//!   refuses or drops the capture or the token that names the copy.
+//! - The harness asks the tool to delete a copy at three points. A
+//!   compensation settles the token, an erasure reaches the source run, or
+//!   the harness refuses or drops the capture or the token of the copy.
 //!
 //! Every value here is read in an activity, never in workflow code. So a
 //! run that does not opt in records the same bytes.
@@ -238,8 +238,8 @@ fn recorded_copy(
 }
 
 /// Each remote copy that the decoded history `events` names, with the call
-/// that made it, and a text for each recorded activity that the scan cannot
-/// read (issue #3047).
+/// that made it (issue #3047). It also gives a text for each recorded
+/// activity that the scan cannot read.
 ///
 /// The scan reads the captures, the guarded writes and the reconciles. A
 /// copy that two of them name counts once, with its latest expiry. An event

@@ -71,6 +71,27 @@ impl SourceRead for Runs {
         };
         Box::pin(std::future::ready(answer))
     }
+
+    fn runs<'a>(
+        &'a self,
+        workflow_name: &'a str,
+        workflow_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionId>, String>> {
+        let mut found: Vec<ExecutionId> = self
+            .runs
+            .iter()
+            .filter_map(|(exec, stored)| match stored {
+                Stored::Run(run)
+                    if run.workflow_name == workflow_name && run.workflow_id == workflow_id =>
+                {
+                    Some(*exec)
+                }
+                _ => None,
+            })
+            .collect();
+        found.sort_by_key(ExecutionId::as_uuid);
+        Box::pin(std::future::ready(Ok(found)))
+    }
 }
 
 impl UndoSource for Runs {}

@@ -352,6 +352,24 @@ impl Registry {
             .collect()
     }
 
+    /// Each open token of the unit `unit` while it is open, in call order
+    /// (issue #3048). The report of the run lists them, so a post-terminal
+    /// undo admits only these.
+    ///
+    /// An entry with no token is left out. A workspace link and a held undo
+    /// end with their run, so no post-terminal undo reaches them. A unit
+    /// that a pivot committed lists nothing (V21). An inline child reads
+    /// only its own entries.
+    pub fn open_undos(&self, unit: &UnitState) -> Vec<super::compensation::OpenUndo> {
+        self.entries
+            .iter()
+            .skip(self.floor)
+            .filter(|entry| entry.token && entry.state == TokenState::Open)
+            .filter(|entry| kernel::undo_allowed(entry.unit, unit.seq, unit.phase))
+            .map(|entry| super::compensation::OpenUndo::new(entry.step, entry.call_id.clone()))
+            .collect()
+    }
+
     /// The entry at `index`.
     pub fn entry(&self, index: usize) -> Option<&Entry> {
         self.entries.get(index)

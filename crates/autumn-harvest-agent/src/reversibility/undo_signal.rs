@@ -102,7 +102,7 @@ impl UndoRequest {
 }
 
 /// One call in a run tree, by refs only.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct CallRef {
     /// The execution id of the run that made the call. It is the root of

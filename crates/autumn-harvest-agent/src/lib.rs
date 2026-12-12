@@ -104,6 +104,7 @@ pub mod anthropic;
 pub mod approval;
 pub mod authorization;
 pub mod bounds;
+pub mod compensation;
 pub mod connect_waits;
 pub mod consolidate;
 pub mod consolidate_all;
@@ -186,6 +187,10 @@ pub use answer_check::{
 pub use approval::Approval;
 pub use authorization::{
     AuthorizationAnswer, AuthorizationRequest, EndUserId, MAX_AUTHORIZATION_WAITS, Principal,
+};
+pub use compensation::{
+    agent_compensation, agent_compensation_admit, agent_compensation_admit_info,
+    agent_compensation_close, agent_compensation_close_info, agent_compensation_info,
 };
 pub use connect_waits::{AUTHORIZATION_ATTR, PendingAuthorization};
 pub use consolidate::{

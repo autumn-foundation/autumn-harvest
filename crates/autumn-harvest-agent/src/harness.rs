@@ -3885,6 +3885,7 @@ pub(crate) fn truncate_flagged(text: &str, limit: usize) -> (String, bool) {
     }
 }
 
+mod admission;
 mod compensate;
 mod discard;
 

@@ -474,7 +474,7 @@ mod confined {
     }
 
     /// A confined sandbox tool, and the count of its runs.
-    pub(super) fn sandbox() -> (Arc<dyn Tool>, Arc<AtomicUsize>) {
+    pub fn sandbox() -> (Arc<dyn Tool>, Arc<AtomicUsize>) {
         let backend = Counts::default();
         let runs = Arc::clone(&backend.runs);
         let runtime = SandboxRuntime::new(Arc::new(backend), SandboxPolicy::default()).unwrap();
@@ -483,7 +483,7 @@ mod confined {
         (Arc::new(tool), runs)
     }
 
-    pub(super) fn run_code(id: &str) -> super::common::Reply {
+    pub fn run_code(id: &str) -> super::common::Reply {
         calls(
             &[(
                 id,

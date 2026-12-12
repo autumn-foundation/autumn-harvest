@@ -37,17 +37,17 @@ use crate::workflow::agent_loop_info;
 use crate::{Draw, DrawId, RevMode, sqlite};
 
 /// The name of the compensate activity in a history.
-const COMPENSATE: &str = "agent_tool_compensate";
+pub(super) const COMPENSATE: &str = "agent_tool_compensate";
 
 /// A model that answers from a fixed script and keeps each request.
 #[derive(Debug, Default)]
-struct Script {
+pub(super) struct Script {
     replies: Mutex<VecDeque<ChatResponse>>,
     requests: Mutex<Vec<ChatRequest>>,
 }
 
 impl Script {
-    fn new(replies: Vec<ChatResponse>) -> Arc<Self> {
+    pub(super) fn new(replies: Vec<ChatResponse>) -> Arc<Self> {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
             requests: Mutex::new(Vec::new()),
@@ -82,7 +82,7 @@ impl AgentModel for Script {
 }
 
 /// A turn that asks for the calls of `list`.
-fn calls(list: &[(&str, &str, Value)]) -> ChatResponse {
+pub(super) fn calls(list: &[(&str, &str, Value)]) -> ChatResponse {
     ChatResponse {
         content: list
             .iter()
@@ -98,7 +98,7 @@ fn calls(list: &[(&str, &str, Value)]) -> ChatResponse {
 }
 
 /// A final answer.
-fn answer() -> ChatResponse {
+pub(super) fn answer() -> ChatResponse {
     ChatResponse {
         content: vec![ContentPart::Text("done".to_owned())],
         stop_reason: StopReason::EndTurn,
@@ -113,23 +113,23 @@ fn answer() -> ChatResponse {
 /// The log keeps each forward and each inverse in order. `ends` gives the
 /// status of the inverse of a call id. Every other inverse restores.
 #[derive(Debug, Default)]
-struct Ledger {
-    log: Mutex<Vec<String>>,
-    ends: Vec<(&'static str, CompensationStatus)>,
+pub(super) struct Ledger {
+    pub(super) log: Mutex<Vec<String>>,
+    pub(super) ends: Vec<(&'static str, CompensationStatus)>,
     /// The call ids whose token has a `valid_until` in the past. The
     /// harness bounds each token since issue #3047, so a token with no
     /// bound no longer reaches the registry from a live run.
-    expired: Vec<&'static str>,
+    pub(super) expired: Vec<&'static str>,
     /// The call ids whose forward lands late: the first inverse finds
     /// nothing and gives `NotLanded`, and a later one restores (issue
     /// #3042).
-    late: Vec<&'static str>,
+    pub(super) late: Vec<&'static str>,
     /// The call ids whose token holds a remote fence (issue #3042).
-    fenced: Vec<&'static str>,
+    pub(super) fenced: Vec<&'static str>,
 }
 
 impl Ledger {
-    fn log(&self) -> Vec<String> {
+    pub(super) fn log(&self) -> Vec<String> {
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -265,7 +265,7 @@ impl Tool for Pause {
 
 /// A harness with `ledger`, the pause tool and the memory tool, under a
 /// ceiling of `Shadow`. The source reader reads `db`.
-fn harness(model: &Arc<Script>, ledger: &Arc<Ledger>, db: &Path) -> AgentHarness {
+pub(super) fn harness(model: &Arc<Script>, ledger: &Arc<Ledger>, db: &Path) -> AgentHarness {
     AgentHarness::new(Arc::clone(model) as Arc<dyn AgentModel>)
         .tool(Arc::clone(ledger) as Arc<dyn Tool>)
         .tool(Arc::new(Pause))
@@ -280,7 +280,7 @@ fn harness(model: &Arc<Script>, ledger: &Arc<Ledger>, db: &Path) -> AgentHarness
         .undo_source(Arc::new(sqlite::Sources::open(db)))
 }
 
-fn task() -> AgentTask {
+pub(super) fn task() -> AgentTask {
     let mut task = AgentTask::new("write the ledger");
     task.reversibility = Some(RevMode::Shadow);
     task.memory_scope = Some(MemoryScope::new("agent"));
@@ -300,7 +300,7 @@ fn last_user_text(messages: &[ChatMessage]) -> Option<String> {
 }
 
 /// The number of activities named `name` that `events` schedules.
-fn scheduled(events: &[WorkflowEvent], name: &str) -> usize {
+pub(super) fn scheduled(events: &[WorkflowEvent], name: &str) -> usize {
     events
         .iter()
         .filter(
@@ -310,19 +310,19 @@ fn scheduled(events: &[WorkflowEvent], name: &str) -> usize {
 }
 
 /// A run of `task` on a fresh SQLite file.
-struct Rig {
+pub(super) struct Rig {
     _dir: tempfile::TempDir,
-    db: PathBuf,
+    pub(super) db: PathBuf,
 }
 
 impl Rig {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let db = dir.path().join("agent.db");
         Self { _dir: dir, db }
     }
 
-    fn runtime(&self, harness: AgentHarness) -> SqliteRuntime {
+    pub(super) fn runtime(&self, harness: AgentHarness) -> SqliteRuntime {
         let mut rt = SqliteRuntime::open(&self.db).expect("the database opens");
         sqlite::register(&mut rt, Arc::new(harness));
         rt

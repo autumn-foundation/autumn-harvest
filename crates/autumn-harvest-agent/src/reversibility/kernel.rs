@@ -1496,6 +1496,50 @@ pub const fn undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> bool {
         }
 }
 
+/// Whether a post-terminal undo may act on the tree of a root (V21, issue
+/// #3048).
+///
+/// `terminal` says that the stored state of the root is terminal.
+/// `continued` and `migrated` name the two terminal states that a later run
+/// continues: `CONTINUED_AS_NEW`, and a rebalance seal. `durable` says that
+/// the root is a durable agent. A durable agent takes its undo through its
+/// live `tool_undo` signal only. So only a root that ended for good, and
+/// that no live run continues, admits a post-terminal undo (R27).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus mirror takes the four facts as plain bools"
+)]
+pub const fn root_undoable(terminal: bool, continued: bool, migrated: bool, durable: bool) -> bool {
+    terminal && !continued && !migrated && !durable
+}
+
+/// Whether a post-terminal undo admits one token (V21, issue #3048).
+///
+/// `unit_open` says that the unit of the call stayed open to the end of its
+/// run. `state` is the fold of every recorded status of the token, over
+/// each earlier run of the tree. `valid_until_ms` is the bound of the
+/// token, and `now_ms` is the clock of the admission activity. A token with
+/// no bound, or a past one, is not admitted, and neither is a settled one.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn token_undoable(
+    unit_open: bool,
+    state: TokenState,
+    valid_until_ms: Option<i64>,
+    now_ms: i64,
+) -> bool {
+    unit_open
+        && match state {
+            TokenState::Open => match valid_until_ms {
+                Some(until) => until > now_ms,
+                None => false,
+            },
+            TokenState::Settled => false,
+        }
+}
+
 /// Whether `fence` is a remote fence (O16, issue #3039).
 ///
 /// Only `VersionCas` and `KeyedCreate` fence a target outside the harness.

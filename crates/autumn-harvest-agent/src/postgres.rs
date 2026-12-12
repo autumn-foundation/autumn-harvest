@@ -467,6 +467,79 @@ async fn signal(
     .await
 }
 
+/// Ask the compensation run of the tree of `root` to undo the calls of
+/// `request` (issue #3048).
+///
+/// It calls signal-with-start with the business id
+/// `agent_compensation:<root>` and `AllowDuplicate`. So a request attaches
+/// to the run that is in flight, and a request after its close starts a
+/// fresh run. The post-terminal route stamps `requested_by` from its audit
+/// actor. An embedder that calls this helper stamps it itself.
+///
+/// # Errors
+///
+/// Returns an error when the engine cannot record the signal.
+pub async fn undo_tree(
+    pg: &PostgresAgents,
+    root: ExecutionId,
+    request: &crate::reversibility::TreeUndoRequest,
+) -> HarvestResult<SignalWithStartOutcome> {
+    use crate::reserved::AGENT_COMPENSATION_WORKFLOW;
+    let root = root.to_string();
+    let id = crate::reversibility::compensation_workflow_id(&root);
+    let shard = live_run_of(pg, AGENT_COMPENSATION_WORKFLOW, &id)
+        .await?
+        .map_or_else(
+            || {
+                pg.router
+                    .pick_for_new_workflow(AGENT_COMPENSATION_WORKFLOW, &id)
+            },
+            |(shard, _exec)| shard,
+        );
+    let mut conn = pg.conn(shard).await?;
+    let input = serde_json::to_value(crate::reversibility::CompensationInput::new(root))?;
+    let params = SignalWithStartParams {
+        workflow_name: AGENT_COMPENSATION_WORKFLOW,
+        workflow_id: &id,
+        exec_id: ExecutionId::new_for_shard(shard),
+        input,
+        parent_id: None,
+        queue_name: &pg.queue,
+        execution_timeout: None,
+        memo: None,
+        search_attrs: None,
+        reuse_policy: WorkflowIdReusePolicy::AllowDuplicate,
+        trace_context: None,
+        max_execution_timeout_ceiling: None,
+        chain_execution_timeout: None,
+        max_workflow_chain_timeout_ceiling: None,
+        concurrency_key: None,
+        concurrency_limit: None,
+        concurrency_on_conflict: autumn_harvest::concurrency::ConcurrencyOnConflict::Defer,
+        signal_name: crate::reversibility::UNDO_REQUEST_TREE,
+        signal_payload: serde_json::to_value(request)?,
+        idempotency_key: None,
+        max_workflow_input_bytes: 0,
+        max_signal_payload_bytes: 0,
+        owner: None,
+        runbook_url: None,
+        severity: None,
+        context_headers: None,
+        sla: None,
+        reject_fresh_if_debounced: false,
+        workflow_retry_policy: None,
+        max_workflow_attempts_ceiling: None,
+        workflow_info: None,
+        start_source_override: None,
+        start_source_ref_override: None,
+        tenant: None,
+    };
+    signal_with_start_workflow_execution_with_metrics_and_codecs(
+        &mut conn, params, None, None, &pg.codecs,
+    )
+    .await
+}
+
 /// The running execution of the agent `id`, if it has one.
 ///
 /// It reads each physical database once. When two databases each hold a live
@@ -489,12 +562,22 @@ async fn live_run(
     pg: &PostgresAgents,
     id: &AgentId,
 ) -> HarvestResult<Option<(ShardId, ExecutionId)>> {
+    live_run_of(pg, AGENT_WORKFLOW_NAME, id.as_str()).await
+}
+
+/// The live run of `workflow_name` under the business id `workflow_id`,
+/// with a shard of the database that holds it. [`live_run`] describes the
+/// read.
+async fn live_run_of(
+    pg: &PostgresAgents,
+    workflow_name: &str,
+    workflow_id: &str,
+) -> HarvestResult<Option<(ShardId, ExecutionId)>> {
     let mut best: Option<(Timestamp, ShardId, ExecutionId)> = None;
     for shard in pg.group_shards() {
         let mut conn = pg.conn(shard).await?;
         let found =
-            resolve_execution_id_by_workflow_id(&mut conn, AGENT_WORKFLOW_NAME, id.as_str())
-                .await?;
+            resolve_execution_id_by_workflow_id(&mut conn, workflow_name, workflow_id).await?;
         let Some(run) = found else { continue };
         if is_migration_copy(&run.state)
             || WorkflowResultState::from_execution_state(&run.state).is_terminal()
@@ -1442,6 +1525,51 @@ impl Sources {
 impl SourceRead for Sources {
     fn run(&self, exec: ExecutionId) -> BoxFuture<'_, Result<Option<SourceRun>, String>> {
         Box::pin(async move { self.stored(exec).await.map_err(|err| err.to_string()) })
+    }
+
+    fn runs<'a>(
+        &'a self,
+        workflow_name: &'a str,
+        workflow_id: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ExecutionId>, String>> {
+        Box::pin(self.runs_of(workflow_name, workflow_id))
+    }
+}
+
+impl Sources {
+    /// Each run of `workflow_name` under `workflow_id`, on each database,
+    /// oldest start first (issue #3048). A run moves shards only through a
+    /// rebalance, and the read leaves out a reconciled seal.
+    ///
+    /// A full page could hide an older run, and that run could hold a
+    /// status. So a full page fails the read, and each token stays open.
+    async fn runs_of(
+        &self,
+        workflow_name: &str,
+        workflow_id: &str,
+    ) -> Result<Vec<ExecutionId>, String> {
+        let limit = autumn_harvest::execution::MAX_RUNS_BY_WORKFLOW_ID;
+        let mut found = Vec::new();
+        for shard in self.pg.group_shards() {
+            let mut conn = self.pg.conn(shard).await.map_err(|err| err.to_string())?;
+            let page = autumn_harvest::execution::list_runs_by_workflow_id(
+                &mut conn,
+                workflow_name,
+                workflow_id,
+                limit,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+            if u32::try_from(page.len()).map_or(true, |rows| rows >= limit) {
+                return Err(format!(
+                    "the tree has {limit} or more compensation runs on one database"
+                ));
+            }
+            found.extend(page.into_iter().map(|run| (run.started_at, run.exec_id)));
+        }
+        found.sort_by_key(|(at, exec)| (*at, exec.as_uuid()));
+        found.dedup();
+        Ok(found.into_iter().map(|(_at, exec)| exec).collect())
     }
 }
 

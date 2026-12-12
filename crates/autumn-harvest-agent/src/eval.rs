@@ -2721,6 +2721,7 @@ mod tests {
                 answer_rejections: Vec::new(),
                 parked_until_ms: None,
                 reversibility: None,
+                open_undos: Vec::new(),
             })
         };
         let done = report(crate::AgentStop::Completed);
