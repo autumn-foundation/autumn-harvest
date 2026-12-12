@@ -120,6 +120,12 @@ pub const fn answer_route(kind: AnswerKind, form: AnswerRouteForm) -> &'static s
         (AnswerKind::Demotion, AnswerRouteForm::BusinessId) => {
             "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/demotion/{signal_name}"
         }
+        (AnswerKind::Reconcile, AnswerRouteForm::Execution) => {
+            "POST /workflows/{id}/agent-answers/reconcile/{signal_name}"
+        }
+        (AnswerKind::Reconcile, AnswerRouteForm::BusinessId) => {
+            "POST /workflows/by-id/{workflow_name}/{workflow_id}/agent-answers/reconcile/{signal_name}"
+        }
     }
 }
 
@@ -472,8 +478,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reconcile_name_names_the_reconcile_route() {
+        // Issue #3029: the refusal names the route that delivers the answer.
+        let refusal = ReservedSignal::check("tool_reconcile:1:0:c1", AnswerRouteForm::Execution)
+            .expect("a reserved name");
+        assert_eq!(refusal.kind, Some(AnswerKind::Reconcile));
+        let body = body_json(refusal.response()).await;
+        assert_eq!(
+            body["answer_route"],
+            "POST /workflows/{id}/agent-answers/reconcile/{signal_name}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_name_that_no_route_accepts_names_no_route() {
-        for prefix in ["tool_reconcile:", "tool_undo:", "undo_request:"] {
+        for prefix in ["tool_undo:", "undo_request:"] {
             let name = format!("{prefix}1");
             let refusal =
                 ReservedSignal::check(&name, AnswerRouteForm::Execution).expect("a reserved name");

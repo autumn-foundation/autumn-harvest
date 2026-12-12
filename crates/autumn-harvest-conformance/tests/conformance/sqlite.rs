@@ -165,6 +165,32 @@ impl Driver {
         }
     }
 
+    /// Drive `exec` until `hung` holds, then drop the drive.
+    ///
+    /// The body then stays `RUNNING` with no owner, as after a crash. The
+    /// next drive reclaims it.
+    async fn drop_drive_when(&mut self, exec: ExecutionId, hung: fn() -> bool) {
+        let start = Instant::now();
+        loop {
+            let waited = async {
+                while !hung() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = waited => return,
+                state = self.rt.run_until_blocked(exec) => {
+                    if start.elapsed() >= WAIT {
+                        self.notes.push(format!("the body never hung: {state:?}"));
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
     /// Drive `exec`, and each successor after a continue-as-new, to the end.
     async fn drive_chain(&mut self, root: ExecutionId) -> Vec<ExecutionId> {
         let mut chain = vec![root];
@@ -275,6 +301,7 @@ impl Driver {
                         .expect("fail the external activity");
                     assert!(settled, "sqlite: the token of {activity} is not pending");
                 }
+                Step::Reclaim { hung } => self.drop_drive_when(root, *hung).await,
                 Step::Cancel(reason) => self.rt.cancel(root, reason).expect("cancel the run"),
                 Step::Terminate(reason) => {
                     self.rt.terminate(root, reason).expect("terminate the run");

@@ -158,6 +158,8 @@ const DASHBOARD_PROMETHEUS_SERIES: &[&str] = &[
     "harvest_agent_reversibility_would_ask_total",
     "harvest_agent_reversibility_would_deny_total",
     "harvest_agent_reversibility_events_total",
+    // Unknown tool-call outcomes (issue #3028).
+    "harvest_agent_reversibility_unknown_outcomes_total",
     "harvest_codec_reencrypted_total",
     "harvest_rate_limit_throttled_total",
     "harvest_webhook_received_total",
@@ -509,6 +511,10 @@ const SERIES_LABELS: &[(&str, &[&str])] = &[
         &["mode", "scope", "class"],
     ),
     ("harvest_agent_reversibility_events", &["mode", "kind"]),
+    (
+        "harvest_agent_reversibility_unknown_outcomes",
+        &["mode", "reason"],
+    ),
     ("harvest_codec_reencrypted", &["shard"]),
     (
         "harvest_payload_bytes",

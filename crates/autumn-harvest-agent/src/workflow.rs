@@ -77,14 +77,17 @@ use crate::message::{
 };
 use crate::policy::ToolDecision;
 use crate::reversibility::kernel::{self, Gate};
-use crate::reversibility::landing::{Reached, fold_v1};
+use crate::reversibility::landing::{Reached, fold, read_kind, sent_unknown};
+use crate::reversibility::made::{self, Made};
 use crate::reversibility::metrics;
+use crate::reversibility::pending::{self, pending_decision};
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::{
-    Bound, CallClass, Case, Demotion, Modifiers, NO_DECISION, Own, RevCounters, RevMode, RevRun,
-    RevTurn, Role, RunRules, SPECULATIVE, Waiver, WaiverSource, bounds, demote, is_demoted,
-    mandate_waivers, native_key, read_mode, read_turn, rev_call, run_rule, segment_waivers,
-    table_term, workflow_run,
+    Bound, CallClass, Case, Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own,
+    ReconcileRequest, RevCounters, RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE,
+    UNKNOWN_OUTCOME_ATTR, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds,
+    demote, found, is_demoted, mandate_waivers, merged, native_key, read_mode, read_turn,
+    reconcile_signal, rev_call, run_rule, segment_waivers, table_term, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -160,6 +163,14 @@ const REPLY_VERDICT_PATCH: &str = "agent_peer_reply_verdict";
 /// earlier wait would then hide the notice. After the probe, the gate sees the
 /// real end of history.
 const APPROVAL_NOTICE_PROBE: &str = "agent.approval_notice.probe";
+
+/// The side effect that records whether the input of a reconcile fits the
+/// caps (issue #3023).
+///
+/// A schedule over a cap records nothing. A replay after a cap change could
+/// then schedule the reconcile. The recorded answer keeps the choice the
+/// same on each replay.
+const RECONCILE_FITS: &str = "agent.reversibility.reconcile_fits";
 
 /// The side effect that records whether the notice input fits the caps.
 ///
@@ -481,6 +492,16 @@ pub(crate) struct Tree {
     /// The cumulative violation count (issue #3005). A unit boundary keeps
     /// it. A durable op starts it from the state. It saturates.
     pub(crate) violations: u32,
+    /// The pending state of each tool with an unresolved outcome, by tool
+    /// name (issue #3024). Only a run under `Enforce` that passed the phase
+    /// 2 patch adds to it, so any other run keeps it empty. Inline children
+    /// share it. Each entry is rebuilt from history on replay.
+    pub(crate) unresolved: Unresolveds,
+    /// The shadow pending set of a `Shadow` run that passed the phase 2
+    /// patch (issue #3028). It folds as the pending state of `Enforce`
+    /// would, but it never gates a call, and no store keeps it. Each run
+    /// and each durable op starts it empty. Only the counters read it.
+    pub(crate) shadow_pending: Unresolveds,
 }
 
 /// The sender side of durable peer messages (issue #2269).
@@ -928,6 +949,8 @@ fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun
         unit,
         demoted: BTreeMap::new(),
         violations: 0,
+        unresolved: Unresolveds::new(),
+        shadow_pending: Unresolveds::new(),
     }
 }
 
@@ -1855,6 +1878,10 @@ struct Slot<'a> {
     /// The bound that the pivot rule reads (issue #3002). `None` when the
     /// mode is `Off`.
     bound: Option<&'a Bound>,
+    /// The name of the approval signal that released the call (issue
+    /// #3021). `None` when no person approved it. The tool-call request
+    /// carries it only when the run passed the phase 2 patch.
+    approval: Option<&'a str>,
 }
 
 impl Slot<'_> {
@@ -1870,6 +1897,7 @@ impl Slot<'_> {
             interruptible: false,
             class: None,
             bound: None,
+            approval: None,
         }
     }
 
@@ -2449,6 +2477,56 @@ const NOT_RUN_RESET: &str =
 const NOT_RUN_STALE: &str = "the call did not run: a delegation earlier in this turn \
      changed the flow labels, so its decision is stale; call it again to get a new decision";
 
+/// How the workflow ended a call before the call acted (issue #3027).
+///
+/// Each variant holds the text that the model reads. Under the phase 2
+/// patch the outcome is `NoEffect`, by basis 1, because nothing ran.
+#[derive(Debug, Clone, Copy)]
+enum CallEnd<'a> {
+    /// A policy Deny, a probe refusal or a run rule. It holds the reason.
+    Denied(&'a str),
+    /// A reviewer rejected the call. It holds the reason.
+    Rejected(&'a str),
+    /// The decision was not a readable approval. It holds why.
+    Unreadable(&'a str),
+    /// No approval arrived within this many seconds.
+    TimedOut(u64),
+    /// An interrupt ended the approval wait.
+    InterruptedApproval,
+    /// An interrupt ended the connect wait of an authorization.
+    InterruptedAuthorization,
+}
+
+impl CallEnd<'_> {
+    /// The outcome that the model reads, with its kind in a run of `mode`.
+    fn outcome(self, mode: RevRun) -> ToolOutcome {
+        let text = match self {
+            Self::Denied(reason) => format!("denied by policy: {reason}"),
+            Self::Rejected(reason) => format!("a reviewer rejected this call: {reason}"),
+            Self::Unreadable(why) => {
+                format!("denied: the decision was not a readable approval ({why})")
+            }
+            Self::TimedOut(secs) => format!("denied: no approval arrived within {secs}s"),
+            Self::InterruptedApproval => INTERRUPTED_APPROVAL.to_owned(),
+            Self::InterruptedAuthorization => INTERRUPTED_AUTHORIZATION.to_owned(),
+        };
+        made::mark(mode, ToolOutcome::error(&text), Made::Refused)
+    }
+}
+
+/// The outcome of a call that an interrupt cancelled while it ran (P4,
+/// issue #3027).
+///
+/// `class` is the class that the turn recorded for the call. The call is
+/// `Unknown{Interrupted}` unless that class is confined or a trusted read.
+fn interrupted_call(mode: RevRun, class: Option<&CallClass>) -> ToolOutcome {
+    made::mark(
+        mode,
+        ToolOutcome::error(INTERRUPTED_CALL),
+        Made::Interrupted(class),
+    )
+}
+
 /// Act on one recorded policy decision.
 ///
 /// The recorded flow labels of the call join the tree labels when the
@@ -2463,17 +2541,20 @@ async fn decide(
     call: ToolCall,
     decision: ToolDecision,
 ) -> Result<ToolOutcome, String> {
-    match park(tree, slot, decision) {
+    let probe = run.task.probe.is_some();
+    let pending = pending_gated(ctx, tree, &call.name)?;
+    let sole = pending_load(tree, slot, &decision, pending, probe);
+    let decision = park(tree, slot, decision, sole);
+    let decision = pending_gate(tree, &call.name, decision, probe);
+    match decision {
         ToolDecision::Allow => {
             slot.exercise(tree);
-            let step = UnitStep::start(tree, slot, &call.name, false);
+            let step = UnitStep::start(tree, slot, &call.name, false, sole);
             let (outcome, path) = run_tool(ctx, run, progress, tree, slot, call).await?;
             UnitStep::finish(step, tree, path.reached(&outcome));
             Ok(outcome)
         }
-        ToolDecision::Deny { reason } => {
-            Ok(ToolOutcome::error(&format!("denied by policy: {reason}")))
-        }
+        ToolDecision::Deny { reason } => Ok(CallEnd::Denied(&reason).outcome(tree.mode)),
         ToolDecision::RequireApproval { reason } => {
             gated_call(ctx, run, progress, tree, slot, call, reason).await
         }
@@ -2486,7 +2567,10 @@ async fn decide(
 /// of hub section 1.5. The Ask counts in `pivot_asks` here, when it is
 /// the only term that asks. The approval then adds no second count. A
 /// tree under `Shadow`, or with the mode `Off`, keeps the decision.
-fn park(tree: &mut Tree, slot: Slot<'_>, decision: ToolDecision) -> ToolDecision {
+///
+/// `pending` says that the call counted in `pending_gates`. The pivot Ask
+/// then counts nothing, so the added-load counts stay disjoint.
+fn park(tree: &mut Tree, slot: Slot<'_>, decision: ToolDecision, pending: bool) -> ToolDecision {
     let Some(bound) = slot.bound else {
         return decision;
     };
@@ -2499,10 +2583,118 @@ fn park(tree: &mut Tree, slot: Slot<'_>, decision: ToolDecision) -> ToolDecision
         ToolDecision::RequireApproval { .. } => Gate::Ask,
         ToolDecision::Deny { .. } => Gate::Deny,
     };
-    if !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
+    if !pending && !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
         tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
     }
     tree.unit.park(gate, decision)
+}
+
+/// Whether the pending state of the tree gates the next call of `tool`
+/// (issues #3024 and #3028).
+///
+/// - Under `Enforce` with the phase 2 patch, the workflow first drains the
+///   answer signal of each entry of the tool. An answer that arrived lifts
+///   its entry first.
+/// - Under `Shadow` with the patch, the shadow pending set answers. It
+///   drains no signal.
+/// - Any other run, and a tool with nothing pending, reads no signal and
+///   is not gated.
+///
+/// # Errors
+///
+/// Returns the engine error of a failed drain.
+fn pending_gated(ctx: &WorkflowContext, tree: &mut Tree, tool: &str) -> Result<bool, String> {
+    if shadows(tree.mode) {
+        return Ok(pending::gates(&tree.shadow_pending, tool));
+    }
+    if !reconciles(tree.mode) || !tree.unresolved.contains_key(tool) {
+        return Ok(false);
+    }
+    drain_answers(ctx, &mut tree.unresolved, tool)?;
+    // The map held this tool, so an answer that empties it clears the
+    // attribute (issue #3026).
+    mark_unresolved(ctx, true, &tree.unresolved);
+    Ok(pending::gates(&tree.unresolved, tool))
+}
+
+/// Fold each answer that arrived for an entry of `tool` in `map`.
+///
+/// # Errors
+///
+/// Returns the engine error of a failed drain.
+fn drain_answers(ctx: &WorkflowContext, map: &mut Unresolveds, tool: &str) -> Result<(), String> {
+    for name in pending::answer_signals(map, tool) {
+        for payload in ctx
+            .drain_signals_raw(&name)
+            .map_err(|err| err.to_string())?
+        {
+            pending::answer(map, tool, &name, payload);
+        }
+    }
+    Ok(())
+}
+
+/// Fold each answer that arrived for an entry of any tool in `map`.
+///
+/// A durable agent calls it at the start of each op. A run passes no
+/// signal that it read to the next run at continue-as-new. So an answer
+/// that only a later call would drain is lost at the checkpoint. A map
+/// with no entry drains nothing, so it records nothing new.
+///
+/// # Errors
+///
+/// Returns the engine error of a failed drain.
+pub(crate) fn drain_all_answers(
+    ctx: &WorkflowContext,
+    map: &mut Unresolveds,
+) -> Result<(), String> {
+    let tools: Vec<String> = map.keys().cloned().collect();
+    for tool in tools {
+        drain_answers(ctx, map, &tool)?;
+    }
+    Ok(())
+}
+
+/// Count the call in `pending_gates` when the pending gate asks for it and
+/// no stricter term adds load (issue #3028). Returns whether it counted.
+///
+/// The count follows hub section 1.3. Terms 1 and 3 and the app layers
+/// must allow the call. A pivot-rule Ask does not stop the count. The
+/// pending gate then wins the tie, as its text leads the reason of the
+/// notice. In a probe the gate refuses, and the speculative rule refuses
+/// first, so a probe counts nothing here.
+fn pending_load(
+    tree: &mut Tree,
+    slot: Slot<'_>,
+    decision: &ToolDecision,
+    pending: bool,
+    probe: bool,
+) -> bool {
+    let Some(bound) = slot.bound else {
+        return false;
+    };
+    let sole = pending
+        && !probe
+        && !bound.refused
+        && bound.table == Gate::Allow
+        && matches!(decision, ToolDecision::Allow);
+    if sole {
+        tree.rev.pending_gates = tree.rev.pending_gates.saturating_add(1);
+    }
+    sole
+}
+
+/// The decision of a call after the pending gate (issue #3024).
+///
+/// Only a run under `Enforce` that passed the phase 2 patch gates.
+/// [`pending_gated`] drained the answers first. The kernel gate then asks,
+/// or refuses at once in a probe. Any other run, and a tool with nothing
+/// pending, keeps the decision.
+fn pending_gate(tree: &Tree, tool: &str, decision: ToolDecision, probe: bool) -> ToolDecision {
+    if !reconciles(tree.mode) {
+        return decision;
+    }
+    pending_decision(decision, tree.unresolved.get(tool), tool, probe)
 }
 
 /// Wait for a decision on one gated call, then run it or refuse it.
@@ -2534,30 +2726,41 @@ async fn gated_call(
     let decision = if run.live {
         let Some(decision) = live_decision(ctx, &name, timeout).await? else {
             progress.interrupted = true;
-            return Ok(ToolOutcome::error(INTERRUPTED_APPROVAL));
+            return Ok(CallEnd::InterruptedApproval.outcome(tree.mode));
         };
         decision
     } else {
         await_decision::<Approval>(ctx, &name, timeout).await?
     };
+    // The tool reads the name of the signal that released it (issue
+    // #3021). `run_tool` sends it only under the phase 2 patch.
+    let approved = Slot {
+        approval: Some(&name),
+        ..slot
+    };
+    // An approval releases one call. It never lifts a pending entry, so the
+    // next call of the tool asks again (issue #3024).
+    if matches!(
+        decision,
+        Decision::Decided(Approval::Approve | Approval::Edit { .. })
+    ) {
+        let held = !tree.unresolved.is_empty();
+        pending::approve(&mut tree.unresolved, &call.name);
+        mark_unresolved(ctx, held, &tree.unresolved);
+    }
     match decision {
         Decision::Decided(Approval::Approve) => {
-            approved_call(ctx, run, progress, tree, slot, call).await
+            approved_call(ctx, run, progress, tree, approved, call).await
         }
         Decision::Decided(Approval::Edit { arguments }) => {
             call.arguments = arguments;
-            approved_call(ctx, run, progress, tree, slot, call).await
+            approved_call(ctx, run, progress, tree, approved, call).await
         }
-        Decision::Decided(Approval::Reject { reason }) => Ok(ToolOutcome::error(&format!(
-            "a reviewer rejected this call: {reason}"
-        ))),
-        Decision::Unreadable(why) => Ok(ToolOutcome::error(&format!(
-            "denied: the decision was not a readable approval ({why})"
-        ))),
-        Decision::TimedOut => Ok(ToolOutcome::error(&format!(
-            "denied: no approval arrived within {}s",
-            task.approval_timeout_secs
-        ))),
+        Decision::Decided(Approval::Reject { reason }) => {
+            Ok(CallEnd::Rejected(&reason).outcome(tree.mode))
+        }
+        Decision::Unreadable(why) => Ok(CallEnd::Unreadable(&why).outcome(tree.mode)),
+        Decision::TimedOut => Ok(CallEnd::TimedOut(task.approval_timeout_secs).outcome(tree.mode)),
     }
 }
 
@@ -2589,7 +2792,7 @@ async fn approved_call(
     // was not, so the call counts one refusal at most.
     if let Some(reason) = edited.as_ref().and_then(|(_, refusal)| *refusal) {
         if !tree.unit.shadow {
-            return Ok(ToolOutcome::error(&format!("denied by policy: {reason}")));
+            return Ok(CallEnd::Denied(reason).outcome(tree.mode));
         }
         let count = if reason == SPECULATIVE {
             &mut tree.rev.speculative_refusals
@@ -2600,7 +2803,7 @@ async fn approved_call(
     }
     slot.exercise(tree);
     slot.release(tree);
-    let step = UnitStep::start(tree, slot, &call.name, true);
+    let step = UnitStep::start(tree, slot, &call.name, true, false);
     let (outcome, path) = run_tool(ctx, run, progress, tree, slot, call).await?;
     UnitStep::finish(step, tree, path.reached(&outcome));
     Ok(outcome)
@@ -2674,14 +2877,21 @@ impl<'a> UnitStep<'a> {
     /// A pivot-rule Ask counts in `pivot_asks` when it is the only term
     /// that asks. A call that a person approved had an Ask before, so it
     /// adds no load here. Under `Enforce` [`park`] counted that Ask. Under
-    /// `Shadow` the run treats the Ask as approved.
-    fn start(tree: &mut Tree, slot: Slot<'a>, tool: &str, approved: bool) -> Option<Self> {
+    /// `Shadow` the run treats the Ask as approved. A call that counted in
+    /// `pending_gates` counts no pivot Ask either (issue #3028).
+    fn start(
+        tree: &mut Tree,
+        slot: Slot<'a>,
+        tool: &str,
+        approved: bool,
+        pending: bool,
+    ) -> Option<Self> {
         let bound = slot.bound?;
         let gate = tree.unit.gate(bound.class.as_ref());
         let recorded = if approved { Gate::Ask } else { Gate::Allow };
         // A call that a run rule refused counted there. Under `Shadow` it
         // runs, but its pivot Ask adds no second load.
-        if !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
+        if !pending && !bound.refused && pivot_load(gate.pivot, bound.table, recorded) {
             tree.rev.pivot_asks = tree.rev.pivot_asks.saturating_add(1);
         }
         let unapproved = tree.unit.dispatch(gate, approved, &mut tree.rev);
@@ -2699,13 +2909,16 @@ impl<'a> UnitStep<'a> {
     /// the tree. It also demotes the tool, so later turns gate it at the
     /// top cell (issue #3005). Calls later in the same turn keep the bound
     /// that the gate read at the start of the round.
+    ///
+    /// A run that passed the phase 2 patch folds the recorded kind of the
+    /// outcome (issue #3022). Any other run keeps the landing of phase 1.
     fn finish(step: Option<Self>, tree: &mut Tree, reached: Reached<'_>) {
         if let Some(step) = step {
-            let (role, violation) = fold_v1(step.bound, &reached, step.unapproved);
+            let (role, violation) = fold(step.bound, &reached, step.unapproved, tree.mode);
             // A sent durable-peer Ask is one opaque step (issue #3007), and so
             // is a started sweep whose draws may do more than read (issue
             // #3008). A Local sweep is no opaque P step.
-            if matches!(reached, Reached::Sent) && role == Some(Role::P) {
+            if matches!(reached, Reached::Sent(_)) && role == Some(Role::P) {
                 tree.rev.opaque_steps = tree.rev.opaque_steps.saturating_add(1);
             }
             // A ran outcome with no class comes from an old worker that
@@ -2713,6 +2926,7 @@ impl<'a> UnitStep<'a> {
             if matches!(reached, Reached::Ran(outcome) if outcome.class.is_none()) {
                 tree.rev.unclassified_outcomes = tree.rev.unclassified_outcomes.saturating_add(1);
             }
+            count_unknown(tree.mode, &reached, &mut tree.rev);
             tree.unit.settle(role, violation, &mut tree.rev);
             if violation {
                 tree.violations = kernel::strike(tree.violations, true);
@@ -2751,8 +2965,8 @@ impl Path {
             Self::Ran => Reached::Ran(outcome),
             Self::Own => Reached::Own(outcome),
             Self::Asked => Reached::Asked,
-            Self::Interrupted => Reached::Interrupted,
-            Self::Sent => Reached::Sent,
+            Self::Interrupted => Reached::Interrupted(outcome),
+            Self::Sent => Reached::Sent(outcome),
             Self::NotRun => Reached::NotRun,
         }
     }
@@ -2839,6 +3053,20 @@ async fn live_decision(
     })
 }
 
+/// The outcome of a follow-up, notes or state memory call that the
+/// workflow ran, with its kind in a run of `mode` (issue #3027).
+///
+/// Such a tool acts only when it succeeds. Each of its errors refuses
+/// before any change, so an error is `NoEffect`.
+fn own_outcome(mode: RevRun, outcome: ToolOutcome) -> ToolOutcome {
+    let ended = if outcome.is_error {
+        Made::Refused
+    } else {
+        Made::Acted
+    };
+    made::mark(mode, outcome, ended)
+}
+
 /// Run one tool call. Returns its outcome and the path that it took.
 ///
 /// The follow-up tool, the notes tool and the delegate tool run in the
@@ -2851,7 +3079,8 @@ async fn run_tool(
     slot: Slot<'_>,
     call: ToolCall,
 ) -> Result<(ToolOutcome, Path), String> {
-    let own = |outcome: ToolOutcome| (outcome, Path::Own);
+    let mode = tree.mode;
+    let own = |outcome: ToolOutcome| (own_outcome(mode, outcome), Path::Own);
     let task = run.task;
     if let Some(settings) = task.followups.filter(|_| call.name == FOLLOWUP_TOOL) {
         let planned = followup::plan(
@@ -2933,7 +3162,13 @@ async fn run_tool(
         principal: task.principal.clone(),
         authorization_waits: 0,
         rev: rev_call(tree.mode, slot.class, speculative(task)),
-        approval: None,
+        // A run that did not pass the phase 2 patch keeps its old request
+        // bytes. A strict replay of its history then still matches (issue
+        // #3021). The patch passes only when the mode is not `Off`.
+        approval: slot
+            .approval
+            .filter(|_| tree.mode.unknown_outcome)
+            .map(str::to_owned),
     };
     if wants_skill {
         request.skill = Some(skill::lookup(
@@ -2942,7 +3177,261 @@ async fn run_tool(
             skill_room(task.request_cap(), &request),
         ));
     }
-    authorized_call(ctx, run, progress, slot, request).await
+    // Only a `Shadow` run with the patch keeps the facts of its shadow
+    // entry (issue #3028).
+    let shadow = shadows(tree.mode).then(|| Called::of(&request));
+    let (outcome, path) =
+        authorized_call(ctx, run, progress, slot, tree.mode, &mut request).await?;
+    // A reconcile gets the request that the workflow dispatched last, with
+    // its connect waits (issue #3023).
+    let outcome = if reconciles(tree.mode) {
+        settle_call(ctx, task, tree, slot, request, outcome, path).await?
+    } else {
+        outcome
+    };
+    if let Some(call) = shadow {
+        note_shadow(tree, slot, call, &outcome, path);
+    }
+    Ok((outcome, path))
+}
+
+/// Settle the outcome of a dispatched call in a run that may reconcile.
+///
+/// A call that ran settles its unknown outcome (issue #3023). An
+/// interrupted call is never reconcilable, because its tool can still be
+/// running, so it skips the reconcile (P4, issue #3027). Each of the two
+/// then adds its entry to the pending state (issue #3024). Any other path
+/// keeps its outcome.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed reconcile, such as a
+/// cancel.
+async fn settle_call(
+    ctx: &WorkflowContext,
+    task: &AgentTask,
+    tree: &mut Tree,
+    slot: Slot<'_>,
+    request: ToolCallRequest,
+    outcome: ToolOutcome,
+    path: Path,
+) -> Result<ToolOutcome, String> {
+    if !matches!(path, Path::Ran | Path::Interrupted) {
+        return Ok(outcome);
+    }
+    let call = Called::of(&request);
+    let outcome = if path == Path::Ran {
+        settle_unknown(ctx, task, tree.mode, request, outcome).await?
+    } else {
+        outcome
+    };
+    let held = !tree.unresolved.is_empty();
+    note_unresolved(tree, slot, call, &outcome);
+    mark_unresolved(ctx, held, &tree.unresolved);
+    Ok(outcome)
+}
+
+/// Keep the search attribute [`UNKNOWN_OUTCOME_ATTR`] in step with the
+/// pending map of a tree (issue #3026).
+///
+/// `held` says whether the map held a tool before the change. The workflow
+/// writes the attribute only when that changes. It sets it when the map
+/// gains its first tool, and removes it when the map becomes empty. An
+/// overflow flag or an ask-once state keeps a tool in the map, so it keeps
+/// the attribute.
+///
+/// The upsert appends no event, and replay sends none. So a run that never
+/// holds an entry records the same bytes as before. A failure writes a
+/// warning and never fails the run.
+fn mark_unresolved(ctx: &WorkflowContext, held: bool, map: &Unresolveds) {
+    let value = pending::marker(map);
+    if held == value.is_some() {
+        return;
+    }
+    let mark = [(UNKNOWN_OUTCOME_ATTR.to_owned(), value)];
+    if let Err(err) = ctx.upsert_search_attrs(mark) {
+        tracing::warn!(error = %err, "the unknown outcome mark was not set");
+    }
+}
+
+/// The facts of a dispatched call that its pending entry keeps.
+struct Called {
+    /// The name of the tool.
+    tool: String,
+    /// The id of the call.
+    id: String,
+    /// The step of the call in its run.
+    step: u32,
+}
+
+impl Called {
+    /// The facts of the call that `request` dispatches.
+    fn of(request: &ToolCallRequest) -> Self {
+        Self {
+            tool: request.call.name.clone(),
+            id: request.call.id.clone(),
+            step: request.step,
+        }
+    }
+}
+
+/// The pending entry of a dispatched call, with the kind that the workflow
+/// read. `None` when the run did not pass the phase 2 patch.
+///
+/// A kind that the workflow derived has no facts, so its cause is
+/// `ToolError`. That outcome is an error of a tool that may have acted.
+fn unresolved_entry(
+    mode: RevRun,
+    slot: Slot<'_>,
+    call: Called,
+    outcome: &ToolOutcome,
+) -> Option<(String, OutcomeKind, Unresolved)> {
+    let read = read_kind(mode, outcome)?;
+    let cause = read
+        .unknown
+        .map_or(UnknownCause::ToolError, |unknown| unknown.cause);
+    let entry = Unresolved {
+        signal: reconcile_signal(slot.round, slot.position, &call.id),
+        step: call.step,
+        call_id: call.id,
+        cause,
+    };
+    Some((call.tool, read.kind, entry))
+}
+
+/// Add the outcome of a dispatched call to the shadow pending set of a
+/// `Shadow` run (issue #3028).
+///
+/// The set reads the same paths as the pending state of `Enforce`: a call
+/// that ran and an interrupted call. It folds an `Unknown` kind as
+/// `Enforce` would. It never gates and sets no search attribute.
+fn note_shadow(tree: &mut Tree, slot: Slot<'_>, call: Called, outcome: &ToolOutcome, path: Path) {
+    if !matches!(path, Path::Ran | Path::Interrupted) {
+        return;
+    }
+    if let Some((tool, kind, entry)) = unresolved_entry(tree.mode, slot, call, outcome) {
+        pending::note_shadow(&mut tree.shadow_pending, &tool, kind, entry);
+    }
+}
+
+/// Count an outcome that the unit fold reads as `Unknown`, by its cause
+/// (issue #3028).
+///
+/// Only a run that passed the phase 2 patch reads a kind, so any other
+/// run counts nothing. Under `Enforce` the fold reads the outcome after
+/// any reconcile, so a call that the reconcile resolved counts nothing.
+/// A derived `Unknown`, or one with no facts, counts as `tool_error`, as
+/// its pending entry does.
+fn count_unknown(mode: RevRun, reached: &Reached<'_>, rev: &mut RevCounters) {
+    let outcome = match reached {
+        Reached::Ran(outcome) | Reached::Interrupted(outcome) | Reached::Own(outcome) => outcome,
+        // A sent call reads only a recorded kind: a failed sweep.
+        Reached::Sent(outcome) if sent_unknown(mode, outcome) => outcome,
+        Reached::Sent(_) | Reached::NotRun | Reached::Asked => return,
+    };
+    let Some(read) = read_kind(mode, outcome) else {
+        return;
+    };
+    if read.kind == OutcomeKind::Unknown {
+        let cause = read
+            .unknown
+            .map_or(UnknownCause::ToolError, |unknown| unknown.cause);
+        rev.unknown.add(cause);
+    }
+}
+
+/// Add the merged outcome of a dispatched call to the pending state of its
+/// tool (issue #3024).
+///
+/// The workflow reads the kind with [`read_kind`]. Only a kind that stays
+/// `Unknown` under `Enforce` adds an entry. A kind that the workflow
+/// derived has no facts, so its cause is `ToolError`. That outcome is an
+/// error of a tool that may have acted.
+fn note_unresolved(tree: &mut Tree, slot: Slot<'_>, call: Called, outcome: &ToolOutcome) {
+    if let Some((tool, kind, entry)) = unresolved_entry(tree.mode, slot, call, outcome) {
+        pending::note(&mut tree.unresolved, &tool, kind, tree.mode.mode, entry);
+    }
+}
+
+/// Whether the calls of a run of `mode` reconcile an unknown outcome:
+/// under `Enforce` and the phase 2 patch only (issue #3023). Only such a
+/// run reads and writes the pending state (issues #3024 and #3025).
+pub(crate) const fn reconciles(mode: RevRun) -> bool {
+    matches!(mode.mode, RevMode::Enforce) && mode.unknown_outcome
+}
+
+/// Whether a run of `mode` folds the shadow pending set: under `Shadow`
+/// and the phase 2 patch only (issue #3028).
+const fn shadows(mode: RevRun) -> bool {
+    matches!(mode.mode, RevMode::Shadow) && mode.unknown_outcome
+}
+
+/// The one result of a call whose recorded outcome is `Unknown` (issue
+/// #3023).
+///
+/// A reconcilable call runs `agent_tool_reconcile` inline, in the slot of
+/// the call. The kernel merges its answer (V15). A call that is not
+/// reconcilable stays unresolved. Any other outcome, a kind that the
+/// workflow derived included, keeps its bytes.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed reconcile, such as a
+/// cancel.
+async fn settle_unknown(
+    ctx: &WorkflowContext,
+    task: &AgentTask,
+    mode: RevRun,
+    request: ToolCallRequest,
+    outcome: ToolOutcome,
+) -> Result<ToolOutcome, String> {
+    let Some(read) = read_kind(mode, &outcome) else {
+        return Ok(outcome);
+    };
+    if read.kind != OutcomeKind::Unknown || read.derived {
+        return Ok(outcome);
+    }
+    let tool = request.call.name.clone();
+    let answer = match read.unknown.filter(|unknown| unknown.reconcilable) {
+        Some(unknown) => reconcile_call(ctx, ReconcileRequest::new(request, unknown)).await?,
+        None => Found::Unresolved,
+    };
+    let max = max_tool_result_bytes(task.request_cap());
+    Ok(merged(outcome, answer, &tool, max))
+}
+
+/// Run one `agent_tool_reconcile` activity and read its answer (issue
+/// #3023).
+///
+/// An input over the caps, an activity error, a timeout and an undecodable
+/// result each read as unresolved. None of them fails the run (R10).
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed reconcile, such as a
+/// cancel.
+async fn reconcile_call(ctx: &WorkflowContext, request: ReconcileRequest) -> Result<Found, String> {
+    let input = serde_json::to_value(&request).map_err(|err| err.to_string())?;
+    let name = agent_tool_reconcile_info().name;
+    let fits = ctx
+        .side_effect(RECONCILE_FITS, || ctx.activity_input_fits(name, &input))
+        .map_err(|err| err.to_string())?;
+    if !fits {
+        return Ok(Found::Unresolved);
+    }
+    match ctx
+        .execute_activity::<_, serde_json::Value>(&agent_tool_reconcile_info(), input)
+        .await
+    {
+        Ok(result) => Ok(found(result)),
+        Err(
+            HarvestError::ActivityFailed { .. }
+            | HarvestError::Timeout { .. }
+            | HarvestError::PayloadTooLarge { .. }
+            | HarvestError::PayloadTooDeep { .. },
+        ) => Ok(Found::Unresolved),
+        Err(other) => Err(other.to_string()),
+    }
 }
 
 /// Run one tool-call activity. A call that asks for an authorization waits,
@@ -2950,18 +3439,24 @@ async fn run_tool(
 /// ends.
 ///
 /// Returns the outcome and its path. A call that ends on an authorization
-/// ask took [`Path::Asked`], because the tool asks before it acts.
+/// ask took [`Path::Asked`], because the tool asks before it acts. Under
+/// the phase 2 patch of `mode` a refused or interrupted connect wait is
+/// `NoEffect` for the same reason (issue #3027).
+///
+/// `request` ends as the request of the last dispatch, with its connect
+/// waits. A reconcile repeats that request (issue #3023).
 async fn authorized_call(
     ctx: &WorkflowContext,
     run: Run<'_>,
     progress: &mut Progress,
     slot: Slot<'_>,
-    mut request: ToolCallRequest,
+    mode: RevRun,
+    request: &mut ToolCallRequest,
 ) -> Result<(ToolOutcome, Path), String> {
     let task = run.task;
     let can_wait = task.probe.is_none() && !task.unattended;
     loop {
-        let (outcome, path) = dispatch(ctx, run, progress, slot, request.clone()).await?;
+        let (outcome, path) = dispatch(ctx, run, progress, slot, mode, request.clone()).await?;
         let Some(asked) = outcome.authorization.clone() else {
             return Ok((outcome, path));
         };
@@ -2977,7 +3472,7 @@ async fn authorized_call(
             } else {
                 "this run cannot wait for the user to connect the account".to_owned()
             };
-            return Ok((authorization_refused(&asked, &why), Path::Asked));
+            return Ok((authorization_refused(mode, &asked, &why), Path::Asked));
         }
         let wait = Wait {
             slot,
@@ -2988,12 +3483,13 @@ async fn authorized_call(
         let (end, why) = await_authorization(ctx, run, progress, wait).await?;
         if end == WaitEnd::Interrupted {
             progress.interrupted = true;
-            return Ok((ToolOutcome::error(INTERRUPTED_AUTHORIZATION), Path::Asked));
+            let outcome = CallEnd::InterruptedAuthorization.outcome(mode);
+            return Ok((outcome, Path::Asked));
         }
         match authorization::resume_step(end) {
             ResumeStep::Retry => request.authorization_waits = waits.saturating_add(1),
             ResumeStep::Refuse => {
-                return Ok((authorization_refused(&asked, &why), Path::Asked));
+                return Ok((authorization_refused(mode, &asked, &why), Path::Asked));
             }
         }
     }
@@ -3002,12 +3498,15 @@ async fn authorized_call(
 /// Run one tool-call activity, and adopt the workspace head it made.
 ///
 /// Only a tool that opts in races an interrupt. Any other call runs to its
-/// end, because its side effect may be half done.
+/// end, because its side effect may be half done. An interrupted call may
+/// be half done too, so under the phase 2 patch of `mode` its kind is
+/// `Unknown{Interrupted}` (P4, issue #3027).
 async fn dispatch(
     ctx: &WorkflowContext,
     run: Run<'_>,
     progress: &mut Progress,
     slot: Slot<'_>,
+    mode: RevRun,
     request: ToolCallRequest,
 ) -> Result<(ToolOutcome, Path), String> {
     if run.live && slot.interruptible {
@@ -3023,7 +3522,7 @@ async fn dispatch(
             return Ok((adopt_workspace(progress, outcome), Path::Ran));
         }
         progress.interrupted = true;
-        return Ok((ToolOutcome::error(INTERRUPTED_CALL), Path::Interrupted));
+        return Ok((interrupted_call(mode, slot.class), Path::Interrupted));
     }
     let outcome = call_tool(ctx, request).await?;
     Ok((adopt_workspace(progress, outcome), Path::Ran))
@@ -3050,10 +3549,13 @@ fn authorization_gate(ctx: &WorkflowContext) -> Result<bool, String> {
 }
 
 /// The answer of a call that does not run again. The model reads the link.
-fn authorization_refused(asked: &AuthorizationRequest, why: &str) -> ToolOutcome {
+///
+/// The tool asks before it acts, so under the phase 2 patch of `mode` the
+/// outcome is `NoEffect` (issue #3027).
+fn authorization_refused(mode: RevRun, asked: &AuthorizationRequest, why: &str) -> ToolOutcome {
     let mut outcome = ToolOutcome::error(AUTHORIZATION_REQUIRED);
     outcome.content = asked.refusal(why);
-    outcome
+    made::mark(mode, outcome, Made::Refused)
 }
 
 /// Send the notice of one connect wait, then wait for the answer.
@@ -3221,6 +3723,11 @@ const WORKSPACE_CALL_RUNS: u32 = 3;
 /// opts into the workspace touches the store, so no other tool runs again.
 /// Only a recorded result moves the head, so the snapshot of a failed run
 /// never becomes the head.
+///
+/// A failed open runs again, because the tool never ran. A failed save
+/// after the tool ran is an error only for a confined tool (issue #3019).
+/// Any other tool may have acted outside the workspace, so the activity
+/// returns its output with a not-saved note instead.
 async fn call_tool(ctx: &WorkflowContext, request: ToolCallRequest) -> Result<ToolOutcome, String> {
     let mut runs = 1;
     loop {
@@ -3257,6 +3764,11 @@ fn adopt_workspace(progress: &mut Progress, outcome: ToolOutcome) -> ToolOutcome
 }
 
 /// Apply one `memory` call to state memory, with the labels of the tree.
+///
+/// The error text reaches the input of the next model turn, so a strict
+/// replay compares it. Before issue #3012 a refused edit had the kind
+/// `Tool`, and the text names the kind. So a refused edit keeps the name
+/// `Tool`, as the lesson write does.
 fn state_memory_edit(
     blocks: &mut [MemoryBlock],
     call: &ToolCall,
@@ -3264,11 +3776,22 @@ fn state_memory_edit(
 ) -> ToolOutcome {
     let edit = serde_json::from_value::<MemoryOp>(call.arguments.clone())
         .map_err(|err| format!("not a valid memory edit: {err}"))
-        .and_then(|op| apply_to(blocks, &op, labels).map_err(|err| format!("{err}")));
+        .and_then(|op| apply_to(blocks, &op, labels).map_err(|err| text_of_before(&err)));
     match edit {
         Ok(block) => ToolOutcome::ok(edit_result(&block).to_string()),
         Err(reason) => ToolOutcome::error(&reason),
     }
+}
+
+/// The text of `err` as a build before issue #3012 wrote it: a refusal
+/// names the kind `Tool`.
+fn text_of_before(err: &crate::error::AgentError) -> String {
+    use crate::error::ErrorKind;
+    let kind = match err.kind() {
+        ErrorKind::Refused => ErrorKind::Tool,
+        kind => kind,
+    };
+    format!("[{kind:?}] {}", err.message())
 }
 
 /// The arguments of a `delegate` call, or `None` when they are not exactly
@@ -3344,7 +3867,7 @@ async fn delegate(
         Ok(admitted) => admitted,
         Err((refusal, name)) => {
             let refused = refuse_delegation(agent, tree, refusal, &name);
-            return Ok((refused, Path::NotRun));
+            return Ok((made::mark(tree.mode, refused, Made::Refused), Path::NotRun));
         }
     };
     let Admitted {
@@ -3364,7 +3887,7 @@ async fn delegate(
     if sample.is_some() {
         let refusal = Refusal::StrategyNeedsDurablePeer;
         let refused = refuse_delegation(agent, tree, refusal, &peer.name);
-        return Ok((refused, Path::NotRun));
+        return Ok((made::mark(tree.mode, refused, Made::Refused), Path::NotRun));
     }
     tree.delegations = tree.delegations.saturating_add(1);
     let run_id = format!("{}:d{}", tree.root, tree.delegations);
@@ -3417,10 +3940,25 @@ async fn delegate(
         "stop": stop,
     });
     AnswerRoom::of(ctx, task).put(tree, peer, &mut outcome, &child.last_text);
-    let outcome = outcome.to_string();
+    let outcome = inline_outcome(tree.mode, outcome.to_string(), stop, child.interrupted);
+    Ok((outcome, Path::Own))
+}
+
+/// The outcome of an inline delegation whose child ended at `stop`.
+///
+/// Under the phase 2 patch of `mode` a completed child is `Effect`. Any
+/// other end may follow a child call that acted, so it is `Unknown` (issue
+/// #3027). The cause is `Interrupted` when an interrupt ended the child.
+fn inline_outcome(
+    mode: RevRun,
+    content: String,
+    stop: AgentStop,
+    interrupted: bool,
+) -> ToolOutcome {
+    let completed = stop == AgentStop::Completed;
     let outcome = ToolOutcome {
-        content: outcome,
-        is_error: stop != AgentStop::Completed,
+        content,
+        is_error: !completed,
         workspace: None,
         authorization: None,
         class: None,
@@ -3429,7 +3967,14 @@ async fn delegate(
         kind: None,
         unknown: None,
     };
-    Ok((outcome, Path::Own))
+    let ended = if completed {
+        Made::Acted
+    } else if interrupted {
+        Made::InDoubt(UnknownCause::Interrupted)
+    } else {
+        Made::InDoubt(UnknownCause::ToolError)
+    };
+    made::mark(mode, outcome, ended)
 }
 
 /// Run one `sweep` call as an `agent_sweep` child (issue #2716).
@@ -3452,7 +3997,13 @@ async fn sweep(
     settings: &SweepTool,
     call: &ToolCall,
 ) -> Result<(ToolOutcome, Path), String> {
-    let refused = |reason: &str| Ok((ToolOutcome::error(reason), Path::NotRun));
+    // Under the phase 2 patch a refusal is `NoEffect`, a started sweep is
+    // `Effect`, and a failed one is `Unknown` (issue #3027).
+    let mode = tree.mode;
+    let refused = |reason: &str| {
+        let outcome = made::mark(mode, ToolOutcome::error(reason), Made::Refused);
+        Ok((outcome, Path::NotRun))
+    };
     // A probe runs no child. A draw never gets the tool, so this is a second
     // fence.
     if task.probe.is_some() || task.draw.is_some() {
@@ -3504,6 +4055,7 @@ async fn sweep(
         Err(error) => {
             let error = crate::harness::truncate(&error, MAX_SWEEP_REASON_BYTES);
             let outcome = ToolOutcome::error(&format!("the sweep failed: {error}"));
+            let outcome = made::mark(mode, outcome, Made::InDoubt(UnknownCause::ToolError));
             return Ok((outcome, Path::Sent));
         }
     };
@@ -3516,7 +4068,10 @@ async fn sweep(
     progress.add_cost(report.totals.cost_usd_micros);
     let result = sweep_tool::result_of(&planned.labels, &report, ceiling);
     let content = serde_json::to_string(&result).map_err(|err| err.to_string())?;
-    Ok((ToolOutcome::ok(content), Path::Sent))
+    Ok((
+        made::mark(mode, ToolOutcome::ok(content), Made::Acted),
+        Path::Sent,
+    ))
 }
 
 /// Give the sweep `input` the speculative rule of a run in `mode` (issue
@@ -3939,7 +4494,11 @@ async fn durable_peer(
     peer: &Peer,
     ask: Ask,
 ) -> Result<(ToolOutcome, Path), String> {
-    let not_run = |outcome: ToolOutcome| Ok((outcome, Path::NotRun));
+    // Under the phase 2 patch a refusal before the send is `NoEffect`, and
+    // a sent message is `Effect` whatever the reply (issue #3027).
+    let mode = tree.mode;
+    let not_run =
+        |outcome: ToolOutcome| Ok((made::mark(mode, outcome, Made::Refused), Path::NotRun));
     let target = peer.agent.as_deref().and_then(|id| AgentId::parse(id).ok());
     let Some(target) = target else {
         return not_run(refuse(agent, tree, Refusal::PeerUnavailable, &peer.name));
@@ -4041,7 +4600,8 @@ async fn durable_peer(
         key,
         verdict_text,
     };
-    Ok((peer_outcome(room, tree, peer, sent, outcome), Path::Sent))
+    let outcome = peer_outcome(room, tree, peer, sent, outcome);
+    Ok((made::mark(mode, outcome, Made::Acted), Path::Sent))
 }
 
 /// What a `delegate` call asks a durable peer.
@@ -4631,6 +5191,11 @@ fn resolve_tenant(read: Result<Option<String>, String>, task: Option<&str>) -> C
 /// #2913). The sandbox tool then stops when the run is cancelled, and refuses
 /// a run that cannot finish in time.
 ///
+/// The harness also gets the count of the earlier starts of the activity
+/// (issue #3020). A crash, a reclaim, a giveback or a redrive can start the
+/// call again. Then only a safe repeat runs, and any other call ends as an
+/// unknown outcome.
+///
 /// # Errors
 ///
 /// Returns an error only when no harness is installed.
@@ -4639,14 +5204,71 @@ pub async fn agent_tool_call(
     ctx: &ActivityContext,
     request: ToolCallRequest,
 ) -> Result<ToolOutcome, String> {
-    let harness = harness(ctx)?;
+    tool_call_in(harness(ctx)?, ctx, request).await
+}
+
+/// The body of [`agent_tool_call`] on `harness`.
+///
+/// The SQLite backend runs it with the harness that it captured at
+/// registration. An app that replaces the shared state later then keeps
+/// its tool calls.
+pub(crate) async fn tool_call_in(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: ToolCallRequest,
+) -> Result<ToolOutcome, String> {
     let cancel = CancellationToken::new();
     let deadline = ctx
         .time_remaining()
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
-    let call = harness.tool_call_with(request, cancel.clone(), deadline);
+    let call =
+        harness.tool_call_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
     forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
 }
+
+/// The reconcile of one call whose outcome is unknown, as an activity
+/// (issue #3023).
+///
+/// The workflow runs it inline under `Enforce` and the phase 2 patch. It
+/// repeats the harness checks, then asks the tool. A transient failure runs
+/// again with an exponential backoff, and `schedule_to_close` ends the
+/// retries, also while no worker runs. The workflow reads an activity error
+/// or a timeout as unresolved, so the run goes on (R10).
+///
+/// # Errors
+///
+/// Returns an error when no harness is installed, and a retryable error
+/// for a transient failure of the reconcile.
+#[activity(
+    start_to_close = "2m",
+    schedule_to_close = "10m",
+    retry = RetryPolicy::exponential(RECONCILE_ATTEMPTS, Duration::from_secs(1))
+)]
+pub async fn agent_tool_reconcile(
+    ctx: &ActivityContext,
+    request: ReconcileRequest,
+) -> Result<ToolOutcome, String> {
+    tool_reconcile_in(harness(ctx)?, ctx, request).await
+}
+
+/// The body of [`agent_tool_reconcile`] on `harness`, as
+/// [`tool_call_in`] is.
+pub(crate) async fn tool_reconcile_in(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: ReconcileRequest,
+) -> Result<ToolOutcome, String> {
+    let cancel = CancellationToken::new();
+    let deadline = ctx
+        .time_remaining()
+        .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let call = harness.tool_reconcile(request, cancel.clone(), deadline);
+    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+}
+
+/// The most attempts of one reconcile. The backoff doubles from a second
+/// up to five minutes, so `schedule_to_close` ends the retries first.
+const RECONCILE_ATTEMPTS: u32 = 100;
 
 /// How often a tool call asks whether its activity is cancelled (issue
 /// #2913). The engine sandbox activity asks at the same rate.
@@ -4816,6 +5438,7 @@ pub fn activities() -> Vec<ActivityInfo> {
     let mut list = vec![
         agent_model_turn_info(),
         agent_tool_call_info(),
+        agent_tool_reconcile_info(),
         agent_memory_snapshot_info(),
         agent_deliver_info(),
         agent_approval_notice_info(),
@@ -4994,6 +5617,7 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: 1,
+            unknown_outcome: false,
         };
         let (attended, waivers) = segment_gate(&task, shadow, false, ReportSource::Run);
         assert!(attended);
@@ -5019,6 +5643,7 @@ mod tests {
         let shadow = RevRun {
             mode: RevMode::Shadow,
             vocab: 1,
+            unknown_outcome: false,
         };
         let member = Member::bare(Mandate::new("clerk").tools(["email"]));
         let run = Run {
@@ -5400,6 +6025,8 @@ mod tests {
             unit: UnitState::first(RevRun::OFF, &mut RevCounters::default()),
             demoted: BTreeMap::new(),
             violations: 0,
+            unresolved: Unresolveds::new(),
+            shadow_pending: Unresolveds::new(),
         };
         let ask = ToolDecision::RequireApproval {
             reason: "ask".into(),
@@ -5460,6 +6087,13 @@ mod tests {
     const SHADOW: RevRun = RevRun {
         mode: RevMode::Shadow,
         vocab: 1,
+        unknown_outcome: false,
+    };
+
+    /// The mode of an opted-in run under an `Enforce` ceiling.
+    const ENFORCE: RevRun = RevRun {
+        mode: RevMode::Enforce,
+        ..SHADOW
     };
 
     /// Counters that hold only `units`.
@@ -5500,27 +6134,27 @@ mod tests {
         let mut outcome = ToolOutcome::ok("sent");
         outcome.class = Some(email);
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Asked.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Open));
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
         assert_eq!(tree.rev.pivot_asks, 0);
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Interrupted.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (2, Phase::Committed));
         assert_eq!((tree.rev.pivot_asks, tree.rev.units), (1, 2));
 
         // A person approved the call, so its recorded Ask was app load.
-        let step = UnitStep::start(&mut tree, slot, "email", true);
+        let step = UnitStep::start(&mut tree, slot, "email", true, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.rev.pivot_asks, tree.rev.units), (1, 3));
 
         let before = tree.unit;
-        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false);
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false, false);
         assert!(step.is_none());
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!(tree.unit, before);
@@ -5557,22 +6191,615 @@ mod tests {
         let mut classed = ToolOutcome::ok("sent");
         classed.class = Some(email);
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Asked.reached(&dropped));
         assert_eq!(tree.rev.unclassified_outcomes, 0);
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&dropped));
         assert_eq!(tree.rev.unclassified_outcomes, 1);
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
 
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&classed));
         assert_eq!(tree.rev.unclassified_outcomes, 1);
 
-        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false);
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&dropped));
         assert_eq!(tree.rev.unclassified_outcomes, 1);
+    }
+
+    /// Issue #3022. A run that passed the phase 2 patch folds the recorded
+    /// kind. A `NoEffect` error keeps the unit `Open`, where a run without
+    /// the patch reads it as `Unknown` and commits. An `Unknown` kind
+    /// commits in both.
+    #[test]
+    fn a_patched_run_folds_the_recorded_kind() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, OutcomeKind, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let email = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = Bound {
+            class: Some(email.clone()),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mut refused = ToolOutcome::error("refused");
+        refused.class = Some(email.clone());
+        refused.kind = Some(OutcomeKind::NoEffect);
+        let mut unknown = ToolOutcome::error("timed out");
+        unknown.class = Some(email);
+        unknown.kind = Some(OutcomeKind::Unknown);
+        for (patched, outcome, phase) in [
+            (true, &refused, Phase::Open),
+            (false, &refused, Phase::Committed),
+            (true, &unknown, Phase::Committed),
+            (false, &unknown, Phase::Committed),
+        ] {
+            let mode = RevRun {
+                unknown_outcome: patched,
+                ..SHADOW
+            };
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            tree.unit = UnitState::first(mode, &mut tree.rev);
+            let step = UnitStep::start(&mut tree, slot, "email", false, false);
+            UnitStep::finish(step, &mut tree, Path::Ran.reached(outcome));
+            assert_eq!(tree.unit.phase, phase, "{patched} {:?}", outcome.kind);
+        }
+    }
+
+    /// Hub M7. A run that passed the phase 2 patch fails the workflow task
+    /// on a recorded catch-all kind.
+    #[test]
+    #[should_panic(expected = "does not know")]
+    fn a_patched_run_fails_the_task_on_a_catch_all_kind() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Bound, OutcomeKind};
+        let bound = Bound {
+            class: None,
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let mode = RevRun {
+            unknown_outcome: true,
+            ..SHADOW
+        };
+        let mut tree = bare_tree();
+        tree.mode = mode;
+        tree.unit = UnitState::first(mode, &mut tree.rev);
+        let mut outcome = ToolOutcome::ok("sent");
+        outcome.kind = Some(OutcomeKind::Other);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
+        UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
+    }
+
+    /// The runs of issue #3027: each mode, with and without the phase 2
+    /// patch. Only the last two get a kind.
+    const MADE_RUNS: [(RevRun, bool); 5] = [
+        (RevRun::OFF, false),
+        (SHADOW, false),
+        (ENFORCE, false),
+        (
+            RevRun {
+                unknown_outcome: true,
+                ..SHADOW
+            },
+            true,
+        ),
+        (
+            RevRun {
+                unknown_outcome: true,
+                ..ENFORCE
+            },
+            true,
+        ),
+    ];
+
+    /// Issue #3027, one case for each outcome that the workflow makes for
+    /// a call that did not act. Under the patch each one is `NoEffect`. Any
+    /// other run gets no kind. The text stays the same in every run.
+    #[test]
+    fn each_refusal_that_the_workflow_makes_has_no_effect() {
+        use crate::authorization::AuthorizationRequest;
+        use crate::reversibility::OutcomeKind;
+        let asked = AuthorizationRequest::new("github");
+        for (mode, patched) in MADE_RUNS {
+            let cases = [
+                (
+                    CallEnd::Denied("no").outcome(mode),
+                    "denied by policy: no".to_owned(),
+                ),
+                (
+                    CallEnd::Rejected("wrong file").outcome(mode),
+                    "a reviewer rejected this call: wrong file".to_owned(),
+                ),
+                (
+                    CallEnd::Unreadable("not json").outcome(mode),
+                    "denied: the decision was not a readable approval (not json)".to_owned(),
+                ),
+                (
+                    CallEnd::TimedOut(30).outcome(mode),
+                    "denied: no approval arrived within 30s".to_owned(),
+                ),
+                (
+                    CallEnd::InterruptedApproval.outcome(mode),
+                    INTERRUPTED_APPROVAL.to_owned(),
+                ),
+                (
+                    CallEnd::InterruptedAuthorization.outcome(mode),
+                    INTERRUPTED_AUTHORIZATION.to_owned(),
+                ),
+            ];
+            for (outcome, text) in cases {
+                assert_eq!(outcome.content, ToolOutcome::error(&text).content);
+                assert!(outcome.is_error, "{text}");
+                let kind = patched.then_some(OutcomeKind::NoEffect);
+                assert_eq!(outcome.kind, kind, "{mode:?}: {text}");
+                assert_eq!(outcome.unknown, None, "{text}");
+            }
+            let refused = authorization_refused(mode, &asked, "no wait");
+            let mut bare = ToolOutcome::error(AUTHORIZATION_REQUIRED);
+            bare.content = asked.refusal("no wait");
+            assert_eq!(refused.content, bare.content);
+            assert_eq!(refused.kind, patched.then_some(OutcomeKind::NoEffect));
+        }
+    }
+
+    /// Issue #3027. A probe refusal of the pending gate is a Deny, so the
+    /// workflow makes the `NoEffect` outcome of a Deny for it.
+    #[test]
+    fn a_probe_refusal_of_the_pending_gate_has_no_effect() {
+        use crate::reversibility::OutcomeKind;
+        use crate::reversibility::kernel::{PendingEvent, PendingTool, fold_pending};
+        let entry = Unresolved {
+            signal: "tool_reconcile:0:0:c1".to_owned(),
+            step: 0,
+            call_id: "c1".to_owned(),
+            cause: UnknownCause::Timeout,
+        };
+        let pending = fold_pending(
+            PendingTool::default(),
+            PendingEvent::Outcome {
+                kind: OutcomeKind::Unknown,
+                mode: RevMode::Enforce,
+                entry,
+            },
+        );
+        let decision = pending_decision(ToolDecision::Allow, Some(&pending), "send_x", true);
+        let ToolDecision::Deny { reason } = decision else {
+            panic!("a probe refuses at once: {decision:?}");
+        };
+        let mode = RevRun {
+            unknown_outcome: true,
+            ..ENFORCE
+        };
+        let outcome = CallEnd::Denied(&reason).outcome(mode);
+        assert_eq!(outcome.kind, Some(OutcomeKind::NoEffect));
+        assert!(outcome.content.contains("tool_reconcile:0:0:c1"));
+    }
+
+    /// P4 (issue #3027). An interrupted call is `Unknown{Interrupted}` and
+    /// never reconcilable. A call that the turn recorded as confined or as
+    /// a trusted read is `NoEffect`. A call with no recorded class is
+    /// `Unknown`. The text is the old cancel text in every run.
+    #[test]
+    fn an_interrupted_call_is_unknown_unless_confined_or_a_trusted_read() {
+        use crate::reversibility::{Basis, OutcomeKind, Reversibility, UnknownOutcome};
+        use crate::tool::ToolEffect;
+        let app = CallClass::new(ToolEffect::Write, Reversibility::Clean, Basis::Declared);
+        let app_read = CallClass::new(ToolEffect::ReadOnly, Reversibility::Clean, Basis::Declared);
+        let read = CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        let mut confined = CallClass::new(
+            ToolEffect::Internal,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        confined.confined = true;
+        let unknown = Some(UnknownOutcome {
+            cause: UnknownCause::Interrupted,
+            reconcilable: false,
+            attempt: 1,
+        });
+        for (mode, patched) in MADE_RUNS {
+            for (class, kind, facts) in [
+                (None, OutcomeKind::Unknown, unknown),
+                (Some(&app), OutcomeKind::Unknown, unknown),
+                (Some(&app_read), OutcomeKind::Unknown, unknown),
+                (Some(&read), OutcomeKind::NoEffect, None),
+                (Some(&confined), OutcomeKind::NoEffect, None),
+            ] {
+                let outcome = interrupted_call(mode, class);
+                assert_eq!(
+                    outcome.content,
+                    ToolOutcome::error(INTERRUPTED_CALL).content
+                );
+                assert_eq!(outcome.kind, patched.then_some(kind), "{mode:?} {class:?}");
+                let facts = facts.filter(|_| patched);
+                assert_eq!(outcome.unknown, facts, "{mode:?} {class:?}");
+            }
+        }
+    }
+
+    /// Issue #3027. An inline delegation is `Effect` when its child
+    /// completes. Any other end is `Unknown`, with the cause `Interrupted`
+    /// when an interrupt ended the child.
+    #[test]
+    fn an_inline_delegation_has_the_kind_of_its_child_end() {
+        use crate::reversibility::OutcomeKind;
+        for (mode, patched) in MADE_RUNS {
+            let done = inline_outcome(mode, "{}".to_owned(), AgentStop::Completed, false);
+            assert!(!done.is_error);
+            assert_eq!(done.kind, patched.then_some(OutcomeKind::Effect));
+            for (interrupted, cause) in [
+                (false, UnknownCause::ToolError),
+                (true, UnknownCause::Interrupted),
+            ] {
+                let ended = inline_outcome(
+                    mode,
+                    "{}".to_owned(),
+                    AgentStop::StepsExhausted,
+                    interrupted,
+                );
+                assert!(ended.is_error);
+                assert_eq!(ended.kind, patched.then_some(OutcomeKind::Unknown));
+                let facts = ended.unknown.map(|facts| (facts.cause, facts.reconcilable));
+                assert_eq!(facts, patched.then_some((cause, false)), "{mode:?}");
+            }
+        }
+    }
+
+    /// Issue #3027. Under the patch an interrupted shared call lands
+    /// `Unknown`, which is P, and commits the unit. A call that the turn
+    /// recorded as a trusted read lands nothing.
+    #[test]
+    fn an_interrupted_shared_call_commits_the_unit() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, Phase, Reversibility};
+        use crate::tool::ToolEffect;
+        let email = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let read = CallClass::new(
+            ToolEffect::ReadOnly,
+            Reversibility::Clean,
+            Basis::HarnessVerified,
+        );
+        for (class, phase) in [(email, Phase::Committed), (read, Phase::Open)] {
+            let bound = Bound {
+                class: Some(class.clone()),
+                table: Gate::Allow,
+                refused: false,
+            };
+            let slot = Slot {
+                bound: Some(&bound),
+                class: Some(&class),
+                ..Slot::round(0, 0)
+            };
+            let mode = RevRun {
+                unknown_outcome: true,
+                ..SHADOW
+            };
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            tree.unit = UnitState::first(mode, &mut tree.rev);
+            let outcome = interrupted_call(mode, slot.class);
+            let step = UnitStep::start(&mut tree, slot, "tool", false, false);
+            UnitStep::finish(step, &mut tree, Path::Interrupted.reached(&outcome));
+            assert_eq!(tree.unit.phase, phase, "{class:?}");
+        }
+    }
+
+    /// Issue #3024. Only a run under `Enforce` that passed the phase 2
+    /// patch notes an unresolved call. A recorded `Unknown` keeps its
+    /// cause, and a derived one reads as `ToolError`. Any other kind adds
+    /// nothing.
+    #[test]
+    fn only_a_patched_enforce_run_notes_an_unresolved_call() {
+        use crate::reversibility::{OutcomeKind, UnknownCause, UnknownOutcome};
+        let enforce = RevRun {
+            mode: RevMode::Enforce,
+            vocab: 1,
+            unknown_outcome: true,
+        };
+        let mut timed_out = ToolOutcome::error("timed out");
+        timed_out.kind = Some(OutcomeKind::Unknown);
+        timed_out.unknown = Some(UnknownOutcome {
+            cause: UnknownCause::Timeout,
+            reconcilable: false,
+            attempt: 1,
+        });
+        let derived = ToolOutcome::error("no kind");
+        let mut sent = ToolOutcome::ok("sent");
+        sent.kind = Some(OutcomeKind::Effect);
+        let called = || Called {
+            tool: "send_x".to_owned(),
+            id: "c1".to_owned(),
+            step: 4,
+        };
+        let slot = Slot {
+            position: 2,
+            ..Slot::round(0, 7)
+        };
+        for (mode, outcome, cause) in [
+            (enforce, &timed_out, Some(UnknownCause::Timeout)),
+            (enforce, &derived, Some(UnknownCause::ToolError)),
+            (enforce, &sent, None),
+            (
+                RevRun {
+                    unknown_outcome: false,
+                    ..enforce
+                },
+                &timed_out,
+                None,
+            ),
+            (
+                RevRun {
+                    unknown_outcome: true,
+                    ..SHADOW
+                },
+                &timed_out,
+                None,
+            ),
+        ] {
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            note_unresolved(&mut tree, slot, called(), outcome);
+            let entry = tree
+                .unresolved
+                .get("send_x")
+                .and_then(|state| state.entries.first());
+            assert_eq!(entry.map(|entry| entry.cause), cause, "{mode:?}");
+            if let Some(entry) = entry {
+                assert_eq!(entry.signal, "tool_reconcile:7:2:c1");
+                assert_eq!(entry.step, 4);
+            }
+        }
+    }
+
+    /// Issue #3028. Only a `Shadow` run that passed the phase 2 patch folds
+    /// the shadow pending set. It reads a call that ran and an interrupted
+    /// call, as the `Enforce` state does. It never gates a call, and the
+    /// state of `Enforce` stays empty.
+    #[test]
+    fn only_a_patched_shadow_run_folds_the_shadow_set_and_it_never_gates() {
+        use crate::reversibility::{OutcomeKind, UnknownCause, UnknownOutcome};
+        let patched = RevRun {
+            unknown_outcome: true,
+            ..SHADOW
+        };
+        let mut timed_out = ToolOutcome::error("timed out");
+        timed_out.kind = Some(OutcomeKind::Unknown);
+        timed_out.unknown = Some(UnknownOutcome {
+            cause: UnknownCause::Timeout,
+            reconcilable: false,
+            attempt: 1,
+        });
+        let called = || Called {
+            tool: "send_x".to_owned(),
+            id: "c1".to_owned(),
+            step: 4,
+        };
+        let slot = Slot::round(0, 3);
+        assert!(shadows(patched));
+        for mode in [SHADOW, ENFORCE, RevRun::OFF] {
+            assert!(!shadows(mode), "{mode:?}");
+        }
+        assert!(!shadows(RevRun {
+            unknown_outcome: true,
+            ..ENFORCE
+        }));
+        for (path, held) in [
+            (Path::Ran, true),
+            (Path::Interrupted, true),
+            (Path::Own, false),
+            (Path::Asked, false),
+            (Path::Sent, false),
+        ] {
+            let mut tree = bare_tree();
+            tree.mode = patched;
+            note_shadow(&mut tree, slot, called(), &timed_out, path);
+            assert_eq!(pending::gates(&tree.shadow_pending, "send_x"), held);
+            assert!(tree.unresolved.is_empty(), "{path:?}");
+            if held {
+                let entry = &tree.shadow_pending["send_x"].entries[0];
+                assert_eq!(entry.signal, "tool_reconcile:3:0:c1");
+                assert_eq!(entry.cause, UnknownCause::Timeout);
+            }
+            assert_eq!(
+                pending_gate(&tree, "send_x", ToolDecision::Allow, false),
+                ToolDecision::Allow,
+                "a shadow entry never gates"
+            );
+        }
+        let mut tree = bare_tree();
+        tree.mode = SHADOW;
+        note_shadow(&mut tree, slot, called(), &timed_out, Path::Ran);
+        assert!(tree.shadow_pending.is_empty(), "no patch, no entry");
+    }
+
+    /// Issue #3028, hub section 1.3. A call counts in `pending_gates` only
+    /// when the pending gate asks and the table, the run rules and the app
+    /// layers allow. A pivot-rule Ask does not stop the count, and the
+    /// pivot Ask then counts nothing.
+    #[test]
+    fn a_pending_gate_counts_only_when_no_other_term_adds_load() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Reversibility};
+        use crate::tool::ToolEffect;
+        let send = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = |table, refused| Bound {
+            class: Some(send.clone()),
+            table,
+            refused,
+        };
+        let allowed = bound(Gate::Allow, false);
+        let asked = bound(Gate::Ask, false);
+        let refused = bound(Gate::Allow, true);
+        let ask = ToolDecision::RequireApproval {
+            reason: "app".to_owned(),
+        };
+        let allow = ToolDecision::Allow;
+        for (bound, decision, pending, probe, counted) in [
+            (Some(&allowed), &allow, true, false, true),
+            (Some(&allowed), &allow, false, false, false),
+            (Some(&allowed), &allow, true, true, false),
+            (Some(&allowed), &ask, true, false, false),
+            (Some(&asked), &allow, true, false, false),
+            (Some(&refused), &allow, true, false, false),
+            (None, &allow, true, false, false),
+        ] {
+            let mut tree = bare_tree();
+            let slot = Slot {
+                bound,
+                ..Slot::round(0, 0)
+            };
+            let sole = pending_load(&mut tree, slot, decision, pending, probe);
+            assert_eq!(sole, counted, "{bound:?} {decision:?} {pending} {probe}");
+            assert_eq!(tree.rev.pending_gates, u64::from(counted));
+        }
+
+        // The unit is committed, so the pivot rule asks too. The pending
+        // gate wins, and the pivot Ask counts nothing.
+        for mode in [SHADOW, ENFORCE] {
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            tree.unit = UnitState::first(mode, &mut tree.rev);
+            tree.unit.phase = crate::reversibility::Phase::Committed;
+            let slot = Slot {
+                bound: Some(&allowed),
+                ..Slot::round(0, 0)
+            };
+            let sole = pending_load(&mut tree, slot, &allow, true, false);
+            let decision = park(&mut tree, slot, ToolDecision::Allow, sole);
+            if mode == ENFORCE {
+                assert!(matches!(decision, ToolDecision::RequireApproval { .. }));
+            } else {
+                let step = UnitStep::start(&mut tree, slot, "send_x", false, sole);
+                assert!(step.is_some());
+            }
+            assert_eq!(
+                (tree.rev.pending_gates, tree.rev.pivot_asks),
+                (1, 0),
+                "{mode:?}"
+            );
+        }
+    }
+
+    /// Issue #3028. The unit fold counts each `Unknown` outcome by its
+    /// cause, in a run that passed the phase 2 patch. A derived `Unknown`
+    /// counts as `tool_error`. Any other run, and any other kind, counts
+    /// nothing.
+    #[test]
+    fn the_fold_counts_each_unknown_outcome_by_its_cause() {
+        use crate::reversibility::{OutcomeKind, UnknownCause, UnknownOutcome};
+        let patched = |mode: RevRun| RevRun {
+            unknown_outcome: true,
+            ..mode
+        };
+        let unknown = |cause| {
+            let mut outcome = ToolOutcome::error("in doubt");
+            outcome.kind = Some(OutcomeKind::Unknown);
+            outcome.unknown = Some(UnknownOutcome {
+                cause,
+                reconcilable: false,
+                attempt: 1,
+            });
+            outcome
+        };
+        let rerun = unknown(UnknownCause::Rerun);
+        let interrupted = unknown(UnknownCause::Interrupted);
+        let derived = ToolOutcome::error("no kind");
+        let mut sent = ToolOutcome::ok("sent");
+        sent.kind = Some(OutcomeKind::Effect);
+        let mut rev = RevCounters::default();
+        for mode in [patched(SHADOW), patched(ENFORCE)] {
+            count_unknown(mode, &Path::Ran.reached(&rerun), &mut rev);
+            count_unknown(mode, &Path::Interrupted.reached(&interrupted), &mut rev);
+            count_unknown(mode, &Path::Own.reached(&derived), &mut rev);
+            count_unknown(mode, &Path::Ran.reached(&sent), &mut rev);
+            count_unknown(mode, &Path::Asked.reached(&rerun), &mut rev);
+        }
+        assert_eq!(
+            serde_json::to_value(rev.unknown).unwrap(),
+            serde_json::json!({"rerun": 2, "interrupted": 2, "tool_error": 2})
+        );
+        let mut none = RevCounters::default();
+        for mode in [SHADOW, ENFORCE, RevRun::OFF] {
+            count_unknown(mode, &Path::Ran.reached(&rerun), &mut none);
+            count_unknown(mode, &Path::Ran.reached(&derived), &mut none);
+        }
+        assert!(none.is_empty(), "{none:?}");
+    }
+
+    /// Issue #3027. A failed sweep is `Unknown` with the
+    /// cause `ToolError`. It takes the sent path, and the fold and the
+    /// counters read its kind. A started sweep stays one opaque step.
+    #[test]
+    fn a_failed_sweep_counts_as_an_unknown_outcome() {
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::kernel::Landed;
+        use crate::reversibility::landing::landed;
+        use crate::reversibility::{Basis, Bound, Reversibility};
+        let draws = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let bound = Bound {
+            class: Some(draws),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        for mode in [SHADOW, ENFORCE] {
+            let mode = RevRun {
+                unknown_outcome: true,
+                ..mode
+            };
+            let failed = made::mark(
+                mode,
+                ToolOutcome::error("the sweep failed: boom"),
+                Made::InDoubt(UnknownCause::ToolError),
+            );
+            let acted = made::mark(mode, ToolOutcome::ok("{}"), Made::Acted);
+            assert_eq!(landed(&Path::Sent.reached(&failed), mode), Landed::Unknown);
+            assert_eq!(landed(&Path::Sent.reached(&acted), mode), Landed::Effect);
+            let mut tree = bare_tree();
+            tree.mode = mode;
+            tree.unit = UnitState::first(mode, &mut tree.rev);
+            for outcome in [&failed, &acted] {
+                let step = UnitStep::start(&mut tree, slot, SWEEP_TOOL, false, false);
+                UnitStep::finish(step, &mut tree, Path::Sent.reached(outcome));
+            }
+            assert_eq!(tree.rev.unknown.tool_error, 1, "{mode:?}");
+            assert_eq!(tree.rev.opaque_steps, 2, "{mode:?}");
+        }
     }
 
     /// Issue #3003. Under `Enforce` the workflow parks a pivot-rule Ask
@@ -5587,6 +6814,7 @@ mod tests {
         const ENFORCE: RevRun = RevRun {
             mode: RevMode::Enforce,
             vocab: 1,
+            unknown_outcome: false,
         };
         let email = CallClass::new(
             ToolEffect::External,
@@ -5609,21 +6837,22 @@ mod tests {
         outcome.class = Some(email);
 
         assert_eq!(
-            park(&mut tree, slot, ToolDecision::Allow),
+            park(&mut tree, slot, ToolDecision::Allow, false),
             ToolDecision::Allow
         );
-        let step = UnitStep::start(&mut tree, slot, "email", false);
+        let step = UnitStep::start(&mut tree, slot, "email", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
 
-        let ToolDecision::RequireApproval { reason } = park(&mut tree, slot, ToolDecision::Allow)
+        let ToolDecision::RequireApproval { reason } =
+            park(&mut tree, slot, ToolDecision::Allow, false)
         else {
             panic!("the second pivot parks");
         };
         assert!(reason.starts_with("point of no return: approving ends unit 1"));
         assert_eq!(tree.rev.pivot_asks, 1);
         // `Approve` and `Edit` both run the call through `approved_call`.
-        let step = UnitStep::start(&mut tree, slot, "email", true);
+        let step = UnitStep::start(&mut tree, slot, "email", true, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (2, Phase::Committed));
         assert_eq!(
@@ -5634,7 +6863,7 @@ mod tests {
         let app = ToolDecision::RequireApproval {
             reason: "the app asks".to_owned(),
         };
-        let ToolDecision::RequireApproval { reason } = park(&mut tree, slot, app) else {
+        let ToolDecision::RequireApproval { reason } = park(&mut tree, slot, app, false) else {
             panic!("an app Ask stays an Ask");
         };
         assert!(reason.starts_with("point of no return: approving ends unit 2"));
@@ -5643,7 +6872,7 @@ mod tests {
 
         // A slot with no bound is a run with the mode `Off`.
         assert_eq!(
-            park(&mut tree, Slot::round(0, 0), ToolDecision::Allow),
+            park(&mut tree, Slot::round(0, 0), ToolDecision::Allow, false),
             ToolDecision::Allow
         );
     }
@@ -5658,6 +6887,7 @@ mod tests {
         const ENFORCE: RevRun = RevRun {
             mode: RevMode::Enforce,
             vocab: 1,
+            unknown_outcome: false,
         };
         let local = CallClass::new(
             ToolEffect::Internal,
@@ -5680,10 +6910,10 @@ mod tests {
         let app = ToolDecision::RequireApproval {
             reason: "the app asks".to_owned(),
         };
-        assert_eq!(park(&mut tree, slot, app.clone()), app);
+        assert_eq!(park(&mut tree, slot, app.clone(), false), app);
         let mut outcome = ToolOutcome::ok("noted");
         outcome.class = Some(local);
-        let step = UnitStep::start(&mut tree, slot, "email", true);
+        let step = UnitStep::start(&mut tree, slot, "email", true, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
         assert_eq!((tree.rev.units, tree.rev.pivot_asks), (1, 0));
@@ -5732,19 +6962,19 @@ mod tests {
             )])
         };
 
-        let step = UnitStep::start(&mut tree, slot, "notes", false);
+        let step = UnitStep::start(&mut tree, slot, "notes", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Committed));
         assert_eq!(tree.demoted, entry(1));
         assert_eq!((tree.violations, tree.rev.violations), (1, 1));
 
-        let step = UnitStep::start(&mut tree, slot, "notes", false);
+        let step = UnitStep::start(&mut tree, slot, "notes", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Breached));
         assert_eq!(tree.demoted, entry(2));
         assert_eq!((tree.violations, tree.rev.violations), (2, 2));
 
-        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "notes", false);
+        let step = UnitStep::start(&mut tree, Slot::round(0, 0), "notes", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!(tree.demoted, entry(2));
         assert_eq!(tree.violations, 2);
@@ -5781,7 +7011,7 @@ mod tests {
             Reversibility::Irreversible,
             Basis::Declared,
         ));
-        let step = UnitStep::start(&mut tree, slot, "send", false);
+        let step = UnitStep::start(&mut tree, slot, "send", false, false);
         UnitStep::finish(step, &mut tree, Path::Ran.reached(&outcome));
         assert_eq!((tree.unit.seq, tree.unit.phase), (1, Phase::Breached));
         assert_eq!(
@@ -5863,6 +7093,7 @@ mod tests {
         tree.mode = RevRun {
             mode: RevMode::Enforce,
             vocab: 1,
+            unknown_outcome: false,
         };
         tree.demoted.insert(
             "native:send".to_owned(),
@@ -5916,6 +7147,7 @@ mod tests {
         let enforce = RevRun {
             mode: RevMode::Enforce,
             vocab: 1,
+            unknown_outcome: false,
         };
         let demoted = |mode| {
             let mut tree = bare_tree();
@@ -6006,6 +7238,7 @@ mod tests {
         let enforce = RevRun {
             mode: RevMode::Enforce,
             vocab: 1,
+            unknown_outcome: false,
         };
         let denied = |decision: &ToolDecision| matches!(decision, ToolDecision::Deny { reason } if reason == RECEIVER_READ_ONLY);
 
@@ -6285,6 +7518,8 @@ mod tests {
             unit: UnitState::first(RevRun::OFF, &mut RevCounters::default()),
             demoted: BTreeMap::new(),
             violations: 0,
+            unresolved: Unresolveds::new(),
+            shadow_pending: Unresolveds::new(),
         }
     }
 
@@ -6835,5 +8070,35 @@ mod tests {
             "the durable agent \"researcher\" gave no answer: \
              a person interrupted this op while it waited for the reply"
         );
+    }
+
+    /// A state-memory refusal keeps the text of before issue #3012. The
+    /// text reaches the input of the next model turn, so a strict replay
+    /// of an older history compares it.
+    #[test]
+    fn a_refused_state_memory_edit_records_the_text_of_before() {
+        let labels = BTreeSet::new();
+        let mut full = MemoryBlock::new("memory", "notes", 4);
+        full.entries.push("tea".to_owned());
+        let cases = [
+            (
+                json!({"action": "replace", "block": "memory", "old": "milk", "text": "x"}),
+                "[Tool] no entry in \"memory\" contains \"milk\"",
+            ),
+            (
+                json!({"action": "add", "block": "nope", "text": "x"}),
+                "[Tool] no memory block \"nope\"; the blocks are [\"memory\"]",
+            ),
+        ];
+        for (arguments, text) in cases {
+            let call = ToolCall {
+                id: "c1".to_owned(),
+                name: "memory".to_owned(),
+                arguments,
+            };
+            let mut blocks = vec![full.clone()];
+            let outcome = state_memory_edit(&mut blocks, &call, &labels);
+            assert_eq!(outcome, ToolOutcome::error(text), "{text}");
+        }
     }
 }

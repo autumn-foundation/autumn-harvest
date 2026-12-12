@@ -563,3 +563,223 @@ async fn the_answer_check_reads_the_task_tenant() {
     let error = other.error.unwrap_or_default();
     assert!(error.contains("other_tenant"), "{error}");
 }
+
+/// A model that calls `send` once in each of its first four turns, then
+/// answers. It reads the count of tool results, so a replay asks the same.
+#[derive(Debug)]
+struct SendFourTimes;
+
+impl autumn_harvest_agent::AgentModel for SendFourTimes {
+    fn chat<'a>(
+        &'a self,
+        request: &'a autumn_harvest_agent::ChatRequest,
+    ) -> BoxFuture<'a, Result<autumn_harvest_agent::ChatResponse, AgentError>> {
+        use autumn_harvest_agent::{ChatResponse, StopReason, TokenUsage};
+        let done = request
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter(|part| matches!(part, ContentPart::ToolResult { .. }))
+            .count();
+        let reply = if done < 4 {
+            ChatResponse {
+                content: vec![ContentPart::ToolCall {
+                    id: format!("s{}", done + 1),
+                    name: "send".to_owned(),
+                    arguments: json!({ "to": done }),
+                }],
+                stop_reason: StopReason::ToolUse,
+                usage: TokenUsage::new(3, 0),
+            }
+        } else {
+            ChatResponse {
+                content: vec![ContentPart::Text("sent".to_owned())],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::new(2, 0),
+            }
+        };
+        Box::pin(std::future::ready(Ok(reply)))
+    }
+}
+
+/// The reason of the approval notice of the wait `signal` of `exec`, once
+/// the run has scheduled it.
+async fn notice_reason(handle: &HarvestSqlite, exec: ExecutionId, signal: &str) -> String {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let found = handle
+            .history(exec)
+            .await
+            .expect("history")
+            .into_iter()
+            .find_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. }
+                    if name == "agent_approval_notice" && input["signal"] == signal =>
+                {
+                    input["reason"].as_str().map(str::to_owned)
+                }
+                _ => None,
+            });
+        if let Some(reason) = found {
+            return reason;
+        }
+        assert!(Instant::now() < deadline, "no notice for {signal}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Post `body` to `path` under the API mount, and return the status.
+async fn post_status(client: &TestClient, path: &str, body: &Value) -> u16 {
+    client
+        .post(&format!("/harvest{path}"))
+        .json(body)
+        .send()
+        .await
+        .status
+        .as_u16()
+}
+
+/// An agent under an `Enforce` ceiling with one `send` tool that asks.
+/// The first run of `send` fails after it may have acted. Each run counts
+/// in `sends`.
+fn flaky_send_harness(sends: Arc<std::sync::atomic::AtomicUsize>) -> AgentHarness {
+    use autumn_harvest_agent::{ErrorKind, FnTool, Rule, ToolEffect, ToolRules};
+    let send = FnTool::new("send", "Send it.", json!({"type": "object"}), move |_| {
+        let run = sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            if run == 0 {
+                Err(AgentError::new(ErrorKind::Tool, "the connection reset"))
+            } else {
+                Ok(json!("sent"))
+            }
+        }
+    })
+    .effect(ToolEffect::Write)
+    .shared();
+    AgentHarness::new(Arc::new(SendFourTimes))
+        .tool(send)
+        .policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Ask),
+        ))
+        .reversibility_ceiling(autumn_harvest_agent::RevMode::Enforce)
+        .expect("phase 2 allows an Enforce ceiling")
+}
+
+/// The result of `exec` once the run has ended.
+async fn ended(handle: &HarvestSqlite, exec: ExecutionId) -> WorkflowResult {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let result = handle.result(exec).await.unwrap();
+        if result.state != WorkflowResultState::Running {
+            return result;
+        }
+        assert!(Instant::now() < deadline, "the run did not end");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Phase 2 record section 9, on SQLite (issue #3029).
+///
+/// Under `Enforce`, a call with an unknown outcome leaves a pending entry.
+/// A forged `tool_reconcile` `Landed` on the SQLite signal route gets
+/// `403`, and the next call of the tool still names the entry. The same
+/// `Landed` on the `reconcile` route lifts it. The recorded answer names
+/// the audit actor in `answered_by`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reconcile_route_lifts_a_pending_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let client = boot(dir.path(), flaky_send_harness(Arc::clone(&sends)));
+    let handle = handle_of(&client);
+    let mut task = AgentTask::new("Send it four times.");
+    task.reversibility = Some(autumn_harvest_agent::RevMode::Enforce);
+    let exec = handle
+        .start(
+            WORKFLOW_NAME,
+            serde_json::to_value(&task).unwrap(),
+            StartOptions::default(),
+        )
+        .await
+        .unwrap()
+        .exec_id;
+    let approve = |round: u32| {
+        let signal = format!("tool_approval:{round}:0:s{}", round + 1);
+        let path = format!("/workflows/{exec}/agent-answers/approval/{signal}");
+        (signal, path)
+    };
+    let entry = "tool_reconcile:0:0:s1";
+    let forged = json!({ "verdict": "landed", "answered_by": "forged" });
+
+    let (signal, path) = approve(0);
+    let reason = notice_reason(&handle, exec, &signal).await;
+    assert!(!reason.contains("tool_reconcile:"), "{reason}");
+    assert_eq!(
+        post_status(&client, &path, &json!({"verdict": "approve"})).await,
+        202
+    );
+
+    // The first send failed after it may have acted, so it pends.
+    let (signal, path) = approve(1);
+    let reason = notice_reason(&handle, exec, &signal).await;
+    assert!(reason.contains(entry), "{reason}");
+    for forge in [
+        format!("/workflows/{exec}/signal/{entry}"),
+        format!("/workflows/by-id/{WORKFLOW_NAME}/any/signal/{entry}"),
+    ] {
+        assert_eq!(post_status(&client, &forge, &forged).await, 403, "{forge}");
+    }
+    assert_eq!(
+        post_status(&client, &path, &json!({"verdict": "approve"})).await,
+        202
+    );
+
+    // The entry stays after the forge.
+    let (signal, path) = approve(2);
+    let reason = notice_reason(&handle, exec, &signal).await;
+    assert!(reason.contains(entry), "a forge lifts nothing: {reason}");
+    let answer = format!("/workflows/{exec}/agent-answers/reconcile/{entry}");
+    assert_eq!(post_status(&client, &answer, &forged).await, 202);
+    assert_eq!(
+        post_status(&client, &path, &json!({"verdict": "approve"})).await,
+        202
+    );
+
+    // The answer lifts it at the next call of the tool.
+    let (signal, path) = approve(3);
+    let reason = notice_reason(&handle, exec, &signal).await;
+    assert!(
+        !reason.contains("tool_reconcile:"),
+        "the answer lifts it: {reason}"
+    );
+    assert_eq!(
+        post_status(&client, &path, &json!({"verdict": "approve"})).await,
+        202
+    );
+
+    let result = ended(&handle, exec).await;
+    assert_eq!(
+        result.state,
+        WorkflowResultState::Completed,
+        "{:?}",
+        result.error
+    );
+    assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 4);
+    let answers: Vec<Value> = handle
+        .history(exec)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            WorkflowEvent::SignalReceived {
+                signal_name,
+                payload,
+            } if signal_name == entry => Some(payload),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        vec![json!({ "verdict": "landed", "answered_by": "anonymous" })],
+        "the recorded answer names the actor"
+    );
+}

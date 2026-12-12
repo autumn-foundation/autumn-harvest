@@ -34,9 +34,12 @@ use crate::policy::{
 };
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
+use crate::reversibility::kernel::{CallPath, may_execute, refused_path};
+use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
 use crate::reversibility::{
-    CallClass, CeilingRefused, Modifiers, RevMode, RevTurn, Waiver, WaiverRefused, check_ceiling,
-    check_waiver, recheck, recorded_class, waived, with_run_rules, with_table,
+    BASE_VOCAB, CallClass, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind,
+    ReconcileRequest, Reconciled, RevMode, RevTurn, Waiver, WaiverRefused, check_ceiling,
+    check_waiver, confined, recheck, recorded_class, waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -86,7 +89,46 @@ pub const DEFAULT_MODEL_TIMEOUT: Duration = Duration::from_mins(13);
 ///
 /// It is below the 10-minute `start_to_close` of `agent_tool_call`. A slow
 /// tool therefore gives the model an error result, and the run goes on.
+/// The deadline of the attempt also bounds the call, less
+/// [`SAVE_RESERVE`]. A slow tool that is not confined is an unknown outcome
+/// (issue #3018).
 pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_mins(9);
+
+/// The time that a tool call keeps before the deadline of its attempt for
+/// the workspace save: one minute (issue #3018).
+///
+/// The open and the execute of a call end at the deadline less this
+/// reserve. A timeout of the harness therefore fires before
+/// `start_to_close`, which would fail the run. The save then uses the
+/// reserve. A deadline shorter than four reserves keeps a quarter of the
+/// time left instead, so the tool still gets most of it.
+pub const SAVE_RESERVE: Duration = Duration::from_mins(1);
+
+/// The note that leads the result of a call whose workspace save failed
+/// (issue #3019, P2).
+///
+/// The tool ran and returned its output, but the store did not keep its
+/// file changes. The head does not move, so the next call reads the
+/// workspace as before this call. Only a tool that is not confined gets the
+/// note. A confined call runs again instead.
+pub const NOT_SAVED_NOTE: &str = "[workspace] The file changes of this call were not saved; the workspace is as before the call.";
+
+/// The most time that a timed-out tool gets to stop after its cancellation
+/// fires: 10 seconds (issue #3018).
+///
+/// The grace is also at most a quarter of the budget of the call, so it
+/// always ends inside [`SAVE_RESERVE`]. The harness drops the call after
+/// it.
+pub(crate) const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// The time that a tool call keeps after its save to report its result
+/// before the deadline: 5 seconds (issue #3018).
+pub(crate) const REPORT_RESERVE: Duration = Duration::from_secs(5);
+
+/// The time that a reconcile leaves before the deadline of its attempt
+/// (issue #3023). It is the cancel grace and the report reserve, because
+/// [`bounded`] can use the full grace after the budget ends.
+const RECONCILE_RESERVE: Duration = CANCEL_GRACE.saturating_add(REPORT_RESERVE);
 
 /// The default time budget of the policy for all tool calls of one turn: one
 /// minute.
@@ -178,6 +220,9 @@ pub struct AgentHarness {
     /// The highest reversibility mode that a run of this worker may use
     /// (issue #2997). It is `Off` unless the app raises it.
     reversibility_ceiling: RevMode,
+    /// The re-run guard of a tool call is off (issue #3020). It is `false`
+    /// unless the app sets it.
+    rerun_in_doubt: bool,
     /// The app-level operator waivers (issue #3001). A task waiver counts
     /// only when this list or a registered profile holds an equal one.
     waivers: Vec<Waiver>,
@@ -209,6 +254,7 @@ impl AgentHarness {
             score_timeout: DEFAULT_SCORE_TIMEOUT,
             overlays: None,
             reversibility_ceiling: RevMode::Off,
+            rerun_in_doubt: false,
             waivers: Vec::new(),
             tools: Vec::new(),
             policy: Arc::new(AllowAll),
@@ -240,13 +286,34 @@ impl AgentHarness {
     /// `Off`. Raise it only after the workers of the previous release
     /// drain, because an opted-in run then records a new patch marker.
     ///
+    /// The ceiling allows `Off`, `Shadow` and `Enforce` (issue #3031).
+    /// Under `Enforce` a class with a basis other than `HarnessVerified`
+    /// still reads `Irreversible`, because the clamp stays until phase 3.
+    /// Turn `Enforce` on only from shadow data.
+    ///
     /// # Errors
     ///
-    /// Refuses `Enforce` until phase 2 of issue #2972 lands (issue #3031),
-    /// because outcome kinds first exist there. Refuses `Unknown` always.
+    /// Refuses `Unknown` always, because it is a mode of a newer release.
     pub fn reversibility_ceiling(mut self, mode: RevMode) -> Result<Self, CeilingRefused> {
         self.reversibility_ceiling = check_ceiling(mode)?;
         Ok(self)
+    }
+
+    /// Run a tool call again after a re-dispatch, even when its earlier
+    /// start may have acted (issue #3020).
+    ///
+    /// A crash, a reclaim, a lease giveback or a redrive can start a tool
+    /// call again. By default the harness then runs only a call whose
+    /// repeat is safe: a confined tool, a trusted read or an idempotent
+    /// tool. Any other call ends as an unknown outcome with the cause
+    /// `Rerun`, and the model reads [`OUTCOME_UNKNOWN`].
+    ///
+    /// Set `true` only for an app that relies on at-least-once tool runs.
+    /// The guard then stays off in every mode, and a write can run twice.
+    #[must_use]
+    pub const fn rerun_in_doubt(mut self, rerun: bool) -> Self {
+        self.rerun_in_doubt = rerun;
+        self
     }
 
     /// The reversibility ceiling of the worker. It is never `Unknown`.
@@ -604,6 +671,10 @@ impl AgentHarness {
     }
 
     /// Set the time budget of one tool call.
+    ///
+    /// The open of the workspace, the execute and the save each get it. The
+    /// deadline of the attempt, less [`SAVE_RESERVE`], can end the open and
+    /// the execute sooner (issue #3018).
     #[must_use]
     pub const fn tool_timeout(mut self, timeout: Duration) -> Self {
         self.tool_timeout = timeout;
@@ -1688,6 +1759,17 @@ impl AgentHarness {
     /// [`ToolContext::deadline`]. A tool that ignores them runs as under
     /// [`tool_call`](Self::tool_call).
     ///
+    /// The open and the execute end at the deadline less [`SAVE_RESERVE`],
+    /// and the save ends inside the deadline (issue #3018). At the end of
+    /// its budget the call gets its own cancellation and a short grace, and
+    /// is then dropped. The outcome of a timed-out call is `Unknown`, unless
+    /// its tool is confined or a trusted read. The model then reads
+    /// [`OUTCOME_UNKNOWN`], in every mode.
+    ///
+    /// It is the first start of the call. A backend that counts the earlier
+    /// starts of the activity calls
+    /// [`tool_call_with_starts`](Self::tool_call_with_starts) instead.
+    ///
     /// # Errors
     ///
     /// The errors of [`tool_call`](Self::tool_call).
@@ -1696,6 +1778,34 @@ impl AgentHarness {
         request: ToolCallRequest,
         cancel: CancellationToken,
         deadline: Option<tokio::time::Instant>,
+    ) -> Result<ToolOutcome, String> {
+        self.tool_call_with_starts(request, cancel, deadline, 0)
+            .await
+    }
+
+    /// Run one tool call after `earlier_starts` earlier starts of its
+    /// activity (issue #3020).
+    ///
+    /// `agent_tool_call` passes `ActivityContext::earlier_starts`. The tool
+    /// reads `earlier_starts + 1` in [`ToolContext::attempt`].
+    ///
+    /// A re-run whose earlier start may have acted does not run. That is a
+    /// call with an earlier start whose tool is not confined, not a trusted
+    /// read and not idempotent. Its outcome is `Unknown` with the cause
+    /// `Rerun`, in every mode, and the model reads [`OUTCOME_UNKNOWN`].
+    /// A harness check that refuses a call with an earlier start gives the
+    /// same outcome. Only a confined tool or a trusted read keeps basis 1.
+    /// [`rerun_in_doubt`](Self::rerun_in_doubt) turns the guard off.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`tool_call`](Self::tool_call).
+    pub async fn tool_call_with_starts(
+        &self,
+        request: ToolCallRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+        earlier_starts: u32,
     ) -> Result<ToolOutcome, String> {
         let mut builtins = self.builtins_labelled(
             request.memory_scope.as_ref(),
@@ -1706,15 +1816,20 @@ impl AgentHarness {
             builtins.push(Arc::new(SkillTool));
         }
         let name = &request.call.name;
+        // Only an opted-in call or a fault path records a kind (M9, issues
+        // #3017, #3018 and #3019). A request with no `rev` that meets no
+        // fault then keeps the bytes of its outcome.
+        let opted_in = request.rev.is_some();
         // A second check of the mandate. The decision and the call can run on
         // workers with different tool lists.
         if !permits(&builtins, request.allowed_tools.as_ref(), name) {
-            return Ok(
-                self.error_outcome(&format!("the tool {name:?} is not in this agent's mandate"))
-            );
+            let refusal =
+                self.error_outcome(&format!("the tool {name:?} is not in this agent's mandate"));
+            return Ok(self.unresolved(refusal, opted_in, name, earlier_starts));
         }
         let Some(tool) = self.visible(&builtins).find(|tool| tool.name() == name) else {
-            return Ok(self.error_outcome(&format!("unknown tool {name:?}")));
+            let refusal = self.error_outcome(&format!("unknown tool {name:?}"));
+            return Ok(self.unresolved(refusal, opted_in, name, earlier_starts));
         };
         // An opted-in call records the live class on each outcome once the
         // tool resolves, a refusal and an error included (issue #3000). It
@@ -1723,28 +1838,215 @@ impl AgentHarness {
             .rev
             .as_ref()
             .map(|rev| recorded_class(Some(tool), rev.vocab));
-        let mut outcome = self
-            .resolved_call(tool, live.as_ref(), request, cancel, deadline)
+        let started = Started {
+            cancel,
+            deadline,
+            earlier_starts,
+        };
+        let ended = self
+            .resolved_call(tool, live.as_ref(), request, started)
             .await?;
+        let mut outcome = ended.outcome;
+        // The timeout (P1, issue #3018), the failed save (P2, issue #3019)
+        // and the refused re-run (P3, issue #3020) are fault paths. They
+        // record their kind in every mode (M9).
+        // A call with no opt-in reads the class of its tool for the trusted
+        // bases, and records no class.
+        let fault = ended.fault;
+        let judged = live
+            .clone()
+            .or_else(|| fault.then(|| recorded_class(Some(tool), BASE_VOCAB)));
+        if let Some(class) = judged.as_ref().filter(|_| opted_in || fault) {
+            let (kind, unknown) = classified(
+                ended.path,
+                Some(class),
+                refusal_trusted(tool),
+                tool.reconciles(),
+                ended.attempt,
+            );
+            let unknown_text = matches!(ended.path, CallPath::Timeout | CallPath::Rerun);
+            if unknown_text && kind == OutcomeKind::Unknown {
+                outcome.content = self.unknown_content(tool.name());
+            }
+            outcome.kind = Some(kind);
+            outcome.unknown = unknown;
+        }
         outcome.class = live;
-        fit_classified(&mut outcome, self.max_result_bytes);
+        fit_recorded(&mut outcome, self.max_result_bytes);
         Ok(outcome)
+    }
+
+    /// The outcome of a refusal of a call to `tool` before the tool
+    /// resolves: the mandate or an unknown name. It records no class.
+    ///
+    /// On a first start an opted-in call records `NoEffect` by basis 1
+    /// (issue #3017). After an earlier start no tool proves the repeat safe.
+    /// That start may have acted, so the refusal is the fault path P3, in
+    /// every mode.
+    fn unresolved(
+        &self,
+        mut refusal: ToolOutcome,
+        opted_in: bool,
+        tool: &str,
+        earlier_starts: u32,
+    ) -> ToolOutcome {
+        let path = refused_path(self.doubted(earlier_starts), false, false);
+        if path == CallPath::Rerun {
+            let (kind, unknown) =
+                classified(path, None, false, false, earlier_starts.saturating_add(1));
+            refusal = self.error_outcome(RERUN_REFUSAL);
+            refusal.content = self.unknown_content(tool);
+            refusal.kind = Some(kind);
+            refusal.unknown = unknown;
+        } else {
+            refusal.kind = opted_in.then_some(OutcomeKind::NoEffect);
+        }
+        fit_recorded(&mut refusal, self.max_result_bytes);
+        refusal
+    }
+
+    /// The earlier starts that the re-run guard reads: 0 when
+    /// [`rerun_in_doubt`](Self::rerun_in_doubt) turns the guard off.
+    const fn doubted(&self, earlier_starts: u32) -> u32 {
+        if self.rerun_in_doubt {
+            0
+        } else {
+            earlier_starts
+        }
     }
 
     /// Run one call whose tool resolved to `tool`. `live` is the live class
     /// of an opted-in call.
     ///
     /// The second checks of the decision run first. The reversibility
-    /// re-check runs last, before `execute` (issue #3000).
+    /// re-check runs last among them (issue #3000). A refusal after an
+    /// earlier start ends as a refused re-run, unless the harness holds each
+    /// change of the tool. The re-run guard then runs before the open of the
+    /// workspace (issue #3020). The result names the arm that ended the call,
+    /// for its outcome kind (issue #3017).
     async fn resolved_call(
         &self,
         tool: &dyn Tool,
         live: Option<&CallClass>,
         request: ToolCallRequest,
-        cancel: CancellationToken,
-        deadline: Option<tokio::time::Instant>,
-    ) -> Result<ToolOutcome, String> {
+        started: Started,
+    ) -> Result<Ended, String> {
+        let Started {
+            cancel,
+            deadline,
+            earlier_starts,
+        } = started;
+        let attempt = earlier_starts.saturating_add(1);
+        if let Some(refused) = self.second_checks(tool, live, &request) {
+            let class = live
+                .cloned()
+                .unwrap_or_else(|| recorded_class(Some(tool), BASE_VOCAB));
+            let doubted = self.doubted(earlier_starts);
+            if refused_path(doubted, class.confined, trusted_read(&class)) == CallPath::Rerun {
+                return Ok(Ended::rerun(self.error_outcome(RERUN_REFUSAL), attempt));
+            }
+            return Ok(refused);
+        }
         let call = request.call;
+        // A built-in wins a name clash, so this is the skill tool.
+        if let Some(lookup) = request.skill.filter(|_| tool.name() == LOAD_SKILL_TOOL) {
+            return Ok(self.skill_outcome(lookup, &call.arguments));
+        }
+        // A re-dispatch runs the call again (P3, issue #3020). The earlier
+        // start may have acted, so only a safe repeat runs. The guard runs
+        // before the open, so a refused re-run loads no workspace.
+        if !self.may_run_again(tool, live, earlier_starts) {
+            return Ok(Ended::rerun(self.error_outcome(RERUN_REFUSAL), attempt));
+        }
+        // A read-only run can read the files but never moves the head. A call
+        // that changes them there is an error (issue #2692). A probe never moves it either, because the head belongs to the
+        // source scope (issue #2378).
+        let keep_files = !request.read_only && request.probe_effects.is_none();
+        // Only a tool that opts in loads the workspace (issue #2274).
+        let mount = request.workspace.filter(|_| tool.uses_workspace());
+        let handle = match &mount {
+            Some(mount) => Some(self.open_workspace(mount, deadline).await?),
+            None => None,
+        };
+        // The call ends before the save reserve of its attempt (issue
+        // #3018). Its own token fires at that point. The token of the
+        // activity still reaches it, as a parent.
+        let budget = self.stage_budget(deadline, SAVE_RESERVE);
+        let call_cancel = cancel.child_token();
+        let ctx = ToolContext {
+            session_id: request.session_id,
+            step: request.step,
+            workspace: handle.clone(),
+            cancel: call_cancel.clone(),
+            deadline: deadline.map(|_| tokio::time::Instant::now() + budget),
+            principal: request.principal,
+            authorization_waits: request.authorization_waits,
+            approval: request.approval,
+            attempt,
+            ..ToolContext::new(RunId::new(request.run_id), call.id)
+        };
+        let ended = bounded(tool.execute(call.arguments, &ctx), budget, &call_cancel).await;
+        let mut fault = false;
+        let (outcome, path) = match ended {
+            Ok(Ok(_)) if request.read_only && changed_workspace(handle.as_ref()) => {
+                // A read-only run never moves the head. A success result
+                // would hide the dropped change from the model (issue #2692).
+                // The tool returned a result, so this is the post-execute
+                // discard.
+                (
+                    self.error_outcome(READ_ONLY_WORKSPACE_REFUSAL),
+                    CallPath::Discarded,
+                )
+            }
+            Ok(Ok(output)) => {
+                let saved = mount.as_ref().zip(handle.as_ref()).filter(|_| keep_files);
+                let kept = self.kept(&output, saved, deadline, confined(tool)).await?;
+                fault = kept.unsaved;
+                (kept.outcome, kept.path)
+            }
+            Ok(Err(err)) if err.authorization().is_some() => {
+                // A call that asks saves no workspace change (issue
+                // #2954). Its next run starts from the same head.
+                self.authorization_outcome(&err)
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(tool = %call.name, error = %err, "agent tool call failed");
+                let path = if err.kind() == ErrorKind::Refused {
+                    CallPath::ToolRefused
+                } else {
+                    CallPath::ToolError
+                };
+                (self.error_outcome(err.message()), path)
+            }
+            // A call whose kind is `Unknown` reads the text of an unknown
+            // outcome instead (issue #3018).
+            Err(TimedOut) => {
+                fault = true;
+                (
+                    self.error_outcome(&format!("the tool did not finish within {budget:?}")),
+                    CallPath::Timeout,
+                )
+            }
+        };
+        Ok(Ended {
+            outcome,
+            path,
+            attempt: ctx.attempt,
+            fault,
+        })
+    }
+
+    /// The second checks of the decision, in the tool-call activity. Each
+    /// refusal is a harness refusal before dispatch: basis 1.
+    ///
+    /// The decision and the call can run on workers with different tool
+    /// lists, for example in a deploy. So the activity checks again.
+    fn second_checks(
+        &self,
+        tool: &dyn Tool,
+        live: Option<&CallClass>,
+        request: &ToolCallRequest,
+    ) -> Option<Ended> {
         // A live probe runs only its effects (issue #2378). The check is in
         // the activity, so no policy decision can change it.
         if let Some(effects) = &request.probe_effects
@@ -1753,26 +2055,31 @@ impl AgentHarness {
             // The memory of the scope belongs to the source. A note would
             // show in the prompt of each later run, so a probe never writes
             // one, as for the workspace head.
-            return Ok(ToolOutcome::probe_refused(tool.effect()));
+            return Some(Ended::refused(ToolOutcome::probe_refused(tool.effect())));
         }
         // A second check of the read-only rule. The decision and the call can
         // run on workers with different tool lists, for example in a deploy.
         if request.read_only && tool.effect() >= ToolEffect::Write {
-            return Ok(self.error_outcome("this run may only read data"));
+            return Some(Ended::refused(
+                self.error_outcome("this run may only read data"),
+            ));
         }
         // The same reason applies to the effect set of a draw (issue #2439).
         if let Some(effects) = &request.allowed_effects
             && !effects.contains(&tool.effect())
         {
-            return Ok(self.error_outcome(&effect_refusal(tool.effect())));
+            return Some(Ended::refused(
+                self.error_outcome(&effect_refusal(tool.effect())),
+            ));
         }
         // The same reason applies to the flow labels. A tool that gained a
         // label after the decision did not pass the flow rules with it.
         if let Some(recorded) = &request.labels
             && !call_labels(Some(tool)).is_subset(recorded)
         {
-            return Ok(self
-                .error_outcome("the tool labels changed after the decision; call the tool again"));
+            return Some(Ended::refused(self.error_outcome(
+                "the tool labels changed after the decision; call the tool again",
+            )));
         }
         // The decision read the bound on another worker. Under `Enforce` a
         // live class above it does not run. Under `Shadow` the call runs,
@@ -1783,80 +2090,95 @@ impl AgentHarness {
             .zip(live)
             .and_then(|(rev, live)| recheck(rev, live))
         {
-            return Ok(self.error_outcome(refusal));
+            return Some(Ended::refused(self.error_outcome(refusal)));
         }
-        // A built-in wins a name clash, so this is the skill tool.
-        if let Some(lookup) = request.skill.filter(|_| tool.name() == LOAD_SKILL_TOOL) {
-            return Ok(self.skill_outcome(lookup, &call.arguments));
+        None
+    }
+
+    /// Whether a call to `tool` may run after `earlier_starts` earlier
+    /// starts (V11, issue #3020).
+    ///
+    /// A first start always runs, and so does each start under
+    /// [`rerun_in_doubt`](Self::rerun_in_doubt). A re-run reads the trusted
+    /// bases from the class that its outcome kind reads. That is the live
+    /// class of an opted-in call, or the class at the base vocab.
+    fn may_run_again(
+        &self,
+        tool: &dyn Tool,
+        live: Option<&CallClass>,
+        earlier_starts: u32,
+    ) -> bool {
+        if self.doubted(earlier_starts) == 0 {
+            return true;
         }
-        // A read-only run can read the files but never moves the head. A call
-        // that changes them there is an error (issue #2692). A probe never moves it either, because the head belongs to the
-        // source scope (issue #2378).
-        let keep_files = !request.read_only && request.probe_effects.is_none();
-        // Only a tool that opts in loads the workspace (issue #2274).
-        let mount = request.workspace.filter(|_| tool.uses_workspace());
-        let handle = match &mount {
-            Some(mount) => Some(self.open_workspace(mount).await?),
-            None => None,
-        };
-        let ctx = ToolContext {
-            session_id: request.session_id,
-            step: request.step,
-            workspace: handle.clone(),
-            cancel,
-            deadline,
-            principal: request.principal,
-            authorization_waits: request.authorization_waits,
-            ..ToolContext::new(RunId::new(request.run_id), call.id)
-        };
-        let execution = tool.execute(call.arguments, &ctx);
-        Ok(
-            match tokio::time::timeout(self.tool_timeout, execution).await {
-                Ok(Ok(_)) if request.read_only && changed_workspace(handle.as_ref()) => {
-                    // A read-only run never moves the head. A success result
-                    // would hide the dropped change from the model (issue #2692).
-                    self.error_outcome(READ_ONLY_WORKSPACE_REFUSAL)
-                }
-                Ok(Ok(output)) => {
-                    let mut outcome = ToolOutcome::ok(fit_result(
-                        truncate(&output.to_string(), self.tool_output_limit),
-                        self.max_result_bytes,
-                    ));
-                    if let (Some(mount), Some(handle), true) = (&mount, &handle, keep_files) {
-                        match self.save_workspace(mount, handle).await? {
-                            Ok(head) => outcome.workspace = head,
-                            Err(cap) => outcome = self.error_outcome(&cap),
-                        }
-                    }
-                    outcome
-                }
-                Ok(Err(err)) if err.authorization().is_some() => {
-                    // A call that asks saves no workspace change (issue
-                    // #2954). Its next run starts from the same head.
-                    self.authorization_outcome(&err)
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(tool = %call.name, error = %err, "agent tool call failed");
-                    self.error_outcome(err.message())
-                }
-                Err(_) => self.error_outcome(&format!(
-                    "the tool did not finish within {:?}",
-                    self.tool_timeout
-                )),
-            },
+        let class = live
+            .cloned()
+            .unwrap_or_else(|| recorded_class(Some(tool), BASE_VOCAB));
+        may_execute(
+            earlier_starts,
+            class.confined,
+            trusted_read(&class),
+            tool.idempotent(),
         )
     }
 
+    /// The outcome of a call whose tool returned `output`, and its path.
+    ///
+    /// With `saved`, the call saves its workspace change first. The save cap
+    /// drops the change after a result, so that is the post-execute discard
+    /// (issue #3017).
+    ///
+    /// A retryable save failure is the fault path P2 (issue #3019). A
+    /// `confined` tool keeps the retryable error, so the workflow runs it
+    /// again from the same head. Its only effect was the dropped change. Any
+    /// other tool may have acted outside the workspace. Its call returns the
+    /// output with [`NOT_SAVED_NOTE`] and no head, so it never runs again.
+    async fn kept(
+        &self,
+        output: &serde_json::Value,
+        saved: Option<(&WorkspaceMount, &WorkspaceHandle)>,
+        deadline: Option<tokio::time::Instant>,
+        confined: bool,
+    ) -> Result<Kept, String> {
+        let text = truncate(&output.to_string(), self.tool_output_limit);
+        let Some((mount, handle)) = saved else {
+            return Ok(Kept::new(ToolOutcome::ok(fit_result(
+                text,
+                self.max_result_bytes,
+            ))));
+        };
+        match self.save_workspace(mount, handle, deadline).await? {
+            Saved::Head(head) => {
+                let mut outcome = ToolOutcome::ok(fit_result(text, self.max_result_bytes));
+                outcome.workspace = head;
+                Ok(Kept::new(outcome))
+            }
+            Saved::Refused(cap) => Ok(Kept {
+                outcome: self.error_outcome(&cap),
+                path: CallPath::Discarded,
+                unsaved: false,
+            }),
+            Saved::Failed(failure) if confined => Err(failure),
+            Saved::Failed(_) => Ok(Kept {
+                outcome: ToolOutcome::ok(not_saved(text, self.max_result_bytes)),
+                path: CallPath::Discarded,
+                unsaved: true,
+            }),
+        }
+    }
+
     /// The outcome of a call whose tool asks for an authorization (issue
-    /// #2954).
+    /// #2954), and its path.
     ///
     /// A request that fails its check is a plain error, so the loop never
     /// parks on it. So is a request whose outcome does not fit the result
     /// cap, because the engine would refuse the activity result. The content
     /// is the refusal that the model reads when the call does not run again.
-    fn authorization_outcome(&self, err: &AgentError) -> ToolOutcome {
+    /// A refused request is a refused authorization: the tool asks before it
+    /// acts, so the call took no effect (issue #3017).
+    fn authorization_outcome(&self, err: &AgentError) -> (ToolOutcome, CallPath) {
         let Some(request) = err.authorization() else {
-            return self.error_outcome(err.message());
+            return (self.error_outcome(err.message()), CallPath::ToolError);
         };
         match request.clone().checked() {
             Ok(request) => {
@@ -1866,13 +2188,133 @@ impl AgentHarness {
                 let fits = outcome.content.len() <= max_tool_result_bytes(self.max_result_bytes)
                     && !crate::bounds::exceeds_bytes(&outcome, self.max_result_bytes);
                 if fits {
-                    outcome
+                    (outcome, CallPath::Authorization)
                 } else {
-                    self.error_outcome(AUTHORIZATION_TOO_LARGE)
+                    (
+                        self.error_outcome(AUTHORIZATION_TOO_LARGE),
+                        CallPath::AuthorizationRefused,
+                    )
                 }
             }
-            Err(why) => self.error_outcome(&why),
+            Err(why) => (self.error_outcome(&why), CallPath::AuthorizationRefused),
         }
+    }
+
+    /// Reconcile one call whose outcome is unknown (issue #3023).
+    ///
+    /// The activity repeats the harness checks of the call: the mandate,
+    /// the tool name and the second checks. It then asks
+    /// [`Tool::reconcile`] with the key of the call and the recorded attempt
+    /// plus one. The reconcile gets no workspace, so it never moves the
+    /// head, and no capture in phase 2.
+    ///
+    /// The outcome kind carries the answer. `Landed` is `Effect`, with the
+    /// output cut like any result. `NotLanded` is `NoEffect`. `Unknowable`,
+    /// a failed check, a tool that does not reconcile and an error that is
+    /// not retryable are `Unknown`. The reason of `Unknowable` goes to
+    /// tracing only.
+    ///
+    /// # Errors
+    ///
+    /// A retryable [`ErrorKind`] and a reconcile past its budget return a
+    /// retryable error, so the retry policy of the activity runs it again.
+    /// Its `schedule_to_close` ends the retries.
+    pub async fn tool_reconcile(
+        &self,
+        request: ReconcileRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<ToolOutcome, String> {
+        let ReconcileRequest {
+            call: request,
+            unknown,
+        } = request;
+        let mut builtins = self.builtins_labelled(
+            request.memory_scope.as_ref(),
+            std::iter::empty(),
+            &request.flow_labels,
+        );
+        if request.skill.is_some() {
+            builtins.push(Arc::new(SkillTool));
+        }
+        let name = request.call.name.clone();
+        let unresolved = |why: &str| {
+            tracing::info!(tool = %name, reason = %why, "the reconcile cannot tell");
+            Ok(self.reconciled(ToolOutcome::error(OUTCOME_UNKNOWN), OutcomeKind::Unknown))
+        };
+        if !permits(&builtins, request.allowed_tools.as_ref(), &name) {
+            return unresolved("the tool is not in the mandate");
+        }
+        let Some(tool) = self.visible(&builtins).find(|tool| tool.name() == name) else {
+            return unresolved("the tool is unknown");
+        };
+        if !tool.reconciles() {
+            return unresolved("the tool does not reconcile");
+        }
+        let live = request
+            .rev
+            .as_ref()
+            .map(|rev| recorded_class(Some(tool), rev.vocab));
+        if self.second_checks(tool, live.as_ref(), &request).is_some() {
+            return unresolved("a harness check refused the call");
+        }
+        // The reconcile keeps the report reserve of its own attempt, as the
+        // save of a call does (issue #3018). It also keeps the cancel grace.
+        // A reconcile that ignores its cancellation then still ends before
+        // the report reserve, so the engine reads the retryable error and
+        // not a timeout.
+        let budget = self.stage_budget(deadline, RECONCILE_RESERVE);
+        let call_cancel = cancel.child_token();
+        let call = request.call;
+        let ctx = ToolContext {
+            session_id: request.session_id,
+            step: request.step,
+            cancel: call_cancel.clone(),
+            deadline: deadline.map(|_| tokio::time::Instant::now() + budget),
+            principal: request.principal,
+            authorization_waits: request.authorization_waits,
+            approval: request.approval,
+            attempt: unknown.attempt.saturating_add(1),
+            ..ToolContext::new(RunId::new(request.run_id), call.id)
+        };
+        let answer = bounded(
+            tool.reconcile(call.arguments, None, &ctx),
+            budget,
+            &call_cancel,
+        )
+        .await;
+        match answer {
+            Ok(Ok(Reconciled::Landed { output, .. })) => {
+                let text = truncate(&output.to_string(), self.tool_output_limit);
+                let outcome = ToolOutcome::ok(fit_result(text, self.max_result_bytes));
+                Ok(self.reconciled(outcome, OutcomeKind::Effect))
+            }
+            Ok(Ok(Reconciled::NotLanded {})) => Ok(self.reconciled(
+                self.error_outcome("the call did not land"),
+                OutcomeKind::NoEffect,
+            )),
+            Ok(Ok(Reconciled::Unknowable { reason })) => unresolved(&reason),
+            Ok(Err(err)) if err.kind().is_retryable() => Err(ActivityFailure::retryable(
+                RECONCILE_FAILED,
+                err.to_string(),
+            )
+            .into_error_payload()),
+            Ok(Err(err)) => unresolved(&err.to_string()),
+            Err(TimedOut) => Err(ActivityFailure::retryable(
+                RECONCILE_FAILED,
+                format!("the reconcile did not finish within {budget:?}"),
+            )
+            .into_error_payload()),
+        }
+    }
+
+    /// A reconcile result of `kind` that fits the result cap. A cap too
+    /// small for the kind drops it, and the workflow reads the call as
+    /// unresolved.
+    fn reconciled(&self, mut outcome: ToolOutcome, kind: OutcomeKind) -> ToolOutcome {
+        outcome.kind = Some(kind);
+        fit_recorded(&mut outcome, self.max_result_bytes);
+        outcome
     }
 
     #[cfg(feature = "eval")]
@@ -1894,10 +2336,16 @@ impl AgentHarness {
     /// Load the head of `mount` for one tool call (issue #2274).
     ///
     /// A store failure retries the activity. A missing or changed snapshot
-    /// fails it, because the head is lost.
-    async fn open_workspace(&self, mount: &WorkspaceMount) -> Result<WorkspaceHandle, String> {
+    /// fails it, because the head is lost. The load ends before the save
+    /// reserve of the attempt (issue #3018).
+    async fn open_workspace(
+        &self,
+        mount: &WorkspaceMount,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<WorkspaceHandle, String> {
         let store = self.workspace_store()?;
-        let workspace = tokio::time::timeout(self.tool_timeout, store.load(mount))
+        let budget = self.stage_budget(deadline, SAVE_RESERVE);
+        let workspace = tokio::time::timeout(budget, store.load(mount))
             .await
             .map_err(|_| workspace_timeout())?
             .map_err(|err| workspace_failure(&err))?;
@@ -1906,24 +2354,32 @@ impl AgentHarness {
 
     /// Save the workspace of a call that changed it (issue #2274).
     ///
-    /// `Ok(Ok(None))` means no change. `Ok(Err(text))` is a cap, or a later
-    /// reset that cleared the scope, which the model reads. `Err` retries the activity: a new attempt runs the tool
-    /// again from the same head.
+    /// [`Saved`] names each answer. `Err` is a missing store or a store
+    /// error that is not retryable. It fails the activity, and the call does
+    /// not run again.
+    ///
+    /// The save ends [`REPORT_RESERVE`] before the deadline of the attempt,
+    /// so a slow store fails inside `start_to_close` (issue #3018).
     async fn save_workspace(
         &self,
         mount: &WorkspaceMount,
         handle: &WorkspaceHandle,
-    ) -> Result<Result<Option<WorkspaceRef>, String>, String> {
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Saved, String> {
         let workspace = handle.snapshot();
         if !workspace.is_dirty() {
-            return Ok(Ok(None));
+            return Ok(Saved::Head(None));
         }
         let store = self.workspace_store()?;
         let save = store.save(&mount.scope, mount.generation, &workspace);
-        match tokio::time::timeout(self.tool_timeout, save).await {
-            Err(_) => Err(workspace_timeout()),
-            Ok(Ok(head)) => Ok(Ok(Some(head))),
-            Ok(Err(err)) if err.kind() == ErrorKind::Tool => Ok(Err(err.message().to_owned())),
+        let budget = self.stage_budget(deadline, REPORT_RESERVE);
+        match tokio::time::timeout(budget, save).await {
+            Err(_) => Ok(Saved::Failed(workspace_timeout())),
+            Ok(Ok(head)) => Ok(Saved::Head(Some(head))),
+            Ok(Err(err)) if err.kind() == ErrorKind::Tool => {
+                Ok(Saved::Refused(err.message().to_owned()))
+            }
+            Ok(Err(err)) if err.kind().is_retryable() => Ok(Saved::Failed(workspace_failure(&err))),
             Ok(Err(err)) => Err(workspace_failure(&err)),
         }
     }
@@ -1981,19 +2437,63 @@ impl AgentHarness {
 
     /// The result of a `load_skill` call (issue #2373). The body is cut like
     /// any tool result. A missing skill is an error that the model reads.
-    fn skill_outcome(&self, lookup: SkillLookup, arguments: &serde_json::Value) -> ToolOutcome {
+    /// The harness answers both, so a missing skill is a harness refusal
+    /// (issue #3017).
+    fn skill_outcome(&self, lookup: SkillLookup, arguments: &serde_json::Value) -> Ended {
         match (lookup, crate::skill::requested(arguments)) {
-            (SkillLookup::Found(body), _) => ToolOutcome::ok(fit_result(
-                truncate(&body, self.tool_output_limit),
-                self.max_result_bytes,
-            )),
-            (SkillLookup::Missing, Some(name)) => self.error_outcome(&format!(
+            (SkillLookup::Found(body), _) => Ended {
+                outcome: ToolOutcome::ok(fit_result(
+                    truncate(&body, self.tool_output_limit),
+                    self.max_result_bytes,
+                )),
+                path: CallPath::Succeeded,
+                attempt: FIRST_ATTEMPT,
+                fault: false,
+            },
+            (SkillLookup::Missing, Some(name)) => Ended::refused(self.error_outcome(&format!(
                 "no skill named {:?}; the system prompt lists the skills",
                 truncate(name, crate::mesh::MAX_NAME_LEN)
-            )),
+            ))),
             (SkillLookup::Missing, None) => {
-                self.error_outcome("load_skill needs a string argument \"name\"")
+                Ended::refused(self.error_outcome("load_skill needs a string argument \"name\""))
             }
+        }
+    }
+
+    /// The time budget of one stage of a tool call that must end `reserve`
+    /// before `deadline` (issue #3018).
+    ///
+    /// It is the tool time budget, or less when the deadline is nearer. A
+    /// deadline shorter than four reserves keeps a quarter of the time left
+    /// as the reserve. With no deadline it is the tool time budget.
+    fn stage_budget(&self, deadline: Option<tokio::time::Instant>, reserve: Duration) -> Duration {
+        let Some(deadline) = deadline else {
+            return self.tool_timeout;
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let reserve = reserve.min(left / RESERVE_SHARE);
+        self.tool_timeout.min(left.saturating_sub(reserve))
+    }
+
+    /// The content of a call to `tool` whose outcome is unknown (issue
+    /// #3018).
+    ///
+    /// It names the tool and tells the model not to call it again for the
+    /// same purpose. A content that does not fit the result cap keeps only
+    /// [`OUTCOME_UNKNOWN`].
+    ///
+    /// The text promises no check. Only an `Enforce` run with the phase 2
+    /// patch reconciles the call, and the workflow then replaces the text.
+    fn unknown_content(&self, tool: &str) -> String {
+        let detail = format!(
+            "{} may have taken effect. Do not call it again for this.",
+            truncate(tool, crate::mesh::MAX_NAME_LEN)
+        );
+        let content = serde_json::json!({ "error": OUTCOME_UNKNOWN, "detail": detail }).to_string();
+        if content.len() <= max_tool_result_bytes(self.max_result_bytes) {
+            content
+        } else {
+            self.error_outcome(OUTCOME_UNKNOWN).content
         }
     }
 
@@ -2381,7 +2881,7 @@ fn stand_in(tool: &dyn Tool) -> bool {
 /// [`WORKFLOW_TOOLS`](crate::reversibility::WORKFLOW_TOOLS), keyed by name
 /// and task setting (issue #2991). So this stand-in declares nothing more.
 #[derive(Debug)]
-struct WorkflowTool(ToolDefinition);
+pub(crate) struct WorkflowTool(pub(crate) ToolDefinition);
 
 impl Tool for WorkflowTool {
     fn name(&self) -> &str {
@@ -2405,10 +2905,11 @@ impl Tool for WorkflowTool {
         _input: serde_json::Value,
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
-        let err = AgentError::new(
-            crate::error::ErrorKind::Tool,
-            format!("{} runs in the workflow, not in the harness", self.0.name),
-        );
+        // The stand-in never acts, so its error is a refusal (issue #3012).
+        let err = AgentError::refused(format!(
+            "{} runs in the workflow, not in the harness",
+            self.0.name
+        ));
         Box::pin(std::future::ready(Err(err)))
     }
 
@@ -2454,6 +2955,11 @@ impl Live<'_> {
 ///
 /// A rate limit, a transport fault, and a provider outage produced no answer.
 /// A retry can succeed, so they retry. Every other kind fails at once.
+/// The error type of a reconcile that failed for a transient cause, or
+/// that ran past its budget (issue #3023). The retry policy of
+/// `agent_tool_reconcile` runs it again.
+pub const RECONCILE_FAILED: &str = "ReconcileFailed";
+
 /// The retryable failure of a workspace load or save over its time budget.
 /// The error type of a tool call whose workspace store timed out (issue
 /// #2274). The workflow runs the call again from the same head.
@@ -2472,6 +2978,135 @@ fn workspace_failure(err: &AgentError) -> String {
     } else {
         model_failure(err)
     }
+}
+
+/// The attempt of a call that the harness answers before its context
+/// exists. [`ToolContext::new`] starts at the same value.
+const FIRST_ATTEMPT: u32 = 1;
+
+/// The error text of a refused re-run (issue #3020). The tool-call
+/// activity replaces it with the text of an unknown outcome.
+const RERUN_REFUSAL: &str = "the call started before and may have taken effect";
+
+/// A deadline shorter than this many reserves keeps a share of the time
+/// left as its reserve instead (issue #3018).
+const RESERVE_SHARE: u32 = 4;
+
+/// A tool call that did not finish within its budget (issue #3018).
+struct TimedOut;
+
+/// Run `execution` for at most `budget` (issue #3018).
+///
+/// At the end of the budget `cancel` fires. The tool then gets a grace of
+/// [`CANCEL_GRACE`], and at most a quarter of the budget, to stop. The
+/// harness then drops it. A result inside the grace is dropped too: the
+/// call already ran out of time, and the timeout decides its outcome.
+async fn bounded<T>(
+    execution: impl Future<Output = T>,
+    budget: Duration,
+    cancel: &CancellationToken,
+) -> Result<T, TimedOut> {
+    let mut execution = std::pin::pin!(execution);
+    if let Ok(done) = tokio::time::timeout(budget, execution.as_mut()).await {
+        return Ok(done);
+    }
+    cancel.cancel();
+    let grace = CANCEL_GRACE.min(budget / RESERVE_SHARE);
+    // The result is dropped, so a stop and an end of the grace look alike.
+    let _ = tokio::time::timeout(grace, execution).await;
+    Err(TimedOut)
+}
+
+/// The attempt of one tool call: its cancellation, its deadline and the
+/// count of the earlier starts of its activity (issue #3020).
+struct Started {
+    cancel: CancellationToken,
+    deadline: Option<tokio::time::Instant>,
+    earlier_starts: u32,
+}
+
+/// How one resolved call ended (issue #3017).
+///
+/// The tool-call activity reads the kind of an opted-in call from `path`.
+struct Ended {
+    /// The outcome that the model reads.
+    outcome: ToolOutcome,
+    /// The arm that ended the call.
+    path: CallPath,
+    /// The attempt of the call. Only an unknown outcome records it.
+    attempt: u32,
+    /// The call ended on a fault path: the timeout P1, the failed save P2
+    /// or the refused re-run P3. Its kind is recorded in every mode (M9).
+    fault: bool,
+}
+
+impl Ended {
+    /// A refusal of the harness before dispatch: basis 1.
+    const fn refused(outcome: ToolOutcome) -> Self {
+        Self {
+            outcome,
+            path: CallPath::Refused,
+            attempt: FIRST_ATTEMPT,
+            fault: false,
+        }
+    }
+
+    /// A refused re-run at `attempt`: the fault path P3 (issue #3020).
+    const fn rerun(outcome: ToolOutcome, attempt: u32) -> Self {
+        Self {
+            outcome,
+            path: CallPath::Rerun,
+            attempt,
+            fault: true,
+        }
+    }
+}
+
+/// How a call whose tool returned a result ended (issues #3017 and #3019).
+struct Kept {
+    /// The outcome that the model reads.
+    outcome: ToolOutcome,
+    /// `Succeeded`, or `Discarded` when the workspace change was dropped.
+    path: CallPath,
+    /// The save failed after the tool ran: the fault path P2.
+    unsaved: bool,
+}
+
+impl Kept {
+    /// A result whose workspace change, if any, was saved.
+    const fn new(outcome: ToolOutcome) -> Self {
+        Self {
+            outcome,
+            path: CallPath::Succeeded,
+            unsaved: false,
+        }
+    }
+}
+
+/// The answer of a workspace save (issues #2274 and #3019).
+enum Saved {
+    /// The new head, or `None` when the call changed nothing.
+    Head(Option<WorkspaceRef>),
+    /// A cap, or a later reset that cleared the scope. The model reads it.
+    Refused(String),
+    /// A retryable store failure or a slow store, as an activity failure
+    /// payload. Only a confined call returns it, so its activity runs again.
+    Failed(String),
+}
+
+/// The content of a call whose save failed (issue #3019): [`NOT_SAVED_NOTE`],
+/// a line break, then the output `text`.
+///
+/// The note leads, so a later cut of the content keeps it. The output keeps
+/// the room that is left under the result cap. A cap too small for the note
+/// keeps only the cut note.
+fn not_saved(text: String, cap: u64) -> String {
+    let max = max_tool_result_bytes(cap);
+    let room = max.saturating_sub(NOT_SAVED_NOTE.len() + 1);
+    if room <= TRUNCATED.len() {
+        return cut_bytes(NOT_SAVED_NOTE.to_owned(), max);
+    }
+    format!("{NOT_SAVED_NOTE}\n{}", cut_bytes(text, room))
 }
 
 /// The text of a refused workspace change on a read-only run (issue #2692).
@@ -2533,18 +3168,23 @@ fn fit_result(text: String, cap: u64) -> String {
     cut_bytes(text, max_tool_result_bytes(cap))
 }
 
-/// Fit an outcome that carries its live class under `cap` (issue #3000).
+/// Fit an outcome that carries its live class or its kind under `cap`
+/// (issues #3000 and #3017).
 ///
 /// The share of [`max_tool_result_bytes`] reserves only the envelope of an
-/// outcome with no class. So an outcome that fits keeps its bytes.
-/// Otherwise the content is cut by the excess until the outcome fits. Without
-/// this cut the engine rejects the result, and `Shadow` changes the run.
+/// outcome with no class and no kind. So an outcome that fits keeps its
+/// bytes. Otherwise the content is cut by the excess until the outcome fits.
+/// Without this cut the engine rejects the result, and `Shadow` changes the
+/// run.
 ///
-/// A cap too small for the class drops the class. The outcome then counts as
-/// unclassified, which is the stricter reading. It fits, because its content
-/// fit before the class was added.
-fn fit_classified(outcome: &mut ToolOutcome, cap: u64) {
-    if cap == 0 || outcome.class.is_none() {
+/// A cap too small for the class drops the class first. The outcome then
+/// counts as unclassified, which is the stricter reading. The kind still
+/// tells the workflow whether the call acted. A cap too small for the kind
+/// also drops the kind and its facts. The workflow then maps the missing
+/// kind by `is_error`, which is the stricter reading (K3). The outcome
+/// fits, because its content fit before the class and the kind were added.
+fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
+    if cap == 0 || (outcome.class.is_none() && outcome.kind.is_none()) {
         return;
     }
     loop {
@@ -2553,7 +3193,13 @@ fn fit_classified(outcome: &mut ToolOutcome, cap: u64) {
             return;
         }
         if outcome.content.len() <= TRUNCATED.len() {
-            outcome.class = None;
+            if outcome.class.take().is_some() {
+                continue;
+            }
+            if outcome.kind.take().is_some() {
+                outcome.unknown = None;
+                continue;
+            }
             return;
         }
         // Each cut byte removes at least one encoded byte, so each pass
@@ -2661,7 +3307,9 @@ mod tests {
     use super::*;
     use crate::bounds::json_len;
     use crate::error::ErrorKind;
-    use crate::reversibility::{Basis, Reversibility};
+    use crate::reversibility::{
+        Basis, OUTCOME_UNKNOWN, OutcomeKind, Reversibility, UnknownCause, UnknownOutcome,
+    };
 
     #[test]
     fn retryable_kinds_are_marked_retryable() {
@@ -2715,7 +3363,7 @@ mod tests {
                     let text: String = unit.repeat(len).chars().take(len).collect();
                     let mut outcome = ToolOutcome::ok(fit_result(text, cap));
                     outcome.class = Some(class.clone());
-                    fit_classified(&mut outcome, cap);
+                    fit_recorded(&mut outcome, cap);
                     assert!(json_len(&outcome) <= cap, "{cap} {unit:?} {len}");
                     assert_eq!(outcome.class.as_ref(), Some(&class), "{cap} {unit:?}");
                 }
@@ -2725,15 +3373,87 @@ mod tests {
         let mut short = ToolOutcome::ok("short".to_owned());
         short.class = Some(class.clone());
         let before = short.clone();
-        fit_classified(&mut short, 512);
+        fit_recorded(&mut short, 512);
         assert_eq!(short, before);
         // A cap too small for the class drops it. The outcome then counts as
         // unclassified, which is the stricter reading.
         let mut tiny = ToolOutcome::ok("x".repeat(40));
         tiny.class = Some(class);
-        fit_classified(&mut tiny, 96);
+        fit_recorded(&mut tiny, 96);
         assert!(json_len(&tiny) <= 96);
         assert_eq!(tiny.class, None);
+    }
+
+    /// The widest kinds of an opted-in outcome: an authorization wait, and
+    /// an unknown outcome with the longest cause and attempt.
+    fn widest_kinds() -> [(OutcomeKind, Option<UnknownOutcome>); 2] {
+        [
+            (OutcomeKind::AwaitingAuthorization, None),
+            (
+                OutcomeKind::Unknown,
+                Some(UnknownOutcome {
+                    cause: UnknownCause::Interrupted,
+                    reconcilable: false,
+                    attempt: u32::MAX,
+                }),
+            ),
+        ]
+    }
+
+    /// The kind and its facts must not push a fitted outcome over the cap
+    /// either (issue #3017). Escape-heavy content makes the cut largest.
+    #[test]
+    fn a_kinded_outcome_fits_the_result_cap() {
+        let mut class = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::CapabilityDerived,
+        );
+        class.declared = Some(Reversibility::Residue);
+        for (kind, facts) in widest_kinds() {
+            for cap in [512, 1024, 4096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+                let max = max_tool_result_bytes(cap);
+                for unit in ["x", "\u{0}", "\u{1f}", "é", "\"", "\\"] {
+                    for len in [max - 1, max, max + 1, 2 * max] {
+                        let text: String = unit.repeat(len).chars().take(len).collect();
+                        let mut outcome = ToolOutcome::ok(fit_result(text, cap));
+                        outcome.class = Some(class.clone());
+                        outcome.kind = Some(kind);
+                        outcome.unknown = facts;
+                        fit_recorded(&mut outcome, cap);
+                        assert!(json_len(&outcome) <= cap, "{cap} {unit:?} {len}");
+                        assert_eq!(outcome.class.as_ref(), Some(&class), "{cap} {unit:?}");
+                        assert_eq!(outcome.kind, Some(kind), "{cap} {unit:?}");
+                        assert_eq!(outcome.unknown, facts, "{cap} {unit:?}");
+                    }
+                }
+            }
+            // A kind with no class fits the same way.
+            let mut bare = ToolOutcome::error(&"\"".repeat(400));
+            bare.kind = Some(kind);
+            bare.unknown = facts;
+            fit_recorded(&mut bare, 512);
+            assert!(json_len(&bare) <= 512);
+            assert_eq!(bare.kind, Some(kind));
+            // A cap with room for the kind only drops the class first.
+            let mut squeezed = ToolOutcome::ok("x".repeat(40));
+            squeezed.class = Some(class.clone());
+            squeezed.kind = Some(kind);
+            squeezed.unknown = facts;
+            fit_recorded(&mut squeezed, 170);
+            assert!(json_len(&squeezed) <= 170, "{}", json_len(&squeezed));
+            assert_eq!(squeezed.class, None);
+            assert_eq!((squeezed.kind, squeezed.unknown), (Some(kind), facts));
+            // A cap too small for the kind drops it with its facts. The
+            // workflow then maps the missing kind by `is_error`.
+            let mut tiny = ToolOutcome::ok("x".repeat(40));
+            tiny.class = Some(class.clone());
+            tiny.kind = Some(kind);
+            tiny.unknown = facts;
+            fit_recorded(&mut tiny, 64);
+            assert!(json_len(&tiny) <= 64, "{}", json_len(&tiny));
+            assert_eq!((tiny.class, tiny.kind, tiny.unknown), (None, None, None));
+        }
     }
 
     #[test]
@@ -2744,24 +3464,64 @@ mod tests {
         assert_eq!(fit_result(text.clone(), 0), text);
     }
 
-    /// Phase 1 allows a ceiling of `Off` or `Shadow` only (issue #2997).
+    /// The harness allows a ceiling of `Off`, `Shadow` or `Enforce` (issues
+    /// #2997 and #3031). It refuses `Unknown`.
     #[test]
-    fn the_harness_refuses_an_enforce_ceiling() {
+    fn the_harness_allows_each_ceiling_but_unknown() {
         let harness = || AgentHarness::new(Arc::new(NoModel));
         assert_eq!(harness().rev_ceiling(), RevMode::Off, "the default");
-        for allowed in [RevMode::Off, RevMode::Shadow] {
+        for allowed in [RevMode::Off, RevMode::Shadow, RevMode::Enforce] {
             let set = harness().reversibility_ceiling(allowed).unwrap();
             assert_eq!(set.rev_ceiling(), allowed);
         }
-        let refused = harness()
+        let lowered = harness()
             .reversibility_ceiling(RevMode::Enforce)
-            .unwrap_err();
-        assert_eq!(refused, CeilingRefused::EnforceNotYet);
-        assert!(refused.to_string().contains("phase 2"), "{refused}");
+            .and_then(|harness| harness.reversibility_ceiling(RevMode::Shadow))
+            .unwrap();
+        assert_eq!(lowered.rev_ceiling(), RevMode::Shadow);
         let refused = harness()
             .reversibility_ceiling(RevMode::Unknown)
             .unwrap_err();
         assert_eq!(refused, CeilingRefused::Unknown);
+    }
+
+    /// The tool-call activity copies the approval name of the request into
+    /// the context of the tool (issue #3021). A request with none gives
+    /// none.
+    #[tokio::test]
+    async fn the_tool_reads_the_approval_name_of_its_request() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let tool = crate::tool::FnTool::with_context(
+            "write",
+            "Writes.",
+            serde_json::json!({}),
+            move |_, ctx: ToolContext| {
+                record.lock().unwrap().push(ctx.approval);
+                async { Ok(serde_json::json!(1)) }
+            },
+        )
+        .shared();
+        let harness = AgentHarness::new(Arc::new(NoModel)).tool(tool);
+        let request = |approval: Option<&str>| {
+            let mut value = serde_json::json!({
+                "run_id": "run-1",
+                "step": 0,
+                "call": {"id": "c1", "name": "write", "arguments": {}},
+            });
+            if let Some(name) = approval {
+                value["approval"] = serde_json::json!(name);
+            }
+            serde_json::from_value::<ToolCallRequest>(value).unwrap()
+        };
+        for approval in [Some("tool_approval:0:0:c1"), None] {
+            let outcome = harness.tool_call(request(approval)).await.unwrap();
+            assert!(!outcome.is_error, "{outcome:?}");
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Some("tool_approval:0:0:c1".to_owned()), None]
+        );
     }
 
     #[test]
@@ -3141,6 +3901,660 @@ mod tests {
         let text = format!("ab{TRUNCATED}");
         assert_eq!(truncate_flagged(&text, 2), (text.clone(), true));
         assert_eq!(truncate_flagged(&text, 14), (text, false));
+    }
+
+    /// The tool of one outcome-kind case (issue #3017). Each flag is one
+    /// trait answer that a case varies.
+    #[derive(Debug)]
+    #[allow(clippy::struct_excessive_bools)]
+    struct Kinded {
+        name: &'static str,
+        effect: ToolEffect,
+        /// A built-in on the fixed list, so a `ReadOnly` one is a trusted read.
+        trusted: bool,
+        confined: bool,
+        /// The call writes two bytes into its workspace.
+        writes: bool,
+        reconciles: bool,
+        /// The call waits past the tool time budget.
+        sleeps: bool,
+        result: fn() -> Result<serde_json::Value, AgentError>,
+    }
+
+    impl Kinded {
+        const fn app(
+            name: &'static str,
+            result: fn() -> Result<serde_json::Value, AgentError>,
+        ) -> Self {
+            Self {
+                name,
+                effect: ToolEffect::Write,
+                trusted: false,
+                confined: false,
+                writes: false,
+                reconciles: false,
+                sleeps: false,
+                result,
+            }
+        }
+    }
+
+    impl Tool for Kinded {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &'static str {
+            "A test tool."
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: serde_json::Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+            Box::pin(async move {
+                if self.sleeps {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                if let (true, Some(handle)) = (self.writes, &ctx.workspace) {
+                    handle.with(|files| files.write("a", "bb"))?;
+                }
+                (self.result)()
+            })
+        }
+
+        fn effect(&self) -> ToolEffect {
+            self.effect
+        }
+
+        fn uses_workspace(&self) -> bool {
+            self.writes
+        }
+
+        fn reconciles(&self) -> bool {
+            self.reconciles
+        }
+
+        fn confinement(&self) -> Option<crate::reversibility::Confined> {
+            self.confined
+                .then(crate::reversibility::Confined::of::<Self>)
+        }
+
+        fn builtin(&self) -> Option<crate::reversibility::Builtin> {
+            self.trusted
+                .then(|| crate::reversibility::Builtin::entry::<Self>(crate::swarm::BOARD_TOOL))
+        }
+    }
+
+    // A result is a `fn` of the type of `Kinded::result`, so it returns a
+    // `Result` even when it cannot fail.
+    #[allow(clippy::unnecessary_wraps)]
+    fn sent() -> Result<serde_json::Value, AgentError> {
+        Ok(serde_json::json!("sent"))
+    }
+
+    fn failed() -> Result<serde_json::Value, AgentError> {
+        Err(AgentError::new(ErrorKind::Tool, "boom"))
+    }
+
+    fn refused() -> Result<serde_json::Value, AgentError> {
+        Err(AgentError::refused("no such inbox"))
+    }
+
+    fn asks() -> Result<serde_json::Value, AgentError> {
+        Err(AgentError::authorization_required(
+            crate::authorization::AuthorizationRequest::new("mail"),
+        ))
+    }
+
+    fn asks_badly() -> Result<serde_json::Value, AgentError> {
+        Err(AgentError::authorization_required(
+            crate::authorization::AuthorizationRequest::new(""),
+        ))
+    }
+
+    /// A harness with each tool of the outcome-kind cases. Its workspace cap
+    /// of one byte refuses each save.
+    fn kinded_harness() -> AgentHarness {
+        let blobs = Arc::new(crate::workspace::InMemoryWorkspaceBlobs::default());
+        let store = WorkspaceStore::new(
+            blobs,
+            autumn_harvest::payload_codec::PayloadCodecs::default(),
+        )
+        .max_bytes(1);
+        let confined = |name, writes, result| Kinded {
+            effect: ToolEffect::Internal,
+            confined: true,
+            writes,
+            ..Kinded::app(name, result)
+        };
+        let tools = [
+            Kinded::app("send", sent),
+            Kinded::app("send_fails", failed),
+            Kinded::app("send_refuses", refused),
+            Kinded {
+                reconciles: true,
+                ..Kinded::app("send_reconciles", failed)
+            },
+            Kinded {
+                sleeps: true,
+                ..Kinded::app("slow", sent)
+            },
+            Kinded::app("connect", asks),
+            Kinded::app("connect_badly", asks_badly),
+            confined("sandbox_fails", false, failed),
+            confined("sandbox", true, sent),
+            Kinded {
+                effect: ToolEffect::ReadOnly,
+                trusted: true,
+                ..Kinded::app(crate::swarm::BOARD_TOOL, failed)
+            },
+            Kinded {
+                effect: ToolEffect::Internal,
+                writes: true,
+                ..Kinded::app("scratch", sent)
+            },
+        ];
+        let labelled =
+            crate::tool::FnTool::new("labelled", "Labelled.", serde_json::json!({}), |_| async {
+                Ok(serde_json::json!(1))
+            })
+            .label("pii")
+            .shared();
+        tools
+            .into_iter()
+            .fold(AgentHarness::new(Arc::new(NoModel)), |harness, tool| {
+                harness.tool(Arc::new(tool))
+            })
+            .tool(labelled)
+            .tool_timeout(Duration::from_millis(50))
+            .workspace(store)
+    }
+
+    /// A tool-call request for `name`, opted in under `Shadow` when `rev`
+    /// holds.
+    fn kinded_request(name: &str, rev: bool) -> ToolCallRequest {
+        let mut value = serde_json::json!({
+            "run_id": "run-1",
+            "step": 0,
+            "call": {"id": "c1", "name": name, "arguments": {"name": "guide"}},
+        });
+        if rev {
+            value["rev"] = serde_json::json!({
+                "bound": "irreversible",
+                "scope": "external",
+                "retriable": false,
+                "speculative": false,
+                "mode": "shadow",
+                "vocab": 1,
+            });
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn mounted(mut request: ToolCallRequest) -> ToolCallRequest {
+        request.workspace = Some(WorkspaceMount {
+            scope: WorkspaceMount::agent_scope("kinds"),
+            head: None,
+            generation: 1,
+        });
+        request
+    }
+
+    const fn unknown(cause: UnknownCause, reconcilable: bool) -> UnknownOutcome {
+        UnknownOutcome {
+            cause,
+            reconcilable,
+            attempt: 1,
+        }
+    }
+
+    /// The failing test of issue #3017. An opted-in request gets the kind
+    /// of each basis and of each post-execute arm. A request with no `rev`
+    /// keeps its bytes: the outcome differs only in the reversibility keys.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn tool_call_with_sets_kind_only_for_an_opted_in_request() {
+        type Shape = fn(ToolCallRequest) -> ToolCallRequest;
+        let plain: Shape = |request| request;
+        let cases: [(&str, &str, Shape, OutcomeKind, Option<UnknownOutcome>); 22] = [
+            // Basis 1: a harness refusal before dispatch.
+            (
+                "unknown tool",
+                "missing",
+                plain,
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            (
+                "mandate",
+                "send",
+                |mut request| {
+                    request.allowed_tools = Some(BTreeSet::from(["other".to_owned()]));
+                    request
+                },
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            (
+                "probe",
+                "send",
+                |mut request| {
+                    request.probe_effects = Some(BTreeSet::from([ToolEffect::ReadOnly]));
+                    request
+                },
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            (
+                "read-only run",
+                "send",
+                |mut request| {
+                    request.read_only = true;
+                    request
+                },
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            (
+                "effect set",
+                "send",
+                |mut request| {
+                    request.allowed_effects = Some(BTreeSet::from([ToolEffect::ReadOnly]));
+                    request
+                },
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            (
+                "labels",
+                "labelled",
+                |mut request| {
+                    request.labels = Some(BTreeSet::new());
+                    request
+                },
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            (
+                "missing skill",
+                LOAD_SKILL_TOOL,
+                |mut request| {
+                    request.skill = Some(SkillLookup::Missing);
+                    request
+                },
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            (
+                "refused authorization",
+                "connect_badly",
+                plain,
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            // Basis 2: any failure of a confined tool.
+            (
+                "confined error",
+                "sandbox_fails",
+                plain,
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            // Basis 3: any failure of a trusted read.
+            (
+                "trusted read error",
+                crate::swarm::BOARD_TOOL,
+                plain,
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            // Basis 4: `Refused` from a compiled-in tool.
+            (
+                "compiled-in refusal",
+                "send_refuses",
+                plain,
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            // A result, a found skill and an authorization request.
+            ("success", "send", plain, OutcomeKind::Effect, None),
+            (
+                "found skill",
+                LOAD_SKILL_TOOL,
+                |mut request| {
+                    request.skill = Some(SkillLookup::Found("Read the guide.".to_owned()));
+                    request
+                },
+                OutcomeKind::Effect,
+                None,
+            ),
+            (
+                "authorization",
+                "connect",
+                plain,
+                OutcomeKind::AwaitingAuthorization,
+                None,
+            ),
+            // Any other error of a tool that the harness does not hold.
+            (
+                "tool error",
+                "send_fails",
+                plain,
+                OutcomeKind::Unknown,
+                Some(unknown(UnknownCause::ToolError, false)),
+            ),
+            (
+                "reconcilable tool error",
+                "send_reconciles",
+                plain,
+                OutcomeKind::Unknown,
+                Some(unknown(UnknownCause::ToolError, true)),
+            ),
+            (
+                "timeout",
+                "slow",
+                plain,
+                OutcomeKind::Unknown,
+                Some(unknown(UnknownCause::Timeout, false)),
+            ),
+            // The post-execute discard: the read-only refusal and the save
+            // cap. A confined tool gives `NoEffect`, any other `Effect`.
+            (
+                "read-only discard, confined",
+                "sandbox",
+                |request| {
+                    let mut request = mounted(request);
+                    request.read_only = true;
+                    request
+                },
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            (
+                "read-only discard, app",
+                "scratch",
+                |request| {
+                    let mut request = mounted(request);
+                    request.read_only = true;
+                    request
+                },
+                OutcomeKind::Effect,
+                None,
+            ),
+            (
+                "save cap, confined",
+                "sandbox",
+                mounted,
+                OutcomeKind::NoEffect,
+                None,
+            ),
+            (
+                "save cap, app",
+                "scratch",
+                mounted,
+                OutcomeKind::Effect,
+                None,
+            ),
+            // A confined call that succeeds still took effect in its files.
+            (
+                "confined success",
+                "sandbox",
+                plain,
+                OutcomeKind::Effect,
+                None,
+            ),
+        ];
+        let harness = kinded_harness();
+        for (case, name, shape, kind, facts) in cases {
+            let opted = harness
+                .tool_call_with(
+                    shape(kinded_request(name, true)),
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(opted.kind, Some(kind), "{case}: {opted:?}");
+            assert_eq!(opted.unknown, facts, "{case}: {opted:?}");
+            let bare = harness
+                .tool_call_with(
+                    shape(kinded_request(name, false)),
+                    CancellationToken::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+            // The timeout is the fault path P1 (issue #3018). It records its
+            // kind in every mode, so its bare twin has the kind too.
+            let fault = case == "timeout";
+            assert_eq!(bare.kind, fault.then_some(kind), "{case}");
+            assert_eq!(bare.unknown, facts.filter(|_| fault), "{case}");
+            let strip = |outcome: &ToolOutcome| {
+                let mut stripped = serde_json::to_value(outcome).unwrap();
+                for key in ["class", "kind", "unknown"] {
+                    stripped.as_object_mut().unwrap().remove(key);
+                }
+                stripped
+            };
+            assert_eq!(strip(&opted), strip(&bare), "{case}");
+        }
+        // The re-check refuses only an opted-in call, so it has no bare twin.
+        let mut enforced = kinded_request("send", true);
+        enforced.rev = serde_json::from_value(serde_json::json!({
+            "bound": "clean",
+            "scope": "read_only",
+            "retriable": false,
+            "speculative": false,
+            "mode": "enforce",
+            "vocab": 1,
+        }))
+        .unwrap();
+        let refused = harness
+            .tool_call_with(enforced, CancellationToken::new(), None)
+            .await
+            .unwrap();
+        assert!(
+            refused.content.contains("call the tool again"),
+            "{refused:?}"
+        );
+        assert_eq!(refused.kind, Some(OutcomeKind::NoEffect));
+        assert_eq!(refused.unknown, None);
+    }
+
+    fn escaped_error() -> Result<serde_json::Value, AgentError> {
+        Err(AgentError::new(ErrorKind::Tool, "\u{0}\"".repeat(4_000)))
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn escaped_output() -> Result<serde_json::Value, AgentError> {
+        Ok(serde_json::json!("\u{1f}\\".repeat(4_000)))
+    }
+
+    fn escaped_ask() -> Result<serde_json::Value, AgentError> {
+        Err(AgentError::authorization_required(
+            crate::authorization::AuthorizationRequest::new("mail")
+                .connect_url("https://example.com/connect")
+                .reason("\u{0}\"".repeat(12)),
+        ))
+    }
+
+    /// A tool name of 64 characters that a timeout text repeats.
+    const LONG_NAME: &str = "a_tool_name_that_is_long_enough_to_fill_the_whole_name_limit_xyz";
+
+    /// Lesson (a) of phase 1, end to end: an opted-in outcome with its kind
+    /// fits a small cap with escape-heavy content, and keeps its kind. The
+    /// kind never changes what the call does: the opted-in outcome has the
+    /// error flag, the authorization request and the head of a bare one.
+    #[tokio::test]
+    async fn an_opted_in_outcome_keeps_its_kind_under_a_small_cap() {
+        let mut waits = 0;
+        for cap in [1_024, 2_048, 4_096] {
+            let harness = [
+                Kinded::app("error", escaped_error),
+                Kinded::app("output", escaped_output),
+                Kinded::app("ask", escaped_ask),
+                Kinded {
+                    reconciles: true,
+                    ..Kinded::app("idempotent", escaped_error)
+                },
+                // The text of a timeout names the tool (issue #3018).
+                Kinded {
+                    sleeps: true,
+                    ..Kinded::app(LONG_NAME, sent)
+                },
+            ]
+            .into_iter()
+            .fold(AgentHarness::new(Arc::new(NoModel)), |harness, tool| {
+                harness.tool(Arc::new(tool))
+            })
+            .tool_timeout(Duration::from_millis(50))
+            .max_result_bytes(cap);
+            for (name, kind) in [
+                ("error", OutcomeKind::Unknown),
+                ("idempotent", OutcomeKind::Unknown),
+                (LONG_NAME, OutcomeKind::Unknown),
+                ("output", OutcomeKind::Effect),
+                ("ask", OutcomeKind::AwaitingAuthorization),
+                ("missing", OutcomeKind::NoEffect),
+            ] {
+                let outcome = harness.tool_call(kinded_request(name, true)).await.unwrap();
+                let bare = harness
+                    .tool_call(kinded_request(name, false))
+                    .await
+                    .unwrap();
+                assert_eq!(outcome.is_error, bare.is_error, "{cap} {name}");
+                assert_eq!(outcome.authorization, bare.authorization, "{cap} {name}");
+                assert_eq!(outcome.workspace, bare.workspace, "{cap} {name}");
+                if name == LONG_NAME {
+                    for timed_out in [&outcome, &bare] {
+                        let content: serde_json::Value =
+                            serde_json::from_str(&timed_out.content).unwrap();
+                        assert_eq!(content["error"], OUTCOME_UNKNOWN, "{cap}: {timed_out:?}");
+                        assert!(json_len(timed_out) <= cap, "{cap}: {timed_out:?}");
+                    }
+                }
+                // A request too large for the cap is a refused
+                // authorization, for the bare call too.
+                let kind = if name == "ask" && bare.authorization.is_none() {
+                    OutcomeKind::NoEffect
+                } else {
+                    kind
+                };
+                waits += usize::from(kind == OutcomeKind::AwaitingAuthorization);
+                assert!(
+                    json_len(&outcome) <= cap,
+                    "{cap} {name}: {}",
+                    json_len(&outcome)
+                );
+                assert_eq!(outcome.kind, Some(kind), "{cap} {name}");
+                assert_eq!(
+                    outcome.unknown.is_some(),
+                    kind == OutcomeKind::Unknown,
+                    "{cap} {name}"
+                );
+                assert_eq!(
+                    outcome.class.is_some(),
+                    name != "missing",
+                    "{cap} {name}: the class fits too"
+                );
+            }
+        }
+        assert!(waits > 0, "one cap holds the authorization request");
+    }
+
+    /// Blobs whose every put fails with a retryable error.
+    #[derive(Debug, Default)]
+    struct DownBlobs(crate::workspace::InMemoryWorkspaceBlobs);
+
+    impl crate::workspace::WorkspaceBlobs for DownBlobs {
+        fn put<'a>(
+            &'a self,
+            _scope: &'a str,
+            _digest: &'a str,
+            _bytes: Vec<u8>,
+        ) -> BoxFuture<'a, Result<(), AgentError>> {
+            let err = AgentError::new(ErrorKind::Unavailable, "the store is down");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn get<'a>(
+            &'a self,
+            scope: &'a str,
+            digest: &'a str,
+        ) -> BoxFuture<'a, Result<Option<Vec<u8>>, AgentError>> {
+            self.0.get(scope, digest)
+        }
+
+        fn list<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<Vec<String>, AgentError>> {
+            self.0.list(scope)
+        }
+
+        fn delete<'a>(
+            &'a self,
+            scope: &'a str,
+            digest: &'a str,
+        ) -> BoxFuture<'a, Result<bool, AgentError>> {
+            self.0.delete(scope, digest)
+        }
+    }
+
+    /// Lesson (a) for P2 (issue #3019). The output of a call whose save
+    /// failed, with its note, fits a small cap with escape-heavy content.
+    /// The note leads the content, so a cut keeps it. The opted-in and the
+    /// bare call read the same, and both record `Effect`.
+    #[tokio::test]
+    async fn a_not_saved_outcome_fits_the_result_cap_and_keeps_its_note() {
+        for cap in [1_024, 2_048, 4_096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+            let store = WorkspaceStore::new(
+                Arc::new(DownBlobs::default()),
+                autumn_harvest::payload_codec::PayloadCodecs::default(),
+            );
+            let harness = AgentHarness::new(Arc::new(NoModel))
+                .tool(Arc::new(Kinded {
+                    writes: true,
+                    ..Kinded::app("writes", escaped_output)
+                }))
+                .tool(Arc::new(Kinded {
+                    effect: ToolEffect::Internal,
+                    confined: true,
+                    writes: true,
+                    ..Kinded::app("confined", escaped_output)
+                }))
+                .workspace(store)
+                .max_result_bytes(cap);
+            for rev in [true, false] {
+                let outcome = harness
+                    .tool_call(mounted(kinded_request("writes", rev)))
+                    .await
+                    .expect("a failed save after a write is an outcome");
+                assert!(
+                    json_len(&outcome) <= cap,
+                    "{cap} {rev}: {}",
+                    json_len(&outcome)
+                );
+                assert!(!outcome.is_error, "{cap} {rev}");
+                assert!(
+                    outcome.content.starts_with(NOT_SAVED_NOTE),
+                    "{cap} {rev}: {}",
+                    outcome.content
+                );
+                assert_eq!(outcome.workspace, None, "{cap} {rev}");
+                assert_eq!(outcome.kind, Some(OutcomeKind::Effect), "{cap} {rev}");
+                assert_eq!(outcome.unknown, None, "{cap} {rev}");
+                assert_eq!(outcome.class.is_some(), rev, "{cap} {rev}");
+                let err = harness
+                    .tool_call(mounted(kinded_request("confined", rev)))
+                    .await
+                    .expect_err("a confined call runs again");
+                assert!(err.contains(WORKSPACE_STORE_FAILED), "{cap} {rev}: {err}");
+            }
+        }
     }
 
     /// The first `n` characters of `text`. It is outside `proptest!` for

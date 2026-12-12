@@ -14313,3 +14313,32 @@ fn agent_reversibility_metrics_with_telemetry_off_are_not_live() {
     let ctx = WorkflowContext::new_test();
     assert!(!ctx.agent_reversibility_metrics().is_live());
 }
+
+#[test]
+fn earlier_starts_is_attempt_minus_one_when_no_backend_counts() {
+    assert_eq!(ActivityContext::new_test().earlier_starts(), 0);
+    let retry = ActivityContext::new_test().with_attempt(3);
+    assert_eq!(retry.earlier_starts(), 2);
+}
+
+#[test]
+fn earlier_starts_takes_a_larger_backend_count() {
+    // A redriven row is at attempt 1, and its history holds two starts.
+    let redriven = ActivityContext::new_test()
+        .with_attempt(1)
+        .with_earlier_starts(2);
+    assert_eq!(redriven.earlier_starts(), 2);
+}
+
+#[test]
+fn earlier_starts_never_reports_fewer_than_attempt_minus_one() {
+    // A by-id start counts no events, so the attempt sets the floor.
+    let reclaimed = ActivityContext::new_test()
+        .with_attempt(4)
+        .with_earlier_starts(0);
+    assert_eq!(reclaimed.earlier_starts(), 3);
+    let first = ActivityContext::new_test()
+        .with_attempt(0)
+        .with_earlier_starts(0);
+    assert_eq!(first.earlier_starts(), 0);
+}

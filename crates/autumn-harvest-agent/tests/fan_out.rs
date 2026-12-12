@@ -1389,11 +1389,15 @@ async fn fan_out_and_inline_children_have_their_own_run_id_forms() {
 mod reversibility {
     use super::FnModel;
     use super::{
-        AgentHarness, AgentStop, AgentTask, DELEGATE_TOOL, ROOT_INPUT, ReplayStatus,
-        WorkflowReplayer, agent_loop_info, children_started, first_user, fresh_db, json, results,
-        run, runtime, text, tool_calls, trip_harness, trip_task,
+        AgentHarness, AgentStop, AgentTask, DELEGATE_TOOL, FnTool, ROOT_INPUT, ReplayStatus,
+        ToolEffect, WorkflowEvent, WorkflowReplayer, agent_loop_info, children_started, first_user,
+        fresh_db, json, report, results, run, runtime, serials, sqlite, text, tool_calls,
+        trip_harness, trip_task,
     };
-    use autumn_harvest_agent::reversibility::RevMode;
+    use autumn_harvest_agent::approval::approval_call_id;
+    use autumn_harvest_agent::reversibility::{RevMode, Reversibility, Waiver, WaiverSource};
+    use autumn_harvest_agent::{Approval, Tool};
+    use autumn_harvest_sqlite::{ExecutionId, RunState, SqliteRuntime};
     use serde_json::Value;
     use std::sync::Arc;
 
@@ -1477,6 +1481,152 @@ mod reversibility {
             matches!(replay.status, ReplayStatus::ReplaySucceeded),
             "{replay}"
         );
+    }
+
+    /// The root delegates to two peers in one turn. Each peer sends one
+    /// email, then answers.
+    fn two_emailing_delegations() -> Arc<FnModel> {
+        FnModel::new(|request| {
+            let input = first_user(request);
+            if input == ROOT_INPUT {
+                return if results(request).is_empty() {
+                    tool_calls(
+                        &[
+                            (
+                                "d1",
+                                DELEGATE_TOOL,
+                                json!({"agent": "flights", "task": "find flights"}),
+                            ),
+                            (
+                                "d2",
+                                DELEGATE_TOOL,
+                                json!({"agent": "hotels", "task": "find hotels"}),
+                            ),
+                        ],
+                        3,
+                    )
+                } else {
+                    text("trip planned", 3)
+                };
+            }
+            if results(request).is_empty() {
+                let id = if input == "find flights" { "ef" } else { "eh" };
+                tool_calls(&[(id, "email", json!({}))], 1)
+            } else {
+                text(&format!("done: {input}"), 2)
+            }
+        })
+    }
+
+    /// An app email tool. It declares `Irreversible` at `External`, so its
+    /// role is P.
+    fn email() -> Arc<dyn Tool> {
+        FnTool::new(
+            "email",
+            "Send an email.",
+            json!({"type": "object"}),
+            |_| async { Ok(json!("sent")) },
+        )
+        .effect(ToolEffect::External)
+        .reversibility(Reversibility::Irreversible)
+        .shared()
+    }
+
+    /// A waiver of the email cell for a run. The table then allows each
+    /// email, so the pivot rule is the only term that asks.
+    fn waiver() -> Waiver {
+        serde_json::from_value(json!({
+            "kind": "native",
+            "tool": "email",
+            "scope": "external",
+            "class": "irreversible",
+            "sources": [WaiverSource::Run],
+            "expires_at": null,
+        }))
+        .unwrap()
+    }
+
+    /// The trip harness with the email tool, its waiver and an `Enforce`
+    /// ceiling.
+    fn enforce_harness(model: Arc<FnModel>) -> AgentHarness {
+        trip_harness(model)
+            .tool(email())
+            .waiver(waiver())
+            .unwrap()
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("phase 2 allows an Enforce ceiling")
+    }
+
+    /// Record row 12, `Enforce` half (issue #3030). The fan-out bound under
+    /// `Enforce` is 1, so the two delegations run inline, one after the
+    /// other, and start no child run. A bound of one names no
+    /// `SerialReason`. The email of the first child commits the unit. The
+    /// email of the second child is the second pivot, so it parks with the
+    /// boundary text. Its approval opens unit 2. The run replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_enforce_two_delegations_run_serially_and_the_second_pivot_asks() {
+        let (_dir, db) = fresh_db();
+        let mut rt = runtime(&db, enforce_harness(two_emailing_delegations()));
+        let mut task = task(Some(RevMode::Enforce));
+        task.waivers = vec![waiver()].into();
+        let exec = sqlite::start(&mut rt, &task).unwrap();
+        let mut waits = Vec::new();
+        let state = loop {
+            match rt.run_until_blocked(exec).await.unwrap() {
+                RunState::WaitingSignal(signal) => {
+                    let id = approval_call_id(&signal).unwrap().to_owned();
+                    waits.push((id, notice_reason(&rt, exec, &signal)));
+                    sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                state => break state,
+            }
+        };
+        let report = report(state);
+
+        assert_eq!(report.stop, AgentStop::Completed);
+        assert!(children_started(&rt, exec).is_empty(), "each ran inline");
+        assert_eq!(serials(&report), [None, None], "no serial reason");
+        assert_eq!(
+            waits,
+            [(
+                "eh".to_owned(),
+                "point of no return: approving ends unit 1, and its 1 earlier step can no \
+                 longer be undone"
+                    .to_owned(),
+            )],
+        );
+        let counted = serde_json::to_value(report.reversibility.as_deref()).unwrap();
+        assert_eq!(counted["pivot_asks"], json!(1), "{counted}");
+        assert_eq!(counted["units"], json!(2), "{counted}");
+        assert_eq!(counted["opaque_steps"], Value::Null, "{counted}");
+        let replay = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(enforce_harness(two_emailing_delegations()))
+            .with_execution_id(exec)
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(replay.status, ReplayStatus::ReplaySucceeded),
+            "{replay}"
+        );
+    }
+
+    /// The reason of the approval notice of the wait `signal`.
+    fn notice_reason(rt: &SqliteRuntime, exec: ExecutionId, signal: &str) -> String {
+        rt.load_history(exec)
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. }
+                    if name == "agent_approval_notice" =>
+                {
+                    Some(input)
+                }
+                _ => None,
+            })
+            .find(|input| input["signal"] == signal)
+            .and_then(|input| input["reason"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("no notice for {signal}"))
     }
 
     /// A run with no opt-in fans out as before and counts nothing. Its

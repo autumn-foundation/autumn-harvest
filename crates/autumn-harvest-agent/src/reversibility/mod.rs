@@ -39,8 +39,8 @@
 //! - Phase 1 reads the mode once at run start and once at each durable op
 //!   start, behind the `agent_reversibility` patch (issue #2997).
 //!   [`effective`] takes the lower rank of the opt-in and the harness
-//!   ceiling. The harness refuses a ceiling above `Shadow` with
-//!   [`CeilingRefused`].
+//!   ceiling. The harness refuses an `Unknown` ceiling with
+//!   [`CeilingRefused`]. It allows `Enforce` from issue #3031 on.
 //! - Phase 1 carries [`RevCounters`] in the run tree, the report and the
 //!   state of a durable agent (issue #2998). Each recorded call class
 //!   counts at its declared cell and basis. A run that is `Off` counts
@@ -96,10 +96,30 @@
 //!   metrics, once at the end of each run tree (issue #3009). The durable
 //!   replay check gates the emit, so a replay sends nothing. A run that is
 //!   `Off` emits nothing. The module `metrics` holds the projection.
+//! - Phase 2 adds [`Tool::reconcile`], which answers whether a call with an
+//!   unknown outcome landed, as a [`Reconciled`] (issue #3014). The opaque
+//!   [`Classified`] and [`UndoToken`] keep its signature fixed until phase 3
+//!   fills them (#3011).
+//! - The tool-call activity sets the [`OutcomeKind`] of each outcome of an
+//!   opted-in call (issue #3017). The module `outcome` reads the trusted
+//!   bases from the live class and asks [`kernel::classify_outcome`]. A
+//!   request with no `rev` gets no kind, so its bytes do not change.
+//! - A run that passed the `agent_reversibility_unknown` patch folds each
+//!   call by its recorded kind (issue #3022). The module `landing` reads
+//!   the kind, maps a missing kind by `is_error`, and fails the workflow
+//!   task on a catch-all value (hub M7).
+//! - Under `Enforce` a call whose outcome stays `Unknown` gates the next
+//!   call of its tool (issue #3024). The module `pending` keeps the entries
+//!   of each tool, drains each [`ReconcileAnswer`] on its
+//!   [`reconcile_signal`], and applies the kernel gate to the decision.
+//! - The workflow gives a kind to each outcome that it makes itself: its
+//!   refusals, an interrupted call (P4) and a workflow-run tool (issue
+//!   #3027). The module `made` holds the rule, behind the same patch.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
 //! [`Tool::builtin`]: crate::tool::Tool::builtin
+//! [`Tool::reconcile`]: crate::tool::Tool::reconcile
 
 mod builtin;
 mod call;
@@ -111,16 +131,29 @@ mod demotion;
 pub mod kernel;
 pub(crate) mod landing;
 mod lint;
+pub(crate) mod made;
 mod marker;
 pub(crate) mod metrics;
 mod mode;
+pub(crate) mod outcome;
+pub(crate) mod pending;
 pub(crate) mod pivot;
+mod reconcile;
+#[cfg(test)]
+mod reconcile_tests;
+#[cfg(test)]
+mod refused_tests;
+#[cfg(test)]
+mod rerun_tests;
+#[cfg(test)]
+mod timeout_tests;
 mod turn;
 mod unit;
 mod waiver;
 mod wire;
 mod workflow_run;
 
+pub(crate) use builtin::confined;
 pub use builtin::{
     Entry, HARNESS_VERIFIED, LOCAL_BY_NAME, TRUSTED_RETRIABLE, declared_class, local_by_name,
 };
@@ -136,8 +169,16 @@ pub(crate) use demotion::{demote, demoted_class};
 pub(crate) use lint::log_lint;
 pub use lint::{Finding, Severity, ToolLint, lint_tool, startup_lint};
 pub use marker::{Builtin, Confined};
+pub(crate) use mode::{BASE_VOCAB, RevRun, check_ceiling, read_mode};
 pub use mode::{CeilingRefused, effective};
-pub(crate) use mode::{RevRun, check_ceiling, read_mode};
+pub use outcome::OUTCOME_UNKNOWN;
+pub use pending::{Pending, Unresolved, Unresolveds};
+pub use pending::{
+    ReconcileAnswer, ReconcileVerdict, SIGNAL_TOOL_RECONCILE, UNKNOWN_OUTCOME_ATTR,
+    reconcile_signal,
+};
+pub use reconcile::{Classified, ReconcileRequest, Reconciled, UndoToken};
+pub(crate) use reconcile::{Found, found, merged};
 #[cfg(test)]
 pub(crate) use turn::UNCLASSIFIED;
 pub(crate) use turn::{

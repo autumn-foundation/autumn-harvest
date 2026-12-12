@@ -1,14 +1,16 @@
-//! Guards the docs of agent write reversibility (issues #2993 and #3010).
-//! They are ADR 0023 and its index row, the hub, each phase record, the
-//! guide section and the changelog entry.
+//! Guards the docs of agent write reversibility (issues #2993, #3010 and
+//! #3032). They are ADR 0023 and its index row, the hub, each phase record,
+//! the guide sections, the phase 2 upgrade guide and the changelog entry.
 //!
 //! The design is in `docs/design/DESIGN-2972.md`. Section 9 of
 //! `docs/design/DESIGN-2972-0-types.md` names this guard.
 
 use std::path::{Path, PathBuf};
 
-use autumn_harvest_agent::Reversibility;
-use autumn_harvest_agent::reversibility::Finding;
+use autumn_harvest_agent::harness::NOT_SAVED_NOTE;
+use autumn_harvest_agent::reserved::TOOL_RECONCILE_PREFIX;
+use autumn_harvest_agent::reversibility::{Finding, OUTCOME_UNKNOWN, ReconcileVerdict};
+use autumn_harvest_agent::{Reversibility, UNKNOWN_OUTCOME_ATTR};
 
 /// The guide that holds the section.
 const GUIDE: &str = "docs/agent-adapter.md";
@@ -63,6 +65,45 @@ const PATCH_IDS_HEADER: &str = "| Patch id | Gates | Phase |";
 
 /// The anchor of the drain precondition of the hub.
 const DRAIN: &str = "23-drain-precondition-and-old-workers";
+
+/// The file name of the phase 2 record.
+const PHASE_2: &str = "DESIGN-2972-2-unknown-outcome.md";
+
+/// The anchor of the section of the phase 2 record that says why a rollback
+/// below phase 2 is unsupported.
+const PHASE_2_UNKNOWN: &str = "55-unknown-outcome-and-reconcile";
+
+/// The upgrade guide of phase 2.
+const UPGRADE: &str = "docs/upgrading/agent-unknown-outcome.md";
+
+/// The path of [`UPGRADE`] from the guide.
+const UPGRADE_FROM_GUIDE: &str = "upgrading/agent-unknown-outcome.md";
+
+/// The heading of the drain precondition of the upgrade guide.
+const UPGRADE_DRAIN: &str = "## Drain before the opt-in or a ceiling above `Off`";
+
+/// The GitHub anchor of [`UPGRADE_DRAIN`].
+const UPGRADE_DRAIN_ANCHOR: &str = "drain-before-the-opt-in-or-a-ceiling-above-off";
+
+/// The GitHub anchor of the rollback limit of the upgrade guide.
+const UPGRADE_ROLLBACK_ANCHOR: &str =
+    "no-rollback-below-phase-2-while-agent_unknown_outcome-is-set";
+
+/// The subsection of the guide on the `Enforce` mode.
+const ENFORCE: &str = "### Enforce mode (phase 2)";
+
+/// The guide section on approvals. It holds the pending gate, the reconcile
+/// and the texts that the model reads.
+const APPROVALS: &str = "## 5. Approvals";
+
+/// The guide section on the cost of a crash.
+const CRASH: &str = "## 6. What a crash costs";
+
+/// The anchor of the guide subsection on the re-run guard.
+const REDISPATCH: &str = "a-re-dispatch-of-a-tool-call-issue-3020";
+
+/// The CLI command that answers a pending entry.
+const ANSWER_COMMAND: &str = "harvest agents answer \"$EXEC\" reconcile";
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -429,6 +470,11 @@ fn the_section_links_the_record_tables_and_copies_none() {
 /// The patch ids of the hub table whose phase cell names phase 1. A cell
 /// such as `1 on` or `1, 2` names it.
 fn phase_1_patch_ids(hub: &str) -> Vec<String> {
+    patch_ids(hub, "1")
+}
+
+/// The patch ids of the hub table whose phase cell names `wanted`.
+fn patch_ids(hub: &str, wanted: &str) -> Vec<String> {
     let table = section(hub, PATCH_IDS);
     assert!(
         table.contains(PATCH_IDS_HEADER),
@@ -444,7 +490,7 @@ fn phase_1_patch_ids(hub: &str) -> Vec<String> {
             let id = id.strip_prefix('`')?.strip_suffix('`')?;
             phase
                 .split([',', ' '])
-                .any(|word| word == "1")
+                .any(|word| word == wanted)
                 .then(|| id.to_owned())
         })
         .collect()
@@ -487,6 +533,7 @@ fn the_patch_scan_reads_the_phase_cell() {
         | `a` | x | 1 |\n| `b_<name>` | y | 1 on |\n| `c` | z | 2 |\n\
         | `d` | w | 1, 3 |\n| `e` | v | 10 |\n\n## 3. Next\n| `f` | u | 1 |\n";
     assert_eq!(phase_1_patch_ids(hub), ["a", "b_<name>", "d"]);
+    assert_eq!(patch_ids(hub, "2"), ["c"]);
 }
 
 #[test]
@@ -510,6 +557,158 @@ fn the_changelog_entry_keeps_the_invariants_of_the_hub() {
             entry.contains(fact),
             "the changelog entry of the phase 0 docs must state `{fact}`"
         );
+    }
+}
+
+/// The patch ids of phase 2, read from the hub table.
+fn phase_2_patch_ids() -> Vec<String> {
+    let ids = patch_ids(&design(HUB_FILE), "2");
+    assert!(
+        ids.iter().any(|id| id == "agent_reversibility_unknown"),
+        "{PATCH_IDS} no longer gives `agent_reversibility_unknown` to phase 2; update this guard"
+    );
+    ids
+}
+
+/// The heading of the rollback limit of the upgrade guide.
+fn upgrade_rollback() -> String {
+    format!("## No rollback below phase 2 while `{UNKNOWN_OUTCOME_ATTR}` is set")
+}
+
+#[test]
+fn the_upgrade_guide_states_the_drain_precondition_and_the_rollback_limit() {
+    let readme = read("docs/upgrading/README.md");
+    assert!(
+        links_file(&readme, "agent-unknown-outcome.md"),
+        "the upgrading README must link {UPGRADE}"
+    );
+    let upgrade = read(UPGRADE);
+    let found = anchors(&upgrade);
+    for anchor in [UPGRADE_DRAIN_ANCHOR, UPGRADE_ROLLBACK_ANCHOR] {
+        assert!(
+            found.iter().any(|known| known == anchor),
+            "{UPGRADE} lacks the anchor `{anchor}`"
+        );
+    }
+
+    let drain = section(&upgrade, UPGRADE_DRAIN);
+    let link = format!("../design/{HUB_FILE}#{DRAIN}");
+    assert!(
+        drain.contains(&format!("]({link})")),
+        "{UPGRADE_DRAIN} must link `{link}`"
+    );
+    let text = flat(drain);
+    for id in phase_2_patch_ids() {
+        assert!(
+            text.contains(&format!("`{id}`")),
+            "{UPGRADE_DRAIN} must name the phase 2 patch id `{id}`"
+        );
+    }
+    for fact in [
+        "opt-in",
+        "`Off`",
+        "`Shadow`",
+        "`Enforce`",
+        "`agent_tool_reconcile`",
+    ] {
+        assert!(text.contains(fact), "{UPGRADE_DRAIN} must state `{fact}`");
+    }
+
+    let heading = upgrade_rollback();
+    let rollback = section(&upgrade, &heading);
+    let link = format!("../design/{PHASE_2}#{PHASE_2_UNKNOWN}");
+    assert!(
+        rollback.contains(&format!("]({link})")),
+        "{heading} must link `{link}`"
+    );
+    let text = flat(rollback);
+    for fact in [
+        format!("`{UNKNOWN_OUTCOME_ATTR}`"),
+        "`AgentState.unresolved`".to_owned(),
+        "`list_running_with_search_attrs`".to_owned(),
+        format!("filter=attrs.{UNKNOWN_OUTCOME_ATTR} = true"),
+        format!("`{TOOL_RECONCILE_PREFIX}`"),
+    ] {
+        assert!(text.contains(&fact), "{heading} must state `{fact}`");
+    }
+}
+
+#[test]
+fn the_guide_names_the_drain_and_the_rollback_limit_of_enforce() {
+    let guide = read(GUIDE);
+    let text = section(&guide, ENFORCE);
+    for anchor in [UPGRADE_DRAIN_ANCHOR, UPGRADE_ROLLBACK_ANCHOR] {
+        let link = format!("{UPGRADE_FROM_GUIDE}#{anchor}");
+        assert!(
+            text.contains(&format!("]({link})")),
+            "{ENFORCE} must link `{link}`"
+        );
+    }
+    let text = flat(text);
+    for id in phase_2_patch_ids() {
+        assert!(
+            text.contains(&format!("`{id}`")),
+            "{ENFORCE} must name the phase 2 patch id `{id}`"
+        );
+    }
+    for fact in [
+        format!("`{UNKNOWN_OUTCOME_ATTR}`"),
+        "`AgentState.unresolved`".to_owned(),
+        "rollback".to_owned(),
+    ] {
+        assert!(text.contains(&fact), "{ENFORCE} must state `{fact}`");
+    }
+}
+
+#[test]
+fn section_5_names_the_pending_gate_the_reconcile_and_the_model_texts() {
+    let guide = read(GUIDE);
+    let text = flat(section(&guide, APPROVALS));
+    let mut facts = vec![
+        format!("{{\"error\":\"{OUTCOME_UNKNOWN}\""),
+        flat(NOT_SAVED_NOTE),
+        format!("`{TOOL_RECONCILE_PREFIX}`"),
+        format!("`{UNKNOWN_OUTCOME_ATTR}`"),
+        "`agent_tool_reconcile`".to_owned(),
+        "`ReconcileAnswer`".to_owned(),
+        ANSWER_COMMAND.to_owned(),
+    ];
+    for verdict in [
+        ReconcileVerdict::Landed,
+        ReconcileVerdict::NotLanded,
+        ReconcileVerdict::ClearAll,
+    ] {
+        let wire = serde_json::to_value(verdict).expect("a verdict encodes");
+        let name = wire.as_str().expect("a verdict encodes as a string");
+        facts.push(format!("`{name}`"));
+    }
+    for fact in facts {
+        assert!(text.contains(&fact), "{APPROVALS} must state `{fact}`");
+    }
+}
+
+#[test]
+fn section_6_names_the_rerun_guard_and_earlier_starts() {
+    let guide = read(GUIDE);
+    assert!(
+        anchors(&guide).iter().any(|anchor| anchor == REDISPATCH),
+        "{GUIDE} lacks the anchor `{REDISPATCH}`"
+    );
+    let text = section(&guide, CRASH);
+    assert!(
+        text.contains(&format!("](#{REDISPATCH})")),
+        "{CRASH} must link `#{REDISPATCH}`"
+    );
+    let text = flat(text);
+    for fact in [
+        "`ActivityContext::earlier_starts`",
+        "`AgentHarness::rerun_in_doubt`",
+        "`ToolContext::attempt`",
+        "redrive",
+        "reclaim",
+        format!("`{OUTCOME_UNKNOWN}`").as_str(),
+    ] {
+        assert!(text.contains(fact), "{CRASH} must state `{fact}`");
     }
 }
 

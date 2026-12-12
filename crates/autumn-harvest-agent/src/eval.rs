@@ -180,8 +180,18 @@ pub use anonymise::{
 use crate::workflow::{
     WORKFLOW_NAME, agent_approval_notice_info, agent_authorization_notice_info, agent_deliver_info,
     agent_discover_peers_info, agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info,
-    agent_tool_call_info,
+    agent_tool_call_info, agent_tool_reconcile_info,
 };
+
+/// The stub of a reconcile. An evaluation runs no tool, so a reconcile
+/// cannot tell, and the call stays unresolved (issue #3023).
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the mock of an activity takes its input by value"
+)]
+fn no_reconcile(_request: Value) -> Result<Value, String> {
+    Err(NOT_RUN.to_owned())
+}
 
 /// The error text of the stub outcome. A candidate call with no recorded
 /// outcome gets it.
@@ -1066,6 +1076,7 @@ async fn run_with_routes(
         .mock_activity(agent_discover_peers_info().name, peers)
         .mock_activity(agent_model_turn_info().name, model)
         .mock_activity(agent_tool_call_info().name, tool)
+        .mock_activity(agent_tool_reconcile_info().name, no_reconcile)
         .mock_activity(agent_memory_snapshot_info().name, snapshot)
         .mock_activity(agent_deliver_info().name, |_report| Ok(Value::Null))
         .mock_activity(agent_approval_notice_info().name, |_call| Ok(Value::Null))

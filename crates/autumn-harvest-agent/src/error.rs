@@ -29,8 +29,15 @@ pub enum ErrorKind {
     /// The provider answered with a timeout, a server error, or an overload.
     /// A retry can succeed.
     Unavailable,
-    /// A tool failed.
+    /// A tool failed. The call may have acted before it failed.
     Tool,
+    /// The tool checked its input before it acted, and refused it. Nothing
+    /// changed (issue #3012).
+    ///
+    /// A retry of the same input gets the same refusal, so the kind is not
+    /// retryable. A built-in returns it for an argument error. An older
+    /// build reads a stored `refused` as `Tool`.
+    Refused,
     /// The request was too large for the provider.
     Budget,
     /// An answer could not be decoded.
@@ -70,6 +77,16 @@ impl AgentError {
             message: message.into(),
             authorization: None,
         }
+    }
+
+    /// An [`ErrorKind::Refused`] error: the tool checked its input before it
+    /// acted, and changed nothing (issue #3012).
+    ///
+    /// Return it only when the call made no change. A tool that may have
+    /// acted returns a [`ErrorKind::Tool`] error.
+    #[must_use]
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Refused, message)
     }
 
     /// A tool error that asks the end user to connect an account (issue
@@ -124,12 +141,26 @@ mod tests {
             ErrorKind::Authentication,
             ErrorKind::Provider,
             ErrorKind::Tool,
+            ErrorKind::Refused,
             ErrorKind::Budget,
             ErrorKind::Decode,
             ErrorKind::AuthorizationRequired,
         ] {
             assert!(!kind.is_retryable(), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn refused_is_not_retryable() {
+        assert!(!ErrorKind::Refused.is_retryable());
+        let err = AgentError::refused("give `old`");
+        assert_eq!(err.kind(), ErrorKind::Refused);
+        assert_eq!(err.message(), "give `old`");
+        assert!(err.authorization().is_none());
+        assert_eq!(
+            serde_json::to_value(ErrorKind::Refused).ok(),
+            Some(serde_json::json!("refused"))
+        );
     }
 
     #[test]

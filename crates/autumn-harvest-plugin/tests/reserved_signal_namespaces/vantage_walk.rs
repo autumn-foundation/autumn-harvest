@@ -167,6 +167,7 @@ async fn each_vantage_form_that_carries_a_signal_name_refuses_a_reserved_name() 
             AnswerKind::Approval => r#"{"verdict":"approve"}"#,
             AnswerKind::Authorization => r#"{"outcome":"connected"}"#,
             AnswerKind::Demotion => r#"{"target":{"kind":"native","tool":"send","violations":1}}"#,
+            AnswerKind::Reconcile => r#"{"verdict":"landed"}"#,
         };
         for (n, prefix) in RESERVED_SIGNAL_PREFIXES.into_iter().enumerate() {
             let name = format!("{prefix}{n}:0:c1");

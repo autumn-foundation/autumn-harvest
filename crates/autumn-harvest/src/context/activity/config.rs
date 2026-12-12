@@ -43,6 +43,7 @@ impl ActivityContext {
             trace_context: None,
             idempotency_key: None,
             attempt: None,
+            earlier_starts: None,
             previous_failure: None,
             max_attempts: None,
             #[cfg(feature = "db")]
@@ -103,6 +104,7 @@ impl ActivityContext {
             trace_context: None,
             idempotency_key: None,
             attempt: None,
+            earlier_starts: None,
             previous_failure: None,
             max_attempts: None,
             transactional_state: None,
@@ -143,6 +145,7 @@ impl ActivityContext {
             trace_context: None,
             idempotency_key: None,
             attempt: None,
+            earlier_starts: None,
             previous_failure: None,
             max_attempts: None,
             #[cfg(feature = "db")]
@@ -358,6 +361,18 @@ impl ActivityContext {
     #[must_use]
     pub const fn with_attempt(mut self, attempt: u32) -> Self {
         self.attempt = Some(attempt);
+        self
+    }
+
+    /// Set the earlier starts that the backend counted for this claim
+    /// (issue #3015).
+    ///
+    /// [`Self::earlier_starts`] never reports fewer than `attempt() - 1`, so
+    /// a backend passes only the count it found beyond `attempt`. The engine
+    /// sets this automatically. A test sets it to stand in for a backend.
+    #[must_use]
+    pub const fn with_earlier_starts(mut self, earlier_starts: u32) -> Self {
+        self.earlier_starts = Some(earlier_starts);
         self
     }
 

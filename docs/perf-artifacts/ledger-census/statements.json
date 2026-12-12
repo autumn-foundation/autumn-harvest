@@ -4364,7 +4364,7 @@
     ],
     "types": {}
    },
-   "SELECT task_id, activity_id, name, input_json, attempt, max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, schedule_to_close_at, defaults_frozen, queue, heartbeat_details, last_error FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND run_at <= ?2 ORDER BY seq LIMIT 1": {
+   "SELECT task_id, activity_id, name, input_json, attempt, max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, schedule_to_close_at, defaults_frozen, queue, heartbeat_details, last_error, reclaims FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND run_at <= ?2 ORDER BY seq LIMIT 1": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -4542,7 +4542,7 @@
    }
   },
   "reclaim_orphaned_running": {
-   "UPDATE harvest_tasks SET state = 'PENDING' WHERE state = 'RUNNING'": {
+   "UPDATE harvest_tasks SET state = 'PENDING', reclaims = reclaims + 1 WHERE state = 'RUNNING'": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -4551,7 +4551,14 @@
    }
   },
   "reclaim_running_for_execution": {
-   "UPDATE harvest_tasks SET state = 'PENDING' WHERE state = 'RUNNING' AND exec_id = ?1": {
+   "SELECT EXISTS (SELECT 1 FROM harvest_tasks WHERE exec_id = ?1 AND state = 'RUNNING')": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "UPDATE harvest_tasks SET state = 'PENDING', reclaims = reclaims + 1 WHERE state = 'RUNNING' AND exec_id = ?1": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5316,6 +5323,13 @@
     "types": {}
    },
    "ALTER TABLE harvest_tasks ADD COLUMN last_error TEXT": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "ALTER TABLE harvest_tasks ADD COLUMN reclaims INTEGER NOT NULL DEFAULT 0": {
     "backend": "sqlite",
     "literals": [
      {}

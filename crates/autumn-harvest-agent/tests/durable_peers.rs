@@ -1883,20 +1883,21 @@ async fn a_durable_peer_runs_the_mandate_checks_before_its_own() {
 
 /// The durable-peer roles of issue #3007: section 5.4 of
 /// `docs/design/DESIGN-2972-1-shadow.md` and its `durable_peers.rs` test
-/// row. #3030 owns the `Enforce` half of the row.
+/// row. Issue #3030 adds the `Enforce` half of the row.
 mod reversibility {
     use std::sync::Arc;
     use std::time::Duration;
 
     use autumn_harvest::event::WorkflowEvent;
     use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::approval::approval_call_id;
     use autumn_harvest_agent::mesh::DELEGATE_TOOL;
     use autumn_harvest_agent::reversibility::{Reversibility, Waiver, WaiverSource};
     use autumn_harvest_agent::{
-        AgentHarness, AgentId, AgentOp, AgentProfile, AgentState, FnTool, Mandate, Peer, RevMode,
-        Tool, ToolEffect, agent_info, sqlite,
+        AgentHarness, AgentId, AgentOp, AgentProfile, AgentState, Approval, FnTool, Mandate, Peer,
+        RevMode, Tool, ToolEffect, agent_info, sqlite,
     };
-    use autumn_harvest_sqlite::SqliteRuntime;
+    use autumn_harvest_sqlite::{ExecutionId, RunState, SqliteRuntime};
     use jiff::{SignedDuration, Timestamp};
     use serde_json::{Value, json};
 
@@ -1934,40 +1935,88 @@ mod reversibility {
     /// Triage asks the researcher, then sends an email, then answers. The
     /// researcher runs the app `Internal` tool `lookup`, then answers.
     fn model() -> Arc<FnModel> {
-        FnModel::new(|request| {
+        model_for(false)
+    }
+
+    /// The model of [`model`]. With `email_first`, triage sends the email
+    /// before it asks the researcher. The researcher runs `lookup`, then
+    /// the tool `run_code` when the harness holds it, then answers.
+    fn model_for(email_first: bool) -> Arc<FnModel> {
+        FnModel::new(move |request| {
             let results = tool_results(request);
             if from_peer(request) {
-                return if results.is_empty() {
-                    call("l1", "lookup", json!({}))
-                } else {
-                    text("found")
+                let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+                return match results.len() {
+                    0 => call("l1", "lookup", json!({})),
+                    1 if offered("run_code") => {
+                        call("r1", "run_code", json!({"runtime": "sh", "code": "true"}))
+                    }
+                    _ => text("found"),
                 };
             }
-            match results.len() {
-                0 => call(
+            let ask = || {
+                call(
                     "d1",
                     DELEGATE_TOOL,
                     json!({"agent": "researcher", "task": "look it up"}),
-                ),
-                1 => call("e1", "email", json!({})),
+                )
+            };
+            let email = || call("e1", "email", json!({}));
+            match (results.len(), email_first) {
+                (0, false) | (1, true) => ask(),
+                (1, false) | (0, true) => email(),
                 _ => text("done"),
             }
         })
     }
 
     /// Who opts in, and how triage reaches the researcher.
+    #[allow(clippy::struct_excessive_bools)]
     #[derive(Clone, Copy)]
     struct Setup {
         /// The peer of triage is read-only, so the researcher receives a
         /// read-only mandate.
         read_only: bool,
-        /// Triage opts in to `Shadow`.
+        /// Triage opts in to `mode`.
         sender: bool,
-        /// The researcher opts in to `Shadow`.
+        /// The researcher opts in to `mode`.
         receiver: bool,
+        /// The mode of each opt-in and of the ceiling.
+        mode: RevMode,
+        /// Triage sends the email before it asks.
+        email_first: bool,
+    }
+
+    impl Setup {
+        /// A `Shadow` setup in which triage asks before it sends the email.
+        const fn shadow(read_only: bool, sender: bool, receiver: bool) -> Self {
+            Self {
+                read_only,
+                sender,
+                receiver,
+                mode: RevMode::Shadow,
+                email_first: false,
+            }
+        }
+
+        /// The model of the setup.
+        fn model(self) -> Arc<FnModel> {
+            model_for(self.email_first)
+        }
     }
 
     fn harness(model: Arc<FnModel>, setup: Setup, recorder: &Arc<Recorder>) -> AgentHarness {
+        harness_with(model, setup, recorder, None)
+    }
+
+    /// The harness of [`harness`], with the tool `extra` when one is given.
+    /// The ceiling is the mode of the setup.
+    fn harness_with(
+        model: Arc<FnModel>,
+        setup: Setup,
+        recorder: &Arc<Recorder>,
+        extra: Option<Arc<dyn Tool>>,
+    ) -> AgentHarness {
         let mut peer = Peer::agent("researcher", "Finds facts.", &research())
             .reply_timeout(Duration::from_secs(60));
         if setup.read_only {
@@ -1977,20 +2026,21 @@ mod reversibility {
             AgentProfile::new("triage").mandate(Mandate::new("triage").peers(["researcher"]));
         sender.waivers = vec![waiver()];
         if setup.sender {
-            sender.reversibility = Some(RevMode::Shadow);
+            sender.reversibility = Some(setup.mode);
         }
         let mut receiver = AgentProfile::new("research").mandate(Mandate::new("researcher"));
         if setup.receiver {
-            receiver.reversibility = Some(RevMode::Shadow);
+            receiver.reversibility = Some(setup.mode);
         }
-        AgentHarness::new(model)
+        let harness = extra
+            .into_iter()
+            .fold(AgentHarness::new(model), AgentHarness::tool)
             .tool(email())
             .tool(recorded_tool("lookup", ToolEffect::Internal, recorder))
             .peer(peer)
             .agent(sender)
-            .agent(receiver)
-            .reversibility_ceiling(RevMode::Shadow)
-            .unwrap()
+            .agent(receiver);
+        harness.reversibility_ceiling(setup.mode).unwrap()
     }
 
     /// The counters of `state` on the wire.
@@ -1998,8 +2048,9 @@ mod reversibility {
         serde_json::to_value(&state.reversibility).unwrap()
     }
 
-    /// The history of each run of `agent`, oldest first.
-    fn histories(rt: &SqliteRuntime, agent: &AgentId) -> Vec<Vec<WorkflowEvent>> {
+    /// The history of each run of `agent`, oldest first, with its
+    /// execution id.
+    fn histories(rt: &SqliteRuntime, agent: &AgentId) -> Vec<(ExecutionId, Vec<WorkflowEvent>)> {
         let filter = autumn_harvest_sqlite::ExecutionFilter::new()
             .workflow_name("agent")
             .workflow_id(agent.as_str());
@@ -2012,7 +2063,7 @@ mod reversibility {
             .collect();
         runs.reverse();
         runs.into_iter()
-            .map(|exec| rt.load_history(exec).unwrap())
+            .map(|exec| (exec, rt.load_history(exec).unwrap()))
             .collect()
     }
 
@@ -2022,11 +2073,12 @@ mod reversibility {
         sqlite::delete(rt, agent, None).unwrap();
         sqlite::drive(rt, agent).await.unwrap();
         let recorder = Arc::new(Recorder::default());
-        for events in histories(rt, agent) {
+        for (exec, events) in histories(rt, agent) {
             let report = WorkflowReplayer::new()
                 .register(vec![agent_info()])
-                .with_state(harness(model(), setup, &recorder))
+                .with_state(harness(setup.model(), setup, &recorder))
                 .with_workflow_id(agent.as_str())
+                .with_execution_id(exec)
                 .replay_from_events(events)
                 .await;
             assert!(
@@ -2045,11 +2097,7 @@ mod reversibility {
         for read_only in [false, true] {
             let (_dir, db) = super::fresh_db();
             let recorder = Arc::new(Recorder::default());
-            let setup = Setup {
-                read_only,
-                sender: true,
-                receiver: false,
-            };
+            let setup = Setup::shadow(read_only, true, false);
             let mut rt = runtime(&db, harness(model(), setup, &recorder));
             start(&mut rt, &research()).await;
             sqlite::send(&mut rt, &triage(), &AgentOp::message("go"), None).unwrap();
@@ -2084,11 +2132,7 @@ mod reversibility {
     async fn a_refused_send_does_not_commit_its_unit() {
         let (_dir, db) = super::fresh_db();
         let recorder = Arc::new(Recorder::default());
-        let setup = Setup {
-            read_only: false,
-            sender: true,
-            receiver: false,
-        };
+        let setup = Setup::shadow(false, true, false);
         // The researcher has no run, so the send is refused.
         let mut rt = runtime(&db, harness(model(), setup, &recorder));
         sqlite::send(&mut rt, &triage(), &AgentOp::message("go"), None).unwrap();
@@ -2116,11 +2160,7 @@ mod reversibility {
         ] {
             let (_dir, db) = super::fresh_db();
             let recorder = Arc::new(Recorder::default());
-            let setup = Setup {
-                read_only,
-                sender: false,
-                receiver,
-            };
+            let setup = Setup::shadow(read_only, false, receiver);
             let mut rt = runtime(&db, harness(model(), setup, &recorder));
             start(&mut rt, &research()).await;
             sqlite::send(&mut rt, &triage(), &AgentOp::message("go"), None).unwrap();
@@ -2150,6 +2190,318 @@ mod reversibility {
                 Some("done")
             );
             replays(&mut rt, &research(), setup).await;
+        }
+    }
+
+    /// The boundary text of an approval that ends unit 1 after one shared
+    /// step.
+    const BOUNDARY: &str =
+        "point of no return: approving ends unit 1, and its 1 earlier step can no longer be undone";
+
+    /// Drive `agent` at the drive clock `at`, through each checkpoint. Push
+    /// the notice reason of each parked call to `notices`, and run `before`
+    /// before its approval.
+    async fn drive_approving(
+        rt: &mut SqliteRuntime,
+        agent: &AgentId,
+        at: Timestamp,
+        notices: &mut Vec<String>,
+        mut before: impl FnMut(&SqliteRuntime),
+    ) {
+        let mut exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        loop {
+            match rt.run_until_blocked_as_of(exec, at).await.unwrap() {
+                RunState::ContinuedAsNew(next) => exec = next,
+                RunState::WaitingSignal(signal) if approval_call_id(&signal).is_some() => {
+                    notices.push(notice_reason(rt, exec, &signal));
+                    before(rt);
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// The reason of the approval notice of the wait `signal`.
+    fn notice_reason(rt: &SqliteRuntime, exec: ExecutionId, signal: &str) -> String {
+        rt.load_history(exec)
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. }
+                    if name == "agent_approval_notice" =>
+                {
+                    Some(input)
+                }
+                _ => None,
+            })
+            .find(|input| input["signal"] == signal)
+            .and_then(|input| input["reason"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("no notice for {signal}"))
+    }
+
+    /// The number of external signals that the current run of `agent`
+    /// asked for. A peer message is one.
+    fn sends(rt: &SqliteRuntime, agent: &AgentId) -> usize {
+        let exec = sqlite::current_run(rt, agent).unwrap().unwrap();
+        rt.load_history(exec)
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, WorkflowEvent::ExternalSignalRequested { .. }))
+            .count()
+    }
+
+    /// An `Enforce` setup in which only triage opts in.
+    const fn enforce_sender(read_only: bool, email_first: bool) -> Setup {
+        Setup {
+            read_only,
+            sender: true,
+            receiver: false,
+            mode: RevMode::Enforce,
+            email_first,
+        }
+    }
+
+    /// The record row under `Enforce` (issue #3030). An Ask to a durable
+    /// peer, read-only or not, commits the unit at the send, also when the
+    /// reply times out. So the email after it is a second pivot, and it
+    /// parks with the boundary text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_enforce_an_ask_commits_its_unit_so_the_email_parks() {
+        for read_only in [false, true] {
+            let (_dir, db) = super::fresh_db();
+            let recorder = Arc::new(Recorder::default());
+            let setup = enforce_sender(read_only, false);
+            let mut rt = runtime(&db, harness(setup.model(), setup, &recorder));
+            start(&mut rt, &research()).await;
+            sqlite::send(&mut rt, &triage(), &AgentOp::message("go"), None).unwrap();
+            let mut notices = Vec::new();
+            let now = Timestamp::now();
+            drive_approving(&mut rt, &triage(), now, &mut notices, |_| {}).await;
+            // The workflow runs the Ask itself, so no waiver lowers its
+            // table cell. It is the first pivot of the unit, so it names no
+            // boundary.
+            let ask = "the reversibility table asks before an internal call of class irreversible";
+            assert_eq!(notices, [ask], "read_only = {read_only}");
+            // The researcher does not run. The deadline passes.
+            let later = now + SignedDuration::from_secs(120);
+            drive_approving(&mut rt, &triage(), later, &mut notices, |_| {}).await;
+
+            assert_eq!(notices, [ask, BOUNDARY], "read_only = {read_only}");
+            let ended = state(&rt, &triage()).await;
+            assert_eq!(ended.last_answer.as_deref(), Some("done"));
+            let rev = counters(&ended);
+            assert_eq!(rev["opaque_steps"], json!(1), "{rev}");
+            assert_eq!(rev["pivot_asks"], json!(1), "{rev}");
+            assert_eq!(rev["units"], json!(2), "{rev}");
+            replays(&mut rt, &triage(), setup).await;
+        }
+    }
+
+    /// The record row under `Enforce` (issue #3030). After an email commits
+    /// the unit, an Ask to a durable peer is a second pivot. It parks
+    /// before the send, so the researcher gets no message until the
+    /// approval.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_enforce_a_post_pivot_ask_parks_before_the_send() {
+        let (_dir, db) = super::fresh_db();
+        let recorder = Arc::new(Recorder::default());
+        let setup = enforce_sender(false, true);
+        let mut rt = runtime(&db, harness(setup.model(), setup, &recorder));
+        start(&mut rt, &research()).await;
+        sqlite::send(&mut rt, &triage(), &AgentOp::message("go"), None).unwrap();
+        let mut notices = Vec::new();
+        let mut sent_before = Vec::new();
+        drive_approving(&mut rt, &triage(), Timestamp::now(), &mut notices, |rt| {
+            sent_before.push(sends(rt, &triage()));
+        })
+        .await;
+        assert_eq!(sent_before, [0], "nothing is sent before the approval");
+        assert_eq!(sends(&rt, &triage()), 1, "sent once after the approval");
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].starts_with(BOUNDARY), "{notices:?}");
+
+        sqlite::drive(&mut rt, &research()).await.unwrap();
+        sqlite::drive(&mut rt, &triage()).await.unwrap();
+        assert_eq!(super::peer_messages(&rt, &research()).len(), 1, "got once");
+        let ended = state(&rt, &triage()).await;
+        assert_eq!(ended.last_answer.as_deref(), Some("done"));
+        // The table asks for the Ask as well, so the pivot Ask adds no
+        // load of its own.
+        let rev = counters(&ended);
+        assert_eq!(rev["pivot_asks"], Value::Null, "{rev}");
+        assert_eq!(
+            rev["would_ask"],
+            json!({"internal_irreversible": 1}),
+            "{rev}"
+        );
+        assert_eq!(rev["opaque_steps"], json!(1), "{rev}");
+        assert_eq!(rev["units"], json!(2), "{rev}");
+        replays(&mut rt, &triage(), setup).await;
+    }
+
+    /// Run the researcher on a message of triage under `Enforce`, with the
+    /// tool `extra` when one is given. Returns the researcher state, the
+    /// text of each tool result that it read, and the `lookup` runs.
+    async fn enforced_receiver(
+        read_only: bool,
+        extra: Option<Arc<dyn Tool>>,
+    ) -> (AgentState, Vec<String>, usize) {
+        let (_dir, db) = super::fresh_db();
+        let recorder = Arc::new(Recorder::default());
+        let setup = Setup {
+            read_only,
+            sender: false,
+            receiver: true,
+            mode: RevMode::Enforce,
+            email_first: false,
+        };
+        let model = setup.model();
+        let mut rt = runtime(
+            &db,
+            harness_with(Arc::clone(&model), setup, &recorder, extra.clone()),
+        );
+        start(&mut rt, &research()).await;
+        sqlite::send(&mut rt, &triage(), &AgentOp::message("go"), None).unwrap();
+        sqlite::drive(&mut rt, &triage()).await.unwrap();
+        let mut notices = Vec::new();
+        drive_approving(&mut rt, &research(), Timestamp::now(), &mut notices, |_| {}).await;
+        sqlite::drive(&mut rt, &triage()).await.unwrap();
+        let last = model
+            .requests()
+            .into_iter()
+            .rfind(from_peer)
+            .expect("the researcher ran");
+        let received = state(&rt, &research()).await;
+        sqlite::delete(&mut rt, &research(), None).unwrap();
+        sqlite::drive(&mut rt, &research()).await.unwrap();
+        for (exec, events) in histories(&rt, &research()) {
+            let report = WorkflowReplayer::new()
+                .register(vec![agent_info()])
+                .with_state(harness_with(
+                    setup.model(),
+                    setup,
+                    &Arc::new(Recorder::default()),
+                    extra.clone(),
+                ))
+                .with_workflow_id(research().as_str())
+                .with_execution_id(exec)
+                .replay_from_events(events)
+                .await;
+            assert!(
+                matches!(report.status, ReplayStatus::ReplaySucceeded),
+                "{report}"
+            );
+        }
+        (received, tool_results(&last), recorder.runs().len())
+    }
+
+    /// The record row under `Enforce` (issue #3030). A receiver with a
+    /// read-only mandate denies the app `Internal` tool `lookup`, so it
+    /// does not run, and the model reads the receiver reason. A receiver
+    /// with a writable mandate asks for it under the table instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_enforce_a_read_only_receiver_denies_an_app_internal_tool() {
+        let (received, results, runs) = enforced_receiver(true, None).await;
+        assert_eq!(runs, 0, "the denied tool does not run");
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(
+            results[0].contains("this run may only read data"),
+            "{results:?}"
+        );
+        // The refusal counts as the added load of the call, as it does
+        // under `Shadow`.
+        let rev = counters(&received);
+        assert_eq!(rev["receiver_refusals"], json!(1), "{rev}");
+
+        let (_, _, runs) = enforced_receiver(false, None).await;
+        assert_eq!(runs, 1, "a writable mandate runs the approved tool");
+    }
+
+    /// The record row under `Enforce` (issue #3030). A read-only receiver
+    /// runs a confined sandbox, because a confined `Internal` call is
+    /// Local. It still denies the app `Internal` tool.
+    #[cfg(feature = "sandbox")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn under_enforce_a_read_only_receiver_runs_a_confined_sandbox() {
+        let (sandbox, runs) = confined::sandbox();
+        let (_, results, lookups) = enforced_receiver(true, Some(sandbox)).await;
+        assert_eq!(lookups, 0, "the app tool does not run");
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{results:?}"
+        );
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(
+            !results[1].contains("this run may only read data"),
+            "{results:?}"
+        );
+    }
+
+    /// A confined sandbox fixture.
+    #[cfg(feature = "sandbox")]
+    mod confined {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use autumn_harvest::sandbox::runtime::BoxFuture;
+        use autumn_harvest::sandbox::{
+            IsolationLevel, RunStatus, SandboxBackend, SandboxError, SandboxJob, SandboxOutcome,
+            SandboxPolicy, SandboxRuntime,
+        };
+        use autumn_harvest_agent::Tool;
+        use autumn_harvest_agent::sandbox::SandboxTool;
+        use tokio_util::sync::CancellationToken;
+
+        /// A microVM with no network that counts its runs.
+        #[derive(Debug, Default)]
+        struct Counts {
+            runs: Arc<AtomicUsize>,
+        }
+
+        impl SandboxBackend for Counts {
+            fn isolation(&self) -> IsolationLevel {
+                IsolationLevel::MicroVm
+            }
+
+            fn supports_network(&self) -> bool {
+                false
+            }
+
+            fn execute(
+                &self,
+                _job: SandboxJob,
+                _cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<SandboxOutcome, SandboxError>> {
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(SandboxOutcome {
+                        status: RunStatus::Exited { code: 0 },
+                        stdout: "ran".to_owned(),
+                        stderr: String::new(),
+                        stdout_bytes: 3,
+                        stderr_bytes: 0,
+                        stdout_truncated: false,
+                        stderr_truncated: false,
+                        outputs: Vec::new(),
+                        skipped_outputs: Vec::new(),
+                        duration_ms: 1,
+                        isolation: IsolationLevel::MicroVm,
+                        image: None,
+                    })
+                })
+            }
+        }
+
+        /// A confined sandbox tool, and the count of its runs.
+        pub fn sandbox() -> (Arc<dyn Tool>, Arc<AtomicUsize>) {
+            let backend = Counts::default();
+            let runs = Arc::clone(&backend.runs);
+            let runtime = SandboxRuntime::new(Arc::new(backend), SandboxPolicy::default()).unwrap();
+            let tool = SandboxTool::new(Arc::new(runtime));
+            assert!(tool.confinement().is_some(), "the fixture is confined");
+            (Arc::new(tool), runs)
         }
     }
 }

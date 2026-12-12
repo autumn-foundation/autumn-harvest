@@ -529,6 +529,9 @@ pub struct ActivityContext {
     /// Which attempt of the logical activity invocation this context represents.
     /// `1` for the first attempt. Stable retries share a key but differ here.
     attempt: Option<u32>,
+    /// The earlier starts that the backend counted for this claim (issue
+    /// #3015). `None` when no backend set it.
+    earlier_starts: Option<u32>,
     /// Error string from the most recent failed attempt, if this is a retry.
     ///
     /// `None` on the first attempt. Derived from the task row's last recorded

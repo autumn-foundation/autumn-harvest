@@ -1,6 +1,10 @@
 //! Activity bodies, activity specs and workflow policies.
 
+use std::future::Future;
+use std::pin::Pin;
+
 use autumn_harvest::ActivityHandlerFn;
+use autumn_harvest::context::ActivityContext;
 use autumn_harvest::llm_ledger::LlmCall;
 use jiff::Timestamp;
 use serde_json::Value;
@@ -25,6 +29,26 @@ pub type ActivityBody = Box<dyn Fn(Value) -> Result<Value, String> + Send + Sync
 pub type LedgerActivityBody =
     Box<dyn Fn(Value, Timestamp) -> Result<(Value, Vec<LlmCall>), String> + Send + Sync>;
 
+/// An async activity body that gets the `ActivityContext` of its attempt.
+///
+/// It is the type of a context body, unboxed. An `#[activity]` handler
+/// coerces to it too.
+pub type ContextFn = dyn for<'a> Fn(
+        &'a ActivityContext,
+        Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>
+    + Send
+    + Sync;
+
+/// An async activity body that gets the `ActivityContext` of its attempt.
+///
+/// See
+/// [`register_activity_with_context`](crate::SqliteRuntime::register_activity_with_context).
+/// It is a closure, so it can hold its own values. A later
+/// [`set_shared_state`](crate::SqliteRuntime::set_shared_state) then cannot
+/// drop them.
+pub type ContextActivityBody = Box<ContextFn>;
+
 /// What runs for one registered activity (issue #2024).
 // Crate-internal like the `ActivitySpec` fields that hold it.
 #[allow(clippy::redundant_pub_crate)]
@@ -36,6 +60,9 @@ pub enum ActivityRunner {
     Ledger(LedgerActivityBody),
     /// The `#[activity]` handler. The drain awaits it with an `ActivityContext`.
     Handler(ActivityHandlerFn),
+    /// An async closure. The drain awaits it with an `ActivityContext`, as
+    /// it awaits a handler.
+    Context(ContextActivityBody),
 }
 
 /// A registered activity: its body plus the declared-default metadata this

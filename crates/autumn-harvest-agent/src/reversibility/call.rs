@@ -56,8 +56,9 @@ pub fn rev_call(run: RevRun, class: Option<&CallClass>, speculative: bool) -> Op
 /// The refusal of a call whose live class is `live`, or `None` when the
 /// call may run.
 ///
-/// The request mode acts as the model-turn activity reads it, so an
-/// `Unknown` mode acts as `Shadow` in phase 1. Under `Enforce`:
+/// The request mode acts as the model-turn activity reads it. So an
+/// `Unknown` mode acts as `Enforce` from phase 2 on (issue #3031). Under
+/// `Enforce`:
 ///
 /// - a call of a draw or a probe whose live class the harness does not
 ///   discard gives [`SPECULATIVE`] (V10, issue #3008). A new turn does not
@@ -102,7 +103,11 @@ mod tests {
     }
 
     fn run(mode: RevMode) -> RevRun {
-        RevRun { mode, vocab: 1 }
+        RevRun {
+            mode,
+            vocab: 1,
+            unknown_outcome: false,
+        }
     }
 
     fn rev(mode: RevMode, bound: &CallClass) -> RevCall {
@@ -175,13 +180,25 @@ mod tests {
         assert!(UNREADABLE_BOUND.ends_with("call the tool again"));
     }
 
-    /// `Shadow`, and a request mode that this binary does not know, run
-    /// every call. The outcome records the excess.
+    /// A request mode that this binary does not know acts as `Enforce`,
+    /// the strictest mode that it implements (issue #3031).
+    #[test]
+    fn an_unknown_request_mode_acts_as_enforce() {
+        let live = class(ToolEffect::External, Reversibility::Irreversible);
+        let bound = class(ToolEffect::ReadOnly, Reversibility::Clean);
+        let mut rev = rev(RevMode::Shadow, &bound);
+        rev.mode = RevMode::Unknown;
+        assert_eq!(recheck(&rev, &live), Some(EXCEEDS_BOUND));
+        rev.bound = Reversibility::Unknown;
+        assert_eq!(recheck(&rev, &live), Some(UNREADABLE_BOUND));
+    }
+
+    /// `Shadow` and `Off` run every call. The outcome records the excess.
     #[test]
     fn shadow_runs_every_call() {
         let live = class(ToolEffect::External, Reversibility::Irreversible);
         let bound = class(ToolEffect::ReadOnly, Reversibility::Clean);
-        for mode in [RevMode::Shadow, RevMode::Unknown, RevMode::Off] {
+        for mode in [RevMode::Shadow, RevMode::Off] {
             let mut rev = rev(RevMode::Shadow, &bound);
             rev.mode = mode;
             assert_eq!(recheck(&rev, &live), None, "{mode:?}");

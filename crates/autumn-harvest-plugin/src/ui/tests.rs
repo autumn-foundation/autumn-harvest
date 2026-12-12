@@ -5564,6 +5564,7 @@ fn render_workflow_detail_shows_the_answer_form_to_an_admin_only() {
     assert!(html.contains("/agent-answers/approval"), "{html}");
     assert!(html.contains("/agent-answers/authorization"), "{html}");
     assert!(html.contains("/agent-answers/demotion"), "{html}");
+    assert!(html.contains("/agent-answers/reconcile"), "{html}");
     assert!(!html.contains("<base"), "{html}");
 
     let echo = WorkflowActionEcho {
