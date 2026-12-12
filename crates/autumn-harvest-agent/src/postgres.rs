@@ -1452,6 +1452,86 @@ impl SourceRead for Sources {
 /// the wrong codecs fails closed: each read gives `source_unreadable`.
 impl UndoSource for Sources {}
 
+/// The erasure hook of the agent runs on Postgres (issue #3047).
+///
+/// A `Remote` before-image is a copy of payload data in a third-party
+/// system, so Harvest erasure does not reach it. Before the erasure
+/// tombstones a run, the hook reads its history through the connection of
+/// the erase transaction. It decodes with the codecs and the offloader of
+/// `pg`. It then asks the tool of each recorded copy to delete it, under the
+/// recorded principal of the call.
+///
+/// - A copy past its expiry needs no call, because the target deleted it.
+/// - A copy that stays, for example because this worker does not know the
+///   tool, becomes one failure of the erase outcome. Its text names the
+///   locator and the expiry. The erasure goes on.
+/// - A history or an activity that does not decode is one failure too.
+///   It must not block the erasure of the Harvest copies, and each remote
+///   copy still expires by itself.
+/// - A failed read fails the whole erasure, which changes nothing.
+///
+/// Register it with [`Discards::register`] in each process that serves
+/// the erase route, with the harness of the worker. The hook runs on each
+/// of the three Postgres erase entry points.
+#[derive(Debug, Clone)]
+pub struct Discards {
+    pg: PostgresAgents,
+    harness: AgentHarness,
+}
+
+impl Discards {
+    /// The hook that reads with `pg` and deletes with the tools of
+    /// `harness`.
+    #[must_use]
+    pub const fn new(pg: PostgresAgents, harness: AgentHarness) -> Self {
+        Self { pg, harness }
+    }
+
+    /// Register the hook with each erase entry point of this process.
+    /// Dropping the handle removes it. Keep it with
+    /// [`ErasureHookHandle::keep`](autumn_harvest::erase::ErasureHookHandle::keep).
+    pub fn register(self) -> autumn_harvest::erase::ErasureHookHandle {
+        autumn_harvest::erase::register_erasure_hook(std::sync::Arc::new(self))
+    }
+}
+
+impl autumn_harvest::erase::ErasureHook for Discards {
+    fn before_scrub<'a>(
+        &'a self,
+        conn: &'a mut autumn_harvest::diesel_async::AsyncPgConnection,
+        exec: ExecutionId,
+    ) -> autumn_harvest::erase::HookFuture<'a> {
+        Box::pin(async move {
+            let history = match autumn_harvest::store::load_history_inflated(
+                conn,
+                exec,
+                &self.pg.codecs,
+                self.pg.offloader.as_deref(),
+            )
+            .await
+            {
+                Ok(history) => history,
+                Err(HarvestError::NotFound(_)) => return Ok(Vec::new()),
+                // A history that these codecs cannot decode must not block
+                // the erasure of the Harvest copies. The outcome names the
+                // run, and each remote copy still expires by itself.
+                Err(
+                    HarvestError::Codec(_)
+                    | HarvestError::Serialization(_)
+                    | HarvestError::UnknownPayloadCodec { .. }
+                    | HarvestError::UnknownCodecKey { .. },
+                ) => {
+                    return Ok(vec![format!(
+                        "the agent erasure hook cannot decode the history of {exec}, so a remote before-image of the run may stay until it expires"
+                    )]);
+                }
+                Err(err) => return Err(err),
+            };
+            Ok(self.harness.discard_recorded(&history.events).await)
+        })
+    }
+}
+
 impl Sources {
     /// Wait until the fork `exec` ends, up to [`LIVE_REPROBE_WAIT`].
     ///

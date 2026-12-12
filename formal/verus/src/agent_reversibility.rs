@@ -105,6 +105,11 @@
 //!   again after a stop, so a step runs only after a success of each newer
 //!   step. `undo_allowed` admits a backward undo only in an open unit and
 //!   only for its own steps, so no backward compensation follows a pivot.
+//! - V24. The clamp `undo_valid_until` never raises a tool bound and never
+//!   passes `anchor + window` (issue #3033). `remote_expiry_kept` keeps a
+//!   copy only at or before the bound, so the window bounds the life of
+//!   each kept remote copy (issue #3047). The `rev_at` clause of V24 has
+//!   no kernel function yet, so it has no theorem here.
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -4314,6 +4319,115 @@ pub proof fn theorem_only_an_unfenced_not_landed_schedules_a_readback(
     ensures
         spec_readback_due(status, fenced) ==> status == Compensation::NotLanded && !fenced,
         !spec_readback_due(status, true),
+{
+}
+
+/// V24. The bound of a token that the harness keeps (issues #3033 and
+/// #3047). It is the lower of the tool bound and `anchor + window`, and
+/// the sum saturates. A window of zero or less keeps no token.
+pub open spec fn spec_undo_valid_until(tool: Option<i64>, anchor: i64, window: i64) -> Option<i64> {
+    if window <= 0 {
+        None
+    } else {
+        let horizon: i64 = if anchor as int + window as int > i64::MAX as int {
+            i64::MAX
+        } else {
+            (anchor + window) as i64
+        };
+        match tool {
+            Some(bound) => if bound < horizon {
+                Some(bound)
+            } else {
+                Some(horizon)
+            },
+            None => Some(horizon),
+        }
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs undo_valid_until
+pub fn undo_valid_until(tool: Option<i64>, anchor: i64, window: i64) -> (r: Option<i64>)
+    ensures
+        r == spec_undo_valid_until(tool, anchor, window),
+{
+    if window <= 0 {
+        return None;
+    }
+    let horizon = if anchor > i64::MAX - window {
+        i64::MAX
+    } else {
+        anchor + window
+    };
+    match tool {
+        Some(bound) if bound < horizon => Some(bound),
+        Some(_) | None => Some(horizon),
+    }
+}
+
+/// V24. A token keeps a `Remote` copy only with an expiry at or before its
+/// bound (issue #3047).
+pub open spec fn spec_remote_expiry_kept(expiry: Option<i64>, valid_until: i64) -> bool {
+    match expiry {
+        Some(at) => at <= valid_until,
+        None => false,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs remote_expiry_kept
+pub fn remote_expiry_kept(expiry: Option<i64>, valid_until: i64) -> (r: bool)
+    ensures
+        r == spec_remote_expiry_kept(expiry, valid_until),
+{
+    match expiry {
+        Some(at) => at <= valid_until,
+        None => false,
+    }
+}
+
+/// V24. The clamp never raises a tool bound, and never passes `anchor +
+/// window`. A window of zero or less keeps no token (issue #3033).
+pub proof fn theorem_the_clamp_never_raises_a_tool_bound(
+    tool: Option<i64>,
+    anchor: i64,
+    window: i64,
+)
+    ensures
+        window <= 0 ==> spec_undo_valid_until(tool, anchor, window) == None::<i64>,
+        window > 0 ==> spec_undo_valid_until(tool, anchor, window) is Some,
+        spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> kept as int
+            <= anchor as int + window as int,
+        spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> (tool matches Some(
+            bound,
+        ) ==> kept <= bound),
+        spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> (tool == Some(kept)
+            || kept == i64::MAX || kept as int == anchor as int + window as int),
+{
+}
+
+/// V24. A kept copy never outlives its token, and a copy with no expiry is
+/// never kept (issue #3047).
+pub proof fn theorem_a_kept_copy_never_outlives_its_token(expiry: Option<i64>, valid_until: i64)
+    ensures
+        spec_remote_expiry_kept(expiry, valid_until) ==> (expiry matches Some(at) && at
+            <= valid_until),
+        !spec_remote_expiry_kept(None, valid_until),
+{
+}
+
+/// V24. A copy that the clamped token keeps expires no later than `anchor +
+/// window`. So the undo window bounds the life of each remote copy. An
+/// erasure that cannot reach the copy waits at most that long (issues
+/// #3033 and #3047).
+pub proof fn theorem_the_window_bounds_each_kept_copy(
+    tool: Option<i64>,
+    anchor: i64,
+    window: i64,
+    expiry: Option<i64>,
+)
+    ensures
+        spec_undo_valid_until(tool, anchor, window) matches Some(kept) ==> (
+        spec_remote_expiry_kept(expiry, kept) ==> (expiry matches Some(at) && at as int
+            <= anchor as int + window as int)),
 {
 }
 

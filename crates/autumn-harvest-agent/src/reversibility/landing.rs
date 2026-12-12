@@ -346,7 +346,7 @@ fn reported(reached: &Reached<'_>) -> bool {
     };
     for found in &outcome.violations {
         match found {
-            Violation::PreconditionEcho => {}
+            Violation::PreconditionEcho | Violation::LateExpiry => {}
             Violation::Unknown => unknown_violation(),
         }
     }

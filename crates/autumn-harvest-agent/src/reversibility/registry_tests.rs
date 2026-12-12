@@ -116,8 +116,10 @@ fn answer() -> ChatResponse {
 struct Ledger {
     log: Mutex<Vec<String>>,
     ends: Vec<(&'static str, CompensationStatus)>,
-    /// The call ids whose token gets no `valid_until`.
-    unbounded: Vec<&'static str>,
+    /// The call ids whose token has a `valid_until` in the past. The
+    /// harness bounds each token since issue #3047, so a token with no
+    /// bound no longer reaches the registry from a live run.
+    expired: Vec<&'static str>,
     /// The call ids whose forward lands late: the first inverse finds
     /// nothing and gives `NotLanded`, and a later one restores (issue
     /// #3042).
@@ -187,9 +189,12 @@ impl Tool for Ledger {
         self.push(format!("do:{}", ctx.call_id));
         let target = TargetRef::new(format!("row:{}", ctx.call_id)).expect("a short target");
         let mut token = UndoToken::new(ctx.effect_key(), target, Inverse::Restore);
-        if !self.unbounded.contains(&ctx.call_id.as_str()) {
-            token = token.with_valid_until(Timestamp::now() + SignedDuration::from_hours(1));
-        }
+        let bound = if self.expired.contains(&ctx.call_id.as_str()) {
+            SignedDuration::from_mins(-1)
+        } else {
+            SignedDuration::from_hours(1)
+        };
+        token = token.with_valid_until(Timestamp::now() + bound);
         if self.fenced.contains(&ctx.call_id.as_str()) {
             token = token.with_fence(super::Fence::VersionCas);
         }
@@ -421,10 +426,13 @@ async fn a_failure_stops_the_suffix() {
     assert!(note.contains("each older call keeps its effect"), "{note}");
 }
 
-/// A token with no bound gives `Expired` and runs nothing. The pass stops
-/// there, so the older token stays.
+/// A token past its bound gives `Expired` and runs no inverse. The pass
+/// stops there, so the older token stays. The compensate activity reads
+/// the clock, so the pass schedules it once. The workflow refuses a token
+/// with no bound without an activity, and the registry unit tests prove
+/// that path.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unbounded_token_expires_and_the_older_token_stays() {
+async fn an_expired_token_stops_the_pass_and_the_older_token_stays() {
     let rig = Rig::new();
     let model = Script::new(vec![
         calls(&[("w1", "ledger", json!({}))]),
@@ -432,13 +440,13 @@ async fn an_unbounded_token_expires_and_the_older_token_stays() {
         answer(),
     ]);
     let ledger = Arc::new(Ledger {
-        unbounded: vec!["w2"],
+        expired: vec!["w2"],
         ..Ledger::default()
     });
     let mut rt = rig.runtime(harness(&model, &ledger, &rig.db));
     let (_exec, events) = run_with_undo(&mut rt, &task(), (0, 0, "w1")).await;
     assert_eq!(ledger.log(), ["do:w1", "do:w2"]);
-    assert_eq!(scheduled(&events, COMPENSATE), 0);
+    assert_eq!(scheduled(&events, COMPENSATE), 1);
     let note = last_user_text(&model.requests()[2].messages).expect("a note");
     assert!(
         note.contains("call w2 (round 1, position 0): expired"),

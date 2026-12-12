@@ -16,7 +16,7 @@ use super::kernel::{
     may_execute, settles,
 };
 use super::{
-    CallRef, CompensateRequest, Compensated, CompensationStatus, FindForward, Inverse,
+    CallRef, CompensateRequest, Compensated, CompensationStatus, FindForward, Forward, Inverse,
     SOURCE_UNREADABLE, TargetRef, UNDO_SOURCE_MISSING, UndoToken, effect_key,
 };
 use crate::error::{AgentError, ErrorKind};
@@ -89,7 +89,7 @@ impl Tool for Inverter {
 /// request.
 #[derive(Debug)]
 struct Finder {
-    answer: Result<(ToolCallRequest, UndoToken), CompensationStatus>,
+    answer: Result<Forward, CompensationStatus>,
     asked: Mutex<Vec<CompensateRequest>>,
 }
 
@@ -97,7 +97,7 @@ impl FindForward for Finder {
     fn find<'a>(
         &'a self,
         request: &'a CompensateRequest,
-    ) -> BoxFuture<'a, Result<(ToolCallRequest, UndoToken), CompensationStatus>> {
+    ) -> BoxFuture<'a, Result<Forward, CompensationStatus>> {
         self.asked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -153,7 +153,7 @@ async fn activity(harness: &AgentHarness, earlier_starts: u32) -> Compensated {
 async fn the_activity_runs_the_inverse_on_the_first_claim_only() {
     let tool = Arc::new(Inverter::default());
     let finder = Arc::new(Finder {
-        answer: Ok((forward(), token())),
+        answer: Ok(Forward::new(forward(), token())),
         asked: Mutex::new(Vec::new()),
     });
     let worker = harness(&tool, Arc::clone(&finder));
@@ -232,7 +232,7 @@ impl FindForward for Hangs {
     fn find<'a>(
         &'a self,
         _request: &'a CompensateRequest,
-    ) -> BoxFuture<'a, Result<(ToolCallRequest, UndoToken), CompensationStatus>> {
+    ) -> BoxFuture<'a, Result<Forward, CompensationStatus>> {
         Box::pin(std::future::pending())
     }
 }
@@ -284,7 +284,7 @@ async fn no_source_gives_undo_source_missing() {
 async fn rerun_in_doubt_never_reaches_the_compensate_guard() {
     let tool = Arc::new(Inverter::default());
     let finder = Arc::new(Finder {
-        answer: Ok((forward(), token())),
+        answer: Ok(Forward::new(forward(), token())),
         asked: Mutex::new(Vec::new()),
     });
     let worker = harness(&tool, finder).rerun_in_doubt(true);

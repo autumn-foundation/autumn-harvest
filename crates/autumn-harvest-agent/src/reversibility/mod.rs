@@ -158,6 +158,9 @@ mod compensate_tests;
 pub mod conformance;
 mod counters;
 mod demotion;
+mod discard;
+#[cfg(test)]
+mod discard_tests;
 mod effect;
 #[cfg(test)]
 mod effect_tests;
@@ -206,11 +209,13 @@ pub use builtin::{
 pub use call::{EXCEEDS_BOUND, UNREADABLE_BOUND};
 pub(crate) use call::{recheck, rev_call};
 pub use capture::{
-    CAPTURE_FAILED, CAPTURE_INVALID, CAPTURE_REFUSED, CAPTURE_TOO_LARGE, CaptureRequest, Captured,
-    MAX_CAPTURE_BYTES, capture_limit,
+    CAPTURE_FAILED, CAPTURE_INVALID, CAPTURE_LATE_EXPIRY, CAPTURE_REFUSED, CAPTURE_TOO_LARGE,
+    CaptureRequest, Captured, MAX_CAPTURE_BYTES, capture_limit,
 };
 pub(crate) use capture::{check as check_capture, read as read_capture, refusal_text};
 pub use class::{Basis, CallClass, Residue, Reversibility};
+#[cfg(test)]
+pub(crate) use compensate::Forward;
 pub use compensate::{
     COMPENSATE_ATTEMPTS, COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated, EFFECT_WIDER,
     KEY_MISMATCH, LABELS_CHANGED, MAX_COMPENSATED_BYTES, NOT_OPTED_IN, SOURCE_UNREADABLE,
@@ -223,6 +228,10 @@ pub use demotion::{
     apply_clear_payload, is_demoted,
 };
 pub(crate) use demotion::{demote, demoted_class};
+#[cfg(any(feature = "postgres", test))]
+pub(crate) use discard::recorded_copies;
+pub use discard::{DEFAULT_UNDO_WINDOW, DISCARD_TIMEOUT, MAX_UNDO_WINDOW, undo_deadline};
+pub(crate) use discard::{Dropped, clamp_token, copy_in_time, token_copy};
 pub use effect::{
     EFFECT_NOT_OPTED_IN, GUARD_ON_PLAIN_CALL, PRECONDITION_WITHOUT_CAPTURE, UNKNOWN_PRECONDITION,
     UNKNOWN_UNDO_INTENT, Violation, call_request_refusal, echo_holds, effect_request_refusal,
@@ -266,8 +275,8 @@ pub(crate) use turn::{
 pub use turn::{RECEIVER_READ_ONLY, SPECULATIVE};
 pub use undo::{
     BeforeImage, BeforeImageRef, Classified, CompensationStatus, Executed, Fence, Inverse,
-    MAX_TARGET_REF_BYTES, Precondition, TargetRef, TargetTooLong, UNDO_TOKEN_VERSION, UndoIntent,
-    UndoToken,
+    MAX_TARGET_REF_BYTES, Precondition, RemoteCopy, TargetRef, TargetTooLong, UNDO_TOKEN_VERSION,
+    UndoIntent, UndoToken,
 };
 pub use undo_signal::{
     CallRef, SIGNAL_TOOL_UNDO, TreeUndoRequest, UNDO_REQUEST_TREE, UndoRequest,

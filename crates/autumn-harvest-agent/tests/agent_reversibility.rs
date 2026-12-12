@@ -11368,3 +11368,169 @@ mod undo_source {
         assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
     }
 }
+
+/// The remote copies of a before-image on SQLite (issue #3047). A
+/// compensation that settles the token deletes the copy. A capture whose
+/// copy expires after the undo deadline is refused, and the harness deletes
+/// the copy at once. Each run replays strictly.
+#[cfg(feature = "sqlite")]
+mod remote_copy {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+    use autumn_harvest_agent::reversibility::{
+        CAPTURE_LATE_EXPIRY, CallRef, CompensateRequest, CompensationStatus,
+    };
+    use autumn_harvest_agent::{
+        AgentHarness, AgentTask, RevMode, Rule, Tool, ToolCallRequest, ToolEffect, ToolOutcome,
+        ToolRules, agent_loop_info, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::capture::fresh_db;
+    use crate::common::{Copier, CopyExpiry, ScriptedModel, answer, calls, runtime};
+
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    fn harness(
+        model: &Arc<ScriptedModel>,
+        tool: &Arc<Copier>,
+        db: &std::path::Path,
+    ) -> AgentHarness {
+        AgentHarness::new(Arc::clone(model) as Arc<dyn autumn_harvest_agent::AgentModel>)
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Shadow)
+            .expect("the ceiling is allowed")
+            .undo_source(Arc::new(sqlite::Sources::open(db)))
+    }
+
+    fn task() -> AgentTask {
+        let mut task = AgentTask::new("write the record");
+        task.reversibility = Some(RevMode::Shadow);
+        task
+    }
+
+    /// Replay `events` of `exec` strictly on a worker that holds `harness`.
+    async fn assert_replays(harness: AgentHarness, exec: ExecutionId, events: Vec<WorkflowEvent>) {
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_loop_info()])
+            .with_state(harness)
+            .with_execution_id(exec)
+            .replay_from_events(events)
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
+        );
+    }
+
+    /// The recorded outputs of the activity `activity`, in order.
+    fn outputs(events: &[WorkflowEvent], activity: &str) -> Vec<serde_json::Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled {
+                    activity_id, name, ..
+                } if name == activity => events.iter().find_map(|later| match later {
+                    WorkflowEvent::ActivityCompleted {
+                        activity_id: id,
+                        output,
+                    } if id == activity_id => Some(output.clone()),
+                    _ => None,
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The acceptance row on SQLite. The token of the write names the
+    /// remote copy with a bound inside the window. A compensation restores
+    /// the target and deletes the copy once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_compensation_discards_the_remote_copy_on_sqlite() {
+        let (_dir, db) = fresh_db();
+        let tool = Copier::new(CopyExpiry::AtDeadline);
+        let model = model();
+        let worker = harness(&model, &tool, &db);
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert!(tool.deleted().is_empty(), "the run keeps its copy");
+        let events = rt.load_history(exec).unwrap();
+        let effect = outputs(&events, "agent_tool_effect");
+        let outcome: ToolOutcome = serde_json::from_value(effect[0].clone()).unwrap();
+        let token = outcome.undo.expect("the write keeps its token");
+        assert!(
+            token.valid_until().is_some(),
+            "the harness bounds the token"
+        );
+        let step = events
+            .iter()
+            .find_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. }
+                    if name == "agent_tool_effect" =>
+                {
+                    let request: ToolCallRequest =
+                        serde_json::from_value(input.clone()).expect("a request");
+                    Some(request.step)
+                }
+                _ => None,
+            })
+            .expect("the write ran through agent_tool_effect");
+        let call = CallRef::new(exec.to_string(), step, "w1");
+        let status = worker
+            .tool_compensate_with_starts(
+                CompensateRequest::new(exec.to_string(), call),
+                CancellationToken::new(),
+                None,
+                0,
+            )
+            .await
+            .expect("a status")
+            .status;
+        assert_eq!(status, CompensationStatus::Restored);
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+        assert_eq!(tool.deleted(), [Copier::locator(&exec.to_string())]);
+        assert_replays(harness(&model, &tool, &db), exec, events).await;
+    }
+
+    /// A copy that expires after the undo deadline is refused at capture.
+    /// The call runs nothing, and the harness deletes the copy at once.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_remote_copy_is_refused_at_capture_and_deleted() {
+        let (_dir, db) = fresh_db();
+        let tool = Copier::new(CopyExpiry::Late);
+        let model = model();
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        assert_eq!(
+            tool.executed.load(Ordering::SeqCst),
+            0,
+            "the call ran nothing"
+        );
+        let events = rt.load_history(exec).unwrap();
+        let captured = outputs(&events, "agent_tool_capture");
+        assert_eq!(
+            captured,
+            [json!({"kind": "refused", "code": CAPTURE_LATE_EXPIRY})]
+        );
+        assert_eq!(tool.deleted(), [Copier::locator(&exec.to_string())]);
+        assert_replays(harness(&model, &tool, &db), exec, events).await;
+    }
+}

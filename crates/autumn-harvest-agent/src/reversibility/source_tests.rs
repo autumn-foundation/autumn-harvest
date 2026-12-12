@@ -167,6 +167,7 @@ async fn find(
     InstalledSource(std::sync::Arc::new(runs))
         .find(&request)
         .await
+        .map(|found| (found.request, found.token))
 }
 
 /// The acceptance row of issue #3046. A tombstone in the run gives
@@ -240,7 +241,7 @@ async fn a_ref_outside_the_tree_is_not_in_tree() {
     let request = CompensateRequest::new(root.to_string(), CallRef::new("not-an-id", 1, "c1"));
     let runs = std::sync::Arc::new(Runs::default().with(root, run(None, written("root"))));
     let found = InstalledSource(runs.clone()).find(&request).await;
-    assert_eq!(found, not_in_tree);
+    assert_eq!(found.map(|found| (found.request, found.token)), not_in_tree);
     assert!(runs.read().is_empty(), "an unparsed ref reads nothing");
 
     // Two runs that name each other as parent never reach the root.
@@ -253,7 +254,7 @@ async fn a_ref_outside_the_tree_is_not_in_tree() {
     );
     let request = CompensateRequest::new(root.to_string(), CallRef::new(a.to_string(), 1, "c1"));
     let found = InstalledSource(runs.clone()).find(&request).await;
-    assert_eq!(found, not_in_tree);
+    assert_eq!(found.map(|found| (found.request, found.token)), not_in_tree);
     assert_eq!(runs.read().len(), super::MAX_SOURCE_CHAIN);
 }
 

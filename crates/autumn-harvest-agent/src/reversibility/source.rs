@@ -28,7 +28,8 @@ use autumn_harvest::event::WorkflowEvent;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::compensate::{CompensateRequest, FindForward, SOURCE_UNREADABLE};
+use super::compensate::{CompensateRequest, FindForward, Forward, SOURCE_UNREADABLE};
+use super::discard::call_copies;
 use super::undo::{CompensationStatus, UndoToken};
 use super::undo_signal::CallRef;
 use crate::model::BoxFuture;
@@ -114,10 +115,16 @@ impl FindForward for Installed {
     fn find<'a>(
         &'a self,
         request: &'a CompensateRequest,
-    ) -> BoxFuture<'a, Result<(ToolCallRequest, UndoToken), CompensationStatus>> {
+    ) -> BoxFuture<'a, Result<Forward, CompensationStatus>> {
         Box::pin(async move {
             let run = read_source(self.0.as_ref(), &request.root, &request.call.exec).await?;
-            forward_call(&run.events, &request.call)
+            let (forward, token) = forward_call(&run.events, &request.call)?;
+            let copies = call_copies(&run.events, &forward, &token);
+            Ok(Forward {
+                request: forward,
+                token,
+                copies,
+            })
         })
     }
 }

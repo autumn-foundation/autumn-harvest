@@ -1747,6 +1747,45 @@ pub const fn readback_due(status: Compensation, fenced: bool) -> bool {
         }
 }
 
+/// The bound of a token that the harness keeps, in milliseconds (V24,
+/// issues #3033 and #3047).
+///
+/// `tool` is the bound that the tool set, if any. `anchor` is the clock
+/// of the activity that checks the token, and `window` is the undo window
+/// of the worker. The bound is the lower of the tool bound and `anchor +
+/// window`, so the clamp never raises a tool bound. A window of zero or
+/// less keeps no token. A sum past the range saturates.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn undo_valid_until(tool: Option<i64>, anchor: i64, window: i64) -> Option<i64> {
+    if window <= 0 {
+        return None;
+    }
+    let horizon = if anchor > i64::MAX - window {
+        i64::MAX
+    } else {
+        anchor + window
+    };
+    match tool {
+        Some(bound) if bound < horizon => Some(bound),
+        Some(_) | None => Some(horizon),
+    }
+}
+
+/// Whether a token keeps a `Remote` copy that expires at `expiry`, under its
+/// bound `valid_until`, in milliseconds (V24, issue #3047).
+///
+/// A copy with no expiry, or one that outlives the token, is not kept. The
+/// target would hold it past the time at which the token can use it.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn remote_expiry_kept(expiry: Option<i64>, valid_until: i64) -> bool {
+    match expiry {
+        Some(at) => at <= valid_until,
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3500,5 +3539,37 @@ mod pass_tests {
                 }
             }
         }
+    }
+}
+
+/// The undo window kernel (V24, issues #3033 and #3047).
+#[cfg(test)]
+mod window_tests {
+    use super::{remote_expiry_kept, undo_valid_until};
+
+    /// The clamp keeps the lower bound and never raises the tool bound.
+    #[test]
+    fn the_clamp_never_raises_a_tool_bound() {
+        assert_eq!(undo_valid_until(None, 100, 50), Some(150));
+        assert_eq!(undo_valid_until(Some(120), 100, 50), Some(120));
+        assert_eq!(undo_valid_until(Some(200), 100, 50), Some(150));
+        assert_eq!(undo_valid_until(Some(200), 100, 0), None);
+        assert_eq!(undo_valid_until(None, 100, -1), None);
+        assert_eq!(undo_valid_until(None, i64::MAX - 1, 50), Some(i64::MAX));
+        assert_eq!(undo_valid_until(None, i64::MIN, 1), Some(i64::MIN + 1));
+        for tool in [None, Some(-5), Some(0), Some(149), Some(151)] {
+            let kept = undo_valid_until(tool, 100, 50).expect("a positive window");
+            assert!(kept <= 150);
+            assert!(tool.is_none_or(|bound| kept <= bound));
+        }
+    }
+
+    /// A remote copy is kept only with an expiry at or before the bound.
+    #[test]
+    fn a_kept_copy_never_outlives_its_token() {
+        assert!(remote_expiry_kept(Some(10), 10));
+        assert!(remote_expiry_kept(Some(9), 10));
+        assert!(!remote_expiry_kept(Some(11), 10));
+        assert!(!remote_expiry_kept(None, 10));
     }
 }

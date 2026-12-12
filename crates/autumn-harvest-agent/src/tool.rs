@@ -16,7 +16,7 @@ use crate::reversibility::conformance::FenceCase;
 use crate::reversibility::kernel::KeyPurpose;
 use crate::reversibility::{
     Builtin, Classified, CompensationStatus, Confined, Executed, Fence, KeyPlacement, Precondition,
-    Reconciled, Reversibility, TargetRef, UndoToken, effect_key,
+    Reconciled, RemoteCopy, Reversibility, TargetRef, UndoToken, effect_key,
 };
 use crate::workspace::WorkspaceHandle;
 
@@ -472,6 +472,43 @@ pub trait Tool: std::any::Any + Send + Sync + std::fmt::Debug {
     ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
         let _ = (token, ctx);
         Box::pin(async { Ok(CompensationStatus::Unsupported) })
+    }
+
+    /// Whether the tool may keep a `Remote` before-image (issue #3047). The
+    /// default is `false`.
+    ///
+    /// Declare `true` only when two things hold. The target deletes each
+    /// copy at its `expires_at` by itself, because no Harvest run is sure to
+    /// be alive then. And
+    /// [`discard_before_image`](Self::discard_before_image) deletes a copy
+    /// now. A capture with a `Remote` before-image of any other tool is
+    /// `Residue` at most.
+    fn discards_before_image(&self) -> bool {
+        false
+    }
+
+    /// Delete the remote copy `copy` of a before-image now (issue #3047).
+    ///
+    /// The harness calls it on a compensation that settles the token. It
+    /// also calls it on the erasure of the source run, and for a copy that
+    /// no record keeps. `ctx` names the forward call and its recorded
+    /// principal. A copy that is already gone is a success, so a repeat
+    /// changes nothing.
+    ///
+    /// The default refuses, so a tool that declares
+    /// [`discards_before_image`](Self::discards_before_image) must
+    /// implement it.
+    fn discard_before_image<'a>(
+        &'a self,
+        copy: &'a RemoteCopy,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        let _ = (copy, ctx);
+        let err = AgentError::new(
+            crate::error::ErrorKind::Refused,
+            "the tool cannot discard a remote before-image",
+        );
+        Box::pin(std::future::ready(Err(err)))
     }
 
     /// The remote fence that the captures of this tool claim (issue #3040).

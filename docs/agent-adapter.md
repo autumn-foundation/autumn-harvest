@@ -5114,3 +5114,55 @@ The startup lint lists a tool that declares a remote fence and gives no
 case, with the code `no_fence_case`. The kit proves only what the target
 of the case does. A case over a test double must model the guarded write
 of the real target.
+
+### The undo window and remote copies (phase 3)
+
+A token lives for the undo window W of the worker (issues #3033 and
+#3047). Set it with `AgentHarness::undo_window`. The default is
+`DEFAULT_UNDO_WINDOW` (24 hours), and a value above `MAX_UNDO_WINDOW` (720
+hours) is cut to the cap with a warning.
+
+- W counts from the call. The capture gives the tool
+  `ToolContext::undo_deadline`, the capture clock plus W.
+- The effect and the reconcile set `valid_until` to the lower of the tool
+  bound and their clock plus W. An earlier tool bound stays.
+- `undo_window(Duration::ZERO)` keeps no token outside the workspace.
+
+A `Remote` before-image is a copy of payload data in a third-party
+system. Harvest erasure does not reach it, so its life is bounded:
+
+- Give each copy an expiry at or before `ctx.undo_deadline`. The capture
+  refuses a later one, or one with no expiry, as `capture_late_expiry`.
+- A token whose copy expires after its `valid_until` is dropped, and the
+  outcome counts the violation `late_expiry`.
+- Declare `Tool::discards_before_image` and implement
+  `Tool::discard_before_image` to delete one copy. A tool that does not
+  is `Residue` at most when it keeps a copy.
+- The harness deletes a copy under the context of the recorded call. It
+  does so when it refuses the capture or drops the token, and when a
+  compensation settles the token. An expired copy is skipped.
+
+**Erasure.** Register the erasure hook on each process that serves the
+erase route:
+
+```rust
+postgres::Discards::new(pg.clone(), harness.clone())
+    .register()
+    .keep();
+```
+
+Each Postgres erase entry point then runs the hook for each execution
+node, before the tombstone. The hook reads the history in the erase
+transaction and deletes each recorded copy through its tool. Give the hook
+the harness of the workers, so it holds each tool and the codecs. A copy
+that it cannot delete is an `EraseFailure` of its node. It names the
+locator and the expiry, so an operator can delete the copy by hand. A
+history or an activity that does not decode is one failure too, and the
+erasure goes on. A failed read fails the whole erasure, and a retry is
+safe.
+
+**Retention.** The source of a token must outlive W. Keep the history
+retention at W or longer for the source workflow type, for
+`agent_compensation` and for each tenant override that matches either. A
+deleted source gives `Expired`. A legal hold extends retention, never the
+window. A window of zero needs no retention for undo.

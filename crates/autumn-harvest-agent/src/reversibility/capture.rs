@@ -52,6 +52,13 @@ pub const CAPTURE_TOO_LARGE: &str = "capture_too_large";
 /// no expiry.
 pub const CAPTURE_INVALID: &str = "capture_invalid";
 
+/// The code of a capture whose `Remote` before-image expires later than
+/// the undo deadline of the call (issue #3047).
+///
+/// The harness deletes such a copy at once. A copy past the deadline would
+/// outlive each token that could use it, and erasure does not reach it.
+pub const CAPTURE_LATE_EXPIRY: &str = "capture_late_expiry";
+
 /// The code of a capture that a harness check refused before `classify`
 /// ran.
 ///

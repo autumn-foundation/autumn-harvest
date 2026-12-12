@@ -200,6 +200,7 @@ mod e2e_bench_support;
 #[cfg(feature = "db")]
 mod entity_state_db_tests;
 mod entity_tests;
+mod erasure_hook_db_tests;
 #[cfg(feature = "db")]
 mod event_batch_fire_scan_perf;
 mod event_batch_tests;

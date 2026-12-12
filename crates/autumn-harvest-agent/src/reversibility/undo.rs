@@ -150,6 +150,57 @@ impl BeforeImage {
     }
 }
 
+impl BeforeImage {
+    /// The remote copy of this before-image, if it is a `Remote` (issue
+    /// #3047).
+    #[must_use]
+    pub fn remote_copy(&self) -> Option<RemoteCopy> {
+        match self {
+            Self::Remote {
+                locator,
+                expires_at,
+            } => Some(RemoteCopy {
+                locator: locator.clone(),
+                expires_at: *expires_at,
+            }),
+            Self::Inline { .. } | Self::Unknown => None,
+        }
+    }
+}
+
+/// A copy of a before-image in a third-party system (issue #3047).
+///
+/// Harvest erasure does not reach it, so the harness asks the tool to
+/// delete it with
+/// [`Tool::discard_before_image`](crate::tool::Tool::discard_before_image).
+/// It holds refs only: where the copy is, and when the target deletes it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct RemoteCopy {
+    /// Where the copy is. It holds no secret.
+    pub locator: String,
+    /// When the target deletes the copy. A decoded copy can lack it, which
+    /// is invalid by rule.
+    pub expires_at: Option<Timestamp>,
+}
+
+impl RemoteCopy {
+    /// The copy at `locator` that the target deletes at `expires_at`.
+    #[must_use]
+    pub fn new(locator: impl Into<String>, expires_at: Timestamp) -> Self {
+        Self {
+            locator: locator.into(),
+            expires_at: Some(expires_at),
+        }
+    }
+
+    /// Whether the target deleted the copy by `now`, by its own expiry.
+    #[must_use]
+    pub fn expired(&self, now: Timestamp) -> bool {
+        self.expires_at.is_some_and(|at| at <= now)
+    }
+}
+
 /// Where the before-image of a token is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -186,6 +237,22 @@ impl BeforeImageRef {
         Self::Remote {
             locator: locator.into(),
             expires_at: Some(expires_at),
+        }
+    }
+
+    /// The remote copy that this ref names, if it is a `Remote` (issue
+    /// #3047).
+    #[must_use]
+    pub fn remote_copy(&self) -> Option<RemoteCopy> {
+        match self {
+            Self::Remote {
+                locator,
+                expires_at,
+            } => Some(RemoteCopy {
+                locator: locator.clone(),
+                expires_at: *expires_at,
+            }),
+            Self::Workspace { .. } | Self::Capture | Self::Unknown => None,
         }
     }
 }

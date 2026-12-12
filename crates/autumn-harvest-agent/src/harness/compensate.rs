@@ -44,6 +44,10 @@ impl AgentHarness {
     /// earlier start, a status that leaves the token open gives `InDoubt`
     /// instead. The earlier start may have run the inverse.
     ///
+    /// A status that settles the token deletes the remote copies of its
+    /// before-image (issue #3047). These are the copy of the capture and
+    /// the copy of the token. The status stays as it is.
+    ///
     /// # Errors
     ///
     /// The errors of
@@ -69,13 +73,32 @@ impl AgentHarness {
             tracing::info!(root = %request.root, "no undo source is installed; the token stays open");
             Err(CompensationStatus::refused(UNDO_SOURCE_MISSING))
         };
-        match found {
-            Ok((forward, token)) => {
-                self.compensate_call_with_starts(&forward, &token, cancel, deadline, earlier_starts)
-                    .await
+        let forward = match found {
+            Ok(forward) => forward,
+            Err(status) => return Ok(Compensated::new(source_status(status, earlier_starts))),
+        };
+        let compensated = self
+            .compensate_call_with_starts(
+                &forward.request,
+                &forward.token,
+                cancel,
+                deadline,
+                earlier_starts,
+            )
+            .await?;
+        // A settled token never compensates again, so its remote copies
+        // serve nothing more. The harness deletes them (issue #3047). A
+        // failed delete keeps the status: the target deletes each copy at
+        // its expiry.
+        if compensated.status.settles() {
+            let left = self
+                .discard_copies(&forward.request, &forward.copies, deadline)
+                .await;
+            for reason in left {
+                tracing::warn!(root = %request.root, reason = %reason, "a remote copy stays");
             }
-            Err(status) => Ok(Compensated::new(source_status(status, earlier_starts))),
         }
+        Ok(compensated)
     }
 
     /// Compensate `token` of the recorded `forward` call, on the claim after

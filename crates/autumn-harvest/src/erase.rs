@@ -390,6 +390,12 @@ pub struct ErasedResidence {
 // ── DB-gated core function ────────────────────────────────────────────────────
 
 #[cfg(feature = "db")]
+mod hook;
+
+#[cfg(feature = "db")]
+pub use hook::{ErasureHook, ErasureHookHandle, HookFuture, register_erasure_hook};
+
+#[cfg(feature = "db")]
 mod db {
     use crate::schema::harvest_workflow_executions_ext;
     use crate::table_split::SetExt;
@@ -720,6 +726,9 @@ mod db {
         pool: Option<&'a ShardedDbPool>,
     ) -> OptEraseFuture<'a> {
         Box::pin(async move {
+            // Issue #3047: each erasure hook reads the history before the
+            // tombstone. A copy that a hook cannot delete is a failure.
+            let hooked = hook_failures(conn, exec_id).await?;
             let summary_scrubbed = erase_execution_summary(conn, exec_id).await?;
 
             // Issue #958: on the opt-in partitioned layout, the execution row's
@@ -744,8 +753,9 @@ mod db {
             // redrivable PII survives.
             let (completion_deliveries_scrubbed, dead_letters_scrubbed) =
                 scrub_callback_pii(conn, exec_id).await?;
-            let (children, skipped_children, failures) =
+            let (children, skipped_children, mut failures) =
                 cascade_children(conn, exec_id, now, visited, pool).await?;
+            failures.splice(0..0, hooked);
             if !summary_scrubbed
                 && completion_deliveries_scrubbed == 0
                 && dead_letters_scrubbed == 0
@@ -1377,6 +1387,22 @@ mod db {
         Ok((completion_deliveries_scrubbed, dead_letters_scrubbed))
     }
 
+    /// The failures of each erasure hook on the node `exec_id`, as erase
+    /// failures of that node (issue #3047).
+    async fn hook_failures(
+        conn: &mut AsyncPgConnection,
+        exec_id: ExecutionId,
+    ) -> HarvestResult<Vec<EraseFailure>> {
+        let reasons = super::hook::run_hooks(conn, exec_id).await?;
+        Ok(reasons
+            .into_iter()
+            .map(|reason| EraseFailure {
+                execution_id: exec_id.to_string(),
+                reason,
+            })
+            .collect())
+    }
+
     /// Scrub a single execution node's own data (events, row columns, signals,
     /// completion deliveries, CALLBACK dead letters) and cascade to its
     /// children. Does NOT check the terminal/hold gate — the caller
@@ -1389,6 +1415,9 @@ mod db {
         visited: &mut HashSet<Uuid>,
         pool: Option<&ShardedDbPool>,
     ) -> HarvestResult<EraseOutcome> {
+        // Issue #3047: each erasure hook reads the history before the
+        // tombstone. A copy that a hook cannot delete is a failure.
+        let hooked = hook_failures(conn, exec_id).await?;
         // ── Scrub events, execution row, signals ──────────────────────────────
         let (events_scrubbed, fields_tombstoned) = scrub_events(conn, exec_id).await?;
         let tombstone = erasure_tombstone();
@@ -1439,8 +1468,9 @@ mod db {
             scrub_callback_pii(conn, exec_id).await?;
 
         // ── Cascade to child executions, child summaries, AND cross-shard children ──
-        let (children, skipped_children, failures) =
+        let (children, skipped_children, mut failures) =
             cascade_children(conn, exec_id, now, visited, pool).await?;
+        failures.splice(0..0, hooked);
 
         Ok(EraseOutcome {
             execution_id: exec_id.to_string(),

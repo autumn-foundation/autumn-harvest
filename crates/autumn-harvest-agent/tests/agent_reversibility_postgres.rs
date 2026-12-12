@@ -1159,3 +1159,132 @@ async fn a_source_read_with_the_wrong_codecs_is_unreadable_and_stays_open() {
     );
     assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
 }
+
+/// A harness with the copier tool, under a ceiling of `Shadow`.
+fn copier_harness(model: Arc<ScriptedModel>, tool: &Arc<common::Copier>) -> AgentHarness {
+    AgentHarness::new(model)
+        .tool(Arc::clone(tool) as Arc<dyn autumn_harvest_agent::Tool>)
+        .policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+        ))
+        .reversibility_ceiling(RevMode::Shadow)
+        .expect("a Shadow ceiling")
+}
+
+/// The acceptance row of issue #3047. A Postgres erasure discards the
+/// `Remote` image of the run before it tombstones the history. The hook
+/// deletes the copy once, though the capture and the token both name it.
+/// A compensation that settles a token deletes its copy too. A hook whose
+/// worker does not know the tool reports the copy that stays, and the
+/// erasure goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_postgres_erasure_discards_the_remote_image() {
+    let (url, _container) = database().await;
+    let queue = unique("rev-discard");
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let pg = PostgresAgents::single(pool(&url)).with_queue(&queue);
+    let tool = common::Copier::new(common::CopyExpiry::AtDeadline);
+    let mut turns = Vec::new();
+    for _ in 0..4 {
+        turns.push(calls(&[("w1", "write", json!({}))], 1));
+        turns.push(common::answer("done", 1));
+    }
+    let _worker = run_worker(
+        &url,
+        &[&queue, ACTIVITY_QUEUE],
+        copier_harness(ScriptedModel::new(turns), &tool),
+    );
+    let execs = written_runs(&pg, 4).await;
+    let (erased, undone, unknown, garbled) = (execs[0], execs[1], execs[2], execs[3]);
+    assert!(tool.deleted().is_empty(), "each run keeps its copy");
+
+    let hook = postgres::Discards::new(
+        pg.clone(),
+        copier_harness(ScriptedModel::new(Vec::new()), &tool),
+    )
+    .register();
+    let outcome = autumn_harvest::erase::erase_workflow_payloads(&mut conn, erased, "test")
+        .await
+        .expect("the run is erased");
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert!(outcome.events_scrubbed > 0);
+    assert_eq!(
+        tool.deleted(),
+        [common::Copier::locator(&erased.to_string())],
+        "the erasure deleted the remote copy once"
+    );
+
+    let undoer = copier_harness(ScriptedModel::new(Vec::new()), &tool)
+        .undo_source(Arc::new(postgres::Sources::new(pg.clone())));
+    let undone_ref = write_ref(&mut conn, undone, undone).await;
+    assert_eq!(
+        compensate(&undoer, &undone_ref).await,
+        CompensationStatus::Restored
+    );
+    assert_eq!(
+        tool.deleted(),
+        [
+            common::Copier::locator(&erased.to_string()),
+            common::Copier::locator(&undone.to_string()),
+        ],
+        "the compensation deleted the copy of its token"
+    );
+
+    // An activity that does not decode is one failure. The scan goes on,
+    // so the copy of the run is still deleted.
+    let broken = autumn_harvest::ActivityExecId::new();
+    let unreadable = [
+        WorkflowEvent::ActivityScheduled {
+            activity_id: broken,
+            name: EFFECT.to_owned(),
+            input: json!({"x": 1}),
+            queue: ACTIVITY_QUEUE.to_owned(),
+        },
+        WorkflowEvent::ActivityCompleted {
+            activity_id: broken,
+            output: json!({}),
+        },
+    ];
+    for event in unreadable {
+        store::append_single_event(&mut conn, garbled, event)
+            .await
+            .unwrap();
+    }
+    let outcome = autumn_harvest::erase::erase_workflow_payloads(&mut conn, garbled, "test")
+        .await
+        .expect("the run is erased");
+    assert_eq!(outcome.failures.len(), 1, "{:?}", outcome.failures);
+    assert!(
+        outcome.failures[0].reason.contains("does not decode"),
+        "{:?}",
+        outcome.failures
+    );
+    assert!(outcome.events_scrubbed > 0);
+    assert_eq!(
+        tool.deleted().last(),
+        Some(&common::Copier::locator(&garbled.to_string()))
+    );
+    drop(hook);
+
+    // A worker that does not know the tool cannot delete the copy. The
+    // outcome names it, and the erasure still tombstones the run.
+    let blind = postgres::Discards::new(
+        pg.clone(),
+        AgentHarness::new(ScriptedModel::new(Vec::new())),
+    )
+    .register();
+    let outcome = autumn_harvest::erase::erase_workflow_payloads(&mut conn, unknown, "test")
+        .await
+        .expect("the run is erased");
+    assert_eq!(outcome.failures.len(), 1, "{:?}", outcome.failures);
+    assert!(
+        outcome.failures[0]
+            .reason
+            .contains(&common::Copier::locator(&unknown.to_string())),
+        "{:?}",
+        outcome.failures
+    );
+    assert!(outcome.events_scrubbed > 0);
+    assert_eq!(tool.deleted().len(), 3);
+    drop(blind);
+}

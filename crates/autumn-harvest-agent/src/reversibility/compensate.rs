@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::kernel::{self, Compensation};
-use super::undo::{CompensationStatus, UndoToken};
+use super::undo::{CompensationStatus, RemoteCopy, UndoToken};
 use super::undo_signal::CallRef;
 use crate::model::BoxFuture;
 use crate::types::ToolCallRequest;
@@ -181,13 +181,40 @@ impl CompensationStatus {
 /// can hand the harness a made-up principal or a token from before an
 /// erasure.
 pub trait FindForward: Send + Sync + std::fmt::Debug {
-    /// The recorded request of the call of `request` and the token of its
-    /// recorded outcome. A source that gives no such call returns its
-    /// status instead, such as `Erased` or a refusal with a fixed code.
+    /// The recorded forward call of `request`. A source that gives no such
+    /// call returns its status instead, such as `Erased` or a refusal with
+    /// a fixed code.
     fn find<'a>(
         &'a self,
         request: &'a CompensateRequest,
-    ) -> BoxFuture<'a, Result<(ToolCallRequest, UndoToken), CompensationStatus>>;
+    ) -> BoxFuture<'a, Result<Forward, CompensationStatus>>;
+}
+
+/// The recorded forward call of a compensation, as the source reader found
+/// it (issues #3038 and #3047).
+#[derive(Debug, Clone)]
+pub struct Forward {
+    /// The recorded request of the forward call.
+    pub request: ToolCallRequest,
+    /// The token of its recorded outcome.
+    pub token: UndoToken,
+    /// The remote copies of its before-image: the copy of its capture and
+    /// the copy of its token. A compensation that settles the token deletes
+    /// them.
+    pub copies: Vec<RemoteCopy>,
+}
+
+#[cfg(test)]
+impl Forward {
+    /// The call `request` with `token` and no remote copy.
+    #[must_use]
+    pub const fn new(request: ToolCallRequest, token: UndoToken) -> Self {
+        Self {
+            request,
+            token,
+            copies: Vec::new(),
+        }
+    }
 }
 
 /// The status that the harness records for a status that the tool

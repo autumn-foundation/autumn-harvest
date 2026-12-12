@@ -34,16 +34,17 @@ use crate::policy::{
 };
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
-use crate::reversibility::kernel::{CallPath, may_execute, refused_path};
+use crate::reversibility::kernel::{self, CallPath, may_execute, refused_path};
 use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
 use crate::reversibility::{
-    Against, BASE_VOCAB, CAPTURE_FAILED, CAPTURE_REFUSED, CAPTURE_TOO_LARGE, CallClass,
-    CaptureRequest, Captured, CeilingRefused, Checked, EFFECT_NOT_OPTED_IN, Executed, Modifiers,
-    OUTCOME_UNKNOWN, OutcomeKind, Precondition, ReconcileRequest, Reconciled, RevMode, RevTurn,
-    UndoIntent, UndoToken, Violation, Waiver, WaiverRefused, call_request_refusal, capture_limit,
-    check_capture, check_ceiling, check_reconciled, check_waiver, confined, echo_holds,
-    effect_request_refusal, fence_capture, recheck, recorded_class, routes_to_effect, waived,
-    with_run_rules, with_table,
+    Against, BASE_VOCAB, BeforeImage, CAPTURE_FAILED, CAPTURE_LATE_EXPIRY, CAPTURE_REFUSED,
+    CAPTURE_TOO_LARGE, CallClass, CaptureRequest, Captured, CeilingRefused, Checked, Dropped,
+    EFFECT_NOT_OPTED_IN, Executed, Fence, Modifiers, OUTCOME_UNKNOWN, OutcomeKind, Precondition,
+    ReconcileRequest, Reconciled, RemoteCopy, RevMode, RevTurn, UndoIntent, UndoToken, Violation,
+    Waiver, WaiverRefused, call_request_refusal, capture_limit, check_capture, check_ceiling,
+    check_reconciled, check_waiver, clamp_token, confined, copy_in_time, echo_holds,
+    effect_request_refusal, fence_capture, recheck, recorded_class, routes_to_effect, token_copy,
+    waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -215,6 +216,9 @@ pub struct AgentHarness {
     /// [`AgentHarness::undo_source`] installs the sealed reader of issue
     /// #3046 here. With none, each compensation gives `undo_source_missing`.
     undo_source: Option<Arc<dyn crate::reversibility::FindForward>>,
+    /// The undo window of the tokens and the remote copies of this worker
+    /// (issues #3033 and #3047). It counts from the call.
+    undo_window: Duration,
     #[cfg(feature = "eval")]
     composer: Option<Arc<dyn crate::refine::OverlayComposer>>,
     #[cfg(feature = "eval")]
@@ -252,6 +256,7 @@ impl AgentHarness {
             proposer_timeout: DEFAULT_PROPOSER_TIMEOUT,
             refine_sources: None,
             undo_source: None,
+            undo_window: crate::reversibility::DEFAULT_UNDO_WINDOW,
             #[cfg(feature = "eval")]
             composer: None,
             #[cfg(feature = "eval")]
@@ -463,6 +468,34 @@ impl AgentHarness {
     #[must_use]
     pub fn undo_source(mut self, source: Arc<dyn crate::reversibility::UndoSource>) -> Self {
         self.undo_source = Some(Arc::new(crate::reversibility::InstalledSource(source)));
+        self
+    }
+
+    /// Set the undo window of this worker (issues #3033 and #3047).
+    ///
+    /// The window counts from the call. A token keeps the lower of its own
+    /// bound and the clock of its effect plus the window. A `Remote`
+    /// before-image must expire inside the window of its capture. The
+    /// default is [`DEFAULT_UNDO_WINDOW`](crate::reversibility::DEFAULT_UNDO_WINDOW).
+    ///
+    /// A value above [`MAX_UNDO_WINDOW`](crate::reversibility::MAX_UNDO_WINDOW)
+    /// is cut to it, with a warning at startup. Zero turns off every token
+    /// and every remote copy outside the workspace. The class clamp stays.
+    ///
+    /// Keep the history retention of the source workflow type, of
+    /// `agent_compensation` and of each tenant override at the window or
+    /// longer. A source that retention deleted gives `Expired`.
+    #[must_use]
+    pub fn undo_window(mut self, window: Duration) -> Self {
+        let max = crate::reversibility::MAX_UNDO_WINDOW;
+        if window > max {
+            tracing::warn!(
+                asked = ?window,
+                cap = ?max,
+                "the undo window is above its cap; the harness cuts it to the cap"
+            );
+        }
+        self.undo_window = window.min(max);
         self
     }
 
@@ -1960,9 +1993,14 @@ impl AgentHarness {
             .rev
             .as_ref()
             .map(|rev| recorded_class(Some(tool), rev.vocab));
+        // The effect route keeps the request, so the harness can delete a
+        // remote copy that no recorded token names (issue #3047).
+        let forward = route.effect().then(|| request.clone());
+        let deadline = started.deadline;
         let ended = self
             .resolved_call(tool, live.as_ref(), request, started, route)
             .await?;
+        let minted = ended.minted;
         let mut outcome = ended.outcome;
         // The timeout (P1, issue #3018), the failed save (P2, issue #3019)
         // and the refused re-run (P3, issue #3020) are fault paths. They
@@ -1990,7 +2028,32 @@ impl AgentHarness {
         }
         outcome.class = live;
         fit_recorded(&mut outcome, self.max_result_bytes);
+        if let Some((forward, minted)) = forward.zip(minted) {
+            self.discard_unrecorded(&forward, minted, outcome.undo.as_deref(), deadline)
+                .await;
+        }
         Ok(outcome)
+    }
+
+    /// Delete the remote copy `minted` of a token of `forward`, unless the
+    /// recorded token `kept` still names it (issue #3047).
+    ///
+    /// A dropped token records no copy, so erasure could not find it later.
+    /// A failed delete only logs a warning. The target still deletes the
+    /// copy at its expiry.
+    async fn discard_unrecorded(
+        &self,
+        forward: &ToolCallRequest,
+        minted: RemoteCopy,
+        kept: Option<&UndoToken>,
+        deadline: Option<tokio::time::Instant>,
+    ) {
+        if kept.and_then(token_copy).as_ref() == Some(&minted) {
+            return;
+        }
+        for left in self.discard_copies(forward, &[minted], deadline).await {
+            tracing::warn!(tool = %forward.call.name, reason = %left, "a dropped remote copy stays");
+        }
     }
 
     /// The outcome of a refusal of a call to `tool` before the tool
@@ -2095,6 +2158,7 @@ impl AgentHarness {
             .then(|| request.precondition.take())
             .flatten();
         let intent = route.effect().then_some(request.undo_intent).flatten();
+        let undo_deadline = self.effect_deadline(tool, request.rev.is_some(), route);
         let ctx = ToolContext {
             session_id: request.session_id,
             step: request.step,
@@ -2106,6 +2170,7 @@ impl AgentHarness {
             approval: request.approval,
             attempt,
             precondition: sent.clone(),
+            undo_deadline,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let ended = bounded(
@@ -2161,14 +2226,15 @@ impl AgentHarness {
                 )
             }
         };
-        if let Some(extras) = extras.filter(|_| route.effect()) {
-            extras.apply(&mut outcome, sent.as_ref(), intent, tool.compensates());
-        }
+        let minted = extras.filter(|_| route.effect()).and_then(|extras| {
+            self.apply_extras(extras, &mut outcome, sent.as_ref(), intent, tool)
+        });
         Ok(Ended {
             outcome,
             path,
             attempt: ctx.attempt,
             fault,
+            minted,
         })
     }
 
@@ -2456,6 +2522,9 @@ impl AgentHarness {
             authorization_waits: request.authorization_waits,
             approval: request.approval,
             attempt: unknown.attempt.saturating_add(1),
+            undo_deadline: compensable
+                .then(|| self.deadline_at(Timestamp::now()))
+                .flatten(),
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let answer = bounded(
@@ -2474,11 +2543,8 @@ impl AgentHarness {
         match answer.map(|answer| answer.map(|reconciled| checked_answer(reconciled, against))) {
             Ok(Ok(Checked::Landed { output, undo })) => {
                 let text = truncate(&output.to_string(), self.tool_output_limit);
-                let mut outcome = ToolOutcome::ok(fit_result(text, self.max_result_bytes));
-                // The result cap may still drop the token, which fails
-                // closed: the call then has no undo.
-                outcome.undo = undo;
-                Ok(self.reconciled(outcome, OutcomeKind::Effect))
+                let outcome = ToolOutcome::ok(fit_result(text, self.max_result_bytes));
+                Ok(self.landed(outcome, undo, tool, &ctx, deadline).await)
             }
             Ok(Ok(Checked::NotLanded)) => Ok(self.reconciled(
                 self.error_outcome("the call did not land"),
@@ -2573,6 +2639,9 @@ impl AgentHarness {
         let budget = self.stage_budget(deadline, RECONCILE_RESERVE);
         let call_cancel = cancel.child_token();
         let call = request.call;
+        // The window counts from the call. A remote copy must expire by the
+        // deadline (issues #3033 and #3047).
+        let undo_deadline = self.deadline_at(Timestamp::now());
         let ctx = ToolContext {
             session_id: request.session_id,
             step: request.step,
@@ -2581,22 +2650,52 @@ impl AgentHarness {
             principal: request.principal,
             authorization_waits: request.authorization_waits,
             approval: request.approval,
+            undo_deadline,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let answer = bounded(tool.classify(call.arguments, &ctx), budget, &call_cancel).await;
         match answer {
             Ok(Ok(classified)) => {
+                // A refused capture records nothing. So its remote copy
+                // would stay where erasure cannot find it, and the harness
+                // deletes it now (issue #3047).
+                let copy = classified.before().and_then(BeforeImage::remote_copy);
+                let refused_copy = async |code: &str, why: &str| {
+                    if let Some(copy) = &copy
+                        && let Err(left) = self.discard_one(tool, copy, &ctx, deadline).await
+                    {
+                        tracing::warn!(tool = %name, reason = %left, "a refused remote copy stays");
+                    }
+                    refused(code, why)
+                };
                 if let Err(code) = check_capture(&classified) {
-                    return refused(code, "the capture breaks a rule of its shape");
+                    return refused_copy(code, "the capture breaks a rule of its shape").await;
+                }
+                if copy
+                    .as_ref()
+                    .is_some_and(|copy| !copy_in_time(copy, undo_deadline))
+                {
+                    return refused_copy(
+                        CAPTURE_LATE_EXPIRY,
+                        "the remote copy expires after the undo deadline",
+                    )
+                    .await;
                 }
                 // A target outside the workspace is `Clean` only with a fence
                 // that the forward carries. Otherwise it is `Residue` at most
                 // (issue #3039). The fence must be the one that the tool
                 // declares, so the lint sees it (issue #3040).
-                let classified = fence_capture(classified, &ctx.effect_key(), tool.fence());
+                let mut classified = fence_capture(classified, &ctx.effect_key(), tool.fence());
+                // A tool that cannot delete its remote copy is `Residue` at
+                // most (issue #3047).
+                if copy.is_some() && !tool.discards_before_image() {
+                    let capped = kernel::fenced_class(classified.class(), Fence::None);
+                    classified = classified.with_class(capped);
+                }
                 let captured = Captured::classified(classified);
                 if crate::bounds::json_len(&captured) > capture_limit(self.max_result_bytes) {
-                    return refused(CAPTURE_TOO_LARGE, "the capture does not fit its limit");
+                    return refused_copy(CAPTURE_TOO_LARGE, "the capture does not fit its limit")
+                        .await;
                 }
                 Ok(captured)
             }
@@ -2746,6 +2845,7 @@ impl AgentHarness {
                 path: CallPath::Succeeded,
                 attempt: FIRST_ATTEMPT,
                 fault: false,
+                minted: None,
             },
             (SkillLookup::Missing, Some(name)) => Ended::refused(self.error_outcome(&format!(
                 "no skill named {:?}; the system prompt lists the skills",
@@ -3412,14 +3512,29 @@ struct EffectExtras {
     undo: Option<Box<UndoToken>>,
     /// The precondition that the tool echoed.
     echo: Option<Precondition>,
+    /// The remote copy that the token of the tool named, kept after the
+    /// token goes (issue #3047).
+    minted: Option<RemoteCopy>,
+}
+
+/// The clock of an effect and the undo window of its worker (issue
+/// #3033).
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    /// The clock of the activity.
+    now: Timestamp,
+    /// The undo window.
+    width: Duration,
 }
 
 impl EffectExtras {
     /// The extras of `executed`.
     fn of(executed: Executed) -> Self {
+        let minted = executed.undo.as_deref().and_then(token_copy);
         Self {
             undo: executed.undo,
             echo: executed.precondition_echo,
+            minted,
         }
     }
 
@@ -3435,19 +3550,32 @@ impl EffectExtras {
     /// outcome keeps the live class: the bound. A token stays only for a
     /// request with the intent [`UndoIntent::Token`] and a tool that
     /// `compensates`. The result cap may still drop it, which fails closed.
+    ///
+    /// A kept token takes the bound of `window` (issues #3033 and #3047).
+    /// A window of zero drops it. A token whose remote copy outlives its
+    /// bound is dropped, with [`Violation::LateExpiry`].
     fn apply(
         self,
         outcome: &mut ToolOutcome,
         sent: Option<&Precondition>,
         intent: Option<UndoIntent>,
         compensates: bool,
+        window: Window,
     ) {
         if !echo_holds(sent, self.echo.as_ref()) {
             outcome.violations.push(Violation::PreconditionEcho);
             return;
         }
-        if intent == Some(UndoIntent::Token) && compensates {
-            outcome.undo = self.undo;
+        let Some(token) = self
+            .undo
+            .filter(|_| intent == Some(UndoIntent::Token) && compensates)
+        else {
+            return;
+        };
+        match clamp_token(*token, window.now, window.width) {
+            Ok(token) => outcome.undo = Some(Box::new(token)),
+            Err(Dropped::LateCopy) => outcome.violations.push(Violation::LateExpiry),
+            Err(Dropped::NoWindow) => {}
         }
     }
 }
@@ -3465,6 +3593,10 @@ struct Ended {
     /// The call ended on a fault path: the timeout P1, the failed save P2
     /// or the refused re-run P3. Its kind is recorded in every mode (M9).
     fault: bool,
+    /// The remote copy that the token of the tool named, on the effect
+    /// route (issue #3047). The harness deletes it when the outcome keeps
+    /// no token that names it.
+    minted: Option<RemoteCopy>,
 }
 
 impl Ended {
@@ -3475,6 +3607,7 @@ impl Ended {
             path: CallPath::Refused,
             attempt: FIRST_ATTEMPT,
             fault: false,
+            minted: None,
         }
     }
 
@@ -3485,6 +3618,7 @@ impl Ended {
             path: CallPath::Rerun,
             attempt,
             fault: true,
+            minted: None,
         }
     }
 }
@@ -3752,6 +3886,7 @@ pub(crate) fn truncate_flagged(text: &str, limit: usize) -> (String, bool) {
 }
 
 mod compensate;
+mod discard;
 
 #[cfg(test)]
 mod tests {

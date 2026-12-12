@@ -29,6 +29,10 @@ pub enum Violation {
     /// The tool returned a result with no echo of the precondition that the
     /// harness sent, or with another one. The write may have run unguarded.
     PreconditionEcho,
+    /// The tool returned a token whose `Remote` before-image expires later
+    /// than the bound of the token, or has no expiry (issue #3047). The
+    /// harness drops the token and deletes the copy.
+    LateExpiry,
     /// A violation that this binary does not know. The workflow counts it
     /// as a violation too, so it fails closed.
     #[serde(other)]

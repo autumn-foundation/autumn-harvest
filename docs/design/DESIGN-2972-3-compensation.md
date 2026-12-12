@@ -972,6 +972,53 @@ Harvest erasure does not reach it, so the design bounds its life:
   A token whose `Remote` expiry is later than its `valid_until` gets no C
   role and counts a violation.
 
+**As built (#3047).** The window and the erasure hook ship. No other
+ticket built the window of #3033, so this one does.
+
+- `DEFAULT_UNDO_WINDOW` (24 h), `MAX_UNDO_WINDOW` (720 h) and
+  `AgentHarness::undo_window` ship. The setter is not `const`, because it
+  logs a warning when it cuts a value to the cap.
+- `agent_tool_capture` sets `ctx.undo_deadline`. A window of zero gives
+  `None`, so each `Remote` copy is late.
+- `agent_tool_effect` and `agent_tool_reconcile` clamp each token with the
+  kernel function `undo_valid_until`. A window of zero drops the token.
+  A token whose copy outlives the bound is dropped with the new
+  `Violation::LateExpiry`.
+- The capture refuses a late copy as `capture_late_expiry`. The record
+  asks for a violation there too. A refused capture records no outcome, so
+  no violation counts yet.
+- A copy from a tool whose `Tool::discards_before_image` is false caps the
+  class at `Residue`.
+- `Tool::discard_before_image` deletes one copy under the context of the
+  recorded call, so the principal is the recorded one. The default
+  refuses. Each delete runs inside the stage budget, at most
+  `DISCARD_TIMEOUT` (30 s), so it keeps the cancel grace.
+- The harness deletes a copy that no record names: a refused capture, and
+  a token that the clamp or the result cap dropped. An expired copy is
+  skipped, because its target already deleted it.
+- `agent_tool_compensate` deletes the copies of the call when the status
+  settles the token: the copy of its capture and the copy of its token. A
+  locator names one copy, and the later expiry wins.
+- The engine adds `erase::ErasureHook` and `register_erasure_hook`. The
+  three Postgres entry points run each hook for each execution node,
+  before the tombstone, inside the erase transaction. The hook gets the
+  connection and the execution id only.
+- A copy that a hook cannot delete is an `EraseFailure` of its node, and
+  the erasure goes on. A hook error fails the whole erasure, so a retry is
+  safe.
+- `postgres::Discards` is the hook of the agent crate. It reads the
+  history through the erase connection, then deletes each recorded copy
+  through its tool. A tool that the harness does not hold leaves a failure
+  that names the locator and the expiry.
+- A history or an activity that does not decode is one failure, and the
+  scan goes on. So a payload under another codec never blocks the erasure
+  of the Harvest copies, and one unreadable activity hides no other copy.
+- The hooks are process-wide. A process that serves the erase route must
+  register `Discards`. The plugin does not register it yet.
+- SQLite has no erasure, so it has no hook.
+- No migration, no new query and no new `WorkflowEvent` variant. A run
+  that does not opt in records the same bytes.
+
 ### 5.5 Memory compensation and legacy keys
 
 The memory store tool row of the [phase 0 built-in
@@ -1071,7 +1118,7 @@ byte-identical histories for a run with no opt-in.
 
 | File | Case | Phase |
 |---|---|---|
-| `crates/autumn-harvest-agent/src/reversibility/` unit tests | A window above `MAX_UNDO_WINDOW` is cut to it. Zero and small values are kept (#3033). | 3 |
+| `crates/autumn-harvest-agent/src/reversibility/` unit tests | A window above `MAX_UNDO_WINDOW` is cut to it. Zero and small values are kept (#3033). It is in `discard_tests.rs`, with the clamp of `valid_until` (#3047). | 3 |
 | same | `("r", 2, "3:c")` and `("r:2", 3, "c")` both join naively to `"r:2:3:c"`, and their forward keys differ. `fwd("x#undo")` differs from `undo("x")`. | 3 |
 | same | An unknown `Precondition`, `BeforeImageRef` or `Inverse` kind decodes to its catch-all. An `UndoToken` with an unknown `v` decodes, and `compensate` gives `Unsupported`. | 3 |
 | same | A tool-written token in `Reconciled::Landed` with a wrong key is refused and does not set the C role (#3011). | 3 |
@@ -1086,7 +1133,9 @@ byte-identical histories for a run with no opt-in.
 | same | A source read with identity codecs over encrypted rows gives `Refused { code: "source_unreadable" }`. No inverse runs, and the token stays `Open`. A later request compensates on a new activity (#3034). It is in `agent_reversibility_postgres.rs` (#3046). | 3 |
 | same | A token past `valid_until` gives `Expired`, `compensate` never runs, and older tokens stay. A clock miss after an earlier start gives `InDoubt` (#3033). | 3 |
 | same | A tool `valid_until` later than the window is lowered. An earlier one is kept (#3033). | 3 |
-| same | A `Remote` expiry later than `undo_deadline` at capture gives `NoEffect` with a violation. A token whose `Remote` expiry is later than its `valid_until` gets no C role, with a violation (#3033). | 3 |
+| same | A `Remote` expiry later than `undo_deadline` at capture gives `NoEffect` with a violation. A token whose `Remote` expiry is later than its `valid_until` gets no C role, with a violation (#3033). The capture refusal and the dropped token are in `reversibility/discard_tests.rs`. `agent_reversibility.rs` mod `remote_copy` proves that the refused copy is deleted (#3047). | 3 |
+| `crates/autumn-harvest-agent/tests/agent_reversibility_postgres.rs` | A Postgres erasure discards the `Remote` image of the run. A compensation discards the copy of its call. A hook that cannot delete a copy reports it, and the events are still scrubbed (#3047). | 3 |
+| `crates/autumn-harvest/tests/integration/erasure_hook_db_tests.rs` | Each of the three erase entry points runs the hook for each node before its tombstone. A hook error fails the erasure and changes nothing (#3047). | 3 |
 | same | `undo_window(ZERO)` keeps the clamp and mints no non-workspace token. A workspace suffix undo still works (#3033). | 3 |
 | same | A source deleted by retention gives `Expired`. An erased source gives `Erased`, before any clock check (#3033). | 3 |
 | same | `agent_compensation` closes at `close_by` and discards each `Remote` copy (#3033). | 3 |
