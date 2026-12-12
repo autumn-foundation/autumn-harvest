@@ -3158,6 +3158,10 @@ standalone note rather than part of the claim-path attribution table above:
   T turns is O(T³). `turn_key` was 95.71% of all `Ir` at T=100. One running
   hash per request makes the loop quadratic: -91.16% `Ir` at T=100, -95.45%
   at T=200, with the same keys.
+* [`docs/performance-anthropic-answer-key.md`](performance-anthropic-answer-key.md)
+  — the key of the raw turn of each `ClaudeModel` answer. `finish` rebuilt
+  and re-hashed the whole context that the body had just hashed: `replayable`
+  was 25.10% of all `Ir` at T=100.
 * [`docs/performance-agent-loop-replay.md`](performance-agent-loop-replay.md)
   — the replay of a recorded `agent_loop` run, the workflow side of the
   agent loop (issue #1973). The replay is quadratic in the tool rounds. Each
