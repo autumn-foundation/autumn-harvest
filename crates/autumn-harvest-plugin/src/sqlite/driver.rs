@@ -170,6 +170,14 @@ pub struct Registry {
     pub dags: Vec<autumn_harvest::DagInfo>,
     /// `harvest.scheduler_enabled`. `false` fires no schedule.
     pub scheduler_enabled: bool,
+    /// `WorkerConfig::max_concurrent_sessions`. `0` turns sessions off, as
+    /// on Postgres.
+    pub max_sessions: u32,
+    /// The worker id that hosts each worker session.
+    ///
+    /// One id serves each open of each file in this process. So a fleet that
+    /// closes a tenant and opens it again keeps the sessions of that tenant.
+    pub worker_id: String,
     /// `HarvestPlugin::retention`. Each driver runs it on its own file.
     pub retention: RetentionConfig,
 }
@@ -189,6 +197,8 @@ impl Registry {
             schedules: Vec::new(),
             dags: Vec::new(),
             scheduler_enabled: true,
+            max_sessions: 0,
+            worker_id: uuid::Uuid::new_v4().to_string(),
             retention: RetentionConfig::default(),
         }
     }
@@ -593,6 +603,8 @@ impl Driver {
         }))
         .map_err(autumn_harvest::error::panic_message)?;
         runtime.set_schedules_enabled(registry.scheduler_enabled);
+        runtime.set_max_concurrent_sessions(registry.max_sessions);
+        runtime.set_worker_id(registry.worker_id.clone());
         Ok(runtime)
     }
 
@@ -1375,6 +1387,37 @@ mod tests {
             "once",
             autumn_harvest::policy::Schedule::Interval(Duration::from_secs(1)),
         )
+    }
+
+    /// The open passes the worker-session cap of the registry to the runtime.
+    #[test]
+    fn the_open_sets_the_session_cap() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry {
+            max_sessions: 3,
+            ..Registry::empty()
+        };
+        let runtime = Driver::open(&path, &registry).expect("open");
+        assert_eq!(runtime.max_concurrent_sessions(), 3);
+        drop(runtime);
+        let runtime = Driver::open(&path, &Registry::empty()).expect("reopen");
+        assert_eq!(runtime.max_concurrent_sessions(), 0, "the default is off");
+    }
+
+    /// Each open of one registry hosts its sessions under one worker id.
+    /// So a reopen in the same process keeps each live session.
+    #[test]
+    fn each_open_of_a_registry_keeps_its_worker_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("h.db");
+        let registry = Registry::empty();
+        let first = Driver::open(&path, &registry).expect("open");
+        assert_eq!(first.worker_id(), registry.worker_id);
+        drop(first);
+        let second = Driver::open(&path, &registry).expect("reopen");
+        assert_eq!(second.worker_id(), registry.worker_id);
+        assert_ne!(Registry::empty().worker_id, registry.worker_id);
     }
 
     /// `harvest.scheduler_enabled = false` upserts no code schedule, and a

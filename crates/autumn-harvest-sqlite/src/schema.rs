@@ -40,6 +40,8 @@
 //!   still dedupes a retry.
 //! - `harvest_external_tasks` — the handoffs of external (task-token)
 //!   activities. One row per token. See [`external_task`](crate::external_task).
+//! - `harvest_sessions` — the worker sessions. One row per session, with its
+//!   host and its lease. See [`session`](crate::session).
 //! - `harvest_activity_attempts` — a per-attempt audit log. **Retryable** activity
 //!   failures live here, not in `harvest_events`, mirroring the Postgres engine's
 //!   `requeue_for_retry` (which stores the attempt error on the task-queue row,
@@ -298,6 +300,13 @@ CREATE TABLE IF NOT EXISTS harvest_tasks (
     last_error TEXT,                       -- The previous attempt's error message (issue
                                            -- #2024). `ActivityContext::previous_failure`
                                            -- reads it. NULL on the first attempt.
+    session_id TEXT,                       -- The worker session of a session task. NULL
+                                           -- for an ordinary task.
+    session_worker_id TEXT,                -- The host that holds the pin of a session task.
+                                           -- NULL for an acquire and an ordinary task.
+    schedule_to_start_at INTEGER,          -- The epoch millisecond after which a task that
+                                           -- never started times out. The acquire of a
+                                           -- session sets it. NULL = no bound.
     reclaims INTEGER NOT NULL DEFAULT 0    -- How many times a reclaim put this row back
                                            -- from RUNNING to PENDING (issue #3016). A
                                            -- reclaimed body may have run, and a reclaim
@@ -464,6 +473,31 @@ CREATE INDEX IF NOT EXISTS idx_harvest_external_tasks_pending
 CREATE INDEX IF NOT EXISTS idx_harvest_external_tasks_exec
     ON harvest_external_tasks (exec_id);
 
+-- The worker sessions, as on Postgres. A row is `ACTIVE`, `BROKEN` or
+-- `COMPLETED`. The times are epoch milliseconds. The table is new, so
+-- `CREATE TABLE IF NOT EXISTS` adds it to an older file.
+CREATE TABLE IF NOT EXISTS harvest_sessions (
+    session_id     TEXT PRIMARY KEY,
+    exec_id        TEXT NOT NULL,
+    host_worker_id TEXT NOT NULL,
+    queue          TEXT NOT NULL,
+    state          TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    expires_at     INTEGER NOT NULL,
+    broken_at      INTEGER,
+    broken_reason  TEXT,
+    completed_at   INTEGER
+);
+
+-- A run that ends breaks its `ACTIVE` sessions. A purge deletes the rows of
+-- a batch of runs.
+CREATE INDEX IF NOT EXISTS idx_harvest_sessions_exec
+    ON harvest_sessions (exec_id);
+
+-- An acquire counts the `ACTIVE` sessions of its host.
+CREATE INDEX IF NOT EXISTS idx_harvest_sessions_host
+    ON harvest_sessions (host_worker_id, state);
+
 CREATE TABLE IF NOT EXISTS harvest_activity_attempts (
     attempt_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     exec_id     TEXT NOT NULL,
@@ -620,6 +654,10 @@ use crate::error::SqliteResult;
 /// Current migrations:
 /// - **issue #2024** — `harvest_tasks.heartbeat_details` and
 ///   `harvest_tasks.last_error`. Both are nullable, so an old row is valid.
+/// - **worker sessions** — `harvest_tasks.session_id`, `session_worker_id`
+///   and `schedule_to_start_at`. Each is nullable, so an old row is an
+///   ordinary task. The `harvest_sessions` table is new, so the base
+///   [`SCHEMA`] adds it.
 /// - **issue #3016** — `harvest_tasks.reclaims`, the count of reclaims of a
 ///   task. It defaults to 0, so an old row has no counted reclaim.
 /// - **issue #2026** — `harvest_executions.parent_exec_id` and
@@ -695,6 +733,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         "last_error",
         "ALTER TABLE harvest_tasks ADD COLUMN last_error TEXT",
     )?;
+    add_session_task_columns(conn)?;
     // issue #3016: the reclaim count that `earlier_starts` reads.
     add_column_if_absent(
         conn,
@@ -960,6 +999,24 @@ fn back_fill_promise_keys(conn: &Connection) -> SqliteResult<()> {
                              AND held.idempotency_key = harvest_signals.name)",
         [autumn_harvest::durable_promise::PROMISE_SIGNAL_PREFIX],
     )?;
+    Ok(())
+}
+
+/// Add the worker-session columns of `harvest_tasks`: the session of a
+/// task, its pinned host and its start bound.
+fn add_session_task_columns(conn: &Connection) -> SqliteResult<()> {
+    for (column, ddl) in [
+        ("session_id", "TEXT"),
+        ("session_worker_id", "TEXT"),
+        ("schedule_to_start_at", "INTEGER"),
+    ] {
+        add_column_if_absent(
+            conn,
+            "harvest_tasks",
+            column,
+            &format!("ALTER TABLE harvest_tasks ADD COLUMN {column} {ddl}"),
+        )?;
+    }
     Ok(())
 }
 
@@ -1474,6 +1531,42 @@ mod tests {
         fresh.execute_batch(SCHEMA).unwrap();
         assert!(column_exists(&fresh, "harvest_tasks", "heartbeat_details").unwrap());
         assert!(column_exists(&fresh, "harvest_tasks", "last_error").unwrap());
+    }
+
+    // An old table gains the session columns. Each one reads NULL on an
+    // existing row, so an old task carries no session.
+    #[test]
+    fn migrate_adds_the_session_task_columns() {
+        let conn = old_database();
+        conn.execute(
+            "INSERT INTO harvest_tasks \
+             (task_id, exec_id, activity_id, name, input_json, queue, state, attempt, \
+              run_at, seq, max_attempts, retry_policy_json, start_to_close_ms, scheduled_at) \
+             VALUES ('t1', 'e1', 'a1', 'act', '{}', 'default', 'PENDING', 0, 0, 0, NULL, NULL, NULL, 0)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+
+        let row: (Option<String>, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT session_id, session_worker_id, schedule_to_start_at \
+                 FROM harvest_tasks WHERE task_id = 't1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, (None, None, None));
+        let fresh = Connection::open_in_memory().unwrap();
+        fresh.execute_batch(SCHEMA).unwrap();
+        for column in ["session_id", "session_worker_id", "schedule_to_start_at"] {
+            assert!(
+                column_exists(&fresh, "harvest_tasks", column).unwrap(),
+                "{column}"
+            );
+        }
     }
 
     // Issue #3016: an old table gains the reclaim count. An existing row reads

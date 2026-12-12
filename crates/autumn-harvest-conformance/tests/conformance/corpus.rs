@@ -1061,24 +1061,36 @@ pub fn rejects_cross_type_continue_as_new() -> Scenario {
 }
 
 #[workflow]
-pub async fn uses_a_session(ctx: &WorkflowContext, _n: i64) -> Result<(), String> {
+pub async fn uses_a_session(ctx: &WorkflowContext, n: i64) -> Result<Value, String> {
     let session = ctx
-        .create_session(SessionOptions::new("gpu"))
+        .create_session(SessionOptions::new("default"))
         .await
         .map_err(err)?;
+    let a = session
+        .execute_activity_raw("double", json!(n), "default")
+        .await
+        .map_err(err)?;
+    let b = session
+        .execute_activity_raw("double", a, "default")
+        .await
+        .map_err(err)?;
+    let host = session.host_worker_id().to_owned();
     session.complete().await.map_err(err)?;
-    Ok(())
+    Ok(json!({ "host": host, "out": b }))
 }
 
-/// A worker session pins activities to one worker.
-pub fn rejects_worker_session() -> Scenario {
+/// A worker session pins its members to one worker, then completes.
+///
+/// Both drivers name their worker `conformance`, so the host matches.
+pub fn worker_session() -> Scenario {
     Scenario::new(
-        "rejects_worker_session",
+        "worker_session",
         "uses_a_session",
         || vec![uses_a_session_info()],
-        &[],
+        &[K::ScheduleActivity, K::RecordMarker],
     )
-    .rejected("ScheduleActivity.schedule_to_start_override")
+    .input(json!(3))
+    .activities(shared_activities)
 }
 
 #[workflow]

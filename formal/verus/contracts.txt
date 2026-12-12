@@ -1007,6 +1007,17 @@ pub proof fn theorem_a_new_list_is_sound(next: Seq < usize >, dead: Set < int >)
 pub proof fn theorem_an_added_entry_keeps_the_links(next: Seq < usize >, dead: Set < int >) requires links(next, dead), next.len() < usize::MAX, ensures links(next.push(next.len() as usize), dead),
 pub proof fn theorem_more_dead_entries_keep_the_links(next: Seq < usize >, dead: Set < int >, more: Set < int >,) requires links(next, dead), dead.subset_of(more), ensures links(next, more),
 
+## formal/verus/src/session_steps.rs
+pub enum AcquireRow { Missing, OwnActive, Other, }
+pub enum AcquireStep { TimeOut, Rejoin, Refuse, Grant, Defer, }
+pub enum MemberStep { Admit, Refuse, BreakHostLost, BreakLeaseExpired, }
+pub open spec fn spec_acquire_step(past_deadline: bool, row: AcquireRow, in_use: u32, cap: u32,) -> AcquireStep { if past_deadline { AcquireStep::TimeOut } else { match row { AcquireRow::OwnActive => AcquireStep::Rejoin, AcquireRow::Other => AcquireStep::Refuse, AcquireRow::Missing => if in_use < cap { AcquireStep::Grant } else { AcquireStep::Defer }, } } }
+pub fn acquire_step(past_deadline: bool, row: AcquireRow, in_use: u32, cap: u32) -> (r: AcquireStep) ensures r == spec_acquire_step(past_deadline, row, in_use, cap), past_deadline ==> r == AcquireStep::TimeOut, r == AcquireStep::Grant ==>! past_deadline && row == AcquireRow::Missing && in_use < cap, r == AcquireStep::Grant ==> in_use + 1 <= cap, cap == 0 ==> r != AcquireStep::Grant, r == AcquireStep::Defer ==>! past_deadline && row == AcquireRow::Missing && in_use >= cap, r == AcquireStep::Rejoin ==>! past_deadline && row == AcquireRow::OwnActive, r == AcquireStep::Refuse ==>! past_deadline && row == AcquireRow::Other,
+pub open spec fn spec_member_step(active: bool, on_this_worker: bool, lease_live: bool) -> MemberStep { if ! active { MemberStep::Refuse } else if ! on_this_worker { MemberStep::BreakHostLost } else if ! lease_live { MemberStep::BreakLeaseExpired } else { MemberStep::Admit } }
+pub fn member_step(active: bool, on_this_worker: bool, lease_live: bool) -> (r: MemberStep) ensures r == spec_member_step(active, on_this_worker, lease_live), (r == MemberStep::Admit) == (active && on_this_worker && lease_live), r == MemberStep::BreakHostLost ==> active &&! on_this_worker, r == MemberStep::BreakLeaseExpired ==> active && on_this_worker &&! lease_live, (r == MemberStep::Refuse) ==! active,
+pub open spec fn granted(steps: nat, cap: u32) -> nat decreases steps, { if steps == 0 { 0 } else { let before = granted((steps - 1) as nat, cap); if spec_acquire_step(false, AcquireRow::Missing, before as u32, cap) == AcquireStep::Grant { before + 1 } else { before } } }
+pub proof fn theorem_grants_stay_under_the_cap(steps: nat, cap: u32) ensures granted(steps, cap) <= cap as nat, decreases steps,
+
 ## formal/verus/src/set_aside.rs
 pub enum Place { Absent, From, To, }
 pub struct Files { pub main: Place, pub sides: Seq < Place >, }

@@ -24,6 +24,13 @@ tables = ["harvest_tasks"]
 measured = "docs/performance-sqlite-runtime-drive.md"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
 
+["defer_task"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
 ["delete_pending_tasks_for_execution"]
 driver = "per_task"
 backend = ["sqlite"]
@@ -207,3 +214,10 @@ kind = ["write"]
 tables = ["harvest_tasks"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest-sqlite/queue.md"
+
+["set_session_fields"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"

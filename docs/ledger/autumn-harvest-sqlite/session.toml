@@ -1,0 +1,57 @@
+# Ledger profiles for `crates/autumn-harvest-sqlite/src/session.rs`. See `docs/ledger/README.md`.
+
+["active_sessions"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_sessions"]
+measured = "unmeasured"
+
+["end_run"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_sessions", "harvest_tasks"]
+measured = "unmeasured"
+
+["has_other_live_task"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_tasks"]
+measured = "unmeasured"
+
+["insert_active"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_sessions"]
+measured = "unmeasured"
+
+["mark_broken"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_sessions"]
+measured = "unmeasured"
+
+["mark_completed"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_sessions"]
+measured = "unmeasured"
+
+["read"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["read"]
+tables = ["harvest_sessions"]
+measured = "unmeasured"
+
+["refresh_lease"]
+driver = "per_task"
+backend = ["sqlite"]
+kind = ["write"]
+tables = ["harvest_sessions"]
+measured = "unmeasured"

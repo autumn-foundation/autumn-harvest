@@ -305,11 +305,11 @@
 //!
 //! - multi-writer workers, push wake-ups and multi-server crash recovery
 //!   (#2948);
-//! - worker sessions (#2935);
 //! - sharding (#2949);
 //! - the rest of the management API (#2941).
 //!
-//! Schedules and retention shipped under issue #2031.
+//! Schedules, retention and worker sessions run here. See
+//! [`SqliteRuntime::set_worker_id`].
 //!
 //! ## Start-boundary reuse policy — enforced (issue #1068)
 //!
@@ -400,9 +400,6 @@
 //! - **A cross-type continue-as-new** — `ctx.continue_as_new_as_type(...)`
 //!   (`ContinueAsNew.new_workflow_type`). A same-type `continue_as_new` is
 //!   supported (issue #2023): see [Long-lived runs](#long-lived-runs-issue-2023).
-//! - **Worker sessions** — `ctx.create_session(...)` (issue #606; a session dispatch
-//!   carries the `session_id` / `schedule_to_start_override` `ScheduleActivity`
-//!   fields this single-writer backend cannot honor).
 //! - **A batch that breaks a solo rule.** A mutex acquire must be the only
 //!   awaitable in its batch (`AcquireMutex`). So must an external activity
 //!   (`ScheduleExternalActivity`). A local activity cannot share a
@@ -435,12 +432,12 @@
 //!   routing is a single-process no-op). Also `retry_policy_override`, which
 //!   carries the WHOLE `RetryPolicy`: `max_attempts`, backoff timing and
 //!   non-retryable classification. Also `start_to_close_override`, above.
-//! - REJECTED LOUDLY with [`SqliteError::Unsupported`]: `session_id`,
-//!   `session_worker_id` and the session-acquire-only
-//!   `schedule_to_start_override`, all outside the subset.
-//! - `result_writer` (the fan-out result writer, issue #1986) is REJECTED LOUDLY
-//!   too, because it needs a `PayloadStore`. This backend has no store, so the
-//!   core context fails the fan-out first.
+//!   Also `session_id`, `session_worker_id` and the acquire-only
+//!   `schedule_to_start_override`: a member runs only on a session of this
+//!   worker.
+//! - `result_writer` (the fan-out result writer) is REJECTED LOUDLY with
+//!   [`SqliteError::Unsupported`], because it needs a `PayloadStore`. This
+//!   backend has no store, so the core context fails the fan-out first.
 //!
 //! ## Long-lived runs (issue #2023)
 //!
@@ -872,6 +869,7 @@ mod retention;
 mod runtime;
 mod schedule;
 mod schema;
+mod session;
 pub mod statement_trace;
 mod store;
 mod swarm_board;
@@ -923,6 +921,7 @@ pub use crate::runtime::{
     ThrottleOverride, UNSUPPORTED_FEATURE_ERROR_TYPE,
 };
 pub use crate::schedule::{ScheduleOverride, ScheduleSummary, ScheduleTrigger};
+pub use crate::session::{SessionRecord, SessionState};
 pub use crate::statement_trace::StatementTrace;
 pub use crate::store::ActivityAttempt;
 #[doc(hidden)]

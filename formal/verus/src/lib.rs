@@ -38,6 +38,7 @@ mod claim_window;
 mod claim_batch;
 mod restore_target;
 mod set_aside;
+mod session_steps;
 mod agent_swarm;
 mod agent_authorization;
 mod agent_reversibility;

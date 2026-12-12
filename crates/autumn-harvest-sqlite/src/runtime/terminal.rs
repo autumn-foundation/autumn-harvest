@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::error::{SqliteError, SqliteResult};
 use crate::history_cap::CapCheck;
-use crate::{composition, queue, store, update, worker, workflow_log};
+use crate::{composition, queue, session, store, update, worker, workflow_log};
 
 use super::commands::apply_timer_command;
 use super::features::command_name;
@@ -137,7 +137,12 @@ pub(super) fn persist_terminal_pending_commands<'c>(
     exec: ExecutionId,
     pending: impl IntoIterator<Item = &'c WorkflowCommand>,
 ) -> SqliteResult<()> {
-    let pending: Vec<&WorkflowCommand> = pending.into_iter().collect();
+    // A drop release in the last cycle records nothing, as on Postgres. The
+    // terminal write breaks the session instead.
+    let pending: Vec<&WorkflowCommand> = pending
+        .into_iter()
+        .filter(|cmd| !session::is_drop_release_command(cmd))
+        .collect();
     for cmd in pending.iter().copied() {
         match cmd {
             // A detached spawn in the terminal cycle starts its child before the

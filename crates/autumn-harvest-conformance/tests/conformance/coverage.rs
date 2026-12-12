@@ -52,17 +52,11 @@ fn sqlite_runtime() -> &'static str {
 ///
 /// Each entry gives the reason. A test fails when an entry is no longer in
 /// the source, so the list cannot go stale.
-const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[
-    (
-        "ScheduleActivity.session_id",
-        "A session activity needs a granted session. The acquire is rejected first.",
-    ),
-    (
-        "ScheduleActivity.result_writer",
-        "The context needs a PayloadStore first. Neither runtime has one here. \
+const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[(
+    "ScheduleActivity.result_writer",
+    "The context needs a PayloadStore first. Neither runtime has one here. \
          `fan_out_result_writer_needs_a_store` shows the same failure on both.",
-    ),
-];
+)];
 
 /// Each command rejection that Postgres does not share, with the issue that
 /// ports it.
@@ -74,7 +68,6 @@ const UNREACHABLE_REJECTIONS: &[(&str, &str)] = &[
 /// fails such a change.
 const COMMAND_GAPS: &[(&str, u32)] = &[
     ("rejects_cross_type_continue_as_new", 2943),
-    ("rejects_worker_session", 2935),
     ("rejects_two_local_activities", 2944),
     ("rejects_acquire_beside_cancellable_timer", 2944),
     ("rejects_external_beside_cancellable_timer", 2944),
@@ -82,7 +75,6 @@ const COMMAND_GAPS: &[(&str, u32)] = &[
     ("rejects_unawaited_activity_in_last_cycle", 2944),
     ("rejects_unawaited_timer_in_last_cycle", 2944),
     ("rejects_unawaited_signal_wait_in_last_cycle", 2944),
-    ("ScheduleActivity.session_id", 2935),
     ("ScheduleActivity.result_writer", 2945),
 ];
 

@@ -888,7 +888,7 @@ mod panic_strike_tests {
     }
 
     /// Spawns `always_panics` detached under `request_cancel`, waits for
-    /// `go`, then opens a worker session, which is outside the subset.
+    /// `go`, then waits for a mutex beside a signal, a refused batch.
     #[workflow]
     async fn spawns_then_unsupported(ctx: &WorkflowContext, _n: i64) -> Result<Value, String> {
         ctx.spawn_child_workflow_detached_raw(
@@ -898,9 +898,8 @@ mod panic_strike_tests {
         )
         .map_err(|e| e.to_string())?;
         ctx.wait_for_signal("go").await.map_err(|e| e.to_string())?;
-        ctx.create_session(autumn_harvest::SessionOptions::new("gpu"))
-            .await
-            .map_err(|e| e.to_string())?;
+        let (guard, _more) = tokio::join!(ctx.mutex("k").acquire(), ctx.wait_for_signal("more"));
+        drop(guard);
         Ok(Value::Null)
     }
 

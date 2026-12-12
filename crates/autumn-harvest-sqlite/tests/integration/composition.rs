@@ -57,14 +57,13 @@ async fn child_typed_failure(ctx: &WorkflowContext, _n: i64) -> Result<i64, Work
         .with_details(json!({ "code": 51 })))
 }
 
-/// Acquires a worker session. This backend still rejects that, so the runtime
-/// seals the child with a typed failure.
+/// Waits for a mutex beside a signal. This backend refuses that batch, so
+/// the runtime seals the child with a typed failure.
 #[workflow]
 async fn child_unsupported(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
-    ctx.create_session(SessionOptions::new("gpu"))
-        .await
-        .map(|_| n)
-        .map_err(|e| e.to_string())
+    let (guard, _go) = tokio::join!(ctx.mutex("k").acquire(), ctx.wait_for_signal("go"));
+    drop(guard);
+    Ok(n)
 }
 
 /// Spawns the named child and reports the typed failure it observes.
@@ -1049,10 +1048,7 @@ async fn an_unsupported_child_surfaces_as_a_typed_failure() {
     rt.run_until_blocked(parent).await.unwrap();
     let out = completed(&rt, parent);
     assert_eq!(out["error_type"], json!(UNSUPPORTED_FEATURE_ERROR_TYPE));
-    assert_eq!(
-        out["details"]["feature"],
-        json!("ScheduleActivity.schedule_to_start_override")
-    );
+    assert_eq!(out["details"]["feature"], json!("AcquireMutex"));
     assert_eq!(out["non_retryable"], json!(true));
     assert_replays(&rt, parent, "parent_reports_child_failure").await;
 }
