@@ -56,7 +56,7 @@ use crate::delivery::{
 use crate::draw::Draw;
 use crate::fan_out_plan::{Fit, Step, fan_out_plan};
 use crate::flow::Released;
-use crate::followup::{self, FOLLOWUP_TOOL, Planned};
+use crate::followup::{self, FOLLOWUP_TOOL, Followups, Planned};
 use crate::harness::{
     AgentHarness, CacheTenant, REASON_CUT_BYTES, TRUNCATED, cut_bytes, max_tool_result_bytes,
     truncate, truncate_flagged,
@@ -83,8 +83,8 @@ use crate::reversibility::metrics;
 use crate::reversibility::pending::{self, pending_decision};
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::registry::{
-    Entry as RegistryEntry, HeadWalk, NOT_TAIL, NoteLine, Plan, READBACK_SECS, Registry,
-    WorkspaceLink, undo_note,
+    Entry as RegistryEntry, HeadWalk, Held, HeldUndo, NOT_TAIL, NoteLine, Plan, READBACK_SECS,
+    Registry, WorkspaceLink, undo_note,
 };
 use crate::reversibility::{
     Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, COMPENSATE_ATTEMPTS, CallClass, CallRef,
@@ -881,7 +881,7 @@ async fn drive_tree(
         // cancel alone compensates nothing.
         let ends = stop != AgentStop::Completed || progress.followup.is_none();
         if ends && speculative(task) && tree.mode.compensation {
-            end_compensation(ctx, tree, progress.workspace.as_mut()).await?;
+            end_compensation(ctx, tree, progress).await?;
         }
         // A `NotLanded` of an unfenced token reads its target again before
         // the run ends (issue #3042). A run with no such status waits on no
@@ -917,6 +917,9 @@ async fn drive_tree(
                 return Ok((report, delivered));
             }
         };
+        // The booked segment starts now, so no undo can take the booking
+        // back (issue #3044).
+        tree.registry.expire_followups();
         ctx.timer(
             &format!("agent_followup:{}", progress.chain),
             next.delay_secs,
@@ -3130,33 +3133,18 @@ async fn run_tool(
     let own = |outcome: ToolOutcome| (own_outcome(mode, outcome), Path::Own);
     let task = run.task;
     if let Some(settings) = task.followups.filter(|_| call.name == FOLLOWUP_TOOL) {
-        let planned = followup::plan(
-            &call.arguments,
-            &settings,
-            progress.chain,
-            progress.followup.is_some(),
-            progress.final_turn_rules,
-        );
-        return Ok(own(match planned {
-            Ok(planned) => {
-                let outcome = ToolOutcome::ok(
-                    serde_json::json!({
-                        "scheduled": true,
-                        "in_minutes": planned.delay_secs / 60,
-                    })
-                    .to_string(),
-                );
-                progress.followup = Some(planned);
-                outcome
-            }
-            Err(reason) => ToolOutcome::error(&reason),
-        }));
+        return Ok(own(book_followup(&settings, progress, tree, slot, &call)));
     }
     if let Some(settings) = task
         .context_reset
         .filter(|_| call.name == SAVE_PROGRESS_TOOL)
     {
-        return Ok(own(save_notes(&settings, progress, tree, &call)));
+        let before = progress.reset.notes.clone();
+        let outcome = save_notes(&settings, progress, tree, &call);
+        if !outcome.is_error {
+            note_held(tree, progress, slot, &call.id, Held::Notes(before));
+        }
+        return Ok(own(outcome));
     }
     if let Some(settings) = task.sweep.as_deref().filter(|_| call.name == SWEEP_TOOL) {
         // The sweep future holds a whole child result, so it goes on the
@@ -3165,10 +3153,7 @@ async fn run_tool(
     }
     // State memory is edited in the workflow, so the edit commits with the
     // op (issue #2273).
-    if call.name == MEMORY_TOOL
-        && task.memory_in_state
-        && let Some(blocks) = progress.memory.as_mut()
-    {
+    if call.name == MEMORY_TOOL && task.memory_in_state && progress.memory.is_some() {
         // The tool is not offered to a segment that may not write memory. A
         // call to it anyway gets an error, so no policy can let it through.
         if !task.memory_writable() {
@@ -3176,12 +3161,19 @@ async fn run_tool(
                 "the memory is read-only in this segment",
             )));
         }
-        return Ok(own(state_memory_edit(blocks, &call, &tree.exercised)));
+        return Ok(own(edit_state_memory(progress, tree, slot, &call)));
     }
     // Under a mandate, the workflow owns the name `delegate`, even with no
     // peer to ask. Such a call gets a named refusal.
     if let Some(agent) = run.agent.filter(|_| call.name == DELEGATE_TOOL) {
-        return delegate(ctx, run, agent, progress, tree, &call).await;
+        // An inline delegation adds its entry before each entry of its
+        // child, in the unit that it started in (issue #3044).
+        let at = (tree.unit.seq, tree.registry.len());
+        let (outcome, path) = delegate(ctx, run, agent, progress, tree, &call).await?;
+        if path == Path::Own {
+            note_held_at(tree, progress, slot, &call.id, (Held::Delegate, at));
+        }
+        return Ok((outcome, path));
     }
     // The body comes from the recorded task, so the activity needs no
     // lookup (issue #2373). A run with no skills offers no such tool.
@@ -3270,6 +3262,97 @@ fn note_entry(
     let unit = tree.unit.seq;
     tree.registry
         .note((slot.round, slot.position), &call_id, step, unit, undo);
+}
+
+/// Book the follow-up of the `schedule_followup` call `call`. The
+/// booking keeps the earlier one as its before-image (issue #3044).
+fn book_followup(
+    settings: &Followups,
+    progress: &mut Progress,
+    tree: &mut Tree,
+    slot: Slot<'_>,
+    call: &ToolCall,
+) -> ToolOutcome {
+    let planned = followup::plan(
+        &call.arguments,
+        settings,
+        progress.chain,
+        progress.followup.is_some(),
+        progress.final_turn_rules,
+    );
+    match planned {
+        Ok(planned) => {
+            let outcome = ToolOutcome::ok(
+                serde_json::json!({
+                    "scheduled": true,
+                    "in_minutes": planned.delay_secs / 60,
+                })
+                .to_string(),
+            );
+            let before = progress.followup.replace(planned);
+            note_held(tree, progress, slot, &call.id, Held::Followup(before));
+            outcome
+        }
+        Err(reason) => ToolOutcome::error(&reason),
+    }
+}
+
+/// Apply the state memory edit `call` to the blocks of `progress` (issue
+/// #2273). Only a run that passed the phase 3 patch keeps the blocks from
+/// before the edit as its before-image (issue #3044).
+fn edit_state_memory(
+    progress: &mut Progress,
+    tree: &mut Tree,
+    slot: Slot<'_>,
+    call: &ToolCall,
+) -> ToolOutcome {
+    let Some(blocks) = progress.memory.as_mut() else {
+        return ToolOutcome::error("the memory is not in this run");
+    };
+    let before = tree.mode.compensation.then(|| blocks.clone());
+    let outcome = state_memory_edit(blocks, call, &tree.exercised);
+    if let Some(before) = before.filter(|_| !outcome.is_error) {
+        note_held(tree, progress, slot, &call.id, Held::Memory(before));
+    }
+    outcome
+}
+
+/// Add the `Clean` built-in call `call_id` at `slot`, whose state the
+/// harness holds as `before`, to the registry of `tree` (issue #3044).
+///
+/// The entry goes at the end, in the current unit. Only a run that passed
+/// the phase 3 patch adds an entry. Nothing is recorded: replay runs the
+/// same call again, so it rebuilds the same before-image.
+fn note_held(tree: &mut Tree, progress: &Progress, slot: Slot<'_>, call_id: &str, before: Held) {
+    let at = (tree.unit.seq, usize::MAX);
+    note_held_at(tree, progress, slot, call_id, (before, at));
+}
+
+/// [`note_held`] in the unit and at the registry index of `at` (issue
+/// #3044). An inline delegation passes the unit and the registry length
+/// from before its child ran.
+fn note_held_at(
+    tree: &mut Tree,
+    progress: &Progress,
+    slot: Slot<'_>,
+    call_id: &str,
+    (before, (unit, index)): (Held, (u32, usize)),
+) {
+    if !tree.mode.compensation {
+        return;
+    }
+    let step = progress.step_base.saturating_add(slot.step);
+    let held = HeldUndo {
+        owner: progress.run_id.clone(),
+        before,
+    };
+    tree.registry.note_held(
+        (slot.round, slot.position),
+        call_id,
+        step,
+        unit,
+        (held, index),
+    );
 }
 
 /// The workspace link of a call: the head before it and the head after
@@ -3618,7 +3701,7 @@ async fn add_undo_note(
 ) -> Result<(), String> {
     if tree.mode.compensation
         && !tree.registry.is_empty()
-        && let Some(note) = live_undo(ctx, tree, progress.workspace.as_mut()).await?
+        && let Some(note) = live_undo(ctx, tree, progress).await?
     {
         progress
             .messages
@@ -3645,7 +3728,7 @@ async fn add_undo_note(
 async fn live_undo(
     ctx: &WorkflowContext,
     tree: &mut Tree,
-    workspace: Option<&mut WorkspaceMount>,
+    progress: &mut Progress,
 ) -> Result<Option<String>, String> {
     let mut named: Option<usize> = None;
     for (index, name) in tree.registry.names() {
@@ -3660,7 +3743,7 @@ async fn live_undo(
         }
     }
     let (mut lines, stopped) = match named {
-        Some(named) => compensate_suffix(ctx, tree, workspace, named).await?,
+        Some(named) => compensate_suffix(ctx, tree, progress, named).await?,
         None if expired.is_empty() => return Ok(None),
         None => (Vec::new(), false),
     };
@@ -3695,12 +3778,12 @@ fn undo_asked(ctx: &WorkflowContext, name: &str) -> Result<bool, String> {
 async fn end_compensation(
     ctx: &WorkflowContext,
     tree: &mut Tree,
-    workspace: Option<&mut WorkspaceMount>,
+    progress: &mut Progress,
 ) -> Result<(), String> {
     let Some(oldest) = tree.registry.oldest_open() else {
         return Ok(());
     };
-    let (lines, _) = compensate_suffix(ctx, tree, workspace, oldest).await?;
+    let (lines, _) = compensate_suffix(ctx, tree, progress, oldest).await?;
     for line in &lines {
         tracing::info!(
             call = %line.call_id,
@@ -3774,6 +3857,9 @@ async fn readbacks(ctx: &WorkflowContext, tree: &mut Tree, run_id: &str) -> Resu
 /// history is the fence of the workspace: the drained signal and the
 /// recorded results rebuild the move on replay.
 ///
+/// A step with a harness-held undo puts the state of `progress` back to
+/// its before-image (issue #3044). No activity runs for it either.
+///
 /// The pass stops at the first status that is not a success. Returns the
 /// line of each step that the pass reached, newest first, and whether it
 /// stopped before the end of the suffix.
@@ -3784,7 +3870,7 @@ async fn readbacks(ctx: &WorkflowContext, tree: &mut Tree, run_id: &str) -> Resu
 async fn compensate_suffix(
     ctx: &WorkflowContext,
     tree: &mut Tree,
-    workspace: Option<&mut WorkspaceMount>,
+    progress: &mut Progress,
     named: usize,
 ) -> Result<(Vec<NoteLine>, bool), String> {
     let steps = match tree.registry.plan(named, &tree.unit) {
@@ -3803,7 +3889,11 @@ async fn compensate_suffix(
     let total = steps.len();
     let mut lines = Vec::with_capacity(total);
     let mut pass = Pass::Running;
-    let mut walk = HeadWalk::new(workspace.as_ref().and_then(|mount| mount.head.clone()));
+    let head = progress
+        .workspace
+        .as_ref()
+        .and_then(|mount| mount.head.clone());
+    let mut walk = HeadWalk::new(head);
     for index in steps {
         if !kernel::pass_runs(pass) {
             break;
@@ -3814,7 +3904,7 @@ async fn compensate_suffix(
         let status = if let Some(settled) = tree.registry.settled(index) {
             settled
         } else {
-            let status = suffix_step(ctx, &root, &entry, &mut walk).await?;
+            let status = suffix_step(ctx, &root, &entry, (&mut walk, &mut *progress)).await?;
             tree.registry.record(index, &status);
             status
         };
@@ -3822,7 +3912,7 @@ async fn compensate_suffix(
         lines.push(NoteLine::of(&entry, status));
     }
     // One head move for the whole suffix (issue #3043).
-    if let Some(mount) = workspace
+    if let Some(mount) = progress.workspace.as_mut()
         && walk.moved()
     {
         mount.head = walk.into_head();
@@ -3846,12 +3936,17 @@ async fn suffix_step(
     ctx: &WorkflowContext,
     root: &str,
     entry: &RegistryEntry,
-    walk: &mut HeadWalk,
+    (walk, progress): (&mut HeadWalk, &mut Progress),
 ) -> Result<CompensationStatus, String> {
     if let Some(link) = &entry.link
         && !walk.admits(link)
     {
         return Ok(CompensationStatus::refused(NOT_TAIL));
+    }
+    // A harness-held undo restores workflow state, with no activity
+    // (issue #3044).
+    if let Some(held) = &entry.held {
+        return Ok(restore_held(progress, held));
     }
     let status = match (entry.token, entry.bounded) {
         (true, true) => compensate_entry(ctx, root, entry).await?,
@@ -3864,6 +3959,49 @@ async fn suffix_step(
         walk.restore(link);
     }
     Ok(status)
+}
+
+/// Restore the state that a `Clean` built-in changed to its before-image
+/// `held` (issue #3044).
+///
+/// - The state of an inline child ended with the child. So an entry of
+///   another run is `AlreadyRestored`, and nothing changes. A child reads
+///   only its own entries, so this run never holds the state of a live
+///   parent.
+/// - A state that already equals its before-image is `AlreadyRestored`.
+/// - Any other state takes its before-image and is `Restored`.
+/// - An inline delegation holds no state. The entries of its child come
+///   after it, so the pass undid them first. It is `Restored`.
+///
+/// The restore is no event. The drained signal and the recorded calls
+/// rebuild it on replay, as for the head move of a workspace undo.
+fn restore_held(progress: &mut Progress, held: &HeldUndo) -> CompensationStatus {
+    if held.owner != progress.run_id {
+        return CompensationStatus::AlreadyRestored;
+    }
+    let changed = match &held.before {
+        Held::Followup(before) => put_back(&mut progress.followup, before),
+        Held::Notes(before) => put_back(&mut progress.reset.notes, before),
+        Held::Memory(before) => progress
+            .memory
+            .as_mut()
+            .is_some_and(|blocks| put_back(blocks, before)),
+        Held::Delegate => true,
+    };
+    if changed {
+        CompensationStatus::Restored
+    } else {
+        CompensationStatus::AlreadyRestored
+    }
+}
+
+/// Set `state` to `before`. Returns whether the state changed.
+fn put_back<T: Clone + PartialEq>(state: &mut T, before: &T) -> bool {
+    if state == before {
+        return false;
+    }
+    state.clone_from(before);
+    true
 }
 
 /// Run one `agent_tool_compensate` activity for `entry` in the tree of
@@ -4455,7 +4593,10 @@ async fn delegate(
         agent: Some(&child_agent),
         live: run.live,
     };
+    // The child reads only its own registry entries (issue #3044).
+    let parent_floor = tree.registry.enter_child();
     let ended = boxed_run_segment(ctx, child_run, &mut child, tree, &child_task.input).await;
+    tree.registry.leave_child(parent_floor);
     // The child counted its own calls in the shared tree. Its fan-out
     // children counted in their reports, and a failed child keeps them.
     progress.merge_rev(Some(&child.delegated_rev));

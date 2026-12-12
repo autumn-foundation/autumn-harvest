@@ -27,6 +27,17 @@
 //!   once, to the head before its oldest link. A link that does not chain
 //!   gives [`NOT_TAIL`], and nothing moves. A link takes no clock. The
 //!   window of its token ends when the `retain` of its op runs.
+//! - A `Clean` built-in that the workflow runs itself adds a [`HeldUndo`]:
+//!   the state that the call changed, as it was before the call (issue
+//!   #3044). The before-image lives in workflow state, and replay rebuilds
+//!   it from the recorded calls. So harness history fences it, as
+//!   [`Fence::HarnessHistory`] names. The workflow restores it, with no
+//!   activity and no clock.
+//! - An inline delegation adds its entry before the entries of its child,
+//!   at the floor that [`Registry::enter_child`] set. So an undo of the
+//!   delegation covers each child call, newest first. A child run reads
+//!   only the entries above its floor, so it never restores the state of
+//!   its parent.
 //! - [`undo_note`] gives the fixed text that the model reads after a live
 //!   undo. It names only the call refs and their statuses. It holds no
 //!   requester text, so a prompt cannot enter through it.
@@ -42,8 +53,11 @@ use super::compensate::{
 };
 use super::kernel::{self, TokenState};
 use super::pivot::UnitState;
-use super::undo::{CompensationStatus, UndoToken};
+use super::undo::{CompensationStatus, Fence, UndoToken};
 use super::undo_signal::{undo_place, undo_signal};
+use crate::context_reset::ProgressNotes;
+use crate::followup::Planned;
+use crate::memory::MemoryBlock;
 use crate::workspace::WorkspaceRef;
 
 /// The start-to-close timeout of a forward call, in seconds: the policy of
@@ -126,8 +140,38 @@ pub struct WorkspaceLink {
     pub post: WorkspaceRef,
 }
 
-/// One call of the run that recorded an undo token or moved the workspace
-/// head (issues #3041 and #3043).
+/// The before-image of a `Clean` built-in that the workflow runs itself
+/// (issue #3044).
+///
+/// Each variant holds the state that the call changed, as it was before the
+/// call. Section 5.4 of the phase 0 record lists these built-ins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// The follow-up of the run before a `schedule_followup` call.
+    Followup(Option<Planned>),
+    /// The progress notes before a `save_progress` call.
+    Notes(Option<ProgressNotes>),
+    /// The state memory blocks before a `memory` edit.
+    Memory(Vec<MemoryBlock>),
+    /// An inline delegation. The child calls hold their own entries, so
+    /// the delegation itself holds no state.
+    Delegate,
+}
+
+/// The harness-held undo of one call: the run that owns the state, and the
+/// before-image (issue #3044).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldUndo {
+    /// The run id of the progress that the call changed. An inline child
+    /// has its own run id, and its state ends with the child.
+    pub owner: String,
+    /// The state before the call.
+    pub before: Held,
+}
+
+/// One call of the run with an undo (issues #3041, #3043 and #3044). The
+/// call recorded an undo token, moved the workspace head or changed state
+/// that the harness holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The tool round of the tree. The undo signal name holds it.
@@ -158,12 +202,27 @@ pub struct Entry {
     pub readback: Option<CompensationStatus>,
     /// The workspace head that the call moved, if any (issue #3043).
     pub link: Option<WorkspaceLink>,
+    /// The state that the call changed, if the harness holds it (issue
+    /// #3044).
+    pub held: Option<HeldUndo>,
 }
 
 impl Entry {
     /// The undo signal name of the entry.
     pub fn name(&self) -> String {
         undo_signal(self.round, self.position, &self.call_id)
+    }
+
+    /// The fence of an entry with no token: [`Fence::HarnessHistory`]
+    /// (issue #3044). Only a recorded result moves the workspace head, and
+    /// only a recorded call changes the state that the harness holds. An
+    /// entry with a token keeps the fence of its token.
+    pub const fn harness_fence(&self) -> Option<Fence> {
+        if self.token {
+            None
+        } else {
+            Some(Fence::HarnessHistory)
+        }
     }
 }
 
@@ -191,6 +250,9 @@ pub struct Registry {
     readbacks: Vec<usize>,
     /// The undo names of the expired workspace tokens of earlier ops.
     expired: Vec<String>,
+    /// The index of the first entry of the run that reads the registry now
+    /// (issue #3044). An inline child reads only the entries from it on.
+    floor: usize,
 }
 
 impl Registry {
@@ -203,15 +265,45 @@ impl Registry {
         }
     }
 
-    /// Whether no call recorded a token or moved the head, and no name
-    /// expired. Such a registry reads no undo signal.
+    /// Whether no call recorded a token, moved the head or changed held
+    /// state, and no name expired. Such a registry reads no undo signal.
     pub const fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.expired.is_empty()
     }
 
-    /// The undo names of the expired workspace tokens of earlier ops.
+    /// Start the registry view of an inline child (issue #3044). Returns
+    /// the floor of the parent, which [`Registry::leave_child`] takes back.
+    ///
+    /// The child then reads only its own entries. The state of an older
+    /// entry belongs to the parent or to an earlier child, so a child never
+    /// undoes it.
+    pub const fn enter_child(&mut self) -> usize {
+        let parent = self.floor;
+        self.floor = self.entries.len();
+        parent
+    }
+
+    /// End the registry view of an inline child (issue #3044). `parent` is
+    /// the floor that [`Registry::enter_child`] returned.
+    pub const fn leave_child(&mut self, parent: usize) {
+        self.floor = parent;
+    }
+
+    /// The undo names of the expired workspace tokens of earlier ops. An
+    /// inline child reads none, because they belong to its root (issue
+    /// #3044).
     pub fn expired(&self) -> &[String] {
+        if self.floor > 0 {
+            return &[];
+        }
         &self.expired
+    }
+
+    /// The number of entries. An inline delegation reads it before its
+    /// child runs, so its own entry goes in before each child entry (issue
+    /// #3044).
+    pub const fn len(&self) -> usize {
+        self.entries.len()
     }
 
     /// The note line of an undo of the expired name `name` (issue #3043).
@@ -236,6 +328,21 @@ impl Registry {
         self.entries
             .iter()
             .filter(|entry| entry.link.is_some() && !entry.token)
+            .filter(|entry| entry.state == TokenState::Open)
+            .map(Entry::name)
+            .collect()
+    }
+
+    /// The undo name of each open entry that holds a harness-held undo and
+    /// no token (issue #3044).
+    ///
+    /// A durable op commits the held state with its snapshot. So the end
+    /// of the op ends the window of these entries, and a later undo of one
+    /// of them gets `Expired`.
+    pub fn open_held_names(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.held.is_some() && !entry.token)
             .filter(|entry| entry.state == TokenState::Open)
             .map(Entry::name)
             .collect()
@@ -275,23 +382,93 @@ impl Registry {
             fenced: token.is_some_and(|token| kernel::remote_fence(token.fence())),
             readback: None,
             link,
+            held: None,
         });
     }
 
-    /// The undo signal name of each entry, with its index, oldest first.
+    /// Add the `Clean` built-in call at `round` and `position` of unit
+    /// `unit`, whose state the harness holds as `held` (issue #3044).
+    ///
+    /// The entry goes in at `at`, or at the end when `at` is past it. An
+    /// inline delegation passes the floor of its child, so its entry comes
+    /// before each child entry. An index in the readback queue moves with
+    /// its entry.
+    pub fn note_held(
+        &mut self,
+        place: (u32, usize),
+        call_id: &str,
+        step: u32,
+        unit: u32,
+        (held, at): (HeldUndo, usize),
+    ) {
+        let at = at.min(self.entries.len());
+        for index in &mut self.readbacks {
+            if *index >= at {
+                *index += 1;
+            }
+        }
+        self.entries.insert(
+            at,
+            Entry {
+                round: place.0,
+                position: place.1,
+                call_id: call_id.to_owned(),
+                step,
+                unit,
+                token: false,
+                bounded: false,
+                state: TokenState::Open,
+                last: None,
+                fenced: false,
+                readback: None,
+                link: None,
+                held: Some(held),
+            },
+        );
+    }
+
+    /// Settle each open follow-up entry with `Expired` (issue #3044).
+    ///
+    /// A booked follow-up starts when its segment ends. Its undo window
+    /// then ends, because a restore could not take the started segment
+    /// back. A later undo of the entry gets `Expired`, and the pass stops
+    /// there.
+    pub fn expire_followups(&mut self) {
+        for entry in &mut self.entries {
+            let followup = matches!(
+                entry.held,
+                Some(HeldUndo {
+                    before: Held::Followup(_),
+                    ..
+                })
+            );
+            if followup && entry.state == TokenState::Open {
+                entry.state = kernel::fold_token(entry.state, CompensationStatus::Expired.kernel());
+                entry.last = Some(CompensationStatus::Expired);
+            }
+        }
+    }
+
+    /// The undo signal name of each entry from the floor on, with its
+    /// index, oldest first.
     pub fn names(&self) -> Vec<(usize, String)> {
         self.entries
             .iter()
             .enumerate()
+            .skip(self.floor)
             .map(|(index, entry)| (index, entry.name()))
             .collect()
     }
 
-    /// The index of the oldest entry whose token is still open.
+    /// The index of the oldest entry from the floor on whose token is still
+    /// open.
     pub fn oldest_open(&self) -> Option<usize> {
         self.entries
             .iter()
-            .position(|entry| entry.state == TokenState::Open)
+            .enumerate()
+            .skip(self.floor)
+            .find(|(_, entry)| entry.state == TokenState::Open)
+            .map(|(index, _)| index)
     }
 
     /// The plan of an undo back to the entry at `named`, in the current
@@ -302,7 +479,7 @@ impl Registry {
     /// Every newer entry then ran in the same unit, because a unit number
     /// only goes up. Any other case gives [`UNIT_COMMITTED`].
     pub fn plan(&self, named: usize, unit: &UnitState) -> Plan {
-        let Some(entry) = self.entries.get(named) else {
+        let Some(entry) = self.entries.get(named).filter(|_| named >= self.floor) else {
             return Plan::Steps(Vec::new());
         };
         if !kernel::undo_allowed(entry.unit, unit.seq, unit.phase) {
@@ -313,10 +490,25 @@ impl Registry {
 
     /// The status that an entry settled with, if its token is settled. The
     /// pass then runs no compensate for it.
+    ///
+    /// An entry under the harness history fence that settled with a success
+    /// gives `AlreadyRestored` (issue #3044). Its target is in harness
+    /// state, and the suffix rule undoes each newer change first. So a
+    /// second undo finds it at its before-image. An entry with a token
+    /// keeps its recorded status, because its target is outside the
+    /// harness.
     pub fn settled(&self, index: usize) -> Option<CompensationStatus> {
         let entry = self.entries.get(index)?;
         match entry.state {
-            TokenState::Settled => Some(entry.last.clone().unwrap_or(CompensationStatus::InDoubt)),
+            TokenState::Settled => {
+                let last = entry.last.clone().unwrap_or(CompensationStatus::InDoubt);
+                let held = entry.harness_fence() == Some(Fence::HarnessHistory);
+                if held && kernel::compensated(last.kernel()) {
+                    Some(CompensationStatus::AlreadyRestored)
+                } else {
+                    Some(last)
+                }
+            }
             TokenState::Open => None,
         }
     }
@@ -509,13 +701,14 @@ pub fn undo_note(lines: &[NoteLine], stopped: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        HeadWalk, NOT_TAIL, NoteLine, Plan, Registry, UNDO_NOTE_HEAD, UNIT_COMMITTED,
-        WorkspaceLink, undo_note,
+        HeadWalk, Held, HeldUndo, NOT_TAIL, NoteLine, Plan, Registry, UNDO_NOTE_HEAD,
+        UNIT_COMMITTED, WorkspaceLink, undo_note,
     };
+    use crate::followup::Planned;
     use crate::reversibility::kernel::TokenState;
     use crate::reversibility::pivot::UnitState;
     use crate::reversibility::{
-        CompensationStatus, Inverse, Phase, TargetRef, UndoToken, undo_signal,
+        CompensationStatus, Fence, Inverse, Phase, TargetRef, UndoToken, undo_signal,
     };
     use crate::workspace::WorkspaceRef;
 
@@ -776,5 +969,168 @@ mod tests {
             "{long}"
         );
         assert!(!committed.contains("keeps its effect"), "{committed}");
+    }
+
+    /// The held undo of `before` for the run `owner`.
+    fn held(owner: &str, before: Held) -> HeldUndo {
+        HeldUndo {
+            owner: owner.to_owned(),
+            before,
+        }
+    }
+
+    /// Issue #3044. A held entry goes in at its index. A readback index at
+    /// or after it moves with its entry, and the fence is harness history.
+    #[test]
+    fn a_held_entry_goes_in_at_its_index_and_moves_the_readbacks() {
+        let mut registry = registry();
+        registry.readbacks = vec![1, 2];
+        registry.note_held((0, 1), "h1", 1, 1, (held("r", Held::Delegate), 1));
+        registry.note_held(
+            (2, 0),
+            "h2",
+            3,
+            1,
+            (held("r", Held::Notes(None)), usize::MAX),
+        );
+        let ids: Vec<&str> = registry
+            .entries
+            .iter()
+            .map(|entry| entry.call_id.as_str())
+            .collect();
+        assert_eq!(ids, ["c1", "h1", "c2", "c3", "h2"]);
+        assert_eq!(registry.readbacks, [2, 3], "each index follows its entry");
+        let entry = registry.entry(1).expect("the held entry");
+        assert_eq!(entry.harness_fence(), Some(Fence::HarnessHistory));
+        assert!(!entry.token && !entry.bounded && entry.link.is_none());
+        assert_eq!(
+            registry.entry(0).and_then(super::Entry::harness_fence),
+            None,
+            "a token keeps its own fence"
+        );
+        assert_eq!(
+            registry.open_held_names(),
+            [undo_signal(0, 1, "h1"), undo_signal(2, 0, "h2")]
+        );
+    }
+
+    /// Issue #3044. A held entry that settled with a success reads back
+    /// `AlreadyRestored`. So does a workspace link. A token entry keeps its
+    /// recorded status, and a failed held entry keeps its failure.
+    #[test]
+    fn a_settled_harness_entry_reads_back_already_restored() {
+        let mut registry = registry();
+        let h1 = at(2, 'b');
+        registry.note_held(
+            (2, 0),
+            "h",
+            3,
+            1,
+            (held("r", Held::Memory(Vec::new())), usize::MAX),
+        );
+        registry.note((2, 1), "w", 3, 1, (None, Some(link(None, &h1))));
+        registry.note_held(
+            (2, 2),
+            "f",
+            3,
+            1,
+            (held("r", Held::Notes(None)), usize::MAX),
+        );
+        for index in [2, 3, 4] {
+            registry.record(index, &CompensationStatus::Restored);
+        }
+        registry.record(5, &CompensationStatus::refused("source_unreadable"));
+        registry.record(5, &CompensationStatus::Expired);
+        assert_eq!(registry.settled(2), Some(CompensationStatus::Restored));
+        assert_eq!(
+            registry.settled(3),
+            Some(CompensationStatus::AlreadyRestored)
+        );
+        assert_eq!(
+            registry.settled(4),
+            Some(CompensationStatus::AlreadyRestored)
+        );
+        assert_eq!(registry.settled(5), Some(CompensationStatus::Expired));
+        assert!(
+            registry.open_held_names().is_empty(),
+            "each held entry settled"
+        );
+    }
+
+    /// Issue #3044. A child reads only the entries from its floor on: its
+    /// names, its oldest open entry and its plans. It reads no expired name.
+    /// Leaving the child gives the parent view back.
+    #[test]
+    fn a_child_reads_only_the_entries_above_its_floor() {
+        let mut registry = Registry::with_expired(vec![undo_signal(0, 0, "old")]);
+        registry.note((0, 0), "c1", 1, 1, (Some(&token(true)), None));
+        let parent = registry.enter_child();
+        assert_eq!(parent, 0);
+        assert_eq!(registry.names(), Vec::new());
+        assert_eq!(registry.oldest_open(), None);
+        assert!(
+            registry.expired().is_empty(),
+            "the root owns the expired names"
+        );
+        assert_eq!(
+            registry.plan(0, &unit(1, Phase::Open)),
+            Plan::Steps(Vec::new())
+        );
+        registry.note_held(
+            (1, 0),
+            "k1",
+            2,
+            1,
+            (held("r:d1", Held::Notes(None)), usize::MAX),
+        );
+        assert_eq!(registry.names(), [(1, undo_signal(1, 0, "k1"))]);
+        assert_eq!(registry.oldest_open(), Some(1));
+        assert_eq!(
+            registry.plan(1, &unit(1, Phase::Open)),
+            Plan::Steps(vec![1])
+        );
+        registry.leave_child(parent);
+        assert_eq!(registry.names().len(), 2);
+        assert_eq!(registry.oldest_open(), Some(0));
+        assert_eq!(registry.expired(), [undo_signal(0, 0, "old")]);
+    }
+
+    /// Issue #3044. A started follow-up ends the window of each open
+    /// follow-up entry. The other held entries stay open, and a settled
+    /// entry keeps its status.
+    #[test]
+    fn a_started_followup_expires_its_open_entries() {
+        let mut registry = Registry::default();
+        let planned = Some(Planned { delay_secs: 60 });
+        registry.note_held(
+            (0, 0),
+            "f1",
+            1,
+            1,
+            (held("r", Held::Followup(None)), usize::MAX),
+        );
+        registry.note_held(
+            (0, 1),
+            "f2",
+            1,
+            1,
+            (held("r", Held::Followup(planned)), usize::MAX),
+        );
+        registry.note_held(
+            (0, 2),
+            "n1",
+            1,
+            1,
+            (held("r", Held::Notes(None)), usize::MAX),
+        );
+        registry.record(1, &CompensationStatus::Restored);
+        registry.expire_followups();
+        assert_eq!(registry.settled(0), Some(CompensationStatus::Expired));
+        assert_eq!(
+            registry.settled(1),
+            Some(CompensationStatus::AlreadyRestored)
+        );
+        assert_eq!(registry.settled(2), None, "the notes entry stays open");
+        assert_eq!(registry.open_held_names(), [undo_signal(0, 2, "n1")]);
     }
 }

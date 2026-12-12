@@ -4955,6 +4955,28 @@ both, so the call needs no token and no capture.
 - A workspace token is never admitted after its run or op ends. No
   retention pin exists, so a cross-op undo would read a deleted head.
 
+### Undo of the built-ins that the harness runs (phase 3)
+
+Each `Clean` built-in has an undo that the harness holds (issue #3044). The
+undo has the fence `Fence::HarnessHistory`, and it needs no token.
+
+- `schedule_followup`, `save_progress`, state memory and an inline
+  `delegate` join the registry. The workflow keeps the state that the call
+  changes, as it was before the call. A live undo puts that state back in
+  workflow code. No activity runs, and nothing new is recorded.
+- An undo of a `save_progress` call puts the earlier notes back. An undo
+  of a state memory edit puts the earlier blocks back. An undo of a
+  `schedule_followup` call puts the earlier booking back, or none.
+- An undo of an inline `delegate` covers each call of its child, newest
+  first. The state of a child ends with the child, so each child call
+  reads `AlreadyRestored`. A child never undoes a call of its parent.
+- A second undo of a restored call gets `AlreadyRestored`. So does a
+  second undo of a workspace call.
+- A follow-up that started ends the window of its booking. At the end of a
+  durable op, each open held undo joins `AgentState::expired_undos`. A
+  later undo of one gets `Expired`.
+- The no-network microVM sandbox undoes through its workspace link.
+
 ### Proof of presence by key (phase 3)
 
 A zombie forward can land after a readback, so a reconcile of a

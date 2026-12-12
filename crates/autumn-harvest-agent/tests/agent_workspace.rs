@@ -1070,6 +1070,7 @@ async fn a_workspace_cap_still_reaches_the_model() {
 #[cfg(feature = "sandbox")]
 mod undo {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use autumn_harvest::event::WorkflowEvent;
     use autumn_harvest::payload_codec::PayloadCodecs;
@@ -1105,8 +1106,17 @@ mod undo {
     /// A durable agent with the confined sandbox, the read tool and the
     /// pause tool, under a ceiling of `Shadow`.
     fn harness(model: Arc<ScriptedModel>, store: WorkspaceStore) -> AgentHarness {
+        harness_with(model, store, AgentProfile::new("coder"))
+    }
+
+    /// [`harness`] with the agent profile `profile`.
+    fn harness_with(
+        model: Arc<ScriptedModel>,
+        store: WorkspaceStore,
+        profile: AgentProfile,
+    ) -> AgentHarness {
         let (tool, _runs) = sandbox();
-        let mut profile = AgentProfile::new("coder").workspace();
+        let mut profile = profile.workspace();
         profile.reversibility = Some(RevMode::Shadow);
         AgentHarness::new(model)
             .tool(tool)
@@ -1422,6 +1432,73 @@ mod undo {
                 .last()
                 .is_some_and(|r| r.contains("run 2")),
             "a later op loads it too"
+        );
+    }
+
+    /// Issue #3044. A second undo of a restored sandbox call gets
+    /// `AlreadyRestored`, and the head stays at the op start.
+    ///
+    /// No person answers the pauses, so each times out. A fired timer
+    /// bounds the replay scan of its approval race. A reject would leave
+    /// the timer unfired, and on replay its scan stashes the second undo
+    /// early. The report of issue #3044 names that engine defect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_undo_of_a_sandbox_call_is_already_restored() {
+        let (_dir, db) = fresh_db();
+        let (agent, _blobs, store) = rig("twice");
+        let profile = || AgentProfile::new("coder").approval_timeout(Duration::from_secs(1));
+        let model = ScriptedModel::new(vec![
+            run_code("s0"),
+            answer("based", 1),
+            run_code("s1"),
+            pause_call("p1"),
+            pause_call("p2"),
+            read("r1", "out.txt"),
+            answer("undone", 1),
+        ]);
+        let mut rt = runtime(&db, harness_with(model, store.clone(), profile()));
+        let base = head(&say(&mut rt, &agent, "base").await);
+
+        until_paused(&mut rt, &agent, Some("run")).await;
+        for _ in 0..2 {
+            send_undo(&mut rt, &agent, &[(1, 0, "s1")]);
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            sqlite::drive(&mut rt, &agent).await.unwrap();
+        }
+        let state = idle(&mut rt, &agent).await;
+
+        assert_eq!(head(&state), base, "the head is back at the op start");
+        let notes = notes(&state);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].contains("call s1 (round 1, position 0): restored"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[1].contains("call s1 (round 1, position 0): already restored"),
+            "{}",
+            notes[1]
+        );
+        assert_eq!(scheduled(&rt, &agent, COMPENSATE), 0, "no inverse runs");
+
+        let exec = sqlite::current_run(&rt, &agent).unwrap().unwrap();
+        sqlite::delete(&mut rt, &agent, None).unwrap();
+        sqlite::drive(&mut rt, &agent).await.unwrap();
+        let report = WorkflowReplayer::new()
+            .register(vec![agent_info()])
+            .with_workflow_id(agent.as_str())
+            .with_state(harness_with(
+                ScriptedModel::new(Vec::new()),
+                store,
+                profile(),
+            ))
+            .with_execution_id(exec)
+            .replay_from_events(rt.load_history(exec).unwrap())
+            .await;
+        assert!(
+            matches!(report.status, ReplayStatus::ReplaySucceeded),
+            "{report}"
         );
     }
 }

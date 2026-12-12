@@ -197,6 +197,13 @@ declaration changes by mode or by phase has one row per case.
     key through its edit key, so it stays idempotent.
   - An inline `delegate` runs the peer again under a new run id and uses
     one more fan-out slot. Each child call still passes its own gate.
+- Each `Clean` `HarnessVerified` Local row names a harness-held undo
+  (#3044). The workflow keeps the state that `schedule_followup`,
+  `save_progress`, state memory or an inline `delegate` changes before
+  the call, and a live undo puts it back. The confined sandbox undoes
+  through its workspace link (#3043). Each such undo has the fence
+  `HarnessHistory`. [Phase 3 section 5.4](DESIGN-2972-3-compensation.md#54-compensation-and-undo-tokens)
+  holds the rules.
 - `swarm_renew` is neither idempotent nor retriable. It does not read its
   call key, and a repeat sets the lease end again from the clock.
 - `swarm_renew` records `Interleaving` residue. `swarm_renew`,

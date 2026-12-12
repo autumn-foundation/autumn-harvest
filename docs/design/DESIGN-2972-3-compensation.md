@@ -641,6 +641,48 @@ again, or escalates it.
   that outlives its `retain` breaks it
   (`AgentWorkspaceRetentionTokenOutlivesRetain.cfg`).
 
+**As built (#3044).** Each `Clean` built-in of [phase 0 section
+5.4][p0-builtins] names a harness-held undo, so `Fence::HarnessHistory` has
+users.
+
+- The workflow runs `schedule_followup`, `save_progress`, state memory and
+  an inline `delegate` itself. Before each such call changes state, the
+  workflow keeps the state that it changes in `registry::HeldUndo`: the
+  booked follow-up, the progress notes or the memory blocks. The call then
+  adds a registry entry with no token, whose fence is
+  `Fence::HarnessHistory`.
+- Nothing new is recorded. The workflow takes the before-image from the
+  state that replay rebuilds from the recorded calls. So a run with no
+  undo replays byte-identically, and the entries exist only under the
+  `agent_reversibility_compensation` patch.
+- A restore sets the state back to its before-image in workflow code, with
+  no activity and no clock. A state that already equals its before-image
+  gives `AlreadyRestored`.
+- An entry under the harness history fence that settled with a success
+  reads back `AlreadyRestored`. Its target is harness state, and the
+  suffix rule undoes each newer change first. So a second undo finds the
+  before-image in place. A workspace link of #3043 has no token, so it
+  reads back the same way. An entry with a token keeps its recorded
+  status.
+- An inline `delegate` adds its entry before the entries of its child.
+  `Registry::enter_child` sets a floor for the child, so a child reads
+  only its own entries and never restores the state of its parent. An
+  undo of the delegation runs over each child call, newest first. The
+  state of a child ends with the child, so each child entry gives
+  `AlreadyRestored`. The delegation entry itself holds no state, and it
+  gives `Restored`.
+- A booked follow-up starts when its segment ends. Each open follow-up
+  entry then settles with `Expired`, because a restore could not take the
+  started segment back.
+- A durable op commits its held state in the snapshot of `fold_segment`.
+  Its open held entries then join `AgentState::expired_undos`, so the
+  next op answers an undo of one with `Expired`.
+- The no-network microVM sandbox is a confined workspace tool. Its
+  harness-held undo is the workspace link of #3043.
+- A before-image lives only in workflow memory. Replay rebuilds it from
+  history, so an erasure of that history reaches it. No activity input, no
+  event and no snapshot field holds a copy.
+
 **Post-terminal undo: `agent_compensation`.**
 
 - Admission needs a terminal root that is not `CONTINUED_AS_NEW` or
@@ -999,9 +1041,9 @@ byte-identical histories for a run with no opt-in.
 | `crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` | The SQLite post-terminal route starts a compensation. A SQLite generic start of `agent_compensation` gets `403`. | 3 |
 | same | A forged `undo_authorization` `Connected` on each generic route gets `403`. The compensation stays parked. | 3 |
 | same | The post-terminal route refuses a caller with the `mutate` scope, and admits a custom role that names it. | 3 |
-| same | `state0 → do → undo → state0` for each `Clean` built-in. | 3 |
+| same | `state0 → do → undo → state0` for each `Clean` built-in that the workflow runs: state memory, `save_progress`, `schedule_followup` and an inline `delegate`. A second undo of the call gets `AlreadyRestored`, and strict replay passes (#3044). The no-network microVM sandbox row is in `agent_workspace.rs`. | 3 |
 | `crates/autumn-harvest-agent/tests/crash_resume.rs` | A crash after the remote write: reconcile finds the key stamp, and compensation restores once across replays. A crash before the write: the fencing write bumps the version, and a delayed zombie fails. | 3 |
-| `crates/autumn-harvest-agent/tests/agent_workspace.rs` | A suffix undo of three calls is one head move. The workflow refuses a non-tail single undo. After `retain` the undo returns `Expired`. A stale `retain` of op N-1 after a restore deletes nothing live. | 3 |
+| `crates/autumn-harvest-agent/tests/agent_workspace.rs` | A suffix undo of three calls is one head move. The workflow refuses a non-tail single undo. After `retain` the undo returns `Expired`. A stale `retain` of op N-1 after a restore deletes nothing live. A second undo of a restored sandbox call gets `AlreadyRestored` (#3044). | 3 |
 | conformance kit for tools: `crates/autumn-harvest-agent/src/reversibility/conformance.rs`, cases in `crates/autumn-harvest-agent/tests/agent_reversibility.rs` mod `conformance` (#3040) | Each compiled-in tool that declares `VersionCas` or `KeyedCreate` passes a concurrent-write case. The startup lint lists a lowering tool without one. | 3 |
 
 The [phase 0 record][p0-tests] holds the rest of the two kernel unit test

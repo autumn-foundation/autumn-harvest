@@ -3172,6 +3172,9 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> 
     if let Some(memory) = progress.memory.take() {
         state.memory = memory;
     }
+    // The snapshot commits the state that the harness holds, so the window
+    // of each open held undo ends with the op (issue #3044).
+    expire_undos(&mut state.expired_undos, tree.registry.open_held_names());
     if let Some(until_ms) = progress.parked_until.take() {
         state.status = AgentStatus::Parked { until_ms };
     }
@@ -3198,8 +3201,9 @@ fn fold_segment(state: &mut AgentState, progress: &mut Progress, tree: Tree) -> 
 }
 
 /// Add the undo names `names` of expired workspace tokens to `expired`
-/// (issue #3043). A full list drops its oldest name, so the list stays
-/// within [`MAX_EXPIRED_UNDOS`].
+/// (issue #3043), and those of expired held undos (issue #3044). A full
+/// list drops its oldest name, so the list stays within
+/// [`MAX_EXPIRED_UNDOS`].
 ///
 /// [`MAX_EXPIRED_UNDOS`]: crate::reversibility::registry::MAX_EXPIRED_UNDOS
 fn expire_undos(expired: &mut VecDeque<String>, names: Vec<String>) {
