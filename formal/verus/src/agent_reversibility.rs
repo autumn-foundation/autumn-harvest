@@ -4085,4 +4085,236 @@ pub proof fn theorem_a_remote_target_is_clean_only_with_a_fence(class: Reversibi
 {
 }
 
+/// `crate::reversibility::kernel::Lookup`: how a tool finds a call by its
+/// effect key.
+pub enum Lookup {
+    None,
+    Eventual,
+    Strong,
+}
+
+impl Clone for Lookup {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Lookup {}
+
+/// `crate::reversibility::kernel::Provenance`: the proof of presence that a
+/// reconcile reports.
+pub enum Provenance {
+    None,
+    KeyName,
+    KeyStamp,
+}
+
+impl Clone for Provenance {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Provenance {}
+
+/// A lookup sees each write that landed (V19).
+pub open spec fn spec_strong_lookup(lookup: Lookup) -> bool {
+    lookup == Lookup::Strong
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs strong_lookup
+pub fn strong_lookup(lookup: Lookup) -> (r: bool)
+    ensures
+        r == spec_strong_lookup(lookup),
+{
+    match lookup {
+        Lookup::Strong => true,
+        Lookup::None | Lookup::Eventual => false,
+    }
+}
+
+/// A reconcile proved presence by key (V19): the object is at a key name,
+/// or the write that gave the post-call version stamped the key.
+pub open spec fn spec_key_proved(provenance: Provenance, name_keyed: bool, stamp_at_post: bool) -> bool {
+    (provenance == Provenance::KeyName && name_keyed) || (provenance == Provenance::KeyStamp
+        && stamp_at_post)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs key_proved
+pub fn key_proved(provenance: Provenance, name_keyed: bool, stamp_at_post: bool) -> (r: bool)
+    ensures
+        r == spec_key_proved(provenance, name_keyed, stamp_at_post),
+{
+    match provenance {
+        Provenance::KeyName => name_keyed,
+        Provenance::KeyStamp => stamp_at_post,
+        Provenance::None => false,
+    }
+}
+
+/// The verdict that the harness keeps for the reconcile of a compensable
+/// call (V19).
+pub open spec fn spec_kept_verdict(lookup: Lookup, verdict: Verdict, at_v0: bool) -> Verdict {
+    if verdict == Verdict::Landed {
+        Verdict::Landed
+    } else if verdict == Verdict::NotLanded && spec_strong_lookup(lookup) && at_v0 {
+        Verdict::NotLanded
+    } else {
+        Verdict::Unknowable
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs kept_verdict
+pub fn kept_verdict(lookup: Lookup, verdict: Verdict, at_v0: bool) -> (r: Verdict)
+    ensures
+        r == spec_kept_verdict(lookup, verdict, at_v0),
+{
+    match verdict {
+        Verdict::Landed => Verdict::Landed,
+        Verdict::NotLanded => {
+            if strong_lookup(lookup) && at_v0 {
+                Verdict::NotLanded
+            } else {
+                Verdict::Unknowable
+            }
+        }
+        Verdict::Unknowable => Verdict::Unknowable,
+    }
+}
+
+/// The `IfPresent` rule (V19): the token of a reconcile compensates only on
+/// a kept `Landed`, a strong lookup and a proof by key.
+pub open spec fn spec_if_present(lookup: Lookup, verdict: Verdict, proved: bool) -> bool {
+    spec_strong_lookup(lookup) && proved && verdict == Verdict::Landed
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs if_present
+pub fn if_present(lookup: Lookup, verdict: Verdict, proved: bool) -> (r: bool)
+    ensures
+        r == spec_if_present(lookup, verdict, proved),
+{
+    strong_lookup(lookup) && proved && match verdict {
+        Verdict::Landed => true,
+        Verdict::NotLanded | Verdict::Unknowable => false,
+    }
+}
+
+/// A compensation status schedules a readback: a `NotLanded` of a token
+/// with no remote fence.
+pub open spec fn spec_readback_due(status: Compensation, fenced: bool) -> bool {
+    !fenced && status == Compensation::NotLanded
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs readback_due
+pub fn readback_due(status: Compensation, fenced: bool) -> (r: bool)
+    ensures
+        r == spec_readback_due(status, fenced),
+{
+    !fenced && match status {
+        Compensation::NotLanded => true,
+        Compensation::Restored
+        | Compensation::AlreadyRestored
+        | Compensation::Fenced
+        | Compensation::Expired
+        | Compensation::Conflict
+        | Compensation::Erased
+        | Compensation::NeedsAuthorization
+        | Compensation::Refused
+        | Compensation::RefusedOpen
+        | Compensation::Unsupported
+        | Compensation::InDoubt
+        | Compensation::Unknown => false,
+    }
+}
+
+/// V19. `IfPresent` lets a token compensate only on a key-provenance
+/// predicate. Similar content or an id from the result is no provenance, so
+/// a reconcile with no proof by key keeps no token.
+pub proof fn theorem_if_present_needs_a_proof_by_key(
+    lookup: Lookup,
+    verdict: Verdict,
+    provenance: Provenance,
+    name_keyed: bool,
+    stamp_at_post: bool,
+)
+    ensures
+        spec_if_present(lookup, verdict, spec_key_proved(provenance, name_keyed, stamp_at_post))
+            ==> spec_strong_lookup(lookup) && verdict == Verdict::Landed && (
+        (provenance == Provenance::KeyName && name_keyed) || (provenance == Provenance::KeyStamp
+            && stamp_at_post)),
+        !spec_if_present(lookup, verdict, spec_key_proved(Provenance::None, name_keyed, stamp_at_post)),
+        !spec_if_present(Lookup::Eventual, verdict, true),
+        !spec_if_present(Lookup::None, verdict, true),
+{
+}
+
+/// V19. A kept `NotLanded` needs a strong lookup at the pre-call state. An
+/// eventually consistent lookup never gives `NotLanded`, and no input lifts
+/// a verdict to `Landed`.
+pub proof fn theorem_a_kept_not_landed_needs_a_strong_lookup_at_v0(
+    lookup: Lookup,
+    verdict: Verdict,
+    at_v0: bool,
+)
+    ensures
+        spec_kept_verdict(lookup, verdict, at_v0) == Verdict::NotLanded ==> verdict
+            == Verdict::NotLanded && spec_strong_lookup(lookup) && at_v0,
+        spec_kept_verdict(Lookup::Eventual, verdict, at_v0) != Verdict::NotLanded,
+        spec_kept_verdict(lookup, verdict, at_v0) == Verdict::Landed ==> verdict
+            == Verdict::Landed,
+{
+}
+
+/// V19. An unknown reconcile gives P and escalation. The merge keeps the
+/// kind `Unknown`, which pends under `Enforce`. With no `HarnessVerified`
+/// basis, a shared call then takes the role P.
+pub proof fn theorem_an_unknown_reconcile_gives_p_and_escalation(
+    lookup: Lookup,
+    at_v0: bool,
+    bound: Role,
+    exec: Role,
+    token: bool,
+)
+    requires
+        bound != Role::Local,
+    ensures
+        spec_merge(OutcomeKind::Unknown, spec_kept_verdict(lookup, Verdict::Unknowable, at_v0))
+            == OutcomeKind::Unknown,
+        spec_pends(OutcomeKind::Unknown, RevMode::Enforce),
+        spec_outcome_role(Landed::Unknown, bound, exec, token, false) == Some(Role::P),
+{
+}
+
+/// V19. A landed reconcile that the `IfPresent` rule refuses keeps no
+/// token. With no `HarnessVerified` basis, its C execution role reads as P.
+pub proof fn theorem_a_landed_reconcile_without_a_proof_is_p(lookup: Lookup, bound: Role)
+    ensures
+        spec_outcome_role(
+            Landed::Effect,
+            bound,
+            Role::C,
+            spec_if_present(lookup, Verdict::Landed, false),
+            false,
+        ) == Some(Role::P),
+{
+}
+
+/// Issue #3042. Only a `NotLanded` of an unfenced token schedules a
+/// readback. A fenced token gives `Fenced`, so it needs none.
+pub proof fn theorem_only_an_unfenced_not_landed_schedules_a_readback(
+    status: Compensation,
+    fenced: bool,
+)
+    ensures
+        spec_readback_due(status, fenced) ==> status == Compensation::NotLanded && !fenced,
+        !spec_readback_due(status, true),
+{
+}
+
 } // verus!

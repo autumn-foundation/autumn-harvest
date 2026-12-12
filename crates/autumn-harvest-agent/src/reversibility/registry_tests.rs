@@ -120,6 +120,12 @@ struct Ledger {
     ends: Vec<(&'static str, CompensationStatus)>,
     /// The call ids whose token gets no `valid_until`.
     unbounded: Vec<&'static str>,
+    /// The call ids whose forward lands late: the first inverse finds
+    /// nothing and gives `NotLanded`, and a later one restores (issue
+    /// #3042).
+    late: Vec<&'static str>,
+    /// The call ids whose token holds a remote fence (issue #3042).
+    fenced: Vec<&'static str>,
 }
 
 impl Ledger {
@@ -186,6 +192,9 @@ impl Tool for Ledger {
         if !self.unbounded.contains(&ctx.call_id.as_str()) {
             token = token.with_valid_until(Timestamp::now() + SignedDuration::from_hours(1));
         }
+        if self.fenced.contains(&ctx.call_id.as_str()) {
+            token = token.with_fence(super::Fence::VersionCas);
+        }
         let executed = Executed::new(json!({"written": true})).with_undo(token);
         Box::pin(std::future::ready(Ok(executed)))
     }
@@ -195,12 +204,18 @@ impl Tool for Ledger {
         _token: &'a UndoToken,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
-        self.push(format!("undo:{}", ctx.call_id));
-        let status = self
-            .ends
-            .iter()
-            .find(|(id, _)| *id == ctx.call_id)
-            .map_or(CompensationStatus::Restored, |(_, status)| status.clone());
+        let line = format!("undo:{}", ctx.call_id);
+        let first = !self.log().contains(&line);
+        self.push(line);
+        let late = self.late.contains(&ctx.call_id.as_str());
+        let status = if late && first {
+            CompensationStatus::NotLanded
+        } else {
+            self.ends
+                .iter()
+                .find(|(id, _)| *id == ctx.call_id)
+                .map_or(CompensationStatus::Restored, |(_, status)| status.clone())
+        };
         Box::pin(std::future::ready(Ok(status)))
     }
 }
@@ -599,4 +614,80 @@ async fn a_cancel_compensates_nothing() {
     assert_eq!(ledger.log(), ["do:w1"]);
     let events = rt.load_history(exec).expect("the history loads");
     assert_eq!(scheduled(&events, COMPENSATE), 0);
+}
+
+/// The number of timers that `events` start.
+fn timers(events: &[WorkflowEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, WorkflowEvent::TimerStarted { .. }))
+        .count()
+}
+
+/// Run a probe of the calls `ids` with `ledger` to its end. A timer wait
+/// moves the clock past the readback horizon. Returns the history.
+async fn probe(rig: &Rig, ledger: &Arc<Ledger>, ids: &[&str]) -> (ExecutionId, Vec<WorkflowEvent>) {
+    let mut replies: Vec<ChatResponse> = ids
+        .iter()
+        .map(|id| calls(&[(id, "ledger", json!({}))]))
+        .collect();
+    replies.push(answer());
+    let model = Script::new(replies);
+    let mut rt = rig.runtime(harness(&model, ledger, &rig.db));
+    let mut task = task();
+    task.probe = Some(Probe::new(ToolEffect::ALL));
+    let exec = sqlite::start(&mut rt, &task).expect("it starts");
+    let mut at = Timestamp::now();
+    let state = loop {
+        match rt
+            .run_until_blocked_as_of(exec, at)
+            .await
+            .expect("it drives")
+        {
+            RunState::WaitingTimer | RunState::InProgress => {
+                at += SignedDuration::from_hours(1);
+            }
+            done => break done,
+        }
+    };
+    assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+    (exec, rt.load_history(exec).expect("the history loads"))
+}
+
+/// Issue #3042. A `NotLanded` of a token with no remote fence schedules a
+/// readback. The run waits one timer, then compensates again, and the
+/// late landing restores. The history replays strictly.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfenced_not_landed_schedules_a_readback_that_compensates_a_late_landing() {
+    let rig = Rig::new();
+    let ledger = Arc::new(Ledger {
+        late: vec!["w1"],
+        ..Ledger::default()
+    });
+    let (exec, events) = probe(&rig, &ledger, &["w1"]).await;
+    assert_eq!(ledger.log(), ["do:w1", "undo:w1", "undo:w1"]);
+    assert_eq!(
+        scheduled(&events, COMPENSATE),
+        2,
+        "one pass and one readback"
+    );
+    assert_eq!(timers(&events), 1, "one readback timer");
+    let replay = Script::new(Vec::new());
+    assert_replays(harness(&replay, &ledger, &rig.db), exec, events).await;
+}
+
+/// Issue #3042. A fenced token that gives `NotLanded` needs no readback,
+/// and neither does a `Restored`. Such a run starts no timer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_not_landed_and_a_restore_schedule_no_readback() {
+    let rig = Rig::new();
+    let ledger = Arc::new(Ledger {
+        late: vec!["w1"],
+        fenced: vec!["w1"],
+        ..Ledger::default()
+    });
+    let (_, events) = probe(&rig, &ledger, &["w1", "w2"]).await;
+    assert_eq!(ledger.log(), ["do:w1", "do:w2", "undo:w2", "undo:w1"]);
+    assert_eq!(scheduled(&events, COMPENSATE), 2);
+    assert_eq!(timers(&events), 0, "no readback timer");
 }

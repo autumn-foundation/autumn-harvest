@@ -818,7 +818,8 @@ in the slot of the call. Under `Off` and `Shadow` no reconcile runs.
   call unresolved, and the tool is not asked.
 - It calls `Tool::reconcile` with the key of the call and
   `ToolContext::attempt` equal to the recorded attempt plus one. The
-  reconcile gets no workspace and no capture.
+  reconcile gets no workspace. From phase 3 on it gets the recorded
+  capture of the call, if it has one (issue #3042).
 - Its attributes are `start_to_close` 2 minutes, `schedule_to_close` 10
   minutes and an exponential retry. A retryable `ErrorKind`, and a
   reconcile past its budget, are retryable activity errors.
@@ -4929,6 +4930,34 @@ it from history, so nothing new is recorded for it.
 The registry lives in one run or one durable op. An undo signal that
 arrives after the last turn stays unread. The post-terminal route of issue
 #3049 covers that case.
+
+### Proof of presence by key (phase 3)
+
+A zombie forward can land after a readback, so a reconcile of a
+compensable call counts only on proof by key (issue #3042). A compensable
+call has a capture or an undo intent. Each other call keeps the reconcile
+contract above. Record section 5.4 of
+[`DESIGN-2972-3-compensation.md`](design/DESIGN-2972-3-compensation.md)
+holds the rules.
+
+- Declare `Tool::key_placement`. Only `ClientAssignedName`,
+  `RemoteKeyLookup` and `Metadata { strongly_consistent: true }` let a
+  reconcile prove absence or keep a token.
+- Before a `NotLanded`, apply a fence under `ToolContext::fence_key`: a
+  bump under `If-Match v0`, or a tombstone at the key name under
+  `If-Absent`. Return `Reconciled::not_landed().with_absence(..)` with the
+  state that you read. Another state reads as `Unknowable`.
+- With a `Landed`, return the token with `with_undo` and the proof with
+  `with_presence`: `Presence::key_name` for a name that holds
+  `ToolContext::effect_key`, or `Presence::key_stamp` for a stamp of that
+  key at the post-call version of the token. A token without the proof
+  goes, and the call is P.
+- Never infer presence from similar content or from an id in a result.
+
+A compensation that gives `NotLanded` for a token with no remote fence
+queues one readback. The run waits 1260 s before it ends, then compensates
+the call again. A late landing is restored. Any other status logs a
+warning for a person.
 
 ### Remote fences (phase 3)
 

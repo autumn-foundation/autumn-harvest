@@ -502,6 +502,45 @@ again, or escalates it.
   strongly_consistent }`.
 - With no placement, an unknown outcome escalates and counts as P.
 
+**As built (#3042).**
+
+- `Tool::key_placement` declares a `KeyPlacement`. The default is `None`.
+  `ClientAssignedName`, `RemoteKeyLookup` and `Metadata {
+  strongly_consistent: true }` are a strong lookup. Eventually consistent
+  metadata, no placement and the catch-all `Unknown` are not.
+- `ReconcileRequest.capture` carries the recorded capture. The workflow
+  sets it in a run that passed the compensation patch. A request with no
+  capture writes no field, so a phase 2 request keeps its bytes.
+- The activity passes the capture to `Tool::reconcile`. A tool applies its
+  fencing write under `ToolContext::fence_key`, the `ah1x-` key.
+- The rule binds a compensable call only: a call with a capture or an
+  undo intent. Each other call keeps the phase 2 contract, and its token
+  goes.
+- A `NotLanded` names its pre-call state with `Reconciled::with_absence`:
+  `AtVersion` for `If-Match v0`, `NameAbsent` for `If-Absent`. The harness
+  compares it with the recorded precondition. `kernel::kept_verdict` keeps
+  `NotLanded` only under a strong lookup at that state. Each other
+  `NotLanded` reads as `Unknowable`.
+- A `Landed` names its proof with `Reconciled::with_presence`: `KeyName`
+  for a name that holds the forward key, `KeyStamp` for the forward key at
+  the post-call version of the token. `kernel::if_present` keeps the token
+  only on such a proof under a strong lookup.
+- The token must also name the forward key, have a known version and a
+  valid target. The call must carry the intent `Token`, and the tool must
+  compensate. Else the output stays, the token goes, and the call is P.
+- `fit_recorded` can still drop a kept token, which fails closed.
+- The recorded reconcile result holds the kept token, and the workflow
+  reads it into the merged outcome. So the registry adds an entry, as for a
+  token of `agent_tool_effect`. Each other merged result holds no token.
+- A compensation that gives `NotLanded` for a token with no remote fence
+  queues one readback (`kernel::readback_due`). At the end of the run the
+  workflow waits one durable timer of `READBACK_SECS`, 1260 s. It then runs
+  `agent_tool_compensate` again for each queued entry. A late landing is
+  compensated. Any status that is not a success logs a warning for a
+  person.
+- The readback does not change the fold of the token, so no pass runs the
+  token again. A failed run and a cancel run no readback.
+
 **Registry and triggers.**
 
 - The workflow folds its registry from recorded requests, outcomes and
@@ -542,7 +581,7 @@ again, or escalates it.
   `unit_committed`.
 - `kernel::compensated` is the success test of the pass: `Restored`,
   `AlreadyRestored`, `Fenced` and `NotLanded`. `NotLanded` is a success,
-  because nothing landed to undo. Its later readback is issue #3042 work.
+  because nothing landed to undo. Issue #3042 adds its later readback.
 - `kernel::pass_step` stops the pass for good at the first other status.
   A settled entry keeps its recorded status and runs nothing. An entry
   with no `valid_until` gives `Expired` and runs nothing.

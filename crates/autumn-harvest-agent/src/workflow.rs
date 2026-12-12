@@ -82,16 +82,18 @@ use crate::reversibility::made::{self, Made};
 use crate::reversibility::metrics;
 use crate::reversibility::pending::{self, pending_decision};
 use crate::reversibility::pivot::{UnitState, pivot_load};
-use crate::reversibility::registry::{Entry as RegistryEntry, NoteLine, Plan, Registry, undo_note};
+use crate::reversibility::registry::{
+    Entry as RegistryEntry, NoteLine, Plan, READBACK_SECS, Registry, undo_note,
+};
 use crate::reversibility::{
     Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, COMPENSATE_ATTEMPTS, CallClass, CallRef,
     CaptureRequest, Captured, Case, Classified, CompensateRequest, Compensated, CompensationStatus,
     Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own, ReconcileRequest, RevCounters,
     RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE, UNKNOWN_OUTCOME_ATTR, UndoIntent,
-    UndoRequest, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds, demote,
-    found, is_demoted, mandate_waivers, merged, native_key, read_capture, read_mode, read_turn,
-    reconcile_signal, refusal_text, rev_call, routes_to_effect, run_rule, segment_waivers,
-    table_term, workflow_run,
+    UndoRequest, UndoToken, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds,
+    demote, found_with_undo, is_demoted, mandate_waivers, merged, native_key, read_capture,
+    read_mode, read_turn, reconcile_signal, refusal_text, rev_call, routes_to_effect, run_rule,
+    segment_waivers, table_term, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -175,6 +177,10 @@ const APPROVAL_NOTICE_PROBE: &str = "agent.approval_notice.probe";
 /// then schedule the reconcile. The recorded answer keeps the choice the
 /// same on each replay.
 const RECONCILE_FITS: &str = "agent.reversibility.reconcile_fits";
+
+/// The id prefix of the timer before a readback (issue #3042). The id ends
+/// with the run id.
+const READBACK_TIMER: &str = "agent.reversibility.readback";
 
 /// The side effect that records whether the input of a capture fits the
 /// caps (issue #3036). It keeps the choice the same on each replay, as
@@ -875,6 +881,12 @@ async fn drive_tree(
         let ends = stop != AgentStop::Completed || progress.followup.is_none();
         if ends && speculative(task) && tree.mode.compensation {
             end_compensation(ctx, tree).await?;
+        }
+        // A `NotLanded` of an unfenced token reads its target again before
+        // the run ends (issue #3042). A run with no such status waits on no
+        // timer, so it records nothing new.
+        if ends && tree.mode.compensation && tree.registry.readback_due() {
+            readbacks(ctx, tree, &progress.run_id).await?;
         }
         let mut report = progress.report(stop, tree);
         // A probe sends no report (issue #2378). Its answer is for the
@@ -3184,14 +3196,14 @@ async fn run_tool(
     // A run that passed the phase 3 patch records the capture after the
     // approval gate and before the dispatch (issue #3036). A refused capture
     // runs nothing, so the call takes no effect.
-    let mut captured = false;
+    let mut capture = None;
     if tree.mode.compensation && slot.captures {
         match capture_call(ctx, &request).await? {
             Ok(classified) => {
-                // The capture binds the precondition of the call, never its
-                // before-image (issue #3037).
+                // The capture binds the precondition, never the before-image
+                // (issue #3037). A reconcile reads it whole (issue #3042).
                 request.precondition = classified.precondition().cloned();
-                captured = true;
+                capture = Some(classified);
             }
             Err(refused) => {
                 return Ok((made::mark(mode, refused, Made::Refused), Path::NotRun));
@@ -3204,6 +3216,7 @@ async fn run_tool(
     }
     // Such a request goes only to `agent_tool_effect` (M6). An old worker
     // lacks it, so it never runs the write unguarded (R12).
+    let captured = capture.is_some();
     let route = if routes_to_effect(captured, request.precondition.as_ref(), request.undo_intent) {
         Route::Effect
     } else {
@@ -3218,7 +3231,8 @@ async fn run_tool(
     // A reconcile gets the request that the workflow dispatched last, with
     // its connect waits (issue #3023).
     let outcome = if reconciles(tree.mode) {
-        settle_call(ctx, task, tree, slot, request, outcome, path).await?
+        let dispatched = Settled { request, capture };
+        settle_call(ctx, task, tree, slot, dispatched, outcome, path).await?
     } else {
         outcome
     };
@@ -3299,16 +3313,16 @@ async fn settle_call(
     task: &AgentTask,
     tree: &mut Tree,
     slot: Slot<'_>,
-    request: ToolCallRequest,
+    dispatched: Settled,
     outcome: ToolOutcome,
     path: Path,
 ) -> Result<ToolOutcome, String> {
     if !matches!(path, Path::Ran | Path::Interrupted) {
         return Ok(outcome);
     }
-    let call = Called::of(&request);
+    let call = Called::of(&dispatched.request);
     let outcome = if path == Path::Ran {
-        settle_unknown(ctx, task, tree.mode, request, outcome).await?
+        settle_unknown(ctx, task, tree.mode, dispatched, outcome).await?
     } else {
         outcome
     };
@@ -3339,6 +3353,16 @@ fn mark_unresolved(ctx: &WorkflowContext, held: bool, map: &Unresolveds) {
     if let Err(err) = ctx.upsert_search_attrs(mark) {
         tracing::warn!(error = %err, "the unknown outcome mark was not set");
     }
+}
+
+/// The request that the workflow dispatched last, with the recorded
+/// capture of the call (issue #3042).
+struct Settled {
+    /// The request of the call.
+    request: ToolCallRequest,
+    /// The recorded capture. Only a run that passed the phase 3 patch has
+    /// one.
+    capture: Option<Classified>,
 }
 
 /// The facts of a dispatched call that its pending entry keeps.
@@ -3469,7 +3493,7 @@ async fn settle_unknown(
     ctx: &WorkflowContext,
     task: &AgentTask,
     mode: RevRun,
-    request: ToolCallRequest,
+    dispatched: Settled,
     outcome: ToolOutcome,
 ) -> Result<ToolOutcome, String> {
     let Some(read) = read_kind(mode, &outcome) else {
@@ -3478,13 +3502,27 @@ async fn settle_unknown(
     if read.kind != OutcomeKind::Unknown || read.derived {
         return Ok(outcome);
     }
+    let Settled { request, capture } = dispatched;
     let tool = request.call.name.clone();
-    let answer = match read.unknown.filter(|unknown| unknown.reconcilable) {
-        Some(unknown) => reconcile_call(ctx, ReconcileRequest::new(request, unknown)).await?,
-        None => Found::Unresolved,
+    let (answer, undo) = match read.unknown.filter(|unknown| unknown.reconcilable) {
+        Some(unknown) => {
+            // A phase 3 request carries the recorded capture. Any other
+            // request keeps its phase 2 bytes (issue #3042).
+            let request = ReconcileRequest::new(request, unknown);
+            let request = match capture {
+                Some(capture) => request.with_capture(capture),
+                None => request,
+            };
+            reconcile_call(ctx, request).await?
+        }
+        None => (Found::Unresolved, None),
     };
     let max = max_tool_result_bytes(task.request_cap());
-    Ok(merged(outcome, answer, &tool, max))
+    let mut merged = merged(outcome, answer, &tool, max);
+    // Only a result that the `IfPresent` rule proved present keeps a token
+    // (V19). Any other result has none, so the call is P.
+    merged.undo = undo;
+    Ok(merged)
 }
 
 /// Run one `agent_tool_reconcile` activity and read its answer (issue
@@ -3497,26 +3535,29 @@ async fn settle_unknown(
 ///
 /// Returns an engine error that is not a failed reconcile, such as a
 /// cancel.
-async fn reconcile_call(ctx: &WorkflowContext, request: ReconcileRequest) -> Result<Found, String> {
+async fn reconcile_call(
+    ctx: &WorkflowContext,
+    request: ReconcileRequest,
+) -> Result<(Found, Option<Box<UndoToken>>), String> {
     let input = serde_json::to_value(&request).map_err(|err| err.to_string())?;
     let name = agent_tool_reconcile_info().name;
     let fits = ctx
         .side_effect(RECONCILE_FITS, || ctx.activity_input_fits(name, &input))
         .map_err(|err| err.to_string())?;
     if !fits {
-        return Ok(Found::Unresolved);
+        return Ok((Found::Unresolved, None));
     }
     match ctx
         .execute_activity::<_, serde_json::Value>(&agent_tool_reconcile_info(), input)
         .await
     {
-        Ok(result) => Ok(found(result)),
+        Ok(result) => Ok(found_with_undo(result)),
         Err(
             HarvestError::ActivityFailed { .. }
             | HarvestError::Timeout { .. }
             | HarvestError::PayloadTooLarge { .. }
             | HarvestError::PayloadTooDeep { .. },
-        ) => Ok(Found::Unresolved),
+        ) => Ok((Found::Unresolved, None)),
         Err(other) => Err(other.to_string()),
     }
 }
@@ -3596,6 +3637,48 @@ async fn end_compensation(ctx: &WorkflowContext, tree: &mut Tree) -> Result<(), 
             status = ?line.status,
             "the end of a speculative run compensated a call"
         );
+    }
+    Ok(())
+}
+
+/// Run each readback that the registry of `tree` queued (issue #3042).
+///
+/// A `NotLanded` of a token with no remote fence proves nothing for good,
+/// because a late forward can still land. The workflow waits one durable
+/// timer of [`READBACK_SECS`], then runs `agent_tool_compensate` again for
+/// each queued entry. The tool reads the target again. A late landing is
+/// compensated. Any status that is not a success escalates: the run logs it
+/// as a warning for a person.
+///
+/// The fold of the token does not change, so no pass compensates it again.
+///
+/// # Errors
+///
+/// Returns the engine error of the timer or of a cancel.
+async fn readbacks(ctx: &WorkflowContext, tree: &mut Tree, run_id: &str) -> Result<(), String> {
+    let due = tree.registry.take_readbacks();
+    if due.is_empty() {
+        return Ok(());
+    }
+    ctx.timer(&format!("{READBACK_TIMER}:{run_id}"), READBACK_SECS)
+        .await
+        .map_err(|err| err.to_string())?;
+    let root = ctx.execution_id().to_string();
+    for index in due {
+        let Some(entry) = tree.registry.entry(index).cloned() else {
+            continue;
+        };
+        let status = compensate_entry(ctx, &root, &entry).await?;
+        if kernel::compensated(status.kernel()) {
+            tracing::info!(call = %entry.call_id, status = ?status, "a readback settled a call");
+        } else {
+            tracing::warn!(
+                call = %entry.call_id,
+                status = ?status,
+                "a readback needs a person: a late landing may stay"
+            );
+        }
+        tree.registry.record_readback(index, &status);
     }
     Ok(())
 }

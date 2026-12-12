@@ -1624,6 +1624,129 @@ pub const fn fence_status(step: FenceStep, landed: bool) -> Compensation {
     }
 }
 
+/// How a tool finds a call by its effect key, as the kernel reads it (V19,
+/// issue #3042).
+///
+/// `KeyPlacement` maps to it. A client-assigned name, a remote lookup by key
+/// and strongly consistent metadata are [`Lookup::Strong`]. Eventually
+/// consistent metadata is [`Lookup::Eventual`]. No placement, and a
+/// placement of a newer binary, are [`Lookup::None`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lookup {
+    /// The tool declares no placement of the key.
+    None,
+    /// A lookup by key can miss a write that landed.
+    Eventual,
+    /// A lookup by key sees each write that landed.
+    Strong,
+}
+
+/// The proof of presence that a reconcile reports, as the kernel reads it
+/// (V19, issue #3042).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Provenance {
+    /// The reconcile names no proof by key.
+    None,
+    /// The object is at a name that holds the forward key.
+    KeyName,
+    /// The atomic write that gave the post-call version stamped the key.
+    KeyStamp,
+}
+
+/// Whether `lookup` sees each write that landed (V19, issue #3042).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn strong_lookup(lookup: Lookup) -> bool {
+    match lookup {
+        Lookup::Strong => true,
+        Lookup::None | Lookup::Eventual => false,
+    }
+}
+
+/// Whether a reconcile proved presence by key (V19, issue #3042).
+///
+/// `name_keyed` tells whether the name of the object holds the forward key.
+/// `stamp_at_post` tells whether the stamp holds the forward key at the
+/// post-call version of the token. Similar content and an id from the
+/// untrusted result prove nothing, so no other input counts.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn key_proved(provenance: Provenance, name_keyed: bool, stamp_at_post: bool) -> bool {
+    match provenance {
+        Provenance::KeyName => name_keyed,
+        Provenance::KeyStamp => stamp_at_post,
+        Provenance::None => false,
+    }
+}
+
+/// The verdict that the harness keeps for the reconcile of a compensable
+/// call (V19, issue #3042).
+///
+/// `NotLanded` stays only with a strong lookup, and only when the reconcile
+/// read the target at its pre-call state: `version == v0`, or the key name
+/// absent. Each other `NotLanded` gives `Unknowable`, so an eventually
+/// consistent placement never gives `NotLanded`. No input lifts a verdict
+/// to `Landed`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn kept_verdict(lookup: Lookup, verdict: Verdict, at_v0: bool) -> Verdict {
+    match verdict {
+        Verdict::Landed => Verdict::Landed,
+        Verdict::NotLanded => {
+            if strong_lookup(lookup) && at_v0 {
+                Verdict::NotLanded
+            } else {
+                Verdict::Unknowable
+            }
+        }
+        Verdict::Unknowable => Verdict::Unknowable,
+    }
+}
+
+/// The `IfPresent` rule: whether the token of a reconcile may compensate
+/// (V19, issue #3042).
+///
+/// It holds only for a kept `Landed`, a strong lookup and a proof by key.
+/// Any other reconcile keeps no token. The call then has no undo, so its
+/// outcome role is P, and an unknown outcome stays pending for a person.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn if_present(lookup: Lookup, verdict: Verdict, proved: bool) -> bool {
+    strong_lookup(lookup)
+        && proved
+        && match verdict {
+            Verdict::Landed => true,
+            Verdict::NotLanded | Verdict::Unknowable => false,
+        }
+}
+
+/// Whether a compensation `status` schedules a readback (issue #3042).
+///
+/// A `NotLanded` of a token with no remote fence proves nothing for good. A
+/// late forward can still land, because a tool can spawn a detached task.
+/// So the workflow reads the target again later. A fenced token gives
+/// `Fenced`, so it needs no readback.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn readback_due(status: Compensation, fenced: bool) -> bool {
+    !fenced
+        && match status {
+            Compensation::NotLanded => true,
+            Compensation::Restored
+            | Compensation::AlreadyRestored
+            | Compensation::Fenced
+            | Compensation::Expired
+            | Compensation::Conflict
+            | Compensation::Erased
+            | Compensation::NeedsAuthorization
+            | Compensation::Refused
+            | Compensation::RefusedOpen
+            | Compensation::Unsupported
+            | Compensation::InDoubt
+            | Compensation::Unknown => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

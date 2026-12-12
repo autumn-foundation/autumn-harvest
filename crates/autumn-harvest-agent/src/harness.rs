@@ -37,12 +37,13 @@ use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
 use crate::reversibility::kernel::{CallPath, may_execute, refused_path};
 use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
 use crate::reversibility::{
-    BASE_VOCAB, CAPTURE_FAILED, CAPTURE_REFUSED, CAPTURE_TOO_LARGE, CallClass, CaptureRequest,
-    Captured, CeilingRefused, EFFECT_NOT_OPTED_IN, Executed, Modifiers, OUTCOME_UNKNOWN,
-    OutcomeKind, Precondition, ReconcileRequest, Reconciled, RevMode, RevTurn, UndoIntent,
-    UndoToken, Violation, Waiver, WaiverRefused, call_request_refusal, capture_limit,
-    check_capture, check_ceiling, check_waiver, confined, echo_holds, effect_request_refusal,
-    fence_capture, recheck, recorded_class, waived, with_run_rules, with_table,
+    Against, BASE_VOCAB, CAPTURE_FAILED, CAPTURE_REFUSED, CAPTURE_TOO_LARGE, CallClass,
+    CaptureRequest, Captured, CeilingRefused, Checked, EFFECT_NOT_OPTED_IN, Executed, Modifiers,
+    OUTCOME_UNKNOWN, OutcomeKind, Precondition, ReconcileRequest, Reconciled, RevMode, RevTurn,
+    UndoIntent, UndoToken, Violation, Waiver, WaiverRefused, call_request_refusal, capture_limit,
+    check_capture, check_ceiling, check_reconciled, check_waiver, confined, echo_holds,
+    effect_request_refusal, fence_capture, recheck, recorded_class, routes_to_effect, waived,
+    with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -2355,7 +2356,14 @@ impl AgentHarness {
     /// the tool name and the second checks. It then asks
     /// [`Tool::reconcile`] with the key of the call and the recorded attempt
     /// plus one. The reconcile gets no workspace, so it never moves the
-    /// head, and no capture in phase 2.
+    /// head. It gets the recorded capture of the call, if the request holds
+    /// one (issue #3042).
+    ///
+    /// A compensable call has a capture or an undo intent. Its answer goes
+    /// through the `IfPresent` rule (V19). A `NotLanded` stays only under a
+    /// strong [`KeyPlacement`](crate::reversibility::KeyPlacement) at the
+    /// pre-call state. A token stays only on a proof of presence by key, and
+    /// only when it names the forward key. Each other call keeps no token.
     ///
     /// The outcome kind carries the answer. `Landed` is `Effect`, with the
     /// output cut like any result. `NotLanded` is `NoEffect`. `Unknowable`,
@@ -2377,6 +2385,7 @@ impl AgentHarness {
         let ReconcileRequest {
             call: request,
             unknown,
+            capture,
         } = request;
         let mut builtins = self.builtins_labelled(
             request.memory_scope.as_ref(),
@@ -2414,6 +2423,15 @@ impl AgentHarness {
         // not a timeout.
         let budget = self.stage_budget(deadline, RECONCILE_RESERVE);
         let call_cancel = cancel.child_token();
+        // A compensable call keeps the answer of its reconcile only on proof
+        // by key (V19, issue #3042). Any other call keeps the phase 2
+        // contract, and its token goes.
+        let compensable = routes_to_effect(
+            capture.is_some(),
+            request.precondition.as_ref(),
+            request.undo_intent,
+        );
+        let wants_token = request.undo_intent == Some(UndoIntent::Token) && tool.compensates();
         let call = request.call;
         let ctx = ToolContext {
             session_id: request.session_id,
@@ -2427,22 +2445,32 @@ impl AgentHarness {
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let answer = bounded(
-            tool.reconcile(call.arguments, None, &ctx),
+            tool.reconcile(call.arguments, capture.as_ref(), &ctx),
             budget,
             &call_cancel,
         )
         .await;
-        match answer {
-            Ok(Ok(Reconciled::Landed { output, .. })) => {
+        let forward_key = ctx.effect_key();
+        let against = compensable.then_some(Against {
+            placement: tool.key_placement(),
+            capture: capture.as_ref(),
+            forward_key: &forward_key,
+            wants_token,
+        });
+        match answer.map(|answer| answer.map(|reconciled| checked_answer(reconciled, against))) {
+            Ok(Ok(Checked::Landed { output, undo })) => {
                 let text = truncate(&output.to_string(), self.tool_output_limit);
-                let outcome = ToolOutcome::ok(fit_result(text, self.max_result_bytes));
+                let mut outcome = ToolOutcome::ok(fit_result(text, self.max_result_bytes));
+                // The result cap may still drop the token, which fails
+                // closed: the call then has no undo.
+                outcome.undo = undo;
                 Ok(self.reconciled(outcome, OutcomeKind::Effect))
             }
-            Ok(Ok(Reconciled::NotLanded {})) => Ok(self.reconciled(
+            Ok(Ok(Checked::NotLanded)) => Ok(self.reconciled(
                 self.error_outcome("the call did not land"),
                 OutcomeKind::NoEffect,
             )),
-            Ok(Ok(Reconciled::Unknowable { reason })) => unresolved(&reason),
+            Ok(Ok(Checked::Unknowable { reason })) => unresolved(&reason),
             Ok(Err(err)) if err.kind().is_retryable() => Err(ActivityFailure::retryable(
                 RECONCILE_FAILED,
                 err.to_string(),
@@ -3345,6 +3373,21 @@ impl Route {
             )
         };
         refusal.map(|text| Ended::refused(refuse(text)))
+    }
+}
+
+/// The answer of a reconcile after the checks of the harness (issue
+/// #3042).
+///
+/// A compensable call, which has `against`, goes through the `IfPresent`
+/// rule (V19). Each other call keeps the phase 2 contract, and its token
+/// goes.
+fn checked_answer(reconciled: Reconciled, against: Option<Against<'_>>) -> Checked {
+    match (reconciled, against) {
+        (reconciled, Some(against)) => check_reconciled(reconciled, against),
+        (Reconciled::Landed { output, .. }, None) => Checked::Landed { output, undo: None },
+        (Reconciled::NotLanded { .. }, None) => Checked::NotLanded,
+        (Reconciled::Unknowable { reason }, None) => Checked::Unknowable { reason },
     }
 }
 

@@ -588,6 +588,33 @@ pub proof fn theorem_the_fence_branch_leaves_the_forward_precondition_false(read
 pub proof fn theorem_a_fence_status_reports_only_a_landed_write(read: nat, write: nat, v0: nat, post: nat,) requires v0 < post, v0 <= read, read <= write, ensures spec_fence_status(spec_step_at(read, v0, post), spec_after_compensation(read, write, v0, post) != write,) == Compensation::Restored ==> write == post, spec_fence_status(spec_step_at(read, v0, post), spec_after_compensation(read, write, v0, post) != write,) == Compensation::Fenced ==> write == v0, spec_fence_status(spec_step_at(read, v0, post), spec_after_compensation(read, write, v0, post) != write,) == Compensation::Conflict ==> spec_after_compensation(read, write, v0, post) == write,
 pub proof fn theorem_a_late_forward_never_lands_after_a_compensation(read: nat, write: nat, later: nat, v0: nat, post: nat,) requires v0 < post, v0 <= read, read <= write, spec_after_compensation(read, write, v0, post) <= later, ensures later != v0, spec_guarded_write(later, Some(FenceGuard::Before), v0, post) == later,
 pub proof fn theorem_a_remote_target_is_clean_only_with_a_fence(class: Reversibility, fence: Fence) ensures spec_fenced_class(class, fence) == Reversibility::Clean ==> spec_remote_fence(fence), spec_class_rank(spec_fenced_class(class, fence)) >= spec_class_rank(class), class != Reversibility::Clean ==> spec_fenced_class(class, fence) == class, ! spec_remote_fence(Fence::None), ! spec_remote_fence(Fence::HarnessHistory), ! spec_remote_fence(Fence::Unknown),
+pub enum Lookup { None, Eventual, Strong, }
+impl Clone for Lookup {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Lookup {
+}
+pub enum Provenance { None, KeyName, KeyStamp, }
+impl Clone for Provenance {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Provenance {
+}
+pub open spec fn spec_strong_lookup(lookup: Lookup) -> bool { lookup == Lookup::Strong }
+pub fn strong_lookup(lookup: Lookup) -> (r: bool) ensures r == spec_strong_lookup(lookup),
+pub open spec fn spec_key_proved(provenance: Provenance, name_keyed: bool, stamp_at_post: bool) -> bool { (provenance == Provenance::KeyName && name_keyed) || (provenance == Provenance::KeyStamp && stamp_at_post) }
+pub fn key_proved(provenance: Provenance, name_keyed: bool, stamp_at_post: bool) -> (r: bool) ensures r == spec_key_proved(provenance, name_keyed, stamp_at_post),
+pub open spec fn spec_kept_verdict(lookup: Lookup, verdict: Verdict, at_v0: bool) -> Verdict { if verdict == Verdict::Landed { Verdict::Landed } else if verdict == Verdict::NotLanded && spec_strong_lookup(lookup) && at_v0 { Verdict::NotLanded } else { Verdict::Unknowable } }
+pub fn kept_verdict(lookup: Lookup, verdict: Verdict, at_v0: bool) -> (r: Verdict) ensures r == spec_kept_verdict(lookup, verdict, at_v0),
+pub open spec fn spec_if_present(lookup: Lookup, verdict: Verdict, proved: bool) -> bool { spec_strong_lookup(lookup) && proved && verdict == Verdict::Landed }
+pub fn if_present(lookup: Lookup, verdict: Verdict, proved: bool) -> (r: bool) ensures r == spec_if_present(lookup, verdict, proved),
+pub open spec fn spec_readback_due(status: Compensation, fenced: bool) -> bool { ! fenced && status == Compensation::NotLanded }
+pub fn readback_due(status: Compensation, fenced: bool) -> (r: bool) ensures r == spec_readback_due(status, fenced),
+pub proof fn theorem_if_present_needs_a_proof_by_key(lookup: Lookup, verdict: Verdict, provenance: Provenance, name_keyed: bool, stamp_at_post: bool,) ensures spec_if_present(lookup, verdict, spec_key_proved(provenance, name_keyed, stamp_at_post)) ==> spec_strong_lookup(lookup) && verdict == Verdict::Landed && ((provenance == Provenance::KeyName && name_keyed) || (provenance == Provenance::KeyStamp && stamp_at_post)), ! spec_if_present(lookup, verdict, spec_key_proved(Provenance::None, name_keyed, stamp_at_post)), ! spec_if_present(Lookup::Eventual, verdict, true), ! spec_if_present(Lookup::None, verdict, true),
+pub proof fn theorem_a_kept_not_landed_needs_a_strong_lookup_at_v0(lookup: Lookup, verdict: Verdict, at_v0: bool,) ensures spec_kept_verdict(lookup, verdict, at_v0) == Verdict::NotLanded ==> verdict == Verdict::NotLanded && spec_strong_lookup(lookup) && at_v0, spec_kept_verdict(Lookup::Eventual, verdict, at_v0) != Verdict::NotLanded, spec_kept_verdict(lookup, verdict, at_v0) == Verdict::Landed ==> verdict == Verdict::Landed,
+pub proof fn theorem_an_unknown_reconcile_gives_p_and_escalation(lookup: Lookup, at_v0: bool, bound: Role, exec: Role, token: bool,) requires bound != Role::Local, ensures spec_merge(OutcomeKind::Unknown, spec_kept_verdict(lookup, Verdict::Unknowable, at_v0)) == OutcomeKind::Unknown, spec_pends(OutcomeKind::Unknown, RevMode::Enforce), spec_outcome_role(Landed::Unknown, bound, exec, token, false) == Some(Role::P),
+pub proof fn theorem_a_landed_reconcile_without_a_proof_is_p(lookup: Lookup, bound: Role) ensures spec_outcome_role(Landed::Effect, bound, Role::C, spec_if_present(lookup, Verdict::Landed, false), false,) == Some(Role::P),
+pub proof fn theorem_only_an_unfenced_not_landed_schedules_a_readback(status: Compensation, fenced: bool,) ensures spec_readback_due(status, fenced) ==> status == Compensation::NotLanded &&! fenced, ! spec_readback_due(status, true),
 
 ## formal/verus/src/agent_sampling.rs
 pub const MAX_PARALLEL_CHILDREN: u32 = 16;

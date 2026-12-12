@@ -173,6 +173,9 @@ mod mode;
 pub(crate) mod outcome;
 pub(crate) mod pending;
 pub(crate) mod pivot;
+mod presence;
+#[cfg(test)]
+mod presence_tests;
 mod reconcile;
 #[cfg(test)]
 mod reconcile_tests;
@@ -238,8 +241,12 @@ pub use pending::{
     ReconcileAnswer, ReconcileVerdict, SIGNAL_TOOL_RECONCILE, UNKNOWN_OUTCOME_ATTR,
     reconcile_signal,
 };
-pub(crate) use reconcile::{Found, found, merged};
-pub use reconcile::{ReconcileRequest, Reconciled};
+pub use presence::{Absence, KeyPlacement, Presence};
+pub(crate) use presence::{Against, Checked, check as check_reconciled};
+#[cfg(test)]
+pub(crate) use reconcile::found;
+pub(crate) use reconcile::{Found, found_with_undo, merged};
+pub use reconcile::{NOT_LANDED, ReconcileRequest, Reconciled};
 pub use registry::{UNDO_NOTE_HEAD, UNIT_COMMITTED};
 #[cfg(test)]
 pub(crate) use turn::UNCLASSIFIED;

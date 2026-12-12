@@ -10587,3 +10587,532 @@ mod live_undo {
         );
     }
 }
+
+/// Issue #3042. The `IfPresent` rule of an unknown outcome (V19).
+///
+/// A reconcile of a compensable call keeps its token only after a proof of
+/// presence by key. A `NotLanded` stays only under a strong lookup at the
+/// pre-call state, and the reconcile fences under the fence key. So a
+/// zombie forward fails after the reconcile.
+#[cfg(feature = "sqlite")]
+mod if_present {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        Absence, CaptureRequest, Captured, Classified, CompensationStatus, Executed, Fence,
+        Inverse, KeyPlacement, OutcomeKind, Precondition, Presence, ReconcileRequest, Reconciled,
+        Reversibility, TargetRef, UndoIntent, UndoToken, UnknownOutcome, plan_fence,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, ErrorKind, RevMode, Rule, Tool, ToolCallRequest,
+        ToolContext, ToolEffect, ToolOutcome, ToolRules,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::capture::{assert_replays, fresh_db, outputs, run, scheduled};
+    use crate::common::{ScriptedModel, answer, calls};
+
+    const RUN: &str = "run-1";
+    const CALL: &str = "c1";
+    const PUT: &str = "put";
+    const RECONCILE: &str = "agent_tool_reconcile";
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One slot of the store.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Slot {
+        Live { version: u64 },
+        Reserved { version: u64 },
+    }
+
+    impl Slot {
+        const fn version(&self) -> u64 {
+            match self {
+                Self::Live { version } | Self::Reserved { version } => *version,
+            }
+        }
+    }
+
+    /// How the reconcile of [`Keyed`] answers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Proof {
+        /// A `Landed` names the key name.
+        ByName,
+        /// A `Landed` names no proof.
+        Missing,
+    }
+
+    /// A `KeyedCreate` store whose forward lands, then loses its outcome
+    /// with a tool error. Its reconcile looks the call up at the key name.
+    #[derive(Debug)]
+    struct Keyed {
+        slots: Mutex<HashMap<String, Slot>>,
+        placement: Option<KeyPlacement>,
+        proof: Proof,
+        /// The forward lands before it fails.
+        lands: bool,
+        /// The token of the reconcile is padded to this many escape-heavy
+        /// bytes.
+        pad: usize,
+        /// The capture and the fence key that each reconcile read.
+        seen: Mutex<Vec<(bool, String)>>,
+    }
+
+    impl Keyed {
+        fn new(placement: Option<KeyPlacement>, proof: Proof, lands: bool) -> Arc<Self> {
+            Self::padded(placement, proof, lands, 0)
+        }
+
+        fn padded(
+            placement: Option<KeyPlacement>,
+            proof: Proof,
+            lands: bool,
+            pad: usize,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                slots: Mutex::new(HashMap::new()),
+                placement,
+                proof,
+                lands,
+                pad,
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn slot(&self, name: &str) -> Option<Slot> {
+            lock(&self.slots).get(name).cloned()
+        }
+
+        fn create_if_absent(&self, name: &str) -> bool {
+            let mut slots = lock(&self.slots);
+            if slots.contains_key(name) {
+                return false;
+            }
+            slots.insert(name.to_owned(), Slot::Live { version: 1 });
+            true
+        }
+
+        fn tombstone_if_absent(&self, name: &str) -> bool {
+            let mut slots = lock(&self.slots);
+            if slots.contains_key(name) {
+                return false;
+            }
+            slots.insert(name.to_owned(), Slot::Reserved { version: 1 });
+            true
+        }
+
+        fn delete_if(&self, name: &str, version: u64) -> bool {
+            let mut slots = lock(&self.slots);
+            match slots.get_mut(name) {
+                Some(slot @ Slot::Live { .. }) if slot.version() == version => {
+                    *slot = Slot::Reserved {
+                        version: version + 1,
+                    };
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn token(&self, name: &str, version: u64) -> UndoToken {
+            let target = if self.pad == 0 {
+                name.to_owned()
+            } else {
+                "\"\\".repeat(self.pad / 2)
+            };
+            let target = TargetRef::new(target).unwrap_or_default();
+            UndoToken::new(name, target, Inverse::Discard)
+                .with_post_version(version.to_string())
+                .with_fence(Fence::KeyedCreate)
+                .with_valid_until(Timestamp::now() + SignedDuration::from_hours(1))
+        }
+    }
+
+    impl Tool for Keyed {
+        fn name(&self) -> &'static str {
+            PUT
+        }
+
+        fn description(&self) -> &'static str {
+            "Create an object at the key name."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn reconciles(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::KeyedCreate
+        }
+
+        fn key_placement(&self) -> Option<KeyPlacement> {
+            self.placement
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let name = ctx.effect_key();
+            let target = TargetRef::new(name.clone()).expect("a short target");
+            let classified = Classified::new(Reversibility::Clean, target)
+                .with_precondition(Precondition::IfAbsent { name })
+                .with_fence(Fence::KeyedCreate);
+            Box::pin(std::future::ready(Ok(classified)))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            let err = AgentError::new(ErrorKind::Refused, "a guarded tool");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let Some(Precondition::IfAbsent { name }) = ctx.precondition.clone() else {
+                let err = AgentError::new(ErrorKind::Refused, "no If-Absent");
+                return Box::pin(std::future::ready(Err(err)));
+            };
+            if self.lands && !self.create_if_absent(&name) {
+                let err = AgentError::new(ErrorKind::Refused, "the name is taken");
+                return Box::pin(std::future::ready(Err(err)));
+            }
+            // The connection drops after the write, so the outcome is lost.
+            let err = AgentError::new(ErrorKind::Tool, "the connection reset");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn reconcile<'a>(
+            &'a self,
+            _input: Value,
+            capture: Option<&'a Classified>,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+            lock(&self.seen).push((capture.is_some(), ctx.fence_key()));
+            let name = ctx.effect_key();
+            let result = match self.slot(&name) {
+                Some(Slot::Live { version }) => {
+                    let landed = Reconciled::landed(json!({"created": true}))
+                        .with_undo(self.token(&name, version));
+                    match self.proof {
+                        Proof::ByName => landed.with_presence(Presence::key_name(name)),
+                        Proof::Missing => landed,
+                    }
+                }
+                Some(Slot::Reserved { .. }) => Reconciled::unknowable("the name is reserved"),
+                None => {
+                    // The fencing write under the fence key keeps a zombie
+                    // create out.
+                    self.tombstone_if_absent(&name);
+                    Reconciled::not_landed().with_absence(Absence::name_absent(name))
+                }
+            };
+            Box::pin(std::future::ready(Ok(result)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            let name = token.key();
+            let current = self.slot(name).map(|slot| slot.version().to_string());
+            let Some(plan) = plan_fence(token, None, current.as_deref()) else {
+                return Box::pin(std::future::ready(Ok(CompensationStatus::Unsupported)));
+            };
+            let landed = match plan.guard() {
+                Some(Precondition::IfMatch { version }) => version
+                    .parse()
+                    .is_ok_and(|version| self.delete_if(name, version)),
+                Some(Precondition::IfAbsent { name }) => self.tombstone_if_absent(name),
+                _ => false,
+            };
+            Box::pin(std::future::ready(Ok(plan.status(landed))))
+        }
+    }
+
+    const STRONG: Option<KeyPlacement> = Some(KeyPlacement::ClientAssignedName);
+
+    fn harness(tool: &Arc<Keyed>) -> AgentHarness {
+        AgentHarness::new(ScriptedModel::new(Vec::new())).tool(Arc::clone(tool) as Arc<dyn Tool>)
+    }
+
+    /// An opted-in request of the call.
+    fn request() -> ToolCallRequest {
+        serde_json::from_value(json!({
+            "run_id": RUN,
+            "step": 0,
+            "call": {"id": CALL, "name": PUT, "arguments": {}},
+            "principal": {"end_user_id": "u-1"},
+            "rev": {
+                "bound": "irreversible",
+                "scope": "write",
+                "retriable": false,
+                "speculative": false,
+                "mode": "enforce",
+                "vocab": 1
+            }
+        }))
+        .expect("the request decodes")
+    }
+
+    /// Capture, then run the forward through the effect activity. Returns
+    /// the forward request, its capture and its outcome.
+    async fn forward(harness: &AgentHarness) -> (ToolCallRequest, Classified, ToolOutcome) {
+        let mut request = request();
+        let captured = harness
+            .tool_capture(
+                CaptureRequest::new(request.clone()),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("a capture");
+        let Captured::Classified { classified } = captured else {
+            panic!("expected an accepted capture, got {captured:?}");
+        };
+        request.precondition = classified.precondition().cloned();
+        request.undo_intent = Some(UndoIntent::Token);
+        let outcome = harness
+            .tool_effect_with_starts(request.clone(), CancellationToken::new(), None, 0)
+            .await
+            .expect("an outcome");
+        (request, classified, outcome)
+    }
+
+    /// The reconcile of the forward with its capture.
+    async fn reconcile(
+        harness: &AgentHarness,
+        request: &ToolCallRequest,
+        capture: &Classified,
+    ) -> ToolOutcome {
+        let unknown: UnknownOutcome = serde_json::from_value(json!({
+            "cause": "tool_error",
+            "reconcilable": true,
+            "attempt": 1
+        }))
+        .expect("the facts decode");
+        let request = ReconcileRequest::new(request.clone(), unknown).with_capture(capture.clone());
+        harness
+            .tool_reconcile(request, CancellationToken::new(), None)
+            .await
+            .expect("an outcome")
+    }
+
+    /// The zombie: the same forward again, under its recorded guard.
+    async fn zombie(tool: &Keyed, request: &ToolCallRequest) -> Result<Executed, AgentError> {
+        let mut ctx = ToolContext::new(
+            autumn_harvest_agent::RunId::new(RUN.to_owned()),
+            CALL.to_owned(),
+        );
+        ctx.precondition = request.precondition.clone();
+        tool.execute_effect(json!({}), &ctx).await
+    }
+
+    /// Issue #3042, the failing test first. A `KeyedCreate` call lands and
+    /// loses its outcome. The reconcile finds it at the key name, with the
+    /// recorded capture, so its token compensates. The delete keeps the
+    /// name reserved, so a zombie create fails.
+    #[tokio::test]
+    async fn a_keyed_create_unknown_is_found_by_key_and_a_zombie_create_fails() {
+        let tool = Keyed::new(STRONG, Proof::ByName, true);
+        let worker = harness(&tool);
+        let (request, capture, outcome) = forward(&worker).await;
+        assert_eq!(outcome.kind, Some(OutcomeKind::Unknown), "{outcome:?}");
+        assert!(outcome.undo.is_none(), "a lost outcome has no token");
+
+        let found = reconcile(&worker, &request, &capture).await;
+        assert_eq!(found.kind, Some(OutcomeKind::Effect), "{found:?}");
+        let seen = lock(&tool.seen).clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0, "the reconcile reads the recorded capture");
+        let token = found
+            .undo
+            .as_deref()
+            .cloned()
+            .expect("the proof keeps the token");
+
+        let status = worker
+            .compensate_call_with_starts(&request, &token, CancellationToken::new(), None, 0)
+            .await
+            .expect("a status")
+            .status;
+        assert_eq!(status, CompensationStatus::Restored);
+        let name = token.key().to_owned();
+        assert_eq!(tool.slot(&name), Some(Slot::Reserved { version: 2 }));
+        let late = zombie(&tool, &request).await;
+        assert!(late.is_err(), "the zombie create fails: {late:?}");
+        assert_eq!(tool.slot(&name), Some(Slot::Reserved { version: 2 }));
+    }
+
+    /// Issue #3042 (V19). A `Landed` with no proof by key keeps its output,
+    /// and keeps no token. So the call is P, never C.
+    #[tokio::test]
+    async fn a_landed_reconcile_without_a_key_proof_keeps_no_token() {
+        for (placement, proof) in [
+            (STRONG, Proof::Missing),
+            (None, Proof::ByName),
+            (
+                Some(KeyPlacement::Metadata {
+                    strongly_consistent: false,
+                }),
+                Proof::ByName,
+            ),
+        ] {
+            let tool = Keyed::new(placement, proof, true);
+            let worker = harness(&tool);
+            let (request, capture, _) = forward(&worker).await;
+            let found = reconcile(&worker, &request, &capture).await;
+            assert_eq!(found.kind, Some(OutcomeKind::Effect), "{placement:?}");
+            assert!(found.undo.is_none(), "{placement:?} {proof:?}");
+        }
+    }
+
+    /// Issue #3042 (R7, M4). The forward never landed. The reconcile reads
+    /// the key name absent and puts a tombstone there under its fence key.
+    /// The harness keeps `NotLanded`, and a zombie create fails.
+    #[tokio::test]
+    async fn a_keyed_create_not_landed_fences_the_name_and_a_zombie_create_fails() {
+        let tool = Keyed::new(STRONG, Proof::ByName, false);
+        let worker = harness(&tool);
+        let (request, capture, _) = forward(&worker).await;
+        let found = reconcile(&worker, &request, &capture).await;
+        assert_eq!(found.kind, Some(OutcomeKind::NoEffect), "{found:?}");
+        let fence_key = lock(&tool.seen)[0].1.clone();
+        assert!(fence_key.starts_with("ah1x-"), "{fence_key}");
+        let late = Keyed {
+            lands: true,
+            ..Keyed::clone_slots(&tool)
+        };
+        assert!(zombie(&late, &request).await.is_err(), "the zombie fails");
+    }
+
+    /// Issue #3042. An eventually consistent placement, and no placement,
+    /// give `Unknowable`, never `NotLanded`. The call stays unresolved.
+    #[tokio::test]
+    async fn an_eventually_consistent_placement_gives_unknowable_never_not_landed() {
+        for placement in [
+            Some(KeyPlacement::Metadata {
+                strongly_consistent: false,
+            }),
+            None,
+        ] {
+            let tool = Keyed::new(placement, Proof::ByName, false);
+            let worker = harness(&tool);
+            let (request, capture, _) = forward(&worker).await;
+            let found = reconcile(&worker, &request, &capture).await;
+            assert_eq!(found.kind, Some(OutcomeKind::Unknown), "{placement:?}");
+            assert!(found.undo.is_none());
+        }
+    }
+
+    /// Issue #3042 (lesson a). A token of escape-heavy bytes over the result
+    /// share is dropped at a small cap. The call keeps its kind, and the run
+    /// goes on with no undo.
+    #[tokio::test]
+    async fn a_reconcile_token_over_the_result_cap_is_dropped() {
+        // At the default cap the same token fits, so the cap is the cause.
+        let roomy = Keyed::padded(STRONG, Proof::ByName, true, 500);
+        let worker = harness(&roomy);
+        let (request, capture, _) = forward(&worker).await;
+        let kept = reconcile(&worker, &request, &capture).await;
+        assert!(kept.undo.is_some(), "{kept:?}");
+
+        let tool = Keyed::padded(STRONG, Proof::ByName, true, 500);
+        let worker = harness(&tool).max_result_bytes(2048);
+        let (request, capture, _) = forward(&worker).await;
+        let found = reconcile(&worker, &request, &capture).await;
+        assert_eq!(found.kind, Some(OutcomeKind::Effect), "{found:?}");
+        assert!(found.undo.is_none(), "the token does not fit");
+        assert!(serde_json::to_vec(&found).expect("encodes").len() <= 2048);
+    }
+
+    impl Keyed {
+        /// A tool over a copy of the slots of `other`.
+        fn clone_slots(other: &Self) -> Self {
+            Self {
+                slots: Mutex::new(lock(&other.slots).clone()),
+                placement: other.placement,
+                proof: other.proof,
+                lands: other.lands,
+                pad: other.pad,
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    /// Issue #3042. In an opted-in run, the reconcile request holds the
+    /// recorded capture, and the recorded reconcile result holds the token
+    /// that the proof kept. The history replays strictly.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_opted_in_run_records_the_capture_and_the_kept_token() {
+        let (_dir, db) = fresh_db();
+        let tool = Keyed::new(STRONG, Proof::ByName, true);
+        let model =
+            || ScriptedModel::new(vec![calls(&[(CALL, PUT, json!({}))], 1), answer("done", 1)]);
+        let shape = |model: Arc<ScriptedModel>, tool: &Arc<Keyed>| {
+            AgentHarness::new(model)
+                .tool(Arc::clone(tool) as Arc<dyn Tool>)
+                .policy(Arc::new(
+                    ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+                ))
+                .reversibility_ceiling(RevMode::Enforce)
+                .expect("the ceiling is allowed")
+        };
+        let mut task = AgentTask::new("put it");
+        task.reversibility = Some(RevMode::Enforce);
+        let (exec, _, events) = run(&db, shape(model(), &tool), &task).await;
+        let inputs: Vec<Value> =
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    autumn_harvest::event::WorkflowEvent::ActivityScheduled {
+                        name, input, ..
+                    } if name == RECONCILE => Some(input.clone()),
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(inputs.len(), 1, "{:?}", scheduled(&events));
+        assert!(
+            inputs[0].to_string().contains("\"capture\""),
+            "{}",
+            inputs[0]
+        );
+        let recorded = outputs(&events, RECONCILE);
+        let outcome: ToolOutcome = serde_json::from_value(recorded[0].clone()).expect("decodes");
+        assert_eq!(outcome.kind, Some(OutcomeKind::Effect));
+        assert!(outcome.undo.is_some(), "{outcome:?}");
+        let replay = Keyed::new(STRONG, Proof::ByName, true);
+        assert_replays(shape(model(), &replay), exec, events).await;
+    }
+}

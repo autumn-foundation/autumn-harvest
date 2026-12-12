@@ -17,6 +17,9 @@
 //!   gives [`UNIT_COMMITTED`] (V22).
 //! - The pass reads the suffix newest first and stops at the first status
 //!   that is not a success, by [`kernel::pass_step`] (V22).
+//! - A `NotLanded` of a token with no remote fence queues one readback,
+//!   by [`kernel::readback_due`] (issue #3042). The workflow runs it after
+//!   [`READBACK_SECS`], and compensates a late landing or escalates it.
 //! - [`undo_note`] gives the fixed text that the model reads after a live
 //!   undo. It names only the call refs and their statuses. It holds no
 //!   requester text, so a prompt cannot enter through it.
@@ -34,6 +37,22 @@ use super::kernel::{self, TokenState};
 use super::pivot::UnitState;
 use super::undo::{CompensationStatus, UndoToken};
 use super::undo_signal::undo_signal;
+
+/// The start-to-close timeout of a forward call, in seconds: the policy of
+/// `agent_tool_call` and `agent_tool_effect` (issue #3042).
+pub const TOOL_TIMEOUT_SECS: u64 = 600;
+
+/// The slack of a readback after the forward timeouts, in seconds (issue
+/// #3042).
+pub const READBACK_SLACK_SECS: u64 = 60;
+
+/// The wait before a readback, in seconds: `2 × tool_timeout + slack`
+/// (issue #3042).
+///
+/// The horizon is a heuristic. A tool can spawn a detached task, so a late
+/// forward can land after any horizon. A remote fence closes that gap, and
+/// a fenced token needs no readback.
+pub const READBACK_SECS: u64 = 2 * TOOL_TIMEOUT_SECS + READBACK_SLACK_SECS;
 
 /// The code of an undo that a pivot made too late (issue #3041).
 ///
@@ -93,6 +112,11 @@ pub struct Entry {
     pub state: TokenState,
     /// The last recorded status of the token, if any.
     pub last: Option<CompensationStatus>,
+    /// Whether the token holds a remote fence (issue #3042). A `NotLanded`
+    /// of an unfenced token queues a readback.
+    pub fenced: bool,
+    /// The status of the readback of the token, once it ran (issue #3042).
+    pub readback: Option<CompensationStatus>,
 }
 
 /// The answer of [`Registry::plan`] to an undo back to one step.
@@ -112,6 +136,8 @@ pub enum Plan {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Registry {
     entries: Vec<Entry>,
+    /// The index of each entry whose readback is due, in queue order.
+    readbacks: Vec<usize>,
 }
 
 impl Registry {
@@ -144,6 +170,8 @@ impl Registry {
             bounded: token.valid_until().is_some(),
             state: TokenState::Open,
             last: None,
+            fenced: kernel::remote_fence(token.fence()),
+            readback: None,
         });
     }
 
@@ -196,10 +224,39 @@ impl Registry {
     }
 
     /// Fold one recorded `status` into the entry at `index` (V20).
+    ///
+    /// A status that [`kernel::readback_due`] names queues one readback of
+    /// the entry (issue #3042). An entry queues at most one.
     pub fn record(&mut self, index: usize, status: &CompensationStatus) {
         if let Some(entry) = self.entries.get_mut(index) {
             entry.state = kernel::fold_token(entry.state, status.kernel());
             entry.last = Some(status.clone());
+            let queued = self.readbacks.contains(&index) || entry.readback.is_some();
+            if !queued && kernel::readback_due(status.kernel(), entry.fenced) {
+                self.readbacks.push(index);
+            }
+        }
+    }
+
+    /// Whether a readback is due (issue #3042).
+    pub const fn readback_due(&self) -> bool {
+        !self.readbacks.is_empty()
+    }
+
+    /// Take the index of each entry whose readback is due, in queue order.
+    pub fn take_readbacks(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.readbacks)
+    }
+
+    /// Record the `status` of the readback of the entry at `index` (issue
+    /// #3042).
+    ///
+    /// The fold of the token does not change, so no pass compensates the
+    /// token again. The readback is the one later read of a target that the
+    /// first compensation found empty.
+    pub fn record_readback(&mut self, index: usize, status: &CompensationStatus) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.readback = Some(status.clone());
         }
     }
 }

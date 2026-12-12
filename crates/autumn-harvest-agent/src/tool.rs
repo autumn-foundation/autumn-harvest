@@ -15,8 +15,8 @@ use crate::model::BoxFuture;
 use crate::reversibility::conformance::FenceCase;
 use crate::reversibility::kernel::KeyPurpose;
 use crate::reversibility::{
-    Builtin, Classified, CompensationStatus, Confined, Executed, Fence, Precondition, Reconciled,
-    Reversibility, TargetRef, UndoToken, effect_key,
+    Builtin, Classified, CompensationStatus, Confined, Executed, Fence, KeyPlacement, Precondition,
+    Reconciled, Reversibility, TargetRef, UndoToken, effect_key,
 };
 use crate::workspace::WorkspaceHandle;
 
@@ -197,6 +197,23 @@ impl ToolContext {
         )
     }
 
+    /// The key of the fencing write of a reconcile of this call (issue
+    /// #3042).
+    ///
+    /// A reconcile that finds nothing applies a fence before it returns
+    /// `NotLanded`: a bump under `If-Match v0`, or a tombstone at the key
+    /// name under `If-Absent`. Send this key as the `Idempotency-Key` of
+    /// that write. It never equals the forward key or the undo key.
+    #[must_use]
+    pub fn fence_key(&self) -> String {
+        effect_key(
+            KeyPurpose::Fence,
+            self.run_id.as_str(),
+            self.step,
+            &self.call_id,
+        )
+    }
+
     /// The key of the compensation of this call (issue #3035).
     ///
     /// It never equals the forward key of any call. In
@@ -321,7 +338,15 @@ pub trait Tool: std::any::Any + Send + Sync + std::fmt::Debug {
     /// [`reconciles`](Self::reconciles) is true, and only in a run under
     /// `Enforce` that passed the phase 2 patch. `ctx` holds the idempotency
     /// key of that call, and the next [`attempt`](ToolContext::attempt).
-    /// `capture` is `None` until phase 3 passes the recorded capture.
+    /// `capture` is the recorded capture of the call, or `None` for a call
+    /// with no capture (issue #3042).
+    ///
+    /// A compensable call, with a capture or an undo intent, goes through
+    /// the `IfPresent` rule. Name the pre-call state of a `NotLanded` with
+    /// [`Reconciled::with_absence`], and apply its fence under
+    /// [`ToolContext::fence_key`]. Name the proof of a `Landed` with
+    /// [`Reconciled::with_presence`]. Declare
+    /// [`key_placement`](Self::key_placement) first.
     ///
     /// The default checks [`idempotent`](Self::idempotent), not
     /// `reconciles`. An idempotent tool runs the call again under the same
@@ -340,7 +365,7 @@ pub trait Tool: std::any::Any + Send + Sync + std::fmt::Debug {
         capture: Option<&'a Classified>,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
-        // Phase 3 passes a capture. The default reads only the key.
+        // The default reads only the key, never the capture.
         let _ = capture;
         if !self.idempotent() {
             return Box::pin(async {
@@ -351,6 +376,20 @@ pub trait Tool: std::any::Any + Send + Sync + std::fmt::Debug {
         }
         let run = self.execute(input, ctx);
         Box::pin(async move { run.await.map(Reconciled::landed) })
+    }
+
+    /// Where a call of this tool puts its effect key, so that
+    /// [`reconcile`](Self::reconcile) can find the call by key (issue
+    /// #3042). The default is `None`.
+    ///
+    /// The harness reads it for a compensable call only: a call with a
+    /// capture or an undo intent. With no placement, or with eventually
+    /// consistent metadata, such a call never reconciles to `NotLanded`. A
+    /// token of its `Landed` compensates only with a strong placement and a
+    /// [`Presence`](crate::reversibility::Presence) proof by key. Declare
+    /// only what the target enforces.
+    fn key_placement(&self) -> Option<KeyPlacement> {
+        None
     }
 
     /// Whether the tool can take back its own effect with
