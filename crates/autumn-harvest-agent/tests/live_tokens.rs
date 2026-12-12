@@ -394,6 +394,7 @@ fn turn(text: &str, call: bool) -> ModelTurn {
         classes: Vec::new(),
         waived: Vec::new(),
         captures: Vec::new(),
+        compensates: Vec::new(),
     }
 }
 

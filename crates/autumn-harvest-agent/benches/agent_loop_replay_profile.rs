@@ -166,6 +166,7 @@ fn tool_turn(step: u32) -> ModelTurn {
         classes: Vec::new(),
         waived: Vec::new(),
         captures: Vec::new(),
+        compensates: Vec::new(),
     }
 }
 
@@ -187,6 +188,7 @@ fn final_turn(rounds: u32) -> ModelTurn {
         classes: Vec::new(),
         waived: Vec::new(),
         captures: Vec::new(),
+        compensates: Vec::new(),
     }
 }
 

@@ -365,6 +365,36 @@ of `AuthorizationRequest`.
 - The activity refuses an `Unknown` precondition, or a precondition for a
   tool with `captures() == false`, as `NoEffect`.
 
+**As built (#3037).**
+
+- The workflow sets `undo_intent` only for a tool with `compensates()`.
+  The model-turn activity lists each such call in `ModelTurn.compensates`,
+  under the patch only. The workflow reads that recorded list, so replay
+  never asks a tool.
+- A captured call goes to `agent_tool_effect` even with no precondition,
+  because the capture holds its class.
+- `agent_tool_effect` has the same timeout and retry policy as
+  `agent_tool_call`. It runs on both backends.
+- The effect activity refuses a request with no `rev`, an `Unknown` undo
+  intent, and a precondition for a workspace tool. Each refusal comes
+  before the tool runs.
+- `agent_tool_call` refuses a request that carries a precondition or an
+  undo intent. So no worker of this phase runs such a write unguarded.
+- The activity keeps the token of `execute_effect` only for the intent
+  `Token` and a tool with `compensates()`. A missing or different echo
+  drops the token.
+- The activity records the echo breach in `ToolOutcome.violations`. The
+  unit fold counts it as a violation, with the hub path: the unit moves
+  to `Committed` or `Breached`, and the tool is demoted. Each later shared
+  step then asks. That is the halt for escalation. No `AgentStop` variant
+  is new.
+- `fit_recorded` never drops a violation. A workflow meets an unknown
+  violation through the contained-panic path ([M7][hm]).
+- On Postgres an old worker releases the workflow task that would schedule
+  `agent_tool_effect`, by capability miss on that activity handler. So the
+  write is never scheduled there, and a worker of this phase resumes it.
+  An old SQLite runtime fails the drive with no handler for the activity.
+
 **Remote fence.** A non-workspace target is `Clean` only with a fence.
 Otherwise its class is capped at `Residue`. A fence exists only when the
 target enforces a predicate P on the forward atomically, and every

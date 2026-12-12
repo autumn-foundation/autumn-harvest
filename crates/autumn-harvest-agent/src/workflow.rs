@@ -86,9 +86,10 @@ use crate::reversibility::{
     Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, CallClass, CaptureRequest, Captured, Case,
     Classified, Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own, ReconcileRequest,
     RevCounters, RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE, UNKNOWN_OUTCOME_ATTR,
-    UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds, demote, found, is_demoted,
-    mandate_waivers, merged, native_key, read_capture, read_mode, read_turn, reconcile_signal,
-    refusal_text, rev_call, run_rule, segment_waivers, table_term, workflow_run,
+    UndoIntent, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds, demote, found,
+    is_demoted, mandate_waivers, merged, native_key, read_capture, read_mode, read_turn,
+    reconcile_signal, refusal_text, rev_call, routes_to_effect, run_rule, segment_waivers,
+    table_term, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -1881,6 +1882,9 @@ struct Slot<'a> {
     /// The turn listed the tool of the call as one that captures (issue
     /// #3036). Only a run that passed the phase 3 patch reads it.
     captures: bool,
+    /// The turn listed the tool of the call as one that compensates (issue
+    /// #3037). Only a run that passed the phase 3 patch reads it.
+    compensates: bool,
     /// The class that the turn recorded for the call. `None` when the turn
     /// recorded no classes. The tool-call request carries it as the bound
     /// (issue #3000).
@@ -1906,6 +1910,7 @@ impl Slot<'_> {
             releases: None,
             interruptible: false,
             captures: false,
+            compensates: false,
             class: None,
             bound: None,
             approval: None,
@@ -2284,6 +2289,7 @@ async fn act(
         releases: turn.releases.get(position),
         interruptible: turn.interruptible.get(position).copied().unwrap_or(false),
         captures: u32::try_from(position).is_ok_and(|at| turn.captures.contains(&at)),
+        compensates: u32::try_from(position).is_ok_and(|at| turn.compensates.contains(&at)),
         class: recorded_class_at(turn, calls.len(), position),
         bound: bounds.get(position),
         ..slot
@@ -3162,17 +3168,36 @@ async fn run_tool(
     // A run that passed the phase 3 patch records the capture after the
     // approval gate and before the dispatch (issue #3036). A refused capture
     // runs nothing, so the call takes no effect.
-    if tree.mode.compensation
-        && slot.captures
-        && let Err(refused) = capture_call(ctx, &request).await?
-    {
-        return Ok((made::mark(mode, refused, Made::Refused), Path::NotRun));
+    let mut captured = false;
+    if tree.mode.compensation && slot.captures {
+        match capture_call(ctx, &request).await? {
+            Ok(classified) => {
+                // The capture binds the precondition of the call, never its
+                // before-image (issue #3037).
+                request.precondition = classified.precondition().cloned();
+                captured = true;
+            }
+            Err(refused) => {
+                return Ok((made::mark(mode, refused, Made::Refused), Path::NotRun));
+            }
+        }
     }
+    // Only a tool that compensates gets an undo intent (issue #3037).
+    if tree.mode.compensation && slot.compensates {
+        request.undo_intent = Some(UndoIntent::Token);
+    }
+    // Such a request goes only to `agent_tool_effect` (M6). An old worker
+    // lacks it, so it never runs the write unguarded (R12).
+    let route = if routes_to_effect(captured, request.precondition.as_ref(), request.undo_intent) {
+        Route::Effect
+    } else {
+        Route::Call
+    };
     // Only a `Shadow` run with the patch keeps the facts of its shadow
     // entry (issue #3028).
     let shadow = shadows(tree.mode).then(|| Called::of(&request));
     let (outcome, path) =
-        authorized_call(ctx, run, progress, slot, tree.mode, &mut request).await?;
+        authorized_call(ctx, run, progress, slot, tree.mode, route, &mut request).await?;
     // A reconcile gets the request that the workflow dispatched last, with
     // its connect waits (issue #3023).
     let outcome = if reconciles(tree.mode) {
@@ -3535,18 +3560,24 @@ async fn capture_call(
 ///
 /// `request` ends as the request of the last dispatch, with its connect
 /// waits. A reconcile repeats that request (issue #3023).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is one input of the dispatch; a struct would only rename them"
+)]
 async fn authorized_call(
     ctx: &WorkflowContext,
     run: Run<'_>,
     progress: &mut Progress,
     slot: Slot<'_>,
     mode: RevRun,
+    route: Route,
     request: &mut ToolCallRequest,
 ) -> Result<(ToolOutcome, Path), String> {
     let task = run.task;
     let can_wait = task.probe.is_none() && !task.unattended;
     loop {
-        let (outcome, path) = dispatch(ctx, run, progress, slot, mode, request.clone()).await?;
+        let dispatched = Dispatched { slot, mode, route };
+        let (outcome, path) = dispatch(ctx, run, progress, dispatched, request.clone()).await?;
         let Some(asked) = outcome.authorization.clone() else {
             return Ok((outcome, path));
         };
@@ -3595,14 +3626,14 @@ async fn dispatch(
     ctx: &WorkflowContext,
     run: Run<'_>,
     progress: &mut Progress,
-    slot: Slot<'_>,
-    mode: RevRun,
+    dispatched: Dispatched<'_>,
     request: ToolCallRequest,
 ) -> Result<(ToolOutcome, Path), String> {
+    let Dispatched { slot, mode, route } = dispatched;
     if run.live && slot.interruptible {
         let winner = ctx
             .race()
-            .activity(&agent_tool_call_info(), request)
+            .activity(&route.info(), request)
             .signal(INTERRUPT_SIGNAL)
             .run()
             .await
@@ -3614,8 +3645,39 @@ async fn dispatch(
         progress.interrupted = true;
         return Ok((interrupted_call(mode, slot.class), Path::Interrupted));
     }
-    let outcome = call_tool(ctx, request).await?;
+    let outcome = call_tool(ctx, route, request).await?;
     Ok((adopt_workspace(progress, outcome), Path::Ran))
+}
+
+/// The facts of one dispatch that do not change across its connect waits.
+#[derive(Clone, Copy)]
+struct Dispatched<'a> {
+    /// Where the call sits.
+    slot: Slot<'a>,
+    /// The mode of the tree.
+    mode: RevRun,
+    /// The activity that runs the call (issue #3037).
+    route: Route,
+}
+
+/// The activity that runs one call (issue #3037).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// `agent_tool_call`.
+    Call,
+    /// `agent_tool_effect`: a call with a capture, a precondition or an
+    /// undo intent. Only a run that passed the phase 3 patch takes it.
+    Effect,
+}
+
+impl Route {
+    /// The activity of the route.
+    fn info(self) -> ActivityInfo {
+        match self {
+            Self::Call => agent_tool_call_info(),
+            Self::Effect => agent_tool_effect_info(),
+        }
+    }
 }
 
 /// One connect wait of one call (issue #2954).
@@ -3818,13 +3880,15 @@ const WORKSPACE_CALL_RUNS: u32 = 3;
 /// after the tool ran is an error only for a confined tool (issue #3019).
 /// Any other tool may have acted outside the workspace, so the activity
 /// returns its output with a not-saved note instead.
-async fn call_tool(ctx: &WorkflowContext, request: ToolCallRequest) -> Result<ToolOutcome, String> {
+async fn call_tool(
+    ctx: &WorkflowContext,
+    route: Route,
+    request: ToolCallRequest,
+) -> Result<ToolOutcome, String> {
     let mut runs = 1;
+    let info = route.info();
     loop {
-        match ctx
-            .execute_activity(&agent_tool_call_info(), request.clone())
-            .await
-        {
+        match ctx.execute_activity(&info, request.clone()).await {
             Ok(outcome) => return Ok(outcome),
             Err(err)
                 if runs < WORKSPACE_CALL_RUNS
@@ -4057,6 +4121,7 @@ fn inline_outcome(
         kind: None,
         unknown: None,
         undo: None,
+        violations: Vec::new(),
     };
     let ended = if completed {
         Made::Acted
@@ -4565,6 +4630,7 @@ fn merge_child(
         kind: None,
         unknown: None,
         undo: None,
+        violations: Vec::new(),
     }
 }
 
@@ -4829,6 +4895,7 @@ fn peer_outcome(
                     kind: None,
                     unknown: None,
                     undo: None,
+                    violations: Vec::new(),
                 }
             }
         }
@@ -4866,6 +4933,7 @@ fn peer_outcome(
                     kind: None,
                     unknown: None,
                     undo: None,
+                    violations: Vec::new(),
                 }
             } else {
                 ToolOutcome::error(&missing.legacy(&peer.name))
@@ -5127,6 +5195,7 @@ fn refused(refusal: Refusal, peer: &str) -> ToolOutcome {
         kind: None,
         unknown: None,
         undo: None,
+        violations: Vec::new(),
     }
 }
 
@@ -5318,6 +5387,44 @@ pub(crate) async fn tool_call_in(
         .and_then(|left| tokio::time::Instant::now().checked_add(left));
     let call =
         harness.tool_call_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
+    forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
+}
+
+/// One guarded write, as an activity (issue #3037).
+///
+/// The workflow sends a call here only under the phase 3 patch. The call
+/// must hold a capture, a precondition or an undo intent (M6). It
+/// runs once, as [`agent_tool_call`] does. The tool runs
+/// [`Tool::execute_effect`](crate::Tool::execute_effect) with the
+/// precondition of the request, and echoes it.
+///
+/// An old worker has no handler for this activity. It releases the task by
+/// capability miss, so it never runs the write unguarded (R12). Past the
+/// redelivery budget the task fails, and so does the run.
+///
+/// # Errors
+///
+/// Returns an error only when no harness is installed.
+#[activity(start_to_close = "10m", retry = RetryPolicy::fixed(1, Duration::ZERO))]
+pub async fn agent_tool_effect(
+    ctx: &ActivityContext,
+    request: ToolCallRequest,
+) -> Result<ToolOutcome, String> {
+    tool_effect_in(harness(ctx)?, ctx, request).await
+}
+
+/// The body of [`agent_tool_effect`] on `harness`, as [`tool_call_in`] is.
+pub(crate) async fn tool_effect_in(
+    harness: &AgentHarness,
+    ctx: &ActivityContext,
+    request: ToolCallRequest,
+) -> Result<ToolOutcome, String> {
+    let cancel = CancellationToken::new();
+    let deadline = ctx
+        .time_remaining()
+        .and_then(|left| tokio::time::Instant::now().checked_add(left));
+    let call =
+        harness.tool_effect_with_starts(request, cancel.clone(), deadline, ctx.earlier_starts());
     forward_cancellation(call, &cancel, || activity_cancelled(ctx)).await
 }
 
@@ -5577,6 +5684,7 @@ pub fn activities() -> Vec<ActivityInfo> {
         agent_tool_call_info(),
         agent_tool_reconcile_info(),
         agent_tool_capture_info(),
+        agent_tool_effect_info(),
         agent_memory_snapshot_info(),
         agent_deliver_info(),
         agent_approval_notice_info(),
@@ -6188,6 +6296,7 @@ mod tests {
             classes: Vec::new(),
             waived: Vec::new(),
             captures: Vec::new(),
+            compensates: Vec::new(),
         };
         let (exercised, released) = flow_after(&tree, &turn);
         assert_eq!(

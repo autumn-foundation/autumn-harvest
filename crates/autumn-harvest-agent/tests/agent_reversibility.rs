@@ -1568,8 +1568,8 @@ mod mode_read {
     }
 
     /// An opted-in run whose mode is not `Off` asks the phase 2 patch right
-    /// after the mode, then the phase 3 patch (hub section 2.1, step 5,
-    /// issue #3036). A durable agent asks both at each op start. A fan-out
+    /// after the mode. It then asks the phase 3 patch (hub section 2.1,
+    /// step 5, issue #3036). A durable agent asks both at each op start. A fan-out
     /// child reads the mode of its parent, so it asks both too. Each history
     /// replays strictly.
     #[tokio::test(flavor = "multi_thread")]
@@ -1657,10 +1657,16 @@ mod mode_read {
     /// from before the phase 3 patch replays strictly on a phase 3 worker,
     /// whatever its ceiling. Its `write` tool captures, but the run meets no
     /// phase 3 marker, so it schedules no capture on replay (M5).
+    ///
+    /// Issue #3037. Each run of that phase 2 history still schedules
+    /// `agent_tool_call`. A worker whose `write` tool also captures with a
+    /// precondition and compensates replays it strictly, so it never moves
+    /// the call to `agent_tool_effect`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_history_from_before_the_compensation_patch_replays_strictly() {
         assert!(!PRE_COMPENSATION_HISTORY.contains(COMPENSATION_MARKER));
         assert!(!PRE_COMPENSATION_HISTORY.contains("agent_tool_capture"));
+        assert!(!PRE_COMPENSATION_HISTORY.contains("agent_tool_effect"));
         let doc: Value = serde_json::from_str(PRE_COMPENSATION_HISTORY).unwrap();
         let runs = [
             "loop_plain",
@@ -1686,6 +1692,14 @@ mod mode_read {
             };
             for ceiling in [RevMode::Shadow, RevMode::Enforce] {
                 let harness = harness_with(captor())
+                    .reversibility_ceiling(ceiling)
+                    .unwrap();
+                let report =
+                    replay_on(harness, exec, run["workflow_id"].as_str(), events.clone()).await;
+                assert_replayed(&report);
+                let guarded =
+                    crate::effect::Guarded::with(crate::effect::Echo::Same, true, true, false);
+                let harness = harness_with(guarded as Arc<dyn autumn_harvest_agent::Tool>)
                     .reversibility_ceiling(ceiling)
                     .unwrap();
                 let report =
@@ -7401,10 +7415,14 @@ mod capture {
     /// The name of the tool-call activity in a history.
     const TOOL_CALL: &str = "agent_tool_call";
 
+    /// The name of the guarded-write activity in a history (issue #3037). A
+    /// captured call runs there.
+    const EFFECT: &str = "agent_tool_effect";
+
     /// The marker of the phase 3 patch.
     const COMPENSATION_MARKER: &str = "patch:agent_reversibility_compensation";
 
-    fn fresh_db() -> (tempfile::TempDir, PathBuf) {
+    pub fn fresh_db() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = dir.path().join("agent.db");
         (dir, path)
@@ -7447,12 +7465,15 @@ mod capture {
     }
 
     /// The index of the first event of `events` that `pick` matches.
-    fn index_of(events: &[WorkflowEvent], pick: impl Fn(&WorkflowEvent) -> bool) -> Option<usize> {
+    pub fn index_of(
+        events: &[WorkflowEvent],
+        pick: impl Fn(&WorkflowEvent) -> bool,
+    ) -> Option<usize> {
         events.iter().position(pick)
     }
 
     /// The activity id and the name of each scheduled activity.
-    fn scheduled(events: &[WorkflowEvent]) -> Vec<(String, String)> {
+    pub fn scheduled(events: &[WorkflowEvent]) -> Vec<(String, String)> {
         events
             .iter()
             .filter_map(|event| match event {
@@ -7465,12 +7486,12 @@ mod capture {
     }
 
     /// The number of activities named `name` that `events` schedule.
-    fn scheduled_count(events: &[WorkflowEvent], name: &str) -> usize {
+    pub fn scheduled_count(events: &[WorkflowEvent], name: &str) -> usize {
         scheduled(events).iter().filter(|(_, n)| n == name).count()
     }
 
     /// The outputs of each completed activity named `name`, in order.
-    fn outputs(events: &[WorkflowEvent], name: &str) -> Vec<Value> {
+    pub fn outputs(events: &[WorkflowEvent], name: &str) -> Vec<Value> {
         let ids: Vec<String> = scheduled(events)
             .into_iter()
             .filter(|(_, n)| n == name)
@@ -7490,7 +7511,7 @@ mod capture {
     }
 
     /// The number of markers named `marker` in `events`.
-    fn marker_count(events: &[WorkflowEvent], marker: &str) -> usize {
+    pub fn marker_count(events: &[WorkflowEvent], marker: &str) -> usize {
         events
             .iter()
             .filter(|event| matches!(event, WorkflowEvent::MarkerRecorded { name, .. } if name == marker))
@@ -7498,7 +7519,11 @@ mod capture {
     }
 
     /// Replay `events` strictly on a worker that holds `harness`.
-    async fn assert_replays(harness: AgentHarness, exec: ExecutionId, events: Vec<WorkflowEvent>) {
+    pub async fn assert_replays(
+        harness: AgentHarness,
+        exec: ExecutionId,
+        events: Vec<WorkflowEvent>,
+    ) {
         let report = WorkflowReplayer::new()
             .register(vec![agent_loop_info()])
             .with_state(harness)
@@ -7513,7 +7538,7 @@ mod capture {
 
     /// Run `task` on `db` until it completes. Each approval wait, such as
     /// the table Ask of `Enforce`, is approved.
-    async fn run(
+    pub async fn run(
         db: &Path,
         harness: AgentHarness,
         task: &AgentTask,
@@ -7535,7 +7560,7 @@ mod capture {
 
     /// Issue #3036, the failing test first. The capture of a capturing
     /// tool is recorded before its dispatch. A crash after `execute` wrote
-    /// the target loses nothing: the resumed run reads the recorded
+    /// the target loses nothing. The resumed run reads the recorded
     /// capture, with the state before the write, and never captures again.
     /// A capture inside the call would have read the state after the write
     /// (O10).
@@ -7588,12 +7613,12 @@ mod capture {
         })
         .expect("the capture completed");
         let dispatched = index_of(&events, |event| {
-            matches!(event, WorkflowEvent::ActivityScheduled { name, .. } if name == TOOL_CALL)
+            matches!(event, WorkflowEvent::ActivityScheduled { name, .. } if name == EFFECT)
         })
         .expect("the call was dispatched");
         assert!(completed < dispatched, "the capture is recorded first");
         // The re-dispatched call may have acted, so it ends as unknown.
-        let called = outputs(&events, TOOL_CALL);
+        let called = outputs(&events, EFFECT);
         assert_eq!(called.len(), 1);
         assert_eq!(called[0]["kind"], json!("unknown"), "{}", called[0]);
         assert_eq!(
@@ -7616,6 +7641,7 @@ mod capture {
             let (exec, results, events) = run(&db, worker, &task(Some(ceiling))).await;
             assert_eq!(captor.executed(), 0, "{ceiling:?}");
             assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "{ceiling:?}");
+            assert_eq!(scheduled_count(&events, EFFECT), 0, "{ceiling:?}");
             let captured = outputs(&events, CAPTURE);
             assert_eq!(
                 captured,
@@ -7644,6 +7670,7 @@ mod capture {
             let (_, results, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
             assert_eq!(captor.executed(), 0, "cap {cap}");
             assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "cap {cap}");
+            assert_eq!(scheduled_count(&events, EFFECT), 0, "cap {cap}");
             assert_eq!(
                 outputs(&events, CAPTURE),
                 [json!({"kind": "refused", "code": "capture_too_large"})],
@@ -7745,9 +7772,440 @@ mod capture {
         let names: Vec<String> = scheduled(&events)
             .into_iter()
             .map(|(_, name)| name)
-            .filter(|name| name == CAPTURE || name == TOOL_CALL)
+            .filter(|name| name == CAPTURE || name == EFFECT)
             .collect();
-        assert_eq!(names, [CAPTURE, TOOL_CALL]);
+        assert_eq!(names, [CAPTURE, EFFECT]);
         assert_eq!((captor.classified(), captor.executed()), (1, 1));
+    }
+}
+
+/// Guarded writes through `agent_tool_effect` (issue #3037, phase 3 record
+/// sections 4, 5.4 and 6).
+#[cfg(feature = "sqlite")]
+mod effect {
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        Classified, Executed, Precondition, Reversibility, TargetRef,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, ErrorKind, RevMode, Rule, Tool, ToolContext,
+        ToolEffect, ToolRules, sqlite,
+    };
+    use autumn_harvest_sqlite::SqliteRuntime;
+    use serde_json::{Value, json};
+
+    use crate::capture::{assert_replays, fresh_db, outputs, run, scheduled_count};
+    use crate::common::{ScriptedModel, answer, calls};
+
+    /// The name of the effect activity in a history.
+    const EFFECT: &str = "agent_tool_effect";
+
+    /// The name of the tool-call activity in a history.
+    const TOOL_CALL: &str = "agent_tool_call";
+
+    /// How the `write` tool of this module echoes its precondition.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Echo {
+        /// It echoes the precondition that it applied.
+        Same,
+        /// It echoes nothing.
+        Missing,
+        /// It echoes another precondition.
+        Different,
+    }
+
+    /// An app `Write` tool whose target is one counter with a version.
+    ///
+    /// `classify` reads the version into `If-Match`. `execute_effect`
+    /// enforces it atomically, then writes and bumps the version. `execute`
+    /// writes with no guard, as an old worker would run it.
+    #[derive(Debug)]
+    pub struct Guarded {
+        echo: Echo,
+        captures: bool,
+        compensates: bool,
+        /// A concurrent writer lands right after each capture.
+        racing: bool,
+        value: AtomicI64,
+        version: AtomicU64,
+        fenced: AtomicUsize,
+        unguarded: AtomicUsize,
+        seen: Mutex<Vec<Option<Precondition>>>,
+    }
+
+    impl Guarded {
+        pub fn new(echo: Echo) -> Arc<Self> {
+            Arc::new(Self {
+                echo,
+                captures: true,
+                compensates: false,
+                racing: false,
+                value: AtomicI64::new(0),
+                version: AtomicU64::new(0),
+                fenced: AtomicUsize::new(0),
+                unguarded: AtomicUsize::new(0),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn with(echo: Echo, captures: bool, compensates: bool, racing: bool) -> Arc<Self> {
+            Arc::new(Self {
+                echo,
+                captures,
+                compensates,
+                racing,
+                value: AtomicI64::new(0),
+                version: AtomicU64::new(0),
+                fenced: AtomicUsize::new(0),
+                unguarded: AtomicUsize::new(0),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        pub fn value(&self) -> i64 {
+            self.value.load(Ordering::SeqCst)
+        }
+
+        pub fn guarded(&self) -> usize {
+            self.fenced.load(Ordering::SeqCst)
+        }
+
+        pub fn unguarded(&self) -> usize {
+            self.unguarded.load(Ordering::SeqCst)
+        }
+
+        /// The precondition that each guarded run read.
+        pub fn seen(&self) -> Vec<Option<Precondition>> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Tool for Guarded {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the counter."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            self.captures
+        }
+
+        fn compensates(&self) -> bool {
+            self.compensates
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let version = self.version.load(Ordering::SeqCst);
+            if self.racing {
+                // Another writer lands between the capture and the call.
+                self.version.fetch_add(1, Ordering::SeqCst);
+                self.value.store(-1, Ordering::SeqCst);
+            }
+            let target = TargetRef::new("counter:1").expect("a short target");
+            let classified = Classified::new(Reversibility::Irreversible, target)
+                .with_precondition(Precondition::IfMatch {
+                    version: version.to_string(),
+                });
+            Box::pin(std::future::ready(Ok(classified)))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            self.unguarded.fetch_add(1, Ordering::SeqCst);
+            self.value
+                .store(input["n"].as_i64().unwrap_or(0), Ordering::SeqCst);
+            self.version.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(json!({"written": input["n"]}))))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(ctx.precondition.clone());
+            if let Some(Precondition::IfMatch { version }) = &ctx.precondition
+                && *version != self.version.load(Ordering::SeqCst).to_string()
+            {
+                let err = AgentError::new(ErrorKind::Refused, "the version moved");
+                return Box::pin(std::future::ready(Err(err)));
+            }
+            self.fenced.fetch_add(1, Ordering::SeqCst);
+            self.value
+                .store(input["n"].as_i64().unwrap_or(0), Ordering::SeqCst);
+            self.version.fetch_add(1, Ordering::SeqCst);
+            let mut executed = Executed::new(json!({"written": input["n"]}));
+            executed = match (self.echo, ctx.precondition.clone()) {
+                (Echo::Same, Some(sent)) => executed.with_precondition_echo(sent),
+                (Echo::Different, _) => executed.with_precondition_echo(Precondition::IfMatch {
+                    version: "other".to_owned(),
+                }),
+                _ => executed,
+            };
+            Box::pin(std::future::ready(Ok(executed)))
+        }
+    }
+
+    /// One write of `n = 7`, then an answer.
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({"n": 7}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    fn harness(tool: &Arc<Guarded>, ceiling: RevMode) -> AgentHarness {
+        AgentHarness::new(model())
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(ceiling)
+            .expect("the ceiling is allowed")
+    }
+
+    fn task(reversibility: Option<RevMode>) -> AgentTask {
+        let mut task = AgentTask::new("write the counter");
+        task.reversibility = reversibility;
+        task
+    }
+
+    /// The input of each scheduled activity named `name`, in order.
+    fn requests(events: &[WorkflowEvent], name: &str) -> Vec<Value> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                WorkflowEvent::ActivityScheduled {
+                    name: scheduled,
+                    input,
+                    ..
+                } if scheduled == name => Some(input.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A runtime of an old fleet: every agent activity but
+    /// `agent_tool_effect`. Each body reads the harness from the shared
+    /// state.
+    fn old_fleet(db: &std::path::Path, harness: AgentHarness) -> SqliteRuntime {
+        let mut rt = SqliteRuntime::open(db).expect("the database opens");
+        assert!(rt.insert_shared_state(harness).is_ok());
+        rt.register_workflow(&autumn_harvest_agent::agent_loop_info());
+        let kept = [
+            "agent_model_turn",
+            TOOL_CALL,
+            "agent_tool_capture",
+            "agent_tool_reconcile",
+            "agent_memory_snapshot",
+            "agent_deliver",
+            "agent_approval_notice",
+            "agent_authorization_notice",
+        ];
+        for info in autumn_harvest_agent::activities() {
+            if kept.contains(&info.name) {
+                rt.register_activity(&info);
+            }
+        }
+        rt
+    }
+
+    /// Issue #3037, the failing test first (R12). An old fleet has no
+    /// `agent_tool_effect`. A request with a precondition goes only there,
+    /// so the old fleet never runs it, and never writes unguarded.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_fleet_never_runs_a_request_with_a_precondition() {
+        let (_dir, db) = fresh_db();
+        let tool = Guarded::new(Echo::Same);
+        let mut rt = old_fleet(&db, harness(&tool, RevMode::Shadow));
+        let exec = sqlite::start(&mut rt, &task(Some(RevMode::Shadow))).unwrap();
+        let drive = rt.run_until_blocked(exec).await;
+        let err = drive.expect_err("the old fleet cannot run the guarded write");
+        assert!(err.to_string().contains(EFFECT), "{err}");
+        assert_eq!((tool.unguarded(), tool.guarded()), (0, 0));
+        let events = rt.load_history(exec).unwrap();
+        assert_eq!(scheduled_count(&events, TOOL_CALL), 0);
+        assert_eq!(scheduled_count(&events, "agent_tool_capture"), 1);
+    }
+
+    /// Issue #3037. The capture binds the precondition of the call. The
+    /// request carries it to `agent_tool_effect`, never to
+    /// `agent_tool_call`. The tool reads it and echoes it, so the call is a
+    /// plain effect with no violation.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guarded_write_runs_through_the_effect_activity() {
+        for ceiling in [RevMode::Shadow, RevMode::Enforce] {
+            let (_dir, db) = fresh_db();
+            let tool = Guarded::new(Echo::Same);
+            let worker = harness(&tool, ceiling);
+            let (exec, _, events) = run(&db, worker, &task(Some(ceiling))).await;
+            assert_eq!((tool.unguarded(), tool.guarded()), (0, 1), "{ceiling:?}");
+            assert_eq!(tool.value(), 7);
+            let if_match = Precondition::IfMatch {
+                version: "0".to_owned(),
+            };
+            assert_eq!(tool.seen(), [Some(if_match)], "{ceiling:?}");
+            assert_eq!(scheduled_count(&events, TOOL_CALL), 0, "{ceiling:?}");
+            let sent = requests(&events, EFFECT);
+            assert_eq!(sent.len(), 1, "{ceiling:?}");
+            assert_eq!(
+                sent[0]["precondition"],
+                json!({"kind": "if_match", "version": "0"})
+            );
+            assert!(sent[0].get("undo_intent").is_none(), "{}", sent[0]);
+            let outcome = &outputs(&events, EFFECT)[0];
+            assert_eq!(outcome["kind"], json!("effect"), "{outcome}");
+            assert!(outcome.get("violations").is_none(), "{outcome}");
+            assert_replays(harness(&tool, ceiling), exec, events).await;
+        }
+    }
+
+    /// Issue #3037 (R24). A concurrent write lands between the capture and
+    /// the call. `If-Match v0` fails, so the call takes no effect, and the
+    /// concurrent value stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_concurrent_write_after_the_capture_gives_no_effect() {
+        for ceiling in [RevMode::Shadow, RevMode::Enforce] {
+            let (_dir, db) = fresh_db();
+            let tool = Guarded::with(Echo::Same, true, false, true);
+            let worker = harness(&tool, ceiling);
+            let (exec, results, events) = run(&db, worker, &task(Some(ceiling))).await;
+            assert_eq!((tool.unguarded(), tool.guarded()), (0, 0), "{ceiling:?}");
+            assert_eq!(tool.value(), -1, "the concurrent write stays");
+            let outcome = &outputs(&events, EFFECT)[0];
+            assert_eq!(outcome["kind"], json!("no_effect"), "{outcome}");
+            assert_eq!(outcome["is_error"], json!(true));
+            assert!(results[0].contains("the version moved"), "{results:?}");
+            assert_replays(harness(&tool, ceiling), exec, events).await;
+        }
+    }
+
+    /// Issue #3037. A missing or different echo is an effect plus a
+    /// violation. The violation breaches the unit and demotes the tool, so
+    /// the run escalates each later shared step.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_missing_echo_halts_with_a_violation() {
+        for echo in [Echo::Missing, Echo::Different] {
+            for ceiling in [RevMode::Shadow, RevMode::Enforce] {
+                let (_dir, db) = fresh_db();
+                let tool = Guarded::new(echo);
+                let worker = harness(&tool, ceiling);
+                let mut rt = crate::common::runtime(&db, worker);
+                let exec = sqlite::start(&mut rt, &task(Some(ceiling))).unwrap();
+                let report = drive(&mut rt, exec).await;
+                assert_eq!(tool.guarded(), 1, "{echo:?} {ceiling:?}");
+                let events = rt.load_history(exec).unwrap();
+                let outcome = &outputs(&events, EFFECT)[0];
+                assert_eq!(outcome["kind"], json!("effect"), "{outcome}");
+                assert_eq!(outcome["violations"], json!(["precondition_echo"]));
+                let counters = report.reversibility.expect("the run is on");
+                assert_eq!(counters.violations, 1, "{echo:?} {ceiling:?}");
+                assert_replays(harness(&tool, ceiling), exec, events).await;
+            }
+        }
+    }
+
+    /// Drive `exec` to its end, approving each approval wait.
+    async fn drive(
+        rt: &mut SqliteRuntime,
+        exec: autumn_harvest::ExecutionId,
+    ) -> autumn_harvest_agent::AgentReport {
+        use autumn_harvest_agent::Approval;
+        use autumn_harvest_sqlite::RunState;
+        loop {
+            match rt.run_until_blocked(exec).await.unwrap() {
+                RunState::WaitingSignal(signal) if signal.starts_with("tool_approval:") => {
+                    sqlite::decide(rt, exec, &signal, &Approval::Approve).unwrap();
+                }
+                state => return crate::common::report(state),
+            }
+        }
+    }
+
+    /// Issue #3037. Only a tool with `compensates()` gets an undo intent.
+    /// Such a call goes to `agent_tool_effect` even with no capture. A call
+    /// that neither captures nor compensates stays on `agent_tool_call`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_a_compensating_tool_gets_an_undo_intent() {
+        let cases = [
+            (true, true, Some(json!("token")), true),
+            (false, true, Some(json!("token")), false),
+            (true, false, None, true),
+        ];
+        for (captures, compensates, intent, precondition) in cases {
+            let (_dir, db) = fresh_db();
+            let tool = Guarded::with(Echo::Same, captures, compensates, false);
+            let worker = harness(&tool, RevMode::Shadow);
+            let (exec, _, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+            let sent = requests(&events, EFFECT);
+            assert_eq!(sent.len(), 1, "{captures} {compensates}");
+            assert_eq!(sent[0].get("undo_intent").cloned(), intent);
+            assert_eq!(sent[0].get("precondition").is_some(), precondition);
+            assert_eq!(tool.guarded(), 1);
+            assert_replays(harness(&tool, RevMode::Shadow), exec, events).await;
+        }
+        let (_dir, db) = fresh_db();
+        let tool = Guarded::with(Echo::Same, false, false, false);
+        let worker = harness(&tool, RevMode::Shadow);
+        let (_, _, events) = run(&db, worker, &task(Some(RevMode::Shadow))).await;
+        assert_eq!(scheduled_count(&events, EFFECT), 0);
+        assert_eq!(scheduled_count(&events, TOOL_CALL), 1);
+        assert_eq!((tool.unguarded(), tool.guarded()), (1, 0));
+    }
+
+    /// Hub section 5, criterion 1, and M5 (issue #3037). A run that is off
+    /// or not opted in never schedules `agent_tool_effect`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_is_off_never_schedules_the_effect() {
+        let cases = [
+            (RevMode::Shadow, None),
+            (RevMode::Shadow, Some(RevMode::Off)),
+            (RevMode::Off, Some(RevMode::Shadow)),
+        ];
+        for (ceiling, opt_in) in cases {
+            let (_dir, db) = fresh_db();
+            let tool = Guarded::with(Echo::Same, true, true, false);
+            let worker = harness(&tool, ceiling);
+            let (exec, _, events) = run(&db, worker, &task(opt_in)).await;
+            assert_eq!(scheduled_count(&events, EFFECT), 0);
+            assert_eq!(scheduled_count(&events, TOOL_CALL), 1);
+            for request in requests(&events, TOOL_CALL) {
+                assert!(request.get("precondition").is_none(), "{request}");
+                assert!(request.get("undo_intent").is_none(), "{request}");
+            }
+            for turn in outputs(&events, "agent_model_turn") {
+                assert!(turn.get("compensates").is_none(), "{turn}");
+            }
+            assert_eq!((tool.unguarded(), tool.guarded()), (1, 0));
+            assert_replays(harness(&tool, ceiling), exec, events).await;
+        }
     }
 }

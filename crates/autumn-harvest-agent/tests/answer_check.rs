@@ -421,6 +421,7 @@ fn turn(text: &str) -> Value {
         classes: Vec::new(),
         waived: Vec::new(),
         captures: Vec::new(),
+        compensates: Vec::new(),
     })
     .unwrap()
 }

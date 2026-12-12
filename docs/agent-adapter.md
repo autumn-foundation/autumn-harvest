@@ -161,7 +161,8 @@ Section 2 shows how `FnTool::shared` makes a tool such as `lookup`.
 
 `workflows()` returns `agent_loop`, `agent_heartbeat` and the durable
 `agent` (section 15). `activities()` returns `agent_model_turn`,
-`agent_tool_call`, `agent_tool_reconcile` (section 5), `agent_memory_snapshot`, `agent_deliver`,
+`agent_tool_call`, `agent_tool_reconcile` (section 5), `agent_tool_capture`,
+`agent_tool_effect` (section 29), `agent_memory_snapshot`, `agent_deliver`,
 `agent_approval_notice` (section 5), `agent_authorization_notice`
 (section 5), `agent_precheck`,
 `agent_discover_peers`, `agent_profile`, `agent_profile_overlay`
@@ -1658,6 +1659,8 @@ change.
 | `agent_model_turn` | The candidate model answers under the overlay profile, then the candidate policy decides. These are the only live calls. The response cache is skipped, so every turn asks the candidate. |
 | `agent_tool_call` | The recorded outcome of the same call, or an error stub. No tool runs. |
 | `agent_tool_reconcile` | An error stub, so the call stays unresolved. No tool runs. |
+| `agent_tool_capture` | An error stub, so a captured call is refused. No tool runs. |
+| `agent_tool_effect` | The recorded outcome of the same call, as for `agent_tool_call`. No tool runs. |
 | `agent_memory_snapshot` | The recorded snapshot, or an empty one. |
 | `agent_deliver` | A stub. No report leaves the harness. |
 | `agent_approval_notice` | A stub. No notice leaves the harness. |
@@ -1774,6 +1777,7 @@ fork names the source. A worker that holds the same tools runs the fork.
 |---|---|
 | `agent_tool_call` | Runs a tool only when its effect is in the set. Any other tool gets `{"error": "probe_effect_refused", "effect": ...}`, and `Tool::execute` does not run. The check is in the activity, so a permissive policy cannot bypass it. |
 | `agent_tool_reconcile` | Repeats the effect check. A tool outside the set is not asked, and its call stays unresolved. |
+| `agent_tool_effect` | Repeats the effect check of `agent_tool_call`. A tool outside the set does not run. |
 | The `memory` tool | Refused. A note would show in each later run of the scope. |
 | The policy | Runs as in the source. Nobody answers a probe, so the approval wait is one second. A gated call times out to a deny. |
 | `agent_deliver` | Never runs. The probe input also sets `deliver` to `false`. |

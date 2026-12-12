@@ -73,7 +73,7 @@ use crate::message::{ChatMessage, ContentPart};
 use crate::policy::ToolDecision;
 use crate::response_cache::hex;
 use crate::types::{AgentReport, ModelTurn, ToolOutcome};
-use crate::workflow::{agent_memory_snapshot_info, agent_model_turn_info, agent_tool_call_info};
+use crate::workflow::{agent_memory_snapshot_info, agent_model_turn_info};
 use crate::workspace::{Workspace, WorkspaceStore};
 
 pub use crate::refine::bundle::{
@@ -713,7 +713,6 @@ fn push_completed(
     turn: &mut usize,
 ) -> Result<(), EvidenceError> {
     let model = agent_model_turn_info().name;
-    let tool = agent_tool_call_info().name;
     match scheduled {
         Some((name, _)) if *name == model => {
             let recorded: ModelTurn = decode(output.clone()).map_err(EvidenceError::Undecodable)?;
@@ -721,7 +720,8 @@ fn push_completed(
             push_decision(out, &TurnDecision::of(&recorded));
             *turn += 1;
         }
-        Some((name, input)) if *name == tool => {
+        // A guarded write is a tool result too (issue #3037).
+        Some((name, input)) if super::is_tool_call(name) => {
             let outcome: ToolOutcome =
                 decode(output.clone()).map_err(EvidenceError::Undecodable)?;
             let tool_name = input

@@ -44,7 +44,7 @@ use autumn_harvest::worker::{DbPool, Worker, WorkerRuntimeConfig};
 use autumn_harvest::{ExecutionId, HarvestBuilder, ShardId, WorkerConfig, migrate, store};
 use autumn_harvest_agent::postgres::{self, PostgresAgents, RunState};
 use autumn_harvest_agent::reversibility::{
-    OUTCOME_UNKNOWN, OutcomeKind, UnknownCause, reconcile_signal,
+    OUTCOME_UNKNOWN, OutcomeKind, Precondition, UnknownCause, reconcile_signal,
 };
 use autumn_harvest_agent::{
     AgentError, AgentHarness, AgentTask, Approval, ErrorKind, FnTool, RevMode, Rule, ToolEffect,
@@ -67,6 +67,9 @@ const ACTIVITY_QUEUE: &str = "default";
 
 /// The name of the tool-call activity.
 const TOOL_CALL: &str = "agent_tool_call";
+
+/// The name of the guarded-write activity in a history (issue #3037).
+const EFFECT: &str = "agent_tool_effect";
 
 /// A migrated database, and the container that serves it, if any.
 async fn database() -> (String, Option<ContainerAsync<Postgres>>) {
@@ -495,11 +498,13 @@ async fn a_pending_run_is_listed_by_its_attribute() {
 }
 
 /// A `Write` tool that captures its counter before each call (issue
-/// #3036).
+/// #3036). The capture binds `If-Match` on the write count, and the
+/// guarded write echoes it (issue #3037).
 #[derive(Debug, Default)]
 struct Counter {
     value: std::sync::atomic::AtomicI64,
     captures: AtomicUsize,
+    writes: AtomicUsize,
 }
 
 impl autumn_harvest_agent::Tool for Counter {
@@ -537,9 +542,37 @@ impl autumn_harvest_agent::Tool for Counter {
         self.captures.fetch_add(1, Ordering::SeqCst);
         let before = json!({"n": self.value.load(Ordering::SeqCst)});
         let target = TargetRef::new("counter:pg").expect("a short target");
+        let version = self.writes.load(Ordering::SeqCst).to_string();
         let classified = Classified::new(Reversibility::Irreversible, target)
-            .with_before(BeforeImage::inline(before));
+            .with_before(BeforeImage::inline(before))
+            .with_precondition(Precondition::IfMatch { version });
         Box::pin(std::future::ready(Ok(classified)))
+    }
+
+    fn execute_effect<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::reversibility::Executed, AgentError>,
+    > {
+        use autumn_harvest_agent::reversibility::Executed;
+        let current = self.writes.load(Ordering::SeqCst).to_string();
+        let Some(Precondition::IfMatch { version }) = ctx.precondition.clone() else {
+            let err = AgentError::new(ErrorKind::Refused, "no precondition");
+            return Box::pin(std::future::ready(Err(err)));
+        };
+        if version != current {
+            let err = AgentError::new(ErrorKind::Refused, "the version moved");
+            return Box::pin(std::future::ready(Err(err)));
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.value
+            .store(input["n"].as_i64().unwrap_or(0), Ordering::SeqCst);
+        let echo = Precondition::IfMatch { version };
+        let executed = Executed::new(json!("set")).with_precondition_echo(echo);
+        Box::pin(std::future::ready(Ok(executed)))
     }
 
     fn execute<'a>(
@@ -556,6 +589,10 @@ impl autumn_harvest_agent::Tool for Counter {
 /// Issue #3036. On a Postgres worker, an opted-in run records the
 /// `agent_tool_capture` result before it dispatches the call. The capture
 /// holds the counter before the write.
+///
+/// Issue #3037. The call then runs on `agent_tool_effect`, never on
+/// `agent_tool_call`. Its request carries the precondition of the capture,
+/// and the tool echoes it, so the outcome holds no violation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_capture_is_recorded_before_the_dispatch_on_postgres() {
     let (url, _container) = database().await;
@@ -596,16 +633,26 @@ async fn a_capture_is_recorded_before_the_dispatch_on_postgres() {
 
     let events = store::load_history(&mut conn, exec).await.unwrap().events;
     let mut capture_id = None;
+    let mut effect_id = None;
     let mut captured = None;
+    let mut sent = None;
+    let mut effected = None;
     let mut order = Vec::new();
     for event in &events {
         match event {
             WorkflowEvent::ActivityScheduled {
-                activity_id, name, ..
-            } if name == "agent_tool_capture" || name == TOOL_CALL => {
+                activity_id,
+                name,
+                input,
+                ..
+            } if name == "agent_tool_capture" || name == TOOL_CALL || name == EFFECT => {
                 order.push(name.clone());
                 if name == "agent_tool_capture" {
                     capture_id = Some(*activity_id);
+                }
+                if name == EFFECT {
+                    effect_id = Some(*activity_id);
+                    sent = Some(input.clone());
                 }
             }
             WorkflowEvent::ActivityCompleted {
@@ -616,15 +663,199 @@ async fn a_capture_is_recorded_before_the_dispatch_on_postgres() {
                 order.push("capture_completed".to_owned());
                 captured = Some(output.clone());
             }
+            WorkflowEvent::ActivityCompleted {
+                activity_id,
+                output,
+                ..
+            } if Some(*activity_id) == effect_id => {
+                effected = Some(output.clone());
+            }
             _ => {}
         }
     }
     assert_eq!(
         order,
-        ["agent_tool_capture", "capture_completed", TOOL_CALL],
+        ["agent_tool_capture", "capture_completed", EFFECT],
         "the capture is recorded before the dispatch"
     );
     let captured = captured.expect("the capture completed");
     assert_eq!(captured["kind"], json!("classified"), "{captured}");
     assert_eq!(captured["classified"]["before"]["value"], json!({"n": 0}));
+    let sent = sent.expect("the effect was scheduled");
+    assert_eq!(
+        sent["precondition"],
+        json!({"kind": "if_match", "version": "0"}),
+        "{sent}"
+    );
+    let effected = effected.expect("the effect completed");
+    assert_eq!(effected["kind"], json!("effect"), "{effected}");
+    assert!(effected.get("violations").is_none(), "{effected}");
+    assert_eq!(counter.writes.load(Ordering::SeqCst), 1);
+}
+
+/// Start a worker of an old fleet: every agent activity but
+/// `agent_tool_effect` (issue #3037). Its capability-miss budget is large,
+/// so it releases the task again and again, and never fails it.
+fn run_old_worker(url: &str, queues: &[&str], harness: AgentHarness) -> Running {
+    use autumn_harvest_agent::{activities, workflows};
+
+    let mut config = WorkerConfig::default()
+        .with_queues(queues.iter().copied())
+        .with_shard_assignments([ShardId::new(0)]);
+    config.max_concurrent_workflows = 8;
+    config.max_concurrent_activities = 8;
+    let kept: Vec<_> = activities()
+        .into_iter()
+        .filter(|info| info.name != EFFECT)
+        .collect();
+    let (registry, _dags, _schedules, config) = HarvestBuilder::new()
+        .workflows(workflows())
+        .activities(kept)
+        .state(harness)
+        .worker(config)
+        .build()
+        .into_worker_parts();
+    let mut runtime = WorkerRuntimeConfig::from(config);
+    runtime.poll_interval = Duration::from_millis(25);
+    runtime.capability_miss_max_redeliveries = 1_000_000;
+    let worker = Arc::new(Worker::new(runtime, Arc::new(registry)).expect("worker"));
+    let handle = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        let pool = pool(url);
+        async move { worker.run(&pool).await }
+    });
+    Running { worker, handle }
+}
+
+/// The workflow task rows of `exec`, oldest first.
+async fn workflow_rows(conn: &mut AsyncPgConnection, exec: ExecutionId) -> Vec<TaskQueueItem> {
+    harvest_task_queue::table
+        .filter(harvest_task_queue::workflow_exec_id.eq(Some(exec.as_uuid())))
+        .filter(harvest_task_queue::task_type.eq("workflow"))
+        .order(harvest_task_queue::created_at.asc())
+        .select(TaskQueueItem::as_select())
+        .load(conn)
+        .await
+        .expect("load the workflow rows")
+}
+
+/// The task rows of `exec` for the activity `name`, oldest first.
+async fn activity_rows(
+    conn: &mut AsyncPgConnection,
+    exec: ExecutionId,
+    name: &str,
+) -> Vec<TaskQueueItem> {
+    harvest_task_queue::table
+        .filter(harvest_task_queue::workflow_exec_id.eq(Some(exec.as_uuid())))
+        .filter(harvest_task_queue::task_type.eq("activity"))
+        .order(harvest_task_queue::created_at.asc())
+        .select(TaskQueueItem::as_select())
+        .load(conn)
+        .await
+        .expect("load the activity rows")
+        .into_iter()
+        .filter(|row| row.activity_name.as_deref() == Some(name))
+        .collect()
+}
+
+/// Issue #3037 (R12), on Postgres. A worker of an old fleet has no
+/// `agent_tool_effect`. It releases the workflow task that would schedule
+/// the guarded write by capability miss, so the tool never runs unguarded.
+/// A worker of this release then runs the write once, through
+/// `agent_tool_effect`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_fleet_releases_a_guarded_write_on_postgres() {
+    let (url, _container) = database().await;
+    let queue = unique("rev-effect");
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let pg = PostgresAgents::single(pool(&url)).with_queue(&queue);
+    let counter = Arc::new(Counter::default());
+    // Both workers share one script, so the new worker answers the next
+    // turn, not the first one again.
+    let script = ScriptedModel::new(vec![
+        calls(&[("c1", "count", json!({"n": 5}))], 3),
+        common::answer("done", 1),
+    ]);
+    let harness = |model: Arc<ScriptedModel>| {
+        AgentHarness::new(model)
+            .tool(Arc::clone(&counter) as Arc<dyn autumn_harvest_agent::Tool>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Shadow)
+            .expect("a Shadow ceiling")
+    };
+    let old = run_old_worker(
+        &url,
+        &[&queue, ACTIVITY_QUEUE],
+        harness(Arc::clone(&script)),
+    );
+    let mut task = AgentTask::new("Set the counter.");
+    task.reversibility = Some(RevMode::Shadow);
+    let exec = postgres::start(&pg, &task).await.unwrap();
+
+    // The workflow task that would schedule the guarded write needs a
+    // handler of `agent_tool_effect`. The old worker releases that task by
+    // capability miss, so the write is never even scheduled.
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    loop {
+        let missed = workflow_rows(&mut conn, exec).await.into_iter().any(|row| {
+            row.capability_misses >= 2
+                && row.capability_miss_handler.as_deref() == Some("activity:agent_tool_effect")
+        });
+        if missed {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the old worker did not release the workflow task"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(activity_rows(&mut conn, exec, EFFECT).await.is_empty());
+    assert_eq!(counter.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        counter.value.load(Ordering::SeqCst),
+        0,
+        "no unguarded write"
+    );
+    assert!(
+        activity_rows(&mut conn, exec, TOOL_CALL).await.is_empty(),
+        "the guarded write never goes to agent_tool_call"
+    );
+    let state = postgres::wait_run(&pg, exec, Duration::from_millis(100))
+        .await
+        .unwrap();
+    assert!(!matches!(state, RunState::Completed(_)), "{state:?}");
+    old.stop().await;
+
+    // A worker of this release drains the task.
+    let _new = run_worker(
+        &url,
+        &[&queue, ACTIVITY_QUEUE],
+        harness(Arc::clone(&script)),
+    );
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    loop {
+        match postgres::wait_run(&pg, exec, LIMIT).await.unwrap() {
+            RunState::Completed(_) => break,
+            RunState::WaitingSignal(_) | RunState::Running => {}
+            other => panic!("the run should complete: {other:?}"),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run did not end"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(counter.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(counter.value.load(Ordering::SeqCst), 5);
+    let events = store::load_history(&mut conn, exec).await.unwrap().events;
+    let effects = events
+        .iter()
+        .filter(|event| {
+            matches!(event, WorkflowEvent::ActivityScheduled { name, .. } if name == EFFECT)
+        })
+        .count();
+    assert_eq!(effects, 1);
 }

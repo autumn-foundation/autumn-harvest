@@ -25,7 +25,7 @@ use crate::message::{
 use crate::policy::ToolDecision;
 use crate::reversibility::{
     CallClass, IrreversibleEffect, OutcomeKind, Precondition, Residue, RevCall, RevCounters,
-    RevMode, RevTurn, UndoIntent, UndoToken, UnknownOutcome, Waiver,
+    RevMode, RevTurn, UndoIntent, UndoToken, UnknownOutcome, Violation, Waiver,
 };
 use crate::skill::SkillText;
 use crate::sweep_tool::SweepTool;
@@ -890,6 +890,13 @@ pub struct ModelTurn {
     /// never listed, because the request already carries its before-image.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub captures: Vec<u32>,
+    /// The indexes of the calls of [`content`](Self::content) whose tool
+    /// can compensate its effect (issue #3037). The workflow sets the undo
+    /// intent of each of them, and sends it to `agent_tool_effect`.
+    ///
+    /// Only a run that passed the phase 3 patch sets it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compensates: Vec<u32>,
 }
 
 impl ModelTurn {
@@ -915,6 +922,7 @@ impl ModelTurn {
             classes: Vec::new(),
             waived: Vec::new(),
             captures: Vec::new(),
+            compensates: Vec::new(),
         }
     }
 
@@ -938,6 +946,7 @@ impl ModelTurn {
             classes: Vec::new(),
             waived: Vec::new(),
             captures: Vec::new(),
+            compensates: Vec::new(),
         }
     }
 
@@ -1117,6 +1126,12 @@ pub struct ToolOutcome {
     /// Phase 3 first sets it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo: Option<Box<UndoToken>>,
+    /// The breaches of the tool contract that the harness found in the call
+    /// (issue #3037). The workflow counts an outcome that holds one as a
+    /// violation. Only `agent_tool_effect` sets it, and each entry is a
+    /// fixed value of a few bytes, so the result cap never drops it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<Violation>,
 }
 
 impl ToolOutcome {
@@ -1134,6 +1149,7 @@ impl ToolOutcome {
             kind: None,
             unknown: None,
             undo: None,
+            violations: Vec::new(),
         }
     }
 
@@ -1151,6 +1167,7 @@ impl ToolOutcome {
             kind: None,
             unknown: None,
             undo: None,
+            violations: Vec::new(),
         }
     }
 
@@ -1172,6 +1189,7 @@ impl ToolOutcome {
             kind: None,
             unknown: None,
             undo: None,
+            violations: Vec::new(),
         }
     }
 }
@@ -1459,6 +1477,7 @@ mod tests {
             classes: Vec::new(),
             waived: Vec::new(),
             captures: Vec::new(),
+            compensates: Vec::new(),
         };
         assert_eq!(turn.text(), "ab");
         let calls = turn.calls();

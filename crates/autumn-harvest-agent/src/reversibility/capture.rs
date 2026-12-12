@@ -45,14 +45,18 @@ pub const CAPTURE_FAILED: &str = "capture_failed";
 /// The code of a capture over [`capture_limit`].
 pub const CAPTURE_TOO_LARGE: &str = "capture_too_large";
 
-/// The code of a capture that breaks a rule of the shapes: an unknown
-/// class, precondition, before-image or fence, a target over its cap, or a
-/// `Remote` before-image with no expiry.
+/// The code of a capture that breaks a rule of the shapes.
+///
+/// Such a capture has an unknown class, precondition, before-image or
+/// fence. Or it has a target over its cap, or a `Remote` before-image with
+/// no expiry.
 pub const CAPTURE_INVALID: &str = "capture_invalid";
 
 /// The code of a capture that a harness check refused before `classify`
-/// ran: the mandate, an unknown tool, a second check, or a tool that does
-/// not capture.
+/// ran.
+///
+/// The check is the mandate, an unknown tool, a second check, or a tool
+/// that does not capture.
 pub const CAPTURE_REFUSED: &str = "capture_refused";
 
 /// The input of one `agent_tool_capture` activity (issue #3036).

@@ -443,6 +443,7 @@ fn sim_turn(content: Vec<ContentPart>, stop: StopReason) -> ModelTurn {
         classes: Vec::new(),
         waived: Vec::new(),
         captures: Vec::new(),
+        compensates: Vec::new(),
     }
 }
 

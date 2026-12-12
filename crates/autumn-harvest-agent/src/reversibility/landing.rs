@@ -19,7 +19,9 @@
 //! The fold calls the proved kernel unchanged, so it owes no Verus copy.
 
 use super::kernel::{self, Cell, Landed};
-use super::{CallClass, OutcomeKind, RevRun, Reversibility, Role, UnknownCause, UnknownOutcome};
+use super::{
+    CallClass, OutcomeKind, RevRun, Reversibility, Role, UnknownCause, UnknownOutcome, Violation,
+};
 use crate::types::ToolOutcome;
 
 /// How far a call got. The workflow knows the path, and the outcome alone
@@ -283,10 +285,13 @@ const fn landing(kind: OutcomeKind, classed: bool) -> Landed {
 /// - The landing comes from [`landed`] in a run of `run`. Under the phase
 ///   2 patch the `Enforce` refusal of that excess is `NoEffect`, so it
 ///   lands nothing and breaks no bound (issue #3022).
+/// - A violation that the activity reported on the outcome breaks it too,
+///   also when the call landed nothing (issue #3037).
 ///
 /// # Panics
 ///
-/// Panics on a catch-all kind or cause, as [`read_kind`] does.
+/// Panics on a catch-all kind or cause, as [`read_kind`] does, and on a
+/// catch-all violation.
 pub fn fold(
     bound: Option<&CallClass>,
     reached: &Reached<'_>,
@@ -311,7 +316,7 @@ pub fn fold(
         verified,
     );
     let Some(actual) = role else {
-        return (None, unapproved);
+        return (None, unapproved || reported(reached));
     };
     let bound_class = bound.map_or(Reversibility::Unknown, |class| {
         kernel::clamp(class.class, kernel::verified(&class.basis))
@@ -320,8 +325,41 @@ pub fn fold(
         kernel::clamp(class.class, verified)
     });
     let violation = kernel::violated(bound_role, actual, bound_class, class, verified, unapproved)
-        || excess(bound, reached);
+        || excess(bound, reached)
+        || reported(reached);
     (role, violation)
+}
+
+/// Whether the activity reported a violation on the outcome of a call that
+/// ran (issue #3037).
+///
+/// Only `agent_tool_effect` reports one, such as a missing echo of the
+/// precondition.
+///
+/// # Panics
+///
+/// Panics on an entry that this binary does not know, through the
+/// contained-panic path (hub M7). A newer worker then runs the task.
+fn reported(reached: &Reached<'_>) -> bool {
+    let Reached::Ran(outcome) = reached else {
+        return false;
+    };
+    for found in &outcome.violations {
+        match found {
+            Violation::PreconditionEcho => {}
+            Violation::Unknown => unknown_violation(),
+        }
+    }
+    !outcome.violations.is_empty()
+}
+
+/// Fail the workflow task on a recorded violation that this binary does not
+/// know. See [`reported`].
+#[cold]
+const fn unknown_violation() -> ! {
+    super::mode::contained_panic(
+        "history recorded a violation that this binary does not know; a newer worker must run it",
+    )
 }
 
 /// [`fold`] in a run without the phase 2 patch: the fold of phase 1.
@@ -447,6 +485,42 @@ mod tests {
         };
         outcome.class = class;
         outcome
+    }
+
+    /// Issue #3037. A violation that the effect activity reports counts,
+    /// also when the class stays at the bound. Only a call that ran carries
+    /// one. An unknown entry takes the contained-panic path (hub M7).
+    #[test]
+    fn a_reported_violation_counts_at_the_bound_class() {
+        use crate::reversibility::Violation;
+        for mode in [RevMode::Shadow, RevMode::Enforce] {
+            for bound in [pivot(), compensable(), retriable()] {
+                let plain = ran(Some(bound.clone()), false);
+                let (_, clean) = fold(Some(&bound), &Reached::Ran(&plain), false, run(mode, true));
+                assert!(!clean, "{bound:?}");
+                let mut breached = plain.clone();
+                breached.kind = Some(OutcomeKind::Effect);
+                breached.violations.push(Violation::PreconditionEcho);
+                let (_, violation) = fold(
+                    Some(&bound),
+                    &Reached::Ran(&breached),
+                    false,
+                    run(mode, true),
+                );
+                assert!(violation, "{bound:?}");
+                breached.violations.push(Violation::Unknown);
+                let caught = std::panic::catch_unwind(|| {
+                    fold(
+                        Some(&bound),
+                        &Reached::Ran(&breached),
+                        false,
+                        run(mode, true),
+                    )
+                });
+                assert!(caught.is_err(), "{bound:?}");
+            }
+        }
+        assert!(!super::reported(&Reached::NotRun));
     }
 
     /// The table of the record: each path and outcome maps to its landing.

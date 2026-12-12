@@ -124,6 +124,10 @@
 //!   a capture before each call of a tool with `captures()` (issue #3036).
 //!   [`CaptureRequest`] is the input of `agent_tool_capture`, and
 //!   [`Captured`] its result. A refused or oversized capture runs nothing.
+//! - Such a run sends each captured call, and each call with an undo
+//!   intent, to `agent_tool_effect` (issue #3037). The request carries the
+//!   precondition of the capture. A missing or different echo records a
+//!   [`Violation`] on the outcome.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
@@ -140,6 +144,9 @@ mod carrier_tests;
 mod class;
 mod counters;
 mod demotion;
+mod effect;
+#[cfg(test)]
+mod effect_tests;
 pub mod kernel;
 mod key;
 pub(crate) mod landing;
@@ -186,6 +193,11 @@ pub use demotion::{
     apply_clear_payload, is_demoted,
 };
 pub(crate) use demotion::{demote, demoted_class};
+pub use effect::{
+    EFFECT_NOT_OPTED_IN, GUARD_ON_PLAIN_CALL, PRECONDITION_WITHOUT_CAPTURE, UNKNOWN_PRECONDITION,
+    UNKNOWN_UNDO_INTENT, Violation, call_request_refusal, echo_holds, effect_request_refusal,
+    routes_to_effect,
+};
 pub use key::{
     EFFECT_KEY_LEN, FENCE_KEY_PREFIX, FORWARD_KEY_PREFIX, UNDO_KEY_PREFIX, effect_key, key_prefix,
 };

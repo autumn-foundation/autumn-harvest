@@ -69,8 +69,8 @@ use crate::types::{AgentTask, ModelTurnRequest};
 use crate::workflow::{
     WORKFLOW_NAME, agent_approval_notice_info, agent_authorization_notice_info, agent_deliver_info,
     agent_discover_peers_info, agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info,
-    agent_precheck_info, agent_tool_call_info, agent_tool_capture_info, agent_tool_reconcile_info,
-    tool_call_in, tool_capture_in, tool_reconcile_in,
+    agent_precheck_info, agent_tool_call_info, agent_tool_capture_info, agent_tool_effect_info,
+    agent_tool_reconcile_info, tool_call_in, tool_capture_in, tool_effect_in, tool_reconcile_in,
 };
 
 /// Register the agent workflows and their activities against `harness`.
@@ -152,6 +152,7 @@ pub fn register(rt: &mut SqliteRuntime, harness: Arc<AgentHarness>) {
     register_tool_call(rt, &harness);
     register_tool_reconcile(rt, &harness);
     register_tool_capture(rt, &harness);
+    register_tool_effect(rt, &harness);
     let h = Arc::clone(&harness);
     rt.register_activity_with_body(&agent_memory_snapshot_info(), move |input| {
         call(input, |scope| h.memory_snapshot(scope))
@@ -230,6 +231,22 @@ fn register_tool_capture(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
         Box::pin(async move {
             let request = decode(input)?;
             encode(tool_capture_in(&h, ctx, request).await?)
+        })
+    });
+}
+
+/// Register the effect activity against `harness` (issue #3037).
+///
+/// It runs a guarded write as the tool call does. The body gets the
+/// `ActivityContext` of its attempt, with its earlier starts and its
+/// deadline. It holds `harness` itself.
+fn register_tool_effect(rt: &mut SqliteRuntime, harness: &Arc<AgentHarness>) {
+    let h = Arc::clone(harness);
+    rt.register_activity_with_context(&agent_tool_effect_info(), move |ctx, input| {
+        let h = Arc::clone(&h);
+        Box::pin(async move {
+            let request = decode(input)?;
+            encode(tool_effect_in(&h, ctx, request).await?)
         })
     });
 }

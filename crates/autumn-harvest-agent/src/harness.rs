@@ -38,10 +38,11 @@ use crate::reversibility::kernel::{CallPath, may_execute, refused_path};
 use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
 use crate::reversibility::{
     BASE_VOCAB, CAPTURE_FAILED, CAPTURE_REFUSED, CAPTURE_TOO_LARGE, CallClass, CaptureRequest,
-    Captured, CeilingRefused, Modifiers, OUTCOME_UNKNOWN, OutcomeKind, ReconcileRequest,
-    Reconciled, RevMode, RevTurn, Waiver, WaiverRefused, capture_limit, check_capture,
-    check_ceiling, check_waiver, confined, recheck, recorded_class, waived, with_run_rules,
-    with_table,
+    Captured, CeilingRefused, EFFECT_NOT_OPTED_IN, Executed, Modifiers, OUTCOME_UNKNOWN,
+    OutcomeKind, Precondition, ReconcileRequest, Reconciled, RevMode, RevTurn, UndoIntent,
+    UndoToken, Violation, Waiver, WaiverRefused, call_request_refusal, capture_limit,
+    check_capture, check_ceiling, check_waiver, confined, echo_holds, effect_request_refusal,
+    recheck, recorded_class, waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -1388,8 +1389,10 @@ impl AgentHarness {
             }
             // Only a run that passed the phase 3 patch lists its captures,
             // so any other turn keeps its bytes (issue #3036).
+            // The undo intents of issue #3037 follow the same rule.
             if request.rev.as_ref().is_some_and(|rev| rev.compensation) {
                 turn.captures = self.capturing_calls(&turn, &builtins);
+                turn.compensates = self.listed_calls(&turn, &builtins, Tool::compensates);
             }
             // The cache serves and keeps only an answer whose whole turn fits.
             // The check uses the turn before the cut below. A cached turn that
@@ -1607,13 +1610,26 @@ impl AgentHarness {
     /// A workspace tool is never listed. Its before-image is the pre-call
     /// head that the request carries, so it needs no capture activity.
     fn capturing_calls(&self, turn: &ModelTurn, builtins: &[Arc<dyn Tool>]) -> Vec<u32> {
+        self.listed_calls(turn, builtins, |tool| {
+            tool.captures() && !tool.uses_workspace()
+        })
+    }
+
+    /// The indexes of the calls of `turn` whose visible tool passes `pick`.
+    /// An unknown tool is never listed.
+    fn listed_calls(
+        &self,
+        turn: &ModelTurn,
+        builtins: &[Arc<dyn Tool>],
+        pick: impl Fn(&dyn Tool) -> bool,
+    ) -> Vec<u32> {
         let mut indexes = Vec::new();
         for (index, call) in turn.calls().iter().enumerate() {
-            let captures = self
+            let listed = self
                 .visible(builtins)
                 .find(|tool| tool.name() == call.name)
-                .is_some_and(|tool| tool.captures() && !tool.uses_workspace());
-            if let (true, Ok(index)) = (captures, u32::try_from(index)) {
+                .is_some_and(&pick);
+            if let (true, Ok(index)) = (listed, u32::try_from(index)) {
                 indexes.push(index);
             }
         }
@@ -1823,6 +1839,10 @@ impl AgentHarness {
     /// same outcome. Only a confined tool or a trusted read keeps basis 1.
     /// [`rerun_in_doubt`](Self::rerun_in_doubt) turns the guard off.
     ///
+    /// A request with a precondition or an undo intent is refused before
+    /// the tool runs. Only [`tool_effect_with_starts`](Self::tool_effect_with_starts)
+    /// passes them to the tool (issue #3037).
+    ///
     /// # Errors
     ///
     /// The errors of [`tool_call`](Self::tool_call).
@@ -1833,6 +1853,62 @@ impl AgentHarness {
         deadline: Option<tokio::time::Instant>,
         earlier_starts: u32,
     ) -> Result<ToolOutcome, String> {
+        let started = Started {
+            cancel,
+            deadline,
+            earlier_starts,
+        };
+        self.run_call(request, started, Route::Call).await
+    }
+
+    /// Run one guarded write after `earlier_starts` earlier starts of its
+    /// activity (issue #3037).
+    ///
+    /// `agent_tool_effect` calls it for a request with a capture, a
+    /// precondition or an undo intent. The call takes the path of
+    /// [`tool_call_with_starts`](Self::tool_call_with_starts), with three
+    /// changes:
+    ///
+    /// - The harness refuses some requests before the tool runs. It refuses
+    ///   a request that does not opt in, an `Unknown` precondition and an
+    ///   `Unknown` undo intent. It also refuses a precondition for a tool
+    ///   that does not capture or that uses the workspace. On a first start
+    ///   each refusal is `NoEffect`.
+    /// - The tool runs [`Tool::execute_effect`] with
+    ///   [`ToolContext::precondition`] set from the request.
+    /// - A result with a missing or different echo of the precondition
+    ///   records [`Violation::PreconditionEcho`]. The outcome keeps its live
+    ///   class and drops its undo token. A token stays only for a request
+    ///   with an undo intent and a tool that compensates.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`tool_call`](Self::tool_call).
+    pub async fn tool_effect_with_starts(
+        &self,
+        request: ToolCallRequest,
+        cancel: CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+        earlier_starts: u32,
+    ) -> Result<ToolOutcome, String> {
+        let started = Started {
+            cancel,
+            deadline,
+            earlier_starts,
+        };
+        self.run_call(request, started, Route::Effect).await
+    }
+
+    /// The body of [`tool_call_with_starts`](Self::tool_call_with_starts)
+    /// and [`tool_effect_with_starts`](Self::tool_effect_with_starts), on
+    /// `route`.
+    async fn run_call(
+        &self,
+        request: ToolCallRequest,
+        started: Started,
+        route: Route,
+    ) -> Result<ToolOutcome, String> {
+        let earlier_starts = started.earlier_starts;
         let mut builtins = self.builtins_labelled(
             request.memory_scope.as_ref(),
             std::iter::empty(),
@@ -1864,13 +1940,8 @@ impl AgentHarness {
             .rev
             .as_ref()
             .map(|rev| recorded_class(Some(tool), rev.vocab));
-        let started = Started {
-            cancel,
-            deadline,
-            earlier_starts,
-        };
         let ended = self
-            .resolved_call(tool, live.as_ref(), request, started)
+            .resolved_call(tool, live.as_ref(), request, started, route)
             .await?;
         let mut outcome = ended.outcome;
         // The timeout (P1, issue #3018), the failed save (P2, issue #3019)
@@ -1950,12 +2021,17 @@ impl AgentHarness {
     /// change of the tool. The re-run guard then runs before the open of the
     /// workspace (issue #3020). The result names the arm that ended the call,
     /// for its outcome kind (issue #3017).
+    ///
+    /// On [`Route::Effect`] the checks of the effect request run right after
+    /// the second checks, and the tool runs [`Tool::execute_effect`] (issue
+    /// #3037).
     async fn resolved_call(
         &self,
         tool: &dyn Tool,
         live: Option<&CallClass>,
-        request: ToolCallRequest,
+        mut request: ToolCallRequest,
         started: Started,
+        route: Route,
     ) -> Result<Ended, String> {
         let Started {
             cancel,
@@ -1963,14 +2039,7 @@ impl AgentHarness {
             earlier_starts,
         } = started;
         let attempt = earlier_starts.saturating_add(1);
-        if let Some(refused) = self.second_checks(tool, live, &request) {
-            let class = live
-                .cloned()
-                .unwrap_or_else(|| recorded_class(Some(tool), BASE_VOCAB));
-            let doubted = self.doubted(earlier_starts);
-            if refused_path(doubted, class.confined, trusted_read(&class)) == CallPath::Rerun {
-                return Ok(Ended::rerun(self.error_outcome(RERUN_REFUSAL), attempt));
-            }
+        if let Some(refused) = self.refusal(tool, live, &request, route, earlier_starts) {
             return Ok(refused);
         }
         let call = request.call;
@@ -1999,6 +2068,13 @@ impl AgentHarness {
         // activity still reaches it, as a parent.
         let budget = self.stage_budget(deadline, SAVE_RESERVE);
         let call_cancel = cancel.child_token();
+        // Only the effect route reads the precondition and the undo intent
+        // (M6). The plain route never passes them to the tool.
+        let sent = route
+            .effect()
+            .then(|| request.precondition.take())
+            .flatten();
+        let intent = route.effect().then_some(request.undo_intent).flatten();
         let ctx = ToolContext {
             session_id: request.session_id,
             step: request.step,
@@ -2009,12 +2085,21 @@ impl AgentHarness {
             authorization_waits: request.authorization_waits,
             approval: request.approval,
             attempt,
+            precondition: sent.clone(),
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
-        let ended = bounded(tool.execute(call.arguments, &ctx), budget, &call_cancel).await;
+        let ended = bounded(
+            route.invoke(tool, call.arguments, &ctx),
+            budget,
+            &call_cancel,
+        )
+        .await;
         let mut fault = false;
-        let (outcome, path) = match ended {
-            Ok(Ok(_)) if request.read_only && changed_workspace(handle.as_ref()) => {
+        let mut extras = None;
+        let (mut outcome, path) = match ended {
+            Ok(Ok(executed)) if request.read_only && changed_workspace(handle.as_ref()) => {
+                // A discarded call keeps no token, but its echo still counts.
+                extras = Some(EffectExtras::of(executed).without_undo());
                 // A read-only run never moves the head. A success result
                 // would hide the dropped change from the model (issue #2692).
                 // The tool returned a result, so this is the post-execute
@@ -2024,7 +2109,9 @@ impl AgentHarness {
                     CallPath::Discarded,
                 )
             }
-            Ok(Ok(output)) => {
+            Ok(Ok(mut executed)) => {
+                let output = std::mem::take(&mut executed.output);
+                extras = Some(EffectExtras::of(executed));
                 let saved = mount.as_ref().zip(handle.as_ref()).filter(|_| keep_files);
                 let kept = self.kept(&output, saved, deadline, confined(tool)).await?;
                 fault = kept.unsaved;
@@ -2054,12 +2141,43 @@ impl AgentHarness {
                 )
             }
         };
+        if let Some(extras) = extras.filter(|_| route.effect()) {
+            extras.apply(&mut outcome, sent.as_ref(), intent, tool.compensates());
+        }
         Ok(Ended {
             outcome,
             path,
             attempt: ctx.attempt,
             fault,
         })
+    }
+
+    /// The refusal of `request` on `route` before the tool resolves, or
+    /// `None` when the call may run.
+    ///
+    /// The second checks run first, then the checks of the route (issue
+    /// #3037). A refusal after an earlier start is the fault path P3,
+    /// unless the class proves the repeat safe.
+    fn refusal(
+        &self,
+        tool: &dyn Tool,
+        live: Option<&CallClass>,
+        request: &ToolCallRequest,
+        route: Route,
+        earlier_starts: u32,
+    ) -> Option<Ended> {
+        let refused = self
+            .second_checks(tool, live, request)
+            .or_else(|| route.checks(tool, request, |text| self.error_outcome(text)))?;
+        let class = live
+            .cloned()
+            .unwrap_or_else(|| recorded_class(Some(tool), BASE_VOCAB));
+        let doubted = self.doubted(earlier_starts);
+        if refused_path(doubted, class.confined, trusted_read(&class)) == CallPath::Rerun {
+            let attempt = earlier_starts.saturating_add(1);
+            return Some(Ended::rerun(self.error_outcome(RERUN_REFUSAL), attempt));
+        }
+        Some(refused)
     }
 
     /// The second checks of the decision, in the tool-call activity. Each
@@ -3159,6 +3277,114 @@ struct Started {
     earlier_starts: u32,
 }
 
+/// The activity that runs a call (issue #3037).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// `agent_tool_call`: the tool runs [`Tool::execute`].
+    Call,
+    /// `agent_tool_effect`: the tool runs [`Tool::execute_effect`] with the
+    /// precondition of the request.
+    Effect,
+}
+
+impl Route {
+    /// Whether this is the effect route.
+    const fn effect(self) -> bool {
+        matches!(self, Self::Effect)
+    }
+
+    /// Run `tool` on `input`: [`Tool::execute_effect`] on the effect route,
+    /// and [`Tool::execute`] on the plain route.
+    fn invoke<'a>(
+        self,
+        tool: &'a dyn Tool,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        if self.effect() {
+            return tool.execute_effect(input, ctx);
+        }
+        let run = tool.execute(input, ctx);
+        Box::pin(async move { run.await.map(Executed::new) })
+    }
+
+    /// The refusal of a request that the route may not run, or `None`.
+    /// `refuse` builds the outcome of a refusal text.
+    ///
+    /// The plain route refuses a precondition and an undo intent, which
+    /// only the effect route reads. Each refusal comes before the tool
+    /// runs, so it is basis 1.
+    fn checks(
+        self,
+        tool: &dyn Tool,
+        request: &ToolCallRequest,
+        refuse: impl FnOnce(&str) -> ToolOutcome,
+    ) -> Option<Ended> {
+        // A client-built request must pass the opt-in before any code acts
+        // on its precondition or its intent.
+        let refusal = if !self.effect() {
+            call_request_refusal(request.precondition.as_ref(), request.undo_intent)
+        } else if request.rev.is_none() {
+            Some(EFFECT_NOT_OPTED_IN)
+        } else {
+            effect_request_refusal(
+                request.precondition.as_ref(),
+                request.undo_intent,
+                tool.captures(),
+                tool.uses_workspace(),
+            )
+        };
+        refusal.map(|text| Ended::refused(refuse(text)))
+    }
+}
+
+/// The parts of an [`Executed`] that the effect route reads after the call
+/// (issue #3037).
+struct EffectExtras {
+    /// The undo token that the tool returned.
+    undo: Option<Box<UndoToken>>,
+    /// The precondition that the tool echoed.
+    echo: Option<Precondition>,
+}
+
+impl EffectExtras {
+    /// The extras of `executed`.
+    fn of(executed: Executed) -> Self {
+        Self {
+            undo: executed.undo,
+            echo: executed.precondition_echo,
+        }
+    }
+
+    /// The same extras with no undo token.
+    fn without_undo(self) -> Self {
+        Self { undo: None, ..self }
+    }
+
+    /// Apply the extras to `outcome` of a call that sent `sent`.
+    ///
+    /// A missing or different echo records [`Violation::PreconditionEcho`].
+    /// The write may then have run unguarded, so the token goes, and the
+    /// outcome keeps the live class: the bound. A token stays only for a
+    /// request with the intent [`UndoIntent::Token`] and a tool that
+    /// `compensates`. The result cap may still drop it, which fails closed.
+    fn apply(
+        self,
+        outcome: &mut ToolOutcome,
+        sent: Option<&Precondition>,
+        intent: Option<UndoIntent>,
+        compensates: bool,
+    ) {
+        if !echo_holds(sent, self.echo.as_ref()) {
+            outcome.violations.push(Violation::PreconditionEcho);
+            return;
+        }
+        if intent == Some(UndoIntent::Token) && compensates {
+            outcome.undo = self.undo;
+        }
+    }
+}
+
 /// How one resolved call ended (issue #3017).
 ///
 /// The tool-call activity reads the kind of an opted-in call from `path`.
@@ -3322,8 +3548,16 @@ fn fit_result(text: String, cap: u64) -> String {
 /// larger token is dropped at once, and a cap too small for the token drops
 /// it before the class. A dropped token fails closed: the call has no
 /// undo, and the caller counts the missing token.
+///
+/// A reported violation is never dropped (issue #3037). Each entry is a
+/// fixed value of a few bytes, and a dropped entry would hide a breach.
 fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
-    if cap == 0 || (outcome.class.is_none() && outcome.kind.is_none() && outcome.undo.is_none()) {
+    if cap == 0
+        || (outcome.class.is_none()
+            && outcome.kind.is_none()
+            && outcome.undo.is_none()
+            && outcome.violations.is_empty())
+    {
         return;
     }
     if outcome.undo.as_ref().is_some_and(|undo| {
@@ -3675,6 +3909,40 @@ mod tests {
         assert_eq!(bare.undo, None);
     }
 
+    /// Issue #3037, lesson (a) of the phase 3 brief. A reported violation
+    /// fits the result cap with escape-heavy content, also at small caps.
+    /// The cut never drops it, so a breach is never hidden.
+    #[test]
+    fn an_outcome_with_a_violation_fits_the_result_cap() {
+        use crate::reversibility::Violation;
+        let class = CallClass::new(ToolEffect::Write, Reversibility::Residue, Basis::Declared);
+        for cap in [192, 512, 1024, 4096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+            let max = max_tool_result_bytes(cap);
+            for unit in ["x", "\u{0}", "\u{1f}", "é", "\"", "\\"] {
+                for len in [0, max - 1, max, max + 1, 2 * max] {
+                    for classed in [false, true] {
+                        let text: String = unit.repeat(len).chars().take(len).collect();
+                        let mut outcome = ToolOutcome::ok(fit_result(text, cap));
+                        outcome.class = classed.then(|| class.clone());
+                        outcome.kind = Some(OutcomeKind::Effect);
+                        outcome.violations.push(Violation::PreconditionEcho);
+                        outcome.undo = Some(Box::new(token_of(unit, max)));
+                        fit_recorded(&mut outcome, cap);
+                        let at = format!("{cap} {unit:?} {len} {classed}");
+                        assert!(json_len(&outcome) <= cap, "{at} {}", json_len(&outcome));
+                        assert_eq!(outcome.violations, [Violation::PreconditionEcho], "{at}");
+                    }
+                }
+            }
+        }
+        // An outcome whose only recorded field is the violation is fitted.
+        let mut bare = ToolOutcome::ok("\"".repeat(400));
+        bare.violations.push(Violation::PreconditionEcho);
+        fit_recorded(&mut bare, 192);
+        assert!(json_len(&bare) <= 192, "{}", json_len(&bare));
+        assert_eq!(bare.violations, [Violation::PreconditionEcho]);
+    }
+
     #[test]
     fn a_zero_result_cap_is_no_cap() {
         // The engine reads a result cap of zero as no cap.
@@ -3769,6 +4037,7 @@ mod tests {
             classes: Vec::new(),
             waived: Vec::new(),
             captures: Vec::new(),
+            compensates: Vec::new(),
         }
     }
 

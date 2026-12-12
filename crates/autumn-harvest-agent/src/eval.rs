@@ -180,7 +180,8 @@ pub use anonymise::{
 use crate::workflow::{
     WORKFLOW_NAME, agent_approval_notice_info, agent_authorization_notice_info, agent_deliver_info,
     agent_discover_peers_info, agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info,
-    agent_tool_call_info, agent_tool_capture_info, agent_tool_reconcile_info,
+    agent_tool_call_info, agent_tool_capture_info, agent_tool_effect_info,
+    agent_tool_reconcile_info,
 };
 
 /// The stub of a reconcile. An evaluation runs no tool, so a reconcile
@@ -1085,6 +1086,8 @@ async fn run_with_routes(
         .mock_child_workflow(WORKFLOW_NAME, children)
         .mock_activity(agent_discover_peers_info().name, peers)
         .mock_activity(agent_model_turn_info().name, model)
+        // A guarded write answers from the same recording (issue #3037).
+        .mock_activity(agent_tool_effect_info().name, tool.clone())
         .mock_activity(agent_tool_call_info().name, tool)
         .mock_activity(agent_memory_snapshot_info().name, snapshot);
     env = stubbed(env);
@@ -1637,6 +1640,12 @@ struct Effects {
     peers: Vec<RecordedPeers>,
 }
 
+/// Whether the activity `name` runs one tool call: `agent_tool_call`, or
+/// `agent_tool_effect` for a guarded write (issue #3037).
+fn is_tool_call(name: &str) -> bool {
+    name == agent_tool_call_info().name || name == agent_tool_effect_info().name
+}
+
 impl Effects {
     /// Record the `output` of the `scheduled` activity, when it is a tool
     /// call, a snapshot or a peer lookup. `root` is the run id of the root
@@ -1650,7 +1659,7 @@ impl Effects {
         let Some((name, input)) = scheduled else {
             return Ok(());
         };
-        if name == agent_tool_call_info().name {
+        if is_tool_call(name) {
             let outcome = decode(output.clone()).map_err(EvalError::Undecodable)?;
             self.tools.push(recorded_tool(input, Ok(outcome), root)?);
         } else if name == agent_discover_peers_info().name {
@@ -1675,7 +1684,7 @@ impl Effects {
         root: Option<&str>,
     ) -> Result<(), EvalError> {
         match scheduled {
-            Some((name, input)) if name == agent_tool_call_info().name => {
+            Some((name, input)) if is_tool_call(name) => {
                 self.tools.push(recorded_tool(input, Err(error), root)?);
             }
             Some((name, _)) if name == agent_memory_snapshot_info().name => {
@@ -2350,6 +2359,7 @@ mod tests {
             classes: Vec::new(),
             waived: Vec::new(),
             captures: Vec::new(),
+            compensates: Vec::new(),
         }
     }
 
