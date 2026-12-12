@@ -1411,6 +1411,91 @@ pub const fn after_failure(retryable: bool, inverse_idempotent: bool) -> AfterFa
     }
 }
 
+/// Whether a recorded `status` is a success of a compensation pass (V22,
+/// issue #3041).
+///
+/// A success leaves the effect of its call gone or fenced out: `Restored`,
+/// `AlreadyRestored`, `Fenced` and `NotLanded`. Each other status is not a
+/// success, `InDoubt` and an unknown status included. The newest-first
+/// pass stops at such a status, so no older step compensates after it.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn compensated(status: Compensation) -> bool {
+    match status {
+        Compensation::Restored
+        | Compensation::AlreadyRestored
+        | Compensation::Fenced
+        | Compensation::NotLanded => true,
+        Compensation::Expired
+        | Compensation::Conflict
+        | Compensation::Erased
+        | Compensation::NeedsAuthorization
+        | Compensation::Refused
+        | Compensation::RefusedOpen
+        | Compensation::Unsupported
+        | Compensation::InDoubt
+        | Compensation::Unknown => false,
+    }
+}
+
+/// The state of one newest-first compensation pass (V22, issue #3041).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Pass {
+    /// Each status so far is a success. The next older step compensates.
+    Running,
+    /// A status that is not a success stopped the pass. No older step
+    /// compensates.
+    Stopped,
+}
+
+/// The state of a pass after the status of one more step (V22, issue
+/// #3041).
+///
+/// The pass reads the steps of its suffix newest first. It stops at the
+/// first status that is not a success, and it never runs again after that.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn pass_step(pass: Pass, status: Compensation) -> Pass {
+    match pass {
+        Pass::Stopped => Pass::Stopped,
+        Pass::Running => {
+            if compensated(status) {
+                Pass::Running
+            } else {
+                Pass::Stopped
+            }
+        }
+    }
+}
+
+/// Whether a pass in state `pass` compensates its next older step (V22,
+/// issue #3041).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn pass_runs(pass: Pass) -> bool {
+    match pass {
+        Pass::Running => true,
+        Pass::Stopped => false,
+    }
+}
+
+/// Whether a backward undo back to a step of unit `step_unit` is admitted
+/// in the current unit `unit` at `phase` (V22, issue #3041).
+///
+/// Only an open unit takes a backward undo, and only for its own steps. A
+/// pivot commits the unit, and a later unit has a higher number. So no
+/// backward compensation follows a pivot. The workflow then refuses the
+/// undo with `unit_committed`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> bool {
+    step_unit == unit
+        && match phase {
+            Phase::Open => true,
+            Phase::Committed | Phase::Breached => false,
+        }
+}
+
 /// Whether `fence` is a remote fence (O16, issue #3039).
 ///
 /// Only `VersionCas` and `KeyedCreate` fence a target outside the harness.
@@ -3213,5 +3298,84 @@ mod unknown_tests {
         assert!(cleared.ask_once);
         let released = fold_pending(cleared, PendingEvent::Approved);
         assert!(!gates(&released));
+    }
+}
+
+/// The pass kernel of a live undo (V22, issue #3041). Section 7 of
+/// `docs/design/DESIGN-2972-3-compensation.md` states V22.
+#[cfg(test)]
+mod pass_tests {
+    use super::{Compensation, Pass, compensated, pass_runs, pass_step, undo_allowed};
+    use crate::reversibility::Phase;
+
+    /// Each status, in the order of the enum.
+    const STATUSES: [Compensation; 13] = [
+        Compensation::Restored,
+        Compensation::AlreadyRestored,
+        Compensation::Fenced,
+        Compensation::NotLanded,
+        Compensation::Expired,
+        Compensation::Conflict,
+        Compensation::Erased,
+        Compensation::NeedsAuthorization,
+        Compensation::Refused,
+        Compensation::RefusedOpen,
+        Compensation::Unsupported,
+        Compensation::InDoubt,
+        Compensation::Unknown,
+    ];
+
+    /// Only the four statuses that leave the effect gone or fenced out are
+    /// a success. `InDoubt` and an unknown status are not.
+    #[test]
+    fn only_a_gone_or_fenced_effect_is_a_success() {
+        let successes: Vec<Compensation> = STATUSES
+            .into_iter()
+            .filter(|status| compensated(*status))
+            .collect();
+        assert_eq!(
+            successes,
+            [
+                Compensation::Restored,
+                Compensation::AlreadyRestored,
+                Compensation::Fenced,
+                Compensation::NotLanded,
+            ]
+        );
+    }
+
+    /// The pass runs while each status is a success, stops at the first
+    /// other status, and never runs again after it.
+    #[test]
+    fn the_pass_stops_at_the_first_failure_for_good() {
+        for first in STATUSES {
+            for second in STATUSES {
+                let pass = pass_step(pass_step(Pass::Running, first), second);
+                assert_eq!(
+                    pass_runs(pass),
+                    compensated(first) && compensated(second),
+                    "{first:?} {second:?}"
+                );
+                assert_eq!(pass_step(Pass::Stopped, first), Pass::Stopped);
+            }
+        }
+        assert!(pass_runs(Pass::Running));
+        assert!(!pass_runs(Pass::Stopped));
+    }
+
+    /// Only an open unit admits a backward undo, and only of its own steps.
+    #[test]
+    fn no_backward_undo_follows_a_pivot() {
+        for phase in [Phase::Open, Phase::Committed, Phase::Breached] {
+            for step_unit in 0..3 {
+                for unit in 0..3 {
+                    assert_eq!(
+                        undo_allowed(step_unit, unit, phase),
+                        step_unit == unit && phase == Phase::Open,
+                        "{step_unit} {unit} {phase:?}"
+                    );
+                }
+            }
+        }
     }
 }

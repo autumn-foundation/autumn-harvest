@@ -528,6 +528,38 @@ again, or escalates it.
   and their statuses. It holds no requester text, so a prompt cannot enter
   through it. The model then does not build on state that is gone.
 
+**As built (#3041).**
+
+- `reversibility/registry.rs` holds the fold. Each recorded outcome with
+  a token adds an entry of refs: round, position, call id, step, unit,
+  and whether the token has a `valid_until`. The token stays in history.
+- The run reads the undo signal of each entry before each turn, next to
+  the steers. A person can send it while the run waits on an approval.
+  Several requests in one read take the oldest named step.
+- `kernel::undo_allowed` needs the named step in the current unit, and
+  that unit `Open`. A unit number only goes up, so each newer entry is in
+  the same unit. Any other case refuses the whole undo with
+  `unit_committed`.
+- `kernel::compensated` is the success test of the pass: `Restored`,
+  `AlreadyRestored`, `Fenced` and `NotLanded`. `NotLanded` is a success,
+  because nothing landed to undo. Its later readback is issue #3042 work.
+- `kernel::pass_step` stops the pass for good at the first other status.
+  A settled entry keeps its recorded status and runs nothing. An entry
+  with no `valid_until` gives `Expired` and runs nothing.
+- The workflow clock is not read. The activity clock checks a past
+  `valid_until`, as #3033 decides.
+- The compensate input is `{root, call}` with this execution as the root,
+  so a live undo of a fan-out child names the child run. A failed,
+  timed-out or unscheduled activity reads `InDoubt`.
+- A probe end is a run with `task.probe`, and a fork end is a run with
+  `task.draw`. Each one compensates back to the oldest open entry when the
+  run ends normally. A failed run and a cancel compensate nothing.
+- The note names at most 16 calls one by one, and counts the rest. A call
+  id with other characters reads as its round and position. A recorded
+  code that is not a fixed harness code reads as a plain refusal.
+- Strict replay reads an undo signal that the run never drained as
+  unconsumed history. This holds for any signal name.
+
 **Workspace undo.**
 
 - A suffix undo of workspace calls is one guarded head move. The guard is

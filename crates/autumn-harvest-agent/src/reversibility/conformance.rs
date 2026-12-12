@@ -16,8 +16,8 @@
 //! - an undo after a concurrent write gives `Conflict` and keeps the bytes
 //!   of the other writer (R25);
 //! - a write that checks the version and then writes in a second step
-//!   loses the race inside the call, so the kit reads the bytes of the tool
-//!   in place of the bytes of the other writer;
+//!   loses the race inside the call. The kit then reads the bytes of the
+//!   tool in place of the bytes of the other writer;
 //! - after an undo, the same forward runs again and fails (V18).
 //!
 //! A fixture that skips the atomic check fails one of these scenarios. The

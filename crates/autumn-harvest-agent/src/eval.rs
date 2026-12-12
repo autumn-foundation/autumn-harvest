@@ -180,8 +180,8 @@ pub use anonymise::{
 use crate::workflow::{
     WORKFLOW_NAME, agent_approval_notice_info, agent_authorization_notice_info, agent_deliver_info,
     agent_discover_peers_info, agent_loop_info, agent_memory_snapshot_info, agent_model_turn_info,
-    agent_tool_call_info, agent_tool_capture_info, agent_tool_effect_info,
-    agent_tool_reconcile_info,
+    agent_tool_call_info, agent_tool_capture_info, agent_tool_compensate_info,
+    agent_tool_effect_info, agent_tool_reconcile_info,
 };
 
 /// The stub of a reconcile. An evaluation runs no tool, so a reconcile
@@ -202,6 +202,19 @@ fn no_reconcile(_request: Value) -> Result<Value, String> {
 )]
 fn no_capture(_request: Value) -> Result<Value, String> {
     Err(NOT_RUN.to_owned())
+}
+
+/// The stub of a compensate (issue #3041). An evaluation runs no tool and
+/// has no source reader, so the inverse never runs. The token stays open,
+/// and the pass stops there.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "the mock of an activity takes its input by value"
+)]
+fn no_compensate(_request: Value) -> Result<Value, String> {
+    let refused =
+        crate::reversibility::Compensated::refused(crate::reversibility::UNDO_SOURCE_MISSING);
+    serde_json::to_value(refused).map_err(|err| err.to_string())
 }
 
 /// The error text of the stub outcome. A candidate call with no recorded
@@ -1959,10 +1972,11 @@ fn align_call_ids(
 /// number of tool calls. The engine cap guards against an endless loop. The
 /// turn cap already bounds this loop, so the harness lifts the cap.
 /// `env` with the stub of each activity that an evaluation never runs: the
-/// reconcile, the capture and the three notices.
+/// reconcile, the capture, the compensate and the three notices.
 fn stubbed(env: WorkflowTestEnv) -> WorkflowTestEnv {
     env.mock_activity(agent_tool_reconcile_info().name, no_reconcile)
         .mock_activity(agent_tool_capture_info().name, no_capture)
+        .mock_activity(agent_tool_compensate_info().name, no_compensate)
         .mock_activity(agent_deliver_info().name, |_report| Ok(Value::Null))
         .mock_activity(agent_approval_notice_info().name, |_call| Ok(Value::Null))
         .mock_activity(agent_authorization_notice_info().name, |_wait| {

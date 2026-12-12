@@ -79,7 +79,7 @@
 //!   `ClearAll`. A person's `NotLanded` sets `ask_once`, which only an
 //!   approval clears. The fold keeps at most four entries.
 //!
-//! Phase 3 adds V17, V18 and V20 of section 7 of
+//! Phase 3 adds V17, V18, V20 and V22 of section 7 of
 //! `docs/design/DESIGN-2972-3-compensation.md` (issue #3035):
 //!
 //! - V17. The effect key preimage `key_preimage` is injective over
@@ -100,6 +100,11 @@
 //!   token, and a re-run of an inverse that is not idempotent.
 //!   `after_failure` retries only a transient failure of an idempotent
 //!   inverse. Issue #2975 owns an attempt with no recorded result.
+//! - V22. A compensation pass is newest first and stops at the first
+//!   status that is not a success (issue #3041). `pass_step` never runs
+//!   again after a stop, so a step runs only after a success of each newer
+//!   step. `undo_allowed` admits a backward undo only in an open unit and
+//!   only for its own steps, so no backward compensation follows a pivot.
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -3579,6 +3584,208 @@ pub proof fn theorem_a_plain_inverse_runs_at_most_once(earlier_starts: u32, retr
 {
 }
 
+
+/// `crate::reversibility::kernel::Pass`: the state of one newest-first
+/// compensation pass.
+pub enum Pass {
+    Running,
+    Stopped,
+}
+
+impl Clone for Pass {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Pass {}
+
+/// A status is a success of a pass (V22): the effect of its call is gone
+/// or fenced out.
+pub open spec fn spec_compensated(status: Compensation) -> bool {
+    status == Compensation::Restored || status == Compensation::AlreadyRestored
+        || status == Compensation::Fenced || status == Compensation::NotLanded
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs compensated
+pub fn compensated(status: Compensation) -> (r: bool)
+    ensures
+        r == spec_compensated(status),
+{
+    match status {
+        Compensation::Restored
+        | Compensation::AlreadyRestored
+        | Compensation::Fenced
+        | Compensation::NotLanded => true,
+        Compensation::Expired
+        | Compensation::Conflict
+        | Compensation::Erased
+        | Compensation::NeedsAuthorization
+        | Compensation::Refused
+        | Compensation::RefusedOpen
+        | Compensation::Unsupported
+        | Compensation::InDoubt
+        | Compensation::Unknown => false,
+    }
+}
+
+/// The state of a pass after the status of one more step (V22).
+pub open spec fn spec_pass_step(pass: Pass, status: Compensation) -> Pass {
+    if pass == Pass::Running && spec_compensated(status) {
+        Pass::Running
+    } else {
+        Pass::Stopped
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs pass_step
+pub fn pass_step(pass: Pass, status: Compensation) -> (r: Pass)
+    ensures
+        r == spec_pass_step(pass, status),
+{
+    match pass {
+        Pass::Stopped => Pass::Stopped,
+        Pass::Running => {
+            if compensated(status) {
+                Pass::Running
+            } else {
+                Pass::Stopped
+            }
+        }
+    }
+}
+
+/// A pass in this state compensates its next older step (V22).
+pub open spec fn spec_pass_runs(pass: Pass) -> bool {
+    pass == Pass::Running
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs pass_runs
+pub fn pass_runs(pass: Pass) -> (r: bool)
+    ensures
+        r == spec_pass_runs(pass),
+{
+    match pass {
+        Pass::Running => true,
+        Pass::Stopped => false,
+    }
+}
+
+/// A backward undo back to a step of `step_unit` is admitted in the
+/// current unit (V22).
+pub open spec fn spec_undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> bool {
+    step_unit == unit && phase == Phase::Open
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs undo_allowed
+pub fn undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> (r: bool)
+    ensures
+        r == spec_undo_allowed(step_unit, unit, phase),
+{
+    step_unit == unit && match phase {
+        Phase::Open => true,
+        Phase::Committed | Phase::Breached => false,
+    }
+}
+
+/// The state of a pass after the statuses of its steps, newest first.
+pub open spec fn spec_pass(pass: Pass, statuses: Seq<Compensation>) -> Pass
+    decreases statuses.len(),
+{
+    if statuses.len() == 0 {
+        pass
+    } else {
+        spec_pass(spec_pass_step(pass, statuses[0]), statuses.drop_first())
+    }
+}
+
+/// V22. A stopped pass stays stopped after any run of statuses.
+pub proof fn lemma_a_stopped_pass_stays_stopped(statuses: Seq<Compensation>)
+    ensures
+        spec_pass(Pass::Stopped, statuses) == Pass::Stopped,
+    decreases statuses.len(),
+{
+    if statuses.len() > 0 {
+        lemma_a_stopped_pass_stays_stopped(statuses.drop_first());
+    }
+}
+
+/// V22. Only the four statuses that leave the effect gone or fenced out
+/// are a success. `InDoubt`, a source failure and an unknown status are
+/// not.
+pub proof fn theorem_only_a_gone_or_fenced_effect_is_a_success()
+    ensures
+        spec_compensated(Compensation::Restored),
+        spec_compensated(Compensation::NotLanded),
+        !spec_compensated(Compensation::InDoubt),
+        !spec_compensated(Compensation::Conflict),
+        !spec_compensated(Compensation::Expired),
+        !spec_compensated(Compensation::RefusedOpen),
+        !spec_compensated(Compensation::NeedsAuthorization),
+        !spec_compensated(Compensation::Unknown),
+{
+}
+
+/// V22. The pass reaches the step at index `i` of its newest-first suffix
+/// only when every newer step gave a success.
+pub proof fn theorem_a_step_runs_only_after_newer_successes(
+    statuses: Seq<Compensation>,
+    i: int,
+    j: int,
+)
+    requires
+        0 <= j < i <= statuses.len(),
+        spec_pass_runs(spec_pass(Pass::Running, statuses.take(i))),
+    ensures
+        spec_compensated(statuses[j]),
+    decreases i,
+{
+    let rest = statuses.drop_first();
+    assert(statuses.take(i).drop_first() =~= rest.take(i - 1));
+    if !spec_compensated(statuses[0]) {
+        lemma_a_stopped_pass_stays_stopped(rest.take(i - 1));
+    } else if j > 0 {
+        assert(rest[j - 1] == statuses[j]);
+        theorem_a_step_runs_only_after_newer_successes(rest, i - 1, j - 1);
+    }
+}
+
+/// V22. After the first status that is not a success, no older step of the
+/// suffix compensates.
+pub proof fn theorem_no_step_runs_after_a_failure(statuses: Seq<Compensation>, j: int, i: int)
+    requires
+        0 <= j < i <= statuses.len(),
+        !spec_compensated(statuses[j]),
+    ensures
+        !spec_pass_runs(spec_pass(Pass::Running, statuses.take(i))),
+{
+    if spec_pass_runs(spec_pass(Pass::Running, statuses.take(i))) {
+        theorem_a_step_runs_only_after_newer_successes(statuses, i, j);
+    }
+}
+
+/// V22. No backward compensation follows a pivot. A P or an R step commits
+/// an open unit, and an approved boundary opens a unit with a higher
+/// number. Either one refuses the undo of an earlier step.
+pub proof fn theorem_no_backward_undo_follows_a_pivot(
+    seq: u32,
+    pivot: Role,
+    violation: bool,
+)
+    requires
+        pivot == Role::P || pivot == Role::R,
+        seq < u32::MAX,
+    ensures
+        !spec_undo_allowed(seq, seq, spec_settle(Phase::Open, Some(pivot), violation)),
+        !spec_undo_allowed(seq, spec_strike(seq, true), Phase::Open),
+        spec_undo_allowed(seq, seq, Phase::Open),
+        !spec_undo_allowed(seq, seq, Phase::Committed),
+        !spec_undo_allowed(seq, seq, Phase::Breached),
+{
+}
 
 /// `crate::reversibility::Fence`: the fence of a target. `Unknown` is the
 /// catch-all of the wire.

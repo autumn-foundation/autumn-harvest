@@ -178,6 +178,9 @@ mod reconcile;
 mod reconcile_tests;
 #[cfg(test)]
 mod refused_tests;
+pub(crate) mod registry;
+#[cfg(all(test, feature = "sqlite"))]
+mod registry_tests;
 #[cfg(test)]
 mod rerun_tests;
 #[cfg(test)]
@@ -237,6 +240,7 @@ pub use pending::{
 };
 pub(crate) use reconcile::{Found, found, merged};
 pub use reconcile::{ReconcileRequest, Reconciled};
+pub use registry::{UNDO_NOTE_HEAD, UNIT_COMMITTED};
 #[cfg(test)]
 pub(crate) use turn::UNCLASSIFIED;
 pub(crate) use turn::{

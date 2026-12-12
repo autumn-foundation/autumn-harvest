@@ -1662,6 +1662,7 @@ change.
 | `agent_tool_reconcile` | An error stub, so the call stays unresolved. No tool runs. |
 | `agent_tool_capture` | An error stub, so a captured call is refused. No tool runs. |
 | `agent_tool_effect` | The recorded outcome of the same call, as for `agent_tool_call`. No tool runs. |
+| `agent_tool_compensate` | A stub that gives `undo_source_missing`, so the token stays open and the undo stops. No inverse runs. |
 | `agent_memory_snapshot` | The recorded snapshot, or an empty one. |
 | `agent_deliver` | A stub. No report leaves the harness. |
 | `agent_approval_notice` | A stub. No notice leaves the harness. |
@@ -4897,6 +4898,37 @@ repeat under the undo key changes nothing.
 
 The source reader ships with issue #3046. Until then each compensation
 gives `Refused { code: "undo_source_missing" }`, and the token stays open.
+
+### Live undo and the registry (phase 3)
+
+A run that passed the phase 3 patch keeps a registry of each call whose
+recorded outcome holds an undo token (issue #3041). The workflow rebuilds
+it from history, so nothing new is recorded for it.
+
+- Undo one call of a live run with the signal
+  `reversibility::undo_signal(round, position, call_id)` and an
+  `UndoRequest` payload. The run reads it before its next turn. Issue
+  #3045 adds the `undo` answer routes. Until then an embedder sends the
+  signal through the engine.
+- The undo covers the suffix from the newest call with a token back to
+  the named call. It runs newest first, one `agent_tool_compensate` for
+  each open token, and stops at the first status that is not a success.
+  Only `Restored`, `AlreadyRestored`, `Fenced` and `NotLanded` are a
+  success.
+- The undo needs the unit of the named call to be open. After a pivot,
+  or in a later unit, the whole undo is refused with
+  `Refused { code: "unit_committed" }`, and no inverse runs.
+- A token with no `valid_until` gives `Expired` and runs nothing. A
+  settled token never compensates again.
+- Before the next turn, the model reads a fixed-text note that starts
+  with `reversibility::UNDO_NOTE_HEAD`. It names each call that the undo
+  reached and its status, never the requester.
+- The end of a probe or of a draw compensates each open token the same
+  way, newest first. A cancel alone compensates nothing.
+
+The registry lives in one run or one durable op. An undo signal that
+arrives after the last turn stays unread. The post-terminal route of issue
+#3049 covers that case.
 
 ### Remote fences (phase 3)
 

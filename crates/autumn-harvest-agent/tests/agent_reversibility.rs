@@ -10360,3 +10360,230 @@ mod conformance {
         );
     }
 }
+
+/// Issue #3041. The registry of a live run and the `tool_undo` signal.
+///
+/// The workflow folds its registry from the recorded outcomes that hold a
+/// token. A `tool_undo` that arrives before a turn undoes the suffix from
+/// the newest open step back to the named step, newest first. The model
+/// reads a fixed-text note before its next turn. A lib test in
+/// `src/reversibility/registry_tests.rs` runs the inverses, because only a
+/// crate test can install a source reader before issue #3046.
+#[cfg(feature = "sqlite")]
+mod live_undo {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::message::{ChatMessage, ChatRole, ContentPart};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        CompensationStatus, Executed, Inverse, TargetRef, UNDO_NOTE_HEAD, UNIT_COMMITTED,
+        UndoRequest, UndoToken, undo_signal,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, Approval, RevMode, Rule, Tool, ToolContext,
+        ToolEffect, ToolRules, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use crate::capture::{assert_replays, fresh_db, scheduled_count};
+    use crate::common::{ScriptedModel, answer, calls, runtime};
+
+    /// The name of the compensate activity in a history.
+    const COMPENSATE: &str = "agent_tool_compensate";
+
+    /// An app `Write` tool that returns a token for each call and counts
+    /// each inverse.
+    #[derive(Debug, Default)]
+    struct Undoable {
+        inverses: AtomicUsize,
+    }
+
+    impl Tool for Undoable {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the record."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({"written": true}))))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let target = TargetRef::new("record:1").expect("a short target");
+            let until = Timestamp::now() + SignedDuration::from_hours(1);
+            let token =
+                UndoToken::new(ctx.effect_key(), target, Inverse::Restore).with_valid_until(until);
+            let executed = Executed::new(json!({"written": true})).with_undo(token);
+            Box::pin(std::future::ready(Ok(executed)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            _token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            self.inverses.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+        }
+    }
+
+    /// A `ReadOnly` tool that a person approves. The run waits on it, so a
+    /// test can send an undo while the run is live.
+    fn pause() -> Arc<dyn Tool> {
+        Arc::new(autumn_harvest_agent::FnTool::new(
+            "pause",
+            "Wait for a person.",
+            json!({"type": "object"}),
+            |_input| async { Ok(json!("resumed")) },
+        ))
+    }
+
+    /// One write, one paused call, then an answer.
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({}))], 1),
+            calls(&[("p1", "pause", json!({}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    fn harness(model: &Arc<ScriptedModel>, tool: &Arc<Undoable>) -> AgentHarness {
+        AgentHarness::new(Arc::clone(model) as Arc<dyn autumn_harvest_agent::AgentModel>)
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .tool(pause())
+            .policy(Arc::new(
+                ToolRules::new()
+                    .effect(ToolEffect::Write, Rule::Allow)
+                    .tool("pause", Rule::Ask),
+            ))
+            .reversibility_ceiling(RevMode::Shadow)
+            .expect("the ceiling is allowed")
+    }
+
+    fn task(reversibility: Option<RevMode>) -> AgentTask {
+        let mut task = AgentTask::new("write the record");
+        task.reversibility = reversibility;
+        task
+    }
+
+    /// The text of the last message of `messages`, when it is a user text.
+    fn last_user_text(messages: &[ChatMessage]) -> Option<String> {
+        let last = messages.last()?;
+        if last.role != ChatRole::User {
+            return None;
+        }
+        last.content.iter().find_map(|part| match part {
+            ContentPart::Text(text) => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    /// Run the task, send `tool_undo` for `w1` while the run waits on the
+    /// approval of `p1`, then approve it. Returns the history.
+    async fn run_with_undo(
+        db: &std::path::Path,
+        harness: AgentHarness,
+        task: &AgentTask,
+    ) -> (
+        autumn_harvest::ExecutionId,
+        Vec<autumn_harvest::event::WorkflowEvent>,
+    ) {
+        let mut rt = runtime(db, harness);
+        let exec = sqlite::start(&mut rt, task).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the run waits on the approval of the pause");
+        };
+        assert!(signal.starts_with("tool_approval:"), "{signal}");
+        let request = serde_json::to_value(UndoRequest::new().requested_by("ops")).unwrap();
+        rt.send_signal(exec, &undo_signal(0, 0, "w1"), request)
+            .unwrap();
+        sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        (exec, rt.load_history(exec).unwrap())
+    }
+
+    /// Issue #3041, the failing test first. A live undo appends the
+    /// fixed-text note, and the model reads it before its next turn.
+    ///
+    /// Phase 1 record row 5, the phase 3 half: the write is a pivot under
+    /// the class clamp, so it commits its unit. The undo then gets
+    /// `unit_committed`, and no inverse runs. The note names the call ref
+    /// and the status only, never the requester.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_note_reaches_the_model_before_the_next_turn() {
+        let (_dir, db) = fresh_db();
+        let model = model();
+        let tool = Arc::new(Undoable::default());
+        let task = task(Some(RevMode::Shadow));
+        let (exec, events) = run_with_undo(&db, harness(&model, &tool), &task).await;
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3, "three turns ran");
+        assert_eq!(
+            last_user_text(&requests[1].messages),
+            None,
+            "no note before the undo arrived"
+        );
+        let note = last_user_text(&requests[2].messages).expect("a note before the third turn");
+        assert!(note.starts_with(UNDO_NOTE_HEAD), "{note}");
+        assert!(note.contains("w1"), "{note}");
+        assert!(note.contains(UNIT_COMMITTED), "{note}");
+        assert!(!note.contains("ops"), "the note holds no requester: {note}");
+        assert_eq!(scheduled_count(&events, COMPENSATE), 0);
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 0);
+        let replay_model = ScriptedModel::new(Vec::new());
+        assert_replays(harness(&replay_model, &tool), exec, events).await;
+    }
+
+    /// A run with no opt-in never reads a `tool_undo`. Its model sees no
+    /// note, and its history schedules no compensate.
+    ///
+    /// The signal stays unread in history. A strict replay counts an unread
+    /// signal as history that the run did not consume, for any signal name.
+    /// So this case checks the recorded commands, not a strict replay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_with_no_opt_in_ignores_a_tool_undo() {
+        let (_dir, db) = fresh_db();
+        let model = model();
+        let tool = Arc::new(Undoable::default());
+        let (_exec, events) = run_with_undo(&db, harness(&model, &tool), &task(None)).await;
+        let requests = model.requests();
+        assert_eq!(requests.len(), 3, "three turns ran");
+        assert_eq!(last_user_text(&requests[2].messages), None);
+        assert_eq!(scheduled_count(&events, COMPENSATE), 0);
+        assert!(
+            events.iter().all(|event| !matches!(
+                event,
+                autumn_harvest::event::WorkflowEvent::MarkerRecorded { name, .. }
+                    if name.contains("reversibility")
+            )),
+            "a run with no opt-in records no reversibility marker"
+        );
+    }
+}

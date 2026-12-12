@@ -76,20 +76,22 @@ use crate::message::{
     ChatMessage, ChatRole, ContentPart, RunId, StopReason, TokenUsage, ToolCall, ToolDefinition,
 };
 use crate::policy::ToolDecision;
-use crate::reversibility::kernel::{self, Gate};
+use crate::reversibility::kernel::{self, Gate, Pass};
 use crate::reversibility::landing::{Reached, fold, read_kind, sent_unknown};
 use crate::reversibility::made::{self, Made};
 use crate::reversibility::metrics;
 use crate::reversibility::pending::{self, pending_decision};
 use crate::reversibility::pivot::{UnitState, pivot_load};
+use crate::reversibility::registry::{Entry as RegistryEntry, NoteLine, Plan, Registry, undo_note};
 use crate::reversibility::{
-    Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, COMPENSATE_ATTEMPTS, CallClass, CaptureRequest,
-    Captured, Case, Classified, CompensateRequest, Compensated, Demotion, Found, Modifiers,
-    NO_DECISION, OutcomeKind, Own, ReconcileRequest, RevCounters, RevMode, RevRun, RevTurn, Role,
-    RunRules, SPECULATIVE, UNKNOWN_OUTCOME_ATTR, UndoIntent, UnknownCause, Unresolved, Unresolveds,
-    Waiver, WaiverSource, bounds, demote, found, is_demoted, mandate_waivers, merged, native_key,
-    read_capture, read_mode, read_turn, reconcile_signal, refusal_text, rev_call, routes_to_effect,
-    run_rule, segment_waivers, table_term, workflow_run,
+    Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, COMPENSATE_ATTEMPTS, CallClass, CallRef,
+    CaptureRequest, Captured, Case, Classified, CompensateRequest, Compensated, CompensationStatus,
+    Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own, ReconcileRequest, RevCounters,
+    RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE, UNKNOWN_OUTCOME_ATTR, UndoIntent,
+    UndoRequest, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource, bounds, demote,
+    found, is_demoted, mandate_waivers, merged, native_key, read_capture, read_mode, read_turn,
+    reconcile_signal, refusal_text, rev_call, routes_to_effect, run_rule, segment_waivers,
+    table_term, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -509,6 +511,10 @@ pub(crate) struct Tree {
     /// would, but it never gates a call, and no store keeps it. Each run
     /// and each durable op starts it empty. Only the counters read it.
     pub(crate) shadow_pending: Unresolveds,
+    /// The compensation registry of the tree (issue #3041). Only a run that
+    /// passed the phase 3 patch adds to it, so any other run keeps it empty.
+    /// Inline children share it. It is rebuilt from history on replay.
+    pub(crate) registry: Registry,
 }
 
 /// The sender side of durable peer messages (issue #2269).
@@ -863,6 +869,13 @@ async fn drive_tree(
             }
             Err(error) => return Err(error),
         };
+        // A probe end and a fork end compensate each open token of the tree,
+        // newest first (issue #3041). A cancel never reaches this point, so a
+        // cancel alone compensates nothing.
+        let ends = stop != AgentStop::Completed || progress.followup.is_none();
+        if ends && speculative(task) && tree.mode.compensation {
+            end_compensation(ctx, tree).await?;
+        }
         let mut report = progress.report(stop, tree);
         // A probe sends no report (issue #2378). Its answer is for the
         // operator, not for a person.
@@ -959,6 +972,7 @@ fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun
         violations: 0,
         unresolved: Unresolveds::new(),
         shadow_pending: Unresolveds::new(),
+        registry: Registry::default(),
     }
 }
 
@@ -1119,6 +1133,8 @@ pub(crate) async fn run_segment(
                 progress.steers.extend(steers);
             }
         }
+        // The note of a live undo reaches the model in this turn (issue #3041).
+        add_undo_note(ctx, progress, tree).await?;
         // A delegation adds the child usage after a turn. A tree over its cap
         // makes no further call. A run with no delegation never starts a turn
         // over its cap, so this check changes nothing for it.
@@ -3198,6 +3214,7 @@ async fn run_tool(
     let shadow = shadows(tree.mode).then(|| Called::of(&request));
     let (outcome, path) =
         authorized_call(ctx, run, progress, slot, tree.mode, route, &mut request).await?;
+    let (step, call_id) = (request.step, request.call.id.clone());
     // A reconcile gets the request that the workflow dispatched last, with
     // its connect waits (issue #3023).
     let outcome = if reconciles(tree.mode) {
@@ -3207,6 +3224,13 @@ async fn run_tool(
     };
     if let Some(call) = shadow {
         note_shadow(tree, slot, call, &outcome, path);
+    }
+    // A recorded token adds one entry to the registry (issue #3041). Only a
+    // run that passed the phase 3 patch reads it.
+    if let (true, Some(token)) = (tree.mode.compensation, outcome.undo.as_deref()) {
+        let unit = tree.unit.seq;
+        tree.registry
+            .note((slot.round, slot.position), &call_id, step, unit, token);
     }
     Ok((outcome, path))
 }
@@ -3493,6 +3517,182 @@ async fn reconcile_call(ctx: &WorkflowContext, request: ReconcileRequest) -> Res
             | HarvestError::PayloadTooLarge { .. }
             | HarvestError::PayloadTooDeep { .. },
         ) => Ok(Found::Unresolved),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// Adds the note of a live undo to the transcript before a turn.
+///
+/// A run that passed the phase 3 patch reads the undo signal of each entry
+/// of its registry before a turn (issue #3041). The note of an undo then
+/// reaches the model in this turn. An empty registry reads no signal, so a
+/// run with no token records nothing new.
+///
+/// # Errors
+///
+/// Returns the error of [`live_undo`].
+async fn add_undo_note(
+    ctx: &WorkflowContext,
+    progress: &mut Progress,
+    tree: &mut Tree,
+) -> Result<(), String> {
+    if tree.mode.compensation
+        && !tree.registry.is_empty()
+        && let Some(note) = live_undo(ctx, tree).await?
+    {
+        progress
+            .messages
+            .push(ChatMessage::text(ChatRole::User, note));
+    }
+    Ok(())
+}
+
+/// Read the undo signal of each entry of the registry of `tree`, then undo
+/// the suffix back to the oldest named step (issue #3041).
+///
+/// Returns the fixed-text note for the model, or `None` when no request
+/// arrived. Several requests in one read take the oldest named step, so
+/// their suffix covers each of them. A payload that does not decode as an
+/// [`UndoRequest`] undoes nothing. The note never holds the requester.
+///
+/// # Errors
+///
+/// Returns the engine error of a failed drain or of a cancel.
+async fn live_undo(ctx: &WorkflowContext, tree: &mut Tree) -> Result<Option<String>, String> {
+    let mut named: Option<usize> = None;
+    for (index, name) in tree.registry.names() {
+        for payload in ctx
+            .drain_signals_raw(&name)
+            .map_err(|err| err.to_string())?
+        {
+            if serde_json::from_value::<UndoRequest>(payload).is_ok() {
+                named = Some(named.map_or(index, |oldest| oldest.min(index)));
+            } else {
+                tracing::warn!(signal = %name, "an undo payload that does not decode undoes nothing");
+            }
+        }
+    }
+    let Some(named) = named else {
+        return Ok(None);
+    };
+    let (lines, stopped) = compensate_suffix(ctx, tree, named).await?;
+    Ok(Some(undo_note(&lines, stopped)))
+}
+
+/// Compensate each open token of `tree` at a probe end or a fork end
+/// (issue #3041). The suffix runs back to the oldest open token.
+///
+/// # Errors
+///
+/// Returns the engine error of a cancel.
+async fn end_compensation(ctx: &WorkflowContext, tree: &mut Tree) -> Result<(), String> {
+    let Some(oldest) = tree.registry.oldest_open() else {
+        return Ok(());
+    };
+    let (lines, _) = compensate_suffix(ctx, tree, oldest).await?;
+    for line in &lines {
+        tracing::info!(
+            call = %line.call_id,
+            status = ?line.status,
+            "the end of a speculative run compensated a call"
+        );
+    }
+    Ok(())
+}
+
+/// Run the newest-first pass of an undo back to the entry at `named` (V22,
+/// issue #3041).
+///
+/// [`Registry::plan`] refuses the whole undo after a pivot. Otherwise the
+/// pass reads the suffix newest first:
+///
+/// - a settled token runs no compensate again (V20). Its recorded status
+///   stands;
+/// - a token with no bound gives `Expired` and runs nothing (V21);
+/// - each other token runs one `agent_tool_compensate` activity. Its input
+///   holds refs only, with this execution as the root.
+///
+/// The pass stops at the first status that is not a success. Returns the
+/// line of each step that the pass reached, newest first, and whether it
+/// stopped before the end of the suffix.
+///
+/// # Errors
+///
+/// Returns the engine error of a cancel.
+async fn compensate_suffix(
+    ctx: &WorkflowContext,
+    tree: &mut Tree,
+    named: usize,
+) -> Result<(Vec<NoteLine>, bool), String> {
+    let steps = match tree.registry.plan(named, &tree.unit) {
+        Plan::Steps(steps) => steps,
+        Plan::Refused(status) => {
+            let lines = tree
+                .registry
+                .entry(named)
+                .map(|entry| NoteLine::of(entry, status))
+                .into_iter()
+                .collect();
+            return Ok((lines, false));
+        }
+    };
+    let root = ctx.execution_id().to_string();
+    let total = steps.len();
+    let mut lines = Vec::with_capacity(total);
+    let mut pass = Pass::Running;
+    for index in steps {
+        if !kernel::pass_runs(pass) {
+            break;
+        }
+        let Some(entry) = tree.registry.entry(index).cloned() else {
+            continue;
+        };
+        let status = if let Some(settled) = tree.registry.settled(index) {
+            settled
+        } else {
+            let status = if entry.bounded {
+                compensate_entry(ctx, &root, &entry).await?
+            } else {
+                CompensationStatus::Expired
+            };
+            tree.registry.record(index, &status);
+            status
+        };
+        pass = kernel::pass_step(pass, status.kernel());
+        lines.push(NoteLine::of(&entry, status));
+    }
+    let stopped = !kernel::pass_runs(pass) && lines.len() < total;
+    Ok((lines, stopped))
+}
+
+/// Run one `agent_tool_compensate` activity for `entry` in the tree of
+/// `root` and read its status (issue #3041).
+///
+/// A failed, timed-out or unscheduled activity, and a result that does not
+/// decode, read as `InDoubt`. The inverse may have landed, so the token
+/// settles and no compensate runs again.
+///
+/// # Errors
+///
+/// Returns an engine error that is not a failed activity, such as a cancel.
+async fn compensate_entry(
+    ctx: &WorkflowContext,
+    root: &str,
+    entry: &RegistryEntry,
+) -> Result<CompensationStatus, String> {
+    let request = CompensateRequest::new(root, CallRef::new(root, entry.step, &entry.call_id));
+    match ctx
+        .execute_activity::<_, serde_json::Value>(&agent_tool_compensate_info(), request)
+        .await
+    {
+        Ok(result) => Ok(serde_json::from_value::<Compensated>(result)
+            .map_or(CompensationStatus::InDoubt, |ended| ended.status)),
+        Err(
+            HarvestError::ActivityFailed { .. }
+            | HarvestError::Timeout { .. }
+            | HarvestError::PayloadTooLarge { .. }
+            | HarvestError::PayloadTooDeep { .. },
+        ) => Ok(CompensationStatus::InDoubt),
         Err(other) => Err(other.to_string()),
     }
 }
@@ -6328,6 +6528,7 @@ mod tests {
             violations: 0,
             unresolved: Unresolveds::new(),
             shadow_pending: Unresolveds::new(),
+            registry: Registry::default(),
         };
         let ask = ToolDecision::RequireApproval {
             reason: "ask".into(),
@@ -7842,6 +8043,7 @@ mod tests {
             violations: 0,
             unresolved: Unresolveds::new(),
             shadow_pending: Unresolveds::new(),
+            registry: Registry::default(),
         }
     }
 

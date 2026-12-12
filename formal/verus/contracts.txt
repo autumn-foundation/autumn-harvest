@@ -533,6 +533,26 @@ pub proof fn lemma_a_settled_fold_stays_settled(statuses: Seq < Compensation >) 
 pub proof fn theorem_one_settling_status_settles_the_whole_fold(state: TokenState, statuses: Seq < Compensation >, i: int,) requires 0 <= i < statuses.len(), spec_settles(statuses [i]), ensures spec_fold_tokens(state, statuses) == TokenState::Settled, ! spec_may_compensate(spec_fold_tokens(state, statuses), 0, true), decreases statuses.len(),
 pub proof fn theorem_a_carried_fold_equals_the_whole_fold(state: TokenState, earlier: Seq < Compensation >, later: Seq < Compensation >,) ensures spec_fold_tokens(spec_fold_tokens(state, earlier), later) == spec_fold_tokens(state, earlier + later), decreases earlier.len(),
 pub proof fn theorem_a_plain_inverse_runs_at_most_once(earlier_starts: u32, retryable: bool) ensures earlier_starts > 0 ==>! spec_may_compensate(TokenState::Open, earlier_starts, false), spec_may_compensate(TokenState::Open, 0, false), spec_after_failure(retryable, false) == AfterFailure::InDoubt, spec_after_failure(retryable, true) == AfterFailure::Retry ==> retryable,
+pub enum Pass { Running, Stopped, }
+impl Clone for Pass {
+fn clone(& self) -> (r: Self) ensures r ==* self,
+}
+impl Copy for Pass {
+}
+pub open spec fn spec_compensated(status: Compensation) -> bool { status == Compensation::Restored || status == Compensation::AlreadyRestored || status == Compensation::Fenced || status == Compensation::NotLanded }
+pub fn compensated(status: Compensation) -> (r: bool) ensures r == spec_compensated(status),
+pub open spec fn spec_pass_step(pass: Pass, status: Compensation) -> Pass { if pass == Pass::Running && spec_compensated(status) { Pass::Running } else { Pass::Stopped } }
+pub fn pass_step(pass: Pass, status: Compensation) -> (r: Pass) ensures r == spec_pass_step(pass, status),
+pub open spec fn spec_pass_runs(pass: Pass) -> bool { pass == Pass::Running }
+pub fn pass_runs(pass: Pass) -> (r: bool) ensures r == spec_pass_runs(pass),
+pub open spec fn spec_undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> bool { step_unit == unit && phase == Phase::Open }
+pub fn undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> (r: bool) ensures r == spec_undo_allowed(step_unit, unit, phase),
+pub open spec fn spec_pass(pass: Pass, statuses: Seq < Compensation >) -> Pass decreases statuses.len(), { if statuses.len() == 0 { pass } else { spec_pass(spec_pass_step(pass, statuses [0]), statuses.drop_first()) } }
+pub proof fn lemma_a_stopped_pass_stays_stopped(statuses: Seq < Compensation >) ensures spec_pass(Pass::Stopped, statuses) == Pass::Stopped, decreases statuses.len(),
+pub proof fn theorem_only_a_gone_or_fenced_effect_is_a_success() ensures spec_compensated(Compensation::Restored), spec_compensated(Compensation::NotLanded), ! spec_compensated(Compensation::InDoubt), ! spec_compensated(Compensation::Conflict), ! spec_compensated(Compensation::Expired), ! spec_compensated(Compensation::RefusedOpen), ! spec_compensated(Compensation::NeedsAuthorization), ! spec_compensated(Compensation::Unknown),
+pub proof fn theorem_a_step_runs_only_after_newer_successes(statuses: Seq < Compensation >, i: int, j: int,) requires 0 <= j < i <= statuses.len(), spec_pass_runs(spec_pass(Pass::Running, statuses.take(i))), ensures spec_compensated(statuses [j]), decreases i,
+pub proof fn theorem_no_step_runs_after_a_failure(statuses: Seq < Compensation >, j: int, i: int) requires 0 <= j < i <= statuses.len(), ! spec_compensated(statuses [j]), ensures ! spec_pass_runs(spec_pass(Pass::Running, statuses.take(i))),
+pub proof fn theorem_no_backward_undo_follows_a_pivot(seq: u32, pivot: Role, violation: bool,) requires pivot == Role::P || pivot == Role::R, seq < u32::MAX, ensures ! spec_undo_allowed(seq, seq, spec_settle(Phase::Open, Some(pivot), violation)), ! spec_undo_allowed(seq, spec_strike(seq, true), Phase::Open), spec_undo_allowed(seq, seq, Phase::Open), ! spec_undo_allowed(seq, seq, Phase::Committed), ! spec_undo_allowed(seq, seq, Phase::Breached),
 pub enum Fence { None, VersionCas, KeyedCreate, HarnessHistory, Unknown, }
 impl Clone for Fence {
 fn clone(& self) -> (r: Self) ensures r ==* self,
