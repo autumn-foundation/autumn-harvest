@@ -84,12 +84,7 @@ jobs:
       # namespace. The isolation tests then skip, and their code shows as not
       # covered. This step allows the namespace.
       - name: Allow user namespaces for the isolation tests
-        run: |
-          knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          if [ -e "${knob}" ]; then
-            echo "apparmor_restrict_unprivileged_userns was $(cat "${knob}")"
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+        run: cargo xtask ci runner allow-userns
       - name: Run the lib tests under coverage
         run: cargo llvm-cov --branch --no-report -p autumn-harvest --all-features --lib
       - name: Export coverage
@@ -131,11 +126,7 @@ jobs:
           shared-key: coverage-db
           save-if: ${{ github.event_name == 'schedule' }}
       - name: Free runner disk
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
-          sudo docker image prune --all --force > /dev/null 2>&1 || true
-          df -h /
+        run: cargo xtask ci runner free-disk
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked --version "$CARGO_LLVM_COV_VERSION"
       # `show-env` below instruments each later build. The steps after it run
@@ -199,28 +190,12 @@ jobs:
         with:
           pattern: coverage-lcov-*
           path: lcov
+      # A failed test job cuts coverage short. The summary then shows no
+      # verdict.
       - name: Merge and summarize
         env:
           TESTS_PASSED: ${{ needs.unit.result == 'success' && needs.db.result == 'success' }}
-        run: |
-          shopt -s nullglob
-          files=(lcov/*/*.lcov)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "::error::no coverage-lcov-* artifact holds an LCOV file"
-            exit 1
-          fi
-          # A failed test job cuts coverage short. The summary then shows no
-          # verdict.
-          partial=()
-          if [ "$TESTS_PASSED" != "true" ]; then
-            partial=(--partial)
-          fi
-          mkdir -p coverage-report
-          cargo xtask ci coverage merge --output coverage-report/coverage.lcov "${files[@]}"
-          cargo xtask ci coverage summary coverage-report/coverage.lcov "${partial[@]}" \
-            --baseline .github/ci/coverage-baseline.json \
-            --json coverage-report/summary.json --markdown coverage-report/summary.md
-          cat coverage-report/summary.md >> "$GITHUB_STEP_SUMMARY"
+        run: cargo xtask ci coverage report --baseline .github/ci/coverage-baseline.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

@@ -96,77 +96,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+      # The filter is `cargo xtask ci changes`. The cache keeps the xtask
+      # build off the critical path of every run.
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: xtask
       - id: filter
         name: Check whether any non-docs file changed
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="$PR_BASE"; head="$PR_HEAD"
-          else
-            base="$PUSH_BEFORE"; head="${{ github.sha }}"
-          fi
-          # Fall back to the previous commit if base is empty/all-zeros/unknown
-          # (e.g. a brand-new branch push).
-          if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-            base="$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)"
-          fi
-          echo "Comparing ${base}...${head}"
-          echo "base_sha=${base}" >> "$GITHUB_OUTPUT"
-          # A push to trunk-dev decides docs-only against trunk, the last
-          # release, not against the last push. A newer push cancels the run
-          # of an older one. A diff against a docs-only newer push would skip
-          # the tests, and the code of the older push would never run. The
-          # release PR gets no ci.yml run, so this push run is its backstop.
-          # `base_sha` above stays per push, for the issue #794 gate.
-          diff_base="$base"
-          if [ "${{ github.event_name }}" = "push" ] \
-            && [ "${{ github.ref }}" = "refs/heads/trunk-dev" ]; then
-            if git fetch --no-tags origin trunk; then
-              diff_base="$(git rev-parse FETCH_HEAD)"
-              echo "trunk-dev push: deciding docs-only against trunk (${diff_base})"
-            else
-              echo "::warning::could not fetch trunk; deciding docs-only against ${base}"
-            fi
-          fi
-          # --no-renames disables rename detection so a code->docs move surfaces
-          # the deleted source path (setting code=true) instead of a docs-only add.
-          changed="$(git diff --name-only --no-renames "$diff_base" "$head")"
-          echo "Changed files:"
-          echo "$changed"
-          # Docs-only = every changed path matches docs/** or **/*.md. If any
-          # other path is present, we have code changes and must run the matrix.
-          #
-          # Carve-out: `docs/workflow-schema-contract.json` is a checked-in
-          # CONTRACT artifact, not prose. The issue #794 schema gate compares it
-          # against the freshly generated contract, so a baseline-only PR must
-          # still run the matrix — otherwise a hand-edited, stale, or malformed
-          # baseline merges with no comparison at all, defeating the gate.
-          #
-          # Same carve-out for the API contract and the OpenAPI document
-          # generated from it. Both live under `docs/`, so without this a
-          # contract-only PR skips the tests that compare them.
-          #
-          # The autoresearch example compiles its `program.md` and the
-          # markdown of its lab template into the binary, and its tests read
-          # them. A change to one of them is a code change.
-          if echo "$changed" | grep -qvE '^(docs/|.*\.md$)' \
-            || echo "$changed" | grep -qxE 'docs/(workflow-schema-contract|api-contract|openapi)\.json' \
-            || echo "$changed" | grep -qE '^examples/autoresearch/(program\.md|lab/)'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=false" >> "$GITHUB_OUTPUT"
-          fi
-          # Issue #1614: a docs-only change to the standalone chapter, its
-          # reference or its crate still runs the `standalone-chapter` job.
-          if echo "$changed" | grep -qE '^(docs/embedding\.md|docs/getting-started/(standalone-axum|02-first-workflow)\.md|examples/standalone-quickstart/|xtask/src/dev/run_standalone_chapter\.rs)'; then
-            echo "chapter=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "chapter=false" >> "$GITHUB_OUTPUT"
-          fi
+        run: cargo xtask ci changes
 
   lint:
     name: Lint
@@ -420,22 +364,7 @@ jobs:
       # lint, and a tampered download fails the checksum. Issue #2356 adds
       # the starter backlog rule.
       - name: Alert rules (promtool check and test)
-        env:
-          PROMETHEUS_VERSION: "3.5.0"
-          PROMETHEUS_SHA256: "e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a"
-        run: |
-          set -euo pipefail
-          name="prometheus-${PROMETHEUS_VERSION}.linux-amd64"
-          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/$name.tar.gz" \
-            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/$name.tar.gz"
-          echo "${PROMETHEUS_SHA256}  ${RUNNER_TEMP}/$name.tar.gz" | sha256sum -c -
-          tar -xzf "${RUNNER_TEMP}/$name.tar.gz" -C "${RUNNER_TEMP}" --strip-components=1 "$name/promtool"
-          "${RUNNER_TEMP}/promtool" check rules docs/alerts/slo-pack-v0.1.0.rules.yml
-          "${RUNNER_TEMP}/promtool" test rules docs/alerts/slo-pack-v0.1.0.test.yml
-          # The guard alert_pack_docs::the_backlog_rule_file_matches_the_starter_pack
-          # keeps the backlog rule file equal to the pack.
-          "${RUNNER_TEMP}/promtool" check rules docs/alerts/starter-pack-v0.1.0.backlog-growth.rules.yml
-          "${RUNNER_TEMP}/promtool" test rules docs/alerts/starter-pack-v0.1.0.backlog-growth.test.yml
+        run: cargo xtask ci promtool
 
       # Issue #1202: same reasoning as the two steps above, for
       # docs/testing/chaos.md's worked local-iteration example. It lives
@@ -793,11 +722,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Validate the OpenAPI document
-        run: |
-          python3 -m pip install --quiet --disable-pip-version-check \
-            "openapi-spec-validator==0.9.0"
-          python3 -m openapi_spec_validator docs/openapi.json
-          python3 -m openapi_spec_validator crates/autumn-harvest-plugin/openapi.json
+        run: cargo xtask ci openapi-validate
 
       # Workflow YAML parse check (see xtask/src/audit/workflow_yaml_parse/).
       # GitHub runs an unparsable workflow file as a zero-job failed run on
@@ -818,21 +743,8 @@ jobs:
       # Issue #1989. Lint the worker chart, then check the image contract.
       # The audit renders the chart with `helm template`. The pinned version
       # and its checksum stop a new Helm release from failing the lint job.
-      - name: Worker chart and image contract (cargo xtask audit worker-image-contract)
-        env:
-          HELM_VERSION: "3.21.0"
-          HELM_SHA256: "0093eb572e3d2380f094df162ddb525e219249de88957afe24cfbb19632acd36"
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/helm.tar.gz" \
-            "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz"
-          echo "${HELM_SHA256}  ${RUNNER_TEMP}/helm.tar.gz" | sha256sum -c -
-          mkdir -p "${RUNNER_TEMP}/helm-bin"
-          tar -xzf "${RUNNER_TEMP}/helm.tar.gz" -C "${RUNNER_TEMP}/helm-bin" --strip-components=1 linux-amd64/helm
-          export PATH="${RUNNER_TEMP}/helm-bin:${PATH}"
-          helm lint --strict charts/autumn-harvest-worker -f charts/autumn-harvest-worker/ci/lint-values.yaml
-          cargo xtask audit worker-image-contract --self-test
-          cargo xtask audit worker-image-contract
+      - name: Worker chart and image contract (cargo xtask ci worker-chart)
+        run: cargo xtask ci worker-chart
 
       # Issue #1828. The rolling-deploy contract page and the
       # `mixed-version-smoke` job must both exist and name each other.
@@ -861,23 +773,8 @@ jobs:
       - name: Comment hygiene (cargo xtask audit comment-hygiene)
         env:
           BASE_REF: ${{ github.base_ref }}
-        run: |
-          cargo xtask audit comment-hygiene --self-test
-          BEFORE="${{ github.event.before }}"
-          if [ -n "$BASE_REF" ]; then
-            git fetch --no-tags origin "$BASE_REF"
-            cargo xtask audit comment-hygiene --base FETCH_HEAD
-          elif [ -n "$BEFORE" ] \
-            && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            # The whole push, not just its last commit. `HEAD~1` would let a
-            # violation introduced by an earlier commit of a multi-commit push
-            # through, in any file the final commit did not also touch.
-            cargo xtask audit comment-hygiene --base "$BEFORE"
-          else
-            # A branch's first push has no before-SHA to diff against. Tier A
-            # still gates; Tier B reports.
-            cargo xtask audit comment-hygiene
-          fi
+          BEFORE: ${{ github.event.before }}
+        run: cargo xtask ci comment-hygiene
 
       # Folio corpus harness: per-shard weight drift report for row-ordinal
       # sharding (see xtask/src/audit/shard_weight_drift.rs). The coverage nightly
@@ -927,7 +824,7 @@ jobs:
       # action can start the daemon.
       - name: Turn off kache executable caching (macOS)
         if: runner.os == 'macOS'
-        run: echo "KACHE_CACHE_EXECUTABLES=0" >> "$GITHUB_ENV"
+        run: cargo xtask ci runner kache-no-executables
       - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           version: v2.0.0
@@ -972,7 +869,7 @@ jobs:
       # refresh, so the install goes on. A failed install still fails the step.
       - name: Install librdkafka build deps (Linux)
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true'
-        run: (sudo apt-get update || echo "::warning::apt-get update failed for a mirror; installing from the lists it fetched") && sudo apt-get install -y libcurl4-openssl-dev
+        run: cargo xtask ci runner apt-install libcurl4-openssl-dev
       - name: Run plugin Kafka broker connector tests (issue #944)
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true'
         run: cargo test -p autumn-harvest-plugin --features kafka --test connector_kafka_broker -- --test-threads=1
@@ -1057,11 +954,7 @@ jobs:
       # cross-shard skip mechanism for it.
       - name: Free runner disk before heavy plugin link (Linux)
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
-          sudo docker image prune --all --force > /dev/null 2>&1 || true
-          df -h /
+        run: cargo xtask ci runner free-disk
       # Windows keeps the Cargo registry and the kache store on C:, which is
       # the small drive. A leg that unpacks the AWS SDK filled it (os error
       # 112, PR #2582). Freeing unused toolchains left 31 GB, and the kache
@@ -1070,6 +963,11 @@ jobs:
       # junction. Each tool keeps its own path, and the bytes go to that
       # drive. It runs before kache starts, so the store is empty here. It
       # also frees the two largest unused trees on C:.
+      # This step stays in PowerShell. It replaces the Cargo registry, so a
+      # cargo build before it unpacks every crate twice. The second unpack
+      # gives each source a new time, and the next builds compile every
+      # dependency again. One of them then relinks the running xtask.exe,
+      # which Windows refuses.
       - name: Free runner disk before heavy plugin link (Windows)
         if: runner.os == 'Windows' && needs.changes.outputs.code == 'true'
         shell: pwsh
@@ -1102,7 +1000,7 @@ jobs:
       # action can start the daemon.
       - name: Turn off kache executable caching (macOS)
         if: runner.os == 'macOS'
-        run: echo "KACHE_CACHE_EXECUTABLES=0" >> "$GITHUB_ENV"
+        run: cargo xtask ci runner kache-no-executables
       # `warm: false` stops the startup prefetch from the build manifest.
       # On these shards it hit nothing, on trunk-dev and on pull requests.
       # A pull request that changes `autumn-harvest` source misses every
@@ -1153,17 +1051,7 @@ jobs:
       - name: Free disk after the manifest suites
         if: needs.changes.outputs.code == 'true'
         shell: bash
-        run: |
-          deps="${CARGO_TARGET_DIR:-target}/debug/deps"
-          if [ -d "$deps" ]; then
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              find "$deps" -maxdepth 1 -type f \( -name '*.exe' -o -name '*.pdb' \) -delete
-            else
-              find "$deps" -maxdepth 1 -type f -perm -u+x \
-                ! -name '*.so' ! -name '*.dylib' ! -name '*.rlib' ! -name '*.rmeta' -delete
-            fi
-          fi
-          df -h . || true
+        run: cargo xtask ci runner prune-test-binaries
       # ── Individual crate/example steps carried over from `test`, one shard
       # each, balanced by measured time (see the job comment above) ─────────
       # The lib test target needs about 8 GB to compile, and `integration`
@@ -1307,11 +1195,12 @@ jobs:
       # issue #944: the Kafka example is the success metric's measured artifact
       # (see tests/connector_example_budget.rs), so it must keep compiling.
       # Linux-only for the same librdkafka reason as the broker suite.
+      - name: Install librdkafka build deps (issue #944, Linux)
+        if: runner.os == 'Linux' && needs.changes.outputs.code == 'true' && matrix.shard == 2
+        run: cargo xtask ci runner apt-install libcurl4-openssl-dev
       - name: Compile plugin Kafka connector example (issue #944, Linux)
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true' && matrix.shard == 2
-        run: |
-          (sudo apt-get update || echo "::warning::apt-get update failed for a mirror; installing from the lists it fetched") && sudo apt-get install -y libcurl4-openssl-dev
-          cargo build -p autumn-harvest-plugin --example kafka_connector_quickstart --features kafka
+        run: cargo build -p autumn-harvest-plugin --example kafka_connector_quickstart --features kafka
       - name: Run macros tests
         if: needs.changes.outputs.code == 'true' && matrix.shard == 1
         run: cargo test -p autumn-harvest-macros
@@ -1329,11 +1218,7 @@ jobs:
       # #2380).
       - name: Free runner disk before the agent tests (Linux)
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true' && matrix.shard == 3
-        run: |
-          df -h /
-          find target/debug/deps -maxdepth 1 -type f -perm -u+x \
-            ! -name '*.so' ! -name '*.d' -delete
-          df -h /
+        run: cargo xtask ci runner prune-test-binaries
       # Issue #1973. Offline: a scripted model, no API key, no network. The
       # crash test runs its own binary as a child process. Issue #2001 adds
       # the `eval` suite.
@@ -1360,12 +1245,7 @@ jobs:
       # the namespace. It prints the old value as evidence.
       - name: Allow user namespaces for the isolation tests (Linux)
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true' && matrix.shard == 1
-        run: |
-          knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          if [ -e "${knob}" ]; then
-            echo "apparmor_restrict_unprivileged_userns was $(cat "${knob}")"
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+        run: cargo xtask ci runner allow-userns
       # Sandboxed code activities. The tests need no KVM: a fake VMM, fake
       # `firecracker` and `jailer` scripts and a fake API server stand in. The
       # Linux backends compile on Linux only, so the other OSes run the
@@ -1469,16 +1349,7 @@ jobs:
       # is deterministic, so the counts match the README sample.
       - name: Run the autoresearch demo offline
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true' && matrix.shard == 0
-        run: |
-          set -euo pipefail
-          lab="$RUNNER_TEMP/ar-lab"
-          cargo run -p autoresearch -- init "$lab"
-          cargo run -p autoresearch -- run --lab "$lab" --tag demo --experiments 8 --explore 100 \
-            | tee "$RUNNER_TEMP/ar-run.txt"
-          grep -qF "(6 kept, 2 discarded, 1 crashed)" "$RUNNER_TEMP/ar-run.txt"
-          cargo run -p autoresearch -- status --lab "$lab"
-          cargo run -p autoresearch -- verify --lab "$lab"
-          test "$(wc -l < "$lab/results.tsv")" -eq 10
+        run: cargo xtask ci demo autoresearch
       # The agent-mesh capstone (issue #2276). The unit, end-to-end and
       # simulation suites run offline on SQLite. The Postgres suite runs
       # from its `linux` manifest row.
@@ -1488,13 +1359,7 @@ jobs:
       # The README demo, as the README runs it, with the offline model.
       - name: "Run the agent-mesh demo offline (issue #2276)"
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true' && matrix.shard == 0
-        run: |
-          set -euo pipefail
-          desk="$RUNNER_TEMP/desk"
-          cargo run -p agent-mesh -- --dir "$desk" demo | tee "$RUNNER_TEMP/desk.txt"
-          grep -qF "2 open tickets" "$RUNNER_TEMP/desk.txt"
-          grep -qF "I filed the reply to T-1" "$RUNNER_TEMP/desk.txt"
-          test "$(wc -l < "$desk/filed.log")" -eq 1
+        run: cargo xtask ci demo agent-mesh
       # The inference strategies example runs offline on SQLite with a
       # scripted model. Its features match agent-mesh, so CI builds them once.
       - name: "Run agent-strategies example tests (issue #2450)"
@@ -1502,13 +1367,7 @@ jobs:
         run: cargo test -p agent-strategies
       - name: "Run the agent-strategies example offline (issue #2450)"
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true' && matrix.shard == 0
-        run: |
-          set -euo pipefail
-          cargo run -p agent-strategies | tee "$RUNNER_TEMP/strategies.txt"
-          grep -qF "single draw: answer" "$RUNNER_TEMP/strategies.txt"
-          grep -qF "best-of-3: answer" "$RUNNER_TEMP/strategies.txt"
-          grep -qF "vote: answer" "$RUNNER_TEMP/strategies.txt"
-          grep -qF "cascade: answer" "$RUNNER_TEMP/strategies.txt"
+        run: cargo xtask ci demo agent-strategies
       - name: Run business_metrics example tests (issue #758)
         if: needs.changes.outputs.code == 'true' && matrix.shard == 0
         run: cargo test -p autumn-harvest --no-default-features --features testing --example business_metrics
@@ -1583,49 +1442,9 @@ jobs:
       # minutes for zero added coverage.
       - name: "Gate workflow payload-schema changes (issue #794)"
         if: runner.os == 'Linux' && needs.changes.outputs.code == 'true' && matrix.shard == 1
-        shell: bash
         env:
           BASE_SHA: ${{ needs.changes.outputs.base_sha }}
-          ARTIFACT: docs/workflow-schema-contract.json
-        run: |
-          set -euo pipefail
-          cargo run --quiet -p autumn-harvest --no-default-features --features schema \
-            --example schema_workflow -- --emit-contract > "${RUNNER_TEMP}/schema-current.json"
-
-          # 1. Is the checked-in artifact current, and is every delta safe?
-          #    --require-current also refuses an unabsorbed COMPATIBLE delta: a
-          #    baseline allowed to lag records what was deployed some time ago
-          #    while this gate reads it as what was deployed last, so a field
-          #    added in one release and removed in the next is invisible even
-          #    though replay of data written in between fails.
-          cargo run --quiet -p autumn-harvest-cli --bin harvest -- \
-            schema check --require-current --current "${RUNNER_TEMP}/schema-current.json"
-
-          # 2. Was the ARTIFACT's own change since the base revision recorded?
-          #
-          # Step 1 alone is bypassable: regenerate the artifact by hand in the
-          # same PR and it agrees with the generated contract, so the diff is
-          # empty and a replay-breaking change merges with no justification.
-          # Comparing against the artifact's PREVIOUS revision is the only
-          # signal left, so this is what makes the escape hatch auditable.
-          #
-          # The matrix checkout is shallow, so fetch just the base commit.
-          git fetch --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null || true
-          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            # The base object is unreachable (a force-push, or a transient fetch
-            # failure). Warn rather than block every PR on infrastructure: step 1
-            # still ran, and a reviewer sees the artifact in the diff.
-            echo "::warning::base commit ${BASE_SHA} unavailable — skipped the" \
-                 "acknowledgement check; review artifact changes manually"
-          elif git cat-file -e "${BASE_SHA}:${ARTIFACT}" 2>/dev/null; then
-            git show "${BASE_SHA}:${ARTIFACT}" > "${RUNNER_TEMP}/schema-base.json"
-            cargo run --quiet -p autumn-harvest-cli --bin harvest -- \
-              schema check --baseline "${RUNNER_TEMP}/schema-base.json" \
-                           --current "${RUNNER_TEMP}/schema-current.json" \
-                           --acknowledged-in "$ARTIFACT"
-          else
-            echo "no artifact at ${BASE_SHA} — first introduction, nothing to compare"
-          fi
+        run: cargo xtask ci schema-gate
 
   # Builds the test binaries of every `linux` and `linuxpart` manifest row once,
   # into one cargo-nextest archive. Each `test-db-linux` shard downloads it and
@@ -1652,11 +1471,7 @@ jobs:
           toolchain: stable
       - name: Free runner disk before heavy plugin link (Linux)
         if: needs.changes.outputs.code == 'true'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
-          sudo docker image prune --all --force > /dev/null 2>&1 || true
-          df -h /
+        run: cargo xtask ci runner free-disk
       - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           version: v2.0.0
@@ -1909,11 +1724,7 @@ jobs:
       # The unpacked archive is large, and the Docker images need room too.
       - name: Free runner disk before unpacking the test archive (Linux)
         if: needs.changes.outputs.code == 'true'
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
-          sudo docker image prune --all --force > /dev/null 2>&1 || true
-          df -h /
+        run: cargo xtask ci runner free-disk
       # The same version as `test-db-archive`, which wrote the archive.
       - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         if: needs.changes.outputs.code == 'true'
@@ -2053,115 +1864,7 @@ jobs:
         env:
           AUTUMN_PROFILE: dev
           AUTUMN_MANIFEST_DIR: examples/quickstart
-        run: |
-          set -uo pipefail
-          cargo run -p quickstart &
-          APP_PID=$!
-          trap 'kill "${APP_PID}" 2>/dev/null || true' EXIT
-
-          # 1. Wait for the app to become healthy (fail fast if it exits early).
-          healthy=false
-          for i in $(seq 1 60); do
-            if curl -sf -o /dev/null http://localhost:3000/api/harvest/health; then
-              echo "app healthy after ${i}s"; healthy=true; break
-            fi
-            if ! kill -0 "${APP_PID}" 2>/dev/null; then
-              echo "::error::quickstart app exited before becoming healthy"; exit 1
-            fi
-            sleep 1
-          done
-          if [ "${healthy}" != "true" ]; then
-            echo "::error::quickstart app never became healthy"; exit 1
-          fi
-
-          # 2. README step 3 — run preflight with the EXACT documented command.
-          #
-          # Two regression classes meet here, from two issues:
-          #
-          #   * #1319 — the bare `cargo run -p autumn-harvest-cli -- …` form the
-          #     docs use everywhere must resolve to a binary at all. Without
-          #     `default-run` cargo exits 101 ("could not determine which binary
-          #     to run") before the CLI parses a single argument.
-          #   * #1284 — the admin route behind it must actually answer. It 401'd
-          #     for every cookieless caller until the dev profile was taught to
-          #     admit one; only this step pins that against a REAL autumn-web
-          #     app, whose unconditional session layer inserts an empty
-          #     non-cookie-backed `Session` before the harvest router ever sees
-          #     the request — the shape that made the bug survive a plausible
-          #     fix.
-          #
-          # #1284 is FIXED as of this commit, so the 401 tolerance this step
-          # carried while that issue was open is deliberately GONE: a 401 here
-          # is now a regression, not a known outcome. Assert the raw status
-          # first so it reads as "401 came back" rather than as an opaque CLI
-          # exit code.
-          code="$(curl -s -o /dev/null -w '%{http_code}' \
-            http://localhost:3000/api/harvest/admin/preflight)"
-          echo "GET /admin/preflight -> ${code}"
-          if [ "${code}" = "401" ] || [ "${code}" = "403" ]; then
-            echo "::error::regression of issue #1284: the documented dev-profile preflight call is gated (${code}); AUTUMN_PROFILE=dev must serve the management API to an unauthenticated caller"
-            exit 1
-          fi
-          if [ "${code}" != "200" ]; then
-            echo "::error::preflight returned ${code}, expected 200"; exit 1
-          fi
-
-          # Then the documented command itself. Exit codes are deploy-gate
-          # friendly: 0 = pass, 2 = warn, 1 = fail or a transport/API error.
-          # Both 0 and 2 are accepted (a single-worker CI app can legitimately
-          # warn); 1 is not.
-          #
-          # Capturing the status is load-bearing: this step declares no
-          # `shell:`, so GitHub runs it with errexit already on, and the
-          # script's own `set -uo pipefail` adds `-u`/`pipefail` WITHOUT
-          # clearing it. A bare assignment from a command that exits nonzero
-          # would abort the step before the status could be read. An `if`
-          # condition is explicitly exempt from errexit, and capturing combined
-          # output also feeds the #1319 ambiguity check below.
-          if cli_out="$(cargo run -p autumn-harvest-cli -- \
-            --base-url http://localhost:3000/api/harvest preflight 2>&1)"; then
-            cli_status=0
-          else
-            cli_status=$?
-          fi
-          echo "${cli_out}"
-          echo "harvest preflight exit=${cli_status}"
-          if echo "${cli_out}" | grep -q "could not determine which binary to run"; then
-            echo "::error::regression of issue #1319: cargo run -p autumn-harvest-cli -- … is ambiguous (missing default-run)"; exit 1
-          fi
-          if [ "${cli_status}" != "0" ] && [ "${cli_status}" != "2" ]; then
-            echo "::error::harvest preflight exited ${cli_status}; README step 3 must pass (0) or warn (2), never fail"
-            exit 1
-          fi
-
-          # 3. Trigger the `greeting` workflow (README step 4) and capture its execution_id.
-          resp="$(curl -sf -X POST \
-            http://localhost:3000/api/harvest/workflows/greeting/start \
-            -H 'Content-Type: application/json' \
-            -d '{"workflow_id":"ci-1","input":"World"}')" || {
-              echo "::error::start request failed"; exit 1; }
-          echo "start response: ${resp}"
-          eid="$(echo "${resp}" | jq -r '.execution_id // empty')"
-          if [ -z "${eid}" ]; then
-            echo "::error::no execution_id in start response"; exit 1
-          fi
-
-          # 4. Poll until COMPLETED. The workflow has a 30s durable timer between
-          # its two activities, so this needs headroom well past 30s.
-          for i in $(seq 1 90); do
-            state="$(curl -s "http://localhost:3000/api/harvest/workflows/${eid}" \
-              | jq -r '.execution.state // empty' 2>/dev/null || true)"
-            echo "t=${i}s state=${state:-<none>}"
-            case "${state}" in
-              COMPLETED)
-                echo "workflow reached COMPLETED — quickstart runs end to end"; exit 0 ;;
-              FAILED|TIMED_OUT|TERMINATED|CANCELLED)
-                echo "::error::workflow reached terminal-but-not-completed state: ${state}"
-                exit 1 ;;
-            esac
-            sleep 1
-          done
-          echo "::error::workflow did not reach COMPLETED within the timeout"; exit 1
+        run: cargo xtask ci smoke quickstart
 
   standalone-chapter:
     name: "Standalone chapter runs as written (issue #1614)"
@@ -2220,10 +1923,7 @@ jobs:
       # `lint`, runs them, because it already builds the plugin. A filter that
       # matches nothing passes with "0 passed", so the step requires a pass.
       - name: Compile the docs/embedding.md Rust blocks as doctests
-        run: |
-          set -o pipefail
-          cargo test -p autumn-harvest-plugin --features metrics,webhooks --doc EmbeddingDocSnippets 2>&1 | tee embedding-doctests.log
-          grep -Eq 'test result: ok\. [1-9][0-9]* passed' embedding-doctests.log
+        run: cargo xtask ci expect-tests -- test -p autumn-harvest-plugin --features metrics,webhooks --doc EmbeddingDocSnippets
 
   mixed-version-smoke:
     name: "Mixed-version smoke: this tree and the previous release (issue #1828)"
@@ -2260,11 +1960,7 @@ jobs:
           toolchain: stable
       # Two trees build here, so free the disk as the `test` job does.
       - name: Free runner disk before two builds
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
-          sudo docker image prune --all --force > /dev/null 2>&1 || true
-          df -h /
+        run: cargo xtask ci runner free-disk
       - uses: kunobi-ninja/kache-action@061011817fd04b0e460f79d6bb3c115b1fc8f029 # v1
         with:
           version: v2.0.0
@@ -2343,42 +2039,7 @@ jobs:
           AUTUMN_MANIFEST_DIR: examples/quickstart
           HARVEST_OPENAPI_URL: http://localhost:3000/api/harvest/openapi.json
           HARVEST_BASE_URL: http://localhost:3000/api/harvest
-        run: |
-          set -uo pipefail
-          cargo run -p quickstart &
-          APP_PID=$!
-          trap 'kill "${APP_PID}" 2>/dev/null || true' EXIT
-
-          healthy=false
-          for i in $(seq 1 60); do
-            if curl -sf -o /dev/null http://localhost:3000/api/harvest/health; then
-              echo "app healthy after ${i}s"; healthy=true; break
-            fi
-            if ! kill -0 "${APP_PID}" 2>/dev/null; then
-              echo "::error::quickstart app exited before becoming healthy"; exit 1
-            fi
-            sleep 1
-          done
-          if [ "${healthy}" != "true" ]; then
-            echo "::error::quickstart app never became healthy"; exit 1
-          fi
-
-          # Served document must equal the checked-in artifact. `openapi_spec`
-          # proves it in process; this proves it over the wire.
-          curl -sf "${HARVEST_OPENAPI_URL}" | jq -S . > "${RUNNER_TEMP}/served.json"
-          jq -S . docs/openapi.json > "${RUNNER_TEMP}/artifact.json"
-          if ! diff -u "${RUNNER_TEMP}/artifact.json" "${RUNNER_TEMP}/served.json"; then
-            echo "::error::the served OpenAPI document differs from docs/openapi.json"
-            exit 1
-          fi
-
-          cd examples/typescript-client
-          # The registry is the one thing here that fails for unrelated
-          # reasons. Two tries, then it is real.
-          npm ci --no-audit --no-fund || (sleep 10 && npm ci --no-audit --no-fund)
-          npm run generate
-          npm run typecheck
-          npm start
+        run: cargo xtask ci smoke openapi-client
 
   typescript-client-package:
     name: Published TypeScript client builds from docs/openapi.json
@@ -2473,54 +2134,7 @@ jobs:
         env:
           AUTUMN_PROFILE: dev
           AUTUMN_MANIFEST_DIR: ${{ runner.temp }}/scaffold
-        run: |
-          set -uo pipefail
-          "${RUNNER_TEMP}/scaffold/target/debug/demo_app" &
-          APP_PID=$!
-          trap 'kill "${APP_PID}" 2>/dev/null || true' EXIT
-
-          # 1. Wait for the app to become healthy (fail fast if it exits early).
-          healthy=false
-          for i in $(seq 1 60); do
-            if curl -sf -o /dev/null http://localhost:3000/api/harvest/health; then
-              echo "app healthy after ${i}s"; healthy=true; break
-            fi
-            if ! kill -0 "${APP_PID}" 2>/dev/null; then
-              echo "::error::scaffolded app exited before becoming healthy"; exit 1
-            fi
-            sleep 1
-          done
-          if [ "${healthy}" != "true" ]; then
-            echo "::error::scaffolded app never became healthy"; exit 1
-          fi
-
-          # 2. Trigger the workflow and capture its execution_id.
-          resp="$(curl -sf -X POST \
-            http://localhost:3000/api/harvest/workflows/demo_app_workflow/start \
-            -H 'Content-Type: application/json' \
-            -d '{"workflow_id":"ci-1","input":"World"}')" || {
-              echo "::error::start request failed"; exit 1; }
-          echo "start response: ${resp}"
-          eid="$(echo "${resp}" | jq -r '.execution_id // empty')"
-          if [ -z "${eid}" ]; then
-            echo "::error::no execution_id in start response"; exit 1
-          fi
-
-          # 3. Poll the execution until COMPLETED (fail the job if it never does).
-          for i in $(seq 1 60); do
-            state="$(curl -s "http://localhost:3000/api/harvest/workflows/${eid}" \
-              | jq -r '.execution.state // empty' 2>/dev/null || true)"
-            echo "t=${i}s state=${state:-<none>}"
-            case "${state}" in
-              COMPLETED)
-                echo "workflow reached COMPLETED — scaffold runs end to end"; exit 0 ;;
-              FAILED|TIMED_OUT|TERMINATED|CANCELLED)
-                echo "::error::workflow reached terminal-but-not-completed state: ${state}"
-                exit 1 ;;
-            esac
-            sleep 1
-          done
-          echo "::error::workflow did not reach COMPLETED within the timeout"; exit 1
+        run: cargo xtask ci smoke scaffold --dir "${{ runner.temp }}/scaffold" --name demo_app
 
   clippy-core:
     name: Clippy (autumn-harvest)
@@ -2640,7 +2254,7 @@ jobs:
       - name: Clippy autumn-harvest-plugin (redis feature)
         run: cargo clippy -p autumn-harvest-plugin --all-targets --features redis -- -D warnings
       - name: Install librdkafka build deps
-        run: (sudo apt-get update || echo "::warning::apt-get update failed for a mirror; installing from the lists it fetched") && sudo apt-get install -y libcurl4-openssl-dev
+        run: cargo xtask ci runner apt-install libcurl4-openssl-dev
       - name: Clippy autumn-harvest-plugin (kafka feature)
         run: cargo clippy -p autumn-harvest-plugin --all-targets --features kafka -- -D warnings
 
@@ -3157,17 +2771,17 @@ jobs:
     needs: [clippy-core, clippy-plugin, clippy-plugin-backends, clippy-plugin-cloud, clippy-crates, clippy-workspace, clippy-examples, doc-snippets]
     if: always()
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: xtask
       - name: Every compile-checking lint job passed or was skipped
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          echo "Results: $RESULTS"
-          for result in $RESULTS; do
-            case "$result" in
-              success|skipped) ;;
-              *) echo "::error::A compile-checking lint job ended with '$result'."; exit 1 ;;
-            esac
-          done
+        run: cargo xtask ci jobs-passed
 
   msrv:
     name: MSRV (1.97.0)
@@ -3526,11 +3140,7 @@ jobs:
       # on top of a multi-GB target directory, and a runner image that grows
       # would make this the first job to fail on disk rather than on a verdict.
       - name: Free runner disk before the MIR emit
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /usr/local/share/boost /usr/lib/jvm "$AGENT_TOOLSDIRECTORY" || true
-          sudo docker image prune --all --force > /dev/null 2>&1 || true
-          df -h /
+        run: cargo xtask ci runner free-disk
       - name: harvest-verify gate over the autumn-harvest test workflow corpus (non-strict)
         run: |
           time cargo run -p autumn-harvest-verify --bin cargo-harvest-verify -- \
@@ -3564,12 +3174,9 @@ jobs:
           workspaces: fuzz
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
+      # `cargo xtask dev fuzz-smoke` fuzzes every target with
+      # `cargo +${FUZZ_TOOLCHAIN} fuzz run`, for MAX_TOTAL_TIME seconds each.
       - name: Fuzz smoke (30s per target)
-        working-directory: fuzz
-        run: |
-          set -euo pipefail
-          for t in fuzz_workflow_event_deser fuzz_det_check_source \
-                   fuzz_validate_target_url fuzz_failure_signature; do
-            echo "=== ${t} ==="
-            cargo "+${FUZZ_TOOLCHAIN}" fuzz run "${t}" -- -max_total_time=30
-          done
+        env:
+          MAX_TOTAL_TIME: "30"
+        run: cargo xtask dev fuzz-smoke

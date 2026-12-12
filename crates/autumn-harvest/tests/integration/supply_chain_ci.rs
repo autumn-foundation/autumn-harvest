@@ -28,6 +28,8 @@ const SCAN_MODULE: &str = "xtask/src/ci/advisory_scan.rs";
 const SCAN_COMMAND: &str = "cargo xtask ci advisory-scan";
 const CI_WORKFLOW: &str = ".github/workflows/ci.yml";
 const RELEASE_WORKFLOW: &str = ".github/workflows/release.yml";
+/// The unprivileged steps of `release.yml` (`cargo xtask ci release`).
+const RELEASE_MODULE: &str = "xtask/src/ci/release.rs";
 const DEPENDABOT: &str = ".github/dependabot.yml";
 const SHA_PIN_AUDIT: &str = "cargo xtask audit action-sha-pin";
 
@@ -118,6 +120,14 @@ fn job_runs(doc: &Value, file: &str, name: &str) -> String {
 }
 
 /// The `needs:` list of job `name`.
+/// Returns the source of the `cargo xtask ci release` module.
+fn release_module() -> String {
+    std::fs::read_to_string(repo_root().join(RELEASE_MODULE))
+        .unwrap_or_else(|e| panic!("read {RELEASE_MODULE}: {e}"))
+        // A Windows checkout has CRLF endings. The needles use LF.
+        .replace("\r\n", "\n")
+}
+
 fn job_needs<'a>(doc: &'a Value, file: &str, name: &str) -> Vec<&'a str> {
     job(doc, file, name)
         .get("needs")
@@ -975,14 +985,25 @@ fn release_builds_auditable_binaries_and_an_sbom() {
         .collect();
     let joined = runs.join("\n");
     for needle in [
-        "cargo auditable build --release --locked -p autumn-harvest-cli --target",
-        "cargo cyclonedx",
-        "--target",
-        "--format json",
+        "cargo xtask ci release build",
+        "cargo xtask ci release sbom",
     ] {
         assert!(
             joined.contains(needle),
             "binaries must run `{needle}`:\n{joined}"
+        );
+    }
+    let module = release_module();
+    for needle in [
+        "\"auditable\",\n    \"build\",\n    \"--release\",\n    \"--locked\",\n    \"-p\",\n    CLI_PACKAGE,",
+        "pub const CLI_PACKAGE: &str = \"autumn-harvest-cli\";",
+        ".args(AUDITABLE_BUILD)\n        .args([\"--target\", &target])",
+        ".args([\"cyclonedx\", \"--manifest-path\"])",
+        ".args([\"--format\", \"json\", \"--spec-version\", \"1.5\", \"--target\"])",
+    ] {
+        assert!(
+            module.contains(needle),
+            "{RELEASE_MODULE} must hold `{needle}`"
         );
     }
     let targets = matrix_targets(&doc, RELEASE_WORKFLOW, "binaries");
@@ -1024,14 +1045,25 @@ fn release_windows_leg_installs_the_same_tools_without_install_action() {
         .find(|s| text(s, "if") == Some("runner.os == 'Windows'") && text(s, "run").is_some())
         .and_then(|s| text(s, "run"))
         .expect("binaries must install the release tools on Windows");
+    assert_eq!(windows, "cargo xtask ci release install-tools");
+    let module = release_module();
+    assert!(
+        module.contains(".args([\"install\", \"--locked\", tool, \"--version\", version])"),
+        "{RELEASE_MODULE} must run `cargo install --locked <tool> --version <version>`"
+    );
     for tool in tools.split(',') {
         let (name, version) = tool
             .split_once('@')
             .unwrap_or_else(|| panic!("`{tool}` must pin a version"));
-        let line = format!("cargo install --locked {name} --version {version}");
+        let constant = name.trim_start_matches("cargo-").to_uppercase();
+        let line = format!("pub const CARGO_{constant}: &str = \"{version}\";");
         assert!(
-            windows.contains(&line),
-            "the Windows step must run `{line}`:\n{windows}"
+            module.contains(&line),
+            "{RELEASE_MODULE} must pin `{line}` to match install-action"
+        );
+        assert!(
+            module.contains(&format!("(\"{name}\", CARGO_{constant})")),
+            "{RELEASE_MODULE} must install {name}"
         );
     }
 }
@@ -1046,12 +1078,14 @@ fn release_archive_ships_both_license_texts() {
         .find(|s| text(s, "name") == Some("Package the archive"))
         .and_then(|s| text(s, "run"))
         .expect("binaries must have a `Package the archive` step with a `run`");
-    for file in ["LICENSE-MIT", "LICENSE-APACHE"] {
-        assert!(
-            package.contains(file),
-            "the archive must hold {file}:\n{package}"
-        );
-    }
+    assert_eq!(package, "cargo xtask ci release package");
+    let module = release_module();
+    assert!(
+        module.contains(
+            "pub const ARCHIVE_DOCS: [&str; 3] = [\"README.md\", \"LICENSE-MIT\", \"LICENSE-APACHE\"];"
+        ),
+        "{RELEASE_MODULE}: the archive must hold both license texts"
+    );
 }
 
 /// Signing is keyless and verified in the same job. Provenance and the SBOM
@@ -1196,9 +1230,10 @@ fn release_builds_the_client_without_a_write_token() {
         .filter_map(|s| text(s, "run"))
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(runs.contains("cargo xtask ci release client"), "{runs}");
     assert!(
-        runs.contains("cargo xtask dev build-typescript-client"),
-        "{runs}"
+        release_module().contains(".args([\"dev\", \"build-typescript-client\"])"),
+        "{RELEASE_MODULE} must build the client with `cargo xtask dev build-typescript-client`"
     );
 }
 
@@ -1213,8 +1248,13 @@ fn release_signs_and_attests_the_client_tarball() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        client_runs.contains("npm sbom --sbom-format cyclonedx"),
-        "the client job must write a CycloneDX SBOM:\n{client_runs}"
+        client_runs.contains("cargo xtask ci release client"),
+        "the client job must run the release client step:\n{client_runs}"
+    );
+    assert!(
+        release_module()
+            .contains("\"sbom\",\n            \"--sbom-format\",\n            \"cyclonedx\","),
+        "{RELEASE_MODULE} must write the client SBOM with `npm sbom --sbom-format cyclonedx`"
     );
     let sign = job(&doc, RELEASE_WORKFLOW, "sign-client");
     assert_eq!(permission(sign, "id-token"), Some("write"));
@@ -1299,13 +1339,20 @@ fn release_runs_every_tag_gate_before_signing() {
         .filter_map(|s| text(s, "run"))
         .collect::<Vec<_>>()
         .join("\n");
+    assert!(
+        runs.contains("cargo xtask ci release check-tag"),
+        "validate must run the tag gate:\n{runs}"
+    );
+    let module = release_module();
     for needle in [
-        r###"heading="## [${GITHUB_REF_NAME#v}] - ""###,
+        "format!(\"## [{}] - \", tag.strip_prefix('v').unwrap_or(tag))",
+        "Step::CheckTag => check_tag(&root)?,",
+        "client_version_for(root, &tag)?;",
         "clients/typescript/package.json",
     ] {
         assert!(
-            runs.contains(needle),
-            "validate must run the `{needle}` gate:\n{runs}"
+            module.contains(needle),
+            "{RELEASE_MODULE}: the tag gate must hold `{needle}`"
         );
     }
     for name in ["sign", "sign-client"] {
@@ -1351,18 +1398,26 @@ fn release_builds_the_image_without_a_write_token() {
         );
     }
     let runs = job_runs(&doc, RELEASE_WORKFLOW, "image");
+    for step in ["build", "smoke", "worker", "save"] {
+        let needle = format!("cargo xtask ci release image {step}");
+        assert!(runs.contains(&needle), "image must run `{needle}`:\n{runs}");
+    }
+    let module = release_module();
     for needle in [
-        "docker build",
-        "docker save",
-        "harvest --version",
-        "harvest-replay --help",
-        "65532:65532",
-        "harvest migrate run",
-        "harvest migrate status --check",
+        ".args([\"build\", \"--pull\", \"--no-cache\", \"--build-arg\"])",
+        ".args([\"save\", \"--output\", \"dist/worker-image.tar\", &local])",
+        "\"harvest\", \"--version\"",
+        "\"harvest-replay\", \"--help\"",
+        "pub const IMAGE_USER: &str = \"65532:65532\";",
+        "migrate_args(&url, local, &[\"run\"])",
+        "migrate_args(&url, local, &[\"status\", \"--check\"])",
         "/api/harvest/health/ready",
-        "docker stop",
+        ".args([\"stop\", \"--timeout\", \"60\", \"worker\"])",
     ] {
-        assert!(runs.contains(needle), "image must run `{needle}`:\n{runs}");
+        assert!(
+            module.contains(needle),
+            "{RELEASE_MODULE}: the image steps must hold `{needle}`"
+        );
     }
     let paths: Vec<&str> = doc
         .get("on")
@@ -1454,26 +1509,35 @@ fn release_waits_for_the_image() {
 
 /// The chart gate runs on every pull request. `helm lint` and the image
 /// contract audit must run in the `lint` job.
+///
+/// The job runs `cargo xtask ci worker-chart`. That command runs
+/// `helm lint --strict` on the chart, then the audit and its self-test.
 #[test]
 fn lint_job_runs_helm_lint_and_the_image_contract() {
     let doc = parse_workflow(CI_WORKFLOW);
     let runs = job_runs(&doc, CI_WORKFLOW, "lint");
-    let lines: Vec<&str> = runs.lines().map(str::trim).collect();
     assert!(
-        lines
-            .iter()
-            .any(|l| l.starts_with("helm lint --strict") && l.contains(CHART)),
-        "the lint job must run `helm lint --strict` on {CHART}"
+        runs.lines()
+            .map(str::trim)
+            .any(|l| l == "cargo xtask ci worker-chart"),
+        "the lint job must run `cargo xtask ci worker-chart`"
     );
-    for line in [
-        format!("{IMAGE_CONTRACT_AUDIT} --self-test"),
-        IMAGE_CONTRACT_AUDIT.to_owned(),
+    let tools = std::fs::read_to_string(repo_root().join("xtask/src/ci/tools.rs"))
+        .expect("xtask/src/ci/tools.rs must exist");
+    for needle in [
+        "[\"lint\", \"--strict\", WORKER_CHART,",
+        "[\"audit\", \"worker-image-contract\", \"--self-test\"]",
+        "[\"audit\", \"worker-image-contract\"]",
     ] {
         assert!(
-            lines.contains(&line.as_str()),
-            "the lint job must run `{line}`"
+            tools.contains(needle),
+            "`cargo xtask ci worker-chart` must run {needle}"
         );
     }
+    assert!(
+        tools.contains(&format!("\"{CHART}\"")),
+        "`cargo xtask ci worker-chart` must lint {CHART}"
+    );
 }
 
 /// The image contract decides each fixture as expected. The full audit needs

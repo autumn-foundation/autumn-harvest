@@ -353,6 +353,10 @@ fn each_sli_group_checks_its_own_objective() {
 
 /// The AC needs both promtool commands to gate CI, docs-only PRs too.
 /// A step-level `if:` can skip a step, so each step must have none.
+///
+/// The lint job runs `cargo xtask ci promtool`. That command downloads the
+/// pinned Prometheus, checks its SHA-256, then checks and tests each rule
+/// file of its `PROMTOOL_RULES`.
 #[test]
 fn ci_runs_promtool_and_these_guards_in_the_lint_job() {
     let ci = read_yaml(CI_PATH);
@@ -360,9 +364,7 @@ fn ci_runs_promtool_and_these_guards_in_the_lint_job() {
         .as_sequence()
         .expect("ci.yml must have a lint job with steps");
     for required in [
-        "check rules docs/alerts/slo-pack-v0.1.0.rules.yml",
-        "test rules docs/alerts/slo-pack-v0.1.0.test.yml",
-        "sha256sum -c",
+        "cargo xtask ci promtool",
         "--test integration slo_pack_docs::",
     ] {
         let step = steps
@@ -376,6 +378,19 @@ fn ci_runs_promtool_and_these_guards_in_the_lint_job() {
         assert!(
             step.get("if").is_none(),
             "the lint step that runs {required:?} must not be conditional"
+        );
+    }
+    let tools = read_doc("xtask/src/ci/tools.rs");
+    for required in [
+        "\"docs/alerts/slo-pack-v0.1.0.rules.yml\"",
+        "\"docs/alerts/slo-pack-v0.1.0.test.yml\"",
+        "[\"check\", \"rules\", rules]",
+        "[\"test\", \"rules\", test]",
+        "hash::verify_sha256_file",
+    ] {
+        assert!(
+            tools.contains(required),
+            "`cargo xtask ci promtool` must hold {required}"
         );
     }
 }
