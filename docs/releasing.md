@@ -39,13 +39,14 @@ after every workspace crate that it depends on.
 
 <!-- publish-order:start -->
 1. `autumn-harvest-macros`
-2. `autumn-harvest`
-3. `autumn-harvest-sqlite`
-4. `autumn-harvest-redis`
-5. `autumn-harvest-agent`
-6. `autumn-harvest-plugin`
-7. `autumn-harvest-cli`
-8. `autumn-harvest-sandbox-guest`
+2. `autumn-harvest-wasm`
+3. `autumn-harvest`
+4. `autumn-harvest-sqlite`
+5. `autumn-harvest-redis`
+6. `autumn-harvest-agent`
+7. `autumn-harvest-plugin`
+8. `autumn-harvest-cli`
+9. `autumn-harvest-sandbox-guest`
 <!-- publish-order:end -->
 
 For each crate, run this command with the crate name:

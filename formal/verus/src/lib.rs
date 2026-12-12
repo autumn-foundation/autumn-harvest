@@ -42,3 +42,4 @@ mod session_steps;
 mod agent_swarm;
 mod agent_authorization;
 mod agent_reversibility;
+mod wasm_sandbox;

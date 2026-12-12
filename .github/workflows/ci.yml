@@ -1381,6 +1381,9 @@ jobs:
       - name: Run sandbox guest agent tests
         if: needs.changes.outputs.code == 'true' && matrix.shard == 0
         run: cargo test -p autumn-harvest-sandbox-guest
+      - name: Run WASM sandbox crate tests
+        if: needs.changes.outputs.code == 'true' && matrix.shard == 0
+        run: cargo test -p autumn-harvest-wasm
       # The agent-daemon example's suite is offline: a scripted stub model, no
       # API key, and no network. Linux only, because the daemon's control
       # surface is a Unix domain socket.
@@ -2832,6 +2835,9 @@ jobs:
       # `--no-deps` for the reason of the redis step below.
       - name: Clippy autumn-harvest-sandbox-guest
         run: cargo clippy -p autumn-harvest-sandbox-guest --all-targets --no-deps -- -D warnings
+      # Issue #3087: the WASM sandbox crate. Same issue #962 rule.
+      - name: Clippy autumn-harvest-wasm
+        run: cargo clippy -p autumn-harvest-wasm --all-targets --no-deps -- -D warnings
       # Issue #1312: the Redis dispatch channel. Same issue #962 rule as the
       # verify crate below -- a workspace member gets NO clippy coverage
       # without its own step here.

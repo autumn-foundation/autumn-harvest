@@ -333,63 +333,6 @@ impl PreparedWasmActivity {
     }
 }
 
-/// The guest's remaining wall-clock budget after charging pre-guest overhead
-/// against the configured start-to-close deadline (issue #965).
-///
-/// Distinguishes the three outcomes the caller must handle differently: fail
-/// fast without invoking, invoke with a reduced deadline, or invoke unbounded.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum InvokeBudget {
-    /// A start-to-close deadline was configured but pre-guest overhead already
-    /// met or exceeded it before the guest could start. The attempt spent its
-    /// whole budget resolving/fetching/compiling. So it must fail fast as a
-    /// retryable `ResourceExhausted` **without invoking the guest**. Otherwise
-    /// a fast guest with a clamped 1-tick deadline could complete and be
-    /// recorded successful past its own deadline.
-    Exhausted,
-    /// A strictly-positive remaining budget; invoke the guest with this deadline.
-    Remaining(Duration),
-    /// No start-to-close deadline configured; invoke the guest unbounded (the
-    /// mandatory `limits.max_wall_clock` ceiling still applies inside the invoke).
-    Unbounded,
-}
-
-/// Charge `pre_guest_elapsed` against the guest's wall-clock `deadline`
-/// (issue #965).
-///
-/// `pre_guest_elapsed` runs from the start of the start-to-close clock until
-/// just before the guest invoke. It accrues against `start_to_close` from the
-/// moment the worker records `ActivityStarted`. It covers dispatch resolution
-/// (active-hash lookup), cold-cache byte fetch from Postgres, the
-/// async→blocking handoff, and (on a cache miss) module compilation. So it is
-/// every millisecond of pre-guest overhead, not just compile. This function
-/// classifies the guest's real remaining budget:
-///
-/// * `None` (no deadline configured) → [`InvokeBudget::Unbounded`]. The
-///   mandatory `limits.max_wall_clock` ceiling still applies inside the invoke.
-/// * Overhead that meets or exceeds the deadline (`pre_guest_elapsed >= d`) →
-///   [`InvokeBudget::Exhausted`]. The attempt fails fast **before** the guest
-///   is invoked. It does not run under a zero deadline that clamps to one
-///   tick, which the guest may win a race against.
-/// * A strictly-positive remainder → [`InvokeBudget::Remaining`], tightening the
-///   guest's epoch deadline toward the real remaining budget. On a cache hit
-///   with negligible resolution overhead this is effectively the full deadline.
-#[must_use]
-pub(crate) fn effective_invoke_deadline(
-    deadline: Option<Duration>,
-    pre_guest_elapsed: Duration,
-) -> InvokeBudget {
-    let Some(d) = deadline else {
-        return InvokeBudget::Unbounded;
-    };
-    match d.checked_sub(pre_guest_elapsed) {
-        Some(remaining) if remaining > Duration::ZERO => InvokeBudget::Remaining(remaining),
-        // `None` (over budget) or `Some(ZERO)` (exactly at budget): the guest
-        // never gets a positive budget, so fail fast without invoking.
-        _ => InvokeBudget::Exhausted,
-    }
-}
-
 /// The outcome of resolving a WASM activity for dispatch.
 ///
 /// Either the activity is ready to run ([`WasmDispatch::Invoke`]) or resolution
@@ -1046,73 +989,6 @@ mod tests {
     #[test]
     fn max_wasm_module_bytes_is_32_mib() {
         assert_eq!(MAX_WASM_MODULE_BYTES, 32 * 1024 * 1024);
-    }
-
-    #[test]
-    fn effective_deadline_subtracts_total_pre_guest_elapsed() {
-        // Total pre-guest overhead (resolution + fetch + compile) that ate part
-        // of the budget tightens the remaining deadline (issue #965).
-        assert_eq!(
-            effective_invoke_deadline(Some(Duration::from_secs(10)), Duration::from_secs(3)),
-            InvokeBudget::Remaining(Duration::from_secs(7))
-        );
-    }
-
-    #[test]
-    fn effective_deadline_charges_resolution_plus_compile_not_just_compile() {
-        // A slow pool checkout + DB byte fetch (say 4s) plus a compile (say 2s)
-        // is 6s of pre-guest overhead. All of it is charged, so a 10s
-        // start-to-close leaves the guest 4s, not 8s.
-        let resolution = Duration::from_secs(4);
-        let compile = Duration::from_secs(2);
-        let total_pre_guest = resolution + compile;
-        assert_eq!(
-            effective_invoke_deadline(Some(Duration::from_secs(10)), total_pre_guest),
-            InvokeBudget::Remaining(Duration::from_secs(4)),
-            "resolution+fetch time must be charged, not just compile"
-        );
-    }
-
-    #[test]
-    fn effective_deadline_none_is_unbounded() {
-        // No configured deadline: the `max_wall_clock` ceiling still applies
-        // inside the invoke, so the guest runs unbounded here.
-        assert_eq!(
-            effective_invoke_deadline(None, Duration::from_secs(3)),
-            InvokeBudget::Unbounded
-        );
-    }
-
-    #[test]
-    fn effective_deadline_over_budget_is_exhausted() {
-        // Pre-guest overhead that EXCEEDED the deadline must fail fast without
-        // invoking the guest (issue #965). It must not get a zero deadline. That
-        // clamps to one epoch tick, and a fast guest could win a race against it.
-        assert_eq!(
-            effective_invoke_deadline(Some(Duration::from_secs(2)), Duration::from_secs(5)),
-            InvokeBudget::Exhausted
-        );
-    }
-
-    #[test]
-    fn effective_deadline_exactly_at_budget_is_exhausted() {
-        // Boundary: pre-guest overhead EXACTLY equal to the deadline leaves zero
-        // remaining, which is still Exhausted (`pre_guest_elapsed >= d`).
-        assert_eq!(
-            effective_invoke_deadline(Some(Duration::from_secs(4)), Duration::from_secs(4)),
-            InvokeBudget::Exhausted
-        );
-    }
-
-    #[test]
-    fn effective_deadline_cache_hit_tiny_elapsed_is_unchanged() {
-        // A cache hit fetches/compiles nothing; the resolution overhead is
-        // negligible. Modelled as Duration::ZERO, the deadline is returned
-        // verbatim — effectively unchanged behaviour on the hot path.
-        assert_eq!(
-            effective_invoke_deadline(Some(Duration::from_secs(4)), Duration::ZERO),
-            InvokeBudget::Remaining(Duration::from_secs(4))
-        );
     }
 
     #[test]
