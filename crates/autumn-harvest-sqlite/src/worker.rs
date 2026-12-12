@@ -350,8 +350,8 @@ enum Claimed<'a> {
 
 /// The attempt cap of a claimed task, at least 1.
 ///
-/// The task is always frozen here: the freeze-or-read step of the claim sets
-/// `defaults_frozen` and `max_attempts`, and a row frozen at schedule time
+/// The task is always frozen here. The freeze-or-read step of the claim sets
+/// `defaults_frozen` and `max_attempts`. A row frozen at schedule time
 /// already has them. So a frozen task never falls back to `spec.max_attempts`
 /// (#1068). The mutable registry would defeat the freeze if a frozen row held
 /// NULL. The spec fallback is a defensive read for the unreachable unfrozen
