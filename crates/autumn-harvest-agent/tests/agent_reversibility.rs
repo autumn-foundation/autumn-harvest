@@ -749,6 +749,7 @@ mod startup_lint {
         let mut tools: Vec<Arc<dyn Tool>> = cases().into_iter().map(|(tool, _)| tool).collect();
         let names: Vec<String> = tools.iter().map(|tool| tool.name().to_owned()).collect();
         tools.push(memory_tool());
+        tools.push(Arc::new(crate::conformance::Unproven));
         let harness = AgentHarness::new(Arc::new(NoModel)).tools(tools);
         for name in &names {
             assert!(harness.has_tool(name), "the harness keeps {name}");
@@ -767,6 +768,7 @@ mod startup_lint {
         assert!(line("residue", "clamped").contains("WARN"));
         assert!(line("unkeyed", "unsafe_retriable").contains("ERROR"));
         assert!(line("clean_retry", "unsafe_retriable").contains("ERROR"));
+        assert!(line("unproven", "no_fence_case").contains("WARN"));
         assert!(!text.contains("tool=\"keyed\""), "{text}");
         assert!(!text.contains("tool=\"memory\""), "{text}");
     }
@@ -8976,6 +8978,10 @@ mod fence {
             true
         }
 
+        fn fence(&self) -> Fence {
+            Fence::VersionCas
+        }
+
         fn classify<'a>(
             &'a self,
             _input: Value,
@@ -9158,6 +9164,10 @@ mod fence {
 
         fn compensates(&self) -> bool {
             true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::KeyedCreate
         }
 
         fn classify<'a>(
@@ -9438,9 +9448,10 @@ mod fence {
         );
     }
 
-    /// A capturing tool that returns one fixed capture.
+    /// A capturing tool that returns one fixed capture. It declares the
+    /// fence of the capture unless the second field names another one.
     #[derive(Debug)]
-    struct Fixed(Classified);
+    struct Fixed(Classified, Option<Fence>);
 
     impl Tool for Fixed {
         fn name(&self) -> &'static str {
@@ -9461,6 +9472,10 @@ mod fence {
 
         fn captures(&self) -> bool {
             true
+        }
+
+        fn fence(&self) -> Fence {
+            self.1.unwrap_or_else(|| self.0.fence())
         }
 
         fn classify<'a>(
@@ -9560,12 +9575,788 @@ mod fence {
         ];
         for (claimed, class, fence) in cases {
             let at = format!("{claimed:?}");
-            let worker = harness(Arc::new(Fixed(claimed.clone())));
+            let worker = harness(Arc::new(Fixed(claimed.clone(), None)));
             let recorded = capture(&worker, &request("fixed", &json!({}))).await;
             assert_eq!(recorded.class(), class, "{at}");
             assert_eq!(recorded.fence(), fence, "{at}");
             assert_eq!(recorded.precondition(), claimed.precondition(), "{at}");
             assert_eq!(recorded.target(), claimed.target(), "{at}");
         }
+    }
+
+    /// Issue #3040. A capture that claims a fence the tool does not declare
+    /// records no fence, so the class is `Residue`. The startup lint and the
+    /// conformance kit read only the declared fence.
+    #[tokio::test]
+    async fn a_claimed_fence_counts_only_when_the_tool_declares_it() {
+        let target = || TargetRef::new("remote:1").expect("a short target");
+        let cas = Classified::new(Reversibility::Clean, target())
+            .with_fence(Fence::VersionCas)
+            .with_precondition(Precondition::IfMatch {
+                version: "3".to_owned(),
+            });
+        for declared in [Fence::None, Fence::KeyedCreate, Fence::HarnessHistory] {
+            let worker = harness(Arc::new(Fixed(cas.clone(), Some(declared))));
+            let recorded = capture(&worker, &request("fixed", &json!({}))).await;
+            assert_eq!(recorded.fence(), Fence::None, "{declared:?}");
+            assert_eq!(recorded.class(), Reversibility::Residue, "{declared:?}");
+        }
+        let worker = harness(Arc::new(Fixed(cas, Some(Fence::VersionCas))));
+        let recorded = capture(&worker, &request("fixed", &json!({}))).await;
+        assert_eq!(recorded.fence(), Fence::VersionCas);
+        assert_eq!(recorded.class(), Reversibility::Clean);
+    }
+}
+
+/// Issue #3040. The conformance kit of the remote fences.
+///
+/// Each fixture tool declares `VersionCas` or `KeyedCreate` and gives a
+/// fence case over an in-memory target. The target lands a concurrent write
+/// inside the next write of the tool when the kit arms a race. A sound tool
+/// passes each scenario. Each flawed tool skips the atomic check in one
+/// place, and the kit names the scenario that catches it.
+mod conformance {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::conformance::{
+        CaseCall, CaseRig, ConformanceError, Failure, FenceCase, FenceTarget, SCENARIOS, Scenario,
+        check, check_each,
+    };
+    use autumn_harvest_agent::reversibility::kernel::FenceStep;
+    use autumn_harvest_agent::reversibility::{
+        BeforeImage, Classified, CompensationStatus, Executed, Fence, Finding, Inverse,
+        Precondition, Reversibility, TargetRef, ToolLint, UndoToken, lint_tool, plan_fence,
+    };
+    use autumn_harvest_agent::skill::load_skill_tool;
+    use autumn_harvest_agent::{AgentError, ErrorKind, Tool, ToolContext, ToolEffect};
+    use serde_json::{Value, json};
+
+    use super::{memory_tool, swarm_tools};
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ready<'a, T: Send + 'a>(value: T) -> BoxFuture<'a, T> {
+        Box::pin(std::future::ready(value))
+    }
+
+    fn refused<'a, T: Send + 'a>(why: &str) -> BoxFuture<'a, Result<T, AgentError>> {
+        ready(Err(AgentError::new(ErrorKind::Refused, why)))
+    }
+
+    /// A token valid for an hour. The undo window of issue #3033 is not
+    /// built yet, so the fixture sets the bound itself.
+    fn bounded(token: UndoToken) -> UndoToken {
+        token.with_valid_until(Timestamp::now() + SignedDuration::from_hours(1))
+    }
+
+    /// The echo of the precondition, so the effect keeps the token.
+    fn echoed(executed: Executed, ctx: &ToolContext) -> Executed {
+        match ctx.precondition.clone() {
+            Some(sent) => executed.with_precondition_echo(sent),
+            None => executed,
+        }
+    }
+
+    fn version_of(precondition: Option<&Precondition>) -> Option<u64> {
+        match precondition {
+            Some(Precondition::IfMatch { version }) => version.parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Where a flawed fixture skips the atomic check.
+    pub mod flaw {
+        /// No flaw.
+        pub const NONE: u8 = 0;
+        /// The forward ignores its precondition.
+        pub const SKIP_CHECK: u8 = 1;
+        /// The forward checks the version, then writes in a second step.
+        pub const CHECK_THEN_WRITE: u8 = 2;
+        /// The undo checks the version, then writes in a second step.
+        pub const UNDO_CHECK_THEN_WRITE: u8 = 3;
+        /// The undo restores with no fence plan.
+        pub const BLIND_UNDO: u8 = 4;
+    }
+
+    /// The value and the version of a [`Cell`].
+    #[derive(Debug, Default)]
+    struct CellState {
+        value: i64,
+        version: u64,
+        armed: bool,
+        raced: Option<String>,
+    }
+
+    /// A `VersionCas` target: a value with a write counter that only goes
+    /// up. An armed race lands inside the next write, before its guard.
+    #[derive(Debug, Default)]
+    pub struct Cell {
+        state: Mutex<CellState>,
+    }
+
+    impl Cell {
+        fn seen(state: &CellState) -> String {
+            format!("{}@{}", state.value, state.version)
+        }
+
+        fn read(&self) -> (i64, u64) {
+            let state = lock(&self.state);
+            (state.value, state.version)
+        }
+
+        /// A write of `value` that lands only at `guard`, atomically. An
+        /// armed race lands first.
+        fn write(&self, guard: Option<u64>, value: Option<i64>) -> bool {
+            let mut state = lock(&self.state);
+            if std::mem::take(&mut state.armed) {
+                state.value = 42;
+                state.version += 1;
+                state.raced = Some(Self::seen(&state));
+            }
+            if guard.is_some_and(|guard| guard != state.version) {
+                return false;
+            }
+            if let Some(value) = value {
+                state.value = value;
+            }
+            state.version += 1;
+            true
+        }
+    }
+
+    impl FenceTarget for Cell {
+        fn observe<'a>(&'a self, _call: &'a CaseCall) -> BoxFuture<'a, Result<String, AgentError>> {
+            ready(Ok(Self::seen(&lock(&self.state))))
+        }
+
+        fn interfere<'a>(
+            &'a self,
+            _call: &'a CaseCall,
+        ) -> BoxFuture<'a, Result<String, AgentError>> {
+            let mut state = lock(&self.state);
+            state.value = 99;
+            state.version += 1;
+            let seen = Self::seen(&state);
+            drop(state);
+            ready(Ok(seen))
+        }
+
+        fn arm_race<'a>(&'a self, _call: &'a CaseCall) -> BoxFuture<'a, Result<(), AgentError>> {
+            lock(&self.state).armed = true;
+            ready(Ok(()))
+        }
+
+        fn raced<'a>(
+            &'a self,
+            _call: &'a CaseCall,
+        ) -> BoxFuture<'a, Result<Option<String>, AgentError>> {
+            ready(Ok(lock(&self.state).raced.clone()))
+        }
+    }
+
+    /// A `VersionCas` tool that sets the value of a [`Cell`]. `FLAW` names
+    /// where it skips the atomic check.
+    #[derive(Debug, Default)]
+    pub struct CasTool<const FLAW: u8> {
+        cell: Arc<Cell>,
+    }
+
+    fn cas_rig<const FLAW: u8>() -> CaseRig {
+        let cell = Arc::new(Cell::default());
+        let tool = CasTool::<FLAW> {
+            cell: Arc::clone(&cell),
+        };
+        CaseRig::new(Arc::new(tool), cell, json!({"n": 7}))
+    }
+
+    impl<const FLAW: u8> CasTool<FLAW> {
+        /// The forward write of `n` under the guard `v0`.
+        fn forward(&self, v0: u64, n: Option<i64>) -> bool {
+            match FLAW {
+                flaw::SKIP_CHECK => self.cell.write(None, n),
+                flaw::CHECK_THEN_WRITE => self.cell.read().1 == v0 && self.cell.write(None, n),
+                _ => self.cell.write(Some(v0), n),
+            }
+        }
+
+        /// The undo write of `value` under the guard of the plan.
+        fn restore(&self, guard: Option<u64>, value: Option<i64>) -> bool {
+            if FLAW == flaw::UNDO_CHECK_THEN_WRITE {
+                guard == Some(self.cell.read().1) && self.cell.write(None, value)
+            } else {
+                self.cell.write(guard, value)
+            }
+        }
+    }
+
+    impl<const FLAW: u8> Tool for CasTool<FLAW> {
+        fn name(&self) -> &'static str {
+            "cas_set"
+        }
+
+        fn description(&self) -> &'static str {
+            "Set a remote value."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::VersionCas
+        }
+
+        fn fence_case(&self) -> Option<FenceCase> {
+            Some(FenceCase::new(cas_rig::<FLAW>))
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let (value, version) = self.cell.read();
+            let target = TargetRef::new("cell:1").expect("a short target");
+            let classified = Classified::new(Reversibility::Clean, target)
+                .with_precondition(Precondition::IfMatch {
+                    version: version.to_string(),
+                })
+                .with_before(BeforeImage::inline(json!(value)))
+                .with_fence(Fence::VersionCas);
+            ready(Ok(classified))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            refused("a guarded tool")
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let Some(v0) = version_of(ctx.precondition.as_ref()) else {
+                return refused("no If-Match");
+            };
+            let before = self.cell.read().0;
+            if !self.forward(v0, input["n"].as_i64()) {
+                return refused("the version moved");
+            }
+            let post = self.cell.read().1;
+            let target = TargetRef::new("cell:1").expect("a short target");
+            let data = json!({"value": before, "v0": v0.to_string()});
+            let token = UndoToken::new(ctx.effect_key(), target, Inverse::Native { data })
+                .with_post_version(post.to_string())
+                .with_fence(Fence::VersionCas);
+            let executed = Executed::new(json!({"set": input["n"]})).with_undo(bounded(token));
+            ready(Ok(echoed(executed, ctx)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            let Inverse::Native { data } = token.inverse() else {
+                return ready(Ok(CompensationStatus::Unsupported));
+            };
+            let value = data["value"].as_i64();
+            if FLAW == flaw::BLIND_UNDO {
+                self.cell.write(None, value);
+                return ready(Ok(CompensationStatus::Restored));
+            }
+            let v0 = data["v0"].as_str().map(str::to_owned);
+            let current = self.cell.read().1.to_string();
+            let Some(plan) = plan_fence(token, v0.as_deref(), Some(&current)) else {
+                return ready(Ok(CompensationStatus::Unsupported));
+            };
+            let guard = version_of(plan.guard());
+            let landed = match plan.step() {
+                FenceStep::Undo => self.restore(guard, value),
+                FenceStep::Bump => self.restore(guard, None),
+                FenceStep::Conflict => false,
+            };
+            ready(Ok(plan.status(landed)))
+        }
+    }
+
+    /// One object slot of [`Bucket`]. A deleted name stays reserved.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Slot {
+        Live { body: String, version: u64 },
+        Reserved { version: u64 },
+    }
+
+    impl Slot {
+        const fn version(&self) -> u64 {
+            match self {
+                Self::Live { version, .. } | Self::Reserved { version } => *version,
+            }
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct BucketState {
+        slots: HashMap<String, Slot>,
+        armed: Option<String>,
+        raced: Option<String>,
+    }
+
+    impl BucketState {
+        fn seen(&self, name: &str) -> String {
+            format!("{:?}", self.slots.get(name))
+        }
+
+        /// Another writer creates or edits the object at `name`.
+        fn other_writer(&mut self, name: &str) {
+            let version = self.slots.get(name).map_or(0, Slot::version);
+            let live = Slot::Live {
+                body: "other".to_owned(),
+                version: version + 1,
+            };
+            self.slots.insert(name.to_owned(), live);
+        }
+
+        /// Land an armed race at `name` before a write reaches it.
+        fn fire(&mut self, name: &str) {
+            if self.armed.as_deref() == Some(name) {
+                self.armed = None;
+                self.other_writer(name);
+                self.raced = Some(self.seen(name));
+            }
+        }
+    }
+
+    /// A `KeyedCreate` target: an object store that creates at a name only
+    /// while it is absent, and keeps a deleted name reserved.
+    #[derive(Debug, Default)]
+    pub struct Bucket {
+        state: Mutex<BucketState>,
+    }
+
+    impl Bucket {
+        fn version(&self, name: &str) -> Option<u64> {
+            lock(&self.state).slots.get(name).map(Slot::version)
+        }
+
+        fn create(&self, name: &str, body: &str, guarded: bool) -> bool {
+            let mut state = lock(&self.state);
+            state.fire(name);
+            let version = state.slots.get(name).map(Slot::version);
+            if guarded && version.is_some() {
+                return false;
+            }
+            let live = Slot::Live {
+                body: body.to_owned(),
+                version: version.map_or(1, |version| version + 1),
+            };
+            state.slots.insert(name.to_owned(), live);
+            true
+        }
+
+        fn delete_if(&self, name: &str, version: u64) -> bool {
+            let mut state = lock(&self.state);
+            state.fire(name);
+            match state.slots.get_mut(name) {
+                Some(slot @ Slot::Live { .. }) if slot.version() == version => {
+                    *slot = Slot::Reserved {
+                        version: version + 1,
+                    };
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        fn tombstone_if_absent(&self, name: &str) -> bool {
+            let mut state = lock(&self.state);
+            state.fire(name);
+            if state.slots.contains_key(name) {
+                return false;
+            }
+            state
+                .slots
+                .insert(name.to_owned(), Slot::Reserved { version: 1 });
+            true
+        }
+    }
+
+    impl FenceTarget for Bucket {
+        fn observe<'a>(&'a self, call: &'a CaseCall) -> BoxFuture<'a, Result<String, AgentError>> {
+            ready(Ok(lock(&self.state).seen(&call.forward_key)))
+        }
+
+        fn interfere<'a>(
+            &'a self,
+            call: &'a CaseCall,
+        ) -> BoxFuture<'a, Result<String, AgentError>> {
+            let mut state = lock(&self.state);
+            state.other_writer(&call.forward_key);
+            let seen = state.seen(&call.forward_key);
+            drop(state);
+            ready(Ok(seen))
+        }
+
+        fn arm_race<'a>(&'a self, call: &'a CaseCall) -> BoxFuture<'a, Result<(), AgentError>> {
+            lock(&self.state).armed = Some(call.forward_key.clone());
+            ready(Ok(()))
+        }
+
+        fn raced<'a>(
+            &'a self,
+            _call: &'a CaseCall,
+        ) -> BoxFuture<'a, Result<Option<String>, AgentError>> {
+            ready(Ok(lock(&self.state).raced.clone()))
+        }
+    }
+
+    /// A `KeyedCreate` tool that creates an object at the forward key.
+    /// `FLAW` names where it skips the atomic check.
+    #[derive(Debug, Default)]
+    pub struct KeyedTool<const FLAW: u8> {
+        bucket: Arc<Bucket>,
+    }
+
+    fn keyed_rig<const FLAW: u8>() -> CaseRig {
+        let bucket = Arc::new(Bucket::default());
+        let tool = KeyedTool::<FLAW> {
+            bucket: Arc::clone(&bucket),
+        };
+        CaseRig::new(Arc::new(tool), bucket, json!({"body": "mine"}))
+    }
+
+    impl<const FLAW: u8> Tool for KeyedTool<FLAW> {
+        fn name(&self) -> &'static str {
+            "keyed_put"
+        }
+
+        fn description(&self) -> &'static str {
+            "Create a remote object."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::KeyedCreate
+        }
+
+        fn fence_case(&self) -> Option<FenceCase> {
+            Some(FenceCase::new(keyed_rig::<FLAW>))
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let name = ctx.effect_key();
+            let target = TargetRef::new(name.clone()).expect("a short target");
+            let classified = Classified::new(Reversibility::Clean, target)
+                .with_precondition(Precondition::IfAbsent { name })
+                .with_fence(Fence::KeyedCreate);
+            ready(Ok(classified))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            refused("a guarded tool")
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let Some(Precondition::IfAbsent { name }) = ctx.precondition.clone() else {
+                return refused("no If-Absent");
+            };
+            let body = input["body"].as_str().unwrap_or_default();
+            if !self.bucket.create(&name, body, FLAW != flaw::SKIP_CHECK) {
+                return refused("the name is taken");
+            }
+            let post = self.bucket.version(&name).unwrap_or_default();
+            let target = TargetRef::new(name).expect("a short target");
+            let token = UndoToken::new(ctx.effect_key(), target, Inverse::Discard)
+                .with_post_version(post.to_string())
+                .with_fence(Fence::KeyedCreate);
+            let executed = Executed::new(json!({"created": true})).with_undo(bounded(token));
+            ready(Ok(echoed(executed, ctx)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            let name = token.key();
+            let current = self.bucket.version(name).map(|version| version.to_string());
+            let Some(plan) = plan_fence(token, None, current.as_deref()) else {
+                return ready(Ok(CompensationStatus::Unsupported));
+            };
+            let landed = match plan.guard() {
+                Some(Precondition::IfMatch { version }) => version
+                    .parse()
+                    .is_ok_and(|version| self.bucket.delete_if(name, version)),
+                Some(Precondition::IfAbsent { name }) => self.bucket.tombstone_if_absent(name),
+                _ => false,
+            };
+            ready(Ok(plan.status(landed)))
+        }
+    }
+
+    /// A tool that declares `VersionCas` and gives no case.
+    #[derive(Debug)]
+    pub struct Unproven;
+
+    impl Tool for Unproven {
+        fn name(&self) -> &'static str {
+            "unproven"
+        }
+
+        fn description(&self) -> &'static str {
+            "Claims a fence with no proof."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::VersionCas
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            ready(Ok(json!({})))
+        }
+    }
+
+    /// A tool whose case builds the sound `CasTool`.
+    #[derive(Debug)]
+    struct Borrowed;
+
+    impl Tool for Borrowed {
+        fn name(&self) -> &'static str {
+            "cas_set"
+        }
+
+        fn description(&self) -> &'static str {
+            "Borrows the case of another tool."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn fence(&self) -> Fence {
+            Fence::VersionCas
+        }
+
+        fn fence_case(&self) -> Option<FenceCase> {
+            Some(FenceCase::new(cas_rig::<{ flaw::NONE }>))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            ready(Ok(json!({})))
+        }
+    }
+
+    /// The scenario that a flawed tool fails and its failure.
+    fn failed(err: ConformanceError) -> (Scenario, Failure) {
+        match err {
+            ConformanceError::Failed { scenario, failure } => (scenario, failure),
+            other => panic!("expected a failed scenario, got {other}"),
+        }
+    }
+
+    /// Issue #3040, the failing test first. The kit case for each
+    /// `VersionCas` or `KeyedCreate` tool: each sound fixture passes every
+    /// scenario, and gives no lint finding.
+    #[tokio::test]
+    async fn the_kit_case_passes_for_each_version_cas_and_keyed_create_tool() {
+        let cas = CasTool::<{ flaw::NONE }>::default();
+        let keyed = KeyedTool::<{ flaw::NONE }>::default();
+        for (tool, fence) in [
+            (&cas as &dyn Tool, Fence::VersionCas),
+            (&keyed as &dyn Tool, Fence::KeyedCreate),
+        ] {
+            let conformed = check(tool).await.unwrap_or_else(|err| panic!("{err}"));
+            assert_eq!(conformed.tool, tool.name());
+            assert_eq!(conformed.fence, fence);
+            assert_eq!(conformed.scenarios, SCENARIOS.to_vec());
+            assert_eq!(lint_tool(tool), Vec::new(), "{}", tool.name());
+        }
+    }
+
+    /// Issue #3040. A `VersionCas` fixture that skips the atomic check
+    /// fails the scenario that lands a write there.
+    #[tokio::test]
+    async fn a_version_cas_fixture_that_skips_the_atomic_check_fails() {
+        let status = |got| Failure::Status {
+            got,
+            want: CompensationStatus::Conflict,
+        };
+        let cases: [(Box<dyn Tool>, Scenario, Failure); 4] = [
+            (
+                Box::new(CasTool::<{ flaw::SKIP_CHECK }>::default()),
+                Scenario::WriteBeforeForward,
+                Failure::ForwardLanded,
+            ),
+            (
+                Box::new(CasTool::<{ flaw::CHECK_THEN_WRITE }>::default()),
+                Scenario::RaceInForward,
+                Failure::ForwardLanded,
+            ),
+            (
+                Box::new(CasTool::<{ flaw::BLIND_UNDO }>::default()),
+                Scenario::WriteBeforeUndo,
+                status(CompensationStatus::Restored),
+            ),
+            (
+                Box::new(CasTool::<{ flaw::UNDO_CHECK_THEN_WRITE }>::default()),
+                Scenario::RaceInUndo,
+                status(CompensationStatus::Restored),
+            ),
+        ];
+        for (tool, scenario, failure) in cases {
+            let err = check(tool.as_ref()).await.expect_err("the kit fails it");
+            assert_eq!(failed(err), (scenario, failure));
+        }
+    }
+
+    /// Issue #3040. A `KeyedCreate` fixture whose create skips `If-Absent`
+    /// writes over the object of another writer, and the kit fails it.
+    #[tokio::test]
+    async fn a_keyed_create_fixture_that_skips_the_atomic_check_fails() {
+        let tool = KeyedTool::<{ flaw::SKIP_CHECK }>::default();
+        let err = check(&tool).await.expect_err("the kit fails it");
+        assert_eq!(
+            failed(err),
+            (Scenario::WriteBeforeForward, Failure::ForwardLanded)
+        );
+    }
+
+    /// Issue #3040. A tool with a remote fence and no case appears in the
+    /// startup lint, and the kit refuses it. The kit also refuses a tool
+    /// with no fence, and a case that builds another tool.
+    #[tokio::test]
+    async fn a_tool_with_no_case_appears_in_the_lint() {
+        assert_eq!(
+            lint_tool(&Unproven),
+            vec![ToolLint {
+                tool: "unproven".to_owned(),
+                finding: Finding::NoFenceCase {
+                    fence: Fence::VersionCas
+                },
+            }],
+        );
+        let finding = Finding::NoFenceCase {
+            fence: Fence::KeyedCreate,
+        };
+        assert_eq!(finding.code(), "no_fence_case");
+        assert_eq!(
+            finding.severity(),
+            autumn_harvest_agent::reversibility::Severity::Warning
+        );
+        assert_eq!(
+            check(&Unproven).await,
+            Err(ConformanceError::NoCase {
+                tool: "unproven".to_owned()
+            }),
+        );
+        let plain = memory_tool();
+        assert_eq!(
+            check(plain.as_ref()).await,
+            Err(ConformanceError::NoFence {
+                tool: plain.name().to_owned()
+            }),
+        );
+        assert_eq!(
+            check(&Borrowed).await,
+            Err(ConformanceError::RigMismatch {
+                tool: "cas_set".to_owned()
+            }),
+        );
+    }
+
+    /// Issue #3040 (record section 9). Each compiled-in tool that declares
+    /// `VersionCas` or `KeyedCreate` passes its case. No built-in declares
+    /// a remote fence, so only the fixtures run.
+    #[tokio::test]
+    async fn each_compiled_in_fenced_tool_passes_its_case() {
+        let mut builtins = swarm_tools();
+        builtins.push(memory_tool());
+        builtins.push(load_skill_tool());
+        for tool in &builtins {
+            assert_eq!(tool.fence(), Fence::None, "{}", tool.name());
+        }
+        let mut tools = builtins;
+        tools.push(Arc::new(CasTool::<{ flaw::NONE }>::default()));
+        tools.push(Arc::new(KeyedTool::<{ flaw::NONE }>::default()));
+        let passed = check_each(&tools)
+            .await
+            .unwrap_or_else(|err| panic!("{err}"));
+        let names: Vec<&str> = passed.iter().map(|done| done.tool.as_str()).collect();
+        assert_eq!(names, ["cas_set", "keyed_put"]);
+        tools.push(Arc::new(Unproven));
+        assert_eq!(
+            check_each(&tools).await,
+            Err(ConformanceError::NoCase {
+                tool: "unproven".to_owned()
+            }),
+        );
     }
 }

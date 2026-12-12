@@ -4924,3 +4924,30 @@ write of its step under its guard, atomically, then report
 overwritten. A `KeyedCreate` tool keeps the name reserved after a delete.
 The [phase 3 record](design/DESIGN-2972-3-compensation.md#54-compensation-and-undo-tokens)
 holds the table of each branch.
+
+### Conformance kit of the remote fences (phase 3)
+
+The echo of a precondition catches wiring drift only. It cannot show
+that a target enforces a fence atomically. The kit
+`reversibility::conformance` proves it for one tool, in a test of the app
+(issue #3040).
+
+- Declare the fence with `Tool::fence`. The capture accepts only that
+  fence, so a capture that claims another fence records none.
+- Give a `FenceCase` with `Tool::fence_case`. Its function builds a fresh
+  `CaseRig`: the tool over a `FenceTarget`, and the input of a forward.
+- The `FenceTarget` reads the target, makes a write of another writer
+  now, and arms a write that lands inside the next write of the tool.
+- Call `conformance::check(&tool)` in a test. It runs five scenarios
+  through the capture, effect and compensate paths of the harness. A
+  forward after or under a concurrent write must fail and write nothing.
+  An undo after or under a concurrent write must give `Conflict` and keep
+  the bytes of the other writer. After an undo, the same forward must
+  fail.
+- `conformance::check_each` runs `check` for each tool of a list that
+  declares a remote fence.
+
+The startup lint lists a tool that declares a remote fence and gives no
+case, with the code `no_fence_case`. The kit proves only what the target
+of the case does. A case over a test double must model the guarded write
+of the real target.

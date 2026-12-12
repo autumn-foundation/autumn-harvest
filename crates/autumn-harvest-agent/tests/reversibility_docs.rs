@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use autumn_harvest_agent::harness::NOT_SAVED_NOTE;
 use autumn_harvest_agent::reserved::TOOL_RECONCILE_PREFIX;
-use autumn_harvest_agent::reversibility::{Finding, OUTCOME_UNKNOWN, ReconcileVerdict};
+use autumn_harvest_agent::reversibility::{Fence, Finding, OUTCOME_UNKNOWN, ReconcileVerdict};
 use autumn_harvest_agent::{Reversibility, UNKNOWN_OUTCOME_ATTR};
 
 /// The guide that holds the section.
@@ -436,6 +436,9 @@ fn the_section_names_each_lint_code() {
             declared: Reversibility::Clean,
         },
         Finding::UnsafeRetriable,
+        Finding::NoFenceCase {
+            fence: Fence::VersionCas,
+        },
     ] {
         let code = finding.code();
         assert!(

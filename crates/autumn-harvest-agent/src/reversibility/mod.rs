@@ -132,11 +132,17 @@
 //!   (issue #3038). [`CompensateRequest`] is its input, and [`Compensated`]
 //!   its result. The kernel fold [`kernel::fold_token`] settles a token for
 //!   good, and [`kernel::may_compensate`] guards a re-dispatch (V20).
+//! - [`Tool::fence`] declares the remote fence of a tool, and the capture
+//!   accepts only that fence (issue #3040). The kit [`conformance`] runs
+//!   the concurrent-write case of [`Tool::fence_case`]. The startup lint
+//!   lists a fenced tool with no case.
 //!
 //! [`ToolEffect`]: crate::tool::ToolEffect
 //! [`Tool::confinement`]: crate::tool::Tool::confinement
 //! [`Tool::builtin`]: crate::tool::Tool::builtin
 //! [`Tool::reconcile`]: crate::tool::Tool::reconcile
+//! [`Tool::fence`]: crate::tool::Tool::fence
+//! [`Tool::fence_case`]: crate::tool::Tool::fence_case
 
 mod builtin;
 mod call;
@@ -149,6 +155,7 @@ mod class;
 mod compensate;
 #[cfg(test)]
 mod compensate_tests;
+pub mod conformance;
 mod counters;
 mod demotion;
 mod effect;

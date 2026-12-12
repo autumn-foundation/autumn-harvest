@@ -1,9 +1,9 @@
 //! The remote fences of a target (O16, issue #3039).
 //!
 //! Section 5.4 of `docs/design/DESIGN-2972-3-compensation.md` holds the
-//! rules. A target outside the workspace is `Clean` only with a fence: a
-//! predicate P that the target enforces on the forward atomically, and that
-//! every compensation branch leaves false for good.
+//! rules. A target outside the workspace is `Clean` only with a fence. A
+//! fence is a predicate P that the target enforces on the forward
+//! atomically. Every compensation branch leaves P false for good.
 //!
 //! | Fence | P | Compensation |
 //! |---|---|---|
@@ -16,7 +16,9 @@
 //!
 //! The capture checks a fence claim with [`accepted_fence`]. A claim with no
 //! matching precondition on the forward is no fence, so the class of the
-//! call is `Residue` at most ([`fenced_class`]).
+//! call is `Residue` at most ([`fenced_class`]). A claim of a fence that the
+//! tool does not declare with `Tool::fence` is no fence either (issue
+//! #3040). So the startup lint sees each fence that a capture can claim.
 
 use super::kernel::{
     Compensation, FenceGuard, FenceStep, fence_guard, fence_status, fence_step, fenced_class,
@@ -116,8 +118,15 @@ pub fn plan_fence(
 /// `forward_key`, so each call has its own name. `HarnessHistory` fences
 /// only the workspace, and a captured call never uses the workspace. So
 /// each other claim reads as [`Fence::None`].
+///
+/// A claim counts only when it equals `declared`, the fence of
+/// `Tool::fence` (issue #3040). The startup lint and the conformance kit
+/// read the declaration, so an undeclared claim has no proof.
 #[must_use]
-fn accepted_fence(classified: &Classified, forward_key: &str) -> Fence {
+fn accepted_fence(classified: &Classified, forward_key: &str, declared: Fence) -> Fence {
+    if classified.fence() != declared {
+        return Fence::None;
+    }
     match (classified.fence(), classified.precondition()) {
         (Fence::VersionCas, Some(Precondition::IfMatch { .. })) => Fence::VersionCas,
         (Fence::KeyedCreate, Some(Precondition::IfAbsent { name }))
@@ -133,10 +142,10 @@ fn accepted_fence(classified: &Classified, forward_key: &str) -> Fence {
 /// the class under it (issue #3039).
 ///
 /// A target with no accepted fence is `Residue` at most. The class never
-/// goes up.
+/// goes up. `declared` is the fence that the tool declares.
 #[must_use]
-pub fn fenced(classified: Classified, forward_key: &str) -> Classified {
-    let fence = accepted_fence(&classified, forward_key);
+pub fn fenced(classified: Classified, forward_key: &str, declared: Fence) -> Classified {
+    let fence = accepted_fence(&classified, forward_key, declared);
     let class = fenced_class(classified.class(), fence);
     classified.with_fence(fence).with_class(class)
 }
@@ -365,11 +374,42 @@ mod tests {
             (clean().with_precondition(if_match("3")), Fence::None),
         ];
         for (classified, fence) in cases {
-            assert_eq!(accepted_fence(&classified, &key), fence, "{classified:?}");
-            let capped = fenced(classified.clone(), &key);
+            let declared = classified.fence();
+            let accepted = accepted_fence(&classified, &key, declared);
+            assert_eq!(accepted, fence, "{classified:?}");
+            let capped = fenced(classified.clone(), &key, declared);
             assert_eq!(capped.fence(), fence, "{classified:?}");
             assert_eq!(capped.class(), fenced_class(Reversibility::Clean, fence));
             assert_eq!(capped.precondition(), classified.precondition());
+        }
+    }
+
+    /// Issue #3040. A claim counts only when the tool declares the same
+    /// fence. A claim of another fence, or of a fence that the tool does
+    /// not declare, reads as no fence, and the class is `Residue`.
+    #[test]
+    fn a_fence_counts_only_when_the_tool_declares_it() {
+        let key = effect_key(KeyPurpose::Forward, "run-1", 0, "c1");
+        let at_key = Precondition::IfAbsent {
+            name: format!("obj/{key}"),
+        };
+        let clean = || Classified::new(Reversibility::Clean, target());
+        let cas = clean()
+            .with_fence(Fence::VersionCas)
+            .with_precondition(if_match("3"));
+        let keyed = clean()
+            .with_fence(Fence::KeyedCreate)
+            .with_precondition(at_key);
+        for (claim, declared, fence) in [
+            (cas.clone(), Fence::VersionCas, Fence::VersionCas),
+            (cas.clone(), Fence::None, Fence::None),
+            (cas, Fence::KeyedCreate, Fence::None),
+            (keyed.clone(), Fence::KeyedCreate, Fence::KeyedCreate),
+            (keyed, Fence::VersionCas, Fence::None),
+        ] {
+            let capped = fenced(claim.clone(), &key, declared);
+            assert_eq!(capped.fence(), fence, "{claim:?} {declared:?}");
+            assert_eq!(capped.class(), fenced_class(Reversibility::Clean, fence));
         }
     }
 }

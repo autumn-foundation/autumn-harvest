@@ -12,9 +12,10 @@ use crate::authorization::Principal;
 use crate::error::AgentError;
 use crate::message::{RunId, SessionId, ToolDefinition};
 use crate::model::BoxFuture;
+use crate::reversibility::conformance::FenceCase;
 use crate::reversibility::kernel::KeyPurpose;
 use crate::reversibility::{
-    Builtin, Classified, CompensationStatus, Confined, Executed, Precondition, Reconciled,
+    Builtin, Classified, CompensationStatus, Confined, Executed, Fence, Precondition, Reconciled,
     Reversibility, TargetRef, UndoToken, effect_key,
 };
 use crate::workspace::WorkspaceHandle;
@@ -432,6 +433,30 @@ pub trait Tool: std::any::Any + Send + Sync + std::fmt::Debug {
     ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
         let _ = (token, ctx);
         Box::pin(async { Ok(CompensationStatus::Unsupported) })
+    }
+
+    /// The remote fence that the captures of this tool claim (issue #3040).
+    /// The default is [`Fence::None`].
+    ///
+    /// Declare `VersionCas` or `KeyedCreate` only for a target that
+    /// enforces the predicate of the fence atomically. The capture accepts
+    /// only this fence, so a capture that claims another fence records no
+    /// fence. Give a [`fence_case`](Self::fence_case) too. The startup lint
+    /// lists a tool with a remote fence and no case.
+    fn fence(&self) -> Fence {
+        Fence::None
+    }
+
+    /// The concurrent-write case of the declared [`fence`](Self::fence)
+    /// (issue #3040). The default is `None`.
+    ///
+    /// The case builds this tool over a target that another writer can
+    /// change during each call.
+    /// [`conformance::check`](crate::reversibility::conformance::check)
+    /// runs it in a test of the app. The echo of a precondition catches
+    /// wiring drift only, so only this case proves the atomic check.
+    fn fence_case(&self) -> Option<FenceCase> {
+        None
     }
 
     /// The proof that every effect of the tool stays in the run's workspace

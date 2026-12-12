@@ -11,6 +11,9 @@
 //!   raises the class to `Irreversible`.
 //! - [`Finding::UnsafeRetriable`]: the tool declares `retriable` but not
 //!   `idempotent`, so the flag reads as `false`. This is an error.
+//! - [`Finding::NoFenceCase`]: the tool declares a remote fence but gives
+//!   no conformance case (issue #3040). Nothing then proves that its target
+//!   enforces the fence atomically.
 //!
 //! A tool whose own sealed [`Builtin`](super::Builtin) marker binds is
 //! skipped, because the table test pins each built-in. A wrapper that
@@ -23,7 +26,8 @@ use std::sync::Arc;
 
 use super::builtin::declared_class;
 use super::class::Reversibility;
-use super::kernel::{clamp, verified};
+use super::kernel::{clamp, remote_fence, verified};
+use super::undo::Fence;
 use crate::tool::Tool;
 
 /// How much a [`Finding`] matters.
@@ -48,6 +52,12 @@ pub enum Finding {
     },
     /// The tool declares `retriable` but not `idempotent`.
     UnsafeRetriable,
+    /// The tool declares a remote fence but gives no conformance case
+    /// (issue #3040).
+    NoFenceCase {
+        /// The fence that the tool declares.
+        fence: Fence,
+    },
 }
 
 impl Finding {
@@ -55,7 +65,7 @@ impl Finding {
     #[must_use]
     pub const fn severity(self) -> Severity {
         match self {
-            Self::Undeclared | Self::Clamped { .. } => Severity::Warning,
+            Self::Undeclared | Self::Clamped { .. } | Self::NoFenceCase { .. } => Severity::Warning,
             Self::UnsafeRetriable => Severity::Error,
         }
     }
@@ -67,6 +77,7 @@ impl Finding {
             Self::Undeclared => "undeclared",
             Self::Clamped { .. } => "clamped",
             Self::UnsafeRetriable => "unsafe_retriable",
+            Self::NoFenceCase { .. } => "no_fence_case",
         }
     }
 }
@@ -83,7 +94,9 @@ pub struct ToolLint {
 /// The findings of the startup lint for one tool, in a fixed order.
 ///
 /// The order is [`Finding::Undeclared`], then [`Finding::Clamped`], then
-/// [`Finding::UnsafeRetriable`]. An undeclared tool has no other finding.
+/// [`Finding::UnsafeRetriable`], then [`Finding::NoFenceCase`]. A tool that
+/// declares a remote fence is never undeclared. An undeclared tool has no
+/// other finding.
 ///
 /// The lint cannot see whether a tool overrides a method. So a tool that
 /// returns each default value reads as undeclared, even when its author
@@ -102,12 +115,15 @@ pub fn lint_tool(tool: &dyn Tool) -> Vec<ToolLint> {
     let class = declared_class(tool);
     let idempotent = tool.idempotent();
     let retriable = tool.retriable();
+    let fence = tool.fence();
+    let fenced = remote_fence(fence);
     let mut findings = Vec::new();
-    let undeclared = match class.class {
-        Reversibility::Unknown => true,
-        Reversibility::Irreversible => !idempotent && !retriable,
-        Reversibility::Clean | Reversibility::Residue => false,
-    };
+    let undeclared = !fenced
+        && match class.class {
+            Reversibility::Unknown => true,
+            Reversibility::Irreversible => !idempotent && !retriable,
+            Reversibility::Clean | Reversibility::Residue => false,
+        };
     if undeclared {
         findings.push(Finding::Undeclared);
     } else if clamp(class.class, verified(&class.basis)) != class.class {
@@ -117,6 +133,9 @@ pub fn lint_tool(tool: &dyn Tool) -> Vec<ToolLint> {
     }
     if retriable && !idempotent {
         findings.push(Finding::UnsafeRetriable);
+    }
+    if fenced && tool.fence_case().is_none() {
+        findings.push(Finding::NoFenceCase { fence });
     }
     let name = tool.name();
     findings
@@ -160,6 +179,12 @@ pub fn log_lint(tool: &dyn Tool) {
                 tool = lint.tool.as_str(),
                 code,
                 "the tool declares retriable but not idempotent, so it reads as not retriable"
+            ),
+            Finding::NoFenceCase { fence } => tracing::warn!(
+                tool = lint.tool.as_str(),
+                code,
+                fence = ?fence,
+                "the tool declares a remote fence with no conformance case, so nothing proves that its target enforces it"
             ),
         }
     }

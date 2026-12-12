@@ -456,6 +456,34 @@ delete by id, a harness-side tombstone, and any MCP server claim.
 - The effect activity does not yet compare the fence of a token with the
   fence of its capture. Issue #3052 reads both when it lifts the clamp.
 
+**As built (#3040).**
+
+- `Tool::fence` declares the remote fence of a tool. The default is
+  `Fence::None`. The capture accepts a claimed fence only when it equals
+  the declared one. So the lint sees each fence that a capture can claim.
+- `Tool::fence_case` gives a `FenceCase`, which builds a fresh `CaseRig`:
+  the tool over a `FenceTarget`, and a forward input. The target reads
+  itself, writes as another writer now, and arms a write that lands inside
+  the next write of the tool, before its guard.
+- `reversibility::conformance::check` runs five scenarios through
+  `tool_capture`, `tool_effect_with_starts` and
+  `compensate_call_with_starts`. A forward after or under a concurrent
+  write fails and writes nothing (R24). An undo after or under one gives
+  `Conflict` and writes nothing (R25). After a `Restored` undo, the same
+  forward fails (V18).
+- The race inside a write catches a tool that checks the version and then
+  writes in a second step. A write before the call cannot catch it, because
+  the tool then reads the moved version.
+- `check_each` runs the kit for each tool of a list with a remote fence. No
+  built-in declares one. The fixtures of the cases are one `VersionCas`
+  tool and one `KeyedCreate` tool.
+- The startup lint lists `Finding::NoFenceCase` for a tool with a remote
+  fence and no case. A startup cannot run a case, because a case writes a
+  target. So the lint reads the declaration, and the test of the app runs
+  the case. A tool with a remote fence is never undeclared.
+- The kit proves only what the target of the case does. A case over a test
+  double must model the guarded write of the real target.
+
 A `Residue` compensation that returns `NotLanded` schedules a readback at
 `now + 2 × tool_timeout + slack`. That horizon is a heuristic, because a
 tool can spawn a detached task. The workflow compensates a late landing
@@ -872,7 +900,7 @@ byte-identical histories for a run with no opt-in.
 | same | `state0 → do → undo → state0` for each `Clean` built-in. | 3 |
 | `crates/autumn-harvest-agent/tests/crash_resume.rs` | A crash after the remote write: reconcile finds the key stamp, and compensation restores once across replays. A crash before the write: the fencing write bumps the version, and a delayed zombie fails. | 3 |
 | `crates/autumn-harvest-agent/tests/agent_workspace.rs` | A suffix undo of three calls is one head move. The workflow refuses a non-tail single undo. After `retain` the undo returns `Expired`. A stale `retain` of op N-1 after a restore deletes nothing live. | 3 |
-| conformance kit for tools | Each compiled-in tool that declares `VersionCas` or `KeyedCreate` passes a concurrent-write case. The startup lint lists a lowering tool without one. | 3 |
+| conformance kit for tools: `crates/autumn-harvest-agent/src/reversibility/conformance.rs`, cases in `crates/autumn-harvest-agent/tests/agent_reversibility.rs` mod `conformance` (#3040) | Each compiled-in tool that declares `VersionCas` or `KeyedCreate` passes a concurrent-write case. The startup lint lists a lowering tool without one. | 3 |
 
 The [phase 0 record][p0-tests] holds the rest of the two kernel unit test
 rows. They test each kernel function over its full input space, and the

@@ -2549,8 +2549,9 @@ impl AgentHarness {
                 }
                 // A target outside the workspace is `Clean` only with a fence
                 // that the forward carries. Otherwise it is `Residue` at most
-                // (issue #3039).
-                let classified = fence_capture(classified, &ctx.effect_key());
+                // (issue #3039). The fence must be the one that the tool
+                // declares, so the lint sees it (issue #3040).
+                let classified = fence_capture(classified, &ctx.effect_key(), tool.fence());
                 let captured = Captured::classified(classified);
                 if crate::bounds::json_len(&captured) > capture_limit(self.max_result_bytes) {
                     return refused(CAPTURE_TOO_LARGE, "the capture does not fit its limit");
