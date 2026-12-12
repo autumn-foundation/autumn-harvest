@@ -21,6 +21,10 @@
 //! A second test lists a run with a pending entry by the search attribute
 //! `agent_unknown_outcome` (issue #3026).
 //!
+//! Two tests read the undo source of a compensation through
+//! `postgres::Sources` (issue #3046). An erased source gives `Erased`
+//! before any decode. A reader with the wrong codecs fails closed.
+//!
 //! The test uses `HARVEST_TEST_DATABASE_URL` when it is set. Point it at a
 //! dedicated database, and pass `--test-threads=1`. The sweep scans the
 //! whole database. Without the variable, the test starts a Postgres
@@ -35,8 +39,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use autumn_harvest::event::WorkflowEvent;
+use autumn_harvest::jiff::{SignedDuration, Timestamp};
 use autumn_harvest::models::TaskQueueItem;
-use autumn_harvest::payload_codec::PayloadCodecs;
+use autumn_harvest::payload_codec::{CodecError, PayloadCodec, PayloadCodecs};
 use autumn_harvest::queue;
 use autumn_harvest::schema::{harvest_dead_letters, harvest_task_queue};
 use autumn_harvest::telemetry::NoOpMetrics;
@@ -44,7 +49,9 @@ use autumn_harvest::worker::{DbPool, Worker, WorkerRuntimeConfig};
 use autumn_harvest::{ExecutionId, HarvestBuilder, ShardId, WorkerConfig, migrate, store};
 use autumn_harvest_agent::postgres::{self, PostgresAgents, RunState};
 use autumn_harvest_agent::reversibility::{
-    OUTCOME_UNKNOWN, OutcomeKind, Precondition, UnknownCause, reconcile_signal,
+    CallRef, CompensateRequest, CompensationStatus, Executed, Inverse, NOT_IN_TREE,
+    OUTCOME_UNKNOWN, OutcomeKind, Precondition, SOURCE_UNREADABLE, TargetRef, UndoToken,
+    UnknownCause, reconcile_signal,
 };
 use autumn_harvest_agent::{
     AgentError, AgentHarness, AgentTask, Approval, ErrorKind, FnTool, RevMode, Rule, ToolEffect,
@@ -858,4 +865,297 @@ async fn an_old_fleet_releases_a_guarded_write_on_postgres() {
         })
         .count();
     assert_eq!(effects, 1);
+}
+
+/// An app `Write` tool that returns a token for each call and counts each
+/// inverse (issue #3046).
+#[derive(Debug, Default)]
+struct Undoable {
+    inverses: AtomicUsize,
+}
+
+impl autumn_harvest_agent::Tool for Undoable {
+    fn name(&self) -> &'static str {
+        "write"
+    }
+
+    fn description(&self) -> &'static str {
+        "Write the record."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
+    }
+
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(std::future::ready(Ok(json!({"written": true}))))
+    }
+
+    fn execute_effect<'a>(
+        &'a self,
+        _input: Value,
+        ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<'a, Result<Executed, AgentError>> {
+        let target = TargetRef::new("record:1").expect("a short target");
+        let until = Timestamp::now() + SignedDuration::from_hours(1);
+        let token =
+            UndoToken::new(ctx.effect_key(), target, Inverse::Restore).with_valid_until(until);
+        let executed = Executed::new(json!({"written": true})).with_undo(token);
+        Box::pin(std::future::ready(Ok(executed)))
+    }
+
+    fn compensate<'a>(
+        &'a self,
+        _token: &'a UndoToken,
+        _ctx: &'a autumn_harvest_agent::ToolContext,
+    ) -> autumn_harvest_agent::model::BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        self.inverses.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+    }
+}
+
+/// A codec that flips each byte, so a reader without it cannot decode a
+/// stored payload (issue #3046).
+struct Flip;
+
+impl PayloadCodec for Flip {
+    fn codec_id(&self) -> &'static str {
+        "flip-test"
+    }
+
+    fn encode(&self, raw: &[u8]) -> Result<Vec<u8>, CodecError> {
+        Ok(raw.iter().map(|byte| !byte).collect())
+    }
+
+    fn decode(&self, encoded: &[u8]) -> Result<Vec<u8>, CodecError> {
+        Ok(encoded.iter().map(|byte| !byte).collect())
+    }
+}
+
+/// The codecs of a worker that encodes each payload with [`Flip`].
+fn flipped() -> PayloadCodecs {
+    let mut codecs = PayloadCodecs::default();
+    codecs.set_default(Arc::new(Flip));
+    codecs
+}
+
+/// Start a worker that polls `queues` with `harness` and `codecs`.
+fn run_coded_worker(
+    url: &str,
+    queues: &[&str],
+    harness: AgentHarness,
+    codecs: PayloadCodecs,
+) -> Running {
+    let mut config = WorkerConfig::default()
+        .with_queues(queues.iter().copied())
+        .with_shard_assignments([ShardId::new(0)]);
+    config.max_concurrent_workflows = 8;
+    config.max_concurrent_activities = 8;
+    let (registry, _dags, _schedules, config) = postgres::register(HarvestBuilder::new(), harness)
+        .worker(config)
+        .build()
+        .into_worker_parts();
+    let registry = registry.with_payload_codecs(codecs);
+    let mut runtime = WorkerRuntimeConfig::from(config);
+    runtime.poll_interval = Duration::from_millis(25);
+    let worker = Arc::new(Worker::new(runtime, Arc::new(registry)).expect("worker"));
+    let handle = tokio::spawn({
+        let worker = Arc::clone(&worker);
+        let pool = pool(url);
+        async move { worker.run(&pool).await }
+    });
+    Running { worker, handle }
+}
+
+/// A harness with the undoable tool, under a ceiling of `Shadow`.
+fn undo_harness(model: Arc<ScriptedModel>, tool: &Arc<Undoable>) -> AgentHarness {
+    AgentHarness::new(model)
+        .tool(Arc::clone(tool) as Arc<dyn autumn_harvest_agent::Tool>)
+        .policy(Arc::new(
+            ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+        ))
+        .reversibility_ceiling(RevMode::Shadow)
+        .expect("a Shadow ceiling")
+}
+
+/// Run `runs` tasks to completion on `pg`, each one write of `w1` and an
+/// answer. Returns their execution ids.
+async fn written_runs(pg: &PostgresAgents, runs: usize) -> Vec<ExecutionId> {
+    let mut task = AgentTask::new("Write the record.");
+    task.reversibility = Some(RevMode::Shadow);
+    let mut execs = Vec::new();
+    for _ in 0..runs {
+        let exec = postgres::start(pg, &task).await.unwrap();
+        let state = postgres::wait_run(pg, exec, LIMIT).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        execs.push(exec);
+    }
+    execs
+}
+
+/// The ref of the write `w1` of `exec`. Every run records it at the same
+/// step, so the step of one clean history serves each run.
+async fn write_ref(conn: &mut AsyncPgConnection, exec: ExecutionId, clean: ExecutionId) -> CallRef {
+    let events = store::load_history(conn, clean).await.unwrap().events;
+    let step = events
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::ActivityScheduled { name, input, .. } if name == EFFECT => {
+                Some(input["step"].as_u64().expect("a step"))
+            }
+            _ => None,
+        })
+        .expect("the write ran through agent_tool_effect");
+    CallRef::new(
+        exec.to_string(),
+        u32::try_from(step).expect("a small step"),
+        "w1",
+    )
+}
+
+/// Run the compensate activity body for `call` in its own tree.
+async fn compensate(harness: &AgentHarness, call: &CallRef) -> CompensationStatus {
+    harness
+        .tool_compensate_with_starts(
+            CompensateRequest::new(call.exec.clone(), call.clone()),
+            tokio_util::sync::CancellationToken::new(),
+            None,
+            0,
+        )
+        .await
+        .expect("a status")
+        .status
+}
+
+/// The acceptance row of issue #3046. `postgres::Sources` reads the
+/// forward call of a token, and the inverse runs. The erasure of a run
+/// tombstones its payloads, and its source then gives `Erased` before any
+/// decode. No inverse runs for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_erased_postgres_source_gives_erased_with_no_decode() {
+    let (url, _container) = database().await;
+    let queue = unique("rev-source");
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let pg = PostgresAgents::single(pool(&url)).with_queue(&queue);
+    let tool = Arc::new(Undoable::default());
+    let script = ScriptedModel::new(vec![
+        calls(&[("w1", "write", json!({}))], 1),
+        common::answer("done", 1),
+        calls(&[("w1", "write", json!({}))], 1),
+        common::answer("done", 1),
+    ]);
+    let _worker = run_worker(
+        &url,
+        &[&queue, ACTIVITY_QUEUE],
+        undo_harness(Arc::clone(&script), &tool),
+    );
+    let execs = written_runs(&pg, 2).await;
+    let (clean, erased) = (execs[0], execs[1]);
+    let undoer = undo_harness(ScriptedModel::new(Vec::new()), &tool)
+        .undo_source(Arc::new(postgres::Sources::new(pg.clone())));
+
+    let clean_ref = write_ref(&mut conn, clean, clean).await;
+    assert_eq!(
+        compensate(&undoer, &clean_ref).await,
+        CompensationStatus::Restored
+    );
+    assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+
+    autumn_harvest::erase::erase_workflow_payloads(&mut conn, erased, "test")
+        .await
+        .expect("the run is erased");
+    let erased_ref = write_ref(&mut conn, erased, clean).await;
+    let events = store::load_history(&mut conn, erased).await.unwrap().events;
+    let input = events
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::ActivityScheduled { name, input, .. } if name == EFFECT => Some(input),
+            _ => None,
+        })
+        .expect("the erased history keeps its events");
+    assert!(
+        serde_json::from_value::<autumn_harvest_agent::ToolCallRequest>(input.clone()).is_err(),
+        "a decode of the erased input fails, so only the tombstone check gives Erased"
+    );
+    assert_eq!(
+        compensate(&undoer, &erased_ref).await,
+        CompensationStatus::Erased
+    );
+    assert_eq!(tool.inverses.load(Ordering::SeqCst), 1, "no inverse ran");
+
+    // A ref outside the tree of the root runs nothing.
+    let foreign = CompensateRequest::new(erased.to_string(), clean_ref);
+    let ended = undoer
+        .tool_compensate_with_starts(foreign, tokio_util::sync::CancellationToken::new(), None, 0)
+        .await
+        .expect("a status");
+    assert_eq!(ended.status, CompensationStatus::refused(NOT_IN_TREE));
+    assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+}
+
+/// The #3034 row. A reader with identity codecs over encoded rows gives
+/// `source_unreadable`. No inverse runs, and the token stays open. A later
+/// request through a reader with the right codecs compensates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_source_read_with_the_wrong_codecs_is_unreadable_and_stays_open() {
+    let (url, _container) = database().await;
+    let queue = unique("rev-codec");
+    let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+    let pg = PostgresAgents::single(pool(&url))
+        .with_queue(&queue)
+        .with_codecs(flipped());
+    let tool = Arc::new(Undoable::default());
+    let script = ScriptedModel::new(vec![
+        calls(&[("w1", "write", json!({}))], 1),
+        common::answer("done", 1),
+    ]);
+    let _worker = run_coded_worker(
+        &url,
+        &[&queue, ACTIVITY_QUEUE],
+        undo_harness(Arc::clone(&script), &tool),
+        flipped(),
+    );
+    let exec = written_runs(&pg, 1).await[0];
+    let events = store::load_history_with_codecs(&mut conn, exec, &flipped())
+        .await
+        .unwrap()
+        .events;
+    let step = events
+        .iter()
+        .find_map(|event| match event {
+            WorkflowEvent::ActivityScheduled { name, input, .. } if name == EFFECT => {
+                Some(input["step"].as_u64().expect("a step"))
+            }
+            _ => None,
+        })
+        .expect("the write ran through agent_tool_effect");
+    let call = CallRef::new(exec.to_string(), u32::try_from(step).unwrap(), "w1");
+
+    let plain = PostgresAgents::single(pool(&url)).with_queue(&queue);
+    let wrong = undo_harness(ScriptedModel::new(Vec::new()), &tool)
+        .undo_source(Arc::new(postgres::Sources::new(plain)));
+    let ended = compensate(&wrong, &call).await;
+    assert_eq!(ended, CompensationStatus::refused(SOURCE_UNREADABLE));
+    assert!(!ended.settles(), "the token stays open");
+    assert_eq!(tool.inverses.load(Ordering::SeqCst), 0);
+
+    let right = undo_harness(ScriptedModel::new(Vec::new()), &tool)
+        .undo_source(Arc::new(postgres::Sources::new(pg.clone())));
+    assert_eq!(
+        compensate(&right, &call).await,
+        CompensationStatus::Restored
+    );
+    assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
 }

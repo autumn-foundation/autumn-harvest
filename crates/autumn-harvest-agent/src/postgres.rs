@@ -58,6 +58,7 @@ use crate::harness::AgentHarness;
 use crate::heartbeat::{HEARTBEAT_WORKFLOW_NAME, HeartbeatTask};
 use crate::mesh_control::{MESH_ATTR, MeshPause, MeshSpend, Spend};
 use crate::model::BoxFuture;
+use crate::reversibility::{SourceRead, SourceRun, UndoSource};
 use crate::types::AgentTask;
 use crate::workflow::WORKFLOW_NAME;
 
@@ -1380,6 +1381,8 @@ const LIVE_REPROBE_POLL: Duration = Duration::from_secs(1);
 /// `eval::live_probe` and waits up to [`LIVE_REPROBE_WAIT`] for its end. A
 /// worker of the queue must run the fork. Install it with
 /// `AgentHarness::refine_sources`.
+/// It is also the undo source of a compensation (issue #3046). Install it
+/// for that with `AgentHarness::undo_source`.
 #[derive(Debug, Clone)]
 pub struct Sources {
     pg: PostgresAgents,
@@ -1392,7 +1395,10 @@ impl Sources {
         Self { pg }
     }
 
-    async fn read(&self, run: ExecutionId) -> HarvestResult<Option<crate::refine::SourceRecord>> {
+    /// The stored run `run`, with its raw state and parent, or `None` when
+    /// no such run exists. The refine read and the undo read share it, so
+    /// no query is new (issue #3046).
+    async fn stored(&self, run: ExecutionId) -> HarvestResult<Option<SourceRun>> {
         let shard = match self.pg.shard_of(run).await {
             Ok(shard) => shard,
             Err(HarvestError::NotFound(_)) => return Ok(None),
@@ -1411,14 +1417,40 @@ impl Sources {
             self.pg.offloader.as_deref(),
         )
         .await?;
-        Ok(Some(crate::refine::SourceRecord {
-            ended: WorkflowResultState::from_execution_state(&execution.state).is_terminal(),
+        Ok(Some(SourceRun {
+            state: execution.state,
             workflow_name: execution.workflow_name,
             workflow_id: execution.workflow_id,
+            parent: execution.parent_id.map(ExecutionId::from_uuid),
             events: history.events,
         }))
     }
+
+    async fn read(&self, run: ExecutionId) -> HarvestResult<Option<crate::refine::SourceRecord>> {
+        Ok(self
+            .stored(run)
+            .await?
+            .map(|run| crate::refine::SourceRecord {
+                ended: WorkflowResultState::from_execution_state(&run.state).is_terminal(),
+                workflow_name: run.workflow_name,
+                workflow_id: run.workflow_id,
+                events: run.events,
+            }))
+    }
 }
+
+impl SourceRead for Sources {
+    fn run(&self, exec: ExecutionId) -> BoxFuture<'_, Result<Option<SourceRun>, String>> {
+        Box::pin(async move { self.stored(exec).await.map_err(|err| err.to_string()) })
+    }
+}
+
+/// The undo source of a compensation, from Postgres (issue #3046).
+///
+/// It decodes with the codecs of the target and inflates offloaded
+/// fields. So a token in an offloaded result still decodes. A target with
+/// the wrong codecs fails closed: each read gives `source_unreadable`.
+impl UndoSource for Sources {}
 
 impl Sources {
     /// Wait until the fork `exec` ends, up to [`LIVE_REPROBE_WAIT`].

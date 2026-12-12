@@ -11116,3 +11116,255 @@ mod if_present {
         assert_replays(shape(model(), &replay), exec, events).await;
     }
 }
+
+/// Issue #3046. The production undo source `sqlite::Sources` reads the
+/// forward call of a token from the SQLite file. An erased source gives
+/// `Erased`, and a ref outside the tree gives `not_in_tree`.
+#[cfg(feature = "sqlite")]
+mod undo_source {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use autumn_harvest::ExecutionId;
+    use autumn_harvest::event::WorkflowEvent;
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        CallRef, CompensateRequest, CompensationStatus, Executed, Inverse, NOT_IN_TREE,
+        SOURCE_UNREADABLE, TargetRef, UndoToken,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, RevMode, Rule, Tool, ToolCallRequest, ToolContext,
+        ToolEffect, ToolRules, sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::capture::fresh_db;
+    use crate::common::{ScriptedModel, answer, calls, runtime};
+
+    /// An app `Write` tool that returns a token for each call and counts
+    /// each inverse.
+    #[derive(Debug, Default)]
+    struct Undoable {
+        inverses: AtomicUsize,
+    }
+
+    impl Tool for Undoable {
+        fn name(&self) -> &'static str {
+            "write"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write the record."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({"written": true}))))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let target = TargetRef::new("record:1").expect("a short target");
+            let until = Timestamp::now() + SignedDuration::from_hours(1);
+            let token =
+                UndoToken::new(ctx.effect_key(), target, Inverse::Restore).with_valid_until(until);
+            let executed = Executed::new(json!({"written": true})).with_undo(token);
+            Box::pin(std::future::ready(Ok(executed)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            _token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            self.inverses.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+        }
+    }
+
+    /// Two runs, each one write and then an answer.
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("w1", "write", json!({}))], 1),
+            answer("done", 1),
+            calls(&[("w1", "write", json!({}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    /// A harness whose undo source reads `db`.
+    fn harness(model: &Arc<ScriptedModel>, tool: &Arc<Undoable>, db: &Path) -> AgentHarness {
+        AgentHarness::new(Arc::clone(model) as Arc<dyn autumn_harvest_agent::AgentModel>)
+            .tool(Arc::clone(tool) as Arc<dyn Tool>)
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Shadow)
+            .expect("the ceiling is allowed")
+            .undo_source(Arc::new(sqlite::Sources::open(db)))
+    }
+
+    fn task() -> AgentTask {
+        let mut task = AgentTask::new("write the record");
+        task.reversibility = Some(RevMode::Shadow);
+        task
+    }
+
+    /// The ref of the recorded write `w1` of `exec`, read from its history.
+    fn write_ref(events: &[WorkflowEvent], exec: ExecutionId) -> CallRef {
+        let step = events
+            .iter()
+            .find_map(|event| match event {
+                WorkflowEvent::ActivityScheduled { name, input, .. }
+                    if name == "agent_tool_effect" =>
+                {
+                    let request: ToolCallRequest =
+                        serde_json::from_value(input.clone()).expect("a tool-call request");
+                    Some(request.step)
+                }
+                _ => None,
+            })
+            .expect("the write ran through agent_tool_effect");
+        CallRef::new(exec.to_string(), step, "w1")
+    }
+
+    /// Tombstone every payload field of `exec`, as the Postgres erasure
+    /// does. The append-only guard refuses each `UPDATE`, so the fixture
+    /// turns it off for one transaction.
+    fn erase(db: &Path, exec: ExecutionId) {
+        let mut conn = rusqlite::Connection::open(db).expect("the file opens");
+        let exec = exec.to_string();
+        let rows: Vec<(i64, String)> = {
+            let mut statement = conn
+                .prepare("SELECT seq, event_json FROM harvest_events WHERE exec_id = ?1")
+                .expect("the select prepares");
+            statement
+                .query_map([&exec], |row| Ok((row.get(0)?, row.get(1)?)))
+                .expect("the select runs")
+                .collect::<Result<_, _>>()
+                .expect("each row reads")
+        };
+        autumn_harvest_sqlite::append_only::with_guard_off(&mut conn, |tx| {
+            for (seq, text) in &rows {
+                let mut event: Value = serde_json::from_str(text).expect("an event");
+                let _ = autumn_harvest::erase::tombstone_payload_fields(&mut event);
+                tx.execute(
+                    "UPDATE harvest_events SET event_json = ?1 WHERE exec_id = ?2 AND seq = ?3",
+                    rusqlite::params![event.to_string(), exec, seq],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("the fixture erases the run");
+    }
+
+    /// Run the activity body for `call` in the tree of `root`.
+    async fn compensate(
+        harness: &AgentHarness,
+        root: ExecutionId,
+        call: CallRef,
+    ) -> CompensationStatus {
+        harness
+            .tool_compensate_with_starts(
+                CompensateRequest::new(root.to_string(), call),
+                CancellationToken::new(),
+                None,
+                0,
+            )
+            .await
+            .expect("a status")
+            .status
+    }
+
+    /// The acceptance row of issue #3046 on SQLite. A clean source reads
+    /// the forward call, and the inverse runs. An erased source gives
+    /// `Erased` before any decode, and no inverse runs. A ref outside the
+    /// tree of the root gives `not_in_tree`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_erased_sqlite_source_gives_erased() {
+        let (_dir, db) = fresh_db();
+        let tool = Arc::new(Undoable::default());
+        let model = model();
+        let worker = harness(&model, &tool, &db);
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let exec = sqlite::start(&mut rt, &task()).unwrap();
+            let state = rt.run_until_blocked(exec).await.unwrap();
+            assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+            let events = rt.load_history(exec).unwrap();
+            runs.push((exec, write_ref(&events, exec)));
+        }
+        let [(clean, clean_ref), (erased, erased_ref)] = runs.try_into().expect("two runs");
+
+        assert_eq!(
+            compensate(&worker, clean, clean_ref.clone()).await,
+            CompensationStatus::Restored
+        );
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+
+        erase(&db, erased);
+        assert_eq!(
+            compensate(&worker, erased, erased_ref.clone()).await,
+            CompensationStatus::Erased
+        );
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 1, "no inverse ran");
+
+        assert_eq!(
+            compensate(&worker, erased, clean_ref).await,
+            CompensationStatus::refused(NOT_IN_TREE)
+        );
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+    }
+
+    /// `sqlite::Sources` needs a file. A path with no database fails
+    /// closed: the read gives `source_unreadable`, and the token stays open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_source_with_no_file_is_unreadable_and_stays_open() {
+        let (dir, db) = fresh_db();
+        let tool = Arc::new(Undoable::default());
+        let model = model();
+        let mut rt = runtime(&db, harness(&model, &tool, &db));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        assert!(matches!(state, RunState::Completed(_)), "{state:?}");
+        let call = write_ref(&rt.load_history(exec).unwrap(), exec);
+
+        let missing = dir.path().join("no-such-dir").join("agent.db");
+        let worker = harness(&model, &tool, &missing);
+        let ended = compensate(&worker, exec, call.clone()).await;
+        assert_eq!(ended, CompensationStatus::refused(SOURCE_UNREADABLE));
+        assert!(!ended.settles(), "the token stays open");
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 0);
+
+        // A later request on a new activity reads the file and compensates.
+        let worker = harness(&model, &tool, &db);
+        assert_eq!(
+            compensate(&worker, exec, call).await,
+            CompensationStatus::Restored
+        );
+        assert_eq!(tool.inverses.load(Ordering::SeqCst), 1);
+    }
+}

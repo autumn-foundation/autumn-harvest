@@ -186,6 +186,9 @@ pub(crate) mod registry;
 mod registry_tests;
 #[cfg(test)]
 mod rerun_tests;
+mod source;
+#[cfg(test)]
+mod source_tests;
 #[cfg(test)]
 mod timeout_tests;
 mod turn;
@@ -248,6 +251,12 @@ pub(crate) use reconcile::found;
 pub(crate) use reconcile::{Found, found_with_undo, merged};
 pub use reconcile::{NOT_LANDED, ReconcileRequest, Reconciled};
 pub use registry::{NOT_TAIL, UNDO_NOTE_HEAD, UNIT_COMMITTED};
+pub(crate) use source::Installed as InstalledSource;
+#[cfg(any(feature = "eval", test))]
+pub(crate) use source::holds_tombstone;
+pub use source::{CALL_AMBIGUOUS, MAX_SOURCE_CHAIN, NO_TOKEN, NOT_IN_TREE, UndoSource};
+#[cfg(any(feature = "sqlite", feature = "postgres", test))]
+pub(crate) use source::{Read as SourceRead, SourceRun};
 #[cfg(test)]
 pub(crate) use turn::UNCLASSIFIED;
 pub(crate) use turn::{

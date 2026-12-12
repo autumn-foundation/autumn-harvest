@@ -211,9 +211,9 @@ pub struct AgentHarness {
     proposer: Option<Arc<dyn OverlayProposer>>,
     proposer_timeout: Duration,
     refine_sources: Option<Arc<dyn crate::refine::RefineSources>>,
-    /// The finder of the forward call of a compensation (issue #3038). The
-    /// source reader of issue #3046 installs it. With none, each
-    /// compensation gives `undo_source_missing`.
+    /// The finder of the forward call of a compensation (issue #3038).
+    /// [`AgentHarness::undo_source`] installs the sealed reader of issue
+    /// #3046 here. With none, each compensation gives `undo_source_missing`.
     undo_source: Option<Arc<dyn crate::reversibility::FindForward>>,
     #[cfg(feature = "eval")]
     composer: Option<Arc<dyn crate::refine::OverlayComposer>>,
@@ -449,6 +449,20 @@ impl AgentHarness {
     #[must_use]
     pub fn refine_sources(mut self, sources: Arc<dyn crate::refine::RefineSources>) -> Self {
         self.refine_sources = Some(sources);
+        self
+    }
+
+    /// Read the source of each undo token through `source` (issue #3046).
+    ///
+    /// The `agent_tool_compensate` activity reads the recorded forward call
+    /// of a token through it. Without one, each compensation gives
+    /// `undo_source_missing`, and the token stays open. Pass a
+    /// `postgres::Sources` or a `sqlite::Sources`. The slot is apart from
+    /// [`refine_sources`](Self::refine_sources), so one install never
+    /// grants the other.
+    #[must_use]
+    pub fn undo_source(mut self, source: Arc<dyn crate::reversibility::UndoSource>) -> Self {
+        self.undo_source = Some(Arc::new(crate::reversibility::InstalledSource(source)));
         self
     }
 

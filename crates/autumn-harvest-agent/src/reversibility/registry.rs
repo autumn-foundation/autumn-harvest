@@ -53,6 +53,7 @@ use super::compensate::{
 };
 use super::kernel::{self, TokenState};
 use super::pivot::UnitState;
+use super::source::{CALL_AMBIGUOUS, NO_TOKEN, NOT_IN_TREE};
 use super::undo::{CompensationStatus, Fence, UndoToken};
 use super::undo_signal::{undo_place, undo_signal};
 use crate::context_reset::ProgressNotes;
@@ -105,7 +106,7 @@ pub const UNDO_NOTE_HEAD: &str = "[harvest] An undo ran before this turn.";
 /// The fixed codes that a note may name. A code that a newer binary
 /// recorded reads as a plain refusal, so no recorded text reaches the
 /// model.
-const NOTE_CODES: [&str; 11] = [
+const NOTE_CODES: [&str; 14] = [
     UNIT_COMMITTED,
     NOT_TAIL,
     UNDO_SOURCE_MISSING,
@@ -117,6 +118,9 @@ const NOTE_CODES: [&str; 11] = [
     EFFECT_WIDER,
     LABELS_CHANGED,
     TOOL_REFUSED,
+    NOT_IN_TREE,
+    NO_TOKEN,
+    CALL_AMBIGUOUS,
 ];
 
 /// The most calls that a note names one by one. The note counts the rest,

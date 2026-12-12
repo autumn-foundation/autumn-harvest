@@ -6,9 +6,8 @@
 //!
 //! - A C step needs a `HarnessVerified` basis while the class clamp holds.
 //!   Only a crate test can build a `Confined` value for a test tool.
-//! - The inverse reads the forward call through a source reader. Issue
-//!   #3046 adds the public reader. Until then only a crate test can
-//!   install one. [`HistorySource`] reads the SQLite file of the run.
+//! - The inverse reads the forward call through the production reader
+//!   `sqlite::Sources` of issue #3046, over the SQLite file of the run.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -18,13 +17,12 @@ use autumn_harvest::ExecutionId;
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::jiff::{SignedDuration, Timestamp};
 use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
-use autumn_harvest_sqlite::{RunState, SqliteReader, SqliteRuntime};
+use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use serde_json::{Value, json};
 
 use super::{
-    CompensateRequest, CompensationStatus, Executed, FindForward, Inverse, Reversibility,
-    SOURCE_UNREADABLE, TargetRef, UNDO_NOTE_HEAD, UNIT_COMMITTED, UndoRequest, UndoToken,
-    undo_signal,
+    CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UNDO_NOTE_HEAD,
+    UNIT_COMMITTED, UndoRequest, UndoToken, undo_signal,
 };
 use crate::approval::Approval;
 use crate::error::AgentError;
@@ -34,7 +32,7 @@ use crate::message::{ChatMessage, ChatRole, ContentPart, StopReason, TokenUsage}
 use crate::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
 use crate::policy::{Rule, ToolRules};
 use crate::tool::{Tool, ToolContext, ToolEffect};
-use crate::types::{AgentTask, Probe, ToolCallRequest, ToolOutcome};
+use crate::types::{AgentTask, Probe};
 use crate::workflow::agent_loop_info;
 use crate::{Draw, DrawId, RevMode, sqlite};
 
@@ -260,59 +258,6 @@ impl Tool for Pause {
     }
 }
 
-/// A source reader over the SQLite file of the run. It finds the forward
-/// request of a call in its `agent_tool_effect` input, and the token in
-/// the recorded outcome.
-#[derive(Debug)]
-struct HistorySource {
-    path: PathBuf,
-}
-
-impl HistorySource {
-    fn read(&self, request: &CompensateRequest) -> Option<(ToolCallRequest, UndoToken)> {
-        let reader = SqliteReader::open(&self.path).ok()?;
-        let exec: ExecutionId = request.call.exec.parse().ok()?;
-        let events = reader.load_history(exec).ok()?;
-        let (id, forward) = events.iter().find_map(|event| match event {
-            WorkflowEvent::ActivityScheduled {
-                activity_id,
-                name,
-                input,
-                ..
-            } if name == "agent_tool_effect" => {
-                let forward: ToolCallRequest = serde_json::from_value(input.clone()).ok()?;
-                (forward.step == request.call.step && forward.call.id == request.call.call_id)
-                    .then_some((*activity_id, forward))
-            }
-            _ => None,
-        })?;
-        let token = events.iter().find_map(|event| match event {
-            WorkflowEvent::ActivityCompleted {
-                activity_id,
-                output,
-                ..
-            } if *activity_id == id => {
-                let outcome: ToolOutcome = serde_json::from_value(output.clone()).ok()?;
-                outcome.undo.map(|token| *token)
-            }
-            _ => None,
-        })?;
-        Some((forward, token))
-    }
-}
-
-impl FindForward for HistorySource {
-    fn find<'a>(
-        &'a self,
-        request: &'a CompensateRequest,
-    ) -> BoxFuture<'a, Result<(ToolCallRequest, UndoToken), CompensationStatus>> {
-        let found = self
-            .read(request)
-            .ok_or_else(|| CompensationStatus::refused(SOURCE_UNREADABLE));
-        Box::pin(std::future::ready(found))
-    }
-}
-
 /// A harness with `ledger`, the pause tool and the memory tool, under a
 /// ceiling of `Shadow`. The source reader reads `db`.
 fn harness(model: &Arc<Script>, ledger: &Arc<Ledger>, db: &Path) -> AgentHarness {
@@ -327,9 +272,7 @@ fn harness(model: &Arc<Script>, ledger: &Arc<Ledger>, db: &Path) -> AgentHarness
         ))
         .reversibility_ceiling(RevMode::Shadow)
         .expect("the ceiling is allowed")
-        .with_undo_source(Arc::new(HistorySource {
-            path: db.to_path_buf(),
-        }))
+        .undo_source(Arc::new(sqlite::Sources::open(db)))
 }
 
 fn task() -> AgentTask {

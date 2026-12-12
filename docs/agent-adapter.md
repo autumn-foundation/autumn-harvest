@@ -4932,8 +4932,29 @@ out of both: its inverse runs again after an earlier start, and a
 transient failure retries up to three times. Declare it only when a
 repeat under the undo key changes nothing.
 
-The source reader ships with issue #3046. Until then each compensation
-gives `Refused { code: "undo_source_missing" }`, and the token stays open.
+The harness reads the forward call through its undo source (issue
+#3046). Install one with `AgentHarness::undo_source`: pass
+`postgres::Sources::new(pg)` on Postgres, or `sqlite::Sources::open(path)`
+on SQLite. Without one, each compensation gives
+`Refused { code: "undo_source_missing" }`, and the token stays open.
+
+`UndoSource` is sealed, so only these two readers exist. An app reader
+could return a copy from before an erasure, or a made-up principal. The
+slot is apart from `refine_sources`. The reader keeps no cache and never
+writes.
+
+- The reader walks from the run of the call up its parent chain to the
+  root. A ref outside the tree gives `not_in_tree`.
+- A tombstone in any run of the chain gives `Erased`, before any payload
+  is decoded. Erasure reaches only children on the same shard, so the walk
+  also covers a child on another shard.
+- A missing run or a history that retention deleted gives `Expired`.
+- A failed read gives `source_unreadable`, and the token stays open. Give
+  the Postgres reader the codecs of the workers. With other codecs, each
+  read fails closed this way. A SQLite database in memory has no file, so
+  it cannot serve undo.
+- A ref with no recorded token gives `no_token`. A ref that matches tokens
+  of two runs gives `call_ambiguous`.
 
 ### Live undo and the registry (phase 3)
 

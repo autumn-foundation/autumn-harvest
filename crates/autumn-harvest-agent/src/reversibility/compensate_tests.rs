@@ -175,7 +175,7 @@ async fn the_activity_runs_the_inverse_on_the_first_claim_only() {
 }
 
 /// Issue #3034. A status of the source returns before any check and before
-/// the inverse, also after an earlier start. A read failure stays open.
+/// the inverse. A read failure stays open.
 #[tokio::test]
 async fn a_source_status_returns_before_the_inverse() {
     for status in [
@@ -192,6 +192,78 @@ async fn a_source_status_returns_before_the_inverse() {
         assert_eq!(activity(&worker, 0).await.status, status);
         assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
     }
+}
+
+/// Issue #3046. After an earlier start, a source status that leaves the
+/// token open reads `InDoubt`. The earlier start may have run the inverse,
+/// so an open token could run it twice. A settling status stays.
+#[tokio::test]
+async fn an_open_source_status_after_an_earlier_start_is_in_doubt() {
+    for (status, after) in [
+        (
+            CompensationStatus::refused(SOURCE_UNREADABLE),
+            CompensationStatus::InDoubt,
+        ),
+        (CompensationStatus::Erased, CompensationStatus::Erased),
+        (CompensationStatus::Expired, CompensationStatus::Expired),
+    ] {
+        let tool = Arc::new(Inverter::default());
+        let finder = Arc::new(Finder {
+            answer: Err(status.clone()),
+            asked: Mutex::new(Vec::new()),
+        });
+        let worker = harness(&tool, finder);
+        assert_eq!(activity(&worker, 1).await.status, after, "{status:?}");
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
+    }
+    let tool = Arc::new(Inverter::default());
+    let worker = AgentHarness::new(Arc::new(NoModel)).tool(Arc::clone(&tool) as Arc<dyn Tool>);
+    assert_eq!(
+        activity(&worker, 1).await.status,
+        CompensationStatus::InDoubt
+    );
+}
+
+/// A finder that never answers.
+#[derive(Debug)]
+struct Hangs;
+
+impl FindForward for Hangs {
+    fn find<'a>(
+        &'a self,
+        _request: &'a CompensateRequest,
+    ) -> BoxFuture<'a, Result<(ToolCallRequest, UndoToken), CompensationStatus>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Issue #3046 (lesson f). A hung source read ends inside the deadline of
+/// its attempt, with the cancel grace kept. It gives `source_unreadable`,
+/// and no inverse runs.
+#[tokio::test(start_paused = true)]
+async fn a_hung_source_read_ends_inside_the_deadline() {
+    let tool = Arc::new(Inverter::default());
+    let worker = AgentHarness::new(Arc::new(NoModel))
+        .tool(Arc::clone(&tool) as Arc<dyn Tool>)
+        .with_undo_source(Arc::new(Hangs));
+    let limit = std::time::Duration::from_secs(120);
+    let started = tokio::time::Instant::now();
+    let deadline = started + limit;
+    let ended = worker
+        .tool_compensate_with_starts(
+            request(),
+            tokio_util::sync::CancellationToken::new(),
+            Some(deadline),
+            0,
+        )
+        .await
+        .expect("a status");
+    assert_eq!(ended.status, CompensationStatus::refused(SOURCE_UNREADABLE));
+    assert!(
+        tokio::time::Instant::now() < deadline,
+        "the read ends in time"
+    );
+    assert_eq!(tool.runs.load(Ordering::SeqCst), 0);
 }
 
 /// With no finder installed, each request gives `undo_source_missing`, and

@@ -144,7 +144,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use autumn_harvest::erase::is_erasure_tombstone;
 use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::failure::parse_typed_payload;
 use autumn_harvest::frame::boxed;
@@ -164,6 +163,7 @@ use crate::mesh::Peer;
 use crate::message::{ContentPart, StopReason, TokenUsage, ToolCall};
 use crate::policy::ToolDecision;
 use crate::refine::Charge;
+use crate::reversibility::holds_tombstone;
 use crate::score::{self, ScoreContext, ScoreInput, Scorer};
 pub use crate::types::PROBE_EFFECT_REFUSED;
 use crate::types::{
@@ -2282,21 +2282,6 @@ fn deadline_signal(timer_id: &str) -> Option<&str> {
     Some(signal)
 }
 
-/// `true` when any payload of `event` holds an erasure tombstone.
-pub(crate) fn holds_tombstone(event: &WorkflowEvent) -> bool {
-    fn walk(value: &Value) -> bool {
-        is_erasure_tombstone(value)
-            || match value {
-                Value::Array(items) => items.iter().any(walk),
-                Value::Object(map) => map.values().any(walk),
-                _ => false,
-            }
-    }
-    // An event that does not serialize cannot be checked, so it counts as
-    // erased. The check fails closed.
-    serde_json::to_value(event).map_or(true, |value| walk(&value))
-}
-
 /// The current Tokio runtime, when it can block in place.
 fn multi_thread_handle() -> Result<tokio::runtime::Handle, EvalError> {
     let handle =
@@ -2605,20 +2590,6 @@ mod tests {
         );
         assert_eq!(deadline_signal("agent_followup:0"), None);
         assert_eq!(deadline_signal("__signal_timeout:x:name"), None);
-    }
-
-    #[test]
-    fn a_nested_tombstone_counts_as_erased() {
-        let event = WorkflowEvent::SignalReceived {
-            signal_name: "s".into(),
-            payload: json!({"a": [{"_harvest_erased": true}]}),
-        };
-        assert!(holds_tombstone(&event));
-        let clean = WorkflowEvent::SignalReceived {
-            signal_name: "s".into(),
-            payload: json!({"_harvest_erased": false}),
-        };
-        assert!(!holds_tombstone(&clean));
     }
 
     #[test]

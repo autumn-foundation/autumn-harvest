@@ -17,8 +17,8 @@ use crate::reversibility::kernel::{
 };
 use crate::reversibility::{
     COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated, CompensationStatus, EFFECT_WIDER,
-    KEY_MISMATCH, LABELS_CHANGED, NOT_OPTED_IN, TARGET_INVALID, TOOL_MISSING, TOOL_REFUSED,
-    UNDO_SOURCE_MISSING, UndoToken, compensation_from_tool, effect_key,
+    KEY_MISMATCH, LABELS_CHANGED, NOT_OPTED_IN, SOURCE_UNREADABLE, TARGET_INVALID, TOOL_MISSING,
+    TOOL_REFUSED, UNDO_SOURCE_MISSING, UndoToken, compensation_from_tool, effect_key,
 };
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use crate::types::ToolCallRequest;
@@ -28,8 +28,9 @@ use autumn_harvest::time::Timestamp;
 impl AgentHarness {
     /// The body of the `agent_tool_compensate` activity (issue #3038).
     ///
-    /// The request holds refs only. The source reader of issue #3046 finds
-    /// the recorded forward call and its token from them. The harness then
+    /// The request holds refs only. The source reader that
+    /// [`undo_source`](Self::undo_source) installs finds the recorded
+    /// forward call and its token from them (issue #3046). The harness then
     /// runs [`compensate_call_with_starts`](Self::compensate_call_with_starts).
     ///
     /// A source that gives no call returns its status, before any check and
@@ -37,6 +38,11 @@ impl AgentHarness {
     /// activity error, so a retry never turns it into `InDoubt`. With no
     /// reader installed, each request gives [`UNDO_SOURCE_MISSING`]. The
     /// token then stays open, and a later request runs on a new activity.
+    ///
+    /// The read ends before the cancel grace and the report reserve of its
+    /// attempt. A read that times out gives [`SOURCE_UNREADABLE`]. After an
+    /// earlier start, a status that leaves the token open gives `InDoubt`
+    /// instead. The earlier start may have run the inverse.
     ///
     /// # Errors
     ///
@@ -49,16 +55,26 @@ impl AgentHarness {
         deadline: Option<tokio::time::Instant>,
         earlier_starts: u32,
     ) -> Result<Compensated, String> {
-        let Some(source) = &self.undo_source else {
+        let found = if let Some(source) = &self.undo_source {
+            // The read keeps the cancel grace and the report reserve, so a
+            // hung read still ends inside `start_to_close`.
+            let budget = self.stage_budget(deadline, RECONCILE_RESERVE);
+            bounded(source.find(&request), budget, &cancel.child_token())
+                .await
+                .unwrap_or_else(|TimedOut| {
+                    tracing::warn!(root = %request.root, "the undo source read timed out");
+                    Err(CompensationStatus::refused(SOURCE_UNREADABLE))
+                })
+        } else {
             tracing::info!(root = %request.root, "no undo source is installed; the token stays open");
-            return Ok(Compensated::refused(UNDO_SOURCE_MISSING));
+            Err(CompensationStatus::refused(UNDO_SOURCE_MISSING))
         };
-        match source.find(&request).await {
+        match found {
             Ok((forward, token)) => {
                 self.compensate_call_with_starts(&forward, &token, cancel, deadline, earlier_starts)
                     .await
             }
-            Err(status) => Ok(Compensated::new(status)),
+            Err(status) => Ok(Compensated::new(source_status(status, earlier_starts))),
         }
     }
 
@@ -228,6 +244,23 @@ impl AgentHarness {
     }
 }
 
+/// The status that the activity records for a `status` of the source, on
+/// the claim after `earlier_starts` earlier starts (issue #3046).
+///
+/// A status that leaves the token open reads `InDoubt` after an earlier
+/// start. The earlier start may have read the source and run the inverse
+/// before a crash. An open token would then let a later activity run the
+/// inverse a second time. The reader cannot tell whether the inverse is
+/// idempotent, because it did not read the token. Each other status
+/// settles the token, so it stays as it is.
+fn source_status(status: CompensationStatus, earlier_starts: u32) -> CompensationStatus {
+    if earlier_starts > 0 && !status.settles() {
+        CompensationStatus::InDoubt
+    } else {
+        status
+    }
+}
+
 /// Whether the effect `live` of a tool is wider than the forward call
 /// allows: its recorded scope `scope`, its effect sets and its read-only
 /// rule.
@@ -243,8 +276,9 @@ fn wider(live: ToolEffect, scope: ToolEffect, forward: &ToolCallRequest) -> bool
 
 #[cfg(test)]
 impl AgentHarness {
-    /// The same harness with `source` as its finder of forward calls. Issue
-    /// #3046 adds the public installer of the sealed reader.
+    /// The same harness with `source` as its finder of forward calls. The
+    /// public installer [`undo_source`](Self::undo_source) takes a sealed
+    /// reader only (issue #3046).
     pub(crate) fn with_undo_source(
         mut self,
         source: std::sync::Arc<dyn crate::reversibility::FindForward>,

@@ -67,7 +67,8 @@ facts.
   head (`workspace.rs:963-972`). Only durable ops run it
   (`agent/mod.rs:2718-2720`, `2323-2339`).
 - `holds_tombstone` refuses an erased source before any decoder
-  (`eval.rs:1704-1708`, `2245-2257`). App helpers read history through
+  (`eval.rs:1704-1708`, `2245-2257`). Issue #3046 moved the predicate to
+  `crates/autumn-harvest-agent/src/reversibility/source.rs`. App helpers read history through
   `load_history_with_codecs` (`postgres.rs:752-753`, in the helper at
   `crates/autumn-harvest-agent/src/postgres.rs:746-757`) and
   `rt.load_history` (`sqlite.rs:687-693`).
@@ -705,6 +706,47 @@ users.
   of it gets `unit_committed`. The Postgres test proves the delivery and
   the note. A SQLite test restores a state memory edit through the route.
 
+**As built (#3046).** The source reader of question 12 ships.
+
+- `reversibility::UndoSource` is sealed. Its read `run(exec)` sits on a
+  supertrait in a private module, and returns the stored state, workflow
+  name and id, parent and decoded history of one run.
+- `postgres::Sources` and `sqlite::Sources` implement it over their refine
+  reads. Postgres reads `parent_id` from the row it already loads. SQLite
+  adds `SqliteReader::parent`, an existing read. No query is new.
+- `AgentHarness::undo_source` installs one beside `refine_sources`. The
+  harness wraps it in the crate-private `FindForward` of #3038.
+- `read_source` walks from `call.exec` up to `root`, at most
+  `MAX_SOURCE_CHAIN` (64) runs. A ref that does not parse, or a chain that
+  does not reach `root`, gives `not_in_tree`. That check comes first, so
+  data of another tree never decides the status.
+- A tombstone in any run read gives `Erased`, before any decode. It also
+  wins over a failed read or a missing run higher in the chain. A missing
+  run gives `Expired`, and a failed read gives `source_unreadable`. An
+  empty history of the source run gives `Expired`.
+- `forward_call` finds the call by its step and call id. It reads the
+  token from an `agent_tool_effect` result, or from an
+  `agent_tool_reconcile` result that the `IfPresent` rule kept. A re-run
+  keeps the newest token. An undecodable input or result of those
+  activities gives `source_unreadable`.
+- Two codes are new. `no_token` is a ref with no recorded token.
+  `call_ambiguous` is a ref whose step and call id match tokens of two run
+  ids, for example an inline delegate that repeats the ids of its parent.
+  `CallRef` holds no run id, so the reader refuses both. Each settles the
+  token, and the undo note may name it.
+- The read runs inside the stage budget of the attempt, so it keeps the
+  cancel grace (lesson f). A read that times out gives
+  `source_unreadable`.
+- After an earlier start, a source status that leaves the token open
+  gives `InDoubt`. The earlier start may have run the inverse before a
+  crash, and an open token would let a later activity run it again. The
+  reader cannot tell whether the inverse is idempotent, because it read
+  no token. A status that settles stays as it is.
+- `holds_tombstone` moved to `reversibility/source.rs`. `eval::task_of`
+  reads the same predicate.
+- A tool output that holds an object equal to the tombstone reads as
+  erased. That fails closed: the token settles, and no inverse runs.
+
 **Post-terminal undo: `agent_compensation`.**
 
 - Admission needs a terminal root that is not `CONTINUED_AS_NEW` or
@@ -1040,8 +1082,8 @@ byte-identical histories for a run with no opt-in.
 | same | An eventually consistent placement returns `Unknowable`, never `NotLanded`. | 3 |
 | same | A missing echo on a capture-lowered call halts the run with a violation. | 3 |
 | same | A post-terminal undo with the source erased mid-request returns `Erased`. The compensation history holds no source payload. | 3 |
-| same | A child token whose root or ancestor is erased gives `Erased`, while the child on another shard is not erased. A ref outside the tree of `root` gives `Refused { code: "not_in_tree" }` (#3034). | 3 |
-| same | A source read with identity codecs over encrypted rows gives `Refused { code: "source_unreadable" }`. No inverse runs, and the token stays `Open`. A later request compensates on a new activity (#3034). | 3 |
+| same | A child token whose root or ancestor is erased gives `Erased`, while the child on another shard is not erased. A ref outside the tree of `root` gives `Refused { code: "not_in_tree" }` (#3034). The chain cases are in `reversibility/source_tests.rs`. A real ref outside the tree is in `agent_reversibility.rs` mod `undo_source` and `agent_reversibility_postgres.rs` (#3046). | 3 |
+| same | A source read with identity codecs over encrypted rows gives `Refused { code: "source_unreadable" }`. No inverse runs, and the token stays `Open`. A later request compensates on a new activity (#3034). It is in `agent_reversibility_postgres.rs` (#3046). | 3 |
 | same | A token past `valid_until` gives `Expired`, `compensate` never runs, and older tokens stay. A clock miss after an earlier start gives `InDoubt` (#3033). | 3 |
 | same | A tool `valid_until` later than the window is lowered. An earlier one is kept (#3033). | 3 |
 | same | A `Remote` expiry later than `undo_deadline` at capture gives `NoEffect` with a violation. A token whose `Remote` expiry is later than its `valid_until` gets no C role, with a violation (#3033). | 3 |

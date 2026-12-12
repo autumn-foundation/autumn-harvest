@@ -57,7 +57,7 @@ use crate::mesh_control::{MESH_ATTR, MeshPause, MeshSpend, Spend};
 use crate::model::BoxFuture;
 use crate::refine::agent_refine_propose_info;
 use crate::refine::propose::run_stage_metered;
-use crate::reversibility::RevMode;
+use crate::reversibility::{RevMode, SourceRead, SourceRun, UndoSource};
 use crate::sampling::{
     DRAWS_WORKFLOW_NAME, DrawsInput, SAMPLE_WORKFLOW_NAME, SWEEP_WORKFLOW_NAME, SampleInput,
     SweepInput, SweepPage, VoteKeyRequest, agent_draws_info, agent_sample_info,
@@ -467,6 +467,8 @@ pub fn decide_refine(
 /// committed. SQLite has no fork, so a live re-probe returns
 /// [`LiveProbeError::Unsupported`](crate::refine::LiveProbeError::Unsupported).
 /// Install it with `AgentHarness::refine_sources`.
+/// It is also the undo source of a compensation (issue #3046). Install it
+/// for that with `AgentHarness::undo_source`.
 #[derive(Debug, Clone)]
 pub struct Sources {
     path: std::path::PathBuf,
@@ -483,22 +485,68 @@ impl Sources {
 
     fn read(&self, run: ExecutionId) -> SqliteResult<Option<crate::refine::SourceRecord>> {
         let reader = SqliteReader::open(&self.path)?;
-        let description = match reader.describe(run) {
-            Ok(description) => description,
-            Err(autumn_harvest_sqlite::SqliteError::ExecutionNotFound(_)) => return Ok(None),
-            Err(err) => return Err(err),
+        let Some((state, workflow_name, workflow_id)) = described(&reader, run)? else {
+            return Ok(None);
         };
-        let summary = description.summary;
-        let text = |value: Option<&String>| value.cloned().unwrap_or_default();
-        let state = text(summary.state.value());
         Ok(Some(crate::refine::SourceRecord {
-            workflow_name: text(summary.workflow_name.value()),
-            workflow_id: text(summary.workflow_id.value()),
+            workflow_name,
+            workflow_id,
             ended: !state.is_empty() && state != "RUNNING",
             events: reader.load_history(run)?,
         }))
     }
+
+    /// The stored run `run`, with its raw state and parent (issue #3046).
+    /// It uses the reads of the refine source, so no query is new.
+    fn stored(&self, run: ExecutionId) -> SqliteResult<Option<SourceRun>> {
+        let reader = SqliteReader::open(&self.path)?;
+        let Some((state, workflow_name, workflow_id)) = described(&reader, run)? else {
+            return Ok(None);
+        };
+        Ok(Some(SourceRun {
+            state,
+            workflow_name,
+            workflow_id,
+            parent: reader.parent(run)?,
+            events: reader.load_history(run)?,
+        }))
+    }
 }
+
+/// The state, the workflow name and the workflow id of the run `run`, or
+/// `None` when no such run exists.
+fn described(
+    reader: &SqliteReader,
+    run: ExecutionId,
+) -> SqliteResult<Option<(String, String, String)>> {
+    let description = match reader.describe(run) {
+        Ok(description) => description,
+        Err(autumn_harvest_sqlite::SqliteError::ExecutionNotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let summary = description.summary;
+    let text = |value: Option<&String>| value.cloned().unwrap_or_default();
+    Ok(Some((
+        text(summary.state.value()),
+        text(summary.workflow_name.value()),
+        text(summary.workflow_id.value()),
+    )))
+}
+
+impl SourceRead for Sources {
+    fn run(&self, exec: ExecutionId) -> BoxFuture<'_, Result<Option<SourceRun>, String>> {
+        Box::pin(std::future::ready(
+            self.stored(exec).map_err(|err| err.to_string()),
+        ))
+    }
+}
+
+/// The undo source of a compensation, from a SQLite file (issue #3046).
+///
+/// Each read opens its own read-only handle, so it sees what the runtime
+/// committed. SQLite has no codec. An in-memory database has no file to
+/// open, so each read fails closed as `source_unreadable`.
+impl UndoSource for Sources {}
 
 impl crate::refine::RefineSources for Sources {
     fn source(
