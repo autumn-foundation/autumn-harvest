@@ -83,6 +83,13 @@
 //! that write landed or not. [`fenced_class`] keeps a target outside the
 //! workspace `Clean` only with a [`remote_fence`].
 //!
+//! Issue #3052 lifts the class clamp (V23, V24). [`lift`] keeps a class
+//! whose undo exists, and [`lifted_role`] reads a lifted class as recorded.
+//! [`accepted_class`] lowers a class only on an enforced precondition, and
+//! [`harness_verified`] gives no unconfined workspace tool the basis
+//! `HarnessVerified`. [`rev_at`] reads a class as `Irreversible` from its
+//! undo bound on.
+//!
 //! Each function does no I/O. Each is `const` except [`fold_pending`],
 //! [`key_preimage`] and the helpers of the preimage, which move a `Vec`. A Verus copy of each function that reads no
 //! [`Basis`] must equal its body, so edit both together.
@@ -194,11 +201,13 @@ pub const fn verified(basis: &Basis) -> bool {
     }
 }
 
-/// The class that the gate reads until phase 3.
+/// The class that the gate reads in a run without the phase 3 patch.
 ///
 /// A class on a basis other than `HarnessVerified` reads as
 /// `Irreversible`, because no token or compensation exists before phase 3.
 /// The clamp never lowers a class, so an `Unknown` class stays `Unknown`.
+/// A run that passed the phase 3 patch records its classes through
+/// [`lift`] instead (issue #3052).
 /// `formal/verus/src/agent_reversibility.rs` proves the function.
 #[must_use]
 pub const fn clamp(class: Reversibility, verified: bool) -> Reversibility {
@@ -211,6 +220,78 @@ pub const fn clamp(class: Reversibility, verified: bool) -> Reversibility {
                 Reversibility::Irreversible
             }
         }
+    }
+}
+
+/// The class that the recorder keeps from phase 3 on (V23, issue #3052).
+///
+/// Phase 3 lifts the clamp of [`clamp`] for a class whose undo exists.
+/// `verified` holds for a `HarnessVerified` basis: the harness holds the
+/// undo. `compensable` holds for a tool with `compensates()` on a worker
+/// with an undo window above zero. Any other class below `Irreversible`
+/// still reads as `Irreversible`, and the startup lint lists its tool. The
+/// lift never lowers a class, so only a capture with an enforced
+/// precondition lowers one ([`accepted_class`]).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn lift(class: Reversibility, verified: bool, compensable: bool) -> Reversibility {
+    clamp(class, verified || compensable)
+}
+
+/// The class that pivot accounting accepts for a captured call (V23,
+/// issue #3052).
+///
+/// `bound` is the class that the turn recorded. `captured` is the class of
+/// the capture. `enforced` holds when the capture bound a precondition
+/// that the target enforced: an `IfMatch` or an `IfAbsent` that the call
+/// echoed. The accepted class is at most the bound. Only an enforced
+/// precondition lowers it, and an `Unknown` bound stays top.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn accepted_class(
+    bound: Reversibility,
+    captured: Reversibility,
+    enforced: bool,
+) -> Reversibility {
+    let known = !matches!(bound, Reversibility::Unknown);
+    if enforced && known && captured.rank() < bound.rank() {
+        captured
+    } else {
+        bound
+    }
+}
+
+/// Whether a tool gets the basis `HarnessVerified` (V23, issue #3052).
+///
+/// `listed` holds for a built-in on the fixed list of the phase 0 record.
+/// `confined` holds for a tool with a `Confined` value of its own.
+/// `workspace` holds for a tool that uses the workspace. A workspace tool
+/// that is not confined can also reach a remote target, and the harness
+/// holds the undo of its files only. So it never gets the basis.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn harness_verified(listed: bool, confined: bool, workspace: bool) -> bool {
+    confined || (listed && !workspace)
+}
+
+/// The class of a call with an undo bound at the time `t` (V24, issue
+/// #3052).
+///
+/// `valid_until` is the bound of the token, in the time unit of `t`. Before it the call reads as
+/// `class`. From it on, and with no bound at all, a known class reads as
+/// `Irreversible`, because no compensation runs any more. An `Unknown`
+/// class stays top. So the class never falls as time passes.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn rev_at(class: Reversibility, valid_until: Option<i64>, t: i64) -> Reversibility {
+    match valid_until {
+        Some(until) if t < until => class,
+        Some(_) | None => match class {
+            Reversibility::Unknown => Reversibility::Unknown,
+            Reversibility::Clean | Reversibility::Residue | Reversibility::Irreversible => {
+                Reversibility::Irreversible
+            }
+        },
     }
 }
 
@@ -516,6 +597,85 @@ pub const fn role(
                 Role::P
             }
         }
+    }
+}
+
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus mirror takes each fact of the role as a plain bool"
+)]
+/// The role of a call from its class, in a run that read its classes
+/// under the lift or not (V23, issue #3052).
+///
+/// `lifted` holds in a run that passed the phase 3 patch. Its recorder
+/// already applied [`lift`], so the recorded class is the bound, and the
+/// reader keeps it. Any other run reads the class through [`clamp`], as
+/// [`role`] does. Only `verified` and `confined` give Local, whatever
+/// `lifted` holds.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn lifted_role(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    lifted: bool,
+    confined: bool,
+    retriable: bool,
+) -> Role {
+    let local = scope_rank(scope) <= 1 && (confined || verified);
+    match clamp(class, verified || lifted) {
+        Reversibility::Unknown => Role::P,
+        Reversibility::Clean | Reversibility::Residue => {
+            if local {
+                Role::Local
+            } else {
+                Role::C
+            }
+        }
+        Reversibility::Irreversible => {
+            if local {
+                Role::Local
+            } else if retriable {
+                Role::R
+            } else {
+                Role::P
+            }
+        }
+    }
+}
+
+/// The role of a recorded call class in a run that read it under the lift
+/// or not. `None` is an unknown tool, so P (issue #3052).
+#[must_use]
+pub const fn role_in(class: Option<&CallClass>, lifted: bool) -> Role {
+    match class {
+        Some(call) => lifted_role(
+            call.scope,
+            call.class,
+            verified(&call.basis),
+            lifted,
+            call.confined,
+            call.retriable,
+        ),
+        None => Role::P,
+    }
+}
+
+/// The gated cell of a recorded call class in a run that read it under the
+/// lift or not. `None` is an unknown tool (issue #3052).
+///
+/// [`gated`] reads its flag for the clamp only. A lifted run passes it
+/// set, so the recorded bound stays as recorded.
+#[must_use]
+pub const fn gated_in(class: Option<&CallClass>, lifted: bool) -> Gated {
+    match class {
+        Some(call) => gated(
+            call.scope,
+            call.class,
+            verified(&call.basis) || lifted,
+            true,
+        ),
+        None => Gated::Top,
     }
 }
 
@@ -1496,6 +1656,10 @@ pub const fn undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> bool {
         }
 }
 
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the Verus mirror takes the four facts as plain bools"
+)]
 /// Whether a post-terminal undo may act on the tree of a root (V21, issue
 /// #3048).
 ///
@@ -1507,10 +1671,6 @@ pub const fn undo_allowed(step_unit: u32, unit: u32, phase: Phase) -> bool {
 /// that no live run continues, admits a post-terminal undo (R27).
 /// `formal/verus/src/agent_reversibility.rs` proves the function.
 #[must_use]
-#[allow(
-    clippy::fn_params_excessive_bools,
-    reason = "the Verus mirror takes the four facts as plain bools"
-)]
 pub const fn root_undoable(terminal: bool, continued: bool, migrated: bool, durable: bool) -> bool {
     terminal && !continued && !migrated && !durable
 }
@@ -3615,5 +3775,111 @@ mod window_tests {
         assert!(remote_expiry_kept(Some(9), 10));
         assert!(!remote_expiry_kept(Some(11), 10));
         assert!(!remote_expiry_kept(None, 10));
+    }
+}
+
+#[cfg(test)]
+mod lift_tests {
+    use super::{
+        Role, accepted_class, clamp, harness_verified, lift, lifted_role, rev_at, role, verified,
+    };
+    use crate::reversibility::{Basis, Reversibility};
+    use crate::tool::ToolEffect;
+
+    const CLASSES: [Reversibility; 4] = [
+        Reversibility::Clean,
+        Reversibility::Residue,
+        Reversibility::Irreversible,
+        Reversibility::Unknown,
+    ];
+
+    /// Issue #3052. The lift keeps a class below `Irreversible` for a held
+    /// undo or a tool that compensates. Without either it is the clamp.
+    #[test]
+    fn the_lift_is_the_clamp_without_a_held_undo() {
+        for class in CLASSES {
+            assert_eq!(lift(class, false, false), clamp(class, false));
+            assert_eq!(lift(class, true, false), class);
+            assert_eq!(lift(class, false, true), class);
+        }
+        assert_eq!(
+            lift(Reversibility::Residue, false, false),
+            Reversibility::Irreversible
+        );
+    }
+
+    /// V23. Only an enforced precondition lowers a class, never below what
+    /// the capture saw, and never from `Unknown`.
+    #[test]
+    fn only_an_enforced_precondition_lowers_a_class() {
+        for bound in CLASSES {
+            for captured in CLASSES {
+                assert_eq!(accepted_class(bound, captured, false), bound);
+                let accepted = accepted_class(bound, captured, true);
+                if matches!(bound, Reversibility::Unknown) {
+                    assert_eq!(accepted, bound);
+                } else {
+                    assert!(accepted.rank() <= bound.rank());
+                    assert!(accepted == bound || accepted == captured);
+                }
+            }
+        }
+        assert_eq!(
+            accepted_class(Reversibility::Residue, Reversibility::Clean, true),
+            Reversibility::Clean
+        );
+    }
+
+    /// V23. A workspace tool is `HarnessVerified` only when confined. A
+    /// listed tool outside the workspace is verified by its list entry.
+    #[test]
+    fn an_unconfined_workspace_tool_is_not_harness_verified() {
+        assert!(!harness_verified(true, false, true));
+        assert!(!harness_verified(false, false, true));
+        assert!(!harness_verified(false, false, false));
+        assert!(harness_verified(true, false, false));
+        assert!(harness_verified(false, true, true));
+        assert!(verified(&Basis::HarnessVerified));
+    }
+
+    /// The lifted role is the clamped role when the run is not lifted.
+    #[test]
+    fn the_lifted_role_is_the_role_of_an_unlifted_run() {
+        for scope in [ToolEffect::Internal, ToolEffect::Write] {
+            for class in CLASSES {
+                for flags in 0..8_u8 {
+                    let (verified, confined, retriable) =
+                        (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                    assert_eq!(
+                        lifted_role(scope, class, verified, false, confined, retriable),
+                        role(scope, class, verified, confined, retriable),
+                    );
+                }
+            }
+        }
+        let held = lifted_role(
+            ToolEffect::Write,
+            Reversibility::Residue,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(held, Role::C);
+    }
+
+    /// V24. The class of a token is its own until `valid_until`, then
+    /// `Irreversible`. It never falls as time passes.
+    #[test]
+    fn the_class_at_a_time_never_falls() {
+        for class in CLASSES {
+            assert_eq!(rev_at(class, Some(10), 9), class);
+            let late = rev_at(class, Some(10), 10);
+            assert_eq!(late, clamp(class, false));
+            assert_eq!(rev_at(class, None, 0), clamp(class, false));
+            for t in -2..12 {
+                assert!(rev_at(class, Some(10), t).rank() <= rev_at(class, Some(10), t + 1).rank());
+            }
+        }
     }
 }

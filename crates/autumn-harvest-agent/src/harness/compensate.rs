@@ -16,12 +16,12 @@ use crate::error::ErrorKind;
 use crate::flow::call_labels;
 use crate::message::RunId;
 use crate::reversibility::kernel::{
-    AfterFailure, KeyPurpose, TokenState, after_failure, may_compensate,
+    self, AfterFailure, KeyPurpose, TokenState, after_failure, may_compensate,
 };
 use crate::reversibility::{
     COMPENSATE_FAILED_TYPE, CompensateRequest, Compensated, CompensationStatus, EFFECT_WIDER,
-    KEY_MISMATCH, LABELS_CHANGED, NOT_OPTED_IN, SOURCE_UNREADABLE, TARGET_INVALID, TOOL_MISSING,
-    TOOL_REFUSED, UNDO_SOURCE_MISSING, UndoToken, compensation_from_tool, effect_key,
+    KEY_MISMATCH, LABELS_CHANGED, NOT_OPTED_IN, Reversibility, SOURCE_UNREADABLE, TARGET_INVALID,
+    TOOL_MISSING, TOOL_REFUSED, UNDO_SOURCE_MISSING, UndoToken, compensation_from_tool, effect_key,
     undo_authorization_name,
 };
 use crate::tool::{Tool, ToolContext, ToolEffect};
@@ -388,11 +388,11 @@ impl AgentHarness {
         {
             return Err(CompensationStatus::refused(LABELS_CHANGED));
         }
-        // A token with no bound never compensates (V21, #3033).
-        if token
-            .valid_until()
-            .is_none_or(|until| until <= Timestamp::now())
-        {
+        // A token with no bound never compensates (V21, #3033). From its
+        // bound on, the class of the call is `Irreversible` (V24, #3052).
+        let now = Timestamp::now().as_microsecond();
+        let until = token.valid_until().map(Timestamp::as_microsecond);
+        if kernel::rev_at(Reversibility::Residue, until, now) == Reversibility::Irreversible {
             return Err(CompensationStatus::Expired);
         }
         Ok(tool)

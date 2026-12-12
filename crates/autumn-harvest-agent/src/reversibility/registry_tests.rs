@@ -459,23 +459,56 @@ async fn an_expired_token_stops_the_pass_and_the_older_token_stays() {
     assert!(note.contains("each older call keeps its effect"), "{note}");
 }
 
-/// Phase 1 record row 5, the phase 3 half. A memory write after a C step
-/// commits the unit. A later suffix undo of the C step gets
-/// `unit_committed`, and no inverse runs.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_memory_write_after_a_c_step_refuses_its_undo_with_unit_committed() {
-    let rig = Rig::new();
+/// A memory store that keeps no undo of an edit, as an app store that does
+/// not implement the phase 3 methods.
+#[derive(Debug, Default)]
+struct Untracked(InMemoryMemoryStore);
+
+impl crate::memory::MemoryStore for Untracked {
+    fn load<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+    ) -> crate::model::BoxFuture<'a, Result<Vec<crate::memory::MemoryBlock>, AgentError>> {
+        self.0.load(scope)
+    }
+
+    fn apply<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: crate::memory::MemoryOp,
+        key: &'a crate::memory::EditKey,
+    ) -> crate::model::BoxFuture<'a, Result<crate::memory::MemoryBlock, AgentError>> {
+        self.0.apply(scope, op, key)
+    }
+}
+
+/// The script of one ledger write, then a memory write beside the pause,
+/// then an answer.
+fn ledger_then_memory() -> Arc<Script> {
     let memory = json!({"action": "add", "block": "memory", "text": "the ledger has a row"});
-    let model = Script::new(vec![
+    Script::new(vec![
         calls(&[("w1", "ledger", json!({}))]),
         calls(&[
             ("m1", crate::memory::MEMORY_TOOL, memory),
             ("p1", "pause", json!({})),
         ]),
         answer(),
-    ]);
+    ])
+}
+
+/// Phase 1 record row 5, the phase 3 half. A memory write after a C step
+/// commits the unit when its store keeps no undo. The memory tool then
+/// reads as `Irreversible` and R. A later suffix undo of the C step gets
+/// `unit_committed`, and no inverse runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_write_after_a_c_step_refuses_its_undo_with_unit_committed() {
+    let rig = Rig::new();
+    let model = ledger_then_memory();
     let ledger = Arc::new(Ledger::default());
-    let mut rt = rig.runtime(harness(&model, &ledger, &rig.db));
+    let build = |model: &Arc<Script>| {
+        harness(model, &ledger, &rig.db).memory(Arc::new(Untracked::default()))
+    };
+    let mut rt = rig.runtime(build(&model));
     let (exec, events) = run_with_undo(&mut rt, &task(), (0, 0, "w1")).await;
     assert_eq!(ledger.log(), ["do:w1"]);
     assert_eq!(scheduled(&events, COMPENSATE), 0);
@@ -485,6 +518,36 @@ async fn a_memory_write_after_a_c_step_refuses_its_undo_with_unit_committed() {
             "call w1 (round 0, position 0): refused ({UNIT_COMMITTED})"
         )),
         "{note}"
+    );
+    let replay = Script::new(Vec::new());
+    assert_replays(build(&replay), exec, events).await;
+}
+
+/// Issue #3052. Phase 3 lifts the clamp of the memory tool on a store that
+/// compensates. A memory write is then `Residue` and C, so it keeps the
+/// unit open. A suffix undo of the earlier C step undoes the memory write
+/// first, then the ledger write, newest first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_write_on_a_compensating_store_keeps_the_unit_open() {
+    let rig = Rig::new();
+    let model = ledger_then_memory();
+    let ledger = Arc::new(Ledger::default());
+    let mut rt = rig.runtime(harness(&model, &ledger, &rig.db));
+    let (exec, events) = run_with_undo(&mut rt, &task(), (0, 0, "w1")).await;
+    assert_eq!(ledger.log(), ["do:w1", "undo:w1"]);
+    assert_eq!(scheduled(&events, COMPENSATE), 2);
+    let note = last_user_text(&model.requests()[2].messages).expect("a note");
+    assert!(
+        note.contains("call m1 (round 1, position 0): restored"),
+        "{note}"
+    );
+    assert!(
+        note.contains("call w1 (round 0, position 0): restored"),
+        "{note}"
+    );
+    assert!(
+        note.find("call m1").expect("m1") < note.find("call w1").expect("w1"),
+        "newest first: {note}"
     );
     let replay = Script::new(Vec::new());
     assert_replays(harness(&replay, &ledger, &rig.db), exec, events).await;

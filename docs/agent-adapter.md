@@ -4534,9 +4534,13 @@ Phase 0 ships the types, the built-in declarations, a startup lint and a
 pure gate kernel. It changes no runtime behaviour. Phase 1 adds the
 `Shadow` mode, which only counts what a gate would do. A run that does not
 opt in still records the same bytes as before. Phase 2 adds outcome kinds
-and allows the `Enforce` mode (issue #3031).
+and allows the `Enforce` mode (issue #3031). Phase 3 adds undo tokens and
+compensation, and lifts the class clamp (issue #3052).
 [Shadow mode](#shadow-mode-phase-1) below tells an operator how to opt in
 safely. [Enforce mode](#enforce-mode-phase-2) says when to turn it on.
+[The lift of the class clamp](#the-lift-of-the-class-clamp-phase-3) says
+what phase 3 changes for a tool that declares a class below
+`Irreversible`.
 
 **Declare a tool.** `Tool` has new provided methods. A tool that
 overrides none of them keeps its behaviour and reads as `Irreversible`.
@@ -4596,9 +4600,11 @@ each finding with `tracing`. Startup never fails.
 - `undeclared` (warn): the tool returns each default value, or it declares
   `Unknown`. The lint cannot see whether a tool overrides a method. So an
   `Irreversible` tool that is not idempotent reads as undeclared.
-- `clamped` (warn): the tool declares a class below `Irreversible`, and
-  its basis is not `HarnessVerified`. Until phase 3 the harness holds no
-  undo for the call, so it reads the class as `Irreversible`.
+- `clamped` (warn): the tool declares a class below `Irreversible`, its
+  basis is not `HarnessVerified`, and it does not compensate. The harness
+  holds no undo for the call, so it reads the class as `Irreversible`.
+  From phase 3 on, a call of such a tool that runs with no token is a
+  violation.
 - `unsafe_retriable` (error): the tool declares `retriable()` without
   `idempotent()`. The flag then reads as `false`.
 
@@ -5302,5 +5308,45 @@ holds the rules.
   `Inverse::Discard`, so its undo keeps the older claim. The harness undoes
   the checkout in the workspace by a head move.
 
-The class clamp still reads both tools as `Irreversible` until it lifts,
-so a live undo of either gets `unit_committed` for now.
+Issue #3052 lifts the class clamp. In a lifted run both tools read as
+`Residue` and C, so a live undo of either compensates it. On a store that
+does not compensate the memory tool keeps the role R, and a later undo of
+an older call gets `unit_committed`.
+
+### The lift of the class clamp (phase 3)
+
+Until phase 3 the harness read each class below `Irreversible` as
+`Irreversible`, unless its basis was `HarnessVerified` (issue #3052).
+Phase 3 lifts that clamp in a run that passed the patch
+`agent_reversibility_compensation`, on a worker whose undo window is above
+zero. Any other run keeps the clamp, so it records the same bytes as
+before. Section 5.5 of
+[DESIGN-2972-3-compensation.md](design/DESIGN-2972-3-compensation.md#55-memory-compensation-and-legacy-keys)
+records the rules as built.
+
+- A class below `Irreversible` counts when the harness holds the undo, or
+  when `compensates()` is true. A tool that compensates outside the
+  workspace reads as `Clean` only with a remote fence that its capture
+  binds. Otherwise it reads as `Residue`.
+- A kept class is a C step, so it never counts as trusted R. A C step that
+  returns no token is a violation: the unit commits or breaches, and the
+  tool is demoted.
+- A tool that declares a class below `Irreversible` and does not
+  compensate still reads as `Irreversible`, and the lint lists it as
+  `clamped`. Its declaration claims an undo that it cannot give. So a call
+  of it that runs with no token is a violation too (R19). A read and a
+  trusted R call claim no undo. `FnTool` has no `compensates` setter, so an
+  `FnTool` that declares `Clean` or `Residue` breaks its bound at each
+  call. Declare `Irreversible` for it, or write a `Tool` that compensates.
+- Only a precondition that the target enforced lowers the class of a
+  captured call below its bound. A missing echo keeps the bound and counts
+  a violation.
+- The `undo` answer routes and the post-terminal route reach each C step
+  of an open unit.
+
+Read the
+[drain before the opt-in](upgrading/agent-compensation.md#drain-before-the-opt-in-or-a-ceiling-above-off)
+in the phase 3 upgrade guide before you deploy. It also lists each struct
+literal that breaks and the undo source that each worker installs. The
+[phase 3 gate](design/DESIGN-2972-3-compensation.md#10-gate-and-what-it-ships)
+lists what the phase ships.

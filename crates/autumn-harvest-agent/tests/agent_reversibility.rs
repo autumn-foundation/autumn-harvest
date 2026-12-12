@@ -45,6 +45,8 @@ struct Row {
     class: Reversibility,
     /// The class after the clamp of phases 0 to 2.
     clamped: Reversibility,
+    /// The class after the lift of phase 3 (issue #3052).
+    lifted: Reversibility,
     /// The ground of the class.
     basis: Basis,
     /// The flags of the row.
@@ -53,6 +55,8 @@ struct Row {
     confined: bool,
     /// The role of the recorded class.
     role: Role,
+    /// The role of the class that a lifted run records (issue #3052).
+    lifted_role: Role,
 }
 
 /// The retriable and idempotent flags of one row.
@@ -215,19 +219,33 @@ fn native_rows() -> Vec<(Arc<dyn Tool>, Row)> {
     table
         .into_iter()
         .map(|(name, scope, class, clamped, basis, flags, role)| {
+            let (lifted, lifted_role) = lifted(name, clamped, role);
             let row = Row {
                 name,
                 scope,
                 class,
                 clamped,
+                lifted,
                 basis,
                 flags: Flags::of(flags),
                 confined: false,
                 role,
+                lifted_role,
             };
             (named(&tools, name), row)
         })
         .collect()
+}
+
+/// The lifted class and role of the built-in `name` (issue #3052).
+///
+/// The lift of phase 3 keeps the class of the two built-ins that
+/// compensate. Each other row reads as it does under the clamp.
+fn lifted(name: &str, clamped: Reversibility, role: Role) -> (Reversibility, Role) {
+    match name {
+        MEMORY_TOOL | CLAIM_TOOL => (Reversibility::Residue, Role::C),
+        _ => (clamped, role),
+    }
 }
 
 /// Check that `tool` declares and records `row`.
@@ -257,6 +275,22 @@ fn check(tool: &dyn Tool, row: &Row) {
         "{name} clamped class",
     );
     assert_eq!(kernel::role_of(Some(&class)), row.role, "{name} role");
+
+    // The lift of phase 3 keeps a class below `Irreversible` only for a
+    // held undo or a tool that compensates. A kept class records no R
+    // eligibility, so a lifted run reads its role with no second clamp.
+    let lifted = kernel::lift(class.class, verified, tool.compensates());
+    assert_eq!(lifted, row.lifted, "{name} lifted class");
+    let mut held = class;
+    held.class = lifted;
+    if lifted.rank() < Reversibility::Irreversible.rank() {
+        held.retriable = false;
+    }
+    assert_eq!(
+        kernel::role_in(Some(&held), true),
+        row.lifted_role,
+        "{name} lifted role",
+    );
 }
 
 #[test]
@@ -344,10 +378,12 @@ mod sandbox {
             scope,
             class,
             clamped: class,
+            lifted: class,
             basis,
             flags: Flags::of([flag, flag, false]),
             confined,
             role,
+            lifted_role: role,
         };
         vec![
             (
@@ -2350,7 +2386,9 @@ mod table_layer {
         /// call commits unit 1. Each later call asks under the pivot rule,
         /// and its assumed or real approval opens the next unit (issue
         /// #3002). The table or the app already asks for each of them, so
-        /// none counts in `pivot_asks`.
+        /// none counts in `pivot_asks`. Each shared call that declares
+        /// `Clean` and runs with no token is a violation (R19, issue #3052).
+        /// The read `lookup` claims no undo, so three calls violate.
         #[tokio::test(flavor = "multi_thread")]
         async fn reachable_cells_record_would_be_decisions() {
             let dir = tempfile::tempdir().unwrap();
@@ -2371,6 +2409,7 @@ mod table_layer {
                     },
                     "shadow_starts": 1,
                     "units": 4,
+                    "violations": 3,
                 }),
                 "{output}"
             );
@@ -2594,6 +2633,14 @@ mod table_layer {
             )
         }
 
+        /// The boundary text when an approval ends `unit` after one step
+        /// that broke its bound.
+        fn broken(unit: u32) -> String {
+            format!(
+                "point of no return: unit {unit} broke its bound, so approving ends it, and its 1 earlier step can no longer be undone; "
+            )
+        }
+
         /// The table is its own `Strictest` layer under `Enforce`. Each
         /// call of the turn asks, so each parks with a notice:
         ///
@@ -2606,7 +2653,9 @@ mod table_layer {
         /// Each app call is P. So the first approved call commits unit 1,
         /// and each later approval also ends its unit. Each call runs once,
         /// the report counts what `Shadow` counts, and the run replays
-        /// strictly.
+        /// strictly. A shared call that declares `Clean` and runs with no
+        /// token breaks its bound (R19, issue #3052). The read `lookup`
+        /// claims no undo, so only units 2 and 3 read as broken.
         #[tokio::test(flavor = "multi_thread")]
         async fn each_reachable_cell_parks_under_enforce() {
             let (waits, output, ran) = run(rules()).await;
@@ -2616,13 +2665,13 @@ mod table_layer {
                 ("c1", format!("{}{internal}", boundary(1))),
                 (
                     "c2",
-                    format!("{}save needs approval before it runs", boundary(2)),
+                    format!("{}save needs approval before it runs", broken(2)),
                 ),
                 (
                     "c3",
                     format!(
                         "{}{}",
-                        boundary(3),
+                        broken(3),
                         table("an external call of class irreversible")
                     ),
                 ),
@@ -2648,6 +2697,7 @@ mod table_layer {
                     },
                     "enforce_starts": 1,
                     "units": 4,
+                    "violations": 3,
                 }),
                 "{output}"
             );
@@ -6729,8 +6779,15 @@ mod interrupted_calls {
         // A declared class clamps to `Irreversible`, so the bound role of
         // `edit` is P. The interrupted call lands P too, so it breaks no
         // bound. The fold cases in `reversibility::landing` show the role.
-        assert_eq!(after.violations, 0, "the interrupted edit lands P");
-        assert!(after.demoted.is_empty(), "{:?}", after.demoted);
+        // The second call ran with no token for its `Clean` declaration.
+        // That is the one violation (R19, issue #3052).
+        assert_eq!(after.violations, 1, "only the call that ran violates");
+        assert_eq!(
+            after.demoted.keys().collect::<Vec<_>>(),
+            ["native:edit"],
+            "{:?}",
+            after.demoted
+        );
         let pending = after
             .unresolved
             .get(EDIT)
@@ -12553,5 +12610,362 @@ mod legacy_keys {
         assert_eq!(held.holder.as_deref(), Some("ada"));
         assert_eq!(held.epoch, older.epoch, "the older claim stays");
         assert_eq!(held.status, "claimed");
+    }
+}
+
+/// Issue #3052. Phase 3 lifts the class clamp for a tool whose undo
+/// exists (hub section 1.1, V23).
+///
+/// A class below `Irreversible` counts when the harness holds the undo or
+/// when the tool compensates. Any other such class reads as
+/// `Irreversible`, and the startup lint lists the tool. Only a run that
+/// passed the phase 3 patch reads the lift, on a worker whose undo window
+/// is above zero.
+#[cfg(feature = "sqlite")]
+mod lift {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::{
+        Basis, CompensationStatus, Executed, Finding, Inverse, Reversibility, TargetRef, ToolLint,
+        UndoToken, lint_tool,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, AgentTask, Approval, ChatMessage, ChatRole, FnTool, ModelTurn,
+        ModelTurnRequest, RevMode, Rule, TokenUsage, Tool, ToolContext, ToolEffect, ToolRules,
+        sqlite,
+    };
+    use autumn_harvest_sqlite::RunState;
+    use serde_json::{Value, json};
+
+    use crate::capture::{assert_replays, fresh_db};
+    use crate::common::{ScriptedModel, TryFnModel, answer, calls, runtime};
+
+    /// An app tool of `scope` that declares `Residue` and compensates. It
+    /// returns a token only when `token` holds.
+    #[derive(Debug)]
+    struct Undoable {
+        name: &'static str,
+        scope: ToolEffect,
+        token: bool,
+    }
+
+    impl Tool for Undoable {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn description(&self) -> &'static str {
+            "Keep a note."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            self.scope
+        }
+
+        fn reversibility(&self) -> Reversibility {
+            Reversibility::Residue
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({"kept": true}))))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let mut executed = Executed::new(json!({"kept": true}));
+            if self.token {
+                let target = TargetRef::new("note:1").expect("a short target");
+                let until = Timestamp::now() + SignedDuration::from_hours(1);
+                let token = UndoToken::new(ctx.effect_key(), target, Inverse::Restore)
+                    .with_valid_until(until);
+                executed = executed.with_undo(token);
+            }
+            Box::pin(std::future::ready(Ok(executed)))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            _token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+        }
+    }
+
+    fn undoable(name: &'static str, token: bool) -> Arc<dyn Tool> {
+        Arc::new(Undoable {
+            name,
+            scope: ToolEffect::Write,
+            token,
+        })
+    }
+
+    /// An app tool that declares `Residue` and does not compensate.
+    fn plain_residue() -> Arc<dyn Tool> {
+        FnTool::new(
+            "plain",
+            "An app tool.",
+            json!({"type": "object"}),
+            |_| async { Ok(Value::Null) },
+        )
+        .effect(ToolEffect::Write)
+        .reversibility(Reversibility::Residue)
+        .idempotent()
+        .shared()
+    }
+
+    /// A model-turn request of a `Shadow` run, with the phase 3 patch when
+    /// `patched` holds.
+    fn request(patched: bool) -> ModelTurnRequest {
+        let mut rev = json!({
+            "mode": "shadow",
+            "vocab": 1,
+            "attended": false,
+            "waivers": [],
+            "speculative": false,
+        });
+        if patched {
+            rev["compensation"] = json!(true);
+        }
+        serde_json::from_value(json!({
+            "run_id": "run-1",
+            "steps_used": 0,
+            "max_steps": 4,
+            "usage": TokenUsage::default(),
+            "messages": [ChatMessage::text(ChatRole::User, "go")],
+            "read_only": false,
+            "rev": rev,
+        }))
+        .unwrap()
+    }
+
+    /// The recorded turn of a harness whose model calls `undo` then
+    /// `plain`.
+    async fn turn(harness: AgentHarness, patched: bool) -> ModelTurn {
+        harness.model_turn(request(patched)).await.unwrap()
+    }
+
+    fn harness() -> AgentHarness {
+        let model =
+            TryFnModel::new(|_| calls(&[("c0", "undo", json!({})), ("c1", "plain", json!({}))], 1));
+        AgentHarness::new(model)
+            .tool(undoable("undo", true))
+            .tool(plain_residue())
+    }
+
+    /// Issue #3052, the failing test first. A `Residue` tool with
+    /// `compensates()` reads `Residue`. Without it, the tool reads
+    /// `Irreversible`, and the startup lint lists it.
+    #[tokio::test]
+    async fn a_residue_tool_with_compensates_reads_residue_and_without_it_irreversible_and_linted()
+    {
+        let turn = turn(harness(), true).await;
+        assert_eq!(turn.classes.len(), 2);
+        let undo = &turn.classes[0];
+        assert_eq!(undo.scope, ToolEffect::Write);
+        assert_eq!(undo.class, Reversibility::Residue, "{undo:?}");
+        assert_eq!(undo.declared, None, "{undo:?}");
+        assert_eq!(undo.basis, Basis::Declared);
+        let plain = &turn.classes[1];
+        assert_eq!(plain.class, Reversibility::Irreversible, "{plain:?}");
+        assert_eq!(plain.declared, Some(Reversibility::Residue), "{plain:?}");
+
+        assert_eq!(lint_tool(undoable("undo", true).as_ref()), Vec::new());
+        assert_eq!(
+            lint_tool(plain_residue().as_ref()),
+            vec![ToolLint {
+                tool: "plain".to_owned(),
+                finding: Finding::Clamped {
+                    declared: Reversibility::Residue,
+                },
+            }],
+        );
+    }
+
+    /// A run without the phase 3 patch keeps the clamp, so its recorded
+    /// bytes do not change. A window of zero keeps it too (issue #3033).
+    #[tokio::test]
+    async fn the_clamp_stays_without_the_patch_and_with_a_zero_window() {
+        let unpatched = turn(harness(), false).await;
+        let zero = turn(harness().undo_window(Duration::ZERO), true).await;
+        for turn in [unpatched, zero] {
+            for class in &turn.classes {
+                assert_eq!(class.class, Reversibility::Irreversible, "{class:?}");
+                assert_eq!(class.declared, Some(Reversibility::Residue), "{class:?}");
+            }
+        }
+    }
+
+    /// An `Enforce` harness with `tools`. Each `Internal` call runs, so
+    /// only the pivot rule can park a call.
+    fn enforce(model: &Arc<ScriptedModel>, tools: Vec<Arc<dyn Tool>>) -> AgentHarness {
+        tools
+            .into_iter()
+            .fold(
+                AgentHarness::new(Arc::clone(model) as Arc<dyn autumn_harvest_agent::AgentModel>)
+                    .policy(Arc::new(
+                        ToolRules::new().effect(ToolEffect::Internal, Rule::Allow),
+                    )),
+                AgentHarness::tool,
+            )
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("the ceiling is allowed")
+    }
+
+    fn internal(name: &'static str, token: bool) -> Arc<dyn Tool> {
+        Arc::new(Undoable {
+            name,
+            scope: ToolEffect::Internal,
+            token,
+        })
+    }
+
+    /// `jot` once, `note` once, then an answer.
+    fn script() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(&[("j1", "jot", json!({}))], 1),
+            calls(&[("n1", "note", json!({}))], 1),
+            answer("done", 1),
+        ])
+    }
+
+    fn task() -> AgentTask {
+        let mut task = AgentTask::new("keep notes");
+        task.reversibility = Some(RevMode::Enforce);
+        task
+    }
+
+    /// Phase 1 record row 7, the no-token half (issue #3052). A `Residue`
+    /// tool that compensates and returns no token is a violation (R19).
+    /// Its call lands as P, so it commits the unit, demotes the tool and
+    /// then breaches the unit. The next C step of the unit asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_residue_tool_with_no_token_commits_demotes_and_then_breaches() {
+        let (_dir, db) = fresh_db();
+        let model = script();
+        let tools = || vec![internal("jot", false), internal("note", true)];
+        let mut rt = runtime(&db, enforce(&model, tools()));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the breached unit parks the next C step");
+        };
+        assert!(signal.starts_with("tool_approval:"), "{signal}");
+        assert!(signal.ends_with(":n1"), "the C step asks: {signal}");
+        sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        let RunState::Completed(report) = state else {
+            panic!("the run completes: {state:?}");
+        };
+        let report: Value = report;
+        assert_eq!(report["reversibility"]["violations"], json!(1), "{report}");
+        let replay = ScriptedModel::new(Vec::new());
+        assert_replays(
+            enforce(&replay, tools()),
+            exec,
+            rt.load_history(exec).unwrap(),
+        )
+        .await;
+    }
+
+    /// An `Internal` `FnTool` named `jot` that declares `Residue` and does
+    /// not compensate.
+    fn plain_jot() -> Arc<dyn Tool> {
+        FnTool::new("jot", "Jot a line.", json!({"type": "object"}), |_| async {
+            Ok(Value::Null)
+        })
+        .effect(ToolEffect::Internal)
+        .reversibility(Reversibility::Residue)
+        .shared()
+    }
+
+    /// Phase 1 record row 7, the no-token half for an `FnTool` (issue
+    /// #3052). The tool declares `Residue` but cannot return a token, so
+    /// the lift keeps the clamp and the call lands as P. Its declaration
+    /// below `Irreversible` with no token is a violation (R19). So the call
+    /// commits the unit, demotes the tool and then breaches the unit. The
+    /// next C step asks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_residue_fn_tool_with_no_token_commits_demotes_and_then_breaches() {
+        let (_dir, db) = fresh_db();
+        let model = script();
+        let tools = || vec![plain_jot(), internal("note", true)];
+        let mut rt = runtime(&db, enforce(&model, tools()));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the clamped call asks at its table cell");
+        };
+        assert!(signal.ends_with(":j1"), "{signal}");
+        sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        let RunState::WaitingSignal(signal) = rt.run_until_blocked(exec).await.unwrap() else {
+            panic!("the breached unit parks the next C step");
+        };
+        assert!(signal.starts_with("tool_approval:"), "{signal}");
+        assert!(signal.ends_with(":n1"), "the C step asks: {signal}");
+        sqlite::decide(&mut rt, exec, &signal, &Approval::Approve).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        let RunState::Completed(report) = state else {
+            panic!("the run completes: {state:?}");
+        };
+        let report: Value = report;
+        assert_eq!(report["reversibility"]["violations"], json!(1), "{report}");
+        let replay = ScriptedModel::new(Vec::new());
+        assert_replays(
+            enforce(&replay, tools()),
+            exec,
+            rt.load_history(exec).unwrap(),
+        )
+        .await;
+    }
+
+    /// A token keeps the C role, so the unit stays open, and the next C
+    /// step runs with no ask.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_residue_tool_with_a_token_keeps_the_unit_open() {
+        let (_dir, db) = fresh_db();
+        let model = script();
+        let tools = || vec![internal("jot", true), internal("note", true)];
+        let mut rt = runtime(&db, enforce(&model, tools()));
+        let exec = sqlite::start(&mut rt, &task()).unwrap();
+        let state = rt.run_until_blocked(exec).await.unwrap();
+        let RunState::Completed(report) = state else {
+            panic!("the open unit runs each C step: {state:?}");
+        };
+        let report: Value = report;
+        assert!(
+            report["reversibility"].get("violations").is_none(),
+            "{report}"
+        );
+        let open: Vec<&str> = report["open_undos"]
+            .as_array()
+            .expect("the open undos")
+            .iter()
+            .filter_map(|undo| undo["call_id"].as_str())
+            .collect();
+        assert_eq!(open, ["j1", "n1"], "{report}");
+        let replay = ScriptedModel::new(Vec::new());
+        assert_replays(
+            enforce(&replay, tools()),
+            exec,
+            rt.load_history(exec).unwrap(),
+        )
+        .await;
     }
 }

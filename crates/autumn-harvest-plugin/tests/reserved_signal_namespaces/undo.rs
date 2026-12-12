@@ -20,12 +20,13 @@ use autumn_harvest::audit::OP_WORKFLOW_AGENT_ANSWER;
 use autumn_harvest::jiff::{SignedDuration, Timestamp};
 use autumn_harvest_agent::postgres::{self as agents, PostgresAgents, RunState};
 use autumn_harvest_agent::reversibility::{
-    CompensationStatus, Executed, Inverse, TargetRef, UNDO_NOTE_HEAD, UndoToken, undo_signal,
+    CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UNDO_NOTE_HEAD, UndoToken,
+    undo_signal,
 };
 use autumn_harvest_agent::{
     AgentError, AgentHarness, AgentModel, AgentTask, BoxFuture, ChatRequest, ChatResponse,
-    ChatRole, ContentPart, ErrorKind, FnTool, RevMode, Rule, StopReason, TokenUsage, Tool,
-    ToolContext, ToolEffect, ToolRules,
+    ChatRole, ContentPart, ErrorKind, RevMode, Rule, StopReason, TokenUsage, Tool, ToolContext,
+    ToolEffect, ToolRules,
 };
 use autumn_harvest_plugin::api::{ANSWER_KIND_MISMATCH, UNDECODABLE_ANSWER};
 
@@ -177,16 +178,27 @@ impl AgentModel for NoteModel {
     }
 }
 
-/// An app `Write` tool that returns an undo token for each call and counts
-/// each inverse.
-#[derive(Debug, Default)]
+/// An app `Write` tool that declares `Residue`, returns an undo token for
+/// each call and counts each inverse.
+#[derive(Debug)]
 struct Undoable {
+    name: &'static str,
     inverses: AtomicUsize,
+}
+
+impl Undoable {
+    /// The tool named `name`, with no inverse run.
+    const fn named(name: &'static str) -> Self {
+        Self {
+            name,
+            inverses: AtomicUsize::new(0),
+        }
+    }
 }
 
 impl Tool for Undoable {
     fn name(&self) -> &'static str {
-        "write"
+        self.name
     }
 
     fn description(&self) -> &'static str {
@@ -199,6 +211,10 @@ impl Tool for Undoable {
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::Write
+    }
+
+    fn reversibility(&self) -> Reversibility {
+        Reversibility::Residue
     }
 
     fn compensates(&self) -> bool {
@@ -265,17 +281,16 @@ fn one_run() -> [ChatResponse; 3] {
 /// An agent under a `Shadow` ceiling with the write and a pause that a
 /// person approves. The run waits on the pause, so an undo can arrive
 /// while it is live.
-fn undo_harness(model: Arc<NoteModel>, tool: &Arc<Undoable>) -> AgentHarness {
-    let pause = FnTool::new(
-        "pause",
-        "Wait for a person.",
-        json!({"type": "object"}),
-        |_input: Value| async { Ok(json!("resumed")) },
-    )
-    .shared();
+///
+/// The pause compensates too. So the pause is a C step, and the unit stays
+/// open until the undo drains before the next turn (issue #3052). The
+/// worker reads the forward calls of `pg` as its undo source.
+fn undo_harness(model: Arc<NoteModel>, tool: &Arc<Undoable>, pg: &PostgresAgents) -> AgentHarness {
+    let pause = Arc::new(Undoable::named("pause"));
     AgentHarness::new(model)
+        .undo_source(Arc::new(agents::Sources::new(pg.clone())))
         .tool(Arc::clone(tool) as Arc<dyn Tool>)
-        .tool(pause)
+        .tool(pause as Arc<dyn Tool>)
         .policy(Arc::new(
             ToolRules::new()
                 .effect(ToolEffect::Write, Rule::Allow)
@@ -312,19 +327,22 @@ async fn finish(fixture: &Fixture, pg: &PostgresAgents, exec_id: ExecutionId, wa
 /// recorded payload names the actor in `requested_by`, and the model reads
 /// the note before its next turn.
 ///
-/// The class clamp of the hub holds until issue #3052. So the write is a
-/// pivot, and the note names the call with `unit_committed`.
+/// The write and the pause declare `Residue` and compensate. Issue #3052
+/// lifts the class clamp for them, so each is a C step of an open unit.
+/// The route undo is a suffix undo of the write. It runs the inverse of
+/// the pause first, then the inverse of the write once, and the note
+/// names the write as restored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forged_undo_never_reaches_the_registry_and_the_route_undo_does() {
     let fixture = Fixture::new().await;
     let queue = "undo-route-agent";
     let pg = PostgresAgents::single(fixture.pool.clone()).with_queue(queue);
-    let tool = Arc::new(Undoable::default());
+    let tool = Arc::new(Undoable::named("write"));
     let model = NoteModel::new(one_run().into_iter().chain(one_run()).collect());
     let _worker = run_agent_worker(
         &fixture.pool,
         queue,
-        undo_harness(Arc::clone(&model), &tool),
+        undo_harness(Arc::clone(&model), &tool, &pg),
     );
     let undo = undo_signal(0, 0, "w1");
 
@@ -380,7 +398,14 @@ async fn a_forged_undo_never_reaches_the_registry_and_the_route_undo_does() {
     let note = texts[5].clone().expect("a note before the last turn");
     assert!(note.starts_with(UNDO_NOTE_HEAD), "{note}");
     assert!(note.contains("call w1 (round 0, position 0)"), "{note}");
-    assert!(note.contains("unit_committed"), "{note}");
+    assert!(
+        note.contains("call w1 (round 0, position 0): restored"),
+        "{note}"
+    );
     assert!(!note.contains(admin.actor()), "no requester: {note}");
-    assert_eq!(tool.inverses.load(Ordering::SeqCst), 0, "a pivot runs none");
+    assert_eq!(
+        tool.inverses.load(Ordering::SeqCst),
+        1,
+        "a C step runs one: {note}"
+    );
 }

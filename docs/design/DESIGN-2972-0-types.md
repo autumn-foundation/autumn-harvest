@@ -187,6 +187,11 @@ declaration changes by mode or by phase has one row per case.
 - The Role column holds the role of phases 0 to 2, under the class clamp.
   Phase 3 lifts the clamp. The memory store tool is then C. `swarm_claim`
   is then C, and a release at the claimed epoch compensates it.
+  - As built (#3052): the lift applies only in a run that passed the phase
+    3 patch. The memory store tool is C only on a store that compensates.
+    On any other store it keeps the clamp and the role R. The table test
+    `native_builtin_declarations` pins the lifted class and role of each
+    row.
 - A row is idempotent only when a repeat under the same call key changes
   nothing more. Four Local rows do not read the key, so they are neither
   idempotent nor retriable. Their Local role does not depend on the flags.

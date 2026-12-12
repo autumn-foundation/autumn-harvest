@@ -40,6 +40,14 @@ impl AgentHarness {
         self.undo_window
     }
 
+    /// Whether an activity records a class under the lift of phase 3
+    /// (issue #3052). `patched` holds when the call comes from a run that
+    /// passed the phase 3 patch. A window of zero keeps the clamp, so no
+    /// token gets the C role (issue #3033).
+    pub(crate) const fn lifts(&self, patched: bool) -> bool {
+        patched && !self.undo_window.is_zero()
+    }
+
     /// The latest bound of a token or a copy for a call at `now` (issue
     /// #3033). A window of zero gives `None`.
     pub(crate) fn deadline_at(&self, now: Timestamp) -> Option<Timestamp> {

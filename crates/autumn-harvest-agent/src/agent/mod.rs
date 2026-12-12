@@ -3138,6 +3138,7 @@ fn segment_tree(
         registry: crate::reversibility::registry::Registry::with_expired(
             state.expired_undos.iter().cloned(),
         ),
+        accepted: None,
     }
 }
 

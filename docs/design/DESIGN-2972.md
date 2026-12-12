@@ -409,6 +409,14 @@ pub struct CallClass {
   `Irreversible`. The clamp covers the swarm `Residue` rows of the built-in
   declarations in the [phase 0 record][p0]. The clamp binds phases 0 to 2.
   The [phase 3 record][p3] lifts it.
+- Status (#3052): the clamp has lifted. The lift applies in a run that
+  passed the `agent_reversibility_compensation` patch, on a worker whose
+  undo window is above zero. Any other run keeps the clamp, so its bytes
+  stay as before. A kept class below `Irreversible` is a C step and
+  records no R eligibility. Only a precondition that the target enforced
+  lowers the class of a captured call (V23). A shared call that declared a
+  class below `Irreversible` that the lift did not keep, and ran with no
+  token, is a violation (R19). A read and a trusted R call claim no undo.
 - `HarnessVerified` needs `confinement().is_some()`, or a harness built-in
   on the fixed list of the built-in declarations in the
   [phase 0 record][p0]. An app tool never gets it.
@@ -1684,7 +1692,7 @@ Each record holds the full Ships, Gate and Risk bullets of its phase.
 | 0 | [Agree the types][p0] | The types, the built-in declarations and the pure kernel | V1 to V6, the wire and kernel unit tests, the declaration table test and `reversibility_docs.rs` | ADR 0023, these records, a changelog fragment, the guide section, the phase 0 Tool API rows, the startup lint | landed |
 | 1 | [Shadow first][p1] | Classes, the table layer, the mode, units, waivers, `attended`, the fan-out bound and the speculative rule | V7 to V10 and the `Shadow` test rows of phase 1 | `ModelTurn.classes`, the activity re-check, the patch and vocab, unit state, the shadow counters and a guide section; `Shadow` only | landed |
 | 2 | [The unknown outcome][p2] | The four paths, `earlier_starts`, the reconcile and the pending gate | V11 to V16, the phase 2 test rows, the phase 1 rows that name `Enforce`, the conformance scenario and the tests of [section 1.6](#16-reserved-signal-namespaces) | `ErrorKind::Refused`, `OutcomeKind`, P1 to P4, the SQLite column, `agent_tool_reconcile`; allows `Enforce` | landed |
-| 3 | [Compensation][p3] | Keys, capture, fences, tokens and undo | V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase 3 test rows | `agent_tool_capture`, `agent_tool_effect`, the registry, `tool_undo`, `agent_compensation`; lifts the class clamp | not started |
+| 3 | [Compensation][p3] | Keys, capture, fences, tokens and undo | V17 to V24, a TLC run of `AgentWorkspaceRetention.tla` and the phase 3 test rows | `agent_tool_capture`, `agent_tool_effect`, the registry, `tool_undo`, `agent_compensation`; lifts the class clamp | landed |
 | 4 | [MCP][p4] | The import adapter, the manifest and the export hints | The phase 4 test rows | The adapter, the manifest and the `reversibility` argument of `#[workflow(mcp)]` | not started |
 | 5 | [Write ledger export][p5] | The opt-in export, Postgres only | The phase 5 test row | The export, its own Postgres migration and its Ledger profiles | not started |
 

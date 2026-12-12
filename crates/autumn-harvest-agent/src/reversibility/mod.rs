@@ -281,8 +281,8 @@ pub(crate) use source::{Read as SourceRead, SourceRun};
 #[cfg(test)]
 pub(crate) use turn::UNCLASSIFIED;
 pub(crate) use turn::{
-    Bound, Modifiers, NO_DECISION, Own, RunRules, bounds, read_turn, recorded_class, run_rule,
-    table_term, waived, with_run_rules, with_table,
+    Bound, Modifiers, NO_DECISION, Own, RunRules, bounds, read_turn, recorded_class,
+    recorded_class_in, run_rule, table_term, waived, with_run_rules, with_table,
 };
 pub use turn::{RECEIVER_READ_ONLY, SPECULATIVE};
 pub use undo::{

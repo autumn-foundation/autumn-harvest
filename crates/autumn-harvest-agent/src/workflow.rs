@@ -77,7 +77,7 @@ use crate::message::{
 };
 use crate::policy::ToolDecision;
 use crate::reversibility::kernel::{self, Gate, Pass};
-use crate::reversibility::landing::{Reached, fold, read_kind, sent_unknown};
+use crate::reversibility::landing::{Reached, fold_accepted, read_kind, sent_unknown};
 use crate::reversibility::made::{self, Made};
 use crate::reversibility::metrics;
 use crate::reversibility::pending::{self, pending_decision};
@@ -89,12 +89,13 @@ use crate::reversibility::registry::{
 use crate::reversibility::{
     Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, COMPENSATE_ATTEMPTS, CallClass, CallRef,
     CaptureRequest, Captured, Case, Classified, CompensateRequest, Compensated, CompensationStatus,
-    Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own, ReconcileRequest, RevCounters,
-    RevMode, RevRun, RevTurn, Role, RunRules, SPECULATIVE, UNKNOWN_OUTCOME_ATTR, UndoIntent,
-    UndoPark, UndoRequest, UndoToken, UnknownCause, Unresolved, Unresolveds, Waiver, WaiverSource,
-    bounds, demote, found_with_undo, is_demoted, mandate_waivers, merged, native_key, read_capture,
-    read_mode, read_turn, reconcile_signal, refusal_text, rev_call, routes_to_effect, run_rule,
-    segment_waivers, table_term, undo_authorization_name, workflow_run,
+    Demotion, Found, Modifiers, NO_DECISION, OutcomeKind, Own, Precondition, ReconcileRequest,
+    RevCounters, RevMode, RevRun, RevTurn, Reversibility, Role, RunRules, SPECULATIVE,
+    UNKNOWN_OUTCOME_ATTR, UndoIntent, UndoPark, UndoRequest, UndoToken, UnknownCause, Unresolved,
+    Unresolveds, Violation, Waiver, WaiverSource, bounds, demote, found_with_undo, is_demoted,
+    mandate_waivers, merged, native_key, read_capture, read_mode, read_turn, reconcile_signal,
+    refusal_text, rev_call, routes_to_effect, run_rule, segment_waivers, table_term,
+    undo_authorization_name, workflow_run,
 };
 use crate::sampling::{MAX_SWEEP_REASON_BYTES, SWEEP_WORKFLOW_NAME, SweepInput, SweepReport};
 use crate::skill::{self, LOAD_SKILL_TOOL};
@@ -525,6 +526,10 @@ pub(crate) struct Tree {
     /// passed the phase 3 patch adds to it, so any other run keeps it empty.
     /// Inline children share it. It is rebuilt from history on replay.
     pub(crate) registry: Registry,
+    /// The class that the capture of the call in flight gives pivot
+    /// accounting (V23, issue #3052). [`run_tool`] sets it, and
+    /// [`UnitStep::finish`] takes it. It is rebuilt from history on replay.
+    pub(crate) accepted: Option<Reversibility>,
 }
 
 /// The sender side of durable peer messages (issue #2269).
@@ -992,6 +997,7 @@ fn root_tree(ctx: &WorkflowContext, task: &AgentTask, run_id: &str, mode: RevRun
         unresolved: Unresolveds::new(),
         shadow_pending: Unresolveds::new(),
         registry: Registry::default(),
+        accepted: None,
     }
 }
 
@@ -2895,7 +2901,8 @@ fn edited_bound(
         read_only_mandate: read_only_mandate(run.task),
         speculative: speculative(run.task),
     };
-    let refusal = run_rule(rules, &class, demoted).filter(|_| !bound.refused);
+    let lifted = tree.mode.compensation;
+    let refusal = run_rule(rules, &class, (demoted, lifted)).filter(|_| !bound.refused);
     if demoted {
         let refused = Bound {
             refused: true,
@@ -2906,6 +2913,7 @@ fn edited_bound(
     let modifiers = Modifiers {
         waived: false,
         attended: run.task.attended,
+        lifted: tree.mode.compensation,
     };
     let edited = Bound {
         table: table_term(&class, modifiers),
@@ -2944,6 +2952,7 @@ impl<'a> UnitStep<'a> {
         approved: bool,
         pending: bool,
     ) -> Option<Self> {
+        tree.accepted = None;
         let bound = slot.bound?;
         let gate = tree.unit.gate(bound.class.as_ref());
         let recorded = if approved { Gate::Ask } else { Gate::Allow };
@@ -2972,7 +2981,11 @@ impl<'a> UnitStep<'a> {
     /// outcome (issue #3022). Any other run keeps the landing of phase 1.
     fn finish(step: Option<Self>, tree: &mut Tree, reached: Reached<'_>) {
         if let Some(step) = step {
-            let (role, violation) = fold(step.bound, &reached, step.unapproved, tree.mode);
+            // The capture of a call lowers its class only on an enforced
+            // precondition (V23, issue #3052).
+            let accepted = tree.accepted.take();
+            let (role, violation) =
+                fold_accepted(step.bound, &reached, step.unapproved, tree.mode, accepted);
             // A sent durable-peer Ask is one opaque step (issue #3007), and so
             // is a started sweep whose draws may do more than read (issue
             // #3008). A Local sweep is no opaque P step.
@@ -3215,6 +3228,11 @@ async fn run_tool(
     if tree.mode.compensation && slot.compensates {
         request.undo_intent = Some(UndoIntent::Token);
     }
+    // The capture gives its class to pivot accounting, which a precondition
+    // that the call echoes may lower (V23, issue #3052).
+    let held = capture
+        .as_ref()
+        .map(|classified| (classified.class(), binds(classified.precondition())));
     // Such a request goes only to `agent_tool_effect` (M6). An old worker
     // lacks it, so it never runs the write unguarded (R12).
     let captured = capture.is_some();
@@ -3242,8 +3260,38 @@ async fn run_tool(
     if let Some(call) = shadow {
         note_shadow(tree, slot, call, &outcome, path);
     }
+    tree.accepted = held.and_then(|(class, bound)| accepted(slot, class, bound, &outcome, path));
     note_entry(tree, progress, slot, called, &outcome);
     Ok((outcome, path))
+}
+
+/// Whether a capture bound a precondition that a target can enforce: an
+/// `IfMatch` or an `IfAbsent` (V23, issue #3052).
+const fn binds(precondition: Option<&Precondition>) -> bool {
+    matches!(
+        precondition,
+        Some(Precondition::IfMatch { .. } | Precondition::IfAbsent { .. })
+    )
+}
+
+/// The class that pivot accounting accepts for the captured call at
+/// `slot`, or `None` with no recorded bound (V23, issue #3052).
+///
+/// `class` is the class of the capture, and `bound` holds when the capture
+/// bound a precondition. The target enforced it only when the call ran and
+/// echoed it. A missing echo counts a violation on the outcome, and the
+/// class then stays at the bound.
+fn accepted(
+    slot: Slot<'_>,
+    class: Reversibility,
+    bound: bool,
+    outcome: &ToolOutcome,
+    path: Path,
+) -> Option<Reversibility> {
+    let recorded = slot.bound?.class.as_ref()?.class;
+    let echoed = !outcome.violations.contains(&Violation::PreconditionEcho);
+    let enforced = bound && path == Path::Ran && echoed;
+    Some(kernel::accepted_class(recorded, class, enforced))
 }
 
 /// Add the call at `slot` to the registry of `tree` (issues #3041 and
@@ -6998,6 +7046,7 @@ mod tests {
             unresolved: Unresolveds::new(),
             shadow_pending: Unresolveds::new(),
             registry: Registry::default(),
+            accepted: None,
         };
         let ask = ToolDecision::RequireApproval {
             reason: "ask".into(),
@@ -8016,6 +8065,45 @@ mod tests {
         assert_eq!((tree.violations, tree.rev.violations), (1, 1));
     }
 
+    /// Issue #3052, V23. The class of a captured call falls to its captured
+    /// class only when its precondition bound, the call ran and the target
+    /// echoed the precondition. Any other case keeps the recorded bound.
+    #[test]
+    fn only_an_enforced_precondition_lowers_the_accepted_class() {
+        use super::{Path, accepted};
+        use crate::reversibility::kernel::Gate;
+        use crate::reversibility::{Basis, Bound, CallClass, Reversibility, Violation};
+        use crate::tool::ToolEffect;
+        let bound = Bound {
+            class: Some(CallClass::new(
+                ToolEffect::Write,
+                Reversibility::Residue,
+                Basis::Declared,
+            )),
+            table: Gate::Allow,
+            refused: false,
+        };
+        let slot = Slot {
+            bound: Some(&bound),
+            ..Slot::round(0, 0)
+        };
+        let clean = Reversibility::Clean;
+        let residue = Some(Reversibility::Residue);
+        let echoed = ToolOutcome::ok("done");
+        let mut silent = ToolOutcome::ok("done");
+        silent.violations.push(Violation::PreconditionEcho);
+        assert_eq!(accepted(slot, clean, true, &echoed, Path::Ran), Some(clean));
+        assert_eq!(accepted(slot, clean, false, &echoed, Path::Ran), residue);
+        assert_eq!(accepted(slot, clean, true, &silent, Path::Ran), residue);
+        assert_eq!(accepted(slot, clean, true, &echoed, Path::Asked), residue);
+        let raised = accepted(slot, Reversibility::Irreversible, true, &echoed, Path::Ran);
+        assert_eq!(raised, residue, "a capture never raises the bound");
+        assert_eq!(
+            accepted(Slot::round(0, 0), clean, true, &echoed, Path::Ran),
+            None
+        );
+    }
+
     /// Issue #3005. The gate reads a demoted tool at the top cell. Its
     /// waiver matches nothing, so its call counts a would-be Ask at
     /// `(External, Irreversible)`. Under `Enforce` the workflow adds that
@@ -8513,6 +8601,7 @@ mod tests {
             unresolved: Unresolveds::new(),
             shadow_pending: Unresolveds::new(),
             registry: Registry::default(),
+            accepted: None,
         }
     }
 

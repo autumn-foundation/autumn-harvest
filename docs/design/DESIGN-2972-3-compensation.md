@@ -28,8 +28,9 @@ rule needs real compensation for the compensable steps.
 Until phase 3, no tool returns a token, and no `compensate` exists. So the
 harness clamps each class with a basis other than `HarnessVerified` to
 `Irreversible`. Phase 3 ships the keys, the capture, the fences, the undo
-tokens and the compensation runs. The clamp then lifts. The [hub
-problem][h01] states the larger gap. The [hub units section][h15] defines
+tokens and the compensation runs. The clamp then lifts. Issue #3052 lifted
+it, under the patch only ([section 5.5](#55-memory-compensation-and-legacy-keys)).
+The [hub problem][h01] states the larger gap. The [hub units section][h15] defines
 the C role that a token makes real.
 
 ## 2. Facts found before the plan
@@ -705,6 +706,8 @@ users.
 - Under the class clamp, a tool with a token is a pivot, so a route undo
   of it gets `unit_committed`. The Postgres test proves the delivery and
   the note. A SQLite test restores a state memory edit through the route.
+  Issue #3052 lifts the clamp, so the Postgres route undo now restores a
+  `Residue` write that compensates.
 
 **As built (#3046).** The source reader of question 12 ships.
 
@@ -1250,6 +1253,58 @@ unit. No migration, no new query and no new `WorkflowEvent` variant.
 - The other swarm tools keep no token, because `compensates()` is false
   for each of them.
 
+**As built (#3052).** The class clamp lifts. No migration, no new query,
+no new `WorkflowEvent` variant and no new patch.
+
+- `kernel::lift(class, verified, compensable)` is the clamp of the
+  `verified || compensable` basis. The recorder applies it only in a run
+  that passed the `agent_reversibility_compensation` patch, on a worker
+  whose undo window is above zero. Any other run keeps the clamp, so a
+  run with no opt-in records the same bytes. A window of zero keeps the
+  clamp too, because no token outside the workspace can exist.
+- A compensable target outside the workspace that is not
+  `HarnessVerified` is `Clean` only with a remote fence that its capture
+  binds (`fenced_class`). Otherwise it records `Residue`.
+- A kept class below `Irreversible` is a C step. The recorder then clears
+  its R eligibility, so the memory store tool leaves the trusted R list on
+  a store that compensates. On a store whose `compensates()` is false the
+  tool keeps the clamp and the role R. Phase 1 record row 5 keeps that
+  case. `swarm_claim` records `Residue` and C. The table test
+  `native_builtin_declarations` pins the lifted class and role of each
+  built-in.
+- The readers of a recorded class do not clamp it again in a lifted run:
+  the table cell (`kernel::gated_in`), the unit gate and the fold
+  (`kernel::role_in`), the refusal and the run rules. The fold reads a
+  token as the undo of the call, so a C step that returns no token is a
+  violation (R19). Phase 1 record row 7 holds both halves.
+- R19 also binds a tool that the lift did not keep. Its recorded class is
+  `Irreversible`, and `declared` keeps a class below it. A call of it that
+  ran with no error and no token is a violation (`landing::claims_undo`).
+  A read changes nothing, and a trusted R call holds its role by retry, so
+  neither claims an undo. So the memory store tool on a store that does not
+  compensate is no violation. An `FnTool` that declares `Clean` or
+  `Residue` cannot compensate, so each call of it breaks its bound. The
+  guide tells an app to declare `Irreversible` for it.
+- V23: `kernel::accepted_class` gives the class that pivot accounting
+  accepts for a captured call. Only a capture that bound an `IfMatch` or
+  an `IfAbsent` precondition, on a call that ran and echoed it, lowers the
+  recorded bound, and only to the captured class. `kernel::harness_verified`
+  never verifies an unconfined workspace tool. `declared_class` reads it.
+- V24: `kernel::rev_at(class, valid_until, t)` reads a known class as
+  `Irreversible` from the bound of its token on. The compensate check of
+  #3033 reads it. Verus proves both clauses in
+  `formal/verus/src/agent_reversibility.rs`.
+- The #2992 exemption of the marked built-ins still holds. The startup
+  lint skips a built-in whose own sealed marker binds, because the table
+  test pins each built-in row with its lifted class. The `clamped` lint of
+  an app tool now reads the lift: a tool that compensates is not clamped.
+- The phase 3 route walk is
+  `only_the_undo_answer_routes_and_the_post_terminal_route_accept_an_undo`
+  in `reserved_signal_namespaces/route_walk.rs`. With the generic walk it
+  proves criterion 4 of [section 8](#8-acceptance-criteria). The Postgres
+  route undo of #3045 now compensates a C step, so its test installs
+  `postgres::Sources` as the undo source of the worker.
+
 ## 6. Replay and upgrade
 
 - The `agent_reversibility_compensation` patch gates `agent_tool_capture`,
@@ -1293,8 +1348,8 @@ section][h4] states the contract regeneration and indexes every target.
 | V20 | A token compensates at most once, across a re-dispatch, a retry after the inverse landed, and a restart of `agent_compensation`. A terminal status or `InDoubt` never schedules a second compensate. | 3 |
 | V21 | Post-terminal admission refuses a non-terminal, `CONTINUED_AS_NEW` or `MIGRATED` root, a durable-agent run, and a token of a committed unit. It also refuses a token whose `valid_until` is absent or past (#3033). | 3 |
 | V22 | Compensation is newest-first within a tree and stops at the first status that is not a success. No backward compensation follows a pivot. | 3 |
-| V23 | An accepted class is at most the bound. Only a basis with an enforced precondition lowers it. A workspace tool that is not confined has no `HarnessVerified` basis. | 3 |
-| V24 | `rev_at(t)` is non-decreasing in `t`. The clamp `min(tool, anchor + window)` never raises a tool's bound, and a kept `Remote` expiry is at most `valid_until` (#3033). The kernel fn is `undo_valid_until` in `reversibility/kernel.rs`. | 3 |
+| V23 | An accepted class is at most the bound. Only a basis with an enforced precondition lowers it. A workspace tool that is not confined has no `HarnessVerified` basis. The kernel fns are `accepted_class`, `harness_verified`, `lift` and `lifted_role` (#3052). | 3 |
+| V24 | `rev_at(t)` is non-decreasing in `t`. The clamp `min(tool, anchor + window)` never raises a tool's bound, and a kept `Remote` expiry is at most `valid_until` (#3033). The kernel fns are `undo_valid_until`, `remote_expiry_kept` and `rev_at` in `reversibility/kernel.rs` (#3052). | 3 |
 
 TLA, phase 3: `formal/tla/AgentWorkspaceRetention.tla` gets the action
 "head := op-start head within the op". No `retain` or `reset` attempt, a stale
@@ -1396,6 +1451,11 @@ with `unit_committed` after a memory write commits the unit.
 - Risk retired: real compensation, ordered by the saga rule.
 
 Phase 3 also passes the audits of the [hub phased plan][h61].
+
+Status (#3052): the gate closes. V17 to V24 verify, and the phase 3 rows of
+[section 9](#9-tests) pass. The hub phase index reads `landed`. The
+[upgrade guide](../upgrading/agent-compensation.md) lists each change that
+an app sees.
 
 ## 11. Open questions
 

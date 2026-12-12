@@ -7,8 +7,9 @@
 //! - [`Finding::Undeclared`]: the tool declares nothing that the harness can
 //!   read, so it keeps the default `Irreversible` class.
 //! - [`Finding::Clamped`]: the tool declares a class below `Irreversible`
-//!   on a basis that is not `HarnessVerified`. The clamp of phases 0 to 2
-//!   raises the class to `Irreversible`.
+//!   on a basis that is not `HarnessVerified`, and it does not compensate.
+//!   Phase 3 lifts the clamp only for an undo that exists, so the harness
+//!   reads such a class as `Irreversible` (issue #3052).
 //! - [`Finding::UnsafeRetriable`]: the tool declares `retriable` but not
 //!   `idempotent`, so the flag reads as `false`. This is an error.
 //! - [`Finding::NoFenceCase`]: the tool declares a remote fence but gives
@@ -26,7 +27,7 @@ use std::sync::Arc;
 
 use super::builtin::declared_class;
 use super::class::Reversibility;
-use super::kernel::{clamp, remote_fence, verified};
+use super::kernel::{lift, remote_fence, verified};
 use super::undo::Fence;
 use crate::tool::Tool;
 
@@ -45,7 +46,8 @@ pub enum Severity {
 pub enum Finding {
     /// The tool declares nothing that the harness can read.
     Undeclared,
-    /// The clamp raises the declared class to `Irreversible`.
+    /// The clamp raises the declared class to `Irreversible`, because the
+    /// harness holds no undo and the tool does not compensate.
     Clamped {
         /// The class that the tool declares.
         declared: Reversibility,
@@ -126,7 +128,7 @@ pub fn lint_tool(tool: &dyn Tool) -> Vec<ToolLint> {
         };
     if undeclared {
         findings.push(Finding::Undeclared);
-    } else if clamp(class.class, verified(&class.basis)) != class.class {
+    } else if lift(class.class, verified(&class.basis), tool.compensates()) != class.class {
         findings.push(Finding::Clamped {
             declared: class.class,
         });

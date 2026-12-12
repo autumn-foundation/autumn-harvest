@@ -38,6 +38,9 @@ pub struct UnitState {
     /// The run treats a pivot-rule Ask as approved, so no call parks for
     /// the rule. It holds under each mode but `Enforce`.
     pub shadow: bool,
+    /// The run passed the phase 3 patch, so the gate reads each recorded
+    /// class as the lifted bound (issue #3052).
+    pub lifted: bool,
 }
 
 /// The answer of the pivot rule to one call.
@@ -62,6 +65,7 @@ impl UnitState {
             shared_steps: 0,
             violations: 0,
             shadow: !matches!(run.mode, RevMode::Enforce),
+            lifted: run.compensation,
         }
     }
 
@@ -88,6 +92,7 @@ impl UnitState {
             shared_steps: 0,
             violations: 0,
             shadow,
+            lifted: run.compensation,
         }
     }
 
@@ -105,7 +110,7 @@ impl UnitState {
     /// The pivot rule for a call of class `bound`. `None` is an unknown
     /// tool or a turn with no classes, so its role is P.
     pub const fn gate(&self, bound: Option<&CallClass>) -> PivotGate {
-        let role = kernel::role_of(bound);
+        let role = kernel::role_in(bound, self.lifted);
         PivotGate {
             role,
             pivot: kernel::pivot_gate(self.phase, role),

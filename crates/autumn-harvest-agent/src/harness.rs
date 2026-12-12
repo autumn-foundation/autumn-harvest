@@ -43,8 +43,8 @@ use crate::reversibility::{
     ReconcileRequest, Reconciled, RemoteCopy, RevMode, RevTurn, UndoIntent, UndoToken, Violation,
     Waiver, WaiverRefused, call_request_refusal, capture_limit, check_capture, check_ceiling,
     check_reconciled, check_waiver, clamp_token, confined, copy_in_time, echo_holds,
-    effect_request_refusal, fence_capture, recheck, recorded_class, routes_to_effect, token_copy,
-    waived, with_run_rules, with_table,
+    effect_request_refusal, fence_capture, recheck, recorded_class, recorded_class_in,
+    routes_to_effect, token_copy, waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -1588,7 +1588,7 @@ impl AgentHarness {
             // list stays parallel to the decisions.
             let class = rev.map(|rev| {
                 let tool = self.visible(builtins).find(|tool| tool.name() == call.name);
-                let class = recorded_class(tool, rev.vocab);
+                let class = recorded_class_in(tool, rev.vocab, self.lifts(rev.compensation));
                 turn.classes.push(class.clone());
                 (rev, class, tool.is_some_and(stand_in), tool.is_some())
             });
@@ -1988,11 +1988,13 @@ impl AgentHarness {
         };
         // An opted-in call records the live class on each outcome once the
         // tool resolves, a refusal and an error included (issue #3000). It
-        // uses the clamps of the model-turn activity.
+        // uses the clamps of the model-turn activity. Only a run that
+        // passed the phase 3 patch routes to the effect, so only that route
+        // reads the lift (issue #3052).
         let live = request
             .rev
             .as_ref()
-            .map(|rev| recorded_class(Some(tool), rev.vocab));
+            .map(|rev| recorded_class_in(Some(tool), rev.vocab, self.lifts(route.effect())));
         // The effect route keeps the request, so the harness can delete a
         // remote copy that no recorded token names (issue #3047).
         let forward = route.effect().then(|| request.clone());
@@ -2489,10 +2491,13 @@ impl AgentHarness {
         if !tool.reconciles() {
             return unresolved("the tool does not reconcile");
         }
+        // A compensable call comes from a run that passed the phase 3
+        // patch, so it reads the lift (issue #3052).
+        let lifted = self.lifts(capture.is_some() || request.undo_intent.is_some());
         let live = request
             .rev
             .as_ref()
-            .map(|rev| recorded_class(Some(tool), rev.vocab));
+            .map(|rev| recorded_class_in(Some(tool), rev.vocab, lifted));
         if self.second_checks(tool, live.as_ref(), &request).is_some() {
             return unresolved("a harness check refused the call");
         }
@@ -2629,7 +2634,9 @@ impl AgentHarness {
         if !tool.captures() || tool.uses_workspace() {
             return refused(CAPTURE_REFUSED, "the tool does not capture");
         }
-        let live = recorded_class(Some(tool), rev.vocab);
+        // Only a run that passed the phase 3 patch captures, so the live
+        // class reads the lift (issue #3052).
+        let live = recorded_class_in(Some(tool), rev.vocab, self.lifts(true));
         if self.second_checks(tool, Some(&live), &request).is_some() {
             return refused(CAPTURE_REFUSED, "a harness check refused the call");
         }
@@ -3170,17 +3177,26 @@ impl Table<'_> {
         app: ToolDecision,
     ) -> ToolDecision {
         let attended = self.rev.attended;
+        let lifted = self.rev.compensation;
         let index = u32::try_from(turn.decisions.len());
         // An index that does not fit cannot be recorded, so it lowers
         // nothing.
-        let lowered =
-            index.is_ok() && waived(tool, class, registered, self.waivers, attended, self.now);
+        let lowered = index.is_ok()
+            && waived(
+                tool,
+                class,
+                registered,
+                self.waivers,
+                (attended, lifted),
+                self.now,
+            );
         if let (true, Ok(index)) = (lowered, index) {
             turn.waived.push(index);
         }
         let modifiers = Modifiers {
             waived: lowered,
             attended,
+            lifted,
         };
         let decision = with_table(self.rev.mode, app, class, modifiers);
         with_run_rules(self.rev.mode, decision, class, self.rev.speculative)

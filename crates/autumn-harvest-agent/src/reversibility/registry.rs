@@ -754,6 +754,7 @@ mod tests {
             shared_steps: 0,
             violations: 0,
             shadow: false,
+            lifted: true,
         }
     }
 

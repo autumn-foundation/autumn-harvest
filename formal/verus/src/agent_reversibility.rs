@@ -79,7 +79,7 @@
 //!   `ClearAll`. A person's `NotLanded` sets `ask_once`, which only an
 //!   approval clears. The fold keeps at most four entries.
 //!
-//! Phase 3 adds V17, V18, V20 and V22 of section 7 of
+//! Phase 3 adds V17, V18, V20, V22, V23 and V24 of section 7 of
 //! `docs/design/DESIGN-2972-3-compensation.md` (issue #3035):
 //!
 //! - V17. The effect key preimage `key_preimage` is injective over
@@ -105,11 +105,18 @@
 //!   again after a stop, so a step runs only after a success of each newer
 //!   step. `undo_allowed` admits a backward undo only in an open unit and
 //!   only for its own steps, so no backward compensation follows a pivot.
+//! - V23. The lift `lift` is the clamp without a held undo and without a
+//!   tool that compensates. `accepted_class` accepts a class at most at
+//!   the bound, and only an enforced precondition lowers it.
+//!   `harness_verified` never verifies an unconfined workspace tool.
+//!   `lifted_role` reads each role as before phase 3 in a run that is not
+//!   lifted (issue #3052).
 //! - V24. The clamp `undo_valid_until` never raises a tool bound and never
 //!   passes `anchor + window` (issue #3033). `remote_expiry_kept` keeps a
 //!   copy only at or before the bound, so the window bounds the life of
-//!   each kept remote copy (issue #3047). The `rev_at` clause of V24 has
-//!   no kernel function yet, so it has no theorem here.
+//!   each kept remote copy (issue #3047). From the bound of its token on,
+//!   `rev_at` reads a known class as `Irreversible`. So the class of a call
+//!   never falls as time passes (issue #3052).
 //!
 //! A unit is a run of `UnitStep` values with no boundary inside it. Each
 //! step holds the inputs of `outcome_role` and `violated`, so the model
@@ -4534,6 +4541,257 @@ pub proof fn theorem_a_restart_takes_no_settled_token(
         !spec_token_undoable(true, spec_fold_tokens(TokenState::Open, earlier), valid_until, now),
 {
     theorem_one_settling_status_settles_the_whole_fold(TokenState::Open, earlier, i);
+}
+
+/// The class that the recorder keeps from phase 3 on (V23, issue #3052).
+/// A held undo or a tool that compensates keeps a class below
+/// `Irreversible`. Without either it is the clamp.
+pub open spec fn spec_lift(class: Reversibility, verified: bool, compensable: bool) -> Reversibility {
+    spec_clamp(class, verified || compensable)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs lift
+pub fn lift(class: Reversibility, verified: bool, compensable: bool) -> (r: Reversibility)
+    ensures
+        r == spec_lift(class, verified, compensable),
+{
+    clamp(class, verified || compensable)
+}
+
+/// The class that pivot accounting accepts for a captured call (V23,
+/// issue #3052). Only an enforced precondition lowers the bound, and
+/// only to the captured class.
+pub open spec fn spec_accepted_class(
+    bound: Reversibility,
+    captured: Reversibility,
+    enforced: bool,
+) -> Reversibility {
+    if enforced && bound != Reversibility::Unknown && spec_class_rank(captured)
+        < spec_class_rank(bound) {
+        captured
+    } else {
+        bound
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs accepted_class
+pub fn accepted_class(bound: Reversibility, captured: Reversibility, enforced: bool) -> (r:
+    Reversibility)
+    ensures
+        r == spec_accepted_class(bound, captured, enforced),
+{
+    let known = !matches!(bound, Reversibility::Unknown);
+    if enforced && known && captured.rank() < bound.rank() {
+        captured
+    } else {
+        bound
+    }
+}
+
+/// Whether a tool gets the basis `HarnessVerified` (V23, issue #3052).
+pub open spec fn spec_harness_verified(listed: bool, confined: bool, workspace: bool) -> bool {
+    confined || (listed && !workspace)
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs harness_verified
+pub fn harness_verified(listed: bool, confined: bool, workspace: bool) -> (r: bool)
+    ensures
+        r == spec_harness_verified(listed, confined, workspace),
+{
+    confined || (listed && !workspace)
+}
+
+/// The class of a call with an undo bound at the time `t` (V24, issue
+/// #3052). From the bound on, and with no bound, a known class reads as
+/// `Irreversible`.
+pub open spec fn spec_rev_at(class: Reversibility, valid_until: Option<i64>, t: i64) -> Reversibility {
+    match valid_until {
+        Some(until) => if t < until {
+            class
+        } else {
+            spec_clamp(class, false)
+        },
+        None => spec_clamp(class, false),
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs rev_at
+pub fn rev_at(class: Reversibility, valid_until: Option<i64>, t: i64) -> (r: Reversibility)
+    ensures
+        r == spec_rev_at(class, valid_until, t),
+{
+    match valid_until {
+        Some(until) if t < until => class,
+        Some(_) | None => match class {
+            Reversibility::Unknown => Reversibility::Unknown,
+            Reversibility::Clean | Reversibility::Residue | Reversibility::Irreversible => {
+                Reversibility::Irreversible
+            }
+        },
+    }
+}
+
+/// The role of a recorded class in a run that read it under the lift or
+/// not (issue #3052). A lifted run reads the recorded bound with no second
+/// clamp. Local still needs a confined or a verified call.
+pub open spec fn spec_lifted_role(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    lifted: bool,
+    confined: bool,
+    retriable: bool,
+) -> Role {
+    let c = spec_clamp(class, verified || lifted);
+    if c == Reversibility::Unknown {
+        Role::P
+    } else if spec_local(scope, verified, confined) {
+        Role::Local
+    } else if c == Reversibility::Clean || c == Reversibility::Residue {
+        Role::C
+    } else if retriable {
+        Role::R
+    } else {
+        Role::P
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs lifted_role
+pub fn lifted_role(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    lifted: bool,
+    confined: bool,
+    retriable: bool,
+) -> (r: Role)
+    ensures
+        r == spec_lifted_role(scope, class, verified, lifted, confined, retriable),
+{
+    let local = scope_rank(scope) <= 1 && (confined || verified);
+    match clamp(class, verified || lifted) {
+        Reversibility::Unknown => Role::P,
+        Reversibility::Clean | Reversibility::Residue => {
+            if local {
+                Role::Local
+            } else {
+                Role::C
+            }
+        }
+        Reversibility::Irreversible => {
+            if local {
+                Role::Local
+            } else if retriable {
+                Role::R
+            } else {
+                Role::P
+            }
+        }
+    }
+}
+
+/// V23. The lift is the clamp without a held undo and without a tool that
+/// compensates. With either, it keeps the class as declared.
+pub proof fn theorem_the_lift_is_the_clamp_without_a_held_undo(
+    class: Reversibility,
+    verified: bool,
+    compensable: bool,
+)
+    ensures
+        spec_lift(class, verified, false) == spec_clamp(class, verified),
+        verified || compensable ==> spec_lift(class, verified, compensable) == class,
+        spec_class_rank(spec_lift(class, verified, compensable)) <= spec_class_rank(
+            spec_clamp(class, verified),
+        ),
+        spec_class_rank(class) <= spec_class_rank(spec_lift(class, verified, compensable)),
+{
+}
+
+/// V23. Pivot accounting accepts a class at most at the bound. Only an
+/// enforced precondition lowers it, only to the captured class, and never
+/// from `Unknown`.
+pub proof fn theorem_only_an_enforced_precondition_lowers_a_class(
+    bound: Reversibility,
+    captured: Reversibility,
+    enforced: bool,
+)
+    ensures
+        spec_class_rank(spec_accepted_class(bound, captured, enforced)) <= spec_class_rank(bound),
+        !enforced ==> spec_accepted_class(bound, captured, enforced) == bound,
+        spec_accepted_class(Reversibility::Unknown, captured, enforced) == Reversibility::Unknown,
+        spec_accepted_class(bound, captured, enforced) == bound || spec_accepted_class(
+            bound,
+            captured,
+            enforced,
+        ) == captured,
+{
+}
+
+/// V23. An unconfined workspace tool never gets `HarnessVerified`, so its
+/// class below `Irreversible` counts only through `compensates()`. A
+/// confined tool always gets it.
+pub proof fn theorem_an_unconfined_workspace_tool_is_not_harness_verified(listed: bool)
+    ensures
+        !spec_harness_verified(listed, false, true),
+        spec_harness_verified(listed, true, true),
+        spec_harness_verified(true, false, false),
+        !spec_harness_verified(false, false, false),
+{
+}
+
+/// V23. A run that is not lifted reads each role as before phase 3. In a
+/// lifted run, a C role needs a class below `Irreversible`. Without a held
+/// undo or `compensates()` the recorder raised that class, so the call
+/// reads as R or P.
+pub proof fn theorem_the_lift_changes_no_unlifted_role(
+    scope: ToolEffect,
+    class: Reversibility,
+    verified: bool,
+    compensable: bool,
+    confined: bool,
+    retriable: bool,
+)
+    ensures
+        spec_lifted_role(scope, class, verified, false, confined, retriable) == spec_role(
+            scope,
+            class,
+            verified,
+            confined,
+            retriable,
+        ),
+        spec_lifted_role(
+            scope,
+            spec_lift(class, verified, compensable),
+            verified,
+            true,
+            confined,
+            retriable,
+        ) == Role::C ==> (verified || compensable) && class != Reversibility::Unknown
+            && class != Reversibility::Irreversible,
+{
+}
+
+/// V24. The class of a token never falls as time passes. Before its bound
+/// it is its own class. From the bound on, and with no bound, a known
+/// class is `Irreversible`.
+pub proof fn theorem_the_class_at_a_time_never_falls(
+    class: Reversibility,
+    valid_until: Option<i64>,
+    t: i64,
+    u: i64,
+)
+    requires
+        t <= u,
+    ensures
+        spec_class_rank(spec_rev_at(class, valid_until, t)) <= spec_class_rank(
+            spec_rev_at(class, valid_until, u),
+        ),
+        valid_until matches Some(until) && t < until ==> spec_rev_at(class, valid_until, t)
+            == class,
+        valid_until matches Some(until) && until <= t ==> spec_rev_at(class, valid_until, t)
+            == spec_clamp(class, false),
+        spec_rev_at(class, None, t) == spec_clamp(class, false),
+{
 }
 
 } // verus!

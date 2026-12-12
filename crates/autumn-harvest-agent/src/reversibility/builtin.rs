@@ -110,13 +110,19 @@ pub fn confined(tool: &dyn Tool) -> bool {
 
 /// The ground of the class that `tool` declares, before the workspace cap.
 ///
-/// Only a confined tool and a built-in on [`HARNESS_VERIFIED`] get
-/// `HarnessVerified`. A built-in whose class derives from the capability of
-/// its runtime gets `CapabilityDerived`. Every other tool gets `Declared`.
+/// [`kernel::harness_verified`](super::kernel::harness_verified) decides
+/// `HarnessVerified`: a confined tool, or a built-in on [`HARNESS_VERIFIED`]
+/// outside the workspace (V23, issue #3052). A listed workspace tool that is
+/// not confined gets `Declared`, as the cap below gives it. A built-in whose
+/// class derives from the capability of its runtime gets
+/// `CapabilityDerived`. Every other tool gets `Declared`.
 fn ground(tool: &dyn Tool, confined: bool) -> Basis {
-    let verified = entry(tool).is_some_and(|name| HARNESS_VERIFIED.contains(&Entry::Builtin(name)));
-    if confined || verified {
+    let listed = entry(tool).is_some_and(|name| HARNESS_VERIFIED.contains(&Entry::Builtin(name)));
+    if super::kernel::harness_verified(listed, confined, tool.uses_workspace()) {
         return Basis::HarnessVerified;
+    }
+    if listed {
+        return Basis::Declared;
     }
     let capability = tool
         .builtin()
