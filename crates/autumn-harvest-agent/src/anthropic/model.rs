@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::chat::{self, TurnStore, Turns};
+use super::chat::{self, KeyPrefix, TurnStore, Turns};
 use super::client::Client;
 use super::wire::{self, DEFAULT_MODEL};
 use crate::{AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, TokenUsage};
@@ -83,17 +83,19 @@ impl ClaudeModel {
         self
     }
 
-    /// The JSON body of one request, with the raw turns replayed.
-    fn body(&self, request: &ChatRequest) -> Value {
+    /// The JSON body of one request, with the raw turns replayed, and the
+    /// running hash of its context for the key of the answer.
+    fn body(&self, request: &ChatRequest) -> (Value, KeyPrefix) {
         chat::request_body_keyed(request, &self.model, self.fallbacks, |key| {
             self.turns.get_key(key)
         })
     }
 
     /// Map a whole message body, and keep its raw turn for a replay.
-    fn finish(&self, request: &ChatRequest, body: &Value) -> Result<ChatResponse, AgentError> {
+    /// `context` is the running hash that [`body`](Self::body) returned.
+    fn finish(&self, context: &KeyPrefix, body: &Value) -> Result<ChatResponse, AgentError> {
         let response = chat::parse_response(body)?;
-        if let Some((key, raw)) = chat::replayable(&chat::turn_context(request), body) {
+        if let Some((key, raw)) = chat::replayable_keyed(context, body) {
             self.turns.put(key, raw)?;
         }
         Ok(response)
@@ -106,8 +108,9 @@ impl AgentModel for ClaudeModel {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = self.client.create(&self.body(request)).await?;
-            self.finish(request, &body)
+            let (wire, context) = self.body(request);
+            let body = self.client.create(&wire).await?;
+            self.finish(&context, &body)
         })
     }
 
@@ -117,8 +120,9 @@ impl AgentModel for ClaudeModel {
         on_delta: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = self.client.stream(self.body(request), on_delta).await?;
-            self.finish(request, &body)
+            let (wire, context) = self.body(request);
+            let body = self.client.stream(wire, on_delta).await?;
+            self.finish(&context, &body)
         })
     }
 

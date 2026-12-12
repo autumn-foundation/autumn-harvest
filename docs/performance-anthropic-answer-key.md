@@ -72,3 +72,39 @@ the body hands that state to `finish`, the answer key hashes only its own
 visible blocks. That removes the second `turn_context` build and the second
 hash of the context: up to the `replayable` share above, about a quarter of
 all `Ir`.
+
+## Change
+
+`request_body_keyed` now returns its `KeyPrefix` with the body. After the
+last message, that state holds the hash of the JSON text of the whole
+`turn_context`. `ClaudeModel::finish` passes it to `replayable_keyed`, which
+clones it and adds only the visible blocks of the answer. `finish` no longer
+builds `turn_context`, and it no longer hashes the context.
+
+The hash takes the same bytes as before, so each key is the same, and a
+durable `TurnStore` keeps its turns.
+`the_answer_key_from_the_body_hash_is_the_key_from_the_context` checks the
+keyed answer key against `replayable(&turn_context(request), answer)`, with
+escapes and non-ASCII text in the context and in the answer. The public
+`replayable`, `turn_key` and `request_body` keep their signatures.
+
+## After
+
+| Turns | Before `Ir` | After `Ir` | Delta |
+| ----: | ----------: | ---------: | ----: |
+| 50 | 428,719,720 | 288,648,981 | -32.67% |
+| 100 | 1,644,828,770 | 1,090,699,496 | -33.69% |
+| 200 | 6,470,950,216 | 4,267,740,901 | -34.05% |
+
+`dhat` at T=100:
+
+| Counter | Before | After | Delta |
+| ------- | -----: | ----: | ----: |
+| Blocks | 1,100,152 | 820,170 | -25.45% |
+| Bytes | 226,601,934 | 180,934,918 | -20.15% |
+| Peak heap | 2,566,387 | 2,566,499 | +112 |
+
+At T=100, the keyed body is now 80.65% of all `Ir`. `turn_context`, now
+called once per request, is 9.29%. `KeyPrefix::key` is 9.90%, unchanged. The
+body still clones each wire message into the request `Value`. The loop stays
+quadratic, as each request sends the whole conversation.
