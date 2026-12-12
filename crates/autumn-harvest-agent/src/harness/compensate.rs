@@ -101,9 +101,9 @@ impl AgentHarness {
     ///
     /// # Errors
     ///
-    /// A transient failure or a timeout of an inverse that the token
-    /// declares idempotent returns a retryable error, so the retry policy
-    /// of the activity runs it again.
+    /// The token can declare its inverse idempotent. A transient failure
+    /// or a timeout of such an inverse returns a retryable error. The retry
+    /// policy of the activity then runs it again.
     pub async fn compensate_call_with_starts(
         &self,
         forward: &ToolCallRequest,

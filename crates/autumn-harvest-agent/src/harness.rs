@@ -42,7 +42,7 @@ use crate::reversibility::{
     OutcomeKind, Precondition, ReconcileRequest, Reconciled, RevMode, RevTurn, UndoIntent,
     UndoToken, Violation, Waiver, WaiverRefused, call_request_refusal, capture_limit,
     check_capture, check_ceiling, check_waiver, confined, echo_holds, effect_request_refusal,
-    recheck, recorded_class, waived, with_run_rules, with_table,
+    fence_capture, recheck, recorded_class, waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -2547,6 +2547,10 @@ impl AgentHarness {
                 if let Err(code) = check_capture(&classified) {
                     return refused(code, "the capture breaks a rule of its shape");
                 }
+                // A target outside the workspace is `Clean` only with a fence
+                // that the forward carries. Otherwise it is `Residue` at most
+                // (issue #3039).
+                let classified = fence_capture(classified, &ctx.effect_key());
                 let captured = Captured::classified(classified);
                 if crate::bounds::json_len(&captured) > capture_limit(self.max_result_bytes) {
                     return refused(CAPTURE_TOO_LARGE, "the capture does not fit its limit");

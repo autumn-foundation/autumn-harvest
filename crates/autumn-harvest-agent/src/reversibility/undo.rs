@@ -224,7 +224,20 @@ pub enum Inverse {
 /// landing after a compensation.
 ///
 /// A non-workspace target is `Clean` only with a fence. Section 5.4 of the
-/// phase 3 record holds the rules of each kind.
+/// phase 3 record holds the rules of each kind, and
+/// [`plan_fence`](crate::reversibility::plan_fence) applies them (issue
+/// #3039).
+///
+/// Only `VersionCas` and `KeyedCreate` fence a target outside the harness.
+/// These are no fence, so none of them is a kind here:
+///
+/// - a key dedupe with no pre-emption, because a delayed first request
+///   still lands (K5);
+/// - a content-hash `ETag`, because a later write can bring the same
+///   content back, so the predicate turns true again;
+/// - a delete by id, because a late create makes a new object;
+/// - a harness-side tombstone, because it is check-then-act;
+/// - any claim of an MCP server, because the harness cannot check it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -333,6 +346,15 @@ impl Classified {
     #[must_use]
     pub const fn with_fence(mut self, fence: Fence) -> Self {
         self.fence = fence;
+        self
+    }
+
+    /// The same capture, with the class that the harness accepts (issue
+    /// #3039). Only the harness lowers a class, so the method is private
+    /// to the crate.
+    #[must_use]
+    pub(crate) const fn with_class(mut self, class: Reversibility) -> Self {
+        self.class = class;
         self
     }
 

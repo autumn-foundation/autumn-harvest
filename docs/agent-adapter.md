@@ -4897,3 +4897,30 @@ repeat under the undo key changes nothing.
 
 The source reader ships with issue #3046. Until then each compensation
 gives `Refused { code: "undo_source_missing" }`, and the token stays open.
+
+### Remote fences (phase 3)
+
+A tool that writes a target outside the workspace gets the class `Clean`
+only with a fence (issue #3039). A fence is a predicate P that the target
+enforces on the forward atomically. Every compensation branch leaves P
+false for good, so a late forward never lands after an undo. Only two
+kinds count:
+
+- `Fence::VersionCas`: the target compares a write counter, and the
+  forward carries `Precondition::IfMatch` at the captured version.
+- `Fence::KeyedCreate`: the target creates only at an absent name, and
+  the forward carries `Precondition::IfAbsent` at a name that holds
+  `ToolContext::effect_key`.
+
+The capture checks the claim. A `Clean` capture with no fence, or with a
+fence whose precondition does not match, records `Residue` and no fence.
+These are no fence: a key dedupe with no pre-emption, a content-hash
+`ETag`, a delete by id, a harness-side tombstone and any MCP server claim.
+
+In `Tool::compensate`, call `reversibility::plan_fence` with the token,
+the captured version and the version that the target holds now. Make the
+write of its step under its guard, atomically, then report
+`FencePlan::status`. A guard that failed gives `Conflict`, and nothing is
+overwritten. A `KeyedCreate` tool keeps the name reserved after a delete.
+The [phase 3 record](design/DESIGN-2972-3-compensation.md#54-compensation-and-undo-tokens)
+holds the table of each branch.

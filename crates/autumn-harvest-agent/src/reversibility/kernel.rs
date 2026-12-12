@@ -77,13 +77,19 @@
 //! re-run only for an idempotent inverse. [`after_failure`] gives
 //! `InDoubt` for each failure that a retry could repeat.
 //!
+//! Issue #3039 adds the fence branch of `VersionCas` and `KeyedCreate` (O16,
+//! V18). [`fence_step`] reads the branch from what the target holds, and
+//! [`fence_guard`] guards its write. [`fence_status`] reads the status once
+//! that write landed or not. [`fenced_class`] keeps a target outside the
+//! workspace `Clean` only with a [`remote_fence`].
+//!
 //! Each function does no I/O. Each is `const` except [`fold_pending`],
 //! [`key_preimage`] and the helpers of the preimage, which move a `Vec`. A Verus copy of each function that reads no
 //! [`Basis`] must equal its body, so edit both together.
 
 use crate::tool::ToolEffect;
 
-use super::{Basis, CallClass, OutcomeKind, Phase, RevMode, Reversibility, Role};
+use super::{Basis, CallClass, Fence, OutcomeKind, Phase, RevMode, Reversibility, Role};
 
 /// The answer of a gate for one call, and the value of a table cell.
 ///
@@ -1402,6 +1408,134 @@ pub const fn after_failure(retryable: bool, inverse_idempotent: bool) -> AfterFa
         AfterFailure::Retry
     } else {
         AfterFailure::InDoubt
+    }
+}
+
+/// Whether `fence` is a remote fence (O16, issue #3039).
+///
+/// Only `VersionCas` and `KeyedCreate` fence a target outside the harness.
+/// Each makes the target enforce a predicate P on the forward atomically,
+/// and each compensation branch leaves P false for good. `HarnessHistory`
+/// fences only the workspace, where a recorded result moves the head. These
+/// are no fence: a key dedupe with no pre-emption, a content-hash `ETag`, a
+/// delete by id, a harness-side tombstone and any MCP server claim. None of
+/// them is a [`Fence`] kind, so a tool cannot name one.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn remote_fence(fence: Fence) -> bool {
+    match fence {
+        Fence::VersionCas | Fence::KeyedCreate => true,
+        Fence::None | Fence::HarnessHistory | Fence::Unknown => false,
+    }
+}
+
+/// The class of a target outside the workspace under `fence` (V18, issue
+/// #3039).
+///
+/// Such a target is `Clean` only with a remote fence. Otherwise its class
+/// is `Residue` at most, because a late forward can land after the
+/// compensation. The function never raises a class.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn fenced_class(class: Reversibility, fence: Fence) -> Reversibility {
+    match class {
+        Reversibility::Clean => {
+            if remote_fence(fence) {
+                Reversibility::Clean
+            } else {
+                Reversibility::Residue
+            }
+        }
+        Reversibility::Residue => Reversibility::Residue,
+        Reversibility::Irreversible => Reversibility::Irreversible,
+        Reversibility::Unknown => Reversibility::Unknown,
+    }
+}
+
+/// The branch of a fenced compensation (O16, issue #3039).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FenceStep {
+    /// The target is at the post-call version. The tool restores the
+    /// before-image, or deletes what the call made, guarded by that version.
+    Undo,
+    /// The target is at the pre-call state, so the forward has not landed.
+    /// The tool makes a fencing write guarded by that state: a no-op write
+    /// for `VersionCas`, a tombstone for `KeyedCreate`.
+    Bump,
+    /// Another writer changed the target. The tool writes nothing.
+    Conflict,
+}
+
+/// The guard of the write of a [`FenceStep`] (issue #3039).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FenceGuard {
+    /// The write lands only while the target is at the post-call version.
+    Post,
+    /// The write lands only while the target is at the pre-call state: at
+    /// `v0` for `VersionCas`, or absent at the key name for `KeyedCreate`.
+    Before,
+}
+
+/// The branch of a fenced compensation, from what the target holds now
+/// (V18, issue #3039).
+///
+/// `at_post` tells whether the target is at the post-call version, and
+/// `at_before` whether it is at the pre-call state. The target compares a
+/// write counter that only goes up, so the post-call version differs from
+/// the pre-call state. A target where both hold breaks that rule, so it
+/// gives `Conflict`, as does a target where neither holds.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn fence_step(at_post: bool, at_before: bool) -> FenceStep {
+    if at_post && !at_before {
+        FenceStep::Undo
+    } else if at_before && !at_post {
+        FenceStep::Bump
+    } else {
+        FenceStep::Conflict
+    }
+}
+
+/// The guard of the write of `step` (V18, issue #3039).
+///
+/// The restore or delete is guarded by the post-call version, and the
+/// fencing write by the pre-call state. A conflict writes nothing. So no
+/// branch ever overwrites a concurrent write (R25).
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn fence_guard(step: FenceStep) -> Option<FenceGuard> {
+    match step {
+        FenceStep::Undo => Some(FenceGuard::Post),
+        FenceStep::Bump => Some(FenceGuard::Before),
+        FenceStep::Conflict => None,
+    }
+}
+
+/// The status of `step` once its guarded write `landed` or not (issue
+/// #3039).
+///
+/// A landed undo is `Restored`, and a landed fencing write is `Fenced`. A
+/// guard that failed means that another writer moved the target between the
+/// read and the write. Nothing was written, so the status is `Conflict`.
+/// `formal/verus/src/agent_reversibility.rs` proves the function.
+#[must_use]
+pub const fn fence_status(step: FenceStep, landed: bool) -> Compensation {
+    match step {
+        FenceStep::Undo => {
+            if landed {
+                Compensation::Restored
+            } else {
+                Compensation::Conflict
+            }
+        }
+        FenceStep::Bump => {
+            if landed {
+                Compensation::Fenced
+            } else {
+                Compensation::Conflict
+            }
+        }
+        FenceStep::Conflict => Compensation::Conflict,
     }
 }
 

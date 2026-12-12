@@ -426,6 +426,36 @@ A target that does neither is capped at `Residue`.
 These are no fence: a key dedupe with no pre-emption, a content-hash ETag, a
 delete by id, a harness-side tombstone, and any MCP server claim.
 
+**As built (#3039).**
+
+- The kernel holds the branch as three functions. `fence_step(at_post,
+  at_before)` gives `Undo`, `Bump` or `Conflict`. `fence_guard` gives
+  the guard of its write: the post-call version, the pre-call state, or
+  none. `fence_status(step, landed)` gives `Restored`, `Fenced` or
+  `Conflict`.
+- A target where both `at_post` and `at_before` hold breaks the counter
+  rule, so it gives `Conflict`. A token with no `post_version` never
+  reads as at it.
+- A guard that fails between the read and the write gives `Conflict`, and
+  nothing is written. V18 proves this for a write at any later version.
+- For `KeyedCreate`, the pre-call state is the absent name. Its fencing
+  write is a tombstone with `IfAbsent` at the forward key of the token.
+- `reversibility::plan_fence(token, before, current)` maps the three
+  functions to `Precondition` guards for a tool. It gives `None` for a
+  token with no remote fence.
+- `kernel::remote_fence` holds only for `VersionCas` and `KeyedCreate`.
+  `HarnessHistory` fences only the workspace, and a captured call never
+  uses it.
+- `agent_tool_capture` records the accepted fence and the class under
+  `kernel::fenced_class`. A fence counts only with its predicate: an
+  `IfMatch` for `VersionCas`, and an `IfAbsent` at a name that holds the
+  forward key for `KeyedCreate`. Each other claim records `Fence::None`,
+  and a `Clean` class then records `Residue`.
+- The `Fence` doc lists the non-fences with the reason for each. None of
+  them is a `Fence` kind, so a tool cannot name one.
+- The effect activity does not yet compare the fence of a token with the
+  fence of its capture. Issue #3052 reads both when it lifts the clamp.
+
 A `Residue` compensation that returns `NotLanded` schedules a readback at
 `now + 2 × tool_timeout + slack`. That horizon is a heuristic, because a
 tool can spawn a detached task. The workflow compensates a late landing

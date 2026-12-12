@@ -8848,3 +8848,724 @@ mod compensate {
         );
     }
 }
+
+/// Issue #3039. The remote fences `VersionCas` and `KeyedCreate` (O16).
+///
+/// Two fixture tools write a target outside the workspace. Each captures
+/// its precondition, runs the forward through `agent_tool_effect` and
+/// compensates through the kernel fence branch of `plan_fence`. A restore
+/// never overwrites a concurrent write (R25), and a late forward never
+/// lands after a compensation (K5).
+#[cfg(feature = "sqlite")]
+mod fence {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use autumn_harvest::jiff::{SignedDuration, Timestamp};
+    use autumn_harvest_agent::model::BoxFuture;
+    use autumn_harvest_agent::reversibility::kernel::{FenceStep, KeyPurpose};
+    use autumn_harvest_agent::reversibility::{
+        BeforeImage, BeforeImageRef, CaptureRequest, Captured, Classified, CompensationStatus,
+        Executed, Fence, Inverse, Precondition, Reversibility, TargetRef, UndoIntent, UndoToken,
+        effect_key, plan_fence,
+    };
+    use autumn_harvest_agent::{
+        AgentError, AgentHarness, ErrorKind, Tool, ToolCallRequest, ToolContext, ToolEffect,
+        ToolOutcome,
+    };
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::common::ScriptedModel;
+
+    const RUN: &str = "run-1";
+    const STEP: u32 = 0;
+    const CALL: &str = "c1";
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A token valid for an hour. The undo window of issue #3033 is not
+    /// built yet, so the fixture sets the bound itself.
+    fn bounded(token: UndoToken) -> UndoToken {
+        token.with_valid_until(Timestamp::now() + SignedDuration::from_hours(1))
+    }
+
+    /// The echo of a precondition, so the effect keeps the token.
+    fn echoed(executed: Executed, ctx: &ToolContext) -> Executed {
+        match ctx.precondition.clone() {
+            Some(sent) => executed.with_precondition_echo(sent),
+            None => executed,
+        }
+    }
+
+    /// A counter with a write counter that only goes up: a `VersionCas`
+    /// target. Every write bumps the version, also a no-op write.
+    #[derive(Debug, Default)]
+    pub struct Counter {
+        state: Mutex<(i64, u64)>,
+        /// A concurrent write of this value lands between the read of the
+        /// fence branch and its guarded write.
+        race: Mutex<Option<i64>>,
+    }
+
+    impl Counter {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        /// The value and the version.
+        pub fn read(&self) -> (i64, u64) {
+            *lock(&self.state)
+        }
+
+        /// A write of `value` that lands only at `version`, atomically.
+        pub fn write_if(&self, version: Option<u64>, value: Option<i64>) -> bool {
+            let mut state = lock(&self.state);
+            if version.is_some_and(|version| version != state.1) {
+                return false;
+            }
+            if let Some(value) = value {
+                state.0 = value;
+            }
+            state.1 += 1;
+            true
+        }
+
+        /// Another writer, with no guard.
+        pub fn concurrent(&self, value: i64) {
+            self.write_if(None, Some(value));
+        }
+
+        /// Land a concurrent write of `value` inside the next undo.
+        pub fn race_next_undo(&self, value: i64) {
+            *lock(&self.race) = Some(value);
+        }
+    }
+
+    fn version_of(precondition: Option<&Precondition>) -> Option<u64> {
+        match precondition {
+            Some(Precondition::IfMatch { version }) => version.parse().ok(),
+            _ => None,
+        }
+    }
+
+    impl Tool for Counter {
+        fn name(&self) -> &'static str {
+            "set"
+        }
+
+        fn description(&self) -> &'static str {
+            "Set the counter."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let (value, version) = self.read();
+            let target = TargetRef::new("counter:1").expect("a short target");
+            let classified = Classified::new(Reversibility::Clean, target)
+                .with_precondition(Precondition::IfMatch {
+                    version: version.to_string(),
+                })
+                .with_before(BeforeImage::inline(json!(value)))
+                .with_fence(Fence::VersionCas);
+            Box::pin(std::future::ready(Ok(classified)))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            let err = AgentError::new(ErrorKind::Refused, "a guarded tool");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let Some(v0) = version_of(ctx.precondition.as_ref()) else {
+                let err = AgentError::new(ErrorKind::Refused, "no If-Match");
+                return Box::pin(std::future::ready(Err(err)));
+            };
+            let before = self.read().0;
+            if !self.write_if(Some(v0), input["n"].as_i64()) {
+                let err = AgentError::new(ErrorKind::Refused, "the version moved");
+                return Box::pin(std::future::ready(Err(err)));
+            }
+            let target = TargetRef::new("counter:1").expect("a short target");
+            let data = json!({"value": before, "v0": v0.to_string()});
+            let token = UndoToken::new(ctx.effect_key(), target, Inverse::Native { data })
+                .with_before_image_ref(BeforeImageRef::Capture)
+                .with_post_version((v0 + 1).to_string())
+                .with_fence(Fence::VersionCas);
+            let executed = Executed::new(json!({"set": input["n"]})).with_undo(bounded(token));
+            Box::pin(std::future::ready(Ok(echoed(executed, ctx))))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            let Inverse::Native { data } = token.inverse() else {
+                return Box::pin(std::future::ready(Ok(CompensationStatus::Unsupported)));
+            };
+            let v0 = data["v0"].as_str().map(str::to_owned);
+            let current = self.read().1.to_string();
+            let Some(plan) = plan_fence(token, v0.as_deref(), Some(&current)) else {
+                return Box::pin(std::future::ready(Ok(CompensationStatus::Unsupported)));
+            };
+            let race = lock(&self.race).take();
+            if let Some(value) = race {
+                self.concurrent(value);
+            }
+            let landed = match plan.step() {
+                FenceStep::Undo => self.write_if(version_of(plan.guard()), data["value"].as_i64()),
+                FenceStep::Bump => self.write_if(version_of(plan.guard()), None),
+                FenceStep::Conflict => false,
+            };
+            Box::pin(std::future::ready(Ok(plan.status(landed))))
+        }
+    }
+
+    /// One object slot of [`Objects`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Slot {
+        /// A live object with its body.
+        Live { body: String, version: u64 },
+        /// A deleted object or a tombstone. The name stays taken for good.
+        Reserved { version: u64 },
+    }
+
+    impl Slot {
+        const fn version(&self) -> u64 {
+            match self {
+                Self::Live { version, .. } | Self::Reserved { version } => *version,
+            }
+        }
+    }
+
+    /// An object store that creates at a name only while it is absent: a
+    /// `KeyedCreate` target. Each change of a slot bumps its version.
+    #[derive(Debug, Default)]
+    pub struct Objects {
+        slots: Mutex<HashMap<String, Slot>>,
+    }
+
+    impl Objects {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        pub fn slot(&self, name: &str) -> Option<Slot> {
+            lock(&self.slots).get(name).cloned()
+        }
+
+        /// A create of `body` at `name` that lands only while it is absent.
+        pub fn create_if_absent(&self, name: &str, body: &str) -> bool {
+            let mut slots = lock(&self.slots);
+            if slots.contains_key(name) {
+                return false;
+            }
+            let live = Slot::Live {
+                body: body.to_owned(),
+                version: 1,
+            };
+            slots.insert(name.to_owned(), live);
+            true
+        }
+
+        /// Another writer edits the object at `name`, with no guard.
+        pub fn edit(&self, name: &str, body: &str) {
+            let mut slots = lock(&self.slots);
+            if let Some(slot) = slots.get_mut(name) {
+                *slot = Slot::Live {
+                    body: body.to_owned(),
+                    version: slot.version() + 1,
+                };
+            }
+        }
+
+        /// Delete the object at `name` while it is at `version`, and keep
+        /// the name reserved.
+        fn delete_if(&self, name: &str, version: u64) -> bool {
+            let mut slots = lock(&self.slots);
+            match slots.get_mut(name) {
+                Some(slot @ Slot::Live { .. }) if slot.version() == version => {
+                    *slot = Slot::Reserved {
+                        version: version + 1,
+                    };
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        /// A tombstone at `name` that lands only while it is absent.
+        fn tombstone_if_absent(&self, name: &str) -> bool {
+            let mut slots = lock(&self.slots);
+            if slots.contains_key(name) {
+                return false;
+            }
+            slots.insert(name.to_owned(), Slot::Reserved { version: 1 });
+            true
+        }
+    }
+
+    impl Tool for Objects {
+        fn name(&self) -> &'static str {
+            "put"
+        }
+
+        fn description(&self) -> &'static str {
+            "Create an object."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn compensates(&self) -> bool {
+            true
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            let name = ctx.effect_key();
+            let target = TargetRef::new(name.clone()).expect("a short target");
+            let classified = Classified::new(Reversibility::Clean, target)
+                .with_precondition(Precondition::IfAbsent { name })
+                .with_fence(Fence::KeyedCreate);
+            Box::pin(std::future::ready(Ok(classified)))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            let err = AgentError::new(ErrorKind::Refused, "a guarded tool");
+            Box::pin(std::future::ready(Err(err)))
+        }
+
+        fn execute_effect<'a>(
+            &'a self,
+            input: Value,
+            ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+            let Some(Precondition::IfAbsent { name }) = ctx.precondition.clone() else {
+                let err = AgentError::new(ErrorKind::Refused, "no If-Absent");
+                return Box::pin(std::future::ready(Err(err)));
+            };
+            let body = input["body"].as_str().unwrap_or_default();
+            if !self.create_if_absent(&name, body) {
+                let err = AgentError::new(ErrorKind::Refused, "the name is taken");
+                return Box::pin(std::future::ready(Err(err)));
+            }
+            let target = TargetRef::new(name).expect("a short target");
+            let token = UndoToken::new(ctx.effect_key(), target, Inverse::Discard)
+                .with_post_version("1")
+                .with_fence(Fence::KeyedCreate);
+            let executed = Executed::new(json!({"created": true})).with_undo(bounded(token));
+            Box::pin(std::future::ready(Ok(echoed(executed, ctx))))
+        }
+
+        fn compensate<'a>(
+            &'a self,
+            token: &'a UndoToken,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+            let name = token.key();
+            let current = self.slot(name).map(|slot| slot.version().to_string());
+            let Some(plan) = plan_fence(token, None, current.as_deref()) else {
+                return Box::pin(std::future::ready(Ok(CompensationStatus::Unsupported)));
+            };
+            let landed = match plan.guard() {
+                Some(Precondition::IfMatch { version }) => version
+                    .parse()
+                    .is_ok_and(|version| self.delete_if(name, version)),
+                Some(Precondition::IfAbsent { name }) => self.tombstone_if_absent(name),
+                _ => false,
+            };
+            Box::pin(std::future::ready(Ok(plan.status(landed))))
+        }
+    }
+
+    fn harness(tool: Arc<dyn Tool>) -> AgentHarness {
+        AgentHarness::new(ScriptedModel::new(Vec::new())).tool(tool)
+    }
+
+    /// An opted-in request of the call of `name` with `arguments`.
+    fn request(name: &str, arguments: &Value) -> ToolCallRequest {
+        serde_json::from_value(json!({
+            "run_id": RUN,
+            "step": STEP,
+            "call": {"id": CALL, "name": name, "arguments": arguments},
+            "principal": {"end_user_id": "u-1"},
+            "rev": {
+                "bound": "irreversible",
+                "scope": "write",
+                "retriable": false,
+                "speculative": false,
+                "mode": "shadow",
+                "vocab": 1
+            }
+        }))
+        .expect("the request decodes")
+    }
+
+    async fn capture(harness: &AgentHarness, request: &ToolCallRequest) -> Classified {
+        let captured = harness
+            .tool_capture(
+                CaptureRequest::new(request.clone()),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .expect("a capture");
+        let Captured::Classified { classified } = captured else {
+            panic!("expected an accepted capture, got {captured:?}");
+        };
+        classified
+    }
+
+    /// Capture, then run the forward through the effect activity with the
+    /// captured precondition and an undo intent. Returns the forward
+    /// request and its outcome.
+    async fn forward(
+        harness: &AgentHarness,
+        name: &str,
+        arguments: &Value,
+    ) -> (ToolCallRequest, ToolOutcome) {
+        let mut request = request(name, arguments);
+        let classified = capture(harness, &request).await;
+        request.precondition = classified.precondition().cloned();
+        request.undo_intent = Some(UndoIntent::Token);
+        let outcome = harness
+            .tool_effect_with_starts(request.clone(), CancellationToken::new(), None, 0)
+            .await
+            .expect("an outcome");
+        assert!(!outcome.is_error, "{outcome:?}");
+        (request, outcome)
+    }
+
+    async fn undo(
+        harness: &AgentHarness,
+        forward: &ToolCallRequest,
+        token: &UndoToken,
+    ) -> CompensationStatus {
+        harness
+            .compensate_call_with_starts(forward, token, CancellationToken::new(), None, 0)
+            .await
+            .expect("a status")
+            .status
+    }
+
+    fn token_of(outcome: &ToolOutcome) -> UndoToken {
+        outcome
+            .undo
+            .as_deref()
+            .cloned()
+            .expect("the effect keeps the token")
+    }
+
+    /// Issue #3039, the failing test first (R25, criterion 8.2). A
+    /// concurrent write lands between the forward and the undo. The undo
+    /// gives `Conflict` and keeps the bytes of the concurrent writer.
+    #[tokio::test]
+    async fn a_concurrent_write_then_undo_is_a_conflict_and_the_bytes_stay() {
+        let counter = Counter::new();
+        let worker = harness(Arc::clone(&counter) as Arc<dyn Tool>);
+        let (request, outcome) = forward(&worker, "set", &json!({"n": 7})).await;
+        assert_eq!(counter.read(), (7, 1));
+        counter.concurrent(42);
+        let status = undo(&worker, &request, &token_of(&outcome)).await;
+        assert_eq!(status, CompensationStatus::Conflict);
+        assert_eq!(counter.read(), (42, 2), "the undo wrote nothing");
+    }
+
+    /// Issue #3039 (R25). A concurrent write lands after the undo read the
+    /// target at the post version and before its guarded restore. The guard
+    /// fails, so the undo gives `Conflict` and writes nothing.
+    #[tokio::test]
+    async fn a_write_between_the_read_and_the_restore_is_a_conflict() {
+        let counter = Counter::new();
+        let worker = harness(Arc::clone(&counter) as Arc<dyn Tool>);
+        let (request, outcome) = forward(&worker, "set", &json!({"n": 7})).await;
+        counter.race_next_undo(42);
+        let status = undo(&worker, &request, &token_of(&outcome)).await;
+        assert_eq!(status, CompensationStatus::Conflict);
+        assert_eq!(counter.read(), (42, 2), "the restore never overwrote it");
+    }
+
+    /// Issue #3039 (V18). With no concurrent write, the undo restores at
+    /// the post-call version. A late forward at `v0` then fails.
+    #[tokio::test]
+    async fn an_undo_at_the_post_version_restores_and_a_late_forward_fails() {
+        let counter = Counter::new();
+        let worker = harness(Arc::clone(&counter) as Arc<dyn Tool>);
+        let (request, outcome) = forward(&worker, "set", &json!({"n": 7})).await;
+        let status = undo(&worker, &request, &token_of(&outcome)).await;
+        assert_eq!(status, CompensationStatus::Restored);
+        assert_eq!(counter.read(), (0, 2), "the before-image is back");
+        assert!(
+            !counter.write_if(Some(0), Some(7)),
+            "the forward precondition stays false"
+        );
+        assert_eq!(counter.read(), (0, 2));
+    }
+
+    /// Issue #3039 (V18, K5). The forward has not landed when the undo
+    /// runs. The fencing write bumps the version at `v0`, so the delayed
+    /// forward fails when it arrives.
+    #[tokio::test]
+    async fn an_undo_before_the_forward_landed_fences_the_delayed_forward() {
+        let counter = Counter::new();
+        let worker = harness(Arc::clone(&counter) as Arc<dyn Tool>);
+        let mut request = request("set", &json!({"n": 7}));
+        let classified = capture(&worker, &request).await;
+        request.precondition = classified.precondition().cloned();
+        request.undo_intent = Some(UndoIntent::Token);
+        let target = TargetRef::new("counter:1").expect("a short target");
+        let data = json!({"value": 0, "v0": "0"});
+        let token = UndoToken::new(
+            effect_key(KeyPurpose::Forward, RUN, STEP, CALL),
+            target,
+            Inverse::Native { data },
+        )
+        .with_post_version("1")
+        .with_fence(Fence::VersionCas);
+        let status = undo(&worker, &request, &bounded(token)).await;
+        assert_eq!(status, CompensationStatus::Fenced);
+        assert_eq!(counter.read(), (0, 1), "a no-op write bumped the version");
+
+        let late = worker
+            .tool_effect_with_starts(request, CancellationToken::new(), None, 0)
+            .await
+            .expect("an outcome");
+        assert!(late.is_error, "the delayed forward fails: {late:?}");
+        assert_eq!(counter.read(), (0, 1), "the forward never landed");
+    }
+
+    /// Issue #3039 (R25). A `KeyedCreate` forward, then a concurrent edit
+    /// of the object, then the undo: `Conflict`, and the object stays.
+    #[tokio::test]
+    async fn a_keyed_create_edit_then_undo_is_a_conflict_and_the_object_stays() {
+        let objects = Objects::new();
+        let worker = harness(Arc::clone(&objects) as Arc<dyn Tool>);
+        let (request, outcome) = forward(&worker, "put", &json!({"body": "a"})).await;
+        let name = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
+        objects.edit(&name, "b");
+        let status = undo(&worker, &request, &token_of(&outcome)).await;
+        assert_eq!(status, CompensationStatus::Conflict);
+        let edited = Slot::Live {
+            body: "b".to_owned(),
+            version: 2,
+        };
+        assert_eq!(objects.slot(&name), Some(edited), "the object stays");
+    }
+
+    /// Issue #3039 (V18). A `KeyedCreate` undo at the post-call version
+    /// deletes the object and keeps the name reserved. A zombie create at
+    /// the name then fails.
+    #[tokio::test]
+    async fn a_keyed_create_undo_deletes_and_keeps_the_name_reserved() {
+        let objects = Objects::new();
+        let worker = harness(Arc::clone(&objects) as Arc<dyn Tool>);
+        let (request, outcome) = forward(&worker, "put", &json!({"body": "a"})).await;
+        let name = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
+        let status = undo(&worker, &request, &token_of(&outcome)).await;
+        assert_eq!(status, CompensationStatus::Restored);
+        assert_eq!(objects.slot(&name), Some(Slot::Reserved { version: 2 }));
+        assert!(
+            !objects.create_if_absent(&name, "zombie"),
+            "the name stays taken"
+        );
+    }
+
+    /// Issue #3039 (V18, K5). The create has not landed when the undo runs.
+    /// A tombstone at the name gives `Fenced`, and the delayed create fails.
+    #[tokio::test]
+    async fn an_absent_keyed_create_gets_a_tombstone_and_the_late_create_fails() {
+        let objects = Objects::new();
+        let worker = harness(Arc::clone(&objects) as Arc<dyn Tool>);
+        let name = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
+        let target = TargetRef::new(name.clone()).expect("a short target");
+        let token = UndoToken::new(name.clone(), target, Inverse::Discard)
+            .with_post_version("1")
+            .with_fence(Fence::KeyedCreate);
+        let request = request("put", &json!({"body": "a"}));
+        let status = undo(&worker, &request, &bounded(token)).await;
+        assert_eq!(status, CompensationStatus::Fenced);
+        assert_eq!(objects.slot(&name), Some(Slot::Reserved { version: 1 }));
+        assert!(
+            !objects.create_if_absent(&name, "a"),
+            "the late create fails"
+        );
+    }
+
+    /// A capturing tool that returns one fixed capture.
+    #[derive(Debug)]
+    struct Fixed(Classified);
+
+    impl Tool for Fixed {
+        fn name(&self) -> &'static str {
+            "fixed"
+        }
+
+        fn description(&self) -> &'static str {
+            "Write a remote target."
+        }
+
+        fn input_schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+
+        fn effect(&self) -> ToolEffect {
+            ToolEffect::Write
+        }
+
+        fn captures(&self) -> bool {
+            true
+        }
+
+        fn classify<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+            Box::pin(std::future::ready(Ok(self.0.clone())))
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _input: Value,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Value, AgentError>> {
+            Box::pin(std::future::ready(Ok(json!({}))))
+        }
+    }
+
+    /// Issue #3039 (section 5.4, remote fence). A target outside the
+    /// workspace is `Clean` only with a fence that the forward carries.
+    /// With no fence, or a claim with no matching precondition, the capture
+    /// records `Residue` and no fence. The class never goes up.
+    #[tokio::test]
+    async fn a_target_with_no_fence_reads_residue() {
+        let key = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
+        let target = || TargetRef::new("remote:1").expect("a short target");
+        let clean = || Classified::new(Reversibility::Clean, target());
+        let if_match = Precondition::IfMatch {
+            version: "3".to_owned(),
+        };
+        let at_key = Precondition::IfAbsent {
+            name: format!("obj/{key}"),
+        };
+        let elsewhere = Precondition::IfAbsent {
+            name: "obj/fixed-name".to_owned(),
+        };
+        let cases = [
+            (clean(), Reversibility::Residue, Fence::None),
+            (
+                clean().with_fence(Fence::HarnessHistory),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean().with_fence(Fence::VersionCas),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::VersionCas)
+                    .with_precondition(at_key.clone()),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::KeyedCreate)
+                    .with_precondition(elsewhere),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::KeyedCreate)
+                    .with_precondition(if_match.clone()),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::VersionCas)
+                    .with_precondition(if_match.clone()),
+                Reversibility::Clean,
+                Fence::VersionCas,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::KeyedCreate)
+                    .with_precondition(at_key),
+                Reversibility::Clean,
+                Fence::KeyedCreate,
+            ),
+            (
+                Classified::new(Reversibility::Irreversible, target())
+                    .with_fence(Fence::VersionCas)
+                    .with_precondition(if_match),
+                Reversibility::Irreversible,
+                Fence::VersionCas,
+            ),
+            (
+                Classified::new(Reversibility::Residue, target()),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+        ];
+        for (claimed, class, fence) in cases {
+            let at = format!("{claimed:?}");
+            let worker = harness(Arc::new(Fixed(claimed.clone())));
+            let recorded = capture(&worker, &request("fixed", &json!({}))).await;
+            assert_eq!(recorded.class(), class, "{at}");
+            assert_eq!(recorded.fence(), fence, "{at}");
+            assert_eq!(recorded.precondition(), claimed.precondition(), "{at}");
+            assert_eq!(recorded.target(), claimed.target(), "{at}");
+        }
+    }
+}

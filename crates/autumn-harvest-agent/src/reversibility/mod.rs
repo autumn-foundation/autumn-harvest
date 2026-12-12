@@ -154,6 +154,7 @@ mod demotion;
 mod effect;
 #[cfg(test)]
 mod effect_tests;
+mod fence;
 pub mod kernel;
 mod key;
 pub(crate) mod landing;
@@ -211,6 +212,8 @@ pub use effect::{
     UNKNOWN_UNDO_INTENT, Violation, call_request_refusal, echo_holds, effect_request_refusal,
     routes_to_effect,
 };
+pub(crate) use fence::fenced as fence_capture;
+pub use fence::{FencePlan, plan_fence};
 pub use key::{
     EFFECT_KEY_LEN, FENCE_KEY_PREFIX, FORWARD_KEY_PREFIX, UNDO_KEY_PREFIX, effect_key, key_prefix,
 };

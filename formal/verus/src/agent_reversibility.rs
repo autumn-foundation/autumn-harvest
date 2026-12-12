@@ -79,13 +79,20 @@
 //!   `ClearAll`. A person's `NotLanded` sets `ask_once`, which only an
 //!   approval clears. The fold keeps at most four entries.
 //!
-//! Phase 3 adds V17 of section 7 of
+//! Phase 3 adds V17, V18 and V20 of section 7 of
 //! `docs/design/DESIGN-2972-3-compensation.md` (issue #3035):
 //!
 //! - V17. The effect key preimage `key_preimage` is injective over
 //!   `(purpose, run_id, step, call_id)`. A forward preimage never equals
 //!   an undo preimage. The engine hashes the preimage with SHA-256, which
 //!   adds collision resistance only.
+//! - V18. The fence branch of `VersionCas` and `KeyedCreate` (issue
+//!   #3039). Under a write counter that only goes up, `fence_step`
+//!   restores or deletes only at the post-call version and bumps only at
+//!   `v0`. `fence_guard` guards each write by that state, so the branch
+//!   never overwrites a concurrent write. In every branch the counter ends
+//!   above `v0`, so a late forward never lands. `fenced_class` keeps a
+//!   remote target `Clean` only with a remote fence.
 //! - V20. A token compensates at most once, for recorded statuses (issue
 //!   #3038). `fold_token` never goes back, so one settling status of any
 //!   earlier run settles the whole fold. A continue-as-new that carries
@@ -3569,6 +3576,305 @@ pub proof fn theorem_a_plain_inverse_runs_at_most_once(earlier_starts: u32, retr
         spec_may_compensate(TokenState::Open, 0, false),
         spec_after_failure(retryable, false) == AfterFailure::InDoubt,
         spec_after_failure(retryable, true) == AfterFailure::Retry ==> retryable,
+{
+}
+
+
+/// `crate::reversibility::Fence`: the fence of a target. `Unknown` is the
+/// catch-all of the wire.
+pub enum Fence {
+    None,
+    VersionCas,
+    KeyedCreate,
+    HarnessHistory,
+    Unknown,
+}
+
+impl Clone for Fence {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for Fence {}
+
+/// `crate::reversibility::kernel::FenceStep`: the branch of a fenced
+/// compensation.
+pub enum FenceStep {
+    Undo,
+    Bump,
+    Conflict,
+}
+
+impl Clone for FenceStep {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for FenceStep {}
+
+/// `crate::reversibility::kernel::FenceGuard`: the guard of the write of a
+/// fence step.
+pub enum FenceGuard {
+    Post,
+    Before,
+}
+
+impl Clone for FenceGuard {
+    fn clone(&self) -> (r: Self)
+        ensures
+            r == *self,
+    {
+        *self
+    }
+}
+
+impl Copy for FenceGuard {}
+
+/// Only `VersionCas` and `KeyedCreate` fence a remote target (O16).
+pub open spec fn spec_remote_fence(fence: Fence) -> bool {
+    fence == Fence::VersionCas || fence == Fence::KeyedCreate
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs remote_fence
+pub fn remote_fence(fence: Fence) -> (r: bool)
+    ensures
+        r == spec_remote_fence(fence),
+{
+    match fence {
+        Fence::VersionCas | Fence::KeyedCreate => true,
+        Fence::None | Fence::HarnessHistory | Fence::Unknown => false,
+    }
+}
+
+/// A remote target is `Clean` only with a remote fence, else `Residue`
+/// (V18).
+pub open spec fn spec_fenced_class(class: Reversibility, fence: Fence) -> Reversibility {
+    if class == Reversibility::Clean && !spec_remote_fence(fence) {
+        Reversibility::Residue
+    } else {
+        class
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fenced_class
+pub fn fenced_class(class: Reversibility, fence: Fence) -> (r: Reversibility)
+    ensures
+        r == spec_fenced_class(class, fence),
+{
+    match class {
+        Reversibility::Clean => {
+            if remote_fence(fence) {
+                Reversibility::Clean
+            } else {
+                Reversibility::Residue
+            }
+        }
+        Reversibility::Residue => Reversibility::Residue,
+        Reversibility::Irreversible => Reversibility::Irreversible,
+        Reversibility::Unknown => Reversibility::Unknown,
+    }
+}
+
+/// The branch of a fenced compensation from what the target holds (V18).
+pub open spec fn spec_fence_step(at_post: bool, at_before: bool) -> FenceStep {
+    if at_post && !at_before {
+        FenceStep::Undo
+    } else if at_before && !at_post {
+        FenceStep::Bump
+    } else {
+        FenceStep::Conflict
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fence_step
+pub fn fence_step(at_post: bool, at_before: bool) -> (r: FenceStep)
+    ensures
+        r == spec_fence_step(at_post, at_before),
+{
+    if at_post && !at_before {
+        FenceStep::Undo
+    } else if at_before && !at_post {
+        FenceStep::Bump
+    } else {
+        FenceStep::Conflict
+    }
+}
+
+/// The guard of the write of a fence step (V18).
+pub open spec fn spec_fence_guard(step: FenceStep) -> Option<FenceGuard> {
+    match step {
+        FenceStep::Undo => Some(FenceGuard::Post),
+        FenceStep::Bump => Some(FenceGuard::Before),
+        FenceStep::Conflict => None,
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fence_guard
+pub fn fence_guard(step: FenceStep) -> (r: Option<FenceGuard>)
+    ensures
+        r == spec_fence_guard(step),
+{
+    match step {
+        FenceStep::Undo => Some(FenceGuard::Post),
+        FenceStep::Bump => Some(FenceGuard::Before),
+        FenceStep::Conflict => None,
+    }
+}
+
+/// The status of a fence step once its guarded write landed or not.
+pub open spec fn spec_fence_status(step: FenceStep, landed: bool) -> Compensation {
+    if step == FenceStep::Undo && landed {
+        Compensation::Restored
+    } else if step == FenceStep::Bump && landed {
+        Compensation::Fenced
+    } else {
+        Compensation::Conflict
+    }
+}
+
+// mirror: crates/autumn-harvest-agent/src/reversibility/kernel.rs fence_status
+pub fn fence_status(step: FenceStep, landed: bool) -> (r: Compensation)
+    ensures
+        r == spec_fence_status(step, landed),
+{
+    match step {
+        FenceStep::Undo => {
+            if landed {
+                Compensation::Restored
+            } else {
+                Compensation::Conflict
+            }
+        }
+        FenceStep::Bump => {
+            if landed {
+                Compensation::Fenced
+            } else {
+                Compensation::Conflict
+            }
+        }
+        FenceStep::Conflict => Compensation::Conflict,
+    }
+}
+
+/// The write counter of a target after one write under `guard`. The
+/// target is at `ver`. A write that lands bumps the counter, and a failed
+/// guard changes nothing. `v0` is the pre-call state and `post` the
+/// post-call version. For `KeyedCreate`, `v0` is the absent name, and a
+/// delete or a tombstone leaves the name taken, at a higher version.
+pub open spec fn spec_guarded_write(ver: nat, guard: Option<FenceGuard>, v0: nat, post: nat) -> nat {
+    match guard {
+        Some(FenceGuard::Post) => if ver == post { ver + 1 } else { ver },
+        Some(FenceGuard::Before) => if ver == v0 { ver + 1 } else { ver },
+        None => ver,
+    }
+}
+
+/// The step that the compensation takes on a read of `read`.
+pub open spec fn spec_step_at(read: nat, v0: nat, post: nat) -> FenceStep {
+    spec_fence_step(read == post, read == v0)
+}
+
+/// The counter after the compensation: it read `read`, and its guarded
+/// write met `write`.
+pub open spec fn spec_after_compensation(read: nat, write: nat, v0: nat, post: nat) -> nat {
+    spec_guarded_write(write, spec_fence_guard(spec_step_at(read, v0, post)), v0, post)
+}
+
+/// V18. Under a monotonic counter, the fence branch restores or deletes
+/// only at the post-call version and bumps only at `v0`. Its write lands
+/// only where its read branched. Another writer may move the counter
+/// between the read and the write, and the branch still never overwrites
+/// that write. The counter after it is above `v0`, so the forward
+/// precondition is false. This holds for `VersionCas` and `KeyedCreate`.
+pub proof fn theorem_the_fence_branch_leaves_the_forward_precondition_false(
+    read: nat,
+    write: nat,
+    v0: nat,
+    post: nat,
+)
+    requires
+        v0 < post,
+        v0 <= read,
+        read <= write,
+    ensures
+        spec_step_at(read, v0, post) == FenceStep::Undo ==> read == post,
+        spec_step_at(read, v0, post) == FenceStep::Bump ==> read == v0,
+        spec_after_compensation(read, write, v0, post) != write ==> write == read,
+        spec_after_compensation(read, write, v0, post) != write ==> spec_step_at(read, v0, post)
+            != FenceStep::Conflict,
+        spec_after_compensation(read, write, v0, post) >= write,
+        spec_after_compensation(read, write, v0, post) > v0,
+{
+}
+
+/// V18. The status of the branch is `Restored` or `Fenced` only when its
+/// guarded write landed where the read branched. Each other case is
+/// `Conflict`, and then nothing was written.
+pub proof fn theorem_a_fence_status_reports_only_a_landed_write(
+    read: nat,
+    write: nat,
+    v0: nat,
+    post: nat,
+)
+    requires
+        v0 < post,
+        v0 <= read,
+        read <= write,
+    ensures
+        spec_fence_status(
+            spec_step_at(read, v0, post),
+            spec_after_compensation(read, write, v0, post) != write,
+        ) == Compensation::Restored ==> write == post,
+        spec_fence_status(
+            spec_step_at(read, v0, post),
+            spec_after_compensation(read, write, v0, post) != write,
+        ) == Compensation::Fenced ==> write == v0,
+        spec_fence_status(
+            spec_step_at(read, v0, post),
+            spec_after_compensation(read, write, v0, post) != write,
+        ) == Compensation::Conflict ==> spec_after_compensation(read, write, v0, post) == write,
+{
+}
+
+/// V18, for good. Each later write only raises the counter, so it stays
+/// above `v0`. A late forward guarded by the pre-call state then never
+/// lands, at any later version.
+pub proof fn theorem_a_late_forward_never_lands_after_a_compensation(
+    read: nat,
+    write: nat,
+    later: nat,
+    v0: nat,
+    post: nat,
+)
+    requires
+        v0 < post,
+        v0 <= read,
+        read <= write,
+        spec_after_compensation(read, write, v0, post) <= later,
+    ensures
+        later != v0,
+        spec_guarded_write(later, Some(FenceGuard::Before), v0, post) == later,
+{
+}
+
+/// V18. A remote target is `Clean` only with a remote fence. The cap never
+/// raises a class, and it leaves each class but `Clean` as it is.
+pub proof fn theorem_a_remote_target_is_clean_only_with_a_fence(class: Reversibility, fence: Fence)
+    ensures
+        spec_fenced_class(class, fence) == Reversibility::Clean ==> spec_remote_fence(fence),
+        spec_class_rank(spec_fenced_class(class, fence)) >= spec_class_rank(class),
+        class != Reversibility::Clean ==> spec_fenced_class(class, fence) == class,
+        !spec_remote_fence(Fence::None),
+        !spec_remote_fence(Fence::HarnessHistory),
+        !spec_remote_fence(Fence::Unknown),
 {
 }
 
