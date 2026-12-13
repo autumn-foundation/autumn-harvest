@@ -1309,6 +1309,8 @@ Its role is R until phase 3, then C. The `swarm_claim` row is `Residue`, and
 - A tracked `replace` onto the text of another entry is refused. The
   writer key is held per text, so the edit would take the writer of the
   other entry, and an undo of that entry could then leave it behind.
+  The inverse has the same guard: the undo of a `replace` whose old text
+  another entry now holds gives `Conflict`.
 - Until phase 3 ships, the harness clamps the tool to `Irreversible`.
 
 **Legacy keys.** The memory store dedupes on `EditKey::for_call`, and the

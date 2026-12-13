@@ -280,3 +280,31 @@ fn a_replace_with_its_own_text_is_still_tracked() {
     assert!(matches!(change, MemoryChange::Replaced { .. }));
     assert_eq!(b.writers["tea"], "r:1:k");
 }
+
+#[test]
+fn a_replaced_undo_onto_the_text_of_a_newer_entry_is_a_conflict() {
+    let mut b = block();
+    apply_labelled_op(&mut b, &add("tea"), &BTreeSet::new()).unwrap();
+    let k1 = EditKey::new("r:1:k1");
+    let replace = MemoryOp::Replace {
+        block: "memory".into(),
+        old: "tea".into(),
+        text: "milk".into(),
+    };
+    let replaced = apply_tracked_op(&mut b, &replace, &BTreeSet::new(), &k1).unwrap();
+    let k2 = EditKey::new("r:2:k2");
+    let added = apply_tracked_op(&mut b, &add("tea"), &BTreeSet::new(), &k2).unwrap();
+    let before = b.clone();
+    let mut blocks = vec![b];
+    assert_eq!(
+        undo_op(&mut blocks, &undo(replaced), &k1, Some(0)),
+        MemoryUndone::Conflict
+    );
+    assert_eq!(blocks[0], before, "a conflict changes nothing");
+    assert_eq!(blocks[0].writers["tea"], "r:2:k2");
+    assert_eq!(
+        undo_op(&mut blocks, &undo(added), &k2, Some(0)),
+        MemoryUndone::Restored
+    );
+    assert_eq!(blocks[0].entries, vec!["milk".to_owned()]);
+}

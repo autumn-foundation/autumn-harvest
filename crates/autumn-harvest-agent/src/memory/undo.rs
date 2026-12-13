@@ -247,6 +247,8 @@ pub const fn appended(change: &MemoryChange) -> Option<bool> {
 /// - A `Replaced` or `Removed` undo after a clear gives `Conflict`. So
 ///   does an old entry that no longer fits the size limit, and an unknown
 ///   block or change.
+/// - A `Replaced` undo whose old text another entry holds gives
+///   `Conflict`, so no two entries share one writer key.
 #[must_use]
 pub fn undo_op(
     blocks: &mut [MemoryBlock],
@@ -278,7 +280,14 @@ pub fn undo_op(
             let Some(index) = written_by(block, writer) else {
                 return MemoryUndone::AlreadyRestored;
             };
-            if check_fits(block, Some(index), &old.text).is_err() {
+            // A newer entry with the old text would share its writer key, so
+            // a later undo of that entry could leave it behind.
+            let taken = block
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(at, entry)| at != index && *entry == old.text);
+            if taken || check_fits(block, Some(index), &old.text).is_err() {
                 return MemoryUndone::Conflict;
             }
             let Some(slot) = block.entries.get_mut(index) else {

@@ -94,6 +94,8 @@ failed before it.
   refused. The writer key of an entry is held per text, so the edit took
   the writer of the other entry, and a newest-first undo could report
   success with an entry left behind.
+- The undo of a tracked memory `replace` whose old text another entry
+  now holds gives `Conflict`, and the block is unchanged.
 - The effect activity now records the residue and the irreversible
   effects that a tool reports. A reported irreversible effect raises the
   recorded class to `Irreversible`, so the call is no C step. An
