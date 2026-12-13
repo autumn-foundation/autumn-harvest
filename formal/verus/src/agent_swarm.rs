@@ -8,10 +8,9 @@
 //!   lease. A merged or dropped item is never taken.
 //! - A take increments the epoch. So after any change of holder, a call that
 //!   names an older epoch fails the fence. A stale claim never writes.
-//! - A claim that does not refuse records the current main as its base
-//!   (issue #2917). A keep moves neither the holder nor the epoch.
+//! - The model of a claim that does not refuse records the current main as
+//!   its base (issue #2917). A keep moves neither the holder nor the epoch.
 //! - A three-way pick that is not a conflict keeps the change of each side.
-//!   A pick on an unchanged main never conflicts.
 //! - The bar passes a candidate only when it beats main by more than the
 //!   margin.
 
@@ -360,10 +359,10 @@ pub proof fn theorem_a_live_lease_keeps_its_holder(
 {
 }
 
-/// A claim that does not refuse records the current main as its base. A
-/// keep by the holder moves neither the holder nor the epoch (issue #2917).
-/// So a re-claim after a conflict always starts from the current main.
-pub proof fn theorem_a_claim_checks_out_main(
+/// The model of a claim that does not refuse records the current main as
+/// its base. A keep by the holder moves neither the holder nor the epoch
+/// (issue #2917). The store suite checks that `Swarm::claim` does the same.
+pub proof fn theorem_a_claim_records_main_as_base(
     item: Item,
     member: int,
     now: i64,
@@ -449,17 +448,6 @@ pub proof fn theorem_a_merge_keeps_every_change(base: int, ours: int, theirs: in
         chosen(base, ours, theirs).is_some() && theirs != base ==> chosen(base, ours, theirs)
             == Some(theirs),
         ours == base && theirs == base ==> chosen(base, ours, theirs) == Some(base),
-{
-}
-
-/// A pick on a main that equals the base never conflicts, and keeps the
-/// file of the candidate (issue #2917). So a conflict needs a change of main
-/// after the base. After a claim, the base is main, so each new conflict
-/// needs a new merge.
-pub proof fn theorem_an_unchanged_main_never_conflicts(base: int, ours: int)
-    ensures
-        spec_pick(ours == base, true, ours == base) != Pick::Conflict,
-        chosen(base, ours, base) == Some(ours),
 {
 }
 

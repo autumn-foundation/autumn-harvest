@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Verdict;
-use super::board::{ClaimOutcome, Swarm};
+use super::board::{ClaimOutcome, STALE_BASE, Swarm};
 use super::kernel::FenceRefusal;
 use crate::error::AgentError;
 use crate::model::BoxFuture;
@@ -389,6 +389,9 @@ impl SwarmTool {
             }
             Some(Verdict::Conflict) => {
                 "main changed the same paths; claim the item again to check out the current main, then make your change again on it"
+            }
+            Some(Verdict::Fenced) if row.detail == STALE_BASE => {
+                "your workspace does not hold the checkout of this claim; claim the item again, then make your change again on it"
             }
             Some(Verdict::Fenced) => "you do not hold this item at this epoch",
             Some(Verdict::JudgeFailed) => "the eval failed; submit again later",

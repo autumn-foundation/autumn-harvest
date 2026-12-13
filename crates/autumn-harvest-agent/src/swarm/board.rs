@@ -80,13 +80,21 @@ impl NewItem {
     }
 }
 
+/// The workspace folder of the base markers (issue #2917). It is outside
+/// the root, and the gate never merges it. Do not use it for other files.
+pub const BASE_MARKER_DIR: &str = ".harvest-swarm/";
+
+/// The detail of a `fenced` verdict for a workspace whose base marker does
+/// not name the base of the claim (issue #2917).
+pub const STALE_BASE: &str = "stale_base";
+
 /// What a claim did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimOutcome {
     /// The member took the item at a new epoch. Main is in its workspace.
     Claimed(ItemRow),
-    /// The member already held the item. The lease is renewed. The current
-    /// main is the new base, and it is in the workspace.
+    /// The member already held the item. The claim renews the lease. The
+    /// current main is the new base, and it is in the workspace.
     Kept(ItemRow),
     /// The claim took nothing.
     Refused {
@@ -118,6 +126,8 @@ struct SubmitCall<'a> {
     member: &'a str,
     item: &'a str,
     epoch: u64,
+    /// The base marker of the workspace, read once with its files.
+    marker: Option<&'a str>,
 }
 
 /// The end of one attempt of a submit.
@@ -228,6 +238,13 @@ impl Swarm {
         self.id.as_str()
     }
 
+    /// The workspace path of the base marker of `item`, under
+    /// [`BASE_MARKER_DIR`]. A claim writes the base of the claim there.
+    #[must_use]
+    pub fn base_marker(&self, item: &str) -> String {
+        format!("{BASE_MARKER_DIR}{}/{item}.base", self.name())
+    }
+
     /// Load the files of the snapshot `snapshot`.
     async fn load(&self, snapshot: &WorkspaceRef) -> Result<Files, SwarmError> {
         let mount = WorkspaceMount {
@@ -257,18 +274,22 @@ impl Swarm {
             .map_err(|err| workspace_error(&err))
     }
 
-    /// The files of the member under the root.
+    /// The files of the member under the root, with no base marker. An
+    /// empty root holds the marker folder, so the filter removes it.
     fn ours(&self, workspace: &Workspace) -> Files {
-        under(workspace.files(), &self.policy.prefix())
+        let mut files = under(workspace.files(), &self.policy.prefix());
+        files.retain(|path, _| !path.starts_with(BASE_MARKER_DIR));
+        files
     }
 
-    /// Replace the files under the root of `workspace` with `files`.
+    /// Replace the files under the root of `workspace` with `files`. The
+    /// base markers stay.
     fn check_out(&self, workspace: &mut Workspace, files: &Files) -> Result<(), SwarmError> {
         let prefix = self.policy.prefix();
         let stale: Vec<String> = workspace
             .files()
             .keys()
-            .filter(|path| path.starts_with(&prefix))
+            .filter(|path| path.starts_with(&prefix) && !path.starts_with(BASE_MARKER_DIR))
             .cloned()
             .collect();
         for path in stale {
@@ -475,12 +496,13 @@ impl Swarm {
     /// Claim `item` for `member`, and check out its base into `workspace`.
     ///
     /// Each claim checks out the current main and records it as the base.
-    /// So the files under the root always equal the base. A member that
-    /// already holds the item keeps its epoch, and its lease is renewed.
-    /// Its changes are dropped. So a re-claim after a conflict starts from
-    /// the current main (issue #2917). A take counts the items of the
-    /// member again after its write. A take that sees the cap broken gives
-    /// its item back and returns [`ClaimRefusal::AtCap`].
+    /// So after each claim, the files under the root equal the base. The
+    /// claim writes the base to the marker [`Swarm::base_marker`] in the
+    /// same workspace. A claim by the holder keeps its epoch and renews its
+    /// lease. It drops the changes of the member. So a re-claim after a
+    /// conflict starts from the current main (issue #2917). A take counts
+    /// the items of the member again after its write. A take that sees the
+    /// cap broken gives its item back and returns [`ClaimRefusal::AtCap`].
     ///
     /// # Errors
     ///
@@ -525,7 +547,7 @@ impl Swarm {
             // A conflict keeps the base, so a keep of the old base makes
             // each new submit conflict again. A lost base needs no other
             // path, because no claim loads it.
-            let (main, base) = self.main_files().await?;
+            let (main, base) = self.current_main_files().await?;
             let next = ItemRow {
                 status: ItemStatus::Claimed.as_str().to_owned(),
                 holder: Some(member.to_owned()),
@@ -553,6 +575,11 @@ impl Swarm {
                     });
                 }
                 self.check_out(workspace, &base)?;
+                // The marker moves with the files. A workspace that loses
+                // this write keeps an older marker, so its submit is fenced.
+                workspace
+                    .write(&self.base_marker(item), next.base_snapshot.as_bytes())
+                    .map_err(|err| workspace_error(&err))?;
                 let stored = ItemRow {
                     rev: row.rev.saturating_add(1),
                     ..next
@@ -714,6 +741,12 @@ impl Swarm {
     /// A rejected or conflicting submit keeps the claim, so the member can
     /// try again.
     ///
+    /// The gate merges only when the base marker of `workspace` names the
+    /// base of the claim. Each attempt compares them. Otherwise the verdict
+    /// is `fenced` with the detail [`STALE_BASE`]. So a workspace that lost
+    /// the checkout of a claim never merges old files against a newer base
+    /// (issue #2917).
+    ///
     /// # Errors
     ///
     /// Returns [`SwarmError::NoItem`] for an unknown item,
@@ -735,11 +768,15 @@ impl Swarm {
             self.check_out_verdict(&found, workspace).await?;
             return Ok(found);
         }
+        let marker = workspace
+            .read_text(&self.base_marker(item))
+            .map(str::to_owned);
         let call = SubmitCall {
             key,
             member,
             item,
             epoch,
+            marker: marker.as_deref(),
         };
         let ours = self.ours(workspace);
         let mut last_main = 0;
@@ -780,6 +817,14 @@ impl Swarm {
         if let Some(refusal) = fence(status, holder, row.epoch == call.epoch) {
             let record = end(Verdict::Fenced, refusal.as_str().to_owned());
             return self.logged(&record).await;
+        }
+        // A keep between two attempts moves the base, so each attempt
+        // compares it again. The files of the member come from the base in
+        // their marker. A merge against another base drops changes of main.
+        if call.marker != Some(row.base_snapshot.as_str()) {
+            return self
+                .logged(&end(Verdict::Fenced, STALE_BASE.to_owned()))
+                .await;
         }
         let base = self.load(&parse_ref(&row.base_snapshot)?).await?;
         let theirs = self.load(&parse_ref(&main.snapshot)?).await?;
@@ -847,12 +892,12 @@ impl Swarm {
         )))
     }
 
-    /// After a merge, check the current main out into `workspace`.
+    /// After a merge, check the current main out into `workspace`, and
+    /// remove the base marker of the merged item.
     ///
     /// The current main holds the merge, because each later merge keeps
     /// each change of main. A prune can delete the snapshot of an older
-    /// verdict, so a replayed verdict never loads it. A prune can also move
-    /// past the main that a read saw, so the read tries again.
+    /// verdict, so a replayed verdict never loads it.
     async fn check_out_verdict(
         &self,
         verdict: &MergeRow,
@@ -861,10 +906,20 @@ impl Swarm {
         if verdict.merged_version.is_none() {
             return Ok(());
         }
+        let (_, files) = self.current_main_files().await?;
+        self.check_out(workspace, &files)?;
+        workspace.remove(&self.base_marker(&verdict.item));
+        Ok(())
+    }
+
+    /// The main head and its files. A prune can move past the main that a
+    /// read saw, so a failed load reads main again, at most [`MAX_SWAPS`]
+    /// times.
+    async fn current_main_files(&self) -> Result<(MainRow, Files), SwarmError> {
         let mut last = None;
         for _ in 0..MAX_SWAPS {
             match self.main_files().await {
-                Ok((_, files)) => return self.check_out(workspace, &files),
+                Ok(found) => return Ok(found),
                 Err(err @ SwarmError::Workspace(_)) => last = Some(err),
                 Err(err) => return Err(err),
             }
