@@ -79,6 +79,8 @@ pub mod debug_tui;
 pub mod limit_tape;
 
 pub mod shed_tape;
+/// Tape clock: the shared offset horizon of the replay tapes.
+pub mod tape_clock;
 
 pub mod tui;
 

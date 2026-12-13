@@ -13,14 +13,21 @@
 //!   of the tape and a workflow input.
 //! - The key of a trigger comes from [`resolve_debounce_key`]. A trigger with
 //!   no key skips the debounce gate and starts its own run at once.
+//! - Admission rejects a key longer than [`DEBOUNCE_KEY_MAX_BYTES`]. Such a
+//!   trigger starts no run. The report counts it as rejected.
 //! - The first trigger of a key opens a pending row. Its deadlines come from
 //!   [`admission_deadlines`].
-//! - A later trigger joins the row when it arrives before the fire deadline.
-//!   The new deadline comes from [`compute_fire_deadline`].
-//! - A trigger at or after the deadline opens a new row. The old row fires at
-//!   its deadline.
-//! - The poller fires a row exactly at its deadline. A real poller adds up to
-//!   one poll interval to each delay.
+//! - The poller claims a row a fixed claim lag after its deadline. [`replay`]
+//!   uses a lag of zero. [`replay_with_lag`] takes the lag.
+//! - A later trigger joins the row when it arrives before the claim. The new
+//!   deadline comes from [`compute_fire_deadline`].
+//! - A trigger at or after the claim opens a new row. The old row fires at
+//!   its claim.
+//! - A real poller claims a row up to one poll interval late. A trigger in
+//!   that gap joins the row. So the lag changes the run count, not only the
+//!   delay.
+//! - An offset past [`TAPE_HORIZON`] saturates to it. A trigger there opens
+//!   its own row, which fires at once.
 //!
 //! The replay calls the production deadline functions, not a copy of their
 //! rules. So the tape shows the real trailing edge and the real cap.
@@ -53,15 +60,20 @@
 //!
 //! The module is pure. It sends no SQL, and it never reads the clock. It adds
 //! no event, no migration and no query.
+//!
+//! [`TAPE_HORIZON`]: crate::tape_clock::TAPE_HORIZON
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use autumn_harvest::builder::DEFAULT_DEBOUNCE_MAX_WAIT;
 use autumn_harvest::debounce::{
-    DebouncePolicy, admission_deadlines, compute_fire_deadline, resolve_debounce_key,
+    DEBOUNCE_KEY_MAX_BYTES, DebouncePolicy, admission_deadlines, compute_fire_deadline,
+    resolve_debounce_key,
 };
 use jiff::Timestamp;
+
+use crate::tape_clock::saturate;
 
 /// One start request on the tape.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,11 +101,12 @@ pub struct TapeRun {
     pub first_seen: Duration,
     /// The offset of the last trigger. Its input is the input of the run.
     pub last_seen: Duration,
-    /// The offset at which the run starts.
+    /// The offset at which the run starts. A keyed run starts when the poller
+    /// claims its row.
     pub fires_at: Duration,
     /// The number of triggers that the run collapses.
     pub triggers: usize,
-    /// True when `max_wait` fired the run before the trailing edge.
+    /// True when `max_wait` sets the deadline before the trailing edge.
     pub capped: bool,
 }
 
@@ -112,8 +125,14 @@ pub struct TapeReport {
     pub window: Duration,
     /// The cap that the replay used, after the default is applied.
     pub max_wait: Duration,
+    /// The time from the deadline of a row to the poller claim.
+    pub claim_lag: Duration,
     /// The number of triggers on the tape.
     pub triggers: usize,
+    /// The triggers that admission rejects, because the key is too long.
+    ///
+    /// Such a trigger starts no run.
+    pub rejected: usize,
     /// The runs, in start order.
     pub runs: Vec<TapeRun>,
 }
@@ -123,7 +142,9 @@ impl TapeReport {
     /// starting a run.
     #[must_use]
     pub const fn collapsed(&self) -> usize {
-        self.triggers - self.runs.len()
+        self.triggers
+            .saturating_sub(self.rejected)
+            .saturating_sub(self.runs.len())
     }
 
     /// The longest time from a first trigger to the start of its run.
@@ -132,7 +153,8 @@ impl TapeReport {
         self.runs.iter().map(TapeRun::delay).max()
     }
 
-    /// The number of runs that `max_wait` fired before the trailing edge.
+    /// The number of runs whose deadline `max_wait` sets before the trailing
+    /// edge.
     #[must_use]
     pub fn capped_runs(&self) -> usize {
         self.runs.iter().filter(|run| run.capped).count()
@@ -148,9 +170,12 @@ pub struct SweepRow {
     pub runs: usize,
     /// The number of triggers that join an earlier trigger.
     pub collapsed: usize,
+    /// The triggers that admission rejects, because the key is too long.
+    pub rejected: usize,
     /// The longest time from a first trigger to the start of its run.
     pub worst_delay: Option<Duration>,
-    /// The number of runs that `max_wait` fired before the trailing edge.
+    /// The number of runs whose deadline `max_wait` sets before the trailing
+    /// edge.
     pub capped_runs: usize,
 }
 
@@ -158,57 +183,88 @@ pub struct SweepRow {
 struct OpenRow {
     first_seen: Duration,
     last_seen: Duration,
-    fire_at: Timestamp,
+    /// The fire deadline from the engine.
+    deadline: Timestamp,
+    /// The instant at which the poller claims the row.
+    claim_at: Timestamp,
     triggers: usize,
 }
 
 /// Replays `tape` through `policy`.
 ///
-/// The order of `tape` does not matter. Triggers at the same offset keep their
+/// The replay sorts `tape` by offset. Triggers at the same offset keep their
 /// order on the tape. A policy with no `max_wait` uses
 /// [`DEFAULT_DEBOUNCE_MAX_WAIT`], as a worker with the default config does.
 #[must_use]
 pub fn replay(policy: &DebouncePolicy, tape: &[Trigger]) -> TapeReport {
+    replay_with_lag(policy, Duration::ZERO, tape)
+}
+
+/// Replays `tape` through `policy` with a poller that claims late.
+///
+/// The poller claims each row `claim_lag` after its deadline. A trigger
+/// before the claim joins the row, as the production upsert does. A trigger
+/// at the claim opens a new row. A real poller claims a row up to one poll
+/// interval late. So a lag of one poll interval bounds the worst delay.
+#[must_use]
+pub fn replay_with_lag(
+    policy: &DebouncePolicy,
+    claim_lag: Duration,
+    tape: &[Trigger],
+) -> TapeReport {
     let window = policy.window;
     let max_wait = policy.max_wait.unwrap_or(DEFAULT_DEBOUNCE_MAX_WAIT);
 
+    // Sort by the raw offset before the clamp. So far triggers keep their time
+    // order. A stable sort keeps the tape order of triggers at one offset.
     let mut order: Vec<&Trigger> = tape.iter().collect();
     order.sort_by_key(|trigger| trigger.at);
+    let order = order
+        .into_iter()
+        .map(|trigger| (saturate(trigger.at), trigger));
 
     let mut open: HashMap<String, OpenRow> = HashMap::new();
     let mut runs = Vec::new();
-    for trigger in order {
-        let now = to_timestamp(trigger.at);
+    let mut rejected = 0;
+    for (at, trigger) in order {
+        let now = to_timestamp(at);
         let Some(key) = resolve_debounce_key(policy.key_expr, &trigger.input) else {
             runs.push(TapeRun {
                 key: None,
-                first_seen: trigger.at,
-                last_seen: trigger.at,
-                fires_at: trigger.at,
+                first_seen: at,
+                last_seen: at,
+                fires_at: at,
                 triggers: 1,
                 capped: false,
             });
             continue;
         };
+        // Admission refuses the start before it writes a row.
+        if key.len() > DEBOUNCE_KEY_MAX_BYTES {
+            rejected += 1;
+            continue;
+        }
         if let Some(row) = open.get_mut(&key)
-            && now < row.fire_at
+            && now < row.claim_at
         {
             let first_seen = to_timestamp(row.first_seen);
-            row.fire_at = compute_fire_deadline(now, window, first_seen, max_wait);
-            row.last_seen = trigger.at;
+            row.deadline = compute_fire_deadline(now, window, first_seen, max_wait);
+            row.claim_at = claim(row.deadline, claim_lag);
+            row.last_seen = at;
             row.triggers += 1;
             continue;
         }
         if let Some(fired) = open.remove(&key) {
             runs.push(close(key.clone(), &fired, window));
         }
-        let (fire_at, _cap) = admission_deadlines(now, window, max_wait);
+        let (deadline, _cap) = admission_deadlines(now, window, max_wait);
         open.insert(
             key,
             OpenRow {
-                first_seen: trigger.at,
-                last_seen: trigger.at,
-                fire_at,
+                first_seen: at,
+                last_seen: at,
+                deadline,
+                claim_at: claim(deadline, claim_lag),
                 triggers: 1,
             },
         );
@@ -221,7 +277,9 @@ pub fn replay(policy: &DebouncePolicy, tape: &[Trigger]) -> TapeReport {
     TapeReport {
         window,
         max_wait,
+        claim_lag,
         triggers: tape.len(),
+        rejected,
         runs,
     }
 }
@@ -232,14 +290,28 @@ pub fn replay(policy: &DebouncePolicy, tape: &[Trigger]) -> TapeReport {
 /// the order of `windows`.
 #[must_use]
 pub fn sweep(policy: &DebouncePolicy, windows: &[Duration], tape: &[Trigger]) -> Vec<SweepRow> {
+    sweep_with_lag(policy, Duration::ZERO, windows, tape)
+}
+
+/// Replays `tape` once for each window in `windows`, with a claim lag.
+///
+/// See [`replay_with_lag`] for the lag.
+#[must_use]
+pub fn sweep_with_lag(
+    policy: &DebouncePolicy,
+    claim_lag: Duration,
+    windows: &[Duration],
+    tape: &[Trigger],
+) -> Vec<SweepRow> {
     windows
         .iter()
         .map(|&window| {
-            let report = replay(&DebouncePolicy { window, ..*policy }, tape);
+            let report = replay_with_lag(&DebouncePolicy { window, ..*policy }, claim_lag, tape);
             SweepRow {
                 window,
                 runs: report.runs.len(),
                 collapsed: report.collapsed(),
+                rejected: report.rejected,
                 worst_delay: report.worst_delay(),
                 capped_runs: report.capped_runs(),
             }
@@ -248,23 +320,39 @@ pub fn sweep(policy: &DebouncePolicy, windows: &[Duration], tape: &[Trigger]) ->
 }
 
 /// Turns a fired row into a run.
+///
+/// The run is capped when its deadline comes before the trailing edge. Both
+/// come from the engine. So a run at the horizon, where both saturate, is
+/// not capped.
 fn close(key: String, row: &OpenRow, window: Duration) -> TapeRun {
-    let fires_at = to_offset(row.fire_at);
-    let trailing_edge = row.last_seen.checked_add(window);
+    // A cap at `Timestamp::MAX` never binds. So this is the trailing edge alone.
+    let trailing_edge = compute_fire_deadline(
+        to_timestamp(row.last_seen),
+        window,
+        Timestamp::MAX,
+        Duration::ZERO,
+    );
     TapeRun {
         key: Some(key),
         first_seen: row.first_seen,
         last_seen: row.last_seen,
-        fires_at,
+        fires_at: to_offset(row.claim_at),
         triggers: row.triggers,
-        capped: trailing_edge.is_none_or(|edge| fires_at < edge),
+        capped: row.deadline < trailing_edge,
     }
+}
+
+/// The instant at which the poller claims a row due at `deadline`.
+fn claim(deadline: Timestamp, claim_lag: Duration) -> Timestamp {
+    autumn_harvest::time::from_std_bounded(claim_lag)
+        .and_then(|span| autumn_harvest::time::checked_add_chrono_range(deadline, span))
+        .unwrap_or(Timestamp::MAX)
 }
 
 /// Maps a tape offset to the instant that the deadline functions read.
 ///
-/// The tape starts at the Unix epoch. An offset past the range that the
-/// engine holds saturates to the last instant.
+/// The tape starts at the Unix epoch. An offset past the tape horizon
+/// saturates to the last instant.
 fn to_timestamp(offset: Duration) -> Timestamp {
     autumn_harvest::time::from_std_bounded(offset)
         .and_then(|span| {
@@ -281,6 +369,8 @@ fn to_offset(at: Timestamp) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tape_clock::TAPE_HORIZON;
+    use autumn_harvest::debounce::DEBOUNCE_KEY_MAX_BYTES;
     use serde_json::json;
 
     const fn s(secs: u64) -> Duration {
@@ -412,6 +502,93 @@ mod tests {
         let report = replay(&policy(0, None), &tape);
         assert_eq!(report.runs.len(), 3);
         assert_eq!(report.worst_delay(), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_claim_lag_joins_a_late_trigger() {
+        let tape = [user(0, "u1"), user(31, "u1")];
+        let report = replay_with_lag(&policy(30, None), s(5), &tape);
+        assert_eq!(report.claim_lag, s(5));
+        // The row is due at 30 s, but the poller claims it at 35 s.
+        assert_eq!(report.runs.len(), 1);
+        let run = &report.runs[0];
+        assert_eq!((run.triggers, run.last_seen), (2, s(31)));
+        assert_eq!(run.fires_at, s(66));
+        assert!(!run.capped);
+    }
+
+    #[test]
+    fn a_trigger_at_the_claim_opens_a_new_row() {
+        let tape = [user(0, "u1"), user(35, "u1")];
+        let report = replay_with_lag(&policy(30, None), s(5), &tape);
+        let fires: Vec<Duration> = report.runs.iter().map(|run| run.fires_at).collect();
+        assert_eq!(fires, vec![s(35), s(70)]);
+    }
+
+    #[test]
+    fn a_late_join_past_the_cap_keeps_the_claim() {
+        let tape = [user(0, "u1"), user(20, "u1"), user(42, "u1")];
+        let report = replay_with_lag(&policy(30, Some(40)), s(5), &tape);
+        assert_eq!(report.runs.len(), 1);
+        let run = &report.runs[0];
+        assert_eq!((run.triggers, run.fires_at), (3, s(45)));
+        assert!(run.capped);
+    }
+
+    #[test]
+    fn a_zero_lag_matches_replay() {
+        let tape: Vec<Trigger> = (0..=40).map(|i| user(i * 7, "u1")).collect();
+        let policy = policy(30, Some(100));
+        assert_eq!(
+            replay_with_lag(&policy, Duration::ZERO, &tape),
+            replay(&policy, &tape)
+        );
+        assert_eq!(
+            sweep_with_lag(&policy, Duration::ZERO, &[s(10), s(60)], &tape),
+            sweep(&policy, &[s(10), s(60)], &tape)
+        );
+    }
+
+    #[test]
+    fn a_sweep_with_lag_collapses_more() {
+        let tape = [user(0, "u1"), user(31, "u1")];
+        let rows = sweep_with_lag(&policy(30, None), s(5), &[s(30)], &tape);
+        assert_eq!((rows[0].runs, rows[0].collapsed), (1, 1));
+    }
+
+    #[test]
+    fn an_over_long_key_is_rejected() {
+        let long = "x".repeat(DEBOUNCE_KEY_MAX_BYTES + 1);
+        let longest = "y".repeat(DEBOUNCE_KEY_MAX_BYTES);
+        let tape = [user(0, &long), user(1, &longest), user(2, &long)];
+        let report = replay(&policy(30, None), &tape);
+        assert_eq!(report.rejected, 2);
+        assert_eq!(report.runs.len(), 1);
+        assert_eq!(report.runs[0].key.as_deref(), Some(longest.as_str()));
+        assert_eq!(report.collapsed(), 0);
+    }
+
+    #[test]
+    fn a_far_trigger_fires_at_its_offset() {
+        let tape = [
+            Trigger::new(Duration::MAX, json!({ "user_id": "u1" })),
+            user(0, "u1"),
+        ];
+        let report = replay(&policy(30, Some(10)), &tape);
+        let far = &report.runs[1];
+        assert_eq!(far.first_seen, TAPE_HORIZON);
+        assert_eq!(far.last_seen, TAPE_HORIZON);
+        assert_eq!(far.fires_at, TAPE_HORIZON);
+        assert_eq!(far.delay(), Duration::ZERO);
+        assert!(!far.capped);
+        // The near run is capped by `max_wait`, as before.
+        assert!(report.runs[0].capped);
+    }
+
+    #[test]
+    fn the_horizon_is_the_last_engine_instant() {
+        assert_eq!(to_offset(Timestamp::MAX), TAPE_HORIZON);
+        assert_eq!(to_timestamp(TAPE_HORIZON), Timestamp::MAX);
     }
 
     #[test]
