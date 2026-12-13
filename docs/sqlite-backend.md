@@ -719,8 +719,10 @@ loop {
   `sched:<workflow>:<slot seconds>`.
 - Catch-up is off. After a gap, a schedule fires one run, then counts its
   next slot from now.
-- `Skip` drops a slot while `max_active_runs` runs of the schedule are
-  `RUNNING`. A continue-as-new or retry successor counts. A run past its
+- `Skip` drops a slot while `max_active_runs` runs are active. A
+  `RUNNING` run counts when its type or its schedule is the schedule
+  name, as on Postgres (issue #2951). So a run that `start_workflow`
+  started counts. A continue-as-new or retry successor counts. A run past its
   deadline, or with a pending cancel, does not: Postgres has already ended
   it. `AllowAll` starts a run for every slot.
 - `run_until_idle` fires on its first pass only. So a slow pass cannot meet
@@ -1339,7 +1341,8 @@ rt.run_until_blocked(exec).await?;
   fails its build on the same definitions. `HarvestPlugin::dags` calls it.
 - `trigger_dag` is the Postgres trigger contract. The run's `workflow_id` is
   `<dag>-<uuid>`. A paused DAG schedule refuses the trigger, and so does a
-  schedule at its `max_active_runs` under `skip`. Both are
+  schedule at its `max_active_runs` under `skip`. A run that
+  `start_workflow` started counts too (issue #2951). Both are
   `SqliteError::DagTriggerRejected`. A DAG with no schedule row gets a
   `Manual` row at its first trigger, as on Postgres. That row holds the
   `max_active_runs` and the `AllowAll` choice of the DAG, and never fires.

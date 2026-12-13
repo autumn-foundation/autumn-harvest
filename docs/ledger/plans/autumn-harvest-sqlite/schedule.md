@@ -24,7 +24,7 @@ Statements: 1. Backend: SQLite. Tables with no usable index: none.
 
 | # | Statement | Access |
 |---|---|---|
-| 1 | `SELECT COUNT(*) FROM harvest_executions WHERE schedule_name = ?1 AND state = 'RUNNING' AND cancel...` | `harvest_executions`: Search on `idx_harvest_executions_schedule` |
+| 1 | `SELECT (SELECT COUNT(*) FROM harvest_executions WHERE (workflow_name = ?1 OR schedule_name = ?1) ...` | `harvest_executions`: Search on `idx_harvest_executions_schedule`<br>`harvest_executions`: Search on `idx_harvest_executions_type_state`<br>`harvest_start_throttle`: Search on `idx_harvest_start_throttle_id` |
 
 ## `advance`
 

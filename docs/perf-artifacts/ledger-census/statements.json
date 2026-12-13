@@ -4991,9 +4991,34 @@
    }
   }
  },
+ "docs/ledger/autumn-harvest-sqlite/runtime/open.toml": {
+  "SqliteRuntime::prepare": {
+   "-- The deferred throttled starts. A bucket admits its rows in `deferred_at`\n-- order, then `id` order.\nCREATE TABLE IF NOT EXISTS harvest_start_throttle (\nid INTEGER PRIMARY KEY AUTOINCREMENT,\nworkflow_name TEXT NOT NULL,\nthrottle_key TEXT NOT NULL,\nbucket_key TEXT NOT NULL,\nworkflow_id TEXT NOT NULL,\ninput TEXT NOT NULL,\nstart_options TEXT NOT NULL,\ndeferred_at INTEGER NOT NULL,\nexpires_at INTEGER -- NULL = no schedule_to_start\n);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_bucket\nON harvest_start_throttle (bucket_key, deferred_at, id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_start_throttle_id\nON harvest_start_throttle (workflow_name, workflow_id);": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   }
+  }
+ },
  "docs/ledger/autumn-harvest-sqlite/schedule.toml": {
   "active_runs": {
-   "SELECT COUNT(*) FROM harvest_executions WHERE schedule_name = ?1 AND state = 'RUNNING' AND cancel_reason IS NULL AND (deadline_at IS NULL OR deadline_at > ?2)": {
+   "SELECT (SELECT COUNT(*) FROM harvest_executions WHERE (workflow_name = ?1 OR schedule_name = ?1) AND state = 'RUNNING' AND cancel_reason IS NULL AND (deadline_at IS NULL OR deadline_at > ?2)) + (SELECT COUNT(*) FROM harvest_start_throttle WHERE workflow_name = ?1 AND (expires_at IS NULL OR expires_at > ?2))": {
     "backend": "sqlite",
     "literals": [
      {}
@@ -5454,6 +5479,13 @@
     "types": {}
    },
    "CREATE INDEX IF NOT EXISTS idx_harvest_executions_schedule ON harvest_executions (schedule_name, state) WHERE schedule_name IS NOT NULL;": {
+    "backend": "sqlite",
+    "literals": [
+     {}
+    ],
+    "types": {}
+   },
+   "CREATE INDEX IF NOT EXISTS idx_harvest_executions_type_state ON harvest_executions (workflow_name, state);": {
     "backend": "sqlite",
     "literals": [
      {}
