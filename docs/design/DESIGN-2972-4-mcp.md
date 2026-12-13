@@ -138,6 +138,29 @@ Three other records read the manifest:
   [phase 2 outcome kinds](DESIGN-2972-2-unknown-outcome.md#54-outcome-kinds)
   hold that rule.
 
+**As built (#3056).**
+
+- `mcp_import::McpTool` is the adapter of one pair. `McpTool::new` applies
+  an entry only when the live definitions match its pins. A definition off
+  its pin applies no entry, so the tool gates at the top cell.
+- A server hint only raises the scope of an entry. `openWorldHint: true`
+  raises it to `External`. `readOnlyHint: false` and
+  `destructiveHint: true` raise a scope below `Write` to `Write`. A missing
+  hint raises nothing, because MCP reads a missing `destructiveHint` as
+  true. No hint changes the class. MCP defines `destructiveHint` apart from
+  compensation, as [section 5.2](#52-export-hints) says for export.
+- A `Residue` grant with no inverse gives `Irreversible`. The adapter does
+  not compensate yet, so the lift keeps every bound at `Irreversible`.
+- The adapter type is the sealed pinned value. `declared_class` reads an
+  adapter whose entry applies as the second trusted basis for R. A wrapper
+  that forwards an adapter is another type, so it gains nothing.
+- A pinned read is not a trusted read yet. The speculative rule (V10) and
+  the Local role need a `HarnessVerified` basis, and V10 also needs
+  `Clean`. An imported tool is `Declared` and never `Clean` (O25). So a
+  draw or a probe under `Enforce` refuses each imported tool, a pinned
+  `ReadOnly` entry included. Admitting a pinned read needs a recorded fact
+  and a change to V10, as question 30 of the hub asks for the Local list.
+
 ### 5.2 Export hints
 
 Both export routes publish `#[workflow(mcp)]` workflows, not agent tools

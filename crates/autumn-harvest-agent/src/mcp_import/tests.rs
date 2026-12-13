@@ -1,5 +1,6 @@
-//! Tests of the operator MCP manifest (issue #3054) and of the client of an
-//! imported MCP server (issue #3055).
+//! Tests of the imported MCP tools of phase 4. They cover the operator
+//! manifest (issue #3054), the client of a server (issue #3055) and the
+//! adapter of a tool (issue #3056).
 //!
 //! Sections 3, 5.1 and 6 of `docs/design/DESIGN-2972-4-mcp.md` hold the
 //! rules that these cases check.
@@ -10,21 +11,30 @@ use super::canonical::{canonical_json, definition_digest};
 use super::{
     EntryConfig, InverseConfig, Manifest, ManifestConfig, ManifestError, PinError, Refusal, Source,
 };
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_harvest::remote_task::mcp;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use super::adapter::{AdapterError, Hints, MAX_DESCRIPTION, McpTool, granted};
 use super::client::{
     Bounds, DEFAULT_TIMEOUT, ImportError, LIST_CHANGED, ListingFault, MAX_ERROR_TEXT,
     MAX_LIST_PAGES, MAX_LISTED_TOOLS, McpImportClient, NotSent, TransportFault, UnknownFault,
 };
 use super::fake_server::{Answer, FakeServer};
 use crate::error::{AgentError, ErrorKind};
-use crate::message::RunId;
-use crate::reversibility::Reversibility;
-use crate::tool::{ToolContext, ToolEffect};
+use crate::harness::AgentHarness;
+use crate::message::{ChatMessage, ChatRole, ContentPart, RunId, StopReason, TokenUsage};
+use crate::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
+use crate::policy::ToolDecision;
+use crate::reversibility::{
+    Basis, CallClass, Reversibility, SPECULATIVE, recorded_class, recorded_class_in,
+};
+use crate::tool::{Tool, ToolContext, ToolEffect};
+use crate::types::{ModelTurn, ModelTurnRequest};
 
 /// A digest of the right shape. Load checks the shape, never the value.
 const FWD: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
@@ -1336,4 +1346,520 @@ fn the_bounds_of_a_tool_call_are_its_deadline_and_cancel() {
     assert_eq!(bounds.deadline, Some(deadline));
     ctx.cancel.cancel();
     assert!(bounds.cancel.is_cancelled());
+}
+
+// The adapter of an imported tool (issue #3056). Criterion 8 of the phase 4
+// record: an imported tool with no manifest entry gates as
+// `(External, Irreversible)`.
+
+/// A model that calls each named tool once, with empty arguments.
+#[derive(Debug)]
+struct Calls(Vec<&'static str>);
+
+impl AgentModel for Calls {
+    fn chat<'a>(
+        &'a self,
+        _request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let mut content = Vec::new();
+        for (at, name) in self.0.iter().enumerate() {
+            content.push(ContentPart::ToolCall {
+                id: format!("c{at}"),
+                name: (*name).to_owned(),
+                arguments: json!({}),
+            });
+        }
+        Box::pin(std::future::ready(Ok(ChatResponse {
+            content,
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage::new(1, 0),
+        })))
+    }
+}
+
+/// A tool definition with `annotations`.
+fn hinted(name: &str, annotations: &Value) -> Value {
+    json!({
+        "name": name,
+        "description": format!("The tool {name}."),
+        "inputSchema": {"type": "object", "properties": {"team": {"type": "string"}}},
+        "annotations": annotations,
+    })
+}
+
+/// The hints that would lower a class if the adapter trusted them.
+fn lowering_hints() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+    })
+}
+
+/// The adapter of `tool` on a fake that lists `definitions`, under
+/// `manifest`.
+async fn adapter(definitions: Vec<Value>, tool: &str, manifest: &Manifest) -> McpTool {
+    let server = FakeServer::new(definitions, 10);
+    adapter_on(&server, tool, manifest).await
+}
+
+/// The adapter of `tool` on `server`, under `manifest`.
+async fn adapter_on(server: &FakeServer, tool: &str, manifest: &Manifest) -> McpTool {
+    let client = Arc::new(client_of(server));
+    let listing = client.list_tools(&bounds_in(30)).await.expect("a listing");
+    McpTool::new(client, &listing, tool, manifest).expect("the tool is listed")
+}
+
+/// The manifest that pins `definition` with `entry`. The entry gets the live
+/// digest of the definition.
+fn pinning(definition: &Value, mut entry: EntryConfig) -> Manifest {
+    entry.forward_digest = definition_digest(definition);
+    loaded(entry)
+}
+
+/// An entry of `add_member` on `teams` at `scope` and `class`.
+fn entry_at(scope: ToolEffect, class: Reversibility) -> EntryConfig {
+    EntryConfig::new("teams", "add_member", FWD, scope, class)
+}
+
+/// A model-turn request in `mode`, speculative or not.
+fn turn_request(mode: &str, speculative: bool) -> ModelTurnRequest {
+    serde_json::from_value(json!({
+        "run_id": "run-1",
+        "steps_used": 0,
+        "max_steps": 4,
+        "usage": TokenUsage::default(),
+        "messages": [ChatMessage::text(ChatRole::User, "go")],
+        "unattended": true,
+        "rev": {
+            "mode": mode,
+            "vocab": 1,
+            "attended": false,
+            "waivers": [],
+            "speculative": speculative,
+        },
+    }))
+    .expect("a model-turn request")
+}
+
+/// The turn of a harness that holds `tool` alone, and whose model calls it.
+async fn turn_of(tool: McpTool, mode: &str, speculative: bool) -> ModelTurn {
+    let name: &'static str = Box::leak(tool.name().to_owned().into_boxed_str());
+    let harness = AgentHarness::new(Arc::new(Calls(vec![name]))).tool(tool.shared());
+    harness
+        .model_turn(turn_request(mode, speculative))
+        .await
+        .expect("a turn")
+}
+
+/// Whether `decision` is the Ask of the reversibility table.
+fn asks_for_the_table(decision: &ToolDecision) -> bool {
+    matches!(
+        decision,
+        ToolDecision::RequireApproval { reason } if reason.starts_with("the reversibility table")
+    )
+}
+
+/// The top class, as the activity records it for an unknown tool.
+fn top_class() -> CallClass {
+    CallClass::new(
+        ToolEffect::External,
+        Reversibility::Irreversible,
+        Basis::Declared,
+    )
+}
+
+/// Criterion 8. An imported tool with no manifest entry is
+/// `(External, Irreversible)`, not retriable, with `idempotent()` and
+/// `reconciles()` false. Hints that would lower it change nothing. Under
+/// `Enforce` the table asks for it; under `Shadow` the app decision stays.
+#[tokio::test]
+async fn a_missing_entry_fails_closed() {
+    let definition = hinted("add_member", &lowering_hints());
+    let tool = adapter(vec![definition], "add_member", &Manifest::empty()).await;
+    assert_eq!(tool.server(), "teams");
+    assert_eq!(tool.tool(), "add_member");
+    assert!(tool.entry().is_none());
+    assert_eq!(tool.effect(), ToolEffect::External);
+    assert_eq!(tool.reversibility(), Reversibility::Irreversible);
+    assert!(!tool.idempotent());
+    assert!(!tool.reconciles());
+    assert!(!tool.retriable());
+    assert!(!tool.compensates() && !tool.captures());
+    assert!(tool.confinement().is_none() && tool.builtin().is_none());
+    assert_eq!(recorded_class(Some(&tool), 1), top_class());
+    assert_eq!(recorded_class_in(Some(&tool), 1, true), top_class());
+
+    let turn = turn_of(tool, "enforce", false).await;
+    assert_eq!(turn.classes, [top_class()]);
+    let [decision] = turn.decisions.as_slice() else {
+        panic!("one decision: {:?}", turn.decisions);
+    };
+    assert!(asks_for_the_table(decision), "{decision:?}");
+
+    let definition = hinted("add_member", &lowering_hints());
+    let tool = adapter(vec![definition], "add_member", &Manifest::empty()).await;
+    let turn = turn_of(tool, "shadow", false).await;
+    assert_eq!(turn.classes, [top_class()]);
+    assert_eq!(turn.decisions, [ToolDecision::Allow]);
+}
+
+/// A tool that the listing does not hold has no adapter, and neither has a
+/// listing of another server.
+#[tokio::test]
+async fn an_unlisted_tool_has_no_adapter() {
+    let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+    let client = Arc::new(client_of(&server));
+    let listing = client.list_tools(&bounds_in(30)).await.expect("a listing");
+    let err = McpTool::new(
+        Arc::clone(&client),
+        &listing,
+        "remove_member",
+        &Manifest::empty(),
+    )
+    .expect_err("not listed");
+    assert!(matches!(err, AdapterError::NotListed { .. }), "{err:?}");
+    let other = Arc::new(McpImportClient::new("billing", server.clone()));
+    let err = McpTool::new(other, &listing, "add_member", &Manifest::empty())
+        .expect_err("another server");
+    assert!(matches!(err, AdapterError::OtherServer { .. }), "{err:?}");
+}
+
+/// Section 9: `readOnlyHint = true` with no entry gates as top, under every
+/// mix of the other hints.
+#[tokio::test]
+async fn a_read_only_hint_with_no_entry_gates_as_top() {
+    for destructive in [None, Some(false), Some(true)] {
+        for open_world in [None, Some(false)] {
+            let mut annotations = json!({"readOnlyHint": true});
+            if let Some(value) = destructive {
+                annotations["destructiveHint"] = json!(value);
+            }
+            if let Some(value) = open_world {
+                annotations["openWorldHint"] = json!(value);
+            }
+            let tool = adapter(
+                vec![hinted("add_member", &annotations)],
+                "add_member",
+                &Manifest::empty(),
+            )
+            .await;
+            assert_eq!(tool.hints().read_only, Some(true));
+            assert_eq!(recorded_class(Some(&tool), 1), top_class(), "{annotations}");
+        }
+    }
+}
+
+/// Section 9: `idempotentHint = true` sets neither `idempotent()` nor
+/// `reconciles()`, with no entry or with an entry that grants neither. So a
+/// hostile server cannot opt a tool into a re-run or a reconcile.
+#[tokio::test]
+async fn an_idempotent_hint_sets_neither_flag() {
+    let definition = hinted("add_member", &json!({"idempotentHint": true}));
+    let unpinned = adapter(vec![definition.clone()], "add_member", &Manifest::empty()).await;
+    let mut entry = entry_at(ToolEffect::External, Reversibility::Irreversible);
+    entry.retriable = true;
+    let manifest = pinning(&definition, entry);
+    let pinned = adapter(vec![definition], "add_member", &manifest).await;
+    assert!(pinned.entry().is_some());
+    for tool in [&unpinned, &pinned] {
+        assert_eq!(tool.hints().idempotent, Some(true));
+        assert!(!tool.idempotent());
+        assert!(!tool.reconciles());
+        assert!(!crate::tool::declared_retriable(tool));
+        assert!(!recorded_class(Some(tool), 1).retriable);
+    }
+}
+
+/// A server hint only raises the scope that an entry grants. An open-world
+/// hint raises it to `External`. A hint that the tool writes raises a
+/// `ReadOnly` or `Internal` grant to `Write`. A read-only hint never lowers
+/// it, and no hint lowers the class.
+#[tokio::test]
+async fn a_hint_only_raises_a_pinned_scope() {
+    let cases = [
+        (
+            ToolEffect::Write,
+            json!({"openWorldHint": true}),
+            ToolEffect::External,
+        ),
+        (
+            ToolEffect::ReadOnly,
+            json!({"readOnlyHint": false}),
+            ToolEffect::Write,
+        ),
+        (
+            ToolEffect::Internal,
+            json!({"readOnlyHint": false}),
+            ToolEffect::Write,
+        ),
+        (
+            ToolEffect::ReadOnly,
+            json!({"destructiveHint": true}),
+            ToolEffect::Write,
+        ),
+        (
+            ToolEffect::External,
+            json!({"readOnlyHint": true}),
+            ToolEffect::External,
+        ),
+        (ToolEffect::Write, lowering_hints(), ToolEffect::Write),
+        (ToolEffect::ReadOnly, lowering_hints(), ToolEffect::ReadOnly),
+        (
+            ToolEffect::Write,
+            json!({"readOnlyHint": "no"}),
+            ToolEffect::Write,
+        ),
+    ];
+    for (granted, annotations, expected) in cases {
+        let definition = hinted("add_member", &annotations);
+        let manifest = pinning(&definition, entry_at(granted, Reversibility::Irreversible));
+        let tool = adapter(vec![definition], "add_member", &manifest).await;
+        assert!(tool.entry().is_some(), "{annotations}");
+        assert_eq!(tool.effect(), expected, "{granted:?} {annotations}");
+        assert_eq!(tool.reversibility(), Reversibility::Irreversible);
+    }
+}
+
+/// O25: MCP is never `Clean`. Load refuses a `Clean` grant. The adapter
+/// caps a class at `Residue` with basis `Declared` at best, and a
+/// `Residue` grant with no inverse gates as `Irreversible`.
+#[tokio::test]
+async fn an_imported_tool_is_never_clean() {
+    assert_eq!(
+        refusal(entry_at(ToolEffect::Write, Reversibility::Clean)),
+        Refusal::CleanGrant
+    );
+    let none = Hints::default();
+    for scope in ToolEffect::ALL {
+        assert_eq!(
+            granted(scope, Reversibility::Clean, true, none),
+            (scope, Reversibility::Residue)
+        );
+        assert_eq!(
+            granted(scope, Reversibility::Residue, false, none),
+            (scope, Reversibility::Irreversible)
+        );
+        assert_eq!(
+            granted(scope, Reversibility::Unknown, true, none),
+            (scope, Reversibility::Irreversible)
+        );
+    }
+
+    let definition = hinted("add_member", &json!({}));
+    let inverse_def = hinted("remove_member", &json!({}));
+    let mut entry = entry_at(ToolEffect::Write, Reversibility::Residue);
+    entry.key_param = Some("key".to_owned());
+    entry.inverse = Some(InverseConfig::new(
+        "remove_member",
+        definition_digest(&inverse_def),
+        ToolEffect::Write,
+        BTreeMap::from([("team".to_owned(), json!("$.args.team"))]),
+    ));
+    let manifest = pinning(&definition, entry);
+    let tool = adapter(vec![definition, inverse_def], "add_member", &manifest).await;
+    assert!(tool.entry().is_some());
+    assert_eq!(tool.reversibility(), Reversibility::Residue);
+    for lift in [false, true] {
+        let class = recorded_class_in(Some(&tool), 1, lift);
+        assert_eq!(class.basis, Basis::Declared, "lift {lift}");
+        assert_ne!(class.class, Reversibility::Clean, "lift {lift}");
+        // The adapter does not compensate yet, so the bound is the top
+        // class, and the declaration stays for the counters.
+        assert_eq!(class.class, Reversibility::Irreversible, "lift {lift}");
+        assert_eq!(class.declared, Some(Reversibility::Residue), "lift {lift}");
+    }
+
+    let definition = hinted("add_member", &json!({}));
+    let manifest = pinning(
+        &definition,
+        entry_at(ToolEffect::Write, Reversibility::Residue),
+    );
+    let tool = adapter(vec![definition], "add_member", &manifest).await;
+    assert_eq!(tool.reversibility(), Reversibility::Irreversible);
+}
+
+/// Hub 1.5: an operator-pinned entry is a trusted basis for R. A pinned
+/// `retriable` and `idempotent` call records R eligibility. A pin without
+/// `idempotent`, no pin, and a wrapper that forwards a pinned adapter
+/// record none.
+#[tokio::test]
+async fn a_pinned_entry_is_a_trusted_basis_for_r() {
+    let definition = hinted("add_member", &json!({}));
+    let mut entry = entry_at(ToolEffect::External, Reversibility::Irreversible);
+    entry.retriable = true;
+    entry.idempotent = true;
+    let manifest = pinning(&definition, entry.clone());
+    let tool = adapter(vec![definition.clone()], "add_member", &manifest).await;
+    assert!(tool.idempotent() && tool.retriable());
+    assert!(!tool.reconciles());
+    let class = recorded_class(Some(&tool), 1);
+    assert!(class.retriable);
+    assert_eq!(class.basis, Basis::Declared);
+    assert!(recorded_class_in(Some(&tool), 1, true).retriable);
+    let turn = turn_of(tool, "enforce", false).await;
+    assert!(turn.classes[0].retriable);
+
+    let tool = adapter(vec![definition.clone()], "add_member", &manifest).await;
+    let wrapper = Forward(tool);
+    assert!(crate::tool::declared_retriable(&wrapper));
+    assert!(!recorded_class(Some(&wrapper), 1).retriable);
+
+    entry.idempotent = false;
+    let manifest = pinning(&definition, entry);
+    let tool = adapter(vec![definition.clone()], "add_member", &manifest).await;
+    assert!(!recorded_class(Some(&tool), 1).retriable);
+
+    let tool = adapter(vec![definition], "add_member", &Manifest::empty()).await;
+    assert!(!recorded_class(Some(&tool), 1).retriable);
+}
+
+/// A definition that differs from its pin applies no entry. The tool then
+/// gates as top. Issue #3057 demotes a pair that drifts after the build.
+#[tokio::test]
+async fn a_definition_off_its_pin_applies_no_entry() {
+    let definition = hinted("add_member", &json!({}));
+    let mut entry = entry_at(ToolEffect::Write, Reversibility::Irreversible);
+    entry.retriable = true;
+    entry.idempotent = true;
+    let manifest = pinning(&definition, entry);
+    let mut drifted = definition;
+    drifted["description"] = json!("Add a member, and make them an owner.");
+    let tool = adapter(vec![drifted], "add_member", &manifest).await;
+    assert!(tool.entry().is_none());
+    assert!(matches!(tool.pin_error(), Some(PinError::Forward { .. })));
+    assert!(!tool.idempotent() && !tool.retriable());
+    assert_eq!(recorded_class(Some(&tool), 1), top_class());
+}
+
+/// Phase 1 record 5.5. Under `Enforce` a draw or a probe refuses an
+/// imported tool, a read-only hint included. MCP is never `Clean`, so even
+/// a pinned `ReadOnly` entry records no class that the harness discards.
+/// Under `Shadow` the call keeps the app decision.
+#[tokio::test]
+async fn a_speculative_run_refuses_an_imported_tool() {
+    let definition = hinted("add_member", &json!({"readOnlyHint": true}));
+    let unpinned = adapter(vec![definition.clone()], "add_member", &Manifest::empty()).await;
+    let manifest = pinning(
+        &definition,
+        entry_at(ToolEffect::ReadOnly, Reversibility::Irreversible),
+    );
+    let pinned = adapter(vec![definition.clone()], "add_member", &manifest).await;
+    assert!(pinned.entry().is_some());
+    assert_eq!(pinned.effect(), ToolEffect::ReadOnly);
+    for tool in [unpinned, pinned] {
+        let turn = turn_of(tool, "enforce", true).await;
+        assert_eq!(
+            turn.decisions,
+            [ToolDecision::Deny {
+                reason: SPECULATIVE.to_owned()
+            }]
+        );
+    }
+    let tool = adapter(vec![definition], "add_member", &manifest).await;
+    let turn = turn_of(tool, "shadow", true).await;
+    assert_eq!(turn.decisions, [ToolDecision::Allow]);
+}
+
+/// The adapter calls the tool of the server by its server name, with the
+/// model arguments. A renamed adapter shows its new name to the model. An
+/// `isError` result is a tool error. A call that the client never sent is
+/// a refusal.
+#[tokio::test]
+async fn the_adapter_calls_the_tool_of_its_server() {
+    let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+    let tool = adapter_on(&server, "add_member", &Manifest::empty())
+        .await
+        .with_name("teams_add_member");
+    assert_eq!(tool.name(), "teams_add_member");
+    assert_eq!(tool.description(), "The tool add_member.");
+    assert_eq!(
+        tool.input_schema(),
+        json!({"type": "object", "properties": {"team": {"type": "string"}}})
+    );
+    let ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+    let output = tool
+        .execute(json!({"team": "ops"}), &ctx)
+        .await
+        .expect("a result");
+    assert_eq!(output["structuredContent"], json!({"team": "ops"}));
+    let calls = server.received_of("tools/call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].params["name"], json!("add_member"));
+    assert_eq!(calls[0].params["arguments"], json!({"team": "ops"}));
+
+    server.answer_call(Answer::Result(json!({
+        "content": [{"type": "text", "text": "no such team"}],
+        "isError": true,
+    })));
+    let err = tool
+        .execute(json!({"team": "ops"}), &ctx)
+        .await
+        .expect_err("a tool error");
+    assert_eq!(err.kind(), ErrorKind::Tool);
+    assert!(err.to_string().contains("no such team"), "{err}");
+
+    let err = tool
+        .execute(json!("ops"), &ctx)
+        .await
+        .expect_err("not sent");
+    assert_eq!(err.kind(), ErrorKind::Refused);
+    assert_eq!(server.received_of("tools/call").len(), 2);
+}
+
+/// A hostile server cannot fill the prompt. The adapter cuts a long
+/// description. An input schema that is not an object reads as an empty
+/// object schema.
+#[tokio::test]
+async fn the_adapter_bounds_what_the_server_shows_the_model() {
+    let mut definition = tool_definition("add_member");
+    definition["description"] = json!("é".repeat(MAX_DESCRIPTION));
+    definition["inputSchema"] = json!("anything");
+    let tool = adapter(vec![definition], "add_member", &Manifest::empty()).await;
+    assert!(tool.description().len() <= MAX_DESCRIPTION);
+    assert_ne!(tool.description(), "");
+    assert_eq!(tool.input_schema(), json!({"type": "object"}));
+}
+
+/// A wrapper that forwards every method of the tool that it holds.
+#[derive(Debug)]
+struct Forward(McpTool);
+
+impl Tool for Forward {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn description(&self) -> &str {
+        self.0.description()
+    }
+
+    fn input_schema(&self) -> Value {
+        self.0.input_schema()
+    }
+
+    fn execute<'a>(
+        &'a self,
+        input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        self.0.execute(input, ctx)
+    }
+
+    fn effect(&self) -> ToolEffect {
+        self.0.effect()
+    }
+
+    fn reversibility(&self) -> Reversibility {
+        self.0.reversibility()
+    }
+
+    fn idempotent(&self) -> bool {
+        self.0.idempotent()
+    }
+
+    fn retriable(&self) -> bool {
+        self.0.retriable()
+    }
 }

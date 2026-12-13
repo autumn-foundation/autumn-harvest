@@ -89,6 +89,16 @@ fn listed(tool: &dyn Tool, list: &[&str]) -> bool {
     entry(tool).is_some_and(|name| list.contains(&name))
 }
 
+/// Whether `tool` rests on one of the two trusted bases for R (hub section
+/// 1.5).
+///
+/// One is a built-in on [`TRUSTED_RETRIABLE`]. The other is an imported
+/// MCP tool whose operator entry applies (issue #3056). Both are sealed
+/// values of this crate, so an app tool and a wrapper match neither.
+fn trusted_r(tool: &dyn Tool) -> bool {
+    listed(tool, &TRUSTED_RETRIABLE) || crate::mcp_import::pinned(tool)
+}
+
 /// Whether `tool` is a built-in on [`LOCAL_BY_NAME`].
 ///
 /// An app tool of the same name is not, and neither is a tool that wraps
@@ -141,9 +151,9 @@ fn ground(tool: &dyn Tool, confined: bool) -> Basis {
 ///   [`Tool::reversibility`]. The kernel applies the clamp, so the class
 ///   stays as declared.
 /// - The basis follows the fixed lists and the sealed markers.
-/// - `retriable` holds only for a built-in on [`TRUSTED_RETRIABLE`] that
-///   declares both `retriable` and `idempotent`. An app tool records
-///   `false`.
+/// - `retriable` holds only for a built-in on [`TRUSTED_RETRIABLE`], or an
+///   imported MCP tool whose operator entry applies, that declares both
+///   `retriable` and `idempotent`. An app tool records `false`.
 /// - `confined` holds only for a tool with a `Confined` value of its own.
 /// - `declared` is `None`, because the class equals the declaration.
 ///
@@ -175,7 +185,7 @@ pub fn declared_class(tool: &dyn Tool) -> CallClass {
         scope: tool.effect(),
         class,
         basis,
-        retriable: trusted_retriable(listed(tool, &TRUSTED_RETRIABLE), declared_retriable(tool)),
+        retriable: trusted_retriable(trusted_r(tool), declared_retriable(tool)),
         confined,
         declared: None,
     }
