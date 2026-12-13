@@ -107,7 +107,8 @@ pub struct CompensateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub park: Option<UndoPark>,
     /// The caller runs a readback when the status asks for one (issue
-    /// #3042). Only the first compensate of a live run sets it. The harness
+    /// #3042). Only the first compensate of a token sets it, in a live
+    /// undo and in the post-terminal run. The readback itself does not. The harness
     /// then keeps the remote copies of an unfenced `NotLanded`, so the
     /// readback can still restore a late landing. A request without it
     /// writes no field, so its bytes do not change.
@@ -189,6 +190,13 @@ pub struct Compensated {
     /// is not parked writes no field, so its bytes do not change.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parked: bool,
+    /// Whether the harness kept the remote copies for a readback (issue
+    /// #3042). It holds only when the request set `readback_follows` and
+    /// the status is an unfenced `NotLanded`. The caller then reads the
+    /// target again before it settles the token. A result without it
+    /// writes no field, so its bytes do not change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readback: bool,
 }
 
 impl Compensated {
@@ -198,6 +206,7 @@ impl Compensated {
         Self {
             status,
             parked: false,
+            readback: false,
         }
     }
 
@@ -208,6 +217,7 @@ impl Compensated {
         Self {
             status: CompensationStatus::NeedsAuthorization,
             parked: true,
+            readback: false,
         }
     }
 

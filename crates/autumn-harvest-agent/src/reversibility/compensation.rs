@@ -217,9 +217,15 @@ pub struct CompensationReport {
     /// The recorded status of each call, the carried fold included.
     #[serde(default)]
     pub statuses: Vec<Settled>,
-    /// The compensate activities that this run scheduled.
+    /// The compensate activities that this run scheduled, each readback
+    /// included.
     #[serde(default)]
     pub compensations: u32,
+    /// The status of each readback that this run ran (issue #3042). A
+    /// readback never changes the fold, so `statuses` keeps the status
+    /// that settled the token. A report with no readback writes no field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readbacks: Vec<Settled>,
 }
 
 /// The input of the admission activity (issue #3048). It holds refs only.

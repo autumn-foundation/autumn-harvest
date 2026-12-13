@@ -52,7 +52,8 @@ impl AgentHarness {
     /// A status that settles the token deletes the remote copies of its
     /// before-image (issue #3047). These are the copy of the capture and
     /// the copy of the token. The status stays as it is. A request whose
-    /// caller runs a readback keeps them for an unfenced `NotLanded`.
+    /// caller runs a readback keeps them for an unfenced `NotLanded`, and
+    /// the result then sets [`Compensated::readback`].
     ///
     /// # Errors
     ///
@@ -123,7 +124,7 @@ impl AgentHarness {
         let answered = self
             .compensate_forward(&forward.request, &forward.token, attempt, waits)
             .await?;
-        let compensated = match answered {
+        let mut compensated = match answered {
             Answered::Done(compensated) => compensated,
             Answered::Asked(asked) => {
                 self.ask_person(&request, &forward.request, *asked, caller)
@@ -150,6 +151,9 @@ impl AgentHarness {
                 tracing::warn!(root = %request.root, reason = %reason, "a remote copy stays");
             }
         }
+        // The caller reads the flag, so it runs the readback exactly when
+        // the copies stay for it.
+        compensated.readback = readback;
         Ok(compensated)
     }
 

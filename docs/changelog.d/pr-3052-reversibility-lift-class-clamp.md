@@ -94,5 +94,13 @@ failed before it.
   refused. The writer key of an entry is held per text, so the edit took
   the writer of the other entry, and a newest-first undo could report
   success with an entry left behind.
+- The effect activity now records the residue and the irreversible
+  effects that a tool reports. A reported irreversible effect raises the
+  recorded class to `Irreversible`, so the call is no C step. An
+  accepted class from an enforced precondition never lowers that floor.
+- A post-terminal undo now keeps the remote copies of an unfenced
+  `NotLanded` and reads the target again after a timer of
+  `READBACK_SECS`, as a live undo does. A late landing is compensated
+  inside the undo window.
 
 No migration, no new query and no new `WorkflowEvent` variant.

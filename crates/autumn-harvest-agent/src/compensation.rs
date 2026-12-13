@@ -17,12 +17,16 @@
 //! 3. Each pass runs newest first through `agent_tool_compensate`, and
 //!    stops at the first status that is not a success (V22). A token that
 //!    an earlier run settled keeps its status and runs nothing (V20).
-//! 4. With no request left, the run waits on the signal behind a durable
+//! 4. An unfenced `NotLanded` keeps the remote copies of its token, as a
+//!    live undo does (issue #3042). After the passes of an admission the
+//!    run waits one durable timer and reads each such target again. The
+//!    readback compensates a late landing, or the run escalates it.
+//! 5. With no request left, the run waits on the signal behind a durable
 //!    timer to the latest bound that it admitted. At that close it records
 //!    `Expired` for each admitted call that no status settled. The activity
 //!    [`agent_compensation_close`] deletes their remote copies, and the run
 //!    completes.
-//! 5. After [`COMPENSATIONS_PER_RUN`] compensations the run continues as
+//! 6. After [`COMPENSATIONS_PER_RUN`] compensations the run continues as
 //!    new. A pass that the cap cuts goes back to the queue by its named
 //!    call. The input carries the fold, the open calls and the queue.
 //!
@@ -41,14 +45,27 @@ use tokio_util::sync::CancellationToken;
 
 use crate::authorization::{self, AskStep, DEFAULT_AUTHORIZATION_TIMEOUT_SECS, ResumeStep};
 use crate::reversibility::compensation::{Fold, canonical, requested};
-use crate::reversibility::kernel::{Pass, pass_runs, pass_step};
+use crate::reversibility::kernel::{self, Pass, pass_runs, pass_step};
+use crate::reversibility::registry::READBACK_SECS;
 use crate::reversibility::{
     Admission, AdmitPass, AdmitRequest, COMPENSATION_ATTR, COMPENSATIONS_PER_RUN, CallRef,
     CloseRequest, Closed, CompensateRequest, Compensated, CompensationInput, CompensationReport,
-    CompensationStatus, MAX_ADMIT_CALLS, MAX_QUEUED_CALLS, UNDO_REQUEST_TREE, UndoPark,
+    CompensationStatus, MAX_ADMIT_CALLS, MAX_QUEUED_CALLS, Settled, UNDO_REQUEST_TREE, UndoPark,
     undo_authorization_name,
 };
 use crate::workflow::{agent_tool_compensate_info, await_answer, harness};
+
+/// The id prefix of the timer before a readback (issue #3042). The id ends
+/// with the round of the readback in this run.
+const READBACK_TIMER: &str = "agent.compensation.readback";
+
+/// A token whose `NotLanded` waits for a readback (issue #3042).
+struct Due {
+    /// The call of the token.
+    call: CallRef,
+    /// The bound of the token, from its admission.
+    valid_until: Option<Timestamp>,
+}
 
 /// The state of one run of [`agent_compensation`]. Each field is rebuilt
 /// from history on replay, and the continue-as-new input carries it.
@@ -70,6 +87,12 @@ struct TreeRun {
     /// The named calls that a person asked to undo (issue #3050). Their
     /// compensation may wait for the user to connect an account.
     attended: BTreeSet<CallRef>,
+    /// The tokens whose readback is due, in the order of their status.
+    due: Vec<Due>,
+    /// The status of each readback of this run.
+    read_back: Vec<Settled>,
+    /// The readback rounds of this run. Each round has its own timer id.
+    rounds: u32,
 }
 
 impl TreeRun {
@@ -104,6 +127,9 @@ impl TreeRun {
             clock: input.clock,
             compensations: 0,
             attended,
+            due: Vec::new(),
+            read_back: Vec::new(),
+            rounds: 0,
         };
         run.queue(queued);
         run
@@ -214,6 +240,7 @@ impl TreeRun {
             root: self.root.clone(),
             statuses: self.fold.statuses(),
             compensations: self.compensations,
+            readbacks: self.read_back.clone(),
         }
     }
 }
@@ -311,6 +338,9 @@ pub async fn agent_compensation(
         // again, and a settled token keeps its status (V20).
         again.extend(passes.map(|pass| pass.named));
         run.requeue(again);
+        // Each readback runs before the run reads its next request, before
+        // a continue-as-new and before the close. So no input carries one.
+        readbacks(ctx, &mut run).await?;
         if run.compensations >= COMPENSATIONS_PER_RUN {
             let carried = serde_json::to_value(run.carry()).map_err(|err| err.to_string())?;
             ctx.continue_as_new(carried)
@@ -361,10 +391,16 @@ async fn compensate_pass(
             status
         } else {
             run.admit(&step.call, step.valid_until);
-            let (status, activities) = compensate(ctx, &run.root, &step.call, attended).await?;
-            run.compensations = run.compensations.saturating_add(activities);
-            run.record(&step.call, status.clone());
-            status
+            let ended = compensate(ctx, &run.root, &step.call, attended).await?;
+            run.compensations = run.compensations.saturating_add(ended.activities);
+            run.record(&step.call, ended.status.clone());
+            if ended.readback {
+                run.due.push(Due {
+                    call: step.call.clone(),
+                    valid_until: step.valid_until,
+                });
+            }
+            ended.status
         };
         pass = pass_step(pass, status.kernel());
     }
@@ -383,8 +419,24 @@ async fn compensate_pass(
     }
 }
 
+/// The end of the compensation of one token.
+struct TokenRun {
+    /// The status of the last compensate.
+    status: CompensationStatus,
+    /// The compensate activities that ran.
+    activities: u32,
+    /// The harness kept the remote copies for a readback (issue #3042).
+    readback: bool,
+}
+
 /// Run one `agent_tool_compensate` for `call` and read its status. Returns
-/// the status and the number of compensate activities that ran.
+/// the status, the number of compensate activities that ran and whether a
+/// readback is due.
+///
+/// Each request sets `readback_follows`, as the live undo does (issue
+/// #3042). The harness then keeps the remote copies of an unfenced
+/// `NotLanded`, and the result says so. The run reads that target again in
+/// [`readbacks`].
 ///
 /// The inverse runs under the recorded principal of the forward call. When
 /// it raises `authorization_required` and a person asked for the undo
@@ -411,13 +463,15 @@ async fn compensate(
     root: &str,
     call: &CallRef,
     attended: bool,
-) -> Result<(CompensationStatus, u32), String> {
+) -> Result<TokenRun, String> {
     let mut wait = 0;
     let mut activities: u32 = 0;
     loop {
         let parks = authorization::ask_step(wait, attended) == AskStep::Wait;
         let park = parks.then(|| UndoPark::new(wait, DEFAULT_AUTHORIZATION_TIMEOUT_SECS));
-        let request = CompensateRequest::new(root, call.clone()).with_park(park);
+        let request = CompensateRequest::new(root, call.clone())
+            .with_park(park)
+            .with_readback_follows(true);
         let in_doubt = Compensated::new(CompensationStatus::InDoubt);
         let ended = match ctx
             .execute_activity::<_, serde_json::Value>(&agent_tool_compensate_info(), request)
@@ -437,7 +491,11 @@ async fn compensate(
         };
         activities = activities.saturating_add(1);
         if !(ended.parked && parks) {
-            return Ok((ended.status, activities));
+            return Ok(TokenRun {
+                status: ended.status,
+                activities,
+                readback: ended.readback,
+            });
         }
         let name = undo_authorization_name(call, wait);
         let timeout = DEFAULT_AUTHORIZATION_TIMEOUT_SECS;
@@ -445,10 +503,93 @@ async fn compensate(
         match authorization::resume_step(end) {
             ResumeStep::Retry => wait = wait.saturating_add(1),
             ResumeStep::Refuse => {
-                return Ok((CompensationStatus::NeedsAuthorization, activities));
+                return Ok(TokenRun {
+                    status: CompensationStatus::NeedsAuthorization,
+                    activities,
+                    readback: false,
+                });
             }
         }
     }
+}
+
+/// The wait before a readback at `now`, in whole seconds (issue #3042).
+///
+/// It is [`READBACK_SECS`], as in a live undo, while a token of `due` has
+/// an open bound or no bound. One timer serves each due token. So a bound
+/// that comes sooner never shortens it. A shorter wait would read the other
+/// targets before a late forward lands. It also gains nothing for its own
+/// token: a readback at or after the bound gives `Expired`. When each bound
+/// has passed, the wait is zero, because each readback gives `Expired`.
+fn readback_wait(now: Timestamp, due: &[Due]) -> u64 {
+    for entry in due {
+        if entry.valid_until.is_none_or(|until| until > now) {
+            return READBACK_SECS;
+        }
+    }
+    0
+}
+
+/// Run each readback that is due (issue #3042).
+///
+/// A `NotLanded` of a token with no remote fence proves nothing for good,
+/// because a late forward can still land. The run waits one durable timer
+/// of [`readback_wait`], then runs `agent_tool_compensate` again for each
+/// due token. That request keeps no copy, so a status that settles the
+/// token deletes them. A late landing is compensated. Any status that is
+/// not a success escalates: the run logs it as a warning for a person.
+///
+/// The fold keeps the status that settled the token, so no pass and no
+/// later run compensates it again (V20). The admission reads the readback
+/// in this history too, and the fold keeps the earlier status.
+///
+/// # Errors
+///
+/// Returns the engine error of the timer or of a cancel.
+async fn readbacks(ctx: &WorkflowContext, run: &mut TreeRun) -> Result<(), String> {
+    let due = std::mem::take(&mut run.due);
+    if due.is_empty() {
+        return Ok(());
+    }
+    let wait = readback_wait(ctx.system_now(), &due);
+    if wait > 0 {
+        ctx.timer(&format!("{READBACK_TIMER}:{}", run.rounds), wait)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
+    run.rounds = run.rounds.saturating_add(1);
+    for entry in due {
+        let request = CompensateRequest::new(run.root.clone(), entry.call.clone());
+        let status = match ctx
+            .execute_activity::<_, serde_json::Value>(&agent_tool_compensate_info(), request)
+            .await
+        {
+            Ok(result) => serde_json::from_value::<Compensated>(result)
+                .map_or(CompensationStatus::InDoubt, |done| done.status),
+            Err(
+                HarvestError::ActivityFailed { .. }
+                | HarvestError::Timeout { .. }
+                | HarvestError::PayloadTooLarge { .. }
+                | HarvestError::PayloadTooDeep { .. },
+            ) => CompensationStatus::InDoubt,
+            Err(other) => return Err(other.to_string()),
+        };
+        run.compensations = run.compensations.saturating_add(1);
+        if kernel::compensated(status.kernel()) {
+            tracing::info!(call = ?entry.call, status = ?status, "a readback settled a call");
+        } else {
+            tracing::warn!(
+                call = ?entry.call,
+                status = ?status,
+                "a readback needs a person: a late landing may stay"
+            );
+        }
+        run.read_back.push(Settled::new(entry.call, status));
+    }
+    // The timer and the readbacks took time. The next wait reads the clock
+    // here, so it still ends at the close.
+    run.clock = Some(ctx.system_now());
+    Ok(())
 }
 
 /// Close the run (issue #3033). Each admitted call that no status settled
@@ -535,6 +676,37 @@ mod tests {
     use super::*;
 
     const EXEC: &str = "0190f5a8-0000-7000-8000-000000000001";
+
+    /// Issue #3042. The readback waits [`READBACK_SECS`], as in a live
+    /// undo, while any due token has an open bound. A token whose bound
+    /// comes sooner never shortens the wait of another token. Only a list
+    /// whose bounds all passed waits nothing, because each such readback
+    /// gives `Expired`.
+    #[test]
+    fn the_readback_waits_inside_the_undo_window() {
+        let now = Timestamp::from_second(1_000_000).expect("a valid time");
+        let call = CallRef::new(EXEC, 2, "w2");
+        let due = |secs: Option<i64>| Due {
+            call: call.clone(),
+            valid_until: secs
+                .map(|secs| now + autumn_harvest::jiff::SignedDuration::from_secs(secs)),
+        };
+        assert_eq!(readback_wait(now, &[due(None)]), READBACK_SECS);
+        assert_eq!(readback_wait(now, &[due(Some(7_200))]), READBACK_SECS);
+        assert_eq!(readback_wait(now, &[due(Some(90))]), READBACK_SECS);
+        assert_eq!(
+            readback_wait(now, &[due(Some(7_200)), due(Some(10))]),
+            READBACK_SECS,
+            "a short bound never cuts the wait of another token"
+        );
+        assert_eq!(
+            readback_wait(now, &[due(Some(-5)), due(Some(7_200))]),
+            READBACK_SECS,
+            "a passed bound never cuts the wait of another token"
+        );
+        assert_eq!(readback_wait(now, &[due(Some(-5)), due(Some(0))]), 0);
+        assert_eq!(readback_wait(now, &[]), 0);
+    }
 
     /// A request that arrives during the close reopens the run, so the run
     /// reads it before it ends. A late payload that names no call ends it.

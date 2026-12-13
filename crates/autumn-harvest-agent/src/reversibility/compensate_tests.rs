@@ -532,5 +532,13 @@ async fn a_not_landed_that_queues_a_readback_keeps_the_remote_copy() {
             discards,
             "{status:?} with a readback to follow: {readback_follows}"
         );
+        // The result says when the copies stay, so the caller runs the
+        // readback exactly then (review fix of issue #3052).
+        assert_eq!(ended.readback, discards == 0, "{status:?}");
+        let wire = serde_json::to_vec(&ended).expect("it encodes");
+        assert!(
+            wire.len() as u64 <= super::MAX_COMPENSATED_BYTES,
+            "{ended:?}"
+        );
     }
 }

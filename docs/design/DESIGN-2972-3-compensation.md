@@ -1216,6 +1216,45 @@ defects. Each fix has a test that failed before it.
   result has no own token.
 - The erasure hook module is inlined in `erase.rs`, so the core module
   count of the SQLite feasibility guard holds.
+- The effect activity dropped the `residue` and the `irreversible`
+  effects of `Executed`. `EffectExtras` now carries both onto
+  `ToolOutcome`, on the post-execute discard too, because the tool ran.
+  A reported irreversible effect survives each compensation. So the
+  recorder raises the live class to `Irreversible`, and the fold reads
+  the call as P, token or not. A reported residue raises a `Clean` class
+  to `Residue`. The raise never lowers a class. It comes before the
+  result cap. A raised class above the bound breaks it, as any live
+  excess does. The fold of a captured call replaces the class with the
+  accepted class (V23). So `fold_accepted` applies the same raise after
+  that. An enforced precondition proves the prior state, not that
+  nothing escaped. Both raises read only whether a report is there. The
+  workflow still never branches on a code. `fit_recorded` cuts a report
+  over one result share to one entry of each list, with an empty code.
+  It cuts any report so before the token and the class, so the fold
+  keeps its floor. The tests are
+  `the_effect_records_the_residue_and_the_irreversible_effects_of_the_tool`,
+  `a_reported_irreversible_effect_keeps_the_call_a_pivot` and
+  `an_outcome_with_a_report_fits_the_result_cap`.
+- The post-terminal run did not set `readback_follows`. So an unfenced
+  `NotLanded` deleted its remote copies at once, and no readback ran. A
+  delayed forward could then land and stay. Each first compensate of
+  `agent_compensation` now sets the flag, as a live undo does. The
+  harness reports the kept copies in `Compensated::readback`, so the run
+  reads a target again exactly when its copies stay. After the passes of
+  an admission the run waits one durable timer, then compensates each
+  such token again. The wait is `READBACK_SECS`, as in a live undo. One
+  timer serves each due token, so a sooner bound never shortens it. A
+  shorter wait would read the other targets before a late landing. The
+  harness gives `Expired` after the bound, so a readback that the wait
+  takes past a bound runs nothing. Only when each bound has passed is
+  the wait zero. The readback runs before
+  the next request, a continue-as-new and the close, so no input carries
+  it. The fold keeps the status that settled the token (V20), and the
+  admission reads the readback of a history the same way.
+  `CompensationReport.readbacks` holds the status of each readback. The
+  tests are `an_unfenced_not_landed_reads_back_before_the_close`,
+  `a_fenced_not_landed_reads_nothing_back` and
+  `the_readback_waits_inside_the_undo_window`.
 
 Known limit (V22 across runs). V22 holds within one run. A tree has one
 serializer, but it compensates the runs of the tree in the order that their

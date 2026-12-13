@@ -352,6 +352,11 @@ pub fn fold_accepted(
     if let (Some(class), Some(accepted), true) = (latest.as_mut(), accepted, ran.is_some()) {
         class.class = accepted;
     }
+    // A report of the tool holds after the accepted class too. An enforced
+    // precondition proves the prior state, not that nothing escaped it.
+    if let Some(outcome) = ran {
+        latest = latest.map(|class| reported_class(class, outcome));
+    }
     let latest = latest.as_ref();
     let token = lifted && ran.is_some_and(|outcome| outcome.undo.is_some());
     let verified = latest.is_some_and(|class| kernel::verified(&class.basis));
@@ -378,6 +383,31 @@ pub fn fold_accepted(
         || excess(bound, reached)
         || reported(reached);
     (role, violation)
+}
+
+/// The class `class` raised by the report of `outcome` (review fix of
+/// issue #3052).
+///
+/// A reported irreversible effect survives each compensation, so the class
+/// is at least `Irreversible`. A reported residue makes it at least
+/// `Residue`. The raise never lowers a class, and `Unknown` stays top.
+///
+/// The activity raises the live class before the result cap. The fold
+/// raises the accepted class again, because an enforced precondition may
+/// lower it. Each reads only whether a report is there, never a code.
+#[must_use]
+pub const fn reported_class(mut class: CallClass, outcome: &ToolOutcome) -> CallClass {
+    let floor = if !outcome.irreversible.is_empty() {
+        Reversibility::Irreversible
+    } else if !outcome.residue.is_empty() {
+        Reversibility::Residue
+    } else {
+        return class;
+    };
+    if class.class.rank() < floor.rank() {
+        class.class = floor;
+    }
+    class
 }
 
 /// Whether a call that ran declared a class below `Irreversible` that the
@@ -1134,6 +1164,58 @@ mod tests {
         assert_eq!(fold(Some(Reversibility::Clean)), (Some(Role::C), false));
         let (_, violation) = fold(Some(Reversibility::Irreversible));
         assert!(violation, "a class above the bound violates");
+    }
+
+    /// Review fix of issue #3052. A reported irreversible effect keeps the
+    /// class of a call that ran at `Irreversible`. An accepted class from an
+    /// enforced precondition never lowers it, so the call reads as P, token
+    /// or not. Above a lower bound it is also a violation. A cap that drops
+    /// the class keeps the floor of the report.
+    #[test]
+    fn a_reported_irreversible_effect_keeps_the_call_a_pivot() {
+        use super::fold_accepted;
+        use crate::reversibility::IrreversibleEffect;
+        let lifted = RevRun {
+            compensation: true,
+            ..run(RevMode::Enforce, true)
+        };
+        let top = CallClass::new(
+            ToolEffect::Write,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        let mut outcome = ran(Some(held()), false);
+        outcome.undo = Some(undo());
+        outcome.irreversible.push(IrreversibleEffect::Delivered {
+            code: "mail_sent".into(),
+        });
+        let clean = Some(Reversibility::Clean);
+        let fold = |bound: &CallClass, outcome: &ToolOutcome| {
+            fold_accepted(
+                Some(bound),
+                &Reached::Ran(outcome),
+                false,
+                lifted,
+                clean,
+                false,
+            )
+        };
+        assert_eq!(fold(&top, &outcome), (Some(Role::P), false));
+        let (role, violation) = fold(&held(), &outcome);
+        assert_eq!(role, Some(Role::P));
+        assert!(violation, "an effect above the bound violates");
+        outcome.class = None;
+        assert_eq!(fold(&held(), &outcome).0, Some(Role::P));
+
+        // A reported residue alone keeps a C step.
+        outcome.irreversible.clear();
+        outcome.class = Some(held());
+        outcome
+            .residue
+            .push(crate::reversibility::Residue::SideChannel {
+                code: "audit_log".into(),
+            });
+        assert_eq!(fold(&held(), &outcome), (Some(Role::C), false));
     }
 
     /// Issue #3052, R19. In a lifted run, a call that ran with no token is

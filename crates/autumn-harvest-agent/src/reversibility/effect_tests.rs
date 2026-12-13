@@ -14,9 +14,9 @@ use crate::error::{AgentError, ErrorKind};
 use crate::harness::AgentHarness;
 use crate::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
 use crate::reversibility::{
-    EFFECT_NOT_OPTED_IN, Executed, GUARD_ON_PLAIN_CALL, Inverse, OutcomeKind,
-    PRECONDITION_WITHOUT_CAPTURE, Precondition, TargetRef, UNKNOWN_PRECONDITION,
-    UNKNOWN_UNDO_INTENT, UndoIntent, UndoToken, Violation,
+    EFFECT_NOT_OPTED_IN, Executed, GUARD_ON_PLAIN_CALL, Inverse, IrreversibleEffect, OutcomeKind,
+    PRECONDITION_WITHOUT_CAPTURE, Precondition, Residue, Reversibility, Role, TargetRef,
+    UNKNOWN_PRECONDITION, UNKNOWN_UNDO_INTENT, UndoIntent, UndoToken, Violation,
 };
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use crate::types::{ToolCallRequest, ToolOutcome};
@@ -302,4 +302,133 @@ async fn a_missing_or_different_echo_records_a_violation() {
     let outcome = effect(&harness(&tool), guarded(None, Some(UndoIntent::Token))).await;
     assert!(outcome.violations.is_empty(), "{outcome:?}");
     assert!(outcome.undo.is_some(), "{outcome:?}");
+}
+
+/// A `Write` tool of class `Residue` that compensates. Each call returns a
+/// token and reports `residue` and `irreversible`.
+#[derive(Debug)]
+struct Reporter {
+    residue: Vec<Residue>,
+    irreversible: Vec<IrreversibleEffect>,
+}
+
+impl Tool for Reporter {
+    fn name(&self) -> &'static str {
+        WRITE
+    }
+
+    fn description(&self) -> &'static str {
+        "Write the target and report what stays."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
+    }
+
+    fn reversibility(&self) -> Reversibility {
+        Reversibility::Residue
+    }
+
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(std::future::ready(Ok(json!("plain"))))
+    }
+
+    fn execute_effect<'a>(
+        &'a self,
+        _input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        let token = UndoToken::new(
+            ctx.effect_key(),
+            TargetRef::new("mail:1").expect("a short target"),
+            Inverse::Restore,
+        );
+        let mut executed = Executed::new(json!("sent")).with_undo(token);
+        for residue in &self.residue {
+            executed = executed.with_residue(residue.clone());
+        }
+        for effect in &self.irreversible {
+            executed = executed.with_irreversible(effect.clone());
+        }
+        Box::pin(std::future::ready(Ok(executed)))
+    }
+}
+
+/// Review fix of issue #3052. The effect activity copies the residue and
+/// the irreversible effects that the tool reports onto the recorded
+/// outcome. A reported irreversible effect survives each compensation, so
+/// the recorded class is `Irreversible`, and the call is no C step.
+#[tokio::test]
+async fn the_effect_records_the_residue_and_the_irreversible_effects_of_the_tool() {
+    let residue = Residue::SideChannel {
+        code: "audit_log".to_owned(),
+    };
+    let delivered = IrreversibleEffect::Delivered {
+        code: "mail_sent".to_owned(),
+    };
+    let cases = [
+        (vec![residue.clone()], Vec::new(), Reversibility::Residue),
+        (
+            vec![residue.clone()],
+            vec![delivered.clone()],
+            Reversibility::Irreversible,
+        ),
+    ];
+    for (reported, irreversible, class) in cases {
+        let tool = Arc::new(Reporter {
+            residue: reported.clone(),
+            irreversible: irreversible.clone(),
+        });
+        let harness = AgentHarness::new(Arc::new(NoModel)).tool(Arc::clone(&tool) as Arc<dyn Tool>);
+        let outcome = effect(&harness, guarded(None, Some(UndoIntent::Token))).await;
+        let at = format!("{irreversible:?}");
+        assert!(!outcome.is_error, "{at} {outcome:?}");
+        assert_eq!(outcome.residue, reported, "{at}");
+        assert_eq!(outcome.irreversible, irreversible, "{at}");
+        let recorded = outcome
+            .class
+            .as_ref()
+            .expect("an opted-in call records a class");
+        assert_eq!(recorded.class, class, "{at}");
+        let role = crate::reversibility::kernel::role_in(Some(recorded), true);
+        let step = if class == Reversibility::Irreversible {
+            Role::P
+        } else {
+            Role::C
+        };
+        assert_eq!(role, step, "{at}");
+        assert!(
+            outcome.undo.is_some(),
+            "the token still undoes the rest: {at}"
+        );
+        // A captured call folds by its accepted class. An enforced
+        // precondition lowers it to `Clean`, but never below the report.
+        let lifted = crate::reversibility::RevRun {
+            mode: crate::reversibility::RevMode::Enforce,
+            vocab: crate::reversibility::BASE_VOCAB,
+            unknown_outcome: true,
+            compensation: true,
+        };
+        let (folded, _) = crate::reversibility::landing::fold_accepted(
+            Some(recorded),
+            &crate::reversibility::landing::Reached::Ran(&outcome),
+            false,
+            lifted,
+            Some(Reversibility::Clean),
+            true,
+        );
+        assert_eq!(folded, Some(step), "the fold keeps the report: {at}");
+    }
 }

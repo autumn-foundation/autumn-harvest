@@ -16,12 +16,13 @@ use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
 use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use serde_json::json;
 
+use super::registry::READBACK_SECS;
 use super::registry_tests::{
     COMPENSATE, Ledger, Rig, Script, answer, calls, harness, scheduled, task,
 };
 use super::{
-    COMPENSATIONS_PER_RUN, CallRef, CompensationReport, CompensationStatus, OpenUndo, Settled,
-    TreeUndoRequest, UNDO_REQUEST_TREE,
+    COMPENSATIONS_PER_RUN, CallRef, CompensateRequest, CompensationReport, CompensationStatus,
+    OpenUndo, Settled, TreeUndoRequest, UNDO_REQUEST_TREE,
 };
 use crate::compensation::agent_compensation_info;
 use crate::harness::AgentHarness;
@@ -386,4 +387,100 @@ async fn a_pass_that_the_result_cap_cuts_goes_on_in_the_next_admission() {
     }
     let events = rt.load_history(run).expect("the history loads");
     assert_replays(small(), run, events).await;
+}
+
+/// The `readback_follows` flag of each compensate that `events` schedule,
+/// in order.
+fn readback_flags(events: &[WorkflowEvent]) -> Vec<bool> {
+    let mut flags = Vec::new();
+    for event in events {
+        if let WorkflowEvent::ActivityScheduled { name, input, .. } = event
+            && name == COMPENSATE
+        {
+            let request: CompensateRequest =
+                serde_json::from_value(input.clone()).expect("a compensate request");
+            flags.push(request.readback_follows);
+        }
+    }
+    flags
+}
+
+/// Issue #3042 on the post-terminal path (review fix of issue #3052). An
+/// unfenced `NotLanded` keeps the remote copies, as a live undo does. The
+/// run waits one readback timer and compensates the late landing before
+/// it closes. The fold keeps `NotLanded`, so no pass runs the token again
+/// (V20). The history replays strictly.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfenced_not_landed_reads_back_before_the_close() {
+    let rig = Rig::new();
+    let model = Script::new(vec![calls(&[("w1", "ledger", json!({}))]), answer()]);
+    let ledger = Arc::new(Ledger {
+        late: vec!["w1"],
+        ..Ledger::default()
+    });
+    let mut rt = rig.runtime(harness(&model, &ledger, &rig.db));
+    let (root, refs, _) = run_source(&mut rt).await;
+    let [w1] = refs.try_into().expect("one call");
+
+    let run = request(&mut rt, root, &[&w1]);
+    let state = rt.run_until_blocked(run).await.expect("it drives");
+    assert!(matches!(state, RunState::WaitingTimer), "{state:?}");
+    assert_eq!(ledger.log(), ["do:w1", "undo:w1"], "the readback waits");
+    // The first drive fires the readback timer, inside the bound of the
+    // token. The run then waits to its close, and the second drive closes
+    // it.
+    let readback = Timestamp::now() + SignedDuration::from_secs(READBACK_SECS.cast_signed() + 60);
+    let state = rt
+        .run_until_blocked_as_of(run, readback)
+        .await
+        .expect("it drives");
+    assert_waits(&state);
+    let ended = close(&mut rt, run).await;
+    assert_eq!(
+        ledger.log(),
+        ["do:w1", "undo:w1", "undo:w1"],
+        "one compensate and one readback"
+    );
+    let events = rt.load_history(run).expect("the history loads");
+    assert_eq!(
+        readback_flags(&events),
+        [true, false],
+        "the first compensate keeps the copies, the readback deletes them"
+    );
+    assert_eq!(status(&ended, &w1), CompensationStatus::NotLanded);
+    assert_eq!(
+        ended.readbacks,
+        [Settled::new(w1, CompensationStatus::Restored)],
+        "the readback restores the late landing"
+    );
+    assert_eq!(ended.compensations, 2);
+    let replay = Script::new(Vec::new());
+    assert_replays(harness(&replay, &ledger, &rig.db), run, events).await;
+}
+
+/// Issue #3042 on the post-terminal path. A fenced token that gives
+/// `NotLanded` needs no readback. The run starts no readback timer, and
+/// the report holds no readback.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fenced_not_landed_reads_nothing_back() {
+    let rig = Rig::new();
+    let model = Script::new(vec![calls(&[("w1", "ledger", json!({}))]), answer()]);
+    let ledger = Arc::new(Ledger {
+        late: vec!["w1"],
+        fenced: vec!["w1"],
+        ..Ledger::default()
+    });
+    let mut rt = rig.runtime(harness(&model, &ledger, &rig.db));
+    let (root, refs, _) = run_source(&mut rt).await;
+    let [w1] = refs.try_into().expect("one call");
+
+    let run = request(&mut rt, root, &[&w1]);
+    let state = rt.run_until_blocked(run).await.expect("it drives");
+    assert_waits(&state);
+    let ended = close(&mut rt, run).await;
+    assert_eq!(ledger.log(), ["do:w1", "undo:w1"], "no readback");
+    let events = rt.load_history(run).expect("the history loads");
+    assert_eq!(readback_flags(&events), [true]);
+    assert_eq!(status(&ended, &w1), CompensationStatus::NotLanded);
+    assert!(ended.readbacks.is_empty(), "{:?}", ended.readbacks);
 }

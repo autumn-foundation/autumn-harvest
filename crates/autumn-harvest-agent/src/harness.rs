@@ -35,16 +35,17 @@ use crate::policy::{
 use crate::refine::{DEFAULT_PROPOSER_TIMEOUT, OverlayProposer};
 use crate::response_cache::{CacheKey, KeyTenant, ResponseCache};
 use crate::reversibility::kernel::{self, CallPath, may_execute, refused_path};
+use crate::reversibility::landing::reported_class;
 use crate::reversibility::outcome::{classified, refusal_trusted, trusted_read};
 use crate::reversibility::{
     Against, BASE_VOCAB, BeforeImage, CAPTURE_FAILED, CAPTURE_LATE_EXPIRY, CAPTURE_REFUSED,
     CAPTURE_TOO_LARGE, CallClass, CaptureRequest, Captured, CeilingRefused, Checked, Dropped,
-    EFFECT_NOT_OPTED_IN, Executed, Fence, Modifiers, OUTCOME_UNKNOWN, OutcomeKind, Precondition,
-    ReconcileRequest, Reconciled, RemoteCopy, RevMode, RevTurn, UndoIntent, UndoToken, Violation,
-    Waiver, WaiverRefused, call_request_refusal, capture_limit, check_capture, check_ceiling,
-    check_reconciled, check_waiver, clamp_token, confined, copy_in_time, echo_holds,
-    effect_request_refusal, fence_capture, recheck, recorded_class, recorded_class_in,
-    routes_to_effect, token_copy, waived, with_run_rules, with_table,
+    EFFECT_NOT_OPTED_IN, Executed, Fence, IrreversibleEffect, Modifiers, OUTCOME_UNKNOWN,
+    OutcomeKind, Precondition, ReconcileRequest, Reconciled, RemoteCopy, Residue, RevMode, RevTurn,
+    UndoIntent, UndoToken, Violation, Waiver, WaiverRefused, call_request_refusal, capture_limit,
+    check_capture, check_ceiling, check_reconciled, check_waiver, clamp_token, confined,
+    copy_in_time, echo_holds, effect_request_refusal, fence_capture, recheck, recorded_class,
+    recorded_class_in, routes_to_effect, token_copy, waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -2028,7 +2029,9 @@ impl AgentHarness {
             outcome.kind = Some(kind);
             outcome.unknown = unknown;
         }
-        outcome.class = live;
+        // A report of the tool raises the class before the cap, so a
+        // dropped report still leaves its class (review fix of #3052).
+        outcome.class = live.map(|class| reported_class(class, &outcome));
         fit_recorded(&mut outcome, self.max_result_bytes);
         if let Some((forward, minted)) = forward.zip(minted) {
             self.discard_unrecorded(&forward, minted, outcome.undo.as_deref(), deadline)
@@ -3531,6 +3534,10 @@ struct EffectExtras {
     /// The remote copy that the token of the tool named, kept after the
     /// token goes (issue #3047).
     minted: Option<RemoteCopy>,
+    /// The residues that the tool reports. They stay after a compensation.
+    residue: Vec<Residue>,
+    /// The irreversible effects that the tool reports.
+    irreversible: Vec<IrreversibleEffect>,
 }
 
 /// What the effect route sent, and what a kept token must match.
@@ -3565,6 +3572,8 @@ impl EffectExtras {
             undo: executed.undo,
             echo: executed.precondition_echo,
             minted,
+            residue: executed.residue,
+            irreversible: executed.irreversible,
         }
     }
 
@@ -3591,7 +3600,13 @@ impl EffectExtras {
     /// A kept token takes the bound of `window` (issues #3033 and #3047).
     /// A window of zero drops it. A token whose remote copy outlives its
     /// bound is dropped, with [`Violation::LateExpiry`].
-    fn apply(self, outcome: &mut ToolOutcome, expect: &Expect<'_>, window: Window) {
+    ///
+    /// The residue and the irreversible effects that the tool reports go
+    /// onto the outcome first (review fix of issue #3052). The tool ran, so
+    /// they hold for each outcome, a refused token or echo included.
+    fn apply(mut self, outcome: &mut ToolOutcome, expect: &Expect<'_>, window: Window) {
+        outcome.residue = std::mem::take(&mut self.residue);
+        outcome.irreversible = std::mem::take(&mut self.irreversible);
         if !echo_holds(expect.sent, self.echo.as_ref()) {
             outcome.violations.push(Violation::PreconditionEcho);
             return;
@@ -3789,20 +3804,36 @@ fn fit_result(text: String, cap: u64) -> String {
 ///
 /// A reported violation is never dropped (issue #3037). Each entry is a
 /// fixed value of a few bytes, and a dropped entry would hide a breach.
+///
+/// A report of residues and irreversible effects keeps a compact form
+/// before any token, class or kind goes (review fix of issue #3052). The
+/// fold reads the floor of the report on the class. Only a cap too small
+/// for the kind also drops the compact form.
 fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
     if cap == 0
         || (outcome.class.is_none()
             && outcome.kind.is_none()
             && outcome.undo.is_none()
+            && outcome.residue.is_empty()
+            && outcome.irreversible.is_empty()
             && outcome.violations.is_empty())
     {
         return;
     }
-    if outcome.undo.as_ref().is_some_and(|undo| {
-        let share = u64::try_from(max_tool_result_bytes(cap)).unwrap_or(u64::MAX);
-        crate::bounds::json_len(undo) > share
-    }) {
+    let share = u64::try_from(max_tool_result_bytes(cap)).unwrap_or(u64::MAX);
+    if outcome
+        .undo
+        .as_ref()
+        .is_some_and(|undo| crate::bounds::json_len(undo) > share)
+    {
         outcome.undo = None;
+    }
+    // A report holds a code of the tool, so its length has no bound. A
+    // report over one share keeps one entry of each list, with no code.
+    let report =
+        crate::bounds::json_len(&outcome.residue) + crate::bounds::json_len(&outcome.irreversible);
+    if report > share {
+        compact_report(outcome);
     }
     loop {
         let excess = crate::bounds::json_len(outcome).saturating_sub(cap);
@@ -3810,6 +3841,9 @@ fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
             return;
         }
         if outcome.content.len() <= TRUNCATED.len() {
+            if compact_report(outcome) {
+                continue;
+            }
             if outcome.undo.take().is_some() {
                 continue;
             }
@@ -3818,6 +3852,11 @@ fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
             }
             if outcome.kind.take().is_some() {
                 outcome.unknown = None;
+                continue;
+            }
+            if !(outcome.residue.is_empty() && outcome.irreversible.is_empty()) {
+                outcome.residue.clear();
+                outcome.irreversible.clear();
                 continue;
             }
             return;
@@ -3829,6 +3868,54 @@ fn fit_recorded(outcome: &mut ToolOutcome, cap: u64) {
             .len()
             .saturating_sub(usize::try_from(excess).unwrap_or(usize::MAX));
         outcome.content = cut_bytes(std::mem::take(&mut outcome.content), keep);
+    }
+}
+
+/// Cut the report of `outcome` to its compact form (review fix of issue
+/// #3052). Returns whether the report changed.
+///
+/// Each list that holds an entry keeps its first entry, with an empty code.
+/// The compact form is a few bytes. It keeps the floor that the report sets
+/// on the class, which the workflow fold reads after an accepted class.
+fn compact_report(outcome: &mut ToolOutcome) -> bool {
+    let residue: Vec<Residue> = outcome
+        .residue
+        .first()
+        .map(bare_residue)
+        .into_iter()
+        .collect();
+    let irreversible: Vec<IrreversibleEffect> = outcome
+        .irreversible
+        .first()
+        .map(bare_effect)
+        .into_iter()
+        .collect();
+    let changed = residue != outcome.residue || irreversible != outcome.irreversible;
+    outcome.residue = residue;
+    outcome.irreversible = irreversible;
+    changed
+}
+
+/// The residue `residue` with an empty code.
+fn bare_residue(residue: &Residue) -> Residue {
+    let code = String::new();
+    match residue {
+        Residue::Observation { .. } => Residue::Observation { code },
+        Residue::Interleaving { .. } => Residue::Interleaving { code },
+        Residue::Capture { .. } => Residue::Capture { code },
+        Residue::Capability { .. } => Residue::Capability { code },
+        Residue::SideChannel { .. } => Residue::SideChannel { code },
+        Residue::Unknown => Residue::Unknown,
+    }
+}
+
+/// The irreversible effect `effect` with an empty code.
+const fn bare_effect(effect: &IrreversibleEffect) -> IrreversibleEffect {
+    match effect {
+        IrreversibleEffect::Delivered { .. } => IrreversibleEffect::Delivered {
+            code: String::new(),
+        },
+        IrreversibleEffect::Unknown => IrreversibleEffect::Unknown,
     }
 }
 
@@ -4153,6 +4240,71 @@ mod tests {
         assert_eq!(bare.undo, None);
     }
 
+    /// The residue and the irreversible effects that a tool reports must not
+    /// push a fitted outcome over the cap (review fix of issue #3052). A
+    /// report that fits one result share stays. A larger one keeps one
+    /// entry of each list, with an empty code. So the fold still reads the
+    /// floor that the report sets on the class.
+    #[test]
+    fn an_outcome_with_a_report_fits_the_result_cap() {
+        use crate::reversibility::{IrreversibleEffect, Residue};
+
+        let class = CallClass::new(
+            ToolEffect::External,
+            Reversibility::Irreversible,
+            Basis::Declared,
+        );
+        for cap in [512, 1024, 4096, DEFAULT_MAX_ACTIVITY_RESULT_BYTES] {
+            let max = max_tool_result_bytes(cap);
+            for unit in ["x", "\u{0}", "\"", "\\"] {
+                for n in [0, 4, max / 8, max, 4 * max] {
+                    let mut outcome = ToolOutcome::ok(fit_result(unit.repeat(max), cap));
+                    outcome.class = Some(class.clone());
+                    outcome.kind = Some(OutcomeKind::Effect);
+                    let residue = vec![Residue::Observation {
+                        code: unit.repeat(n),
+                    }];
+                    let delivered = vec![IrreversibleEffect::Delivered {
+                        code: unit.repeat(n),
+                    }];
+                    let share = u64::try_from(max).unwrap_or(u64::MAX);
+                    let small = json_len(&residue) + json_len(&delivered) <= share;
+                    outcome.residue.clone_from(&residue);
+                    outcome.irreversible.clone_from(&delivered);
+                    fit_recorded(&mut outcome, cap);
+                    let at = format!("{cap} {unit:?} {n}");
+                    assert!(json_len(&outcome) <= cap, "{at}: {}", json_len(&outcome));
+                    if small {
+                        assert_eq!(outcome.residue, residue, "{at}");
+                        assert_eq!(outcome.irreversible, delivered, "{at}");
+                    } else {
+                        let code = String::new();
+                        let bare = vec![Residue::Observation { code: code.clone() }];
+                        assert_eq!(outcome.residue, bare, "{at}");
+                        let bare = vec![IrreversibleEffect::Delivered { code }];
+                        assert_eq!(outcome.irreversible, bare, "{at}");
+                    }
+                    assert_eq!(outcome.class.as_ref(), Some(&class), "{at}");
+                    assert_eq!(outcome.kind, Some(OutcomeKind::Effect), "{at}");
+                }
+            }
+        }
+        // A long list keeps its first entry only.
+        let mut outcome = ToolOutcome::ok("done");
+        outcome.kind = Some(OutcomeKind::Effect);
+        for code in ["a", "b", "c"] {
+            outcome.residue.push(Residue::SideChannel {
+                code: code.repeat(400),
+            });
+        }
+        fit_recorded(&mut outcome, 1024);
+        let bare = vec![Residue::SideChannel {
+            code: String::new(),
+        }];
+        assert_eq!(outcome.residue, bare);
+        assert_eq!(outcome.irreversible, Vec::new());
+    }
+
     /// A tool token counts only after the checks of a reconcile token: a
     /// known version, the forward key and a valid target. A remote fence
     /// claim must equal the fence that the sent precondition proves. Any
@@ -4224,6 +4376,8 @@ mod tests {
                 undo: Some(Box::new(token)),
                 echo: sent.clone(),
                 minted: None,
+                residue: Vec::new(),
+                irreversible: Vec::new(),
             };
             let mut outcome = ToolOutcome::ok("done");
             let expect = Expect {
