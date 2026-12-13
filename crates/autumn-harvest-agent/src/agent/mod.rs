@@ -44,7 +44,6 @@ pub mod wake;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use autumn_harvest::entity::{ENTITY_OP_SIGNAL, Entity, EntityMessage, Wake};
@@ -1394,6 +1393,11 @@ pub struct AgentState {
     /// takes a checkpoint after the op, so no snapshot holds it.
     #[serde(skip)]
     pub(crate) reload_requested: bool,
+    /// The readbacks that the segments of the op in flight queued. The op
+    /// runs them after its reply and its delivery, so no snapshot holds
+    /// them.
+    #[serde(skip)]
+    pub(crate) due_readbacks: DueReadbacks,
 }
 
 /// Whether `value` is 0. A serde skip predicate.
@@ -1547,9 +1551,6 @@ struct AgentRun<'a> {
     overlays: bool,
     /// The mandate and the peers of the agent, when the profile has a mandate.
     member: Option<Member>,
-    /// The readbacks that the segments of the op in flight queued. The op
-    /// runs them after its reply and its delivery.
-    readbacks: Mutex<DueReadbacks>,
 }
 
 /// Read the profile of `id` and discover its peers, through recorded
@@ -1584,7 +1585,6 @@ async fn load_run(ctx: &WorkflowContext, id: Result<AgentId, String>) -> AgentRu
         profile,
         overlays,
         member,
-        readbacks: Mutex::default(),
     }
 }
 
@@ -1599,11 +1599,6 @@ fn boxed_load_run(
     id: Result<AgentId, String>,
 ) -> Pin<Box<impl Future<Output = AgentRun<'_>>>> {
     Box::pin(load_run(ctx, id))
-}
-
-/// Lock the readbacks of an op. A poisoned lock still holds a whole set.
-fn lock_readbacks(readbacks: &Mutex<DueReadbacks>) -> MutexGuard<'_, DueReadbacks> {
-    readbacks.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The durable agent workflow. The workflow id is the [`AgentId`].
@@ -1734,7 +1729,7 @@ impl AgentRun<'_> {
         // The readbacks wait after the reply and the delivery of the op, so
         // no sender waits on them. The snapshot of the state comes after
         // them.
-        let due = std::mem::take(&mut *lock_readbacks(&self.readbacks));
+        let due = std::mem::take(&mut state.due_readbacks);
         if let Err(err) = Box::pin(readbacks(self.ctx, &due)).await {
             fail(&mut state, &err);
         }
@@ -1773,11 +1768,6 @@ impl AgentRun<'_> {
         state.last_active_ms = Some(now);
         self.publish(&state, profile, state.status.name(), now);
         Ok(state)
-    }
-
-    /// Keep the readbacks `due` of a segment until the op ends.
-    fn queue_readbacks(&self, due: DueReadbacks) {
-        lock_readbacks(&self.readbacks).append(due);
     }
 
     /// Read the profile of the kind again, as the next run reads it. A
@@ -2743,7 +2733,8 @@ impl AgentRun<'_> {
         let result = boxed_run_segment(self.ctx, run, &mut progress, &mut tree, input).await;
         // The fold drops the readback queue, so the op takes it first. A
         // failed op takes it too, because the agent lives on.
-        self.queue_readbacks(DueReadbacks::take(&mut tree, &run_id));
+        let due = DueReadbacks::take(&mut tree, &run_id);
+        state.due_readbacks.append(due);
         // The tree of the op ends here, a failed op included (issue #3009).
         metrics::emit(self.ctx, tree.mode.mode, &tree.rev);
         let seed = fold_segment(&mut state, &mut progress, tree);

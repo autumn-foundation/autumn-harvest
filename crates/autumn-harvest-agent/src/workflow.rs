@@ -3899,7 +3899,7 @@ async fn end_readbacks(ctx: &WorkflowContext, tree: &mut Tree, run_id: &str) -> 
 /// A durable op takes them before its tree folds, because the fold drops
 /// the queue. The op runs them after its reply and its delivery, before
 /// the snapshot of its state.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DueReadbacks {
     /// The run id of the first take. It names the timer.
     run_id: String,
