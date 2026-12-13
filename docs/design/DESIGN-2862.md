@@ -49,17 +49,17 @@ The tapes live in the CLI crate. They are pure and in-memory.
 | # | How to make it harmful | Mitigation |
 |---|------------------------|------------|
 | R1 | Clamp the instant but not the reported offset. The shedder then sees a fresh sample, and the tracker sees a stale one. | Clamp the offset once, at input. The tracker and the engine read the same value. |
-| R2 | A horizon instant overflows on some platform. | The clock finds the largest instant that fits, and saturates there. No add panics. |
+| R2 | A horizon instant overflows on some platform. | The clock halves the horizon until it fits, and saturates there. No add panics. |
 | R3 | A claim lag changes the result for a lag of zero. | `replay` and `sweep` call the lagged forms with zero. The old unit tests stay unchanged. |
 | R4 | A rejected trigger counts as collapsed. | `collapsed` subtracts the rejected count. A property checks the sum. |
 | R5 | `capped` changes for a normal run. | Both forms agree below the horizon. A property checks `capped` against the trailing edge. |
-| R6 | A new public field breaks a caller. | The tapes are one week old. Only their own tests build a report. |
+| R6 | A new public field breaks a caller. | No caller outside the tape tests builds a report. |
 
 ### 0.4 Six thinking hats
 
 | Hat | Notes |
 |-----|-------|
-| White | Five edges. Two panics, one doc gap, one model gap, one admission gap. No production caller. |
+| White | Five edges. One panic in two tapes, one doc gap, one model gap, one admission gap, one far run before its trigger. No production caller. |
 | Red | A tool that panics on input, or reports a run before its trigger, loses trust. |
 | Black | More public surface: two functions and two fields. A claim lag is a model, not a measure. |
 | Yellow | Sibling tapes agree on the horizon and the tie rule. The lag bounds the poll effect. |

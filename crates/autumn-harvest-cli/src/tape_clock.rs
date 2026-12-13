@@ -26,7 +26,8 @@ pub fn saturate(offset: Duration) -> Duration {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TapeClock {
     base: Instant,
-    /// The instant of the horizon, or the last instant that the platform holds.
+    /// The instant of the horizon, or the first halving of it that the
+    /// platform holds.
     end: Instant,
 }
 
@@ -42,6 +43,8 @@ impl TapeClock {
     }
 
     /// The instant of `offset`. An offset past the horizon saturates.
+    ///
+    /// A platform that cannot hold the horizon saturates earlier.
     pub(crate) fn instant(&self, offset: Duration) -> Instant {
         self.base
             .checked_add(saturate(offset))

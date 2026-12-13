@@ -177,7 +177,7 @@ impl ShedReport {
 ///
 /// The `sample_interval` sets the stale bound. The replay clamps it as
 /// [`LoadShedConfig::with_sample_interval`] does. The samples and the starts
-/// may come in any order. The replay sorts them by offset first. Samples at
+/// may come in any order. The replay sorts them by offset. Samples at
 /// the same offset keep their order on the tape. The report holds each offset
 /// after the clamp to the tape horizon.
 #[must_use]

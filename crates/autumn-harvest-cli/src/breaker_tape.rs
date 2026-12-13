@@ -13,9 +13,9 @@
 //! - A call that starts inside an outage fails with a retryable error. Any
 //!   other call succeeds.
 //! - A call completes at the instant that it starts.
-//! - An offset past [`TAPE_HORIZON`] saturates to it, as in the debounce
-//!   tape.
-//!   That holds for each call and for each outage bound.
+//! - A call offset or an outage bound past [`TAPE_HORIZON`] saturates to it,
+//!   as in the debounce tape. So an outage ends at the horizon at the latest,
+//!   and a call at the horizon is healthy.
 //!
 //! The replay drives the production [`CircuitBreakerRegistry`], not a copy of
 //! its rules. So the tape shows the real trip, probe and recovery behavior,

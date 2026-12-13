@@ -1,8 +1,8 @@
 ## Tape rough edges (issue #2862)
 
 The Snag report in issue #2862 lists five rough edges in the replay tapes.
-This change closes all five. The tapes stay pure and in-memory. It adds no
-event, no migration and no query.
+This change closes all five. The tapes stay pure and in-memory. The change adds
+no event, no migration and no query.
 
 - The shed tape and the breaker tape no longer panic on a far offset. The
   new `autumn_harvest_cli::tape_clock` module holds `TAPE_HORIZON`, the last
