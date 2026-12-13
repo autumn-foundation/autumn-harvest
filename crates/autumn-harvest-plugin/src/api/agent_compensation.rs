@@ -19,13 +19,17 @@
 //!   each one. Otherwise it gets `400` with [`INVALID_UNDO_REQUEST`].
 //!
 //! Then it calls signal-with-start with `AllowDuplicate`, the business id
-//! `agent_compensation:<root>` and the input that names the root only. So a
+//! `agent_compensation:<root>`, the queue of the root and the input that
+//! names the root only. Only a worker of the queue of the root holds the
+//! app tools and the undo source of the tree. So a
 //! request attaches to the run of the tree that is in flight, and a request
 //! after its close starts a fresh run. The route stamps the audit actor as
 //! `requested_by`, over any value that the client sent.
 //!
-//! Each request that reaches the handler writes one audit row under
-//! `workflow.agent_answer`.
+//! Each refusal and each request that reaches signal-with-start writes one
+//! audit row under `workflow.agent_answer`. A worker without a runtime
+//! answers before that write, so that exit writes no row. An audit write
+//! that fails is not retried, so the request still gets its answer.
 
 use super::agent_answers::UNDECODABLE_ANSWER;
 use super::audit_list::audit_context;
@@ -161,12 +165,12 @@ pub(super) async fn start_compensation(
             return error.into_response();
         }
     };
-    match stored {
+    let queue = match stored {
         Ok(run) if run.parent_id.is_some() => {
             audit_refusal(&api_state, &refusal, NOT_ROOT).await;
             return not_a_root(&id);
         }
-        Ok(_) => {}
+        Ok(run) => run.queue_name,
         Err(HarvestError::NotFound(_)) => {
             audit_refusal(&api_state, &refusal, ROOT_NOT_FOUND).await;
             return AutumnError::not_found_msg(format!("workflow execution {root}"))
@@ -177,7 +181,7 @@ pub(super) async fn start_compensation(
             audit_refusal(&api_state, &refusal, &text).await;
             return super::errors::map_error(error).into_response();
         }
-    }
+    };
 
     let root = root.to_string();
     let start_input = match compensation_input(&root) {
@@ -192,7 +196,9 @@ pub(super) async fn start_compensation(
         start_input: Some(start_input),
         signal_name: UNDO_REQUEST_TREE.to_owned(),
         signal_payload: Some(payload),
-        queue: None,
+        // The run goes to the queue of the root. Only a worker of that queue
+        // holds the app tools and the undo source of the tree.
+        queue: Some(queue),
         memo: None,
         search_attrs: None,
         execution_timeout_secs: None,

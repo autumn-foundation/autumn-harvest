@@ -41,7 +41,7 @@ use serde_json::Value;
 use super::compensate::{CompensateRequest, Compensated, SOURCE_UNREADABLE};
 use super::kernel::{self, TokenState};
 use super::registry::UNIT_COMMITTED;
-use super::source::{Read, SourceRun, forward_call, read_source};
+use super::source::{Read, SourceRun, own_forward_call, read_source};
 use super::undo::CompensationStatus;
 use super::undo_signal::CallRef;
 use crate::agent::AGENT_WORKFLOW_NAME;
@@ -149,6 +149,11 @@ impl Settled {
     #[must_use]
     pub const fn new(call: CallRef, status: CompensationStatus) -> Self {
         Self { call, status }
+    }
+
+    /// The same status, with its call in the [`canonical`] form.
+    fn canonical(self) -> Self {
+        Self::new(canonical(self.call), self.status)
     }
 }
 
@@ -339,8 +344,9 @@ impl Closed {
 ///
 /// The run records a status in three places: the result of each
 /// `agent_tool_compensate`, the fold that its input carries, and the
-/// statuses of its report. A compensate that failed for good reads
-/// `InDoubt`, because its inverse may have landed.
+/// statuses of its report. A compensate that failed or timed out for good
+/// reads `InDoubt`, because its inverse may have landed. Each call is
+/// keyed on its canonical form.
 ///
 /// # Errors
 ///
@@ -353,11 +359,11 @@ fn earlier_statuses(events: &[WorkflowEvent]) -> Result<Vec<Settled>, Compensati
         match event {
             WorkflowEvent::WorkflowStarted { input, .. } => {
                 let input = CompensationInput::deserialize(input).map_err(|_| unreadable())?;
-                found.extend(input.settled);
+                found.extend(input.settled.into_iter().map(Settled::canonical));
             }
             WorkflowEvent::WorkflowCompleted { output } => {
                 let report = CompensationReport::deserialize(output).map_err(|_| unreadable())?;
-                found.extend(report.statuses);
+                found.extend(report.statuses.into_iter().map(Settled::canonical));
             }
             WorkflowEvent::ActivityScheduled {
                 activity_id,
@@ -379,7 +385,13 @@ fn earlier_statuses(events: &[WorkflowEvent]) -> Result<Vec<Settled>, Compensati
                             status = Some(done.status);
                             break;
                         }
+                        // The engine records the final timeout of an
+                        // attempt as `ActivityTimedOut`, with no
+                        // `ActivityFailed`. Its inverse may have landed too.
                         WorkflowEvent::ActivityFailed {
+                            activity_id: id, ..
+                        }
+                        | WorkflowEvent::ActivityTimedOut {
                             activity_id: id, ..
                         } if id == activity_id => failed = true,
                         _ => {}
@@ -389,7 +401,7 @@ fn earlier_statuses(events: &[WorkflowEvent]) -> Result<Vec<Settled>, Compensati
                 // with no result at all belongs to issue #2975.
                 let status = status.or_else(|| failed.then_some(CompensationStatus::InDoubt));
                 if let Some(status) = status {
-                    found.push(Settled::new(request.call, status));
+                    found.push(Settled::new(canonical(request.call), status));
                 }
             }
             _ => {}
@@ -410,14 +422,17 @@ pub struct Fold {
 impl Fold {
     /// Fold one recorded `status` of `call`. A settled token stays settled,
     /// and keeps the status that settled it.
+    ///
+    /// The fold keys each call on its canonical form, so each spelling of
+    /// one execution id reads one entry.
     pub fn record(&mut self, call: &CallRef, status: CompensationStatus) {
         let next = |state: TokenState| kernel::fold_token(state, status.kernel());
-        match self.entries.get_mut(call) {
+        let key = canonical(call.clone());
+        match self.entries.get_mut(&key) {
             Some((TokenState::Settled, _)) => {}
             Some(entry) => *entry = (next(TokenState::Open), status),
             None => {
-                self.entries
-                    .insert(call.clone(), (next(TokenState::Open), status));
+                self.entries.insert(key, (next(TokenState::Open), status));
             }
         }
     }
@@ -425,18 +440,20 @@ impl Fold {
     /// The fold state of `call`. A call with no status is open.
     pub fn state(&self, call: &CallRef) -> TokenState {
         self.entries
-            .get(call)
+            .get(&canonical(call.clone()))
             .map_or(TokenState::Open, |(state, _)| *state)
     }
 
     /// The last recorded status of `call`, if it has one.
     pub fn status(&self, call: &CallRef) -> Option<&CompensationStatus> {
-        self.entries.get(call).map(|(_, status)| status)
+        self.entries
+            .get(&canonical(call.clone()))
+            .map(|(_, status)| status)
     }
 
     /// The status that settled `call`, if one did.
     pub fn settled(&self, call: &CallRef) -> Option<&CompensationStatus> {
-        match self.entries.get(call) {
+        match self.entries.get(&canonical(call.clone())) {
             Some((TokenState::Settled, status)) => Some(status),
             _ => None,
         }
@@ -530,6 +547,13 @@ pub async fn admit(
     now: Timestamp,
     limit: u64,
 ) -> Admission {
+    // The run queues canonical refs only. An engine caller that skips the
+    // run still gets one group per run (V20).
+    let canonical_request = AdmitRequest::new(
+        request.root.clone(),
+        request.calls.iter().cloned().map(canonical).collect(),
+    );
+    let request = &canonical_request;
     let mut admission = Admission {
         now,
         earlier: Vec::new(),
@@ -702,7 +726,7 @@ async fn admit_group(
         }
         // A call that is not open has no pass. Its token search says why:
         // a ref with no token, or a token whose unit a pivot committed.
-        let status = match forward_call(&run.events, call) {
+        let status = match own_forward_call(&run, call) {
             Ok(_) => CompensationStatus::refused(UNIT_COMMITTED),
             Err(status) => status,
         };
@@ -717,7 +741,7 @@ async fn admit_group(
     let mut steps = Vec::new();
     for undo in open[oldest..].iter().rev() {
         let call = CallRef::new(exec, undo.step, undo.call_id.clone());
-        let step = admit_token(&run.events, &call, fold, admission.now);
+        let step = admit_token(&run, &call, fold, admission.now);
         match &step.status {
             None => steps.push(step),
             // A settled success changes nothing in the pass (V22). Its
@@ -741,8 +765,9 @@ async fn admit_group(
     });
 }
 
-/// The step of the open token `call` of the run `events` (V21).
-fn admit_token(events: &[WorkflowEvent], call: &CallRef, fold: &Fold, now: Timestamp) -> AdmitStep {
+/// The step of the open token `call` of the run `run` (V21). A token that
+/// a reset or a fork copied gives [`COPIED_TOKEN`](super::COPIED_TOKEN).
+fn admit_token(run: &SourceRun, call: &CallRef, fold: &Fold, now: Timestamp) -> AdmitStep {
     let step = |status: Option<CompensationStatus>, valid_until: Option<Timestamp>| AdmitStep {
         call: call.clone(),
         status,
@@ -751,7 +776,7 @@ fn admit_token(events: &[WorkflowEvent], call: &CallRef, fold: &Fold, now: Times
     if let Some(status) = fold.settled(call) {
         return step(Some(status.clone()), None);
     }
-    let token = match forward_call(events, call) {
+    let token = match own_forward_call(run, call) {
         Ok((_, token)) => token,
         Err(status) => return step(Some(status), None),
     };
@@ -806,6 +831,24 @@ async fn earlier_runs(
     Ok(found)
 }
 
+/// `call` with its run in the canonical form of an execution id (V20).
+///
+/// A UUID parses from upper case, the simple form, braces and `urn:uuid:`.
+/// Each spelling names the same run, so the queue, the groups and the fold
+/// must key on one form. Otherwise a second spelling reads as a new call
+/// and compensates a settled token again. A run that does not parse stays
+/// as it is, and no source run matches it.
+#[must_use]
+pub fn canonical(call: CallRef) -> CallRef {
+    match call.exec.parse::<ExecutionId>() {
+        Ok(exec) => CallRef {
+            exec: exec.to_string(),
+            ..call
+        },
+        Err(_) => call,
+    }
+}
+
 /// Whether the run keeps the call `call` of a request (lesson d). The ref
 /// names its run by an execution id, and a call id of 1 to
 /// [`MAX_CALL_ID_BYTES`] bytes.
@@ -846,7 +889,8 @@ pub fn tree_request_refusal(request: &super::TreeUndoRequest) -> Option<String> 
 }
 
 /// The calls of the requests `payloads`, in arrival order, with no repeat,
-/// and the calls that a person asked for (issue #3050).
+/// and the calls that a person asked for (issue #3050). Each call names
+/// its run in the [`canonical`] form.
 ///
 /// A payload that does not decode names no call. Nor does a ref whose run
 /// is not an execution id, or whose call id is empty or longer than
@@ -873,6 +917,7 @@ pub fn requested(payloads: Vec<Value>) -> (Vec<CallRef>, Vec<CallRef>) {
                 tracing::warn!("an undo request of a tree names a call that is not valid");
                 continue;
             }
+            let call = canonical(call);
             if person && !attended.contains(&call) {
                 attended.push(call.clone());
             }
@@ -1012,6 +1057,67 @@ mod tests {
         assert_eq!(stuck.passes, []);
         assert_eq!(stuck.refused, [Settled::new(call(0), status.clone())]);
         assert!(!status.settles(), "the token stays open");
+    }
+
+    /// Each spelling of one execution id names one call (V20). The run keys
+    /// the queue and the fold on the canonical form, so a second spelling
+    /// never reopens a settled token.
+    #[test]
+    fn each_spelling_of_a_run_names_one_call() {
+        let canonical = call(1);
+        let spellings = [
+            canonical.exec.to_uppercase(),
+            canonical.exec.replace('-', ""),
+            format!("{{{}}}", canonical.exec),
+            format!("urn:uuid:{}", canonical.exec),
+        ];
+        let mut calls = vec![canonical.clone()];
+        calls.extend(
+            spellings
+                .iter()
+                .map(|exec| CallRef::new(exec.clone(), 1, "w1")),
+        );
+        let payload = json!({ "calls": calls });
+        assert_eq!(requested(vec![payload]).0, std::slice::from_ref(&canonical));
+
+        let mut fold = Fold::default();
+        let upper = CallRef::new(spellings[0].clone(), 1, "w1");
+        fold.record(&upper, CompensationStatus::Restored);
+        assert_eq!(
+            fold.settled(&canonical),
+            Some(&CompensationStatus::Restored)
+        );
+        for exec in &spellings {
+            let other = CallRef::new(exec.clone(), 1, "w1");
+            assert_eq!(fold.state(&other), TokenState::Settled, "{exec}");
+        }
+        assert_eq!(fold.statuses()[0].call, canonical);
+    }
+
+    /// A compensate whose last attempt timed out may have run its inverse,
+    /// so it reads `InDoubt`, as a failed one does (V20).
+    #[test]
+    fn a_timed_out_compensate_reads_in_doubt() {
+        use autumn_harvest::error::TimeoutType;
+        use autumn_harvest::types::ActivityExecId;
+        let activity_id = ActivityExecId::new();
+        let request = CompensateRequest::new(call(1).exec, call(1));
+        let events = vec![
+            WorkflowEvent::ActivityScheduled {
+                activity_id,
+                name: COMPENSATE.to_owned(),
+                input: serde_json::to_value(&request).expect("encodes"),
+                queue: "default".to_owned(),
+            },
+            WorkflowEvent::ActivityTimedOut {
+                activity_id,
+                timeout_type: TimeoutType::ScheduleToClose,
+            },
+        ];
+        assert_eq!(
+            earlier_statuses(&events),
+            Ok(vec![Settled::new(call(1), CompensationStatus::InDoubt)])
+        );
     }
 
     /// The admission limit is the lower of the fixed bound and the result

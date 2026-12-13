@@ -543,6 +543,8 @@ impl Sources {
             workflow_id,
             parent: reader.parent(run)?,
             events: reader.load_history(run)?,
+            // SQLite has no reset and no fork, so no run holds a copy.
+            copied: false,
         }))
     }
 }

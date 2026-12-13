@@ -482,15 +482,46 @@ impl Registry {
             .collect()
     }
 
-    /// The index of the oldest entry from the floor on whose token is still
-    /// open.
-    pub fn oldest_open(&self) -> Option<usize> {
+    /// The index of the oldest open entry that an undo in the current unit
+    /// `unit` may reach (V22). An entry of a committed unit is left out, so
+    /// the end of a speculative run still undoes the open unit.
+    pub fn oldest_open_in(&self, unit: &UnitState) -> Option<usize> {
         self.entries
             .iter()
             .enumerate()
             .skip(self.floor)
-            .find(|(_, entry)| entry.state == TokenState::Open)
+            .find(|(_, entry)| {
+                entry.state == TokenState::Open
+                    && kernel::undo_allowed(entry.unit, unit.seq, unit.phase)
+            })
             .map(|(index, _)| index)
+    }
+
+    /// Split the named entries `named` of one undo in the current unit
+    /// `unit` (V22). Returns the oldest entry that the undo may reach, and
+    /// each named entry of a committed unit, in index order.
+    ///
+    /// The undo anchors at the first. Each other gets [`UNIT_COMMITTED`].
+    /// So a name in a committed unit never refuses the names of the open
+    /// unit.
+    pub fn anchor(&self, named: &[usize], unit: &UnitState) -> (Option<usize>, Vec<usize>) {
+        let mut oldest: Option<usize> = None;
+        let mut committed = Vec::new();
+        for &index in named {
+            let allowed = self
+                .entries
+                .get(index)
+                .filter(|_| index >= self.floor)
+                .is_some_and(|entry| kernel::undo_allowed(entry.unit, unit.seq, unit.phase));
+            if allowed {
+                oldest = Some(oldest.map_or(index, |seen| seen.min(index)));
+            } else {
+                committed.push(index);
+            }
+        }
+        committed.sort_unstable();
+        committed.dedup();
+        (oldest, committed)
     }
 
     /// The plan of an undo back to the entry at `named`, in the current
@@ -780,6 +811,23 @@ mod tests {
         );
     }
 
+    /// An undo that names entries of a committed unit and of the open unit
+    /// anchors at the oldest entry of the open unit. Only the committed
+    /// names are refused, so the open entries still undo. The end of a
+    /// speculative run anchors at the oldest open entry of the open unit.
+    #[test]
+    fn an_undo_anchors_in_the_open_unit_only() {
+        let mut registry = Registry::default();
+        registry.note((0, 0), "c1", 1, 1, (Some(&token(true)), None));
+        registry.note((2, 0), "c2", 3, 3, (Some(&token(true)), None));
+        registry.note((3, 0), "c3", 4, 3, (Some(&token(true)), None));
+        let open = unit(3, Phase::Open);
+        assert_eq!(registry.anchor(&[0, 2, 1], &open), (Some(1), vec![0]));
+        assert_eq!(registry.anchor(&[0], &open), (None, vec![0]));
+        assert_eq!(registry.oldest_open_in(&open), Some(1));
+        assert_eq!(registry.oldest_open_in(&unit(3, Phase::Committed)), None);
+    }
+
     /// An undo back to a step covers the suffix, newest first, while the
     /// unit is open. After a pivot, or in a later unit, it is refused.
     #[test]
@@ -806,7 +854,6 @@ mod tests {
         let mut registry = registry();
         registry.record(2, &CompensationStatus::refused("source_unreadable"));
         assert_eq!(registry.settled(2), None);
-        assert_eq!(registry.oldest_open(), Some(0));
         registry.record(2, &CompensationStatus::Restored);
         assert_eq!(registry.settled(2), Some(CompensationStatus::Restored));
         registry.record(2, &CompensationStatus::NeedsAuthorization);
@@ -1090,7 +1137,7 @@ mod tests {
         let parent = registry.enter_child();
         assert_eq!(parent, 0);
         assert_eq!(registry.names(), Vec::new());
-        assert_eq!(registry.oldest_open(), None);
+        assert_eq!(registry.oldest_open_in(&unit(1, Phase::Open)), None);
         assert!(
             registry.expired().is_empty(),
             "the root owns the expired names"
@@ -1107,14 +1154,13 @@ mod tests {
             (held("r:d1", Held::Notes(None)), usize::MAX),
         );
         assert_eq!(registry.names(), [(1, undo_signal(1, 0, "k1"))]);
-        assert_eq!(registry.oldest_open(), Some(1));
+        assert_eq!(registry.oldest_open_in(&unit(1, Phase::Open)), Some(1));
         assert_eq!(
             registry.plan(1, &unit(1, Phase::Open)),
             Plan::Steps(vec![1])
         );
         registry.leave_child(parent);
         assert_eq!(registry.names().len(), 2);
-        assert_eq!(registry.oldest_open(), Some(0));
         assert_eq!(registry.expired(), [undo_signal(0, 0, "old")]);
     }
 

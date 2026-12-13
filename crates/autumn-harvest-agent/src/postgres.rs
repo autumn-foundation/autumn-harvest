@@ -1506,6 +1506,10 @@ impl Sources {
             workflow_id: execution.workflow_id,
             parent: execution.parent_id.map(ExecutionId::from_uuid),
             events: history.events,
+            copied: execution.start_source.as_deref().is_some_and(|source| {
+                source == autumn_harvest::types::StartSource::Reset.as_str()
+                    || source == autumn_harvest::types::StartSource::Fork.as_str()
+            }),
         }))
     }
 
@@ -1596,7 +1600,9 @@ impl UndoSource for Sources {}
 /// - A history or an activity that does not decode is one failure too.
 ///   It must not block the erasure of the Harvest copies, and each remote
 ///   copy still expires by itself.
-/// - A failed read fails the whole erasure, which changes nothing.
+/// - A failed read fails the whole erasure, and no Harvest row changes.
+///   A remote copy that this hook deleted for an earlier node stays
+///   deleted, so a retry finds fewer copies.
 ///
 /// Register it with [`Discards::register`] in each process that serves
 /// the erase route, with the harness of the worker. The hook runs on each

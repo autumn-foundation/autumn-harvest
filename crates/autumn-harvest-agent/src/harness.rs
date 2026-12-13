@@ -2229,7 +2229,7 @@ impl AgentHarness {
             }
         };
         let minted = extras.filter(|_| route.effect()).and_then(|extras| {
-            self.apply_extras(extras, &mut outcome, sent.as_ref(), intent, tool)
+            self.apply_extras(extras, &mut outcome, sent.as_ref(), intent, tool, &ctx)
         });
         Ok(Ended {
             outcome,
@@ -3533,6 +3533,20 @@ struct EffectExtras {
     minted: Option<RemoteCopy>,
 }
 
+/// What the effect route sent, and what a kept token must match.
+struct Expect<'a> {
+    /// The precondition that the harness sent.
+    sent: Option<&'a Precondition>,
+    /// The undo intent of the request.
+    intent: Option<UndoIntent>,
+    /// Whether the tool compensates.
+    compensates: bool,
+    /// The fence that the tool declares.
+    declared: Fence,
+    /// The forward key of the call.
+    key: &'a str,
+}
+
 /// The clock of an effect and the undo window of its worker (issue
 /// #3033).
 #[derive(Debug, Clone, Copy)]
@@ -3567,27 +3581,34 @@ impl EffectExtras {
     /// request with the intent [`UndoIntent::Token`] and a tool that
     /// `compensates`. The result cap may still drop it, which fails closed.
     ///
+    /// A kept token passes the checks of a reconcile token: a known
+    /// version, the forward key `expect.key` and a valid target. A remote
+    /// fence that it claims must equal the fence that the sent precondition
+    /// proves for the declared fence of the tool. Else the token goes, with
+    /// [`Violation::TokenRefused`]. So no token that can never compensate
+    /// keeps a unit open, and no claim skips a readback.
+    ///
     /// A kept token takes the bound of `window` (issues #3033 and #3047).
     /// A window of zero drops it. A token whose remote copy outlives its
     /// bound is dropped, with [`Violation::LateExpiry`].
-    fn apply(
-        self,
-        outcome: &mut ToolOutcome,
-        sent: Option<&Precondition>,
-        intent: Option<UndoIntent>,
-        compensates: bool,
-        window: Window,
-    ) {
-        if !echo_holds(sent, self.echo.as_ref()) {
+    fn apply(self, outcome: &mut ToolOutcome, expect: &Expect<'_>, window: Window) {
+        if !echo_holds(expect.sent, self.echo.as_ref()) {
             outcome.violations.push(Violation::PreconditionEcho);
             return;
         }
         let Some(token) = self
             .undo
-            .filter(|_| intent == Some(UndoIntent::Token) && compensates)
+            .filter(|_| expect.intent == Some(UndoIntent::Token) && expect.compensates)
         else {
             return;
         };
+        let proved = crate::reversibility::sent_fence(expect.sent, expect.key, expect.declared);
+        let claimed = token.fence();
+        let fence_holds = !crate::reversibility::kernel::remote_fence(claimed) || claimed == proved;
+        if !(crate::reversibility::token_holds(&token, expect.key) && fence_holds) {
+            outcome.violations.push(Violation::TokenRefused);
+            return;
+        }
         match clamp_token(*token, window.now, window.width) {
             Ok(token) => outcome.undo = Some(Box::new(token)),
             Err(Dropped::LateCopy) => outcome.violations.push(Violation::LateExpiry),
@@ -4130,6 +4151,97 @@ mod tests {
         fit_recorded(&mut bare, 512);
         assert!(json_len(&bare) <= 512);
         assert_eq!(bare.undo, None);
+    }
+
+    /// A tool token counts only after the checks of a reconcile token: a
+    /// known version, the forward key and a valid target. A remote fence
+    /// claim must equal the fence that the sent precondition proves. Any
+    /// other token goes, with a violation, so it never keeps a unit open.
+    #[test]
+    fn a_tool_token_counts_only_after_the_checks_of_a_reconcile_token() {
+        use crate::reversibility::kernel::KeyPurpose;
+        use crate::reversibility::{
+            Fence, Inverse, Precondition, TargetRef, UndoIntent, UndoToken, Violation, effect_key,
+        };
+        let key = effect_key(KeyPurpose::Forward, "run-1", 1, "c1");
+        let target = || TargetRef::new("x").expect("a short ref");
+        let good = || UndoToken::new(key.clone(), target(), Inverse::Restore);
+        let unsupported = {
+            let mut raw = serde_json::to_value(good()).expect("encodes");
+            raw["v"] = serde_json::json!(99);
+            serde_json::from_value::<UndoToken>(raw).expect("decodes")
+        };
+        let cas = Precondition::IfMatch {
+            version: "3".to_owned(),
+        };
+        let at_key = Precondition::IfAbsent { name: key.clone() };
+        let cases = [
+            (good(), None, Fence::None, true),
+            (
+                UndoToken::new("wrong-key", target(), Inverse::Restore),
+                None,
+                Fence::None,
+                false,
+            ),
+            (unsupported, None, Fence::None, false),
+            (
+                good().with_fence(Fence::VersionCas),
+                Some(cas.clone()),
+                Fence::VersionCas,
+                true,
+            ),
+            (
+                good().with_fence(Fence::VersionCas),
+                None,
+                Fence::VersionCas,
+                false,
+            ),
+            (
+                good().with_fence(Fence::VersionCas),
+                Some(cas.clone()),
+                Fence::None,
+                false,
+            ),
+            (
+                good().with_fence(Fence::KeyedCreate),
+                Some(cas),
+                Fence::KeyedCreate,
+                false,
+            ),
+            (
+                good().with_fence(Fence::KeyedCreate),
+                Some(at_key),
+                Fence::KeyedCreate,
+                true,
+            ),
+        ];
+        let window = Window {
+            now: Timestamp::now(),
+            width: Duration::from_secs(3_600),
+        };
+        for (at, (token, sent, declared, kept)) in cases.into_iter().enumerate() {
+            let extras = EffectExtras {
+                undo: Some(Box::new(token)),
+                echo: sent.clone(),
+                minted: None,
+            };
+            let mut outcome = ToolOutcome::ok("done");
+            let expect = Expect {
+                sent: sent.as_ref(),
+                intent: Some(UndoIntent::Token),
+                compensates: true,
+                declared,
+                key: &key,
+            };
+            extras.apply(&mut outcome, &expect, window);
+            assert_eq!(outcome.undo.is_some(), kept, "case {at}");
+            let violations = if kept {
+                Vec::new()
+            } else {
+                vec![Violation::TokenRefused]
+            };
+            assert_eq!(outcome.violations, violations, "case {at}");
+        }
     }
 
     /// Issue #3037, lesson (a) of the phase 3 brief. A reported violation

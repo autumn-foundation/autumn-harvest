@@ -217,7 +217,7 @@ fn proved(presence: Option<&Presence>, forward_key: &str, token: &UndoToken) -> 
 /// Whether `token` is a token of the call with `forward_key` that the
 /// harness can compensate: a known version, the forward key and a valid
 /// target.
-fn token_holds(token: &UndoToken, forward_key: &str) -> bool {
+pub fn token_holds(token: &UndoToken, forward_key: &str) -> bool {
     token.is_supported() && token.key() == forward_key && token.target().is_valid()
 }
 

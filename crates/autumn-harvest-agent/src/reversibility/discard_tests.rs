@@ -455,3 +455,47 @@ fn the_scan_names_each_copy_once() {
     );
     assert_eq!(unreadable.len(), 1, "{unreadable:?}");
 }
+
+/// Two calls of one tool, each under its own principal, keep their own
+/// requests. The erasure then deletes each copy under the principal of
+/// the call that made it.
+#[test]
+fn the_scan_keeps_the_request_of_each_call() {
+    let at: Timestamp = "2026-12-12T10:00:00Z".parse().expect("a time");
+    let mut events = Vec::new();
+    for (id, user, locator) in [("c1", "alice", "copy-a"), ("c2", "bob", "copy-b")] {
+        let mut call = request();
+        call.call.id = id.to_owned();
+        call.principal = Some(crate::authorization::Principal::end_user(user));
+        let token = UndoToken::new("k", TargetRef::default(), Inverse::Restore)
+            .with_before_image_ref(BeforeImageRef::remote(locator, at));
+        let mut outcome = ToolOutcome::ok("ok".to_owned());
+        outcome.undo = Some(Box::new(token));
+        events.extend(activity(
+            "agent_tool_effect",
+            serde_json::to_value(&call).expect("a request"),
+            serde_json::to_value(&outcome).expect("an outcome"),
+        ));
+    }
+    let (copies, unreadable) = recorded_copies(&events);
+    assert_eq!(unreadable, Vec::<String>::new());
+    let owners: Vec<(String, Option<crate::authorization::Principal>, String)> = copies
+        .into_iter()
+        .map(|(call, copy)| (call.call.id, call.principal, copy.locator))
+        .collect();
+    assert_eq!(
+        owners,
+        [
+            (
+                "c1".to_owned(),
+                Some(crate::authorization::Principal::end_user("alice")),
+                "copy-a".to_owned()
+            ),
+            (
+                "c2".to_owned(),
+                Some(crate::authorization::Principal::end_user("bob")),
+                "copy-b".to_owned()
+            ),
+        ]
+    );
+}

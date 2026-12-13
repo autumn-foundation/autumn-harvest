@@ -33,8 +33,14 @@ pub enum Violation {
     /// than the bound of the token, or has no expiry (issue #3047). The
     /// harness drops the token and deletes the copy.
     LateExpiry,
-    /// A violation that this binary does not know. The workflow counts it
-    /// as a violation too, so it fails closed.
+    /// The tool returned a token that fails the checks of a reconcile
+    /// token. It has an unknown version, another key or an invalid target.
+    /// Or it claims a remote fence that the sent precondition does not
+    /// prove. The harness drops the token.
+    TokenRefused,
+    /// A violation that this binary does not know. The fold of an older
+    /// worker fails its workflow task on it, through the contained-panic
+    /// path, so a newer worker runs the task. That fails closed.
     #[serde(other)]
     Unknown,
 }

@@ -114,8 +114,10 @@ pub fn plan_fence(
 ///
 /// A fence counts only when the forward carries its predicate. A
 /// `VersionCas` claim needs an `If-Match` precondition. A `KeyedCreate`
-/// claim needs an `If-Absent` precondition at a name that holds
-/// `forward_key`, so each call has its own name. `HarnessHistory` fences
+/// claim needs an `If-Absent` precondition at the name `forward_key`, so
+/// each call has its own name. [`plan_fence`] puts its tombstone at the
+/// key of the token. A longer name that only holds the key would stay
+/// free, and a late forward could still create it. `HarnessHistory` fences
 /// only the workspace, and a captured call never uses the workspace. So
 /// each other claim reads as [`Fence::None`].
 ///
@@ -127,11 +129,20 @@ fn accepted_fence(classified: &Classified, forward_key: &str, declared: Fence) -
     if classified.fence() != declared {
         return Fence::None;
     }
-    match (classified.fence(), classified.precondition()) {
+    sent_fence(classified.precondition(), forward_key, declared)
+}
+
+/// The fence that the precondition `sent` proves for the declared fence
+/// `declared` of a call with `forward_key`.
+///
+/// The effect route reads it to check the fence that a token claims. A
+/// token that claims a remote fence must claim this one, so a claim with
+/// no predicate on the forward never skips a readback.
+#[must_use]
+pub fn sent_fence(sent: Option<&Precondition>, forward_key: &str, declared: Fence) -> Fence {
+    match (declared, sent) {
         (Fence::VersionCas, Some(Precondition::IfMatch { .. })) => Fence::VersionCas,
-        (Fence::KeyedCreate, Some(Precondition::IfAbsent { name }))
-            if name.contains(forward_key) =>
-        {
+        (Fence::KeyedCreate, Some(Precondition::IfAbsent { name })) if name == forward_key => {
             Fence::KeyedCreate
         }
         _ => Fence::None,
@@ -321,16 +332,18 @@ mod tests {
     }
 
     /// Issue #3039. The harness accepts a fence only with the predicate of
-    /// its kind on the forward, and a `KeyedCreate` name that holds the
-    /// forward key.
+    /// its kind on the forward, and a `KeyedCreate` name that is the
+    /// forward key. The plan fences at the key, so a longer name that only
+    /// holds the key has no fence. A tombstone at the key leaves it free.
     #[test]
     fn a_fence_counts_only_with_its_precondition() {
         let key = effect_key(KeyPurpose::Forward, "run-1", 0, "c1");
-        let at_key = Precondition::IfAbsent {
-            name: format!("obj/{key}"),
-        };
+        let at_key = Precondition::IfAbsent { name: key.clone() };
         let other = Precondition::IfAbsent {
             name: "obj/1".to_owned(),
+        };
+        let holds_key = Precondition::IfAbsent {
+            name: format!("obj/{key}"),
         };
         let clean = || Classified::new(Reversibility::Clean, target());
         let cases = [
@@ -357,6 +370,12 @@ mod tests {
                 clean()
                     .with_fence(Fence::KeyedCreate)
                     .with_precondition(other),
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::KeyedCreate)
+                    .with_precondition(holds_key),
                 Fence::None,
             ),
             (
@@ -390,9 +409,7 @@ mod tests {
     #[test]
     fn a_fence_counts_only_when_the_tool_declares_it() {
         let key = effect_key(KeyPurpose::Forward, "run-1", 0, "c1");
-        let at_key = Precondition::IfAbsent {
-            name: format!("obj/{key}"),
-        };
+        let at_key = Precondition::IfAbsent { name: key.clone() };
         let clean = || Classified::new(Reversibility::Clean, target());
         let cas = clean()
             .with_fence(Fence::VersionCas)

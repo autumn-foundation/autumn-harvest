@@ -436,3 +436,101 @@ fn a_parked_result_fits_and_an_unattended_request_keeps_its_bytes() {
     let back: CompensateRequest = serde_json::from_value(wire).expect("it decodes");
     assert_eq!(back, attended);
 }
+
+/// A `Write` tool with a remote before-image. Its inverse gives `status`,
+/// and each delete of a copy counts.
+#[derive(Debug)]
+struct Copied {
+    status: CompensationStatus,
+    discards: AtomicUsize,
+}
+
+impl Tool for Copied {
+    fn name(&self) -> &'static str {
+        "write_x"
+    }
+
+    fn description(&self) -> &'static str {
+        "Write x."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::Write
+    }
+
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn discards_before_image(&self) -> bool {
+        true
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(std::future::ready(Ok(json!({}))))
+    }
+
+    fn compensate<'a>(
+        &'a self,
+        _token: &'a UndoToken,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        Box::pin(std::future::ready(Ok(self.status.clone())))
+    }
+
+    fn discard_before_image<'a>(
+        &'a self,
+        _copy: &'a super::RemoteCopy,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        self.discards.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+/// Issue #3042 and #3047. A `NotLanded` of an unfenced token queues a
+/// readback, so the harness keeps the remote copies for it. The readback
+/// itself, and every other settling status, deletes them.
+#[tokio::test]
+async fn a_not_landed_that_queues_a_readback_keeps_the_remote_copy() {
+    let copy = super::RemoteCopy::new("copy-1", Timestamp::now() + SignedDuration::from_hours(1));
+    let cases = [
+        (CompensationStatus::NotLanded, true, 0),
+        (CompensationStatus::NotLanded, false, 1),
+        (CompensationStatus::Restored, true, 1),
+    ];
+    for (status, readback_follows, discards) in cases {
+        let tool = Arc::new(Copied {
+            status: status.clone(),
+            discards: AtomicUsize::new(0),
+        });
+        let mut found = Forward::new(forward(), token());
+        found.copies = vec![copy.clone()];
+        let finder = Arc::new(Finder {
+            answer: Ok(found),
+            asked: Mutex::new(Vec::new()),
+        });
+        let worker = AgentHarness::new(Arc::new(NoModel))
+            .tool(Arc::clone(&tool) as Arc<dyn Tool>)
+            .with_undo_source(finder);
+        let ask = request().with_readback_follows(readback_follows);
+        let ended = worker
+            .tool_compensate_with_starts(ask, tokio_util::sync::CancellationToken::new(), None, 0)
+            .await
+            .expect("a status");
+        assert_eq!(ended.status, status);
+        assert_eq!(
+            tool.discards.load(Ordering::SeqCst),
+            discards,
+            "{status:?} with a readback to follow: {readback_follows}"
+        );
+    }
+}

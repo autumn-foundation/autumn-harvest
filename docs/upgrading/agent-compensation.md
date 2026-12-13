@@ -28,6 +28,11 @@ the previous release does not ask it, so it cannot replay such a history.
 Under a ceiling of `Off` the run asks no phase 3 patch, and it records the
 same bytes as before.
 
+`Shadow` under the phase 3 patch is not record-only. It refuses a call
+whose capture failed, sends a guarded write through `agent_tool_effect`
+and runs end compensation, the same as `Enforce`. Raise a ceiling to
+`Shadow` only where those acts are acceptable.
+
 A request with a precondition or an undo intent travels only to
 `agent_tool_effect`. A worker that does not register that activity
 releases the task by capability miss, so it never runs the write without

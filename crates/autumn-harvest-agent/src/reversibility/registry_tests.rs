@@ -21,8 +21,8 @@ use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use serde_json::{Value, json};
 
 use super::{
-    CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UNDO_NOTE_HEAD,
-    UNIT_COMMITTED, UndoRequest, UndoToken, undo_signal,
+    Classified, CompensationStatus, Executed, Fence, Inverse, Precondition, Reversibility,
+    TargetRef, UNDO_NOTE_HEAD, UNIT_COMMITTED, UndoRequest, UndoToken, undo_signal,
 };
 use crate::approval::Approval;
 use crate::error::AgentError;
@@ -124,7 +124,9 @@ pub(super) struct Ledger {
     /// nothing and gives `NotLanded`, and a later one restores (issue
     /// #3042).
     pub(super) late: Vec<&'static str>,
-    /// The call ids whose token holds a remote fence (issue #3042).
+    /// The call ids whose token holds a remote fence (issue #3042). With
+    /// any id here, the tool declares `VersionCas` and captures each call
+    /// with an `IfMatch`, so the claim of the token has its predicate.
     pub(super) fenced: Vec<&'static str>,
 }
 
@@ -173,6 +175,32 @@ impl Tool for Ledger {
         Some(super::Confined::of::<Self>())
     }
 
+    fn captures(&self) -> bool {
+        !self.fenced.is_empty()
+    }
+
+    fn fence(&self) -> Fence {
+        if self.fenced.is_empty() {
+            Fence::None
+        } else {
+            Fence::VersionCas
+        }
+    }
+
+    fn classify<'a>(
+        &'a self,
+        _input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Classified, AgentError>> {
+        let target = TargetRef::new(format!("row:{}", ctx.call_id)).expect("a short target");
+        let classified = Classified::new(Reversibility::Clean, target)
+            .with_precondition(Precondition::IfMatch {
+                version: "v0".to_owned(),
+            })
+            .with_fence(Fence::VersionCas);
+        Box::pin(std::future::ready(Ok(classified)))
+    }
+
     fn execute<'a>(
         &'a self,
         _input: Value,
@@ -196,9 +224,12 @@ impl Tool for Ledger {
         };
         token = token.with_valid_until(Timestamp::now() + bound);
         if self.fenced.contains(&ctx.call_id.as_str()) {
-            token = token.with_fence(super::Fence::VersionCas);
+            token = token.with_fence(Fence::VersionCas);
         }
-        let executed = Executed::new(json!({"written": true})).with_undo(token);
+        let mut executed = Executed::new(json!({"written": true})).with_undo(token);
+        if let Some(sent) = ctx.precondition.clone() {
+            executed = executed.with_precondition_echo(sent);
+        }
         Box::pin(std::future::ready(Ok(executed)))
     }
 

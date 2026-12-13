@@ -40,7 +40,7 @@ use autumn_harvest::prelude::*;
 use tokio_util::sync::CancellationToken;
 
 use crate::authorization::{self, AskStep, DEFAULT_AUTHORIZATION_TIMEOUT_SECS, ResumeStep};
-use crate::reversibility::compensation::{Fold, requested};
+use crate::reversibility::compensation::{Fold, canonical, requested};
 use crate::reversibility::kernel::{Pass, pass_runs, pass_step};
 use crate::reversibility::{
     Admission, AdmitPass, AdmitRequest, COMPENSATION_ATTR, COMPENSATIONS_PER_RUN, CallRef,
@@ -79,16 +79,34 @@ impl TreeRun {
         for settled in input.settled {
             fold.record(&settled.call, settled.status);
         }
-        Self {
+        // Each ref keys on its canonical form, as the fold does (V20).
+        let mut open: Vec<CallRef> = Vec::new();
+        for call in input.open {
+            let call = canonical(call);
+            if !open.contains(&call) {
+                open.push(call);
+            }
+        }
+        let mut attended = BTreeSet::new();
+        for call in input.attended {
+            attended.insert(canonical(call));
+        }
+        let mut queued = Vec::new();
+        for call in input.queued {
+            queued.push(canonical(call));
+        }
+        let mut run = Self {
             root: input.root,
             fold,
-            open: input.open,
-            queued: input.queued.into(),
+            open,
+            queued: VecDeque::new(),
             close_by: input.close_by,
             clock: input.clock,
             compensations: 0,
-            attended: input.attended.into_iter().collect(),
-        }
+            attended,
+        };
+        run.queue(queued);
+        run
     }
 
     /// Take the requests `payloads`: queue their calls, and mark each call
@@ -154,6 +172,13 @@ impl TreeRun {
         }
     }
 
+    /// Take the requests `late` that arrived during the close. Returns
+    /// whether the run goes on, because one of them queued a call.
+    fn reopens(&mut self, late: Vec<serde_json::Value>) -> bool {
+        self.take(late);
+        !self.queued.is_empty()
+    }
+
     /// The wait to the close, from the clock of the last admission. `None`
     /// when the run admitted no token, so it can end now.
     ///
@@ -195,16 +220,15 @@ impl TreeRun {
 
 /// The post-terminal undo of one run tree (issue #3048).
 ///
-/// See the [module docs](self). The run never retries an `InDoubt`, and a
-/// compensate that fails for good fails the run. A person then restarts
-/// the tree through the post-terminal route, and the admission of the new
-/// run reads the failed compensate as `InDoubt`. So no token compensates
-/// twice.
+/// See the [module docs](self). The run never retries an `InDoubt`. A
+/// compensate that fails or times out for good records `InDoubt`, and the
+/// admission of any later run reads it the same way. So no token
+/// compensates twice.
 ///
 /// # Errors
 ///
-/// Returns the error of an activity that failed for good, or of an engine
-/// command.
+/// Returns the error of an admission that failed for good, or of an
+/// engine command.
 #[workflow]
 pub async fn agent_compensation(
     ctx: &WorkflowContext,
@@ -238,9 +262,23 @@ pub async fn agent_compensation(
                 .map_err(|err| err.to_string())?;
             let Some(payload) = next else {
                 close(ctx, &mut run).await?;
+                // The run stays open while the close runs, so a request can
+                // attach to it then. The run reads it before it ends.
+                let late = ctx
+                    .drain_signals_raw(UNDO_REQUEST_TREE)
+                    .map_err(|err| err.to_string())?;
+                if run.reopens(late) {
+                    continue;
+                }
                 return Ok(run.report());
             };
             run.take(vec![payload]);
+            // A request that queues nothing admits nothing, so no admission
+            // moves the clock. The run reads the clock here, so the next
+            // wait still ends at the close.
+            if run.queued.is_empty() {
+                run.clock = Some(ctx.system_now());
+            }
             continue;
         }
         let request = AdmitRequest::new(run.root.clone(), run.batch());
@@ -361,11 +399,13 @@ async fn compensate_pass(
 /// end of a wait. That status leaves the token open, so a later request
 /// can compensate it.
 ///
+/// A compensate that failed or timed out for good records `InDoubt`. Its
+/// inverse may have landed, so the run never schedules it again. A later
+/// run reads the same history as `InDoubt` too.
+///
 /// # Errors
 ///
-/// A compensate that failed for good fails the run. Its inverse may have
-/// landed, so the run never schedules it again. A restarted run reads the
-/// failure as `InDoubt`.
+/// Returns an engine error that is not a failed activity, such as a cancel.
 async fn compensate(
     ctx: &WorkflowContext,
     root: &str,
@@ -384,9 +424,15 @@ async fn compensate(
             .await
         {
             Ok(result) => serde_json::from_value::<Compensated>(result).unwrap_or(in_doubt),
-            Err(HarvestError::PayloadTooLarge { .. } | HarvestError::PayloadTooDeep { .. }) => {
-                in_doubt
-            }
+            // A failed or timed-out compensate may have run its inverse. It
+            // reads `InDoubt`, so the run records it and never runs it
+            // again (V20).
+            Err(
+                HarvestError::ActivityFailed { .. }
+                | HarvestError::Timeout { .. }
+                | HarvestError::PayloadTooLarge { .. }
+                | HarvestError::PayloadTooDeep { .. },
+            ) => in_doubt,
             Err(other) => return Err(other.to_string()),
         };
         activities = activities.saturating_add(1);
@@ -482,4 +528,36 @@ pub async fn agent_compensation_close(
     harness(ctx)?
         .compensation_close(request, cancel, deadline)
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXEC: &str = "0190f5a8-0000-7000-8000-000000000001";
+
+    /// A request that arrives during the close reopens the run, so the run
+    /// reads it before it ends. A late payload that names no call ends it.
+    #[test]
+    fn a_request_during_the_close_reopens_the_run() {
+        let mut run = TreeRun::new(CompensationInput::new(EXEC));
+        let request = crate::reversibility::TreeUndoRequest::new(vec![CallRef::new(EXEC, 2, "w2")]);
+        let payload = serde_json::to_value(request).expect("encodes");
+        assert!(!run.reopens(vec![serde_json::json!("junk")]));
+        assert!(run.reopens(vec![payload]));
+        assert_eq!(run.queued, [CallRef::new(EXEC, 2, "w2")]);
+    }
+
+    /// The run keys each ref of its input on the canonical form, so a
+    /// second spelling never queues a call twice (V20).
+    #[test]
+    fn the_input_keys_each_ref_on_its_canonical_form() {
+        let mut input = CompensationInput::new(EXEC);
+        input.queued = vec![
+            CallRef::new(EXEC.to_uppercase(), 2, "w2"),
+            CallRef::new(EXEC, 2, "w2"),
+        ];
+        let run = TreeRun::new(input);
+        assert_eq!(run.queued, [CallRef::new(EXEC, 2, "w2")]);
+    }
 }

@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use autumn_harvest::ExecutionId;
 use autumn_harvest::erase::is_erasure_tombstone;
-use autumn_harvest::event::WorkflowEvent;
+use autumn_harvest::event::{ForkEffects, WorkflowEvent};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -50,6 +50,13 @@ pub const NO_TOKEN: &str = "no_token";
 /// and the call id of its parent. The reader then cannot tell which call the
 /// ref means, so it refuses both.
 pub const CALL_AMBIGUOUS: &str = "call_ambiguous";
+
+/// The code of a token that a reset or a fork copied from its source run.
+///
+/// The source compensates the token through its own tree. A copy that
+/// compensated it too would run the inverse twice, through two serializers
+/// that never read each other. So a copy refuses it.
+pub const COPIED_TOKEN: &str = "copied_token";
 
 /// The most runs that the parent walk reads (issue #3046). A longer chain
 /// reads as outside the tree, so a parent cycle cannot loop.
@@ -84,6 +91,9 @@ mod sealed {
         /// The decoded history of the run, oldest first. A deleted history
         /// is empty.
         pub events: Vec<WorkflowEvent>,
+        /// The run is a reset or a fork of another run. Its history starts
+        /// with a prefix that it copied from its source.
+        pub copied: bool,
     }
 
     /// The read of one stored run.
@@ -135,7 +145,7 @@ impl FindForward for Installed {
     ) -> BoxFuture<'a, Result<Forward, CompensationStatus>> {
         Box::pin(async move {
             let run = read_source(self.0.as_ref(), &request.root, &request.call.exec).await?;
-            let (forward, token) = forward_call(&run.events, &request.call)?;
+            let (forward, token) = own_forward_call(&run, &request.call)?;
             let copies = call_copies(&run.events, &forward, &token);
             Ok(Forward {
                 request: forward,
@@ -229,6 +239,63 @@ pub async fn read_source(
         return Err(CompensationStatus::Expired);
     }
     Ok(run)
+}
+
+/// The events that the run `run` recorded itself: each event of a run
+/// that is no copy. A copy keeps only what follows its fork marker.
+///
+/// A reset has no marker, so it keeps nothing. A recorded fork ran no
+/// effect, so it keeps nothing either. Nor does a fork whose caller
+/// overrode the result of a guarded write or a reconcile, because that
+/// result could hold any token.
+fn own_events(run: &SourceRun) -> &[WorkflowEvent] {
+    if !run.copied {
+        return &run.events;
+    }
+    let marker = run.events.iter().rposition(|event| {
+        matches!(event, WorkflowEvent::WorkflowForked { effects, .. } if *effects != ForkEffects::Recorded)
+    });
+    let Some(marker) = marker else {
+        return &[];
+    };
+    let tail = &run.events[marker + 1..];
+    let overridden = tail.iter().any(|event| {
+        matches!(
+            event,
+            WorkflowEvent::ForkActivityResultOverridden { activity_name, .. }
+                if activity_name == EFFECT || activity_name == RECONCILE
+        )
+    });
+    // A later recorded marker, such as a recorded fork of a live fork,
+    // ends the own events too.
+    let recorded = tail
+        .iter()
+        .any(|event| matches!(event, WorkflowEvent::WorkflowForked { .. }));
+    if overridden || recorded { &[] } else { tail }
+}
+
+/// [`forward_call`] over the events that `run` recorded itself.
+///
+/// A token that a reset or a fork copied from its source gives
+/// [`COPIED_TOKEN`]. Only the source compensates it.
+///
+/// # Errors
+///
+/// The errors of [`forward_call`], and [`COPIED_TOKEN`].
+pub fn own_forward_call(
+    run: &SourceRun,
+    call: &CallRef,
+) -> Result<(ToolCallRequest, UndoToken), CompensationStatus> {
+    let own = own_events(run);
+    match forward_call(own, call) {
+        Err(status) if run.copied && own.len() < run.events.len() => {
+            match forward_call(&run.events, call) {
+                Ok(_) => Err(CompensationStatus::refused(COPIED_TOKEN)),
+                Err(_) => Err(status),
+            }
+        }
+        other => other,
+    }
 }
 
 /// The input of a recorded reconcile, as far as the reader needs it. Any

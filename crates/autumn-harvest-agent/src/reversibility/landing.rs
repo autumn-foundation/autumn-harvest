@@ -302,7 +302,7 @@ pub fn fold(
     unapproved: bool,
     run: RevRun,
 ) -> (Option<Role>, bool) {
-    fold_accepted(bound, reached, unapproved, run, None)
+    fold_accepted(bound, reached, unapproved, run, None, false)
 }
 
 /// [`fold`] for a call whose capture gave the class `accepted` (V23, issue
@@ -318,6 +318,9 @@ pub fn fold(
 /// - `accepted` is the class that [`kernel::accepted_class`] gave the
 ///   capture. It is at most the bound, so it never breaks the bound. It
 ///   replaces the class of a ran outcome for the role.
+/// - `compensates` holds when the turn listed the tool as one that
+///   compensates. Its recorded `Irreversible` comes from a worker with a
+///   window of zero, which keeps the clamp, so R19 does not apply.
 ///
 /// Any other run folds as before: the clamp holds, and no token counts.
 ///
@@ -330,6 +333,7 @@ pub fn fold_accepted(
     unapproved: bool,
     run: RevRun,
     accepted: Option<Reversibility>,
+    compensates: bool,
 ) -> (Option<Role>, bool) {
     let lifted = run.compensation;
     let ran = match reached {
@@ -369,14 +373,15 @@ pub fn fold_accepted(
     });
     let undo = verified || token;
     let violation = kernel::violated(bound_role, actual, bound_class, class, undo, unapproved)
-        || (lifted && claims_undo(ran, latest) && !undo)
+        || (lifted && claims_undo(ran, latest, compensates) && !undo)
         || excess(bound, reached)
         || reported(reached);
     (role, violation)
 }
 
 /// Whether a call that ran declared a class below `Irreversible` that the
-/// lift did not keep (R19, issue #3052).
+/// lift did not keep (R19, issue #3052). `compensates` holds when the turn
+/// listed the tool as one that compensates.
 ///
 /// The recorder keeps such a class only for a held undo or a tool that
 /// compensates. Any other tool reads as `Irreversible`, and `declared`
@@ -386,7 +391,15 @@ pub fn fold_accepted(
 /// undo. A trusted R call holds its role by retry, not by a token, so it
 /// claims nothing either. The memory store tool on a store that does not
 /// compensate is such a call.
-fn claims_undo(ran: Option<&ToolOutcome>, latest: Option<&CallClass>) -> bool {
+fn claims_undo(ran: Option<&ToolOutcome>, latest: Option<&CallClass>, compensates: bool) -> bool {
+    // Under the lift, a tool that compensates keeps its declared class, a
+    // fence cap aside. A recorded `Irreversible` then comes from a worker
+    // with a window of zero, which keeps the clamp (issue #3033). That
+    // record claims no undo.
+    let clamped = latest.is_some_and(|class| class.class == Reversibility::Irreversible);
+    if compensates && clamped {
+        return false;
+    }
     let landed = ran.is_some_and(|outcome| !outcome.is_error);
     let declared = latest
         .filter(|class| !class.retriable && class.scope != ToolEffect::ReadOnly)
@@ -410,7 +423,7 @@ fn reported(reached: &Reached<'_>) -> bool {
     };
     for found in &outcome.violations {
         match found {
-            Violation::PreconditionEcho | Violation::LateExpiry => {}
+            Violation::PreconditionEcho | Violation::LateExpiry | Violation::TokenRefused => {}
             Violation::Unknown => unknown_violation(),
         }
     }
@@ -1082,7 +1095,14 @@ mod tests {
         with.undo = Some(undo());
         let bare = ran(Some(held()), false);
         let fold = |outcome: &ToolOutcome, run: RevRun| {
-            fold_accepted(Some(&held()), &Reached::Ran(outcome), false, run, None)
+            fold_accepted(
+                Some(&held()),
+                &Reached::Ran(outcome),
+                false,
+                run,
+                None,
+                false,
+            )
         };
         assert_eq!(fold(&with, lifted), (Some(Role::C), false));
         let (_, violation) = fold(&bare, lifted);
@@ -1107,7 +1127,8 @@ mod tests {
         let mut outcome = ran(Some(held()), false);
         outcome.undo = Some(undo());
         let reached = Reached::Ran(&outcome);
-        let fold = |accepted| fold_accepted(Some(&held()), &reached, false, lifted, accepted);
+        let fold =
+            |accepted| fold_accepted(Some(&held()), &reached, false, lifted, accepted, false);
         assert_eq!(fold(None), (Some(Role::C), false));
         assert_eq!(fold(Some(Reversibility::Clean)), (Some(Role::C), false));
         let (_, violation) = fold(Some(Reversibility::Irreversible));
@@ -1131,7 +1152,15 @@ mod tests {
         };
         let fold = |class: CallClass, is_error: bool, run: RevRun| {
             let outcome = ran(Some(class.clone()), is_error);
-            fold_accepted(Some(&class), &Reached::Ran(&outcome), false, run, None).1
+            fold_accepted(
+                Some(&class),
+                &Reached::Ran(&outcome),
+                false,
+                run,
+                None,
+                false,
+            )
+            .1
         };
         assert!(fold(clamped(ToolEffect::Write, false), false, lifted));
         assert!(!fold(clamped(ToolEffect::ReadOnly, false), false, lifted));
@@ -1139,5 +1168,42 @@ mod tests {
         assert!(!fold(clamped(ToolEffect::Write, false), true, lifted));
         let unlifted = run(RevMode::Enforce, true);
         assert!(!fold(clamped(ToolEffect::Write, false), false, unlifted));
+    }
+
+    /// Issue #3033. A worker with an undo window of zero keeps the class
+    /// clamp, so it records a compensating tool as `Irreversible` with its
+    /// declaration. That record claims no undo, so it is no violation (R19).
+    /// The call still lands as P, as under the clamp.
+    #[test]
+    fn a_zero_window_clamp_of_a_compensating_tool_is_no_violation() {
+        use super::fold_accepted;
+        let lifted = RevRun {
+            compensation: true,
+            ..run(RevMode::Enforce, true)
+        };
+        let class = CallClass {
+            declared: Some(Reversibility::Residue),
+            ..CallClass::new(
+                ToolEffect::Write,
+                Reversibility::Irreversible,
+                Basis::Declared,
+            )
+        };
+        let outcome = ran(Some(class.clone()), false);
+        let fold = |compensates| {
+            fold_accepted(
+                Some(&class),
+                &Reached::Ran(&outcome),
+                false,
+                lifted,
+                None,
+                compensates,
+            )
+        };
+        assert_eq!(fold(true), (Some(Role::P), false));
+        assert!(
+            fold(false).1,
+            "a tool that does not compensate claims an undo"
+        );
     }
 }

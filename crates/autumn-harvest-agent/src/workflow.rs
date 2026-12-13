@@ -84,7 +84,7 @@ use crate::reversibility::pending::{self, pending_decision};
 use crate::reversibility::pivot::{UnitState, pivot_load};
 use crate::reversibility::registry::{
     Entry as RegistryEntry, HeadWalk, Held, HeldUndo, NOT_TAIL, NoteLine, Plan, READBACK_SECS,
-    Registry, WorkspaceLink, undo_note,
+    Registry, UNIT_COMMITTED, WorkspaceLink, undo_note,
 };
 use crate::reversibility::{
     Bound, CAPTURE_FAILED, CAPTURE_TOO_LARGE, COMPENSATE_ATTEMPTS, CallClass, CallRef,
@@ -2934,6 +2934,8 @@ struct UnitStep<'a> {
     unapproved: bool,
     /// The tool key of the call. A violation demotes it (issue #3005).
     key: String,
+    /// The turn listed the tool as one that compensates (issue #3033).
+    compensates: bool,
 }
 
 impl<'a> UnitStep<'a> {
@@ -2966,6 +2968,7 @@ impl<'a> UnitStep<'a> {
             bound: bound.class.as_ref(),
             unapproved,
             key: native_key(tool),
+            compensates: slot.compensates,
         })
     }
 
@@ -2984,8 +2987,14 @@ impl<'a> UnitStep<'a> {
             // The capture of a call lowers its class only on an enforced
             // precondition (V23, issue #3052).
             let accepted = tree.accepted.take();
-            let (role, violation) =
-                fold_accepted(step.bound, &reached, step.unapproved, tree.mode, accepted);
+            let (role, violation) = fold_accepted(
+                step.bound,
+                &reached,
+                step.unapproved,
+                tree.mode,
+                accepted,
+                step.compensates,
+            );
             // A sent durable-peer Ask is one opaque step (issue #3007), and so
             // is a started sweep whose draws may do more than read (issue
             // #3008). A Local sweep is no opaque P step.
@@ -3788,10 +3797,10 @@ async fn live_undo(
     progress: &mut Progress,
     waits: UndoWaits,
 ) -> Result<Option<String>, String> {
-    let mut named: Option<usize> = None;
+    let mut asked = Vec::new();
     for (index, name) in tree.registry.names() {
         if undo_asked(ctx, &name)? {
-            named = Some(named.map_or(index, |oldest| oldest.min(index)));
+            asked.push(index);
         }
     }
     let mut expired = Vec::new();
@@ -3800,11 +3809,20 @@ async fn live_undo(
             expired.extend(Registry::expired_line(&name));
         }
     }
+    // A name in a committed unit gets its own refusal. It never refuses
+    // the names of the open unit (V22).
+    let (named, committed) = tree.registry.anchor(&asked, &tree.unit);
+    let refused: Vec<NoteLine> = committed
+        .into_iter()
+        .filter_map(|index| tree.registry.entry(index))
+        .map(|entry| NoteLine::of(entry, CompensationStatus::refused(UNIT_COMMITTED)))
+        .collect();
     let (mut lines, stopped) = match named {
         Some(named) => compensate_suffix(ctx, tree, progress, named, waits).await?,
-        None if expired.is_empty() => return Ok(None),
+        None if expired.is_empty() && refused.is_empty() => return Ok(None),
         None => (Vec::new(), false),
     };
+    lines.extend(refused);
     lines.extend(expired);
     Ok(Some(undo_note(&lines, stopped)))
 }
@@ -3828,7 +3846,8 @@ fn undo_asked(ctx: &WorkflowContext, name: &str) -> Result<bool, String> {
 }
 
 /// Compensate each open token of `tree` at a probe end or a fork end
-/// (issue #3041). The suffix runs back to the oldest open token.
+/// (issue #3041). The suffix runs back to the oldest open token of the
+/// open unit. A token of a committed unit keeps its effect.
 ///
 /// # Errors
 ///
@@ -3839,7 +3858,9 @@ async fn end_compensation(
     progress: &mut Progress,
     waits: UndoWaits,
 ) -> Result<(), String> {
-    let Some(oldest) = tree.registry.oldest_open() else {
+    // A committed unit admits no backward undo, so the suffix starts in the
+    // open unit (V22).
+    let Some(oldest) = tree.registry.oldest_open_in(&tree.unit) else {
         return Ok(());
     };
     let (lines, _) = compensate_suffix(ctx, tree, progress, oldest, waits).await?;
@@ -4166,7 +4187,11 @@ async fn compensate_waiting(
     loop {
         let parks = authorization::ask_step(wait, waits.can_wait) == AskStep::Wait;
         let park = parks.then(|| UndoPark::new(wait, waits.timeout_secs));
-        let request = CompensateRequest::new(root, call.clone()).with_park(park);
+        // The registry queues a readback for an unfenced `NotLanded`, so
+        // the harness keeps its remote copies (issue #3042).
+        let request = CompensateRequest::new(root, call.clone())
+            .with_park(park)
+            .with_readback_follows(true);
         let ended = run_compensate(ctx, request).await?;
         if !(ended.parked && parks && authorization_gate(ctx)?) {
             return Ok(ended.status);

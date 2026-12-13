@@ -51,7 +51,8 @@ impl AgentHarness {
     ///
     /// A status that settles the token deletes the remote copies of its
     /// before-image (issue #3047). These are the copy of the capture and
-    /// the copy of the token. The status stays as it is.
+    /// the copy of the token. The status stays as it is. A request whose
+    /// caller runs a readback keeps them for an unfenced `NotLanded`.
     ///
     /// # Errors
     ///
@@ -133,7 +134,15 @@ impl AgentHarness {
         // serve nothing more. The harness deletes them (issue #3047). A
         // failed delete keeps the status: the target deletes each copy at
         // its expiry.
-        if compensated.status.settles() {
+        //
+        // A caller that runs a readback for an unfenced `NotLanded` needs
+        // the copies still. The forward may land late, and the readback
+        // then restores from them (issue #3042). The readback request
+        // deletes them, as does the expiry of each copy.
+        let fenced = kernel::remote_fence(forward.token.fence());
+        let readback =
+            request.readback_follows && kernel::readback_due(compensated.status.kernel(), fenced);
+        if compensated.status.settles() && !readback {
             let left = self
                 .discard_copies(&forward.request, &forward.copies, deadline)
                 .await;

@@ -23,7 +23,9 @@ use autumn_harvest::event::WorkflowEvent;
 use autumn_harvest::jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
 
-use super::{AgentHarness, EffectExtras, RECONCILE_RESERVE, Route, TimedOut, Window, bounded};
+use super::{
+    AgentHarness, EffectExtras, Expect, RECONCILE_RESERVE, Route, TimedOut, Window, bounded,
+};
 use crate::message::RunId;
 #[cfg(feature = "postgres")]
 use crate::reversibility::recorded_copies;
@@ -71,6 +73,7 @@ impl AgentHarness {
     /// Apply `extras` of an effect to `outcome` under the window of this
     /// worker, now (issue #3033). Returns the remote copy that the token of
     /// the tool named, so the caller can delete it when no record keeps it.
+    /// A kept token must hold the effect key of `ctx`.
     pub(super) fn apply_extras(
         &self,
         extras: EffectExtras,
@@ -78,13 +81,22 @@ impl AgentHarness {
         sent: Option<&Precondition>,
         intent: Option<UndoIntent>,
         tool: &dyn Tool,
+        ctx: &ToolContext,
     ) -> Option<RemoteCopy> {
+        let key = ctx.effect_key();
         let minted = extras.minted.clone();
         let window = Window {
             now: Timestamp::now(),
             width: self.undo_window_of(),
         };
-        extras.apply(outcome, sent, intent, tool.compensates(), window);
+        let expect = Expect {
+            sent,
+            intent,
+            compensates: tool.compensates(),
+            declared: tool.fence(),
+            key: &key,
+        };
+        extras.apply(outcome, &expect, window);
         minted
     }
 

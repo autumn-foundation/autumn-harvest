@@ -18,9 +18,9 @@ use serde_json::{Value, json};
 use super::kernel::KeyPurpose;
 use super::source::{forward_call, read_source};
 use super::{
-    CALL_AMBIGUOUS, CallRef, CompensateRequest, CompensationStatus, FindForward, InstalledSource,
-    Inverse, NO_TOKEN, NOT_IN_TREE, SOURCE_UNREADABLE, SourceRead, SourceRun, TargetRef,
-    UndoSource, UndoToken, effect_key, holds_tombstone,
+    CALL_AMBIGUOUS, COPIED_TOKEN, CallRef, CompensateRequest, CompensationStatus, FindForward,
+    InstalledSource, Inverse, NO_TOKEN, NOT_IN_TREE, SOURCE_UNREADABLE, SourceRead, SourceRun,
+    TargetRef, UndoSource, UndoToken, effect_key, holds_tombstone,
 };
 use crate::model::BoxFuture;
 use crate::types::{ToolCallRequest, ToolOutcome};
@@ -108,6 +108,7 @@ fn run(parent: Option<ExecutionId>, events: Vec<WorkflowEvent>) -> SourceRun {
         workflow_id: "w".to_owned(),
         parent,
         events,
+        copied: false,
     }
 }
 
@@ -466,4 +467,59 @@ async fn admission_refuses_a_root_that_has_a_parent() {
     );
     assert_eq!(admission.passes, []);
     assert!(!status.settles(), "the token stays open");
+}
+
+/// The marker that a fork writes after its copied prefix.
+fn forked(effects: autumn_harvest::event::ForkEffects) -> WorkflowEvent {
+    WorkflowEvent::WorkflowForked {
+        forked_from_exec_id: ExecutionId::new(),
+        fork_event_id: 1,
+        effects,
+        reason: "test".to_owned(),
+        operator_id: "ops".to_owned(),
+    }
+}
+
+/// A reset or fork copy holds the tokens of its source in its copied
+/// prefix. The source compensates them, so a copy refuses each one with
+/// `copied_token`. A live fork keeps the tokens of its own calls after the
+/// marker. A recorded fork ran no effect, and a reset has no marker, so
+/// neither keeps any token.
+#[tokio::test]
+async fn a_copy_refuses_each_token_of_its_source() {
+    use autumn_harvest::event::ForkEffects;
+    let copy = |events: Vec<WorkflowEvent>| SourceRun {
+        copied: true,
+        ..run(None, events)
+    };
+    let refused = Err(CompensationStatus::refused(COPIED_TOKEN));
+
+    let mut fork = written("source");
+    fork.push(forked(ForkEffects::Live));
+    let root = exec();
+    assert_eq!(
+        find(Runs::default().with(root, copy(fork)), root, root).await,
+        refused
+    );
+
+    let reset = written("source");
+    let root = exec();
+    assert_eq!(
+        find(Runs::default().with(root, copy(reset)), root, root).await,
+        refused
+    );
+
+    let mut live = vec![started(), forked(ForkEffects::Live)];
+    live.extend(written("own").into_iter().skip(1));
+    let root = exec();
+    let found = find(Runs::default().with(root, copy(live)), root, root).await;
+    assert!(found.is_ok(), "{found:?}");
+
+    let mut recorded = vec![started(), forked(ForkEffects::Recorded)];
+    recorded.extend(written("own").into_iter().skip(1));
+    let root = exec();
+    assert_eq!(
+        find(Runs::default().with(root, copy(recorded)), root, root).await,
+        refused
+    );
 }

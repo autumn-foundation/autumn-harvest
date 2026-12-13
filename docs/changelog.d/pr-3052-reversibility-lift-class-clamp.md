@@ -51,3 +51,31 @@ the lifted rows. Kernel, fold and workflow unit tests cover `lift`,
 `accepted_class`, `harness_verified`, `rev_at`, `lifted_role` and the R19
 fold. The plugin route walk, the Postgres route undo and the SQLite
 parity suites pass. A TLC run of `AgentWorkspaceRetention.tla` passes.
+
+### Review fixes (issue #3052)
+
+The review of phase 3 found these defects. Each fix has a unit test that
+failed before it.
+
+- The fold, the admission and the compensation input key each call on the
+  canonical execution id, so a second spelling never reopens a token.
+- A compensate that failed or timed out for good records `InDoubt`. The
+  compensation run no longer fails on it.
+- A `NotLanded` compensate that queues a readback keeps the remote copies.
+  `CompensateRequest.readback_follows` carries that, and it is absent from
+  the bytes when false.
+- A tool token counts only after the `token_holds` and remote fence checks.
+  A refused token is reported as `Violation::TokenRefused`.
+- `KeyedCreate` counts only for an `IfAbsent` at the forward key itself.
+- A compensating tool that `undo_window(ZERO)` clamps claims no undo.
+- The discard scan keeps the principal of each call.
+- The plugin route starts the compensation run on the queue of the root.
+- The compensation run drains requests that came during its close.
+- An undo anchors in the open unit only.
+- A reset or fork copy refuses each copied token with `copied_token`.
+- The agent-compensation route lists its 200, 409 and 429 answers in the
+  OpenAPI spec.
+- `Shadow` acts under the phase 3 patch. The record and the upgrade guide
+  now say so. V22 is narrowed to one run, with a known limit across runs.
+
+No migration, no new query and no new `WorkflowEvent` variant.

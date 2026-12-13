@@ -246,6 +246,46 @@ async fn the_compensation_route_starts_one_run_per_tree_and_stamps_the_actor() {
     assert_eq!(input, 1, "the input names the root only");
 }
 
+/// The compensation run goes to the queue of the root. Only a worker of
+/// that queue holds the app tools and the undo source of the tree.
+#[tokio::test]
+async fn the_compensation_run_takes_the_queue_of_the_root() {
+    let fixture = Fixture::new().await;
+    let tag = uuid::Uuid::new_v4();
+    let root_id = fixture
+        .seed_run(SWS_WORKFLOW, &format!("root-{tag}"), "COMPLETED")
+        .await;
+    let queue = format!("agents-{tag}");
+    let mut conn = fixture.conn().await;
+    diesel::sql_query("UPDATE harvest_workflow_executions SET queue_name = $1 WHERE id = $2")
+        .bind::<diesel::sql_types::Text, _>(&queue)
+        .bind::<diesel::sql_types::Uuid, _>(root_id.as_uuid())
+        .execute(&mut conn)
+        .await
+        .expect("move the root to its queue");
+    drop(conn);
+    let root = root_id.to_string();
+    let caller = &fixture.callers[1];
+    let (status, body) = fixture
+        .send(Call::new(
+            &compensation_uri(&root),
+            tree_request(&root),
+            caller,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let runs = fixture.compensation_runs(&root).await;
+    assert_eq!(runs.len(), 1);
+    let on_queue = fixture
+        .count(&format!(
+            "SELECT COUNT(*) AS n FROM harvest_workflow_executions \
+             WHERE id = '{}' AND queue_name = '{queue}'",
+            runs[0]
+        ))
+        .await;
+    assert_eq!(on_queue, 1, "the run takes the queue of the root");
+}
+
 /// A generic ingress never sends `undo_request:tree`, and never starts or
 /// attaches the compensation. The route then starts it. A forge on the
 /// signal route, the by-id signal route and signal-with-start each gets

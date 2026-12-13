@@ -5186,8 +5186,9 @@ kinds count:
 - `Fence::VersionCas`: the target compares a write counter, and the
   forward carries `Precondition::IfMatch` at the captured version.
 - `Fence::KeyedCreate`: the target creates only at an absent name, and
-  the forward carries `Precondition::IfAbsent` at a name that holds
-  `ToolContext::effect_key`.
+  the forward carries `Precondition::IfAbsent` at the name
+  `ToolContext::effect_key`. The tombstone of a compensation goes at that
+  name, so a longer name that only holds the key is no fence.
 
 The capture checks the claim. A `Clean` capture with no fence, or with a
 fence whose precondition does not match, records `Residue` and no fence.
@@ -5259,10 +5260,13 @@ system. Harvest erasure does not reach it, so its life is bounded:
 **Erasure.** Register the erasure hook on each process that serves the
 erase route:
 
-```rust
+```rust,no_run
+# use autumn_harvest_agent::{AgentHarness, postgres};
+# fn example(pg: &postgres::PostgresAgents, harness: &AgentHarness) {
 postgres::Discards::new(pg.clone(), harness.clone())
     .register()
     .keep();
+# }
 ```
 
 Each Postgres erase entry point then runs the hook for each execution

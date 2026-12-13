@@ -106,6 +106,13 @@ pub struct CompensateRequest {
     /// request writes no field, so its bytes do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub park: Option<UndoPark>,
+    /// The caller runs a readback when the status asks for one (issue
+    /// #3042). Only the first compensate of a live run sets it. The harness
+    /// then keeps the remote copies of an unfenced `NotLanded`, so the
+    /// readback can still restore a late landing. A request without it
+    /// writes no field, so its bytes do not change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readback_follows: bool,
 }
 
 impl CompensateRequest {
@@ -116,7 +123,16 @@ impl CompensateRequest {
             root: root.into(),
             call,
             park: None,
+            readback_follows: false,
         }
+    }
+
+    /// The same request, marked when the caller runs a readback for a
+    /// status that asks for one (issue #3042).
+    #[must_use]
+    pub const fn with_readback_follows(mut self, readback_follows: bool) -> Self {
+        self.readback_follows = readback_follows;
+        self
     }
 
     /// The same request, with the connect wait `park` of the caller (issue

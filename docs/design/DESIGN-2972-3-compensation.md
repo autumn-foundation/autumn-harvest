@@ -180,6 +180,15 @@ Each new method is provided, so no app tool breaks.
 | `fn classify(&self, input, ctx) -> BoxFuture<Result<Classified, AgentError>>` | the static bound, basis `Declared` | 3 |
 | `fn execute_effect(&self, input, ctx) -> BoxFuture<Result<Executed, AgentError>>` | wraps `execute` with no token | 3 |
 | `fn compensate(&self, token, cx) -> BoxFuture<Result<CompensationStatus, AgentError>>` | `Unsupported` | 3 |
+| `fn key_placement(&self) -> Option<KeyPlacement>` | `None` (#3042) | 3 |
+| `fn fence(&self) -> Fence` | `Fence::None` (#3040) | 3 |
+| `fn fence_case(&self) -> Option<FenceCase>` | `None` (#3040) | 3 |
+| `fn discards_before_image(&self) -> bool` | `false` (#3047) | 3 |
+| `fn discard_before_image(&self, copy, ctx) -> BoxFuture<Result<(), AgentError>>` | refuses with `ErrorKind::Refused` (#3047) | 3 |
+
+The last five rows shipped with their tickets, after the first five were
+planned. `fence()` gates whether a claimed capture fence counts. A tool that
+declares `discards_before_image` must override `discard_before_image`.
 
 The [phase 0 record][p0-api] adds `reversibility()`, `idempotent()`,
 `retriable()` and `confinement()`. The [phase 2 record][p2] adds
@@ -195,8 +204,8 @@ of them.
 - A change of the default `reconcile` body is allowed and must be recorded.
   A change of its signature is not.
 
-Phase 3 adds `precondition: Option<Precondition>`, `effect_key()` and
-`compensation_key()` to `ToolContext`. The [phase 2 record][p2] adds
+Phase 3 adds `precondition: Option<Precondition>`, `effect_key()`,
+`fence_key()` (#3042) and `compensation_key()` to `ToolContext`. The [phase 2 record][p2] adds
 `attempt: u32` and `approval: Option<String>`. The `ToolContext` doc asks a
 caller to build it with `::new` plus fields, so a new field breaks no such
 caller (`tool.rs:64-65`). A full struct literal still breaks.
@@ -450,13 +459,16 @@ delete by id, a harness-side tombstone, and any MCP server claim.
   uses it.
 - `agent_tool_capture` records the accepted fence and the class under
   `kernel::fenced_class`. A fence counts only with its predicate: an
-  `IfMatch` for `VersionCas`, and an `IfAbsent` at a name that holds the
-  forward key for `KeyedCreate`. Each other claim records `Fence::None`,
+  `IfMatch` for `VersionCas`, and an `IfAbsent` at the forward key itself
+  for `KeyedCreate`. The tombstone of a compensation goes at that key, so
+  a longer name that only holds the key would stay free (review fix). Each other claim records `Fence::None`,
   and a `Clean` class then records `Residue`.
 - The `Fence` doc lists the non-fences with the reason for each. None of
   them is a `Fence` kind, so a tool cannot name one.
-- The effect activity does not yet compare the fence of a token with the
-  fence of its capture. Issue #3052 reads both when it lifts the clamp.
+- The effect activity did not compare the fence of a token with the
+  fence of its capture. The review fix of #3052 compares them: a token
+  that claims a remote fence counts only when the fence equals the fence
+  that the sent precondition proves. A token that fails is refused.
 
 **As built (#3040).**
 
@@ -1119,6 +1131,10 @@ ticket built the window of #3033, so this one does.
 - `DEFAULT_UNDO_WINDOW` (24 h), `MAX_UNDO_WINDOW` (720 h) and
   `AgentHarness::undo_window` ship. The setter is not `const`, because it
   logs a warning when it cuts a value to the cap.
+- That warning is the only report of a cut window. The startup lint lists
+  no cut, and no `Expired` counter ships. Each `Expired` status still goes
+  to the history and to the report of its run. A later ticket can add the
+  lint finding and the counter.
 - `agent_tool_capture` sets `ctx.undo_deadline`. A window of zero gives
   `None`, so each `Remote` copy is late.
 - `agent_tool_effect` and `agent_tool_reconcile` clamp each token with the
@@ -1145,8 +1161,9 @@ ticket built the window of #3033, so this one does.
   before the tombstone, inside the erase transaction. The hook gets the
   connection and the execution id only.
 - A copy that a hook cannot delete is an `EraseFailure` of its node, and
-  the erasure goes on. A hook error fails the whole erasure, so a retry is
-  safe.
+  the erasure goes on. A hook error fails the whole erasure, and no
+  Harvest row changes. A remote delete for an earlier node stays done, so
+  a retry is safe and finds fewer copies (review fix).
 - `postgres::Discards` is the hook of the agent crate. It reads the
   history through the erase connection, then deletes each recorded copy
   through its tool. A tool that the harness does not hold leaves a failure
@@ -1159,6 +1176,57 @@ ticket built the window of #3033, so this one does.
 - SQLite has no erasure, so it has no hook.
 - No migration, no new query and no new `WorkflowEvent` variant. A run
   that does not opt in records the same bytes.
+
+**As built (review fixes, #3052).** The review of phase 3 found these
+defects. Each fix has a test that failed before it.
+
+- An execution id has more than one spelling. The fold, the admission and
+  the workflow input now key each call on `compensation::canonical`, so a
+  second spelling never reopens a settled token.
+- A compensate that failed or timed out for good, or whose payload broke
+  a cap, records `InDoubt`. The compensation run no longer fails on it,
+  and a later admission reads `ActivityTimedOut` as a failure.
+- A compensate request of a `NotLanded` wait sets `readback_follows`. The
+  activity then keeps the remote copies of the token, because the queued
+  readback can still find the write. The field is absent from the bytes
+  when it is false.
+- A tool token counts only when `token_holds` accepts it at the effect
+  key. A token that claims a remote fence counts only when the fence
+  equals `sent_fence`. A token that fails either check is dropped, and the
+  run reports `Violation::TokenRefused`.
+- A `KeyedCreate` fence counts only for an `IfAbsent` at the forward key
+  itself, not at a longer name that holds the key.
+- A compensating tool that `undo_window(ZERO)` clamps to `Irreversible`
+  claims no undo, so the lift reports no R19 violation for it.
+- The discard scan groups recorded copies per call, not per tool name. So
+  each copy keeps the principal of its own call.
+- The plugin route starts the compensation run on the queue of the root.
+- After its close, the compensation workflow drains the request channel
+  once more. A request that came during the close reopens the run, so no
+  request is lost. A signal that queues nothing restarts the wait timer.
+- An undo in a unit anchors in the open unit only. A name of a committed
+  unit gets the `unit_committed` note, and end compensation reads the open
+  unit only.
+- A reset or fork copy reads its own events only, after the last
+  `WorkflowForked` marker. A token that exists only in the copied part is
+  refused with `copied_token`. So a copy never compensates an effect of
+  its source run. A copy with a recorded fork or an overridden effect
+  result has no own token.
+- The erasure hook module is inlined in `erase.rs`, so the core module
+  count of the SQLite feasibility guard holds.
+
+Known limit (V22 across runs). V22 holds within one run. A tree has one
+serializer, but it compensates the runs of the tree in the order that their
+requests arrive. A fan-out of children, or a parent and a child, can then
+compensate an older effect of one run before a newer effect of another. A
+later ticket can order the calls of a tree by their landing time.
+
+Decision (Shadow mode). The hub plan let `Shadow` only record. As built,
+`Shadow` under the phase 3 patch also acts, the same as `Enforce`. It
+refuses a call on a failed capture, sends a guarded write through
+`agent_tool_effect` and runs end compensation. The tests of each phase 3
+path run in `Shadow`. A person should confirm this choice, or gate the
+three acts on `Enforce` in a later ticket.
 
 ### 5.5 Memory compensation and legacy keys
 
@@ -1347,7 +1415,7 @@ section][h4] states the contract regeneration and indexes every target.
 | V19 | `IfPresent` admits compensation only on a key-provenance predicate. An unknown reconcile gives P and escalation. | 3 |
 | V20 | A token compensates at most once, across a re-dispatch, a retry after the inverse landed, and a restart of `agent_compensation`. A terminal status or `InDoubt` never schedules a second compensate. | 3 |
 | V21 | Post-terminal admission refuses a non-terminal, `CONTINUED_AS_NEW` or `MIGRATED` root, a durable-agent run, and a token of a committed unit. It also refuses a token whose `valid_until` is absent or past (#3033). | 3 |
-| V22 | Compensation is newest-first within a tree and stops at the first status that is not a success. No backward compensation follows a pivot. | 3 |
+| V22 | Compensation is newest-first within one run and stops at the first status that is not a success. No backward compensation follows a pivot. Order across the runs of a tree is a known limit, below. | 3 |
 | V23 | An accepted class is at most the bound. Only a basis with an enforced precondition lowers it. A workspace tool that is not confined has no `HarnessVerified` basis. The kernel fns are `accepted_class`, `harness_verified`, `lift` and `lifted_role` (#3052). | 3 |
 | V24 | `rev_at(t)` is non-decreasing in `t`. The clamp `min(tool, anchor + window)` never raises a tool's bound, and a kept `Remote` expiry is at most `valid_until` (#3033). The kernel fns are `undo_valid_until`, `remote_expiry_kept` and `rev_at` in `reversibility/kernel.rs` (#3052). | 3 |
 
@@ -1358,8 +1426,9 @@ Issue #3043 adds the action `Undo` and the invariant `BeforeImagesPresent`.
 
 ## 8. Acceptance criteria
 
-- A compensation runs newest-first, at most once per token, never after a
-  pivot and never on cancellation alone. This holds across a re-dispatch and
+- A compensation runs newest-first within one run, at most once per token,
+  never after a pivot and never on cancellation alone. Order across the
+  runs of a tree is a known limit (section 5.4, "Review fixes"). This holds across a re-dispatch and
   a restart of `agent_compensation`.
 - A restore over a concurrent write ends in `Conflict` and keeps the target
   bytes.
@@ -1394,13 +1463,14 @@ byte-identical histories for a run with no opt-in.
 | same | A tool `valid_until` later than the window is lowered. An earlier one is kept (#3033). | 3 |
 | same | A `Remote` expiry later than `undo_deadline` at capture gives `NoEffect` with a violation. A token whose `Remote` expiry is later than its `valid_until` gets no C role, with a violation (#3033). The capture refusal and the dropped token are in `reversibility/discard_tests.rs`. `agent_reversibility.rs` mod `remote_copy` proves that the refused copy is deleted (#3047). | 3 |
 | `crates/autumn-harvest-agent/tests/agent_reversibility_postgres.rs` | A Postgres erasure discards the `Remote` image of the run. A compensation discards the copy of its call. A hook that cannot delete a copy reports it, and the events are still scrubbed (#3047). | 3 |
-| `crates/autumn-harvest/tests/integration/erasure_hook_db_tests.rs` | Each of the three erase entry points runs the hook for each node before its tombstone. A hook error fails the erasure and changes nothing (#3047). | 3 |
-| same | `undo_window(ZERO)` keeps the clamp and mints no non-workspace token. A workspace suffix undo still works (#3033). | 3 |
+| `crates/autumn-harvest/tests/integration/erasure_hook_db_tests.rs` | Each of the three erase entry points runs the hook for each node before its tombstone. A hook error fails the erasure, and no Harvest row changes. A remote copy that a hook deleted for an earlier node stays deleted (#3047). | 3 |
+| `crates/autumn-harvest-agent/tests/agent_reversibility.rs` | `undo_window(ZERO)` keeps the clamp and mints no non-workspace token. A workspace suffix undo still works (#3033). | 3 |
 | same | A source deleted by retention gives `Expired`. An erased source gives `Erased`, before any clock check (#3033). | 3 |
 | same | `agent_compensation` closes at `close_by` and discards each `Remote` copy (#3033). The close is in `reversibility/compensation_tests.rs` (#3048). | 3 |
 | same | Admission refuses a post-terminal undo for a durable-agent run, a `CONTINUED_AS_NEW` root and a committed unit. It is in mod `compensation_run`, with an erased source (#3048). | 3 |
 | same | Two concurrent undo requests for one tree attach to one run, newest-first. The run continues as new after 64 compensations. The attach is in mod `compensation_run`. The C-step cases are in `reversibility/compensation_tests.rs` (#3048). | 3 |
-| same | The compensation run fails, and a person restarts it. No token compensates twice. A transport error after the inverse landed gives `InDoubt`, with no retry. | 3 |
+| same | The compensation run fails, and a person restarts it. No token compensates twice. A transport error after the inverse landed gives `InDoubt`, with no retry. A compensate that failed or timed out for good records `InDoubt` in the run, and a later admission reads it the same way. The fold cases are in `reversibility/compensation.rs` (review fix). | 3 |
+| same | Each spelling of one execution id names one call, so a second spelling never reopens a settled token. A reset or fork copy refuses each token that it copied with `copied_token` (review fix, `reversibility/compensation.rs` and `reversibility/source_tests.rs`). | 3 |
 | same | A live undo appends the fixed-text note, and the model reads it before the next turn. | 3 |
 | same | A memory `add` of text that is already there returns `Inverse::Discard`. Its undo leaves the older entry in place. A `replace` and a `remove` restore the text with its labels. A claim undo releases only its own epoch, and a kept claim keeps the older claim. A re-run matches by legacy key. These are in mod `legacy_keys`, with the store suite cases in `tests/agent_stores_suite/mod.rs` on SQLite and Postgres (#3051). | 3 |
 | same | A `KeyedCreate` forward, a concurrent edit of the object, then undo: `Conflict`, and the object stays. | 3 |
@@ -1410,7 +1480,7 @@ byte-identical histories for a run with no opt-in.
 | same | A generic start of `agent_compensation`, a signal-with-start of `agent_compensation:<root>` and a fork of an `agent_compensation` run with a new input each get `403` `reserved_workflow_type`. No compensation starts. A fork and a rerun of a live compensation run get the same `403` (#3049). | 3 |
 | same | An `undo_request:tree` signal on the generic signal route, on the by-id signal route and through signal-with-start each gets `403`. No compensation starts or resumes. | 3 |
 | same | The `undo` and `authorization` answer routes each refuse an `undo_request:` name with `400`. | 3 |
-| `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces/compensation.rs` | The post-terminal route needs the grant, refuses a malformed, unknown or child root and a bad request, starts one run per tree, stamps the actor, and writes one audit row per request. A generic forge never reaches the run (#3049). | 3 |
+| `crates/autumn-harvest-plugin/tests/reserved_signal_namespaces/compensation.rs` | The post-terminal route needs the grant, refuses a malformed, unknown or child root and a bad request, starts one run per tree on the queue of the root, stamps the actor, and writes one audit row per request. A generic forge never reaches the run (#3049, review fix). | 3 |
 | `crates/autumn-harvest-plugin/tests/sqlite_plugin.rs` | The SQLite post-terminal route starts a compensation. A SQLite generic start of `agent_compensation` gets `403`. It is in `sqlite_plugin/reserved_parity.rs` (#3049). | 3 |
 | same | A forged `undo_authorization` `Connected` on each generic route gets `403`. The compensation stays parked. It is in `sqlite_plugin/reserved_parity.rs`, over a stand-in run that parks on the name. The `authorization` route resumes it (#3050). | 3 |
 | same | The post-terminal route refuses a caller with the `mutate` scope, and admits a custom role that names it. The role case is the shared check `the_compensation_route_needs_the_answer_grant` of `tests/support/role_contract.rs`, run on both backends (#3049). | 3 |
@@ -1453,7 +1523,8 @@ with `unit_committed` after a memory write commits the unit.
 Phase 3 also passes the audits of the [hub phased plan][h61].
 
 Status (#3052): the gate closes. V17 to V24 verify, and the phase 3 rows of
-[section 9](#9-tests) pass. The hub phase index reads `landed`. The
+[section 9](#9-tests) pass. V22 holds within one run. The review fixes in
+section 5.4 narrow it and list the order across runs as a known limit. The hub phase index reads `landed`. The
 [upgrade guide](../upgrading/agent-compensation.md) lists each change that
 an app sees.
 

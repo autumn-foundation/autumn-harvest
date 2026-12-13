@@ -9481,7 +9481,9 @@ mod fence {
     /// Issue #3039 (section 5.4, remote fence). A target outside the
     /// workspace is `Clean` only with a fence that the forward carries.
     /// With no fence, or a claim with no matching precondition, the capture
-    /// records `Residue` and no fence. The class never goes up.
+    /// records `Residue` and no fence. The class never goes up. A
+    /// `KeyedCreate` claim counts only at the forward key itself, not at a
+    /// longer name that holds it (review fix of #3052).
     #[tokio::test]
     async fn a_target_with_no_fence_reads_residue() {
         let key = effect_key(KeyPurpose::Forward, RUN, STEP, CALL);
@@ -9490,7 +9492,8 @@ mod fence {
         let if_match = Precondition::IfMatch {
             version: "3".to_owned(),
         };
-        let at_key = Precondition::IfAbsent {
+        let at_key = Precondition::IfAbsent { name: key.clone() };
+        let holds_key = Precondition::IfAbsent {
             name: format!("obj/{key}"),
         };
         let elsewhere = Precondition::IfAbsent {
@@ -9512,6 +9515,13 @@ mod fence {
                 clean()
                     .with_fence(Fence::VersionCas)
                     .with_precondition(at_key.clone()),
+                Reversibility::Residue,
+                Fence::None,
+            ),
+            (
+                clean()
+                    .with_fence(Fence::KeyedCreate)
+                    .with_precondition(holds_key),
                 Reversibility::Residue,
                 Fence::None,
             ),

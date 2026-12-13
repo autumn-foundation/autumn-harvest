@@ -250,6 +250,7 @@ pub use effect::{
     routes_to_effect,
 };
 pub(crate) use fence::fenced as fence_capture;
+pub(crate) use fence::sent_fence;
 pub use fence::{FencePlan, plan_fence};
 pub use key::{
     EFFECT_KEY_LEN, FENCE_KEY_PREFIX, FORWARD_KEY_PREFIX, UNDO_KEY_PREFIX, effect_key, key_prefix,
@@ -265,6 +266,7 @@ pub use pending::{
     ReconcileAnswer, ReconcileVerdict, SIGNAL_TOOL_RECONCILE, UNKNOWN_OUTCOME_ATTR,
     reconcile_signal,
 };
+pub(crate) use presence::token_holds;
 pub use presence::{Absence, KeyPlacement, Presence};
 pub(crate) use presence::{Against, Checked, check as check_reconciled};
 #[cfg(test)]
@@ -275,7 +277,9 @@ pub use registry::{NOT_TAIL, UNDO_NOTE_HEAD, UNIT_COMMITTED};
 pub(crate) use source::Installed as InstalledSource;
 #[cfg(any(feature = "eval", test))]
 pub(crate) use source::holds_tombstone;
-pub use source::{CALL_AMBIGUOUS, MAX_SOURCE_CHAIN, NO_TOKEN, NOT_IN_TREE, UndoSource};
+pub use source::{
+    CALL_AMBIGUOUS, COPIED_TOKEN, MAX_SOURCE_CHAIN, NO_TOKEN, NOT_IN_TREE, UndoSource,
+};
 #[cfg(any(feature = "sqlite", feature = "postgres", test))]
 pub(crate) use source::{Read as SourceRead, SourceRun};
 #[cfg(test)]

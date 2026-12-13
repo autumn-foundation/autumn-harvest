@@ -241,8 +241,9 @@ fn recorded_copy(
 /// that made it (issue #3047). It also gives a text for each recorded
 /// activity that the scan cannot read.
 ///
-/// The scan reads the captures, the guarded writes and the reconciles. A
-/// copy that two of them name counts once, with its latest expiry. An event
+/// The scan reads the captures, the guarded writes and the reconciles. It
+/// groups the copies by call: its run id, step and call id. A copy that two
+/// activities of one call name counts once, with its latest expiry. An event
 /// that an erasure already tombstoned names no copy that the scan can read,
 /// so the scan skips it.
 ///
@@ -278,10 +279,11 @@ pub fn recorded_copies(
                 continue;
             }
         };
-        match tools
-            .iter_mut()
-            .find(|(known, _)| known.call.name == call.call.name)
-        {
+        // Each call keeps its own request, so each copy is deleted under
+        // the principal and the context of the call that made it.
+        match tools.iter_mut().find(|(known, _)| {
+            known.run_id == call.run_id && known.step == call.step && known.call.id == call.call.id
+        }) {
             Some((_, copies)) => merge(copies, copy),
             None => tools.push((call, vec![copy])),
         }

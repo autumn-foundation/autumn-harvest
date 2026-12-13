@@ -13812,6 +13812,24 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "execution_id": {},
+                    "signal_delivered": {},
+                    "started_fresh": {},
+                    "state": {},
+                    "workflow_id": {},
+                    "workflow_name": {}
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The request attached to the compensation run of the tree that is in flight, and the signal reached it."
+          },
           "201": {
             "content": {
               "application/json": {
@@ -13842,8 +13860,14 @@
           "404": {
             "description": "No stored run has the root id, or the process registers no agent_compensation workflow."
           },
+          "409": {
+            "description": "The shared signal-with-start body refused a duplicate business id. The route sends allow_duplicate, so only a conflicting run in flight gives it."
+          },
           "413": {
             "description": "The request exceeds max_signal_payload_bytes."
+          },
+          "429": {
+            "description": "A fresh start of the compensation run hit a per-tenant quota or automatic load shedding. An attach to the run in flight is never refused this way. A load-shed body carries a Retry-After header."
           },
           "500": {
             "description": "Database error."
