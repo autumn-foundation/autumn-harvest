@@ -2799,6 +2799,37 @@ pub struct WorkflowLogLine {
     pub message: String,
 }
 
+/// The admission read of [`append_workflow_logs`] (issue #2872).
+///
+/// One statement probes the marker and reads the stored line count. The
+/// count is one row of `harvest_workflow_log_counts`, which triggers keep
+/// exact. A run with no counter row counts its lines once. Its next insert
+/// then adds the row. The batch check reads one index entry per line of the
+/// batch. `CASE` and `COALESCE` skip each read that they do not need, so a
+/// truncated run pays for the probe only. `OFFSET 0` keeps the probe to one
+/// run.
+const WORKFLOW_LOG_ADMISSION_SQL: &str = "\
+SELECT m.truncated, \
+       CASE WHEN m.truncated THEN 0::BIGINT ELSE \
+           COALESCE(harvest_workflow_log_lines($1), \
+                    (SELECT count(*) FROM harvest_workflow_logs \
+                      WHERE workflow_exec_id = $1 AND seq <> $2)) \
+         - (SELECT count(*) FROM harvest_workflow_logs \
+             WHERE workflow_exec_id = $1 AND seq <> $2 AND seq = ANY($3)) \
+       END AS existing \
+  FROM (SELECT EXISTS (SELECT 1 FROM harvest_workflow_logs \
+                        WHERE workflow_exec_id = $1 AND seq = $2) AS truncated \
+        OFFSET 0) m";
+
+/// The row of [`WORKFLOW_LOG_ADMISSION_SQL`].
+#[derive(diesel::QueryableByName)]
+struct WorkflowLogAdmission {
+    #[diesel(sql_type = diesel::sql_types::Bool)]
+    truncated: bool,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    existing: i64,
+}
+
 /// Append durable workflow log lines, enforcing the per-execution cap.
 ///
 /// **Exactly-once (issue #790 AC2).** Every row is inserted with
@@ -2814,8 +2845,8 @@ pub struct WorkflowLogLine {
 /// real lines, further lines are dropped. A single terminal truncation marker
 /// (`WORKFLOW_LOG_TRUNCATION_SEQ`) is recorded instead, so the loss is visible,
 /// not silent. Drop-newest keeps the start of the run, where the setup and
-/// branch decisions of a workflow are. It costs one bounded `COUNT` per
-/// decision cycle, not a `DELETE` per line.
+/// branch decisions of a workflow are. It costs one read of a counter row
+/// per decision cycle (issue #2872), not a `DELETE` per line.
 ///
 /// **The marker is terminal.** Once it exists the gate stays shut: a later
 /// batch is rejected even if `max_lines` has since been RAISED. This is not
@@ -2849,43 +2880,34 @@ pub async fn append_workflow_logs(
         return Ok(0);
     }
 
-    // The marker latches the cap decision (see the doc comment): once it is
+    // The marker latches the cap decision (see the doc comment). Once it is
     // present, no previously unseen line is admitted, whatever `max_lines`
-    // currently says. Checked BEFORE the count so a raised cap cannot re-open
-    // the gate on a rolling deployment.
-    let truncated: bool = diesel::select(diesel::dsl::exists(
-        dsl::harvest_workflow_logs
-            .filter(dsl::workflow_exec_id.eq(exec_id.as_uuid()))
-            .filter(dsl::seq.eq(WORKFLOW_LOG_TRUNCATION_SEQ)),
-    ))
-    .get_result(conn)
-    .await
-    .map_err(crate::error::database_error)?;
-    if truncated {
-        return Ok(0);
-    }
-
-    // Count only real lines that this batch is NOT about to re-insert.
+    // says now. The read checks it first, so a raised cap cannot re-open the
+    // gate on a rolling deployment.
     //
+    // `existing` counts only the real lines that this batch does NOT re-offer.
     // Two exclusions, each load-bearing:
-    //   * the marker, so its own presence can never push the count over the cap
-    //     and re-trigger truncation accounting; and
-    //   * this batch's own seqs (issue #790 review). The design depends on a
-    //     re-drive path where the same position re-mints the same seq. On that
-    //     path those rows are ALREADY stored, and `ON CONFLICT DO NOTHING`
-    //     will collapse them. Counting them would charge the lines of the cycle
-    //     to the budget twice. It would fire the truncation marker on a run that
-    //     dropped nothing. The marker exists to rule out exactly that false
-    //     alarm.
+    //   * the marker, so its own presence can never push the count over the
+    //     cap and trigger truncation accounting again; and
+    //   * the seqs of this batch (issue #790 review). A re-drive mints the same
+    //     seqs at the same position. Those rows are ALREADY stored, and
+    //     `ON CONFLICT DO NOTHING` collapses them. A count of them would charge
+    //     the lines of the cycle to the budget twice. It would fire the marker
+    //     on a run that dropped nothing. The marker exists to rule out exactly
+    //     that false alarm.
     let batch_seqs: Vec<i64> = lines.iter().map(|line| line.seq).collect();
-    let existing: i64 = dsl::harvest_workflow_logs
-        .filter(dsl::workflow_exec_id.eq(exec_id.as_uuid()))
-        .filter(dsl::seq.ne(WORKFLOW_LOG_TRUNCATION_SEQ))
-        .filter(dsl::seq.ne_all(batch_seqs))
-        .count()
+    let admission: WorkflowLogAdmission = diesel::sql_query(WORKFLOW_LOG_ADMISSION_SQL)
+        .bind::<diesel::sql_types::Uuid, _>(exec_id.as_uuid())
+        .bind::<diesel::sql_types::BigInt, _>(WORKFLOW_LOG_TRUNCATION_SEQ)
+        .bind::<diesel::sql_types::Array<diesel::sql_types::BigInt>, _>(&batch_seqs)
+        .cache_prepared()
         .get_result(conn)
         .await
         .map_err(crate::error::database_error)?;
+    if admission.truncated {
+        return Ok(0);
+    }
+    let existing = admission.existing;
 
     let remaining = i64::from(max_lines).saturating_sub(existing).max(0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

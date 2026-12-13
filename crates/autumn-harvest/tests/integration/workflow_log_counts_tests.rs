@@ -201,7 +201,7 @@ async fn append_reads_a_bounded_number_of_log_rows() {
 struct Lcg(u64);
 
 impl Lcg {
-    fn below(&mut self, n: u64) -> u64 {
+    const fn below(&mut self, n: u64) -> u64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -329,7 +329,15 @@ async fn a_run_with_lines_from_before_the_migrations_keeps_its_cap() {
             .await
             .expect("regclass");
     assert_eq!(reg.reg, None, "down.sql must drop the counter table");
-    append(conn, exec, &lines(0..8), 10).await;
+    // An older binary stores lines with a plain insert.
+    diesel::sql_query(
+        "INSERT INTO harvest_workflow_logs (workflow_exec_id, seq, level, message) \
+         SELECT $1, g, 'info', 'old' FROM generate_series(0, 7) g",
+    )
+    .bind::<SqlUuid, _>(exec.as_uuid())
+    .execute(conn)
+    .await
+    .expect("store lines as an older binary");
 
     run_migration_file(conn, &table.join("up.sql")).await;
     run_migration_file(conn, &triggers.join("up.sql")).await;

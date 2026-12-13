@@ -66,6 +66,11 @@ restore with the triggers on, or a restore of `harvest_dead_letters` alone,
 does not. After such a restore, run `SELECT harvest_dead_letter_recount();`
 on each shard as the table owner, at `READ COMMITTED`.
 
+The durable log append reads `harvest_workflow_log_counts`. Triggers on
+`harvest_workflow_logs` keep it exact, so the same restore rules apply. To
+repair a drift, run `TRUNCATE harvest_workflow_log_counts;` on each shard. A
+run then counts its lines again on its next log insert.
+
 ---
 
 ## 2. Post-restore semantics: what resumes, what re-runs

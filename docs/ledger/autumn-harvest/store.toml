@@ -44,7 +44,7 @@ plan = "docs/ledger/plans/autumn-harvest/store.md"
 driver = "per_task"
 backend = ["postgres"]
 kind = ["read", "write"]
-tables = ["harvest_workflow_logs"]
+tables = ["harvest_workflow_log_counts", "harvest_workflow_logs"]
 measured = "unmeasured"
 plan = "docs/ledger/plans/autumn-harvest/store.md"
 
