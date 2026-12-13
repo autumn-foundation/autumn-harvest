@@ -13,6 +13,9 @@
 //! - A call that starts inside an outage fails with a retryable error. Any
 //!   other call succeeds.
 //! - A call completes at the instant that it starts.
+//! - An offset past [`TAPE_HORIZON`] saturates to it, as in the debounce
+//!   tape.
+//!   That holds for each call and for each outage bound.
 //!
 //! The replay drives the production [`CircuitBreakerRegistry`], not a copy of
 //! its rules. So the tape shows the real trip, probe and recovery behavior,
@@ -38,14 +41,18 @@
 //!
 //! The module is pure. It sends no SQL, and its results do not depend on the
 //! clock. It reads the clock once, only to anchor the tape offsets.
+//!
+//! [`TAPE_HORIZON`]: crate::tape_clock::TAPE_HORIZON
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use autumn_harvest::circuit_breaker::{
     AttemptOutcome, CircuitBreakerRegistry, CircuitTransition, DispatchDecision,
 };
 use autumn_harvest::policy::CircuitBreakerPolicy;
+
+use crate::tape_clock::{TapeClock, saturate};
 
 /// The activity name under which the replay registers its one breaker.
 const TAPE_ACTIVITY: &str = "breaker_tape";
@@ -217,17 +224,22 @@ impl TapeReport {
 /// Replay `calls` through one breaker with `policy`, against `outages`.
 ///
 /// The calls may come in any order. The replay sorts them first. Outages may
-/// overlap, and a call inside any of them fails.
+/// overlap, and a call inside any of them fails. The report holds each offset
+/// after the clamp to the tape horizon.
 #[must_use]
 pub fn replay(policy: CircuitBreakerPolicy, calls: &[Duration], outages: &[Outage]) -> TapeReport {
     let registry = CircuitBreakerRegistry::new(HashMap::from([(TAPE_ACTIVITY.to_owned(), policy)]));
-    let base = Instant::now();
-    let mut times = calls.to_vec();
+    let clock = TapeClock::new();
+    let outages: Vec<Outage> = outages
+        .iter()
+        .map(|o| Outage::new(saturate(o.start), saturate(o.end)))
+        .collect();
+    let mut times: Vec<Duration> = calls.iter().copied().map(saturate).collect();
     times.sort_unstable();
     let steps = times
         .into_iter()
         .map(|at| {
-            let now = base + at;
+            let now = clock.instant(at);
             let healthy = !outages.iter().any(|o| o.contains(at));
             match registry.on_dispatch(TAPE_ACTIVITY, now) {
                 DispatchDecision::Allow { token } => {
@@ -278,6 +290,7 @@ pub fn steady_calls(start: Duration, end: Duration, every: Duration) -> Vec<Dura
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tape_clock::TAPE_HORIZON;
 
     fn s(n: u64) -> Duration {
         Duration::from_secs(n)
@@ -413,6 +426,26 @@ mod tests {
         );
         assert!(report.steps.windows(2).all(|w| w[0].at <= w[1].at));
         assert_eq!(report.outages[0].detection_lag, Some(s(2)));
+    }
+
+    #[test]
+    fn far_offsets_saturate_at_the_horizon() {
+        let calls = [Duration::MAX, Duration::ZERO, TAPE_HORIZON + s(1)];
+        let report = replay(
+            CircuitBreakerPolicy::new(1, s(60), s(5)),
+            &calls,
+            &[Outage::new(Duration::ZERO, Duration::MAX)],
+        );
+        let at: Vec<Duration> = report.steps.iter().map(|step| step.at).collect();
+        assert_eq!(at, vec![Duration::ZERO, TAPE_HORIZON, TAPE_HORIZON]);
+        let score = report.outages[0];
+        assert_eq!(score.outage, Outage::new(Duration::ZERO, TAPE_HORIZON));
+        // The call at zero trips the breaker. The first far call probes the
+        // healed dependency and closes it.
+        assert_eq!(score.detection_lag, Some(Duration::ZERO));
+        assert_eq!(score.recovery_lag, Some(Duration::ZERO));
+        assert_eq!((score.wasted, score.shielded), (1, 0));
+        assert_eq!(report.blocked_healthy(), 0);
     }
 
     #[test]
