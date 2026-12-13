@@ -132,6 +132,7 @@ pub(crate) use persist_timing::PersistPhaseTimer;
 pub use poll::LoopLean;
 pub use quarantine::{quarantine_workflow_task_timeout, quarantine_workflow_task_timeout_owned};
 pub use registry::{DispatchDeadline, HandlerRegistry};
+pub use replay_cache::load_cold_replay_state_for_test;
 pub(crate) use retry_timing::{signed_duration_from_secs, task_attempt, timeout_retry_delay};
 pub use runtime::Worker;
 pub use samplers::spawn_dispatch_metrics_sampler;

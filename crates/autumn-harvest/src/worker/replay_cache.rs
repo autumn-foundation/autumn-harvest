@@ -16,8 +16,11 @@ use diesel_async::AsyncPgConnection;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Loads the full history of a cache miss, ingests due wakes, then loads the
-/// history again with its stored byte count.
+/// Loads the full history of a cache miss, after it ingests due wakes.
+///
+/// The ingest needs only the next event id, so a one-row probe gives it.
+/// The one full read runs after the ingest. It returns the ingested events
+/// and sums the stored bytes for the history cap.
 ///
 /// Returns `(history, history bytes, fired timers, delivered signals)`.
 /// `None` means that the ingest re-pended the task. A failed load fails the
@@ -34,9 +37,8 @@ async fn load_workflow_replay_state(
     // encrypted hands ciphertext envelopes straight to workflow code.
     codecs: &crate::payload_codec::PayloadCodecs,
 ) -> HarvestResult<Option<(store::EventHistory, u64, Vec<TimerId>, Vec<String>)>> {
-    let history_result = store::load_history_inflated(conn, exec_id, codecs, offloader).await;
-    let initial_history =
-        fail_execution_on_error(conn, task, worker_id, history_result, codecs).await?;
+    let probe = super::activity_start::load_next_event_id(conn, exec_id).await;
+    let next_event_id = fail_execution_on_error(conn, task, worker_id, probe, codecs).await?;
 
     // Single chronological ingest: due timer fires and pending signals are
     // appended in occurrence order. A signal received before a deadline lands
@@ -49,7 +51,7 @@ async fn load_workflow_replay_state(
         worker_id,
         sticky_timeout,
         exec_id,
-        initial_history.next_event_id,
+        next_event_id,
         codecs,
     )
     .await?
@@ -68,6 +70,38 @@ async fn load_workflow_replay_state(
         timers_fired,
         signals_delivered,
     )))
+}
+
+/// The cold load of a cache miss: the history and its stored bytes.
+///
+/// `#[doc(hidden)]`: a test seam for the read count of the cold path. Not a
+/// stable API. `None` means that the wake ingest re-pended the task.
+///
+/// # Errors
+///
+/// Returns [`HarvestError::Config`] when the task has no workflow execution.
+/// Otherwise returns the error of the load, after it fails the run.
+#[doc(hidden)]
+pub async fn load_cold_replay_state_for_test(
+    conn: &mut AsyncPgConnection,
+    task: &TaskQueueItem,
+    worker_id: &str,
+    codecs: &crate::payload_codec::PayloadCodecs,
+) -> HarvestResult<Option<(store::EventHistory, u64)>> {
+    let exec_uuid = task
+        .workflow_exec_id
+        .ok_or_else(|| HarvestError::Config("workflow task missing workflow_exec_id".into()))?;
+    let loaded = load_workflow_replay_state(
+        conn,
+        task,
+        worker_id,
+        ExecutionId::from_uuid(exec_uuid),
+        Duration::ZERO,
+        None,
+        codecs,
+    )
+    .await?;
+    Ok(loaded.map(|(history, bytes, ..)| (history, bytes)))
 }
 
 /// Whether a delta load from `from_event_id` holds one event per event id it

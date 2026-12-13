@@ -122,6 +122,8 @@ mod codec_column_coverage_tests;
 #[cfg(all(feature = "db", feature = "testing"))]
 mod codec_rotation_db_tests;
 #[cfg(feature = "db")]
+mod cold_history_read_tests;
+#[cfg(feature = "db")]
 mod completion_callback_outcome_batch_perf;
 mod completion_callback_tests;
 #[cfg(feature = "db")]
