@@ -2638,7 +2638,7 @@ mod tests {
             "echo $$; for p in /proc/[0-9]*; do echo \"${p#/proc/}\"; done",
         )
         .await;
-        let mut lines = out.stdout.lines().map(|line| line.parse::<u32>());
+        let mut lines = out.stdout.lines().map(str::parse::<u32>);
         let shell = lines
             .next()
             .and_then(Result::ok)
