@@ -1,8 +1,8 @@
 //! The runs that this connection seals.
 //!
-//! A run can end outside its own cycle: a terminate, a timeout, a cancel from
-//! another run, a cascade to a child, or a start that replaces its prior. Each
-//! end moves `state` away from `RUNNING`. A trigger of this connection records
+//! A run can end outside its own cycle. A terminate, a timeout and a cancel
+//! from another run are such ends. So are a cascade to a child and a start
+//! that replaces its prior. Each end moves `state` away from `RUNNING`. A trigger of this connection records
 //! the run, so the runtime can drop its cached history and its resident.
 //!
 //! The table and the trigger are `TEMP`. Only this connection sees them, and
