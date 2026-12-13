@@ -1,0 +1,100 @@
+//! Shared helpers of the activity dispatch option tests.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use autumn_harvest::testing::{ReplayStatus, WorkflowReplayer};
+use autumn_harvest::{ExecutionId, WorkflowEvent, WorkflowHandlerFn};
+use autumn_harvest_sqlite::SqliteRuntime;
+use jiff::Timestamp;
+
+/// A clock that a test moves by hand.
+#[derive(Clone)]
+pub struct TestClock(Arc<AtomicI64>);
+
+impl TestClock {
+    /// Install a clock at `start_ms` on `rt`.
+    pub fn install(rt: &mut SqliteRuntime, start_ms: i64) -> Self {
+        let clock = Self(Arc::new(AtomicI64::new(start_ms)));
+        let shared = Arc::clone(&clock.0);
+        rt.set_clock(move || {
+            Timestamp::from_millisecond(shared.load(Ordering::SeqCst)).unwrap()
+        });
+        clock
+    }
+
+    /// The current time in epoch milliseconds.
+    pub fn now(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Move the clock forward by `ms`.
+    pub fn advance(&self, ms: i64) {
+        self.0.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+/// The epoch millisecond that the tests start at.
+pub const T0: i64 = 1_700_000_000_000;
+
+/// Assert that `history` replays with `ReplaySucceeded` on the core.
+pub async fn assert_replays(name: &str, handler: WorkflowHandlerFn, history: Vec<WorkflowEvent>) {
+    let report = WorkflowReplayer::new()
+        .register_fn(name, handler)
+        .replay_from_events(history)
+        .await;
+    assert!(
+        matches!(report.status, ReplayStatus::ReplaySucceeded),
+        "the history of {name} must replay on the core:\n{report}"
+    );
+}
+
+/// The count of `pred` matches in `history`.
+pub fn count(history: &[WorkflowEvent], pred: impl Fn(&WorkflowEvent) -> bool) -> usize {
+    history.iter().filter(|e| pred(e)).count()
+}
+
+/// One column of the task rows of `exec`, in `seq` order.
+pub fn task_column(path: &Path, exec: ExecutionId, column: &str) -> Vec<Option<String>> {
+    let raw = rusqlite::Connection::open(path).unwrap();
+    let sql =
+        format!("SELECT CAST({column} AS TEXT) FROM harvest_tasks WHERE exec_id = ?1 ORDER BY seq");
+    let mut stmt = raw.prepare(&sql).unwrap();
+    stmt.query_map([exec.to_string()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// The state of each task of `exec`, in `seq` order.
+pub fn task_states(path: &Path, exec: ExecutionId) -> Vec<String> {
+    task_column(path, exec, "state")
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
+}
+
+/// A runtime on a fresh file in `dir`, with its path.
+pub fn file_runtime(dir: &tempfile::TempDir) -> (SqliteRuntime, std::path::PathBuf) {
+    let path = dir.path().join("dispatch.db");
+    (SqliteRuntime::open(&path).unwrap(), path)
+}
+
+/// Assert that `state` waits for a time.
+#[track_caller]
+pub fn assert_waiting(state: &autumn_harvest_sqlite::RunState, why: &str) {
+    assert!(
+        matches!(state, autumn_harvest_sqlite::RunState::WaitingTimer),
+        "{why}: {state:?}"
+    );
+}
+
+/// Assert that `state` completed with `value`.
+#[track_caller]
+pub fn assert_completed(state: &autumn_harvest_sqlite::RunState, value: &serde_json::Value, why: &str) {
+    assert!(
+        matches!(state, autumn_harvest_sqlite::RunState::Completed(v) if v == value),
+        "{why}: expected Completed({value}), got {state:?}"
+    );
+}

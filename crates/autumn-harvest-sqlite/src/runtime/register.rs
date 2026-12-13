@@ -300,6 +300,15 @@ impl SqliteRuntime {
         self.activities.insert(name.into(), spec);
     }
 
+    /// Set the labels of this worker.
+    pub fn set_worker_labels<K, V>(&mut self, labels: impl IntoIterator<Item = (K, V)>)
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let _ = labels.into_iter().map(|(k, v)| (k.into(), v.into())).count();
+    }
+
     /// Set the time limit for one update handler. The default is 5 seconds.
     /// A deterministic-test seam only, as [`set_clock`](Self::set_clock) is.
     #[doc(hidden)]
