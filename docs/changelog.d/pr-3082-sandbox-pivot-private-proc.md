@@ -1,0 +1,35 @@
+## Phase — a private `/proc` in the sandbox pivot (issue #3082)
+
+`FsIsolation::Pivot` now gives each run its own PID namespace and a new
+procfs at `/proc`. Programs that read `/proc/self/exe` work in the new
+root: the rustup proxies, `rustc`, `rustdoc` and `clippy-driver` through
+`$ORIGIN`, the `lld` wrapper, `ps` and Python `multiprocessing`.
+
+- The child setup makes three processes. A relay stays in the namespace of
+  the worker and exits with the status of the code, signal included. A
+  small init is PID 1. It makes the mounts, starts the code and reaps each
+  orphan. The code is its child, so `SIGXCPU` and `SIGPIPE` act as before.
+- The procfs is `nosuid,nodev,noexec,hidepid=2`. It mounts before the old
+  root leaves, as a user namespace requires. The init is not dumpable, so
+  `hidepid=2` hides it and the worker command line in its memory.
+- Under a root worker, `/proc/sys`, `/proc/bus`, `/proc/fs` and `/proc/irq`
+  are read-only, and the runc list of kernel controls is masked.
+- A kill of the run kills the init, so the kernel kills each process of the
+  run, also one that called `setsid`, with no cgroup.
+- Under a non-root worker, the process limit of the code adds two for the
+  relay and the init, which share its uid.
+- A host that refuses a new procfs fails the run closed. A host that
+  refuses the PID namespace fails it with its own message.
+
+No API change, no `WorkflowEvent` change and no migration. Design:
+`docs/design/DESIGN-3082.md`. Tests in `sandbox::fs_isolation` and
+`sandbox::pid_ns`: `a_pivot_proc_names_the_program`,
+`a_pivot_proc_lists_only_the_run`, `a_pivot_proc_shows_no_host_pid`,
+`a_pivot_proc_is_nosuid_nodev_noexec`,
+`root_a_pivot_proc_hides_the_kernel_controls`,
+`a_cancel_stops_each_process_of_a_pivot_run`,
+`a_pivot_keeps_the_process_budget_of_the_code`,
+`a_pivot_keeps_the_exit_status_of_the_code`,
+`a_pivot_runs_cargo_through_the_rustup_proxies` (`cargo build`, `cargo
+test` with a doc test and `cargo clippy`), and the relay and init tests.
+Run as root and as a non-root user.

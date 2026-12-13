@@ -76,6 +76,30 @@ const ROOT_TMPFS_OPTIONS: &str = "mode=755,size=1m";
 /// mount is read-only, so the code cannot write it.
 const MASK_TMPFS_OPTIONS: &str = "mode=555,size=4k,nr_inodes=2";
 
+/// The options of the procfs of a pivot. The init of the run is not
+/// dumpable, so `hidepid=2` hides it, and its command line with it.
+const PROC_OPTIONS: &str = "hidepid=2";
+
+/// The `/proc` entries that a pivot masks under a root worker, as runc does.
+/// A directory gets an empty `tmpfs`, and a file gets `/dev/null`.
+const PROC_MASKED: &[&str] = &[
+    "acpi",
+    "asound",
+    "interrupts",
+    "kcore",
+    "keys",
+    "latency_stats",
+    "sched_debug",
+    "scsi",
+    "sysrq-trigger",
+    "timer_list",
+    "timer_stats",
+];
+
+/// The `/proc` directories that a pivot makes read-only under a root
+/// worker, as runc does.
+const PROC_READ_ONLY: &[&str] = &["bus", "fs", "irq", "sys"];
+
 /// The `statvfs` flags that map to the same mount flag.
 const ST_COPIED: libc::c_ulong = 1 | 2 | 4 | 8 | 1024 | 2048;
 /// The `statvfs` flag for `relatime`. It has its own value, so
@@ -115,8 +139,13 @@ pub enum FsIsolation {
     /// The new root holds each link on the way to a listed path, so a chain
     /// of links resolves as on the host. The pivot binds the file or the
     /// directory at the end. A link into `/proc` stays a link, and the
-    /// pivot binds nothing in `/proc`. The setup needs `/proc` of the
-    /// worker before the pivot.
+    /// pivot binds nothing of the worker `/proc`.
+    ///
+    /// The run gets its own PID namespace and a new procfs at `/proc`. It
+    /// shows only the processes of the run. Under a root worker, the
+    /// kernel controls in it are read-only or masked. The setup needs
+    /// `/proc` of the worker before the pivot. A host that refuses a new
+    /// procfs fails the run closed.
     Pivot {
         /// The absolute host paths that the code can read. The code cannot
         /// write them.
@@ -212,6 +241,13 @@ enum Step {
         flags: libc::c_ulong,
         options: CString,
     },
+    /// Mount a new procfs. The process must be in the PID namespace of the
+    /// run.
+    Proc {
+        dst: CString,
+        flags: libc::c_ulong,
+        options: CString,
+    },
     /// Open the directory `path` again, in the new mount namespace. Check
     /// that it is the directory of `fd`, then put it at `fd`.
     Reopen {
@@ -257,6 +293,12 @@ struct Pivot {
 }
 
 impl FsPlan {
+    /// Does the run need its own PID namespace? A pivot mounts a procfs,
+    /// which shows the namespace of the process that mounts it.
+    pub(super) const fn needs_pid_namespace(&self) -> bool {
+        self.pivot.is_some()
+    }
+
     /// Make the mount namespace. Async-signal-safe: system calls only, on
     /// values that the parent computed. It allocates nothing.
     ///
@@ -436,6 +478,19 @@ unsafe fn run_step(step: &Step) -> bool {
                     c"tmpfs".as_ptr(),
                     dst.as_ptr(),
                     c"tmpfs".as_ptr(),
+                    *flags,
+                    options.as_ptr().cast(),
+                ) == 0
+            }
+            Step::Proc {
+                dst,
+                flags,
+                options,
+            } => {
+                libc::mount(
+                    c"proc".as_ptr(),
+                    dst.as_ptr(),
+                    c"proc".as_ptr(),
                     *flags,
                     options.as_ptr().cast(),
                 ) == 0
@@ -804,6 +859,57 @@ struct PivotBuild<'a> {
     reopens: Vec<Step>,
 }
 
+/// The procfs of a pivot.
+///
+/// Under a user namespace, the kernel refuses a new procfs unless the mount
+/// namespace holds a fully visible one. So the mount runs before the old
+/// root leaves. Under a root worker, the steps also hide the kernel controls.
+/// The code has another uid there, but a mistake in its uid must not reach
+/// them.
+fn proc_steps(root: bool) -> Result<Vec<Step>, SandboxError> {
+    let proc = PathBuf::from("proc");
+    let mut steps = vec![Step::Proc {
+        dst: cstring(&proc)?,
+        flags: libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        options: CString::new(PROC_OPTIONS).map_err(|e| config(e.to_string()))?,
+    }];
+    if !root {
+        return Ok(steps);
+    }
+    let host = Path::new("/proc");
+    for name in PROC_READ_ONLY {
+        if !host.join(name).is_dir() {
+            continue;
+        }
+        let dst = cstring(&proc.join(name))?;
+        steps.push(Step::Bind {
+            src: dst.clone(),
+            dst,
+            remount: libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        });
+    }
+    for name in PROC_MASKED {
+        let Ok(meta) = std::fs::symlink_metadata(host.join(name)) else {
+            continue;
+        };
+        let dst = cstring(&proc.join(name))?;
+        if meta.is_dir() {
+            steps.push(Step::Tmpfs {
+                dst,
+                flags: libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                options: CString::new(MASK_TMPFS_OPTIONS).map_err(|e| config(e.to_string()))?,
+            });
+        } else {
+            steps.push(Step::Bind {
+                src: c"/dev/null".to_owned(),
+                dst,
+                remount: 0,
+            });
+        }
+    }
+    Ok(steps)
+}
+
 impl<'a> PivotBuild<'a> {
     const fn new(open: PivotDirs<'a>, work: &'a Path) -> Self {
         Self {
@@ -1017,14 +1123,15 @@ impl<'a> PivotBuild<'a> {
         Ok(())
     }
 
-    /// Put the steps in order: the anchor, the roots, the directories, then
-    /// the leaves.
+    /// Put the steps in order: the anchor, the roots, the directories, the
+    /// leaves, then the procfs. `root` says that the worker runs as root.
     ///
     /// The child starts in the root directory. The `tmpfs` goes on that
     /// exact directory. The child opens the work directory again in the new
     /// namespace, then enters the new `tmpfs`.
-    fn finish(self, tmp_bytes: u64) -> Result<FsPlan, SandboxError> {
+    fn finish(mut self, tmp_bytes: u64, root: bool) -> Result<FsPlan, SandboxError> {
         let tmp = PathBuf::from("tmp");
+        self.dirs.insert(PathBuf::from("proc"));
         let up = Path::new("..");
         let mut steps = vec![
             Step::Tmpfs {
@@ -1057,6 +1164,7 @@ impl<'a> PivotBuild<'a> {
             }
         }
         steps.extend(self.leaves);
+        steps.extend(proc_steps(root)?);
         Ok(FsPlan {
             steps,
             pivot: Some(Pivot {
@@ -1086,7 +1194,9 @@ fn pivot_plan(
     }
     build.add_devices()?;
     build.add_work()?;
-    build.finish(tmp_bytes)
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    build.finish(tmp_bytes, root)
 }
 
 /// Whether this host lets the executor build a private mount namespace.
@@ -2244,7 +2354,8 @@ mod tests {
                 | Step::Touch(dst)
                 | Step::Symlink { dst, .. }
                 | Step::Bind { dst, .. }
-                | Step::Tmpfs { dst, .. } => dst,
+                | Step::Tmpfs { dst, .. }
+                | Step::Proc { dst, .. } => dst,
                 Step::Reopen { .. } | Step::Enter(_) | Step::Pause { .. } => continue,
             };
             let dst = Path::new(std::ffi::OsStr::from_bytes(dst.to_bytes()));
@@ -2355,7 +2466,10 @@ mod tests {
                 if !root && libc::unshare(libc::CLONE_NEWUSER) != 0 {
                     return Err(io::Error::last_os_error());
                 }
-                plan.apply(ids)
+                // The procfs step needs the PID namespace, as in a run.
+                let init = crate::sandbox::pid_ns::enter()?;
+                plan.apply(ids)?;
+                init.start()
             });
         }
         let spawned = command.spawn();
@@ -2491,16 +2605,265 @@ mod tests {
             return;
         }
         // A process that is not dumpable has its `/proc` files owned by
-        // root, or by the overflow uid in a user namespace. A pivot mounts
-        // no `/proc`, so the test uses a mask. Both share the setup.
+        // root, or by the overflow uid in a user namespace.
         let (_dir, file) = secret_dir();
+        for fs in [FsIsolation::Mask(vec![file]), FsIsolation::pivot()] {
+            let out = run(fs.clone(), "id -u; stat -c %u /proc/$$/environ").await;
+            let lines: Vec<&str> = out.stdout.lines().collect();
+            assert_eq!(lines.len(), 2, "{fs:?}: {}", out.stderr);
+            assert_eq!(lines[0], lines[1], "{fs:?}: {}", out.stdout);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pivot_proc_names_the_program() {
+        if !needs_isolation().await {
+            return;
+        }
+        let shell = std::fs::canonicalize("/bin/sh").unwrap();
+        let out = run(FsIsolation::pivot(), "readlink /proc/$$/exe").await;
+        assert_eq!(
+            out.stdout,
+            format!("{}\n", shell.display()),
+            "{}",
+            out.stderr
+        );
+    }
+
+    /// The numeric entries of `/proc` that a pivot run lists, and the pid of
+    /// its shell.
+    async fn pids_in_a_pivot() -> (Vec<u32>, u32) {
         let out = run(
-            FsIsolation::Mask(vec![file]),
-            "id -u; stat -c %u /proc/$$/environ",
+            FsIsolation::pivot(),
+            "echo $$; for p in /proc/[0-9]*; do echo \"${p#/proc/}\"; done",
         )
         .await;
+        let mut lines = out.stdout.lines().map(|line| line.parse::<u32>());
+        let shell = lines
+            .next()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| panic!("{} {}", out.stdout, out.stderr));
+        let pids = lines
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|e| panic!("{e}: {}", out.stdout));
+        (pids, shell)
+    }
+
+    #[tokio::test]
+    async fn a_pivot_proc_lists_only_the_run() {
+        if !needs_isolation().await {
+            return;
+        }
+        let (pids, shell) = pids_in_a_pivot().await;
+        // The shell is the only process of the run here. The init is
+        // hidden, so its command line does not leak.
+        assert_eq!(pids, vec![shell], "only the shell of the run");
+        assert!(shell > 1, "the code is not the first process: {shell}");
+    }
+
+    #[tokio::test]
+    async fn a_pivot_proc_shows_no_host_pid() {
+        if !needs_isolation().await {
+            return;
+        }
+        let (pids, _) = pids_in_a_pivot().await;
+        assert!(
+            !pids.contains(&std::process::id()),
+            "the worker pid shows: {pids:?}"
+        );
+        assert!(pids.iter().all(|pid| *pid < 10), "{pids:?}");
+        let out = run(
+            FsIsolation::pivot(),
+            "cat /proc/1/cmdline 2>/dev/null; echo \"rc=$?\"",
+        )
+        .await;
+        assert_eq!(out.stdout, "rc=1\n", "the init is hidden: {}", out.stdout);
+    }
+
+    #[tokio::test]
+    async fn a_pivot_proc_is_nosuid_nodev_noexec() {
+        if !needs_isolation().await {
+            return;
+        }
+        let out = run(
+            FsIsolation::pivot(),
+            "awk '$5 == \"/proc\" { print $6 }' /proc/self/mountinfo",
+        )
+        .await;
+        let flags: Vec<&str> = out.stdout.trim().split(',').collect();
+        for flag in ["nosuid", "nodev", "noexec"] {
+            assert!(flags.contains(&flag), "{flag}: {}", out.stdout);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs root; the Sandbox (KVM) workflow runs it with sudo"]
+    async fn root_a_pivot_proc_hides_the_kernel_controls() {
+        assert!(is_root(), "run this test as root");
+        if !needs_isolation().await {
+            return;
+        }
+        let code = "awk '{ print $5, $6 }' /proc/self/mountinfo; \
+                    echo 1 > /proc/sys/kernel/ns_last_pid 2>/dev/null; echo \"rc=$?\"";
+        let out = run(FsIsolation::pivot(), code).await;
         let lines: Vec<&str> = out.stdout.lines().collect();
-        assert_eq!(lines.len(), 2, "{}", out.stderr);
-        assert_eq!(lines[0], lines[1], "{}", out.stdout);
+        let mounted = |path: &str, read_only: bool| {
+            lines.iter().any(|line| {
+                line.split_once(' ').is_some_and(|(at, flags)| {
+                    at == path && (!read_only || flags.split(',').any(|f| f == "ro"))
+                })
+            })
+        };
+        for name in PROC_READ_ONLY {
+            if Path::new("/proc").join(name).is_dir() {
+                let path = format!("/proc/{name}");
+                assert!(mounted(&path, true), "{path} is read-only: {}", out.stdout);
+            }
+        }
+        for name in PROC_MASKED {
+            let host = Path::new("/proc").join(name);
+            if std::fs::symlink_metadata(&host).is_ok() {
+                let path = format!("/proc/{name}");
+                assert!(mounted(&path, false), "{path} is masked: {}", out.stdout);
+            }
+        }
+        assert!(mounted("/proc/sys", true), "{}", out.stdout);
+        assert!(!lines.contains(&"rc=0"), "a write to /proc/sys fails");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_stops_each_process_of_a_pivot_run() {
+        if !needs_isolation().await {
+            return;
+        }
+        if !Path::new("/usr/bin/setsid").exists() {
+            eprintln!("skipped: setsid is not installed");
+            return;
+        }
+        let dir = shared_dir();
+        let marker = dir.path().join("marker");
+        // `setsid` leaves the process group, so a group kill misses it.
+        let code = format!(
+            "setsid sh -c 'sleep 1; echo leaked > {}' </dev/null >/dev/null 2>&1 & sleep 30",
+            marker.display()
+        );
+        let plan = SandboxPolicy::for_development()
+            .with_network(NetworkPolicy::Allow)
+            .plan(&SandboxRequest::new("sh", code))
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            trigger.cancel();
+        });
+        let options = options(with_writable(vec![dir.path().to_path_buf()]));
+        let err = execute_plan(&plan, &options, &cancel)
+            .await
+            .expect_err("the cancel ends the run");
+        assert!(matches!(err, SandboxError::Cancelled), "{err:?}");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        assert!(!marker.exists(), "a process of the run outlived the cancel");
+    }
+
+    #[tokio::test]
+    async fn a_pivot_keeps_the_process_budget_of_the_code() {
+        if !needs_isolation().await {
+            return;
+        }
+        let mut policy = SandboxPolicy::for_development().with_network(NetworkPolicy::Allow);
+        policy.default_limits.max_processes = 8;
+        // The shell and six children use seven of the eight processes.
+        let plan = policy
+            .plan(&SandboxRequest::new(
+                "sh",
+                "i=0; while [ $i -lt 6 ]; do sleep 5 & i=$((i+1)); done; echo done",
+            ))
+            .unwrap();
+        // As root, concurrent runs share `nobody`, so this run takes a uid
+        // of its own.
+        let options = ExecOptions {
+            run_as: is_root().then_some((54_322, 54_322)),
+            ..options(FsIsolation::pivot())
+        };
+        let out = execute_plan(&plan, &options, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "done\n", "{}", out.stderr);
+        assert_eq!(out.stderr, "", "each fork works");
+    }
+
+    #[tokio::test]
+    async fn a_pivot_keeps_the_exit_status_of_the_code() {
+        if !needs_isolation().await {
+            return;
+        }
+        let out = run(FsIsolation::pivot(), "exit 7").await;
+        assert_eq!(out.status, RunStatus::Exited { code: 7 });
+        let out = run(FsIsolation::pivot(), "kill -TERM $$").await;
+        assert_eq!(
+            out.status,
+            RunStatus::Signaled {
+                signal: libc::SIGTERM
+            }
+        );
+    }
+
+    /// The rustup home and the cargo home of this host, when both exist.
+    fn rust_homes() -> Option<(PathBuf, PathBuf)> {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        let pick = |var: &str, name: &str| {
+            std::env::var_os(var).map_or_else(|| home.join(name), PathBuf::from)
+        };
+        let rustup = std::fs::canonicalize(pick("RUSTUP_HOME", ".rustup")).ok()?;
+        let cargo = std::fs::canonicalize(pick("CARGO_HOME", ".cargo")).ok()?;
+        cargo.join("bin/cargo").exists().then_some((rustup, cargo))
+    }
+
+    #[tokio::test]
+    async fn a_pivot_runs_cargo_through_the_rustup_proxies() {
+        if !needs_isolation().await {
+            return;
+        }
+        let Some((rustup, cargo)) = rust_homes() else {
+            eprintln!("skipped: no rustup toolchain");
+            return;
+        };
+        let mut read_only: Vec<PathBuf> = PIVOT_READ_ONLY.iter().map(PathBuf::from).collect();
+        read_only.extend([rustup.clone(), cargo.clone()]);
+        let fs = FsIsolation::Pivot {
+            read_only,
+            read_write: Vec::new(),
+        };
+        let lib = "/// Adds one.\\n///\\n/// \\x60\\x60\\x60\\n/// assert_eq!(demo::one(1), 2);\\n\
+                   /// \\x60\\x60\\x60\\npub fn one(x: u8) -> u8 { x + 1 }\\n";
+        let code = format!(
+            "set -e\nmkdir -p demo/src\ncd demo\n\
+             printf '[package]\\nname = \"demo\"\\nversion = \"0.1.0\"\\nedition = \"2021\"\\n' \
+             > Cargo.toml\nprintf '{lib}' > src/lib.rs\n\
+             cargo build --offline -q\ncargo test --offline 2>&1\n\
+             cargo clippy --offline -q -- -D warnings\necho all-ok\n"
+        );
+        let request = SandboxRequest::new("sh", code)
+            .with_env("RUSTUP_HOME", rustup.display().to_string())
+            .with_env("CARGO_HOME", cargo.display().to_string());
+        let mut policy = SandboxPolicy::for_development()
+            .with_network(NetworkPolicy::Deny)
+            .with_limits(
+                crate::sandbox::policy::MAX_LIMITS,
+                crate::sandbox::policy::MAX_LIMITS,
+            );
+        policy.path_env = format!("{}/bin:/usr/bin:/bin", cargo.display());
+        let plan = policy.plan(&request).unwrap();
+        let out = execute_plan(&plan, &options(fs), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            out.stdout.ends_with("all-ok\n"),
+            "{}\n{}",
+            out.stdout,
+            out.stderr
+        );
+        assert!(out.stdout.contains("Doc-tests demo"), "{}", out.stdout);
     }
 }

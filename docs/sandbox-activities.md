@@ -186,8 +186,8 @@ matters, because the microVM ends after one run.
 - It has no seccomp filter. It has no mount namespace unless you set
   `ExecOptions::fs`. It has no cgroup unless you set
   `ExecOptions::cgroup_root`.
-- Without `ExecOptions::cgroup_root`, a process that calls `setsid` leaves
-  the group, and the executor cannot kill it.
+- Without `ExecOptions::cgroup_root` or `FsIsolation::Pivot`, a process
+  that calls `setsid` leaves the group, and the executor cannot kill it.
 - With `FsIsolation::Shared`, the default, the code sees the whole file
   system of the worker. It can write wherever its uid can write, such as
   `/tmp`. The executor removes only the work directory, also when the code
@@ -217,19 +217,31 @@ let backend = ProcessBackend::new(ExecOptions {
 |---|---|---|
 | `Shared` | The file system of the worker | Never for code that you do not trust |
 | `Mask(paths)` | The file system of the worker, minus `paths` | You know each path that holds secrets |
-| `Pivot { read_only }` | A new root: `read_only`, the work directory, a private `/tmp`, and some device nodes | You want a closed default |
+| `Pivot { read_only, read_write }` | A new root: `read_only`, `read_write`, the work directory, a private `/tmp`, a private `/proc`, and some device nodes | You want a closed default |
 
 - **`Pivot`** fails closed. A path that nobody names stays hidden, and so
   do the other runs in the scratch root. `FsIsolation::pivot()` lists
   `PIVOT_READ_ONLY`: `/usr`, the library directories, and a few files of
-  `/etc`. It mounts no `/proc`. The code cannot write a `read_only` path.
+  `/etc`. The code cannot write a `read_only` path.
   A runtime in another directory, such as `/opt/node`, needs that directory
   in `read_only`. A path that does not exist is skipped. The new root holds
   each link on the way to a listed path, and the pivot binds the file or
   directory at the end. So a chain of links works, also from a link in a
   bound directory such as `/usr/local/bin`. A link into `/proc` stays a
-  link, and the pivot binds nothing in `/proc`. The setup needs `/proc` in
-  the worker.
+  link, and the pivot binds nothing of the worker `/proc`. The setup needs
+  `/proc` in the worker.
+- **`Pivot` gives the run its own `/proc`.** The run gets a new PID
+  namespace and a new procfs, `nosuid,nodev,noexec,hidepid=2`. It shows
+  only the processes of the run, so `/proc/self/exe` works for rustup,
+  `rustc`, the `lld` wrapper and `ps`. A small init is PID 1. It starts the
+  code, reaps each orphan and stays hidden. When the code exits, or the
+  executor kills the run, the kernel kills each process of the namespace,
+  also one that called `setsid`. Under a root worker, `/proc/sys`,
+  `/proc/bus`, `/proc/fs` and `/proc/irq` are read-only, and the runc list
+  of kernel controls, such as `/proc/kcore`, is masked. Under a non-root
+  worker, the process limit of the code adds two for the init and its
+  parent. A host that refuses a new procfs, such as a rootless container
+  with a masked `/proc`, fails the run closed.
 - **`Mask`** fails open. A directory lists as empty, and the code cannot
   write it. A file, or a socket, reads as `/dev/null`. A mask hides a
   path, not an inode, so a hard link or a second path still reaches the

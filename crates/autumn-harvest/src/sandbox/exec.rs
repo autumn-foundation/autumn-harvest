@@ -20,14 +20,16 @@
 //! - a dedicated uid and gid when the executor runs as root, or else a new
 //!   user namespace, so the process limit counts only this run;
 //! - with [`ExecOptions::fs`], a private mount namespace that hides paths, or
-//!   a new root. See [`FsIsolation`].
+//!   a new root. See [`FsIsolation`];
+//! - with a new root, a PID namespace and a procfs that shows only the run.
+//!   The kill of the run then kills each of its processes.
 //!
 //! With [`ExecOptions::cgroup_root`], each run also gets its own cgroup. It
 //! bounds the CPU time of the whole run, and the end of the run kills each
 //! process in it.
 //!
-//! Without a cgroup, a process that calls `setsid` leaves the group, and the
-//! host executor cannot kill it. On a root host, concurrent runs share the uid `nobody`
+//! Without a cgroup or a new root, a process that calls `setsid` leaves the
+//! group, and the host executor cannot kill it. On a root host, concurrent runs share the uid `nobody`
 //! unless `run_as` names another. Inside a microVM, neither matters: the
 //! microVM ends after one run.
 
@@ -51,6 +53,7 @@ use super::outcome::{
     MAX_SKIP_REASON_BYTES, MISSING_OUTPUT_REASON, NOT_A_DIRECTORY_REASON, OutputFile, RunStatus,
     SandboxOutcome, SkippedOutput,
 };
+use super::pid_ns::{self, EXTRA_PROCESSES, PIDNS_FAILED};
 use super::policy::{IsolationLevel, NetworkPolicy, SandboxLimits};
 use super::request::ExecPlan;
 use super::runtime::BoxFuture;
@@ -699,7 +702,13 @@ pub(super) fn spawn_error(command: &str, err: &io::Error) -> SandboxError {
         ),
         Some(FS_FAILED) => SandboxError::Unavailable(
             "the options ask for a private file system, and this host does not allow the mount \
-             namespace or one of its mounts; the run fails closed"
+             namespace or one of its mounts, such as the procfs of a new root; the run fails \
+             closed"
+                .into(),
+        ),
+        Some(PIDNS_FAILED) => SandboxError::Unavailable(
+            "the options ask for a new root with a private /proc, and this host does not allow \
+             a PID namespace; the run fails closed"
                 .into(),
         ),
         Some(CGROUP_FAILED) => SandboxError::Unavailable(
@@ -747,6 +756,9 @@ struct ChildSetup {
     file_bytes: libc::rlim_t,
     open_files: libc::rlim_t,
     processes: libc::rlim_t,
+    /// The relay and the init of a PID namespace. Under a non-root worker
+    /// they have the uid of the code, so its process limit adds them.
+    extra_processes: libc::rlim_t,
     /// The soft and hard stack limits of the child.
     stack: Option<(libc::rlim_t, libc::rlim_t)>,
     /// The uid and gid of the executor, for the map of its user namespace.
@@ -774,6 +786,14 @@ impl ChildSetup {
             file_bytes: limits.max_file_bytes,
             open_files: libc::rlim_t::from(limits.max_open_files),
             processes: libc::rlim_t::from(limits.max_processes),
+            // SAFETY: geteuid has no preconditions.
+            extra_processes: if fs.as_ref().is_some_and(FsPlan::needs_pid_namespace)
+                && unsafe { libc::geteuid() } != 0
+            {
+                libc::rlim_t::from(EXTRA_PROCESSES)
+            } else {
+                0
+            },
             stack: stack_hard_limit().map(|hard| (child_stack_limit(hard), hard)),
             // SAFETY: geteuid and getegid have no preconditions.
             ids: unsafe { (libc::geteuid(), libc::getegid()) },
@@ -830,7 +850,18 @@ impl ChildSetup {
             // The mounts need the rights of the executor, so they run before
             // the code uid below.
             if let Some(fs) = &self.fs {
+                // The procfs of a pivot needs a mount from the new PID
+                // namespace. So its first process makes the mounts, and it
+                // then starts the code as its child.
+                let init = if fs.needs_pid_namespace() {
+                    Some(pid_ns::enter()?)
+                } else {
+                    None
+                };
                 fs.apply((!self.root).then_some(self.ids))?;
+                if let Some(init) = init {
+                    init.start()?;
+                }
             }
             set_limit(libc::RLIMIT_CORE, 0, 0)?;
             set_limit(
@@ -849,7 +880,8 @@ impl ChildSetup {
             // Linux counts processes per uid in each user namespace, from
             // 5.14 on. So the limit is exact for a dedicated uid, and for a
             // non-root run in its own user namespace.
-            set_limit(libc::RLIMIT_NPROC, self.processes, self.processes)?;
+            let processes = self.processes.saturating_add(self.extra_processes);
+            set_limit(libc::RLIMIT_NPROC, processes, processes)?;
             if let Some((uid, gid)) = self.run_as
                 && (libc::setgroups(0, std::ptr::null()) != 0
                     || libc::setgid(gid) != 0
