@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest_agent::swarm::{
     Bar, ClaimOutcome, ClaimRefusal, CommitOutcome, FenceRefusal, ItemQuery, ItemRow, MainRow,
-    MergeCommit, MergeRow, NewItem, NewPost, Score, Swarm, SwarmId, SwarmJudge, SwarmPolicy,
-    SwarmStore, Verdict,
+    MergeCommit, MergeRow, NewItem, NewPost, STALE_BASE, Score, Swarm, SwarmId, SwarmJudge,
+    SwarmPolicy, SwarmStore, Verdict,
 };
 use autumn_harvest_agent::{
     AgentError, BoxFuture, ErrorKind, InMemoryWorkspaceBlobs, StoreClock, Workspace, WorkspaceFile,
@@ -50,6 +50,9 @@ pub async fn run_all(store: &Store) {
     gate_merges_only_a_better_change(store).await;
     gate_rebases_onto_a_newer_main(store).await;
     gate_names_a_conflict(store).await;
+    gate_reclaim_after_a_conflict_takes_main(store).await;
+    gate_a_lapsed_keep_takes_main(store).await;
+    gate_a_stale_workspace_never_merges(store).await;
     gate_logs_a_judge_failure(store).await;
     gate_closed_items_refuse(store).await;
     gate_prune_keeps_live_bases(store).await;
@@ -468,11 +471,16 @@ async fn gate_claim_checks_out_main(store: &Store) {
         panic!("the holder keeps its claim");
     };
     assert_eq!(kept.epoch, 1, "a second claim keeps the epoch");
+    assert_eq!(
+        (kept.base_version, &kept.base_snapshot),
+        (row.base_version, &row.base_snapshot),
+        "a second claim on an unchanged main keeps the base"
+    );
     assert!(kept.lease_until_ms >= row.lease_until_ms);
     assert_eq!(
         text(&ws, "repo/a.txt").as_deref(),
         Some("base"),
-        "a second claim checks out the base again"
+        "a second claim drops the changes"
     );
     let added = fx
         .swarm
@@ -708,6 +716,165 @@ async fn gate_names_a_conflict(store: &Store) {
     assert_eq!(row.detail, "a");
     let item = fx.swarm.item("two").await.unwrap().unwrap();
     assert_eq!(item.status, "claimed", "a conflict keeps the claim");
+}
+
+/// Issue #2917: a re-claim after a conflict takes the current main as its
+/// base. A change made on the new base then merges.
+async fn gate_reclaim_after_a_conflict_takes_main(store: &Store) {
+    let fx = fixture(
+        store,
+        SwarmPolicy::default(),
+        &[("a", "plain"), ("b", "plain")],
+    )
+    .await;
+    add(&fx, "one").await;
+    add(&fx, "two").await;
+    let (mut ws1, mut ws2) = (Workspace::default(), Workspace::default());
+    let one = claimed(fx.swarm.claim("coder/c1", "one", &mut ws1).await.unwrap());
+    claimed(fx.swarm.claim("coder/c2", "two", &mut ws2).await.unwrap());
+    ws2.write("a", "good two").unwrap();
+    let first = fx
+        .swarm
+        .submit("coder/c2", "two", 1, "rc2", &mut ws2)
+        .await
+        .unwrap();
+    assert_eq!(first.merged_version, Some(2));
+    ws1.write("a", "good one").unwrap();
+    ws1.write("b", "good one").unwrap();
+    let conflict = fx
+        .swarm
+        .submit("coder/c1", "one", one.epoch, "rc1", &mut ws1)
+        .await
+        .unwrap();
+    assert_eq!(conflict.verdict, Verdict::Conflict.as_str());
+    assert_eq!(conflict.detail, "a", "only the path that both changed");
+    let ClaimOutcome::Kept(kept) = fx.swarm.claim("coder/c1", "one", &mut ws1).await.unwrap()
+    else {
+        panic!("the holder keeps its claim");
+    };
+    assert_eq!(
+        (kept.epoch, kept.base_version),
+        (one.epoch, 2),
+        "a re-claim keeps the epoch and takes the current main"
+    );
+    let stored = fx.swarm.item("one").await.unwrap().unwrap();
+    assert_eq!(stored.base_version, 2, "the store records the new base");
+    assert_eq!(
+        text(&ws1, "a").as_deref(),
+        Some("good two"),
+        "the workspace holds the current main"
+    );
+    assert_eq!(
+        text(&ws1, "b").as_deref(),
+        Some("plain"),
+        "a re-claim drops the clean change too"
+    );
+    ws1.write("a", "good two, good one").unwrap();
+    ws1.write("b", "good").unwrap();
+    let merged = fx
+        .swarm
+        .submit("coder/c1", "one", one.epoch, "rc3", &mut ws1)
+        .await
+        .unwrap();
+    assert_eq!(
+        merged.verdict,
+        Verdict::Merged.as_str(),
+        "a change on the new base merges: {merged:?}"
+    );
+    let (_, main_files) = fx.swarm.main_files().await.unwrap();
+    assert_eq!(
+        main_files,
+        files(&[("a", "good two, good one"), ("b", "good")])
+    );
+}
+
+/// Issue #2917: a keep after a lapsed lease, with no take between, keeps
+/// the epoch and takes the current main.
+async fn gate_a_lapsed_keep_takes_main(store: &Store) {
+    let fx = fixture(store, SwarmPolicy::default(), &[("a", "plain")]).await;
+    add(&fx, "one").await;
+    add(&fx, "two").await;
+    let (mut ws1, mut ws2) = (Workspace::default(), Workspace::default());
+    let one = claimed(fx.swarm.claim("coder/c1", "one", &mut ws1).await.unwrap());
+    fx.clock.advance(SignedDuration::from_mins(31));
+    claimed(fx.swarm.claim("coder/c2", "two", &mut ws2).await.unwrap());
+    ws2.write("b", "good").unwrap();
+    fx.swarm
+        .submit("coder/c2", "two", 1, "lk2", &mut ws2)
+        .await
+        .unwrap();
+    let ClaimOutcome::Kept(kept) = fx.swarm.claim("coder/c1", "one", &mut ws1).await.unwrap()
+    else {
+        panic!("the holder keeps a lapsed claim that nobody took");
+    };
+    assert_eq!((kept.epoch, kept.base_version), (one.epoch, 2));
+    assert_eq!(text(&ws1, "b").as_deref(), Some("good"));
+}
+
+/// Issue #2917: a submit merges only from the checkout of the claim. A
+/// workspace that lost the checkout, or never had one, is fenced with
+/// `stale_base`, and main keeps each change.
+async fn gate_a_stale_workspace_never_merges(store: &Store) {
+    let fx = fixture(
+        store,
+        SwarmPolicy::default(),
+        &[("a", "plain"), ("b", "plain")],
+    )
+    .await;
+    add(&fx, "one").await;
+    add(&fx, "two").await;
+    let (mut ws1, mut ws2) = (Workspace::default(), Workspace::default());
+    let one = claimed(fx.swarm.claim("coder/c1", "one", &mut ws1).await.unwrap());
+    claimed(fx.swarm.claim("coder/c2", "two", &mut ws2).await.unwrap());
+    ws2.write("b", "good two").unwrap();
+    fx.swarm
+        .submit("coder/c2", "two", 1, "st2", &mut ws2)
+        .await
+        .unwrap();
+    ws1.write("a", "good one").unwrap();
+    let mut undone = ws1.clone();
+    let ClaimOutcome::Kept(_) = fx.swarm.claim("coder/c1", "one", &mut ws1).await.unwrap() else {
+        panic!("the holder keeps its claim");
+    };
+    let stale = fx
+        .swarm
+        .submit("coder/c1", "one", one.epoch, "st1", &mut undone)
+        .await
+        .unwrap();
+    assert_eq!(
+        (stale.verdict.as_str(), stale.detail.as_str()),
+        (Verdict::Fenced.as_str(), STALE_BASE),
+        "a workspace from before the keep does not merge"
+    );
+    let mut empty = Workspace::default();
+    empty.write("a", "good one").unwrap();
+    let none = fx
+        .swarm
+        .submit("coder/c1", "one", one.epoch, "st3", &mut empty)
+        .await
+        .unwrap();
+    assert_eq!(
+        (none.verdict.as_str(), none.detail.as_str()),
+        (Verdict::Fenced.as_str(), STALE_BASE),
+        "a workspace with no checkout does not merge"
+    );
+    let (main, main_files) = fx.swarm.main_files().await.unwrap();
+    assert_eq!(main.version, 2);
+    assert_eq!(main_files, files(&[("a", "plain"), ("b", "good two")]));
+    ws1.write("a", "good one").unwrap();
+    let merged = fx
+        .swarm
+        .submit("coder/c1", "one", one.epoch, "st4", &mut ws1)
+        .await
+        .unwrap();
+    assert_eq!(merged.verdict, Verdict::Merged.as_str(), "{merged:?}");
+    let (_, main_files) = fx.swarm.main_files().await.unwrap();
+    assert_eq!(main_files, files(&[("a", "good one"), ("b", "good two")]));
+    assert_eq!(
+        ws1.read_text(&fx.swarm.base_marker("one")),
+        None,
+        "a merge removes the marker"
+    );
 }
 
 async fn gate_logs_a_judge_failure(store: &Store) {

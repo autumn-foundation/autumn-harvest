@@ -14,8 +14,10 @@
 //!   member take the item, and that take fences the old holder out. A
 //!   member holds at most [`SwarmPolicy::max_claims`] items.
 //! - **Main.** The swarm keeps one versioned head over a workspace snapshot.
-//!   A take checks main out into the workspace of the member, under
-//!   [`SwarmPolicy::root`], and records the version as the base.
+//!   Each claim checks main out into the workspace of the member, under
+//!   [`SwarmPolicy::root`], and records the version as the base. It also
+//!   writes a base marker outside the root, so a submit can check that its
+//!   files come from that checkout (issue #2917).
 //! - **Merge gate.** A submit merges the files of the member onto the
 //!   current main, path by path, against the base. The [`SwarmJudge`] of
 //!   the operator scores the merged files. The merge lands only when the
@@ -55,7 +57,9 @@ pub use autumn_harvest::swarm_board::{
 };
 use serde::{Deserialize, Serialize};
 
-pub use self::board::{ClaimOutcome, NewItem, Swarm, SwarmJudge, item_status};
+pub use self::board::{
+    BASE_MARKER_DIR, ClaimOutcome, NewItem, STALE_BASE, Swarm, SwarmJudge, item_status,
+};
 pub use self::kernel::{Bar, ClaimRefusal, FenceRefusal, ItemStatus};
 pub use self::merge::{Files, MergeResult, three_way};
 #[cfg(feature = "postgres")]
@@ -318,7 +322,9 @@ pub enum Verdict {
     Rejected,
     /// The member and main changed one path in different ways.
     Conflict,
-    /// The member does not hold the item at the epoch that it named.
+    /// The member does not hold the item at the epoch that it named. With
+    /// the detail [`STALE_BASE`], the workspace does not hold the checkout
+    /// of the claim.
     Fenced,
     /// The judge failed. Nothing merged.
     JudgeFailed,
