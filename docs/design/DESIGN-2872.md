@@ -84,8 +84,13 @@ by statement triggers on `harvest_workflow_logs`.
 - The trigger functions are `SECURITY DEFINER` with a pinned
   `search_path`. A read function, `harvest_workflow_log_lines(uuid)`, is
   too. So no role needs a new grant, and release N-1 keeps working.
-- The migration seeds nothing. Its locks are short: the foreign key on
-  `harvest_workflow_executions` and the triggers on `harvest_workflow_logs`.
+- The migrations seed nothing, so their locks are short. The first adds the
+  table and the functions. Its foreign key locks
+  `harvest_workflow_executions`. The second adds the triggers, which lock
+  `harvest_workflow_logs`. So no transaction locks both tables, as in
+  issue #2724.
+- `TRUNCATE harvest_workflow_log_counts` repairs a drift. Each run then
+  seeds its row again on its next insert.
 
 `append_workflow_logs` runs one read and the insert:
 
@@ -115,3 +120,4 @@ local file, with no heap fetches.
 5. An erase, a `TRUNCATE` and a cascade delete keep the counter exact.
 6. The existing `workflow_logs_tests` pass unchanged.
 7. `migration_lock_safety`, `ledger-profiles` and `comment-hygiene` pass.
+8. A role with no grant on the counter appends and erases.
