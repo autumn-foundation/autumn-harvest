@@ -2803,11 +2803,12 @@ pub struct WorkflowLogLine {
 ///
 /// One statement probes the marker and reads the stored line count. The
 /// count is one row of `harvest_workflow_log_counts`, which triggers keep
-/// exact. A run with no counter row counts its lines once. Its next insert
-/// then adds the row. The batch check reads one index entry per line of the
-/// batch. `CASE` and `COALESCE` skip each read that they do not need, so a
-/// truncated run pays for the probe only. `OFFSET 0` keeps the probe to one
-/// run.
+/// exact. When a run has no counter row, the read counts the stored lines of
+/// the run instead. The next insert of the run then adds the row. The batch
+/// check reads one index entry per line of the batch. `CASE` and `COALESCE`
+/// skip each read that they do not need, so a truncated run pays for the
+/// probe only. `OFFSET 0` stops the planner from inlining `m`, so the marker
+/// probe runs once.
 const WORKFLOW_LOG_ADMISSION_SQL: &str = "\
 SELECT m.truncated, \
        CASE WHEN m.truncated THEN 0::BIGINT ELSE \

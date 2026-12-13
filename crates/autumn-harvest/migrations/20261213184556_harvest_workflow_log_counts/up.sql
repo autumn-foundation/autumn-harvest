@@ -1,9 +1,10 @@
 -- The line counter of the durable workflow log (issue #2872): its table and
 -- functions. The next migration installs the triggers.
 --
--- `store::append_workflow_logs` admits lines against a per-run cap. It
--- counted each stored line of the run on each decision cycle, so a run paid
--- O(lines²) over its life. Now it reads one row of this table.
+-- `store::append_workflow_logs` admits lines against a per-run cap. Before
+-- this migration, it counted each stored line of the run on each decision
+-- cycle. So a run paid O(lines²) over its life. Now it reads one row of this
+-- table.
 --
 -- ## The counter
 --
@@ -14,9 +15,13 @@
 -- - An `INSERT` adds the new lines of each run. When the run has no row, it
 --   inserts the full count of the run. That count sees the new lines, so a
 --   run with lines from before this migration gets an exact first row.
--- - Two first inserts of one run race on the primary key. The second waits
---   for the first. Then its `ON CONFLICT` branch adds only its own lines.
--- - A `DELETE` subtracts the deleted lines. It inserts no row.
+-- - Two transactions can insert the first lines of one run at once. Each
+--   then inserts the counter row. The second waits for the first, and its
+--   `ON CONFLICT` branch adds only its own lines.
+-- - A `DELETE` subtracts the deleted lines. When the run has no row, it
+--   inserts the count of the lines that stay. So a delete and a first insert
+--   of one run meet on the primary key too. A run that a cascade deletes
+--   gets no row.
 -- - A `TRUNCATE` truncates the counter too.
 -- - An `UPDATE` changes no count. No code updates a log row.
 --
@@ -31,16 +36,17 @@
 --
 -- The functions are `SECURITY DEFINER`. So a role that writes logs needs no
 -- grant on the counter, and an older binary keeps working. Each function
--- pins `search_path` with `pg_temp` last, so a temporary table cannot shadow
--- the counter.
+-- pins `search_path` with `pg_catalog` first and `pg_temp` last. So a role
+-- that can create objects in the schema cannot replace an operator or a
+-- function that the body calls. A temporary table cannot shadow the counter.
 --
 -- ## Lock cost
 --
 -- The foreign key takes `SHARE ROW EXCLUSIVE` on
 -- `harvest_workflow_executions` until the commit. This migration reads no
 -- rows, so the lock is short. The triggers go in the next migration, so no
--- transaction holds locks on both tables. A held lock fails the migration
--- after 5 s, and the operator runs it again.
+-- transaction holds locks on both tables. When another session holds a
+-- conflicting lock for 5 s, the migration fails. Run it again.
 SET LOCAL lock_timeout = '5s';
 
 CREATE TABLE harvest_workflow_log_counts (
@@ -60,7 +66,7 @@ RETURNS BIGINT
 LANGUAGE sql
 STABLE
 SECURITY DEFINER
-SET search_path = %I, pg_catalog, pg_temp
+SET search_path = pg_catalog, %I, pg_temp
 AS $harvest_workflow_log_lines_body$
     SELECT lines FROM harvest_workflow_log_counts WHERE workflow_exec_id = run
 $harvest_workflow_log_lines_body$
@@ -71,7 +77,7 @@ CREATE FUNCTION harvest_workflow_log_count_apply()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = %I, pg_catalog, pg_temp
+SET search_path = pg_catalog, %I, pg_temp
 AS $harvest_workflow_log_count_apply_body$
 DECLARE
     run RECORD;
@@ -81,7 +87,8 @@ BEGIN
         BEGIN
             TRUNCATE harvest_workflow_log_counts;
         EXCEPTION WHEN object_in_use THEN
-            -- The same statement truncates the counter, so its rows are gone.
+            -- The outer statement uses the counter, so a nested `TRUNCATE`
+            -- fails. `DELETE` empties it instead.
             DELETE FROM harvest_workflow_log_counts;
         END;
         RETURN NULL;
@@ -99,6 +106,19 @@ BEGIN
             UPDATE harvest_workflow_log_counts
                SET lines = lines - run.n
              WHERE workflow_exec_id = run.workflow_exec_id;
+            IF NOT FOUND THEN
+                -- The count sees the lines that stay. `HAVING` skips a run
+                -- that a cascade deletes, because its foreign key would fail.
+                INSERT INTO harvest_workflow_log_counts AS c (workflow_exec_id, lines)
+                SELECT run.workflow_exec_id, count(*)
+                  FROM harvest_workflow_logs
+                 WHERE workflow_exec_id = run.workflow_exec_id
+                   AND seq <> 9223372036854775807
+                HAVING EXISTS (SELECT 1 FROM harvest_workflow_executions
+                                WHERE id = run.workflow_exec_id)
+                ON CONFLICT (workflow_exec_id)
+                DO UPDATE SET lines = c.lines - run.n;
+            END IF;
             CONTINUE;
         END IF;
         UPDATE harvest_workflow_log_counts

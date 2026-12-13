@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use autumn_harvest::store::{self, WORKFLOW_LOG_TRUNCATION_SEQ, WorkflowLogLine};
 use autumn_harvest::types::ExecutionId;
-use diesel::sql_types::{BigInt, Nullable, Text, Uuid as SqlUuid};
+use diesel::sql_types::{Array, BigInt, Nullable, Text, Uuid as SqlUuid};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use testcontainers::ContainerAsync;
 use testcontainers_modules::postgres::Postgres;
@@ -220,10 +220,10 @@ async fn the_counter_matches_the_stored_lines_over_a_random_sequence() {
         let exec = ExecutionId::new();
         insert_execution(conn, exec).await;
         let mut rng = Lcg(seed);
-        let max_lines = 40;
+        let max_lines = 60;
         let mut next_seq = 0_i64;
         let mut last: Vec<WorkflowLogLine> = Vec::new();
-        for step in 0..120 {
+        for step in 0..200 {
             let op = rng.below(10);
             let batch: Vec<WorkflowLogLine> = match op {
                 // A re-drive offers the last batch again.
@@ -238,7 +238,7 @@ async fn the_counter_matches_the_stored_lines_over_a_random_sequence() {
                     b
                 }
                 // An erasure deletes each line and the marker.
-                3 if rng.below(8) == 0 => {
+                3 if rng.below(3) == 0 => {
                     store::delete_workflow_logs(conn, exec)
                         .await
                         .expect("erase the logs");
@@ -353,6 +353,67 @@ async fn a_run_with_lines_from_before_the_migrations_keeps_its_cap() {
     assert_exact(conn, exec, "after the first append past the migrations").await;
 }
 
+/// One write of a race.
+enum Op {
+    Append(std::ops::Range<i64>),
+    Delete(Vec<i64>),
+}
+
+async fn run_op(conn: &mut AsyncPgConnection, exec: ExecutionId, op: &Op) {
+    match op {
+        Op::Append(seqs) => {
+            append(conn, exec, &lines(seqs.clone()), 1_000).await;
+        }
+        Op::Delete(seqs) => {
+            diesel::sql_query(
+                "DELETE FROM harvest_workflow_logs WHERE workflow_exec_id = $1 AND seq = ANY($2)",
+            )
+            .bind::<SqlUuid, _>(exec.as_uuid())
+            .bind::<Array<BigInt>, _>(seqs)
+            .execute(conn)
+            .await
+            .expect("delete lines");
+        }
+    }
+}
+
+/// Waits until a session of this database waits for a lock.
+async fn wait_for_a_lock_wait(conn: &mut AsyncPgConnection) {
+    for _ in 0..200 {
+        let c: Count = diesel::sql_query(
+            "SELECT count(*) AS n FROM pg_stat_activity \
+             WHERE datname = current_database() AND cardinality(pg_blocking_pids(pid)) > 0",
+        )
+        .get_result(conn)
+        .await
+        .expect("read pg_stat_activity");
+        if c.n > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the second write never waited for the counter row of the first");
+}
+
+/// Runs `first` in an open transaction and `second` on its own connection.
+/// The commit of `first` waits until `second` waits for its lock. So the
+/// race always reaches the conflict on the counter row.
+async fn race(f: &mut Fixture, exec: ExecutionId, first: Op, second: Op) {
+    let mut holder = AsyncPgConnection::establish(&f.db.url())
+        .await
+        .expect("connect");
+    holder.batch_execute("BEGIN").await.expect("begin");
+    run_op(&mut holder, exec, &first).await;
+    let url = f.db.url();
+    let waiter = tokio::spawn(async move {
+        let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
+        run_op(&mut conn, exec, &second).await;
+    });
+    wait_for_a_lock_wait(&mut f.conn).await;
+    holder.batch_execute("COMMIT").await.expect("commit");
+    waiter.await.expect("join");
+}
+
 /// AC4: two first appends of one run race to insert its counter row. The
 /// second waits for the first, then adds only its own lines.
 #[tokio::test]
@@ -360,28 +421,146 @@ async fn two_first_appends_of_one_run_count_each_line_once() {
     let mut f = fixture("log_count_race").await;
     let exec = ExecutionId::new();
     insert_execution(&mut f.conn, exec).await;
-
-    let mut first = AsyncPgConnection::establish(&f.db.url())
-        .await
-        .expect("connect");
-    first.batch_execute("BEGIN").await.expect("begin");
-    append(&mut first, exec, &lines(0..3), 1_000).await;
-
-    let url = f.db.url();
-    let second = tokio::spawn(async move {
-        let mut conn = AsyncPgConnection::establish(&url).await.expect("connect");
-        append(&mut conn, exec, &lines(3..5), 1_000).await
-    });
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(
-        !second.is_finished(),
-        "the second append must wait for the counter row of the first"
-    );
-    first.batch_execute("COMMIT").await.expect("commit");
-    assert_eq!(second.await.expect("join"), 2);
-
+    race(&mut f, exec, Op::Append(0..3), Op::Append(3..5)).await;
     assert_eq!(counter(&mut f.conn, exec).await, Some(5));
     assert_exact(&mut f.conn, exec, "after the race").await;
+}
+
+/// AC4: a delete and a first insert of one run race on its counter row.
+/// The run has lines and no row, as after a repair or an upgrade. In each
+/// order, the second write waits, then applies only its own lines.
+#[tokio::test]
+async fn a_delete_and_a_first_insert_of_one_run_keep_the_counter_exact() {
+    let mut f = fixture("log_count_delete_race").await;
+    let orders = [
+        (
+            "delete first",
+            Op::Delete(vec![0, 1, 2]),
+            Op::Append(10..11),
+        ),
+        (
+            "insert first",
+            Op::Append(10..11),
+            Op::Delete(vec![0, 1, 2]),
+        ),
+    ];
+    for (order, first, second) in orders {
+        let exec = ExecutionId::new();
+        insert_execution(&mut f.conn, exec).await;
+        append(&mut f.conn, exec, &lines(0..10), 1_000).await;
+        diesel::sql_query("DELETE FROM harvest_workflow_log_counts WHERE workflow_exec_id = $1")
+            .bind::<SqlUuid, _>(exec.as_uuid())
+            .execute(&mut f.conn)
+            .await
+            .expect("drop the counter row");
+        race(&mut f, exec, first, second).await;
+        assert_eq!(counter(&mut f.conn, exec).await, Some(8), "{order}");
+        assert_exact(&mut f.conn, exec, order).await;
+    }
+}
+
+/// A redo of the trigger migration runs `down.sql`, then `up.sql`. Lines
+/// that go in between must not leave a stale counter.
+#[tokio::test]
+async fn a_redo_of_the_trigger_migration_keeps_the_counter_exact() {
+    let mut f = fixture("log_count_redo").await;
+    let conn = &mut f.conn;
+    let triggers = migration_dir("harvest_workflow_log_count_triggers");
+    let exec = ExecutionId::new();
+    insert_execution(conn, exec).await;
+    append(conn, exec, &lines(0..5), 1_000).await;
+
+    run_migration_file(conn, &triggers.join("down.sql")).await;
+    diesel::sql_query(
+        "INSERT INTO harvest_workflow_logs (workflow_exec_id, seq, level, message) \
+         SELECT $1, g, 'info', 'between' FROM generate_series(5, 7) g",
+    )
+    .bind::<SqlUuid, _>(exec.as_uuid())
+    .execute(conn)
+    .await
+    .expect("store lines without the triggers");
+    run_migration_file(conn, &triggers.join("up.sql")).await;
+
+    append(conn, exec, &lines(8..10), 1_000).await;
+    assert_eq!(counter(conn, exec).await, Some(10));
+    assert_exact(conn, exec, "after the redo").await;
+}
+
+/// One statement that writes lines of two runs counts each run. One run has
+/// a counter row and one has none. `TRUNCATE ... CASCADE` from the runs
+/// empties the counter.
+#[tokio::test]
+async fn one_statement_over_two_runs_counts_each_run() {
+    let mut f = fixture("log_count_two_runs").await;
+    let conn = &mut f.conn;
+    let (a, b) = (ExecutionId::new(), ExecutionId::new());
+    insert_execution(conn, a).await;
+    insert_execution(conn, b).await;
+    append(conn, a, &lines(0..4), 1_000).await;
+    assert_eq!(counter(conn, b).await, None);
+
+    diesel::sql_query(
+        "INSERT INTO harvest_workflow_logs (workflow_exec_id, seq, level, message) \
+         VALUES ($1, 4, 'info', 'a4'), ($1, 5, 'info', 'a5'), \
+                ($2, 0, 'info', 'b0'), ($2, 1, 'info', 'b1'), ($2, $3, 'warn', 'marker')",
+    )
+    .bind::<SqlUuid, _>(a.as_uuid())
+    .bind::<SqlUuid, _>(b.as_uuid())
+    .bind::<BigInt, _>(WORKFLOW_LOG_TRUNCATION_SEQ)
+    .execute(conn)
+    .await
+    .expect("insert lines of two runs");
+    assert_eq!(counter(conn, a).await, Some(6));
+    assert_eq!(counter(conn, b).await, Some(2), "the marker is not a line");
+
+    conn.batch_execute("TRUNCATE harvest_workflow_executions CASCADE")
+        .await
+        .expect("truncate the runs");
+    let c: Count = diesel::sql_query("SELECT count(*) AS n FROM harvest_workflow_log_counts")
+        .get_result(conn)
+        .await
+        .expect("count the counter rows");
+    assert_eq!(c.n, 0);
+}
+
+#[derive(diesel::QueryableByName)]
+struct DefinerConfig {
+    #[diesel(sql_type = Text)]
+    name: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    config: Option<String>,
+}
+
+/// Each `SECURITY DEFINER` function resolves `pg_catalog` first. Otherwise
+/// a role that can create objects in the schema could replace an operator.
+/// The body then runs that operator with the rights of the owner.
+#[tokio::test]
+async fn each_security_definer_function_resolves_pg_catalog_first() {
+    let mut f = fixture("log_count_definer").await;
+    let rows: Vec<DefinerConfig> = diesel::sql_query(
+        "SELECT p.proname::text AS name, array_to_string(p.proconfig, ',') AS config \
+           FROM pg_proc p \
+          WHERE p.prosecdef AND p.pronamespace = current_schema()::regnamespace \
+          ORDER BY 1",
+    )
+    .load(&mut f.conn)
+    .await
+    .expect("read the definer functions");
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert!(
+        names.contains(&"harvest_workflow_log_lines")
+            && names.contains(&"harvest_workflow_log_count_apply")
+            && names.contains(&"harvest_dead_letter_count_apply"),
+        "the definer functions must exist: {names:?}"
+    );
+    for row in &rows {
+        let config = row.config.as_deref().unwrap_or("");
+        assert!(
+            config.contains("search_path=pg_catalog,"),
+            "{} must put pg_catalog first: {config}",
+            row.name
+        );
+    }
 }
 
 /// AC5: each delete path keeps the counter exact. A cascade takes the

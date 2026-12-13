@@ -1,8 +1,9 @@
 # DESIGN-2872: a line counter for the durable workflow log
 
 Issue #2872. Ledger found that `store::append_workflow_logs` counts every
-stored line of the run on each decision cycle. The count is the largest
-statement by buffers at 1,000 lines per run (24.7%).
+stored line of the run on each decision cycle. At 1,000 lines per run, the
+count is the largest statement by shared buffers: 24.7% of the workload.
+The figures in this record come from the Ledger profile in the issue.
 
 ## Facts
 
@@ -77,12 +78,17 @@ by statement triggers on `harvest_workflow_logs`.
   rows, so a run with lines from before the migration gets an exact seed.
   `ON CONFLICT DO UPDATE` adds only the new lines, so a concurrent first
   append does not count twice.
-- A `DELETE` trigger subtracts the deleted real lines. It inserts no row.
+- A `DELETE` trigger subtracts the deleted real lines. When no row exists,
+  it inserts the count of the lines that stay. So a delete that races a
+  first insert meets it on the primary key, and neither write is lost. A
+  run that a cascade deletes gets no row.
 - A `TRUNCATE` trigger truncates the counter.
 - The foreign key to `harvest_workflow_executions` cascades, so a deleted
   run takes its counter with it.
-- The trigger functions are `SECURITY DEFINER` with a pinned
-  `search_path`. A read function, `harvest_workflow_log_lines(uuid)`, is
+- The trigger functions are `SECURITY DEFINER`. Their `search_path` puts
+  `pg_catalog` first, so a role cannot replace an operator in a body. The
+  review found the unsafe order in the DLQ counter functions too, so a third
+  migration fixes them. A read function, `harvest_workflow_log_lines(uuid)`, is
   too. So no role needs a new grant, and release N-1 keeps working.
 - The migrations seed nothing, so their locks are short. The first adds the
   table and the functions. Its foreign key locks
@@ -104,6 +110,20 @@ most one index entry for each line of the batch.
 
 `count_workflow_logs` keeps the full count. It is an operator read, and it
 stays the ground truth that the tests compare the counter against.
+
+Known limits:
+
+- Two transactions that write lines of one run now wait for each other on
+  the counter row. Decisions of one run are serial, so this is rare.
+- At `REPEATABLE READ` or `SERIALIZABLE`, the second of two such writers
+  fails with a serialization error. The log persist drops the lines of that
+  cycle. The worker uses the server default level, which is
+  `READ COMMITTED` unless an operator changes it.
+- An execution delete fires the delete trigger once per run, through the
+  cascade. This cost is not measured.
+- A write that skips the triggers makes the counter drift: a data-only
+  restore, `session_replication_role = replica` or a disabled trigger.
+  `TRUNCATE harvest_workflow_log_counts` repairs it.
 
 Out of scope: the SQLite backend. Its count reads a covering index in the
 local file, with no heap fetches.

@@ -67,9 +67,19 @@ does not. After such a restore, run `SELECT harvest_dead_letter_recount();`
 on each shard as the table owner, at `READ COMMITTED`.
 
 The durable log append reads `harvest_workflow_log_counts`. Triggers on
-`harvest_workflow_logs` keep it exact, so the same restore rules apply. To
-repair a drift, run `TRUNCATE harvest_workflow_log_counts;` on each shard. A
-run then counts its lines again on its next log insert.
+`harvest_workflow_logs` keep it exact. A full schema-and-data restore and a
+`--disable-triggers` restore copy both tables, so they agree. After any other
+restore, the counter can be too high, and a run then drops lines early. So
+before workers start, run this on each shard as the table owner:
+
+```sql
+SET lock_timeout = '5s';
+TRUNCATE harvest_workflow_log_counts;
+```
+
+Each run then counts its lines again on its next log insert. The repair is
+always safe. To skip it, dump with
+`--exclude-table-data=harvest_workflow_log_counts`.
 
 ---
 

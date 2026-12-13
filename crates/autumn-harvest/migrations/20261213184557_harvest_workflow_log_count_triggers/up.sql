@@ -9,8 +9,9 @@
 -- `CREATE TRIGGER` takes `SHARE ROW EXCLUSIVE` on `harvest_workflow_logs`
 -- until the commit. This migration reads no rows, so the lock is short. It
 -- locks no other table, so it cannot deadlock a transaction that writes a
--- log line and then updates its run. A held lock fails the migration after
--- 5 s, and the operator runs it again.
+-- log line and then updates its run. Each decision commit that writes a log
+-- line waits for this migration. When another session holds a conflicting
+-- lock for 5 s, the migration fails. Run it again.
 SET LOCAL lock_timeout = '5s';
 
 CREATE TRIGGER harvest_workflow_log_count_insert_trg

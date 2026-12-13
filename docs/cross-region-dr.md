@@ -124,6 +124,11 @@ DLQ depth counter of the primary, `harvest_dead_letter_counts`, and its own
 migration seed stays in the sum. `harvest dr promote` recounts it from
 `harvest_dead_letters`, so the gauge is exact after a failover.
 
+The publication also carries `harvest_workflow_log_counts`, the line
+counter of the durable workflow log. No migration seeds it, so the standby
+holds the same rows as the primary. A run with no row counts its lines on
+its next insert. So promote needs no step for this counter.
+
 > Creating the slot separately, with `create_slot = false`, is required only
 > when publisher and subscriber share one Postgres instance (as the drill's
 > two-database topology does): `CREATE SUBSCRIPTION` runs in a transaction and
