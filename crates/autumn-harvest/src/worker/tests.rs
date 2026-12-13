@@ -2842,6 +2842,7 @@ fn worker_config_from_builder() {
         claim_lean: false,
         shutdown_timeout: Duration::from_secs(60),
         workflow_cache_size: 500,
+        workflow_cache_bytes: crate::builder::DEFAULT_WORKFLOW_CACHE_BYTES,
         resident_workflows: true,
         owner_disk_cache: None,
         owner_disk_cache_min_events: crate::builder::DEFAULT_OWNER_DISK_CACHE_MIN_EVENTS,
@@ -14832,6 +14833,7 @@ async fn the_permits_of_a_poll_are_not_slots_in_use() {
         Arc::clone(&worker.activity_semaphore),
         Arc::new(AtomicUsize::new(50)),
         worker.poll_held.clone(),
+        Arc::new(AtomicU64::new(0)),
         cancel.clone(),
         telemetry.clone(),
         interval,
@@ -14880,6 +14882,57 @@ async fn the_permits_of_a_poll_are_not_slots_in_use() {
     sampler.await.expect("the sampler ends");
     tuner.await.expect("the tuner ends");
     drop(task);
+}
+
+/// A recorder that keeps each workflow cache byte reading.
+#[derive(Default)]
+struct CacheBytesSamples(std::sync::Mutex<Vec<u64>>);
+
+impl crate::telemetry::MetricsRecorder for CacheBytesSamples {
+    fn record_workflow_cache_bytes(&self, bytes: u64) {
+        self.0.lock().unwrap().push(bytes);
+    }
+}
+
+/// The registry byte budget reaches the worker cache. The slot sampler
+/// reads the cache gauge and records it.
+#[tokio::test(start_paused = true)]
+async fn the_slot_sampler_records_the_workflow_cache_bytes() {
+    let interval = Duration::from_millis(20);
+    let registry = Arc::new(HandlerRegistry::new(vec![], vec![]).with_workflow_cache_bytes(4096));
+    let worker = Worker::new(default_runtime_config(), registry).expect("valid config");
+    let gauge = {
+        let cache = worker.workflow_cache.lock().await;
+        assert_eq!(cache.byte_budget(), 4096, "the registry sets the budget");
+        cache.bytes_gauge()
+    };
+    assert!(
+        Arc::ptr_eq(&gauge, &worker.workflow_cache_bytes),
+        "the worker reads the gauge of its own cache"
+    );
+    gauge.store(1234, std::sync::atomic::Ordering::Relaxed);
+
+    let readings = Arc::new(CacheBytesSamples::default());
+    let telemetry = Arc::new(crate::telemetry::TelemetryConfig {
+        metrics: readings.clone(),
+        ..crate::telemetry::TelemetryConfig::default()
+    });
+    let cancel = CancellationToken::new();
+    let sampler = spawn_worker_slot_sampler(
+        Arc::clone(&worker.workflow_semaphore),
+        Arc::new(AtomicUsize::new(1)),
+        Arc::clone(&worker.activity_semaphore),
+        Arc::new(AtomicUsize::new(1)),
+        worker.poll_held.clone(),
+        Arc::clone(&worker.workflow_cache_bytes),
+        cancel.clone(),
+        telemetry,
+        interval,
+    );
+    tokio::time::sleep(interval + interval / 2).await;
+    assert_eq!(*readings.0.lock().unwrap(), vec![1234]);
+    cancel.cancel();
+    sampler.await.expect("the sampler ends");
 }
 
 /// Unused batch permits wake a loop and a decider that wait now. They

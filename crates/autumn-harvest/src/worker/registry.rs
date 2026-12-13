@@ -120,6 +120,9 @@ pub struct HandlerRegistry {
     owner_disk_cache_dir: Option<std::path::PathBuf>,
     /// The fewest events that a run needs before the disk cache keeps it.
     pub(super) owner_disk_cache_min_events: usize,
+    /// The estimated heap bytes that the workflow cache of each worker can
+    /// hold.
+    pub(super) workflow_cache_bytes: u64,
     /// Whether the disk cache keeps an entity projection (issue #2260).
     pub(super) owner_entity_sql: bool,
     /// The open disk cache. The workers of this registry share it, because
@@ -427,6 +430,7 @@ impl HandlerRegistry {
             decision_owner: Arc::default(),
             owner_disk_cache_dir: None,
             owner_disk_cache_min_events: crate::builder::DEFAULT_OWNER_DISK_CACHE_MIN_EVENTS,
+            workflow_cache_bytes: crate::builder::DEFAULT_WORKFLOW_CACHE_BYTES,
             owner_entity_sql: false,
             #[cfg(feature = "owner-disk-cache")]
             owner_disk_cache: std::sync::Mutex::new(None),
@@ -1256,6 +1260,21 @@ impl HandlerRegistry {
         self
     }
 
+    /// Set the estimated heap bytes that the workflow cache of each worker
+    /// can hold.
+    #[must_use]
+    pub const fn with_workflow_cache_bytes(mut self, bytes: u64) -> Self {
+        self.workflow_cache_bytes = bytes;
+        self
+    }
+
+    /// The estimated heap bytes that the workflow cache of each worker can
+    /// hold.
+    #[must_use]
+    pub const fn workflow_cache_bytes(&self) -> u64 {
+        self.workflow_cache_bytes
+    }
+
     /// Keep an entity projection in the owner disk cache (issue #2260).
     #[must_use]
     pub const fn with_owner_entity_sql(mut self, on: bool) -> Self {
@@ -1484,6 +1503,7 @@ impl std::fmt::Debug for HandlerRegistry {
             &self.owner_disk_cache_min_events,
         );
         d.field("owner_entity_sql", &self.owner_entity_sql);
+        d.field("workflow_cache_bytes", &self.workflow_cache_bytes);
         d.field("run_defaults", &self.run_defaults);
         #[cfg(feature = "owner-disk-cache")]
         d.field(

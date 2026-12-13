@@ -283,6 +283,9 @@ pub(super) struct PreparedWorkflowTask {
     pub(super) cold_history_bytes: Option<u64>,
     /// The byte mark taken with a warm cache entry (issue #1804).
     pub(super) cached_history_bytes: Option<crate::cache::HistoryBytesMark>,
+    /// The event count of a warm cache entry. The next insert counts only
+    /// the events after it.
+    pub(super) cached_event_bytes: Option<crate::cache::EventBytes>,
     /// The resident state of a warm hit (issue #1798, issue #2007).
     pub(super) resident: crate::resident::Residency,
     /// Index in `history_events` of the first event after the cached

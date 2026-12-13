@@ -185,6 +185,9 @@ pub struct Worker {
     /// `Arc<tokio::sync::Mutex<_>>` shares it across concurrent task handler
     /// futures without a clone of the events.
     pub(super) workflow_cache: Arc<tokio::sync::Mutex<crate::cache::WorkflowCache>>,
+    /// The estimated heap bytes that [`Self::workflow_cache`] holds. The slot
+    /// sampler reads it without the cache lock.
+    pub(super) workflow_cache_bytes: Arc<AtomicU64>,
     /// The shard that keys the owner tenures of each claim target (issue
     /// #2252). Colocated shards share one database, so they share one key.
     /// A target with no entry keys by itself.
@@ -602,7 +605,8 @@ impl Worker {
         let activity_parts =
             build_dispatch_semaphore(config.max_concurrent_activities, config.slot_tuner.as_ref());
         let workflow_cache = crate::cache::WorkflowCache::new(config.workflow_cache_size)
-            .with_resident(config.resident_workflows);
+            .with_resident(config.resident_workflows)
+            .with_byte_budget(registry.workflow_cache_bytes);
         // Issue #2258: the owner-local disk tier. The open wipes its directory.
         #[cfg(feature = "owner-disk-cache")]
         let workflow_cache =
@@ -630,6 +634,7 @@ impl Worker {
                     .to_string(),
             ));
         }
+        let workflow_cache_bytes = workflow_cache.bytes_gauge();
         let workflow_cache = Arc::new(tokio::sync::Mutex::new(workflow_cache));
         // The window keeps each outcome until a heartbeat can publish it.
         let task_outcomes = crate::worker_outlier::TaskOutcomeWindow::for_heartbeat(
@@ -684,6 +689,7 @@ impl Worker {
             remote_drain_deadline: Arc::new(Mutex::new(None)),
             drain_deadline_max: Arc::new(Mutex::new(None)),
             workflow_cache,
+            workflow_cache_bytes,
             owner_shards: std::sync::RwLock::default(),
             decision_owner,
             workflow_task_timeout_strikes: Arc::default(),

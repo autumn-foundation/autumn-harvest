@@ -11,7 +11,7 @@ use crate::queue;
 use crate::telemetry::SlotType;
 use diesel_async::AsyncPgConnection;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -870,6 +870,7 @@ pub(super) fn spawn_worker_slot_sampler(
     activity_semaphore: Arc<Semaphore>,
     activity_slot_target: Arc<AtomicUsize>,
     poll_held: crate::slot_tuner::PollHeldPermits,
+    workflow_cache_bytes: Arc<AtomicU64>,
     cancel: CancellationToken,
     telemetry: Arc<crate::telemetry::TelemetryConfig>,
     interval: Duration,
@@ -881,6 +882,15 @@ pub(super) fn spawn_worker_slot_sampler(
                 () = cancel.cancelled() => break,
                 () = tokio::time::sleep(interval) => {}
             }
+
+            // The cache stores its held bytes on each change, so this read
+            // takes no lock.
+            telemetry
+                .metrics
+                .record_workflow_cache_bytes(AtomicU64::load(
+                    &workflow_cache_bytes,
+                    Ordering::Relaxed,
+                ));
 
             // UFCS form, so a diesel `RunQueryDsl::load` import can never
             // shadow `AtomicUsize::load` here.

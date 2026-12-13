@@ -973,6 +973,36 @@ fn harvest_builder_passes_history_policy_to_worker_registry() {
     assert_eq!(registry.history_policy().event_hard_cap(), Some(11));
 }
 
+/// Both worker part paths copy the cache byte budget into the registry.
+#[cfg(feature = "db")]
+#[test]
+fn harvest_builder_passes_the_workflow_cache_bytes_to_the_registry() {
+    // `into_worker_parts` writes a process-global window. The sibling test
+    // reads that global, so this test takes its lock.
+    let _guard = crate::start_idempotency::PURGE_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let worker = || WorkerConfig::default().with_workflow_cache_bytes(1 << 20);
+
+    let (registry, _, _, _) = HarvestBuilder::new()
+        .worker(worker())
+        .build()
+        .into_worker_parts();
+    assert_eq!(registry.workflow_cache_bytes(), 1 << 20);
+
+    let (registry, _, _, _) = HarvestBuilder::new()
+        .worker(worker())
+        .build()
+        .into_worker_parts_with_extra_state(crate::context::SharedStateMap::new());
+    assert_eq!(registry.workflow_cache_bytes(), 1 << 20);
+
+    let (registry, _, _, _) = HarvestBuilder::new().build().into_worker_parts();
+    assert_eq!(
+        registry.workflow_cache_bytes(),
+        crate::builder::DEFAULT_WORKFLOW_CACHE_BYTES
+    );
+}
+
 // Issue #620: the two `into_worker_parts*` hunks copy the builder-level
 // activity defaults out of `WorkerConfig` and into the `HandlerRegistry`.
 // Every other #620 test injects them through

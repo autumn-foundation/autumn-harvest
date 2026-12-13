@@ -784,6 +784,14 @@ pub trait MetricsRecorder: Send + Sync {
         let _ = total;
     }
 
+    /// The estimated heap bytes that the workflow cache holds.
+    ///
+    /// Emitted by the worker slot sampler, no label. Maps to the gauge
+    /// `harvest_workflow_cache_bytes`. Each call carries the current total.
+    fn record_workflow_cache_bytes(&self, bytes: u64) {
+        let _ = bytes;
+    }
+
     /// The TLS key exchanges of this process, per class (issue #2920).
     ///
     /// Emitted by a periodic in-process sampler. Maps to the counter

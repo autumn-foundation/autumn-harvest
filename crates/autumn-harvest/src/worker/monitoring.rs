@@ -828,6 +828,7 @@ impl Worker {
                 Arc::clone(&self.activity_semaphore),
                 Arc::clone(&activity_slot_target),
                 self.poll_held.clone(),
+                Arc::clone(&self.workflow_cache_bytes),
                 self.shutdown.clone(),
                 self.registry.telemetry().clone(),
                 self.config.poll_interval,

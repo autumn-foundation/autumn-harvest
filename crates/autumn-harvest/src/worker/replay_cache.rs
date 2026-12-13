@@ -157,12 +157,7 @@ impl Drop for CancelOnDrop {
 /// The cache entry of a disk hit (issue #2258): the state, no resident
 /// workflow, the byte mark and the owner key.
 #[cfg(feature = "owner-disk-cache")]
-type DiskCacheEntry = (
-    crate::cache::CachedWorkflowState,
-    crate::resident::Residency,
-    Option<crate::cache::HistoryBytesMark>,
-    Option<crate::decision_owner::OwnerKey>,
-);
+type DiskCacheEntry = crate::cache::TakenEntry;
 
 /// Reads the disk entry of a memory miss (issue #2258).
 ///
@@ -200,6 +195,7 @@ async fn read_disk_entry(
                     crate::resident::Residency::Unknown,
                     history_bytes,
                     Some(key),
+                    None,
                 )),
                 Some(delta),
             )
@@ -284,9 +280,13 @@ async fn put_back_cache_entry(
     state: crate::cache::CachedWorkflowState,
     resident: crate::resident::Residency,
     history_bytes: Option<crate::cache::HistoryBytesMark>,
+    // The event count of the taken entry. The state is unchanged, so the
+    // count needs no new work.
+    event_bytes: Option<crate::cache::EventBytes>,
     // Issue #2251: the partition tag, so a fenced owner can drop the entry.
     owner: CacheOwner<'_>,
 ) {
+    let event_bytes = crate::cache::EventBytes::measure(event_bytes, &state.events);
     // The tenure check runs under the cache lock, so it cannot race the
     // unload's eviction. The disk purge below reuses its result.
     // Only the disk tier reads `may_cache` after the lock.
@@ -295,15 +295,16 @@ async fn put_back_cache_entry(
         let mut guard = workflow_cache.lock().await;
         let may_cache = owner.may_cache();
         let displaced = if may_cache {
-            guard.insert_resident_with_history_bytes(
+            guard.insert_counted(
                 exec_uuid,
                 state,
                 resident,
                 history_bytes,
                 Some(owner.key),
+                event_bytes,
             )
         } else {
-            guard.take(&exec_uuid)
+            crate::cache::Displaced::from(guard.take(&exec_uuid))
         };
         (may_cache, displaced)
     };
@@ -469,8 +470,9 @@ pub(super) async fn prepare_workflow_task_with_cache(
     // With owner mode off, the owner key does not filter a hit.
     let owner_mode = owned.owner_mode(owner_shard);
     // An entry of another database is stale. The run moved.
-    let cached =
-        cached.filter(|(.., entry_key)| !owner_mode || entry_key.is_none_or(|entry| entry == key));
+    let cached = cached.filter(|(_, _, _, entry_key, _)| {
+        !owner_mode || entry_key.is_none_or(|entry| entry == key)
+    });
     // Issue #2258: on a memory miss, an owner reads its disk cache. A disk
     // entry holds no resident workflow, so the decision replays it cold.
     // The disk read also loads the delta, so the hit path skips that query.
@@ -486,7 +488,7 @@ pub(super) async fn prepare_workflow_task_with_cache(
     // the snapshot. Then ingest timers and signals at the real
     // `next_event_id`. This avoids a unique-key collision on `event_id`.
     let mut hit = None;
-    if let Some((cached_state, resident, cached_history_bytes, _)) = cached {
+    if let Some((cached_state, resident, cached_history_bytes, _, cached_event_bytes)) = cached {
         let existing_delta_result = match disk_delta.take() {
             Some(delta) => Ok(delta),
             None => {
@@ -513,11 +515,24 @@ pub(super) async fn prepare_workflow_task_with_cache(
         {
             drop((cached_state, resident));
         } else {
-            hit = Some((cached_state, resident, cached_history_bytes, existing_delta));
+            hit = Some((
+                cached_state,
+                resident,
+                cached_history_bytes,
+                cached_event_bytes,
+                existing_delta,
+            ));
         }
     }
 
-    if let Some((cached_state, mut resident, cached_history_bytes, existing_delta)) = hit {
+    if let Some((
+        cached_state,
+        mut resident,
+        cached_history_bytes,
+        cached_event_bytes,
+        existing_delta,
+    )) = hit
+    {
         // Single chronological ingest of due timers + pending signals (see
         // merge_wake_events for the occurrence-order contract). A transient
         // event-id conflict with a concurrent append_single_event committer
@@ -541,6 +556,7 @@ pub(super) async fn prepare_workflow_task_with_cache(
                 cached_state,
                 resident,
                 cached_history_bytes,
+                cached_event_bytes,
                 CacheOwner {
                     key,
                     pinned: crate::decision_owner::pinned_decision().map(|t| t.epoch()),
@@ -590,6 +606,7 @@ pub(super) async fn prepare_workflow_task_with_cache(
             was_cache_hit: true,
             cold_history_bytes: None,
             cached_history_bytes,
+            cached_event_bytes,
             resident,
             delta_start,
             resident_enabled,
@@ -624,6 +641,7 @@ pub(super) async fn prepare_workflow_task_with_cache(
             was_cache_hit: false,
             cold_history_bytes: Some(history_bytes),
             cached_history_bytes: None,
+            cached_event_bytes: None,
             resident: crate::resident::Residency::Unknown,
             delta_start,
             resident_enabled,

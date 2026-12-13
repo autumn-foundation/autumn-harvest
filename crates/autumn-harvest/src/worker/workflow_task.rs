@@ -2802,6 +2802,7 @@ pub(super) async fn process_workflow_task(
                 },
                 std::mem::take(&mut final_resident),
                 history_bytes,
+                prepared.cached_event_bytes,
                 CacheOwner {
                     key: owner_key,
                     pinned: pinned_epoch,
@@ -3066,6 +3067,8 @@ async fn store_cache_entry(
     resident: crate::resident::Residency,
     // Issue #1804: the byte mark measured at the start of this decision.
     history_bytes: Option<crate::cache::HistoryBytesMark>,
+    // The event count of the entry that this decision took, if any.
+    prior_event_bytes: Option<crate::cache::EventBytes>,
     // Issue #2251: the partition tag, so a fenced owner can drop the entry.
     owner: CacheOwner<'_>,
 ) {
@@ -3088,18 +3091,26 @@ async fn store_cache_entry(
     else {
         return;
     };
+    // Count the new events before the lock. The lock must not span the
+    // count of a long cold history.
+    let event_bytes = if suspended {
+        crate::cache::EventBytes::measure(prior_event_bytes, &state.events)
+    } else {
+        crate::cache::EventBytes::default()
+    };
     let displaced = {
         let mut guard = workflow_cache.lock().await;
         if suspended && owner.may_cache() {
-            guard.insert_resident_with_history_bytes(
+            guard.insert_counted(
                 exec_uuid,
                 state,
                 resident,
                 history_bytes,
                 Some(owner.key),
+                event_bytes,
             )
         } else {
-            guard.take(&exec_uuid)
+            crate::cache::Displaced::from(guard.take(&exec_uuid))
         }
     };
     drop(displaced);
