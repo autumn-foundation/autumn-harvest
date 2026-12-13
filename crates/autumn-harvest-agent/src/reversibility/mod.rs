@@ -178,6 +178,8 @@ pub(crate) mod made;
 mod marker;
 pub(crate) mod metrics;
 mod mode;
+#[cfg(all(test, feature = "sqlite"))]
+mod op_readback_tests;
 pub(crate) mod outcome;
 pub(crate) mod pending;
 pub(crate) mod pivot;
