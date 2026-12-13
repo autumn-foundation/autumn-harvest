@@ -36,6 +36,10 @@
 //! that a generic ingress refuses (issue #2972). Only the answer route of
 //! an [`AnswerKind`] delivers an agent answer.
 //!
+//! The [`mcp_import`] module holds the operator manifest of imported MCP
+//! tools (issue #3054). Only an entry of it lowers the class of an
+//! imported tool. A server hint never does.
+//!
 //! The [`sampling`] module holds the operator sampling policy of each kind
 //! (issue #2439). [`sampling::agent_draws`] reads it once, then runs the
 //! draws of a strategy. [`sampling::agent_sample`] also scores the draws
@@ -122,6 +126,7 @@ pub mod harness;
 pub mod heartbeat;
 pub mod live;
 pub mod loop_guard;
+pub mod mcp_import;
 pub mod memory;
 pub mod mesh;
 pub mod mesh_control;
