@@ -203,8 +203,9 @@ pub const fn table_term(class: &CallClass, modifiers: Modifiers) -> Gate {
 }
 
 /// Whether a live waiver of `waivers` lowered the cell of a call of class
-/// `class` to the tool whose live key is `key` (issues #3001 and #3058, hub
-/// section 1.4).
+/// `class` (issues #3001 and #3058, hub section 1.4).
+///
+/// The call goes to the tool whose live key is `key`.
 ///
 /// - `key` is [`live_key`](super::live_key) of the registered tool. It is
 ///   `None` for an unknown tool, and for an imported tool with no live

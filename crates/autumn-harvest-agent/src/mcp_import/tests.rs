@@ -1,7 +1,7 @@
 //! Tests of the imported MCP tools of phase 4. They cover the operator
 //! manifest (issue #3054), the client of a server (issue #3055) and the
 //! adapter of a tool (issue #3056). They also cover the drift of a pair
-//! (issue #3057).
+//! (issue #3057) and the params that the harness fills (issue #3059).
 //!
 //! Sections 3, 5.1 and 6 of `docs/design/DESIGN-2972-4-mcp.md` hold the
 //! rules that these cases check.
@@ -34,8 +34,8 @@ use crate::message::{ChatMessage, ChatRole, ContentPart, RunId, StopReason, Toke
 use crate::model::{AgentModel, BoxFuture, ChatRequest, ChatResponse};
 use crate::policy::ToolDecision;
 use crate::reversibility::{
-    Basis, CallClass, Reversibility, SPECULATIVE, Waiver, WaiverSource, live_key, mcp_key,
-    native_key, recorded_class, recorded_class_in,
+    Basis, CallClass, Precondition, Reversibility, SPECULATIVE, Waiver, WaiverSource, live_key,
+    mcp_key, native_key, recorded_class, recorded_class_in,
 };
 use crate::tool::{Tool, ToolContext, ToolEffect};
 use crate::types::{ModelTurn, ModelTurnRequest};
@@ -2288,4 +2288,310 @@ async fn an_old_waiver_decodes_as_native() {
     assert_eq!(turn.waived, [0], "the old waiver lowers its native tool");
     let turn = waived_turn_of(tool.shared(), &[waiver]).await;
     assert_asks(&turn);
+}
+
+// The params that the harness fills (issue #3059). Section 5.1 of the phase
+// 4 record: the harness fills the precondition and key params, and it
+// refuses a model value for them.
+
+/// A definition of `add_member` with a key param and a precondition param.
+fn guarded_definition() -> Value {
+    json!({
+        "name": "add_member",
+        "description": "Add a user to a team.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "team": { "type": "string" },
+                "user": { "type": "string" },
+                "idempotency_key": { "type": "string" },
+                "if_match": { "type": "object" }
+            },
+            "required": ["team", "user", "idempotency_key"]
+        }
+    })
+}
+
+/// The entry of [`guarded_definition`] that names both params.
+fn guarded_entry() -> EntryConfig {
+    let mut entry = entry_at(ToolEffect::Write, Reversibility::Irreversible);
+    entry.key_param = Some("idempotency_key".to_owned());
+    entry.precondition_param = Some("if_match".to_owned());
+    entry
+}
+
+/// A fake that lists [`guarded_definition`], its client, and the adapter of
+/// `add_member` under [`guarded_entry`], whose pins match.
+async fn guarded_pair() -> (FakeServer, Arc<McpImportClient>, McpTool) {
+    let server = FakeServer::new(vec![guarded_definition()], 10);
+    let client = Arc::new(client_of(&server));
+    let manifest = pinning(&guarded_definition(), guarded_entry());
+    let tool = adapter_of(&client, &manifest).await;
+    assert!(tool.entry().is_some(), "the pins match");
+    (server, client, tool)
+}
+
+/// The arguments of each `tools/call` that `server` received.
+fn sent_arguments(server: &FakeServer) -> Vec<Value> {
+    let mut out = Vec::new();
+    for call in server.received_of("tools/call") {
+        out.push(call.params["arguments"].clone());
+    }
+    out
+}
+
+/// A model value for a key param could aim the call at the effect of
+/// another call. The adapter refuses it before the send, whatever value the
+/// model gives, a null included. The refusal holds while the pair is stale
+/// and after a demotion, because it only raises what the model may do.
+#[tokio::test]
+async fn a_model_value_for_a_key_param_is_refused() {
+    let (server, _client, tool) = guarded_pair().await;
+    let ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+    for value in [
+        json!("k-of-another-call"),
+        json!(null),
+        json!(ctx.effect_key()),
+    ] {
+        let err = tool
+            .execute(
+                json!({"team": "ops", "user": "ann", "idempotency_key": value}),
+                &ctx,
+            )
+            .await
+            .expect_err("a model key is refused");
+        assert_eq!(err.kind(), ErrorKind::Refused, "{err}");
+        assert!(err.to_string().contains("idempotency_key"), "{err}");
+        let err = tool
+            .execute_effect(
+                json!({"team": "ops", "user": "ann", "idempotency_key": value}),
+                &ctx,
+            )
+            .await
+            .expect_err("a model key is refused on the effect route");
+        assert_eq!(err.kind(), ErrorKind::Refused, "{err}");
+    }
+    assert!(
+        server.received_of("tools/call").is_empty(),
+        "nothing is sent"
+    );
+
+    server.set_tools(vec![drifted_definition()]);
+    assert!(tool.is_stale());
+    let err = tool
+        .execute(json!({"team": "ops", "idempotency_key": "k"}), &ctx)
+        .await
+        .expect_err("a stale pair still refuses a model key");
+    assert_eq!(err.kind(), ErrorKind::Refused);
+    tool.refresh(&bounds_in(30)).await.expect("a listing");
+    assert!(tool.demotion().is_some());
+    let err = tool
+        .execute(json!({"team": "ops", "idempotency_key": "k"}), &ctx)
+        .await
+        .expect_err("a demoted pair still refuses a model key");
+    assert_eq!(err.kind(), ErrorKind::Refused);
+    assert!(
+        server.received_of("tools/call").is_empty(),
+        "nothing is sent"
+    );
+}
+
+/// A model value for a precondition param could drop the guard of the
+/// write, or aim it at another version. The adapter refuses it before the
+/// send.
+#[tokio::test]
+async fn a_model_value_for_a_precondition_param_is_refused() {
+    let (server, _client, tool) = guarded_pair().await;
+    let mut ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+    for precondition in [
+        None,
+        Some(Precondition::IfMatch {
+            version: "v3".to_owned(),
+        }),
+    ] {
+        ctx.precondition = precondition;
+        let err = tool
+            .execute_effect(
+                json!({"team": "ops", "user": "ann", "if_match": {"kind": "if_match", "version": "v9"}}),
+                &ctx,
+            )
+            .await
+            .expect_err("a model precondition is refused");
+        assert_eq!(err.kind(), ErrorKind::Refused, "{err}");
+        assert!(err.to_string().contains("if_match"), "{err}");
+    }
+    assert!(
+        server.received_of("tools/call").is_empty(),
+        "nothing is sent"
+    );
+}
+
+/// The harness fills the key param with the forward key of the call. A
+/// re-run of the call sends the same key, and another call sends another
+/// key. A tool with no entry gets no fill, so its arguments pass as the
+/// model wrote them.
+#[tokio::test]
+async fn the_harness_fills_the_key_param() {
+    let (server, _client, tool) = guarded_pair().await;
+    let mut ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+    let args = json!({"team": "ops", "user": "ann"});
+    tool.execute(args.clone(), &ctx).await.expect("a result");
+    ctx.attempt = 2;
+    tool.execute(args.clone(), &ctx).await.expect("a re-run");
+    let other = ToolContext::new(RunId::new("run-1"), "call-2");
+    tool.execute(args.clone(), &other).await.expect("a result");
+    let sent = sent_arguments(&server);
+    let key = ctx.effect_key();
+    assert_eq!(
+        sent,
+        [
+            json!({"team": "ops", "user": "ann", "idempotency_key": key}),
+            json!({"team": "ops", "user": "ann", "idempotency_key": key}),
+            json!({"team": "ops", "user": "ann", "idempotency_key": other.effect_key()}),
+        ]
+    );
+    assert_ne!(key, other.effect_key());
+
+    let plain = FakeServer::new(vec![guarded_definition()], 10);
+    let unlisted = adapter_on(&plain, "add_member", &Manifest::empty()).await;
+    let model = json!({"team": "ops", "idempotency_key": "k"});
+    unlisted
+        .execute(model.clone(), &ctx)
+        .await
+        .expect("a result");
+    assert_eq!(sent_arguments(&plain), [model]);
+}
+
+/// The harness fills the precondition param from the context of the call,
+/// and the effect route gets the echo of what was sent. A call with no
+/// precondition sends no param and echoes nothing, so the effect route
+/// sees a missing echo. A precondition of a kind that this binary does not
+/// know is refused before the send.
+#[tokio::test]
+async fn the_harness_fills_the_precondition_param() {
+    let (server, _client, tool) = guarded_pair().await;
+    let mut ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+    let precondition = Precondition::IfMatch {
+        version: "v3".to_owned(),
+    };
+    ctx.precondition = Some(precondition.clone());
+    let args = json!({"team": "ops", "user": "ann"});
+    let executed = tool
+        .execute_effect(args.clone(), &ctx)
+        .await
+        .expect("a result");
+    assert_eq!(executed.precondition_echo, Some(precondition));
+    assert_eq!(
+        executed.output["structuredContent"]["if_match"],
+        json!({"kind": "if_match", "version": "v3"})
+    );
+
+    ctx.precondition = None;
+    let executed = tool
+        .execute_effect(args.clone(), &ctx)
+        .await
+        .expect("a result");
+    assert_eq!(executed.precondition_echo, None);
+    let sent = sent_arguments(&server);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(
+        sent[0]["if_match"],
+        json!({"kind": "if_match", "version": "v3"})
+    );
+    assert!(
+        sent[1].get("if_match").is_none(),
+        "no precondition, no param"
+    );
+    assert_eq!(sent[1]["idempotency_key"], json!(ctx.effect_key()));
+
+    ctx.precondition = Some(Precondition::Unknown);
+    let err = tool
+        .execute_effect(args.clone(), &ctx)
+        .await
+        .expect_err("an unknown precondition is refused");
+    assert_eq!(err.kind(), ErrorKind::Refused, "{err}");
+    assert_eq!(
+        server.received_of("tools/call").len(),
+        2,
+        "nothing more is sent"
+    );
+
+    let mut keyed = guarded_entry();
+    keyed.precondition_param = None;
+    let plain = FakeServer::new(vec![guarded_definition()], 10);
+    let unguarded = adapter_on(&plain, "add_member", &pinning(&guarded_definition(), keyed)).await;
+    ctx.precondition = Some(Precondition::IfMatch {
+        version: "v3".to_owned(),
+    });
+    let executed = unguarded
+        .execute_effect(args, &ctx)
+        .await
+        .expect("a result");
+    assert_eq!(
+        executed.precondition_echo, None,
+        "an entry with no precondition param applies none, so it echoes none"
+    );
+    assert!(sent_arguments(&plain)[0].get("if_match").is_none());
+}
+
+/// The model never sees a param that the harness fills, so it is not asked
+/// to write one. A tool with no entry shows the schema of the server.
+#[tokio::test]
+async fn the_model_does_not_see_a_filled_param() {
+    let (_server, _client, tool) = guarded_pair().await;
+    assert_eq!(
+        tool.input_schema(),
+        json!({
+            "type": "object",
+            "properties": {
+                "team": { "type": "string" },
+                "user": { "type": "string" }
+            },
+            "required": ["team", "user"]
+        })
+    );
+    let unlisted = adapter(vec![guarded_definition()], "add_member", &Manifest::empty()).await;
+    assert_eq!(unlisted.input_schema(), guarded_definition()["inputSchema"]);
+}
+
+/// The tool-call activity fills the key from its own context, in a run that
+/// does not opt in to reversibility. The key is the forward key of the run,
+/// the step and the call id of the request. A model key is a refusal that
+/// the model reads, and the server receives nothing.
+#[tokio::test]
+async fn the_activity_fills_the_key_in_every_mode() {
+    let (server, _client, tool) = guarded_pair().await;
+    let harness = AgentHarness::new(Arc::new(Calls(Vec::new()))).tool(tool.shared());
+    let request = |arguments: Value| -> crate::types::ToolCallRequest {
+        serde_json::from_value(json!({
+            "run_id": "run-7",
+            "step": 3,
+            "call": {"id": "c9", "name": "add_member", "arguments": arguments},
+        }))
+        .expect("the request decodes")
+    };
+    let outcome = harness
+        .tool_call(request(
+            json!({"team": "ops", "user": "ann", "idempotency_key": "k"}),
+        ))
+        .await
+        .expect("an outcome");
+    assert!(outcome.is_error, "{outcome:?}");
+    assert!(outcome.content.contains("idempotency_key"), "{outcome:?}");
+    assert!(
+        server.received_of("tools/call").is_empty(),
+        "nothing is sent"
+    );
+
+    let outcome = harness
+        .tool_call(request(json!({"team": "ops", "user": "ann"})))
+        .await
+        .expect("an outcome");
+    assert!(!outcome.is_error, "{outcome:?}");
+    let mut ctx = ToolContext::new(RunId::new("run-7"), "c9");
+    ctx.step = 3;
+    assert_eq!(
+        sent_arguments(&server),
+        [json!({"team": "ops", "user": "ann", "idempotency_key": ctx.effect_key()})]
+    );
 }

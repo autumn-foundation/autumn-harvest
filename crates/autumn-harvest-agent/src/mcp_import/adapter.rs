@@ -32,10 +32,11 @@ use serde_json::{Value, json};
 
 use super::client::{Bounds, ImportError, Listing, McpImportClient};
 use super::drift::{Demotions, Drift};
+use super::fill::{fill, model_schema};
 use super::manifest::{Entry, Manifest, PinError};
 use crate::error::{AgentError, ErrorKind};
 use crate::model::BoxFuture;
-use crate::reversibility::{Reversibility, mcp_key};
+use crate::reversibility::{Executed, Reversibility, mcp_key};
 use crate::tool::{Tool, ToolContext, ToolEffect};
 
 /// The most bytes of a server description that the model sees.
@@ -110,6 +111,14 @@ pub enum AdapterError {
     },
 }
 
+/// The answer of one call that the adapter sent.
+struct Sent {
+    /// The whole `CallToolResult` of a success.
+    output: Value,
+    /// The precondition that the call carried, for the echo.
+    precondition: Option<crate::reversibility::Precondition>,
+}
+
 /// The [`Tool`] of one imported `(server, tool)` pair.
 ///
 /// Build it with [`McpTool::new`] from a listing of the server. Each call
@@ -124,7 +133,8 @@ pub struct McpTool {
     name: String,
     /// The cut description of the server.
     description: String,
-    /// The input schema of the server, or an empty object schema.
+    /// The input schema of the server, or an empty object schema, less
+    /// the params that the harness fills (issue #3059).
     schema: Value,
     /// The hints of the server.
     hints: Hints,
@@ -178,17 +188,19 @@ impl McpTool {
             .and_then(Value::as_str)
             .map(cut_description)
             .unwrap_or_default();
+        let pinned_entry = manifest
+            .entry(listing.server(), tool)
+            .cloned()
+            .map(Box::new);
         let schema = definition
             .get("inputSchema")
             .filter(|schema| schema.is_object())
             .cloned()
             .unwrap_or_else(|| json!({"type": "object"}));
+        let schema = model_schema(schema, pinned_entry.as_deref());
         let adapter = Self {
             hints: Hints::of(definition),
-            pinned_entry: manifest
-                .entry(listing.server(), tool)
-                .cloned()
-                .map(Box::new),
+            pinned_entry,
             checked: Arc::new(AtomicU64::new(listing.changes())),
             client,
             tool: tool.to_owned(),
@@ -360,6 +372,52 @@ impl McpTool {
         self.demotion().map(|Drift::Definition(err)| err)
     }
 
+    /// Fill the harness params of `input`, then call the tool on the
+    /// server.
+    ///
+    /// The fill reads the manifest entry of the pair even while the pair
+    /// is stale or demoted. It grants nothing: it only refuses a model value
+    /// and sends a value of the harness. So a drift never lets the model aim
+    /// the call. The refusal comes first, so a refused call sends no
+    /// listing either.
+    ///
+    /// A pinned pair that is stale is checked again before the send (issue
+    /// #3057). The activity read the class of this call before the call, so
+    /// the check does not change that class. A diff demotes the pair for
+    /// the next turn. An unchanged pair applies its entry again at the next
+    /// turn. A failed listing leaves the pair stale, and the call still
+    /// goes.
+    async fn send(&self, input: Value, ctx: &ToolContext) -> Result<Sent, AgentError> {
+        let filled = fill(self.pinned_entry.as_deref(), input, ctx)?;
+        let bounds = Bounds::of(ctx);
+        if self.pinned_entry.is_some()
+            && self.is_stale()
+            && let Err(err) = self.refresh(&bounds).await
+        {
+            tracing::warn!(
+                server = self.client.server(),
+                tool = %self.tool,
+                error = %err,
+                "the pins of an imported MCP tool could not be checked again",
+            );
+        }
+        let answer = self
+            .client
+            .call_tool(&self.tool, filled.arguments, &bounds)
+            .await?;
+        if answer.is_error {
+            let text = error_text(&answer.result);
+            return Err(AgentError::new(
+                ErrorKind::Tool,
+                format!("the MCP tool {} reported an error: {text}", self.tool),
+            ));
+        }
+        Ok(Sent {
+            output: answer.result,
+            precondition: filled.precondition,
+        })
+    }
+
     /// The scope and the class of the tool.
     fn cell(&self) -> (ToolEffect, Reversibility) {
         self.entry().map_or(
@@ -489,12 +547,9 @@ impl Tool for McpTool {
     /// maps as `From<ImportError>` does: only a request that was never sent
     /// is [`ErrorKind::Refused`].
     ///
-    /// A pinned pair that is stale is checked again before the send (issue
-    /// #3057). The activity read the class of this call before the call, so
-    /// the check does not change that class. A diff demotes the pair for
-    /// the next turn. An unchanged pair applies its entry again at the next
-    /// turn. A failed listing leaves the pair stale, and the call still
-    /// goes.
+    /// The harness fills the key and precondition params of the entry
+    /// (issue #3059). A model value for either one is
+    /// [`ErrorKind::Refused`], before the send.
     ///
     /// A server can change a definition after any check, the send
     /// included. So a pin binds the definition that a check saw, never the
@@ -504,28 +559,30 @@ impl Tool for McpTool {
         input: Value,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(async move { self.send(input, ctx).await.map(|sent| sent.output) })
+    }
+
+    /// Call the tool as [`execute`](Tool::execute) does, and echo the
+    /// precondition that the call carried (issue #3059).
+    ///
+    /// The echo names the precondition that the adapter put in the
+    /// precondition param of the entry. It proves the wiring only: the
+    /// server is untrusted, so the echo never proves that the server
+    /// applied the precondition. A call that carried none echoes none, so
+    /// the effect route records a missing echo for a sent precondition.
+    /// The adapter returns no undo token.
+    fn execute_effect<'a>(
+        &'a self,
+        input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
         Box::pin(async move {
-            let bounds = Bounds::of(ctx);
-            if self.pinned_entry.is_some()
-                && self.is_stale()
-                && let Err(err) = self.refresh(&bounds).await
-            {
-                tracing::warn!(
-                    server = self.client.server(),
-                    tool = %self.tool,
-                    error = %err,
-                    "the pins of an imported MCP tool could not be checked again",
-                );
-            }
-            let answer = self.client.call_tool(&self.tool, input, &bounds).await?;
-            if answer.is_error {
-                let text = error_text(&answer.result);
-                return Err(AgentError::new(
-                    ErrorKind::Tool,
-                    format!("the MCP tool {} reported an error: {text}", self.tool),
-                ));
-            }
-            Ok(answer.result)
+            let sent = self.send(input, ctx).await?;
+            let executed = Executed::new(sent.output);
+            Ok(match sent.precondition {
+                Some(precondition) => executed.with_precondition_echo(precondition),
+                None => executed,
+            })
         })
     }
 

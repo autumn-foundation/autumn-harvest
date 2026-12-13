@@ -214,6 +214,32 @@ Three other records read the manifest:
   mandate, an `mcp` waiver of an aliased tool is dropped, which only
   raises a cell.
 
+**As built (#3059).**
+
+- The adapter fills the params that the entry names as `key_param` and
+  `precondition_param` (`mcp_import::fill`). The key param gets the forward
+  key of the call, `ToolContext::effect_key`. The precondition param gets
+  `ToolContext::precondition` in its wire form.
+- A call whose model arguments set either param is refused before the send,
+  whatever the value. A precondition of an unknown kind is refused too.
+  Each refusal is `ErrorKind::Refused`, because nothing was sent.
+- The model sees neither param. The adapter drops both from the
+  `properties` and the `required` list of the schema that the model reads.
+- The fill reads the entry of the manifest while the pair is stale or
+  demoted too. It grants nothing: it refuses a model value and sends a
+  value of the harness. So a drift never lets the model aim the call.
+- `execute_effect` echoes the precondition that it put in the param. The
+  echo proves the wiring only, because the server is untrusted. A call
+  with no precondition param echoes none, so the effect route records a
+  missing echo.
+- The adapter does not capture yet, so the effect route refuses a
+  precondition for it. The precondition fill therefore acts only once a
+  capture of an imported tool exists (#3063).
+- The fill and the refusal are not a decision of the mode. They make the
+  call of the adapter, as the argument check of the client does. An
+  imported tool is new surface, so they hold in every mode, `Off`
+  included.
+
 ### 5.2 Export hints
 
 Both export routes publish `#[workflow(mcp)]` workflows, not agent tools

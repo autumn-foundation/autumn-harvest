@@ -1,6 +1,8 @@
-//! Imported MCP tools: the operator manifest (issue #3054), the client
-//! (issue #3055), the adapter (issue #3056) and the drift of a pair (issue
-//! #3057).
+//! Imported MCP tools.
+//!
+//! This module holds the operator manifest (issue #3054), the client (issue
+//! #3055) and the adapter (issue #3056). It also holds the drift of a pair
+//! (issue #3057) and the filled params (issue #3059).
 //!
 //! Phase 4 of issue #2972 imports the tools of an MCP server. The server is
 //! untrusted, so its hints can only raise the class of a tool. Only an
@@ -34,11 +36,14 @@
 //!   `tools/list_changed`. A diff demotes the pair to
 //!   `(External, Irreversible)` until a new pin. [`Demotions::demote`] is
 //!   the one call that demotes a pair, keyed `(server, tool, entry_digest)`.
+//! - The adapter fills the key and precondition params of an entry, and it
+//!   refuses a model value for them before the send ([`fill`]).
 
 pub mod adapter;
 pub mod canonical;
 pub mod client;
 pub mod drift;
+pub mod fill;
 mod manifest;
 
 pub use adapter::{AdapterError, Hints, MAX_DESCRIPTION, McpTool, granted, imported, pinned};
@@ -47,6 +52,7 @@ pub use client::{
     McpImportClient, NotSent, TransportFault, UnknownFault,
 };
 pub use drift::{Demotions, Drift};
+pub use fill::{FillError, Filled};
 pub use manifest::{
     Entry, EntryConfig, InverseConfig, InverseEntry, MODEL_TEXT_ROOTS, Manifest, ManifestConfig,
     ManifestError, PinError, Pointer, Refusal, Source,
