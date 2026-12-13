@@ -28,6 +28,10 @@ SQLite.
   of `schedule` and `operator` are regenerated.
 - **Behavior change.** An active direct run now fills a slot of the
   schedule of its type. This matches Postgres.
+- **`autoresearch`.** The nightly schedule now has `max_active_runs = 2`.
+  A night still starts beside a `run` session and waits for the lab mutex,
+  as its e2e test and README say. With one, the `run` session filled the
+  limit, on Postgres before and on SQLite now.
 - **No migration.** No `WorkflowEvent` variant and no Postgres change.
 - **Tests.** `a_directly_started_run_counts_toward_max_active_runs`
   (`trigger_dag`), `skip_counts_a_directly_started_run` (the tick),
