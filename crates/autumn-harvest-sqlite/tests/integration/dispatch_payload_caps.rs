@@ -75,12 +75,12 @@ async fn a_declared_result_cap_raises_and_never_lowers_the_global_cap() {
     rt.register_activity_with_body(&plain_result_info(), sized(3 * MIB));
 
     let raised = result_of(&mut rt, "big_result").await;
-    assert_eq!(raised, json!(format!("completed {}", 3 * MIB + 2)));
+    assert_eq!(raised, json!(format!("completed {}", 3 * MIB)));
 
     let lowered = result_of(&mut rt, "lowered_result").await;
     assert_eq!(
         lowered,
-        json!(format!("completed {}", 3 * MIB / 2 + 2)),
+        json!(format!("completed {}", 3 * MIB / 2)),
         "a lower override keeps the global cap"
     );
 
@@ -146,7 +146,10 @@ async fn a_declared_input_cap_raises_and_never_lowers_the_global_cap() {
         match expected {
             Some(n) => assert_eq!(value, json!(format!("completed {n}")), "{which}"),
             None => assert!(
-                value.as_str().unwrap().starts_with("refused: payload too large"),
+                value
+                    .as_str()
+                    .unwrap()
+                    .starts_with("refused: payload too large"),
                 "{which}: {value}"
             ),
         }

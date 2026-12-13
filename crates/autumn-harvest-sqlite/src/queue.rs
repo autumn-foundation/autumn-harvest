@@ -37,6 +37,7 @@ use autumn_harvest::{ActivityExecId, ExecutionId};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
 
+use crate::dispatch::TaskDispatch;
 use crate::error::{SqliteError, SqliteResult};
 
 /// A claimed activity task ready to run.
@@ -137,6 +138,8 @@ pub struct ClaimedTask {
     /// the worker reports `attempt + reclaims` as
     /// `ActivityContext::earlier_starts`.
     pub reclaims: u32,
+    /// The dispatch options of the task. See [`dispatch`](crate::dispatch).
+    pub dispatch: TaskDispatch,
 }
 
 fn next_task_seq(conn: &Connection) -> SqliteResult<i64> {
@@ -304,20 +307,95 @@ pub fn set_session_fields(
     task_id: &str,
     session_id: Option<autumn_harvest::SessionId>,
     session_worker_id: Option<&str>,
-    schedule_to_start_at: Option<i64>,
 ) -> SqliteResult<()> {
     conn.prepare_cached(
-        "UPDATE harvest_tasks SET session_id = ?2, session_worker_id = ?3, \
-         schedule_to_start_at = ?4 WHERE task_id = ?1",
+        "UPDATE harvest_tasks SET session_id = ?2, session_worker_id = ?3 WHERE task_id = ?1",
     )?
     .execute(params![
         task_id,
         session_id.map(|id| id.to_string()),
         session_worker_id,
-        schedule_to_start_at
     ])?;
     Ok(())
 }
+
+/// Store the dispatch fields and the start deadline of a task.
+///
+/// A schedule calls it after [`enqueue_activity`] only for a task with a
+/// dispatch option or a start deadline. So an ordinary enqueue stays one
+/// statement. A late-registered task stores them at its first claim.
+pub fn set_dispatch_fields(
+    conn: &Connection,
+    task_id: &str,
+    dispatch: &TaskDispatch,
+    schedule_to_start_at: Option<i64>,
+) -> SqliteResult<()> {
+    conn.prepare_cached(
+        "UPDATE harvest_tasks SET heartbeat_timeout_ms = ?2, schedule_to_start_ms = ?3, \
+         schedule_to_start_at = ?4, concurrency_key = ?5, concurrency_cap = ?6, \
+         rate_limit_key = ?7, required_capabilities = ?8 WHERE task_id = ?1",
+    )?
+    .execute(params![
+        task_id,
+        dispatch.heartbeat_timeout_ms,
+        dispatch.schedule_to_start_ms,
+        schedule_to_start_at,
+        dispatch.concurrency_key,
+        dispatch.concurrency_cap.map(i64::from),
+        dispatch.rate_limit_key,
+        dispatch.required_capabilities,
+    ])?;
+    Ok(())
+}
+
+/// Park a ready task whose requirements the labels of this worker do not
+/// meet. A claim skips it until its start or close deadline.
+pub fn park_task(conn: &Connection, task_id: &str) -> SqliteResult<()> {
+    conn.prepare_cached("UPDATE harvest_tasks SET parked = 1 WHERE task_id = ?1")?
+        .execute(params![task_id])?;
+    Ok(())
+}
+
+/// Clear the park of every task. A change of labels calls it, so the next
+/// claim checks each parked task again.
+pub fn unpark_all(conn: &Connection) -> SqliteResult<usize> {
+    Ok(conn
+        .prepare_cached("UPDATE harvest_tasks SET parked = 0 WHERE parked = 1")?
+        .execute([])?)
+}
+
+/// Move a ready task to `run_at` and spend no attempt.
+///
+/// A rate limit wait calls it. The start deadline does not move, as on
+/// Postgres, where a claim-time wait keeps `scheduled_at`.
+pub fn postpone_task(conn: &Connection, task_id: &str, run_at: i64) -> SqliteResult<()> {
+    conn.prepare_cached("UPDATE harvest_tasks SET run_at = ?2 WHERE task_id = ?1")?
+        .execute(params![task_id, run_at])?;
+    Ok(())
+}
+
+/// Put a claimed task back at `run_at`, spend no attempt, and start its
+/// start budget again from `run_at`.
+///
+/// A short-circuit of a `Defer` breaker calls it. Postgres requeues such a
+/// task with a new `scheduled_at`, so its start deadline moves too.
+pub fn defer_task_to_new_start(conn: &Connection, task_id: &str, run_at: i64) -> SqliteResult<()> {
+    conn.prepare_cached(&format!(
+        "UPDATE harvest_tasks SET state = 'PENDING', run_at = ?2, {RESTART_START_BUDGET} \
+         WHERE task_id = ?1"
+    ))?
+    .execute(params![task_id, run_at])?;
+    Ok(())
+}
+
+/// The assignment that starts the start budget of a task again from its
+/// new `run_at`. A row with no stored budget keeps its deadline.
+///
+/// `SQLite` reads each right-hand side from the old row. So the expression
+/// uses `?2`, the new `run_at`, and not the column.
+const RESTART_START_BUDGET: &str = "schedule_to_start_at = CASE \
+     WHEN schedule_to_start_ms IS NULL THEN schedule_to_start_at \
+     ELSE ?2 + schedule_to_start_ms END";
 
 /// Defer a claimed task to `run_at` and spend no attempt.
 ///
@@ -370,100 +448,115 @@ pub fn freeze_task_defaults(
     Ok(())
 }
 
-/// The oldest ready task of one run.
+/// The first ready task of one run after `seq` `?3`.
 ///
 /// `idx_harvest_tasks_exec_state_seq` holds the `PENDING` tasks of a run in
-/// `seq` order. So the statement seeks to its first row and sorts nothing. It
-/// reads past a task only when that task waits for a retry backoff.
+/// `seq` order. So the statement seeks past `?3` and sorts nothing. It reads
+/// past a task only when that task waits for a backoff or is parked.
+///
+/// A parked task is ready again at its start or close deadline. The claim
+/// then takes it, and the drain times it out.
 const CLAIM_NEXT_READY_TASK_SQL: &str = "SELECT task_id, activity_id, name, input_json, attempt, \
      max_attempts, retry_policy_json, start_to_close_ms, scheduled_at, schedule_to_close_at, \
      defaults_frozen, queue, heartbeat_details, last_error, session_id, session_worker_id, \
-     schedule_to_start_at, reclaims \
-     FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND run_at <= ?2 \
+     schedule_to_start_at, reclaims, seq, heartbeat_timeout_ms, schedule_to_start_ms, \
+     concurrency_key, concurrency_cap, rate_limit_key, required_capabilities \
+     FROM harvest_tasks WHERE state = 'PENDING' AND exec_id = ?1 AND seq > ?3 \
+     AND run_at <= ?2 \
+     AND (parked = 0 OR schedule_to_start_at <= ?2 OR schedule_to_close_at <= ?2) \
      ORDER BY seq LIMIT 1";
 
-/// Claim the oldest ready (`PENDING`, `run_at <= now`) task for `exec_id` and flip
-/// it to `RUNNING` in a `BEGIN IMMEDIATE` transaction.
+/// Open the `BEGIN IMMEDIATE` transaction of one claim.
 ///
-/// It returns the STILL-OPEN transaction (issues #1068, #1080). The caller freezes
-/// the task's resolved defaults in the SAME transaction before it commits. See the
-/// module docs for why this replaces `SKIP LOCKED`.
+/// The caller reads ready tasks with [`next_ready_task`], gates them, and
+/// takes one with [`mark_running`] in this transaction. See the module docs
+/// for why this replaces `SKIP LOCKED`.
+pub fn begin_claim(conn: &mut Connection) -> SqliteResult<Transaction<'_>> {
+    Ok(conn.transaction_with_behavior(TransactionBehavior::Immediate)?)
+}
+
+/// Read the first ready task of `exec_id` after `after_seq`, with its `seq`.
 ///
-/// The caller (`worker::drain_ready`) resolves the activity's registered spec. For
-/// an UNFROZEN (late-registered) task, it calls [`freeze_task_defaults`] through
-/// this transaction, then commits. So the `RUNNING` flip and the freeze commit
-/// ATOMICALLY. An older self-committing claim left a committed `RUNNING` row that
-/// was not frozen. A crash before a SEPARATE freeze commit let a reopen reclaim it
-/// as `PENDING`. It was then frozen against a CHANGED registry. That silently
-/// altered the frozen contract of a task that was already claimed.
-///
-/// If the caller DROPS the transaction instead, the whole claim rolls back and the
-/// row stays `PENDING`. That happens for an unregistered activity or a crash before
-/// commit. No orphaned `RUNNING` row is left for a reopen to mis-handle.
-///
-/// The caller holds the `Transaction` only across a hash lookup, a pure resolution
-/// and one `UPDATE`. The activity BODY runs after the commit. So the write lock is
-/// held for microseconds.
-pub fn claim_next_ready_task_tx(
-    conn: &mut Connection,
+/// A ready task is `PENDING`, due at `now`, and not parked. A parked task
+/// at or past a deadline is ready too. The read writes nothing.
+pub fn next_ready_task(
+    tx: &Connection,
     exec_id: ExecutionId,
     now: i64,
-) -> SqliteResult<Option<(Transaction<'_>, ClaimedTask)>> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    after_seq: i64,
+) -> SqliteResult<Option<(i64, ClaimedTask)>> {
     let row = tx
         .prepare_cached(CLAIM_NEXT_READY_TASK_SQL)?
-        .query_row(params![exec_id.to_string(), now], |row| {
+        .query_row(params![exec_id.to_string(), now, after_seq], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, Option<i64>>(9)?,
-                row.get::<_, i64>(10)?,
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, i64>(10)?,
+                ),
                 (
                     row.get::<_, String>(11)?,
                     row.get::<_, Option<String>>(12)?,
                     row.get::<_, Option<String>>(13)?,
                     row.get::<_, i64>(17)?,
+                    row.get::<_, i64>(18)?,
                 ),
                 (
                     row.get::<_, Option<String>>(14)?,
                     row.get::<_, Option<String>>(15)?,
                     row.get::<_, Option<i64>>(16)?,
                 ),
+                (
+                    row.get::<_, Option<i64>>(19)?,
+                    row.get::<_, Option<i64>>(20)?,
+                    row.get::<_, Option<String>>(21)?,
+                    row.get::<_, Option<i64>>(22)?,
+                    row.get::<_, Option<String>>(23)?,
+                    row.get::<_, Option<String>>(24)?,
+                ),
             ))
         })
         .optional()?;
 
     let Some((
-        task_id,
-        act_s,
-        name,
-        input_s,
-        attempt,
-        max_attempts,
-        retry_policy_json,
-        start_to_close_ms,
-        scheduled_at,
-        schedule_to_close_at,
-        defaults_frozen,
-        (queue, heartbeat_json, last_error, reclaims),
+        (
+            task_id,
+            act_s,
+            name,
+            input_s,
+            attempt,
+            max_attempts,
+            retry_policy_json,
+            start_to_close_ms,
+            scheduled_at,
+            schedule_to_close_at,
+            defaults_frozen,
+        ),
+        (queue, heartbeat_json, last_error, reclaims, seq),
         (session_s, session_worker_id, schedule_to_start_at),
+        (
+            heartbeat_timeout_ms,
+            schedule_to_start_ms,
+            concurrency_key,
+            concurrency_cap,
+            rate_limit_key,
+            required_capabilities,
+        ),
     )) = row
     else {
-        // No ready task — commit the empty read tx to release the lock cleanly.
-        tx.commit()?;
         return Ok(None);
     };
 
-    // Parse the fallible fields BEFORE mutating. A `?`-return here drops `tx`
-    // un-committed and rolls back, so the task stays `PENDING` and claimable.
-    // Mutate-then-parse would strand it `RUNNING` on a corrupt-row error.
+    // A parse error returns before the caller writes. Its transaction then
+    // rolls back, and the task stays `PENDING` and claimable.
     let activity_id = act_s
         .parse()
         .map_err(|_| SqliteError::corrupt("activity_id"))?;
@@ -479,11 +572,9 @@ pub fn claim_next_ready_task_tx(
     let session_id = session_s
         .map(|s| s.parse().map_err(|_| SqliteError::corrupt("session_id")))
         .transpose()?;
-
-    // Flip to RUNNING but do NOT commit — the caller freezes the resolved defaults
-    // (for a late-registered task) in this SAME transaction, then commits both.
-    tx.prepare_cached("UPDATE harvest_tasks SET state = 'RUNNING' WHERE task_id = ?1")?
-        .execute(params![task_id])?;
+    let concurrency_cap = concurrency_cap
+        .map(|cap| u32::try_from(cap).map_err(|_| SqliteError::corrupt("concurrency_cap")))
+        .transpose()?;
 
     let task = ClaimedTask {
         task_id,
@@ -506,7 +597,48 @@ pub fn claim_next_ready_task_tx(
         session_worker_id,
         schedule_to_start_at,
         reclaims: u32::try_from(reclaims).map_err(|_| SqliteError::corrupt("reclaims"))?,
+        dispatch: TaskDispatch {
+            heartbeat_timeout_ms,
+            schedule_to_start_ms,
+            concurrency_key,
+            concurrency_cap,
+            rate_limit_key,
+            required_capabilities,
+            max_result_bytes: None,
+        },
     };
+    Ok(Some((seq, task)))
+}
+
+/// Flip a task that [`next_ready_task`] read to `RUNNING`, in the claim
+/// transaction. The caller commits.
+pub fn mark_running(tx: &Connection, task_id: &str) -> SqliteResult<()> {
+    tx.prepare_cached("UPDATE harvest_tasks SET state = 'RUNNING' WHERE task_id = ?1")?
+        .execute(params![task_id])?;
+    Ok(())
+}
+
+/// Claim the oldest ready task of `exec_id` and flip it to `RUNNING` in a
+/// `BEGIN IMMEDIATE` transaction. No dispatch gate runs.
+///
+/// It returns the STILL-OPEN transaction (issues #1068, #1080). The caller can
+/// freeze defaults in it before it commits, or drop it to roll the claim
+/// back. The drain gates each ready task, so it uses [`begin_claim`],
+/// [`next_ready_task`] and [`mark_running`] in place of this function. Only
+/// the tests take a task with no gate.
+#[cfg(test)]
+pub fn claim_next_ready_task_tx(
+    conn: &mut Connection,
+    exec_id: ExecutionId,
+    now: i64,
+) -> SqliteResult<Option<(Transaction<'_>, ClaimedTask)>> {
+    let tx = begin_claim(conn)?;
+    let Some((_, task)) = next_ready_task(&tx, exec_id, now, -1)? else {
+        // No ready task — commit the empty read tx to release the lock cleanly.
+        tx.commit()?;
+        return Ok(None);
+    };
+    mark_running(&tx, &task.task_id)?;
     Ok(Some((tx, task)))
 }
 
@@ -587,6 +719,9 @@ pub fn pending_tasks(
 ///
 /// `last_error` is the failed attempt's message. The next attempt reads it as
 /// `ActivityContext::previous_failure` (issue #2024).
+///
+/// A task with a start budget gets a new start deadline at `run_at`, as on
+/// Postgres, where a retry gets a new `scheduled_at`.
 pub fn requeue_task(
     conn: &Connection,
     task_id: &str,
@@ -594,11 +729,11 @@ pub fn requeue_task(
     run_at: i64,
     last_error: &str,
 ) -> SqliteResult<()> {
-    conn.prepare_cached(
-        "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?2, run_at = ?3, last_error = ?4 \
-         WHERE task_id = ?1",
-    )?
-    .execute(params![task_id, i64::from(attempt), run_at, last_error])?;
+    conn.prepare_cached(&format!(
+        "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?3, run_at = ?2, last_error = ?4, \
+         {RESTART_START_BUDGET} WHERE task_id = ?1"
+    ))?
+    .execute(params![task_id, run_at, i64::from(attempt), last_error])?;
     Ok(())
 }
 
@@ -619,7 +754,8 @@ pub fn requeue_task(
 /// Outside a race the activity has no siblings, so the bump is harmless. It is
 /// claimed again at once.
 ///
-/// `last_error` has the same role as in [`requeue_task`].
+/// `last_error` and the start deadline have the same role as in
+/// [`requeue_task`].
 pub fn requeue_task_to_back(
     conn: &Connection,
     task_id: &str,
@@ -628,14 +764,14 @@ pub fn requeue_task_to_back(
     last_error: &str,
 ) -> SqliteResult<()> {
     let seq = next_task_seq(conn)?;
-    conn.prepare_cached(
-        "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?2, run_at = ?3, seq = ?4, \
-         last_error = ?5 WHERE task_id = ?1",
-    )?
+    conn.prepare_cached(&format!(
+        "UPDATE harvest_tasks SET state = 'PENDING', attempt = ?3, run_at = ?2, seq = ?4, \
+         last_error = ?5, {RESTART_START_BUDGET} WHERE task_id = ?1"
+    ))?
     .execute(params![
         task_id,
-        i64::from(attempt),
         run_at,
+        i64::from(attempt),
         seq,
         last_error
     ])?;
@@ -1001,10 +1137,16 @@ mod tests {
         let conn = open();
         let exec = ExecutionId::new().to_string();
 
-        let plan = plan_of(&conn, super::CLAIM_NEXT_READY_TASK_SQL, params![exec, 0]);
+        let plan = plan_of(
+            &conn,
+            super::CLAIM_NEXT_READY_TASK_SQL,
+            params![exec, 0, -1],
+        );
 
         assert!(
-            plan.contains("USING INDEX idx_harvest_tasks_exec_state_seq (exec_id=? AND state=?)"),
+            plan.contains(
+                "USING INDEX idx_harvest_tasks_exec_state_seq (exec_id=? AND state=? AND seq>?)"
+            ),
             "expected a seek on the run and the state, got plan: {plan}"
         );
         assert!(!plan.contains("TEMP B-TREE"), "expected no sort: {plan}");

@@ -277,6 +277,8 @@ impl SqliteRuntime {
                 &declarative,     // declarative update handlers (issue #2025)
                 &workflow_name,   // the load-bearing name → ctx.info().workflow_type
                 DEFAULT_MAX_ACTIVITY_INPUT_BYTES,
+                // A declared input cap of an activity raises the global cap.
+                &self.activity_input_caps,
                 DEFAULT_MAX_SIGNAL_PAYLOAD_BYTES,
                 // The declared cap of the type raises the global cap.
                 input_cap,
@@ -564,6 +566,9 @@ impl SqliteRuntime {
                 let shared_state = self.shared_state.clone();
                 // A copy of the worker id, so the drive can borrow `self` mutably.
                 let worker_id = self.worker_id.clone();
+                // Clones of the `Arc`s, so the drive can borrow `self` mutably.
+                let labels = std::sync::Arc::clone(&self.worker_labels);
+                let breakers = std::sync::Arc::clone(&self.breakers);
                 let owner = worker::RunOwner {
                     workflow_id: &workflow_id,
                     workflow_type: &workflow_name,
@@ -576,6 +581,8 @@ impl SqliteRuntime {
                         .workflow_policies
                         .get(&workflow_name)
                         .and_then(|p| p.admission.quota),
+                    labels: &labels,
+                    breakers: &breakers,
                 };
                 boxed(|| {
                     self.drive_suspension(

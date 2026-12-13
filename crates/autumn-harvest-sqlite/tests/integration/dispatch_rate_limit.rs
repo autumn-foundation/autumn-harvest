@@ -20,8 +20,9 @@ use autumn_harvest::{ActivityInfo, HarvestError, TimeoutType};
 use autumn_harvest_sqlite::SqliteRuntime;
 use serde_json::json;
 
-use super::dispatch_support::{assert_completed, assert_waiting, 
-    T0, TestClock, assert_replays, count, file_runtime, task_column, task_states,
+use super::dispatch_support::{
+    T0, TestClock, assert_completed, assert_replays, assert_waiting, count, file_runtime,
+    task_column, task_states,
 };
 
 #[activity(rate_limit_rps = 1.0)]
@@ -50,9 +51,15 @@ async fn a_task_with_no_token_waits_for_the_next_token() {
     assert_completed(&rt.run_until_blocked(first).await.unwrap(), &json!(1), "");
 
     let second = rt.start_workflow("email_wf", json!(2)).unwrap();
-    assert_waiting(&rt.run_until_blocked(second).await.unwrap(), "the bucket is empty");
+    assert_waiting(
+        &rt.run_until_blocked(second).await.unwrap(),
+        "the bucket is empty",
+    );
     assert_eq!(task_states(&path, second), ["PENDING"]);
-    assert_eq!(task_column(&path, second, "attempt"), [Some("0".to_owned())]);
+    assert_eq!(
+        task_column(&path, second, "attempt"),
+        [Some("0".to_owned())]
+    );
     assert_eq!(
         task_column(&path, second, "rate_limit_key"),
         [Some("send_email".to_owned())],
@@ -61,7 +68,10 @@ async fn a_task_with_no_token_waits_for_the_next_token() {
     assert_eq!(rt.next_wake_at().unwrap(), Some(T0 + 1_000));
     let history = rt.load_history(second).unwrap();
     assert_eq!(
-        count(&history, |e| matches!(e, WorkflowEvent::ActivityFailed { .. })),
+        count(&history, |e| matches!(
+            e,
+            WorkflowEvent::ActivityFailed { .. }
+        )),
         0,
         "a rate limit defers, it never fails"
     );
@@ -76,7 +86,11 @@ async fn a_task_with_no_token_waits_for_the_next_token() {
     .await;
 }
 
-#[activity(rate_limit_rps = 7.0, rate_limit_burst = 4.0, rate_limit_key = "billing.charge")]
+#[activity(
+    rate_limit_rps = 7.0,
+    rate_limit_burst = 4.0,
+    rate_limit_key = "billing.charge"
+)]
 async fn charge(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -147,12 +161,19 @@ async fn each_tenant_has_its_own_bucket_from_the_workflow_input() {
     let a2 = rt
         .start_workflow("tenant_wf", json!({ "tenant_id": "acme" }))
         .unwrap();
-    assert_waiting(&rt.run_until_blocked(a2).await.unwrap(), "acme spent its token");
+    assert_waiting(
+        &rt.run_until_blocked(a2).await.unwrap(),
+        "acme spent its token",
+    );
 
     let b1 = rt
         .start_workflow("tenant_wf", json!({ "tenant_id": "beta" }))
         .unwrap();
-    assert_completed(&rt.run_until_blocked(b1).await.unwrap(), &json!(1), "beta has its own bucket");
+    assert_completed(
+        &rt.run_until_blocked(b1).await.unwrap(),
+        &json!(1),
+        "beta has its own bucket",
+    );
 
     let unkeyed = rt.start_workflow("tenant_wf", json!({})).unwrap();
     assert_completed(&rt.run_until_blocked(unkeyed).await.unwrap(), &json!(1), "");
@@ -204,7 +225,11 @@ async fn a_waiting_task_does_not_block_the_task_behind_it() {
     assert_eq!(task_states(&path, exec), ["PENDING", "DONE"]);
 }
 
-#[activity(schedule_to_start = "2s", rate_limit_rps = 0.001, rate_limit_key = "slow")]
+#[activity(
+    schedule_to_start = "2s",
+    rate_limit_rps = 0.001,
+    rate_limit_key = "slow"
+)]
 async fn rare(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
@@ -232,7 +257,11 @@ async fn a_rate_limit_wait_never_passes_the_start_deadline() {
     assert_waiting(&rt.run_until_blocked(second).await.unwrap(), "");
     assert_eq!(rt.next_wake_at().unwrap(), Some(T0 + 2_000));
     clock.advance(2_000);
-    assert_completed(&rt.run_until_blocked(second).await.unwrap(), &json!("timed out ScheduleToStart"), "");
+    assert_completed(
+        &rt.run_until_blocked(second).await.unwrap(),
+        &json!("timed out ScheduleToStart"),
+        "",
+    );
     let history = rt.load_history(second).unwrap();
     assert_eq!(
         count(&history, |e| matches!(
@@ -248,7 +277,7 @@ async fn a_rate_limit_wait_never_passes_the_start_deadline() {
 
 /// Register `info` and return the panic message, if any.
 fn registration_panic(infos: Vec<ActivityInfo>) -> Option<String> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let mut rt = SqliteRuntime::open_in_memory().unwrap();
         for info in &infos {
             rt.register_activity(info);

@@ -200,12 +200,12 @@ pub const RESERVED_RATE_LIMIT_KEY_PREFIXES: [&str; 2] = ["dyn-rate:", "start-thr
 /// Validate every activity's rate-limit configuration (issue #699).
 ///
 /// This is the single, comprehensive rate-limit gate. It is called from
-/// [`HarvestBuilder::try_build`] (the builder path) **and** from
-/// [`crate::worker::Worker::new`] (the direct-`HandlerRegistry` / worker-startup
+/// `HarvestBuilder::try_build` (the builder path) **and** from
+/// `Worker::new` (the direct-`HandlerRegistry` / worker-startup
 /// path). So a worker constructed without the builder still fails loud, once,
 /// before its poll loop and first enqueue. It does not slip an invalid config
 /// past the piecemeal schedule-time guards in `persist_scheduled_activities`
-/// (issue #699).
+/// (issue #699). The `SQLite` runtime calls it for each registered activity.
 ///
 /// Checks, per activity:
 /// - a dynamic `rate_limit(key = …)` on a **local** activity. Local activities

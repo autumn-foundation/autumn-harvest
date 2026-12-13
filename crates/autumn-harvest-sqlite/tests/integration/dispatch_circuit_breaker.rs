@@ -23,7 +23,9 @@ use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use serde_json::json;
 
-use super::dispatch_support::{assert_completed, assert_waiting, assert_replays, count, file_runtime, task_column, task_states};
+use super::dispatch_support::{
+    assert_completed, assert_replays, assert_waiting, count, file_runtime, task_column, task_states,
+};
 
 #[activity(circuit_breaker = CircuitBreakerPolicy::new(
     2,
@@ -60,7 +62,10 @@ async fn charge_fast_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String>
 }
 
 /// A body that fails while `failing` is set, and counts its calls.
-fn switchable(failing: &Arc<AtomicBool>, calls: &Arc<AtomicU32>) -> impl Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync + 'static {
+fn switchable(
+    failing: &Arc<AtomicBool>,
+    calls: &Arc<AtomicU32>,
+) -> impl Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync + 'static {
     let failing = Arc::clone(failing);
     let calls = Arc::clone(calls);
     move |input| {
@@ -96,7 +101,10 @@ async fn a_tripped_breaker_defers_the_next_task_until_a_probe_closes_it() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
     let exec = rt.start_workflow("charge_wf", json!(5)).unwrap();
-    assert_waiting(&rt.run_until_blocked(exec).await.unwrap(), "an open breaker defers the task");
+    assert_waiting(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        "an open breaker defers the task",
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 2, "the body did not run");
     assert_eq!(task_states(&path, exec), ["PENDING"]);
     assert_eq!(
@@ -105,7 +113,10 @@ async fn a_tripped_breaker_defers_the_next_task_until_a_probe_closes_it() {
         "a deferral spends no attempt"
     );
     assert!(rt.activity_attempts(exec, "charge").unwrap().is_empty());
-    let wake = rt.next_wake_at().unwrap().expect("a deferred task is a wake");
+    let wake = rt
+        .next_wake_at()
+        .unwrap()
+        .expect("a deferred task is a wake");
     assert!(
         wake > jiff::Timestamp::now().as_millisecond(),
         "the deferral is in the future"
@@ -123,7 +134,11 @@ async fn a_tripped_breaker_defers_the_next_task_until_a_probe_closes_it() {
     .await;
 
     let next = rt.start_workflow("charge_wf", json!(6)).unwrap();
-    assert_completed(&rt.run_until_blocked(next).await.unwrap(), &json!("completed 6"), "the probe closed the breaker");
+    assert_completed(
+        &rt.run_until_blocked(next).await.unwrap(),
+        &json!("completed 6"),
+        "the probe closed the breaker",
+    );
 }
 
 /// In `FailFast` mode an open breaker fails the task at once, with the
@@ -170,7 +185,10 @@ async fn non_retryable_failures_never_trip_the_breaker() {
     let seen = Arc::clone(&calls);
     rt.register_activity_with_body(&charge_info(), move |_input| {
         seen.fetch_add(1, Ordering::SeqCst);
-        Err(ActivityFailure::non_retryable("BadInput", "the card number is wrong").into_error_payload())
+        Err(
+            ActivityFailure::non_retryable("BadInput", "the card number is wrong")
+                .into_error_payload(),
+        )
     });
     for n in 0..5 {
         let exec = rt.start_workflow("charge_wf", json!(n)).unwrap();

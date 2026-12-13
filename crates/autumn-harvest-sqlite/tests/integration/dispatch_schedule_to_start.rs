@@ -16,7 +16,10 @@ use autumn_harvest::{HarvestError, TimeoutType};
 use autumn_harvest_sqlite::SqliteRuntime;
 use serde_json::json;
 
-use super::dispatch_support::{assert_completed, assert_waiting, T0, TestClock, assert_replays, count, file_runtime, task_states};
+use super::dispatch_support::{
+    T0, TestClock, assert_completed, assert_replays, assert_waiting, count, file_runtime,
+    task_states,
+};
 
 #[activity(
     schedule_to_start = "1s",
@@ -55,11 +58,18 @@ async fn a_task_not_started_in_its_budget_times_out_terminally() {
     );
 
     clock.advance(999);
-    assert_waiting(&rt.run_until_blocked(exec).await.unwrap(), "the deadline has not passed yet");
+    assert_waiting(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        "the deadline has not passed yet",
+    );
 
     clock.advance(1);
     let state = rt.run_until_blocked(exec).await.unwrap();
-    assert_completed(&state, &json!("timed out ScheduleToStart"), "the workflow sees the start timeout");
+    assert_completed(
+        &state,
+        &json!("timed out ScheduleToStart"),
+        "the workflow sees the start timeout",
+    );
     assert_eq!(task_states(&path, exec), ["DONE"]);
     let history = rt.load_history(exec).unwrap();
     assert_eq!(
@@ -74,7 +84,10 @@ async fn a_task_not_started_in_its_budget_times_out_terminally() {
         "{history:?}"
     );
     assert_eq!(
-        count(&history, |e| matches!(e, WorkflowEvent::ActivityFailed { .. })),
+        count(&history, |e| matches!(
+            e,
+            WorkflowEvent::ActivityFailed { .. }
+        )),
         0,
         "a start timeout is not retried:\n{history:?}"
     );
@@ -88,9 +101,13 @@ async fn a_task_started_in_its_budget_completes() {
     TestClock::install(&mut rt, T0);
     rt.register_workflow(&gpu_job_wf_info());
     rt.register_activity(&gpu_job_info());
-    rt.set_worker_labels([("gpu", "true")]);
+    rt.set_worker_labels([("gpu", "true")]).unwrap();
     let exec = rt.start_workflow("gpu_job_wf", json!(3)).unwrap();
-    assert_completed(&rt.run_until_blocked(exec).await.unwrap(), &json!("completed 3"), "");
+    assert_completed(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        &json!("completed 3"),
+        "",
+    );
 }
 
 #[activity(

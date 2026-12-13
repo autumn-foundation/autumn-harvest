@@ -850,6 +850,7 @@ mod agent_store;
 pub mod append_only;
 mod auth;
 mod composition;
+mod dispatch;
 mod entity_state;
 mod error;
 mod external_task;

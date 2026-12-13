@@ -12,8 +12,9 @@ use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::SqliteRuntime;
 use serde_json::json;
 
-use super::dispatch_support::{assert_completed, assert_waiting, 
-    T0, TestClock, assert_replays, count, file_runtime, task_column, task_states,
+use super::dispatch_support::{
+    T0, TestClock, assert_completed, assert_replays, assert_waiting, count, file_runtime,
+    task_column, task_states,
 };
 
 #[activity(requires = "gpu = true")]
@@ -74,7 +75,7 @@ async fn a_worker_without_the_label_leaves_the_task_pending_until_the_label_is_s
         "a parked task with no start deadline is no wake"
     );
 
-    rt.set_worker_labels([("gpu", "true")]);
+    rt.set_worker_labels([("gpu", "true")]).unwrap();
     let state = rt.run_until_blocked(exec).await.unwrap();
     assert_completed(&state, &json!(42), "");
     assert_replays(
@@ -91,7 +92,7 @@ async fn a_label_value_matches_exactly() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&render_wf_info());
     rt.register_activity(&render_info());
-    rt.set_worker_labels([("gpu", "True")]);
+    rt.set_worker_labels([("gpu", "True")]).unwrap();
     let exec = rt.start_workflow("render_wf", json!(1)).unwrap();
     assert_waiting(&rt.run_until_blocked(exec).await.unwrap(), "");
 }
@@ -109,7 +110,7 @@ async fn an_in_clause_takes_any_listed_value() {
         let mut rt = SqliteRuntime::open_in_memory().unwrap();
         rt.register_workflow(&regional_wf_info());
         rt.register_activity(&regional_info());
-        rt.set_worker_labels(labels.clone());
+        rt.set_worker_labels(labels.clone()).unwrap();
         let exec = rt.start_workflow("regional_wf", json!(1)).unwrap();
         let state = rt.run_until_blocked(exec).await.unwrap();
         if served {

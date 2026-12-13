@@ -18,9 +18,7 @@ impl TestClock {
     pub fn install(rt: &mut SqliteRuntime, start_ms: i64) -> Self {
         let clock = Self(Arc::new(AtomicI64::new(start_ms)));
         let shared = Arc::clone(&clock.0);
-        rt.set_clock(move || {
-            Timestamp::from_millisecond(shared.load(Ordering::SeqCst)).unwrap()
-        });
+        rt.set_clock(move || Timestamp::from_millisecond(shared.load(Ordering::SeqCst)).unwrap());
         clock
     }
 
@@ -92,7 +90,11 @@ pub fn assert_waiting(state: &autumn_harvest_sqlite::RunState, why: &str) {
 
 /// Assert that `state` completed with `value`.
 #[track_caller]
-pub fn assert_completed(state: &autumn_harvest_sqlite::RunState, value: &serde_json::Value, why: &str) {
+pub fn assert_completed(
+    state: &autumn_harvest_sqlite::RunState,
+    value: &serde_json::Value,
+    why: &str,
+) {
     assert!(
         matches!(state, autumn_harvest_sqlite::RunState::Completed(v) if v == value),
         "{why}: expected Completed({value}), got {state:?}"

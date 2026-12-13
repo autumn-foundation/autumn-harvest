@@ -117,6 +117,12 @@ pub struct ActivitySpec {
     /// `None` = no per-attempt budget (unbounded).
     #[allow(clippy::redundant_pub_crate)]
     pub(crate) start_to_close: Option<std::time::Duration>,
+    /// The declared dispatch options. Only the info-based
+    /// [`register_activity`](crate::SqliteRuntime::register_activity) sets
+    /// them. A schedule copies them onto the task row. See
+    /// [`dispatch`](crate::dispatch).
+    #[allow(clippy::redundant_pub_crate)]
+    pub(crate) dispatch: crate::dispatch::DispatchSpec,
 }
 
 impl ActivitySpec {
@@ -140,6 +146,7 @@ impl ActivitySpec {
             schedule_to_close: None,
             default_retry_policy: None,
             start_to_close: None,
+            dispatch: crate::dispatch::DispatchSpec::default(),
         }
     }
 }

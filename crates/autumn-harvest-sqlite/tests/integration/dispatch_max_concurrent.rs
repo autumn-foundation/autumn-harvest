@@ -24,7 +24,9 @@ use autumn_harvest::prelude::*;
 use autumn_harvest_sqlite::{RunState, SqliteRuntime};
 use serde_json::json;
 
-use super::dispatch_support::{assert_completed, assert_waiting, assert_replays, file_runtime, task_column, task_states};
+use super::dispatch_support::{
+    assert_completed, assert_replays, assert_waiting, file_runtime, task_column, task_states,
+};
 
 #[activity(max_concurrent = 1, concurrency_key = "stripe")]
 async fn charge(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
@@ -64,14 +66,17 @@ async fn audit_wf(ctx: &WorkflowContext, n: i64) -> Result<i64, String> {
 }
 
 /// A `charge` body that waits until `release` is set, then returns `outcome`.
-fn held(release: &Arc<AtomicBool>, succeed: bool) -> impl for<'a> Fn(
+fn held(
+    release: &Arc<AtomicBool>,
+    succeed: bool,
+) -> impl for<'a> Fn(
     &'a ActivityContext,
     serde_json::Value,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'a>,
 > + Send
-       + Sync
-       + 'static {
++ Sync
++ 'static {
     let release = Arc::clone(release);
     move |_ctx, input| {
         let release = Arc::clone(&release);
@@ -108,22 +113,41 @@ async fn a_full_key_holds_tasks_of_every_activity_that_shares_it() {
     rt.register_activity(&audit_info());
 
     let holder = rt.start_workflow("charge_wf", json!(1)).unwrap();
-    let dropped = tokio::time::timeout(Duration::from_millis(50), rt.run_until_blocked(holder)).await;
+    let dropped =
+        tokio::time::timeout(Duration::from_millis(50), rt.run_until_blocked(holder)).await;
     assert!(dropped.is_err(), "the held body keeps the drive busy");
     assert_eq!(task_states(&path, holder), ["RUNNING"]);
 
     let waiter = rt.start_workflow("refund_wf", json!(2)).unwrap();
-    assert_waiting(&rt.run_until_blocked(waiter).await.unwrap(), "stripe has no free slot");
+    assert_waiting(
+        &rt.run_until_blocked(waiter).await.unwrap(),
+        "stripe has no free slot",
+    );
     assert_eq!(refunds.load(Ordering::SeqCst), 0, "the refund did not run");
     assert_eq!(task_states(&path, waiter), ["PENDING"]);
-    assert_eq!(task_column(&path, waiter, "attempt"), [Some("0".to_owned())]);
+    assert_eq!(
+        task_column(&path, waiter, "attempt"),
+        [Some("0".to_owned())]
+    );
 
     let free = rt.start_workflow("audit_wf", json!(3)).unwrap();
-    assert_completed(&rt.run_until_blocked(free).await.unwrap(), &json!(3), "a task with no key is not held");
+    assert_completed(
+        &rt.run_until_blocked(free).await.unwrap(),
+        &json!(3),
+        "a task with no key is not held",
+    );
 
     release.store(true, Ordering::SeqCst);
-    assert_completed(&rt.run_until_blocked(holder).await.unwrap(), &json!("completed 1"), "");
-    assert_completed(&rt.run_until_blocked(waiter).await.unwrap(), &json!(2), "the freed slot takes the refund");
+    assert_completed(
+        &rt.run_until_blocked(holder).await.unwrap(),
+        &json!("completed 1"),
+        "",
+    );
+    assert_completed(
+        &rt.run_until_blocked(waiter).await.unwrap(),
+        &json!(2),
+        "the freed slot takes the refund",
+    );
     assert_replays(
         "refund_wf",
         refund_wf_info().handler,
@@ -158,7 +182,7 @@ async fn a_failed_task_frees_its_slot() {
 
 /// Register `infos` and return the panic message, if any.
 fn registration_panic(infos: Vec<ActivityInfo>) -> Option<String> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let mut rt = SqliteRuntime::open_in_memory().unwrap();
         for info in &infos {
             rt.register_activity(info);

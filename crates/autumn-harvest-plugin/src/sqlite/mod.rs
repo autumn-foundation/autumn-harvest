@@ -175,6 +175,8 @@ struct StartParts {
     retention: autumn_harvest::retention::RetentionConfig,
     /// The worker-session cap of the worker configuration.
     max_sessions: u32,
+    /// The capability labels of the worker configuration.
+    worker_labels: std::collections::HashMap<String, String>,
     /// The `HarvestPlugin::state` values. The startup hook adds `AppState`.
     state: autumn_harvest::context::SharedStateMap,
 }
@@ -245,6 +247,7 @@ pub(crate) fn build(app: AppBuilder, parts: SqliteParts) -> AppBuilder {
         dags: builder.dag_infos().to_vec(),
         retention: builder.retention_config().clone(),
         max_sessions: session_cap(builder.worker_config().max_concurrent_sessions),
+        worker_labels: builder.worker_config().labels.clone(),
     };
     // A login declares the boundary, as on Postgres.
     #[cfg(feature = "oidc")]
@@ -769,6 +772,7 @@ async fn start(
         scheduler_enabled: sqlite_scheduler(runtime_config.scheduler_enabled),
         retention: parts.retention,
         max_sessions: parts.max_sessions,
+        worker_labels: parts.worker_labels,
         worker_id: uuid::Uuid::new_v4().to_string(),
     });
     let catalog = Arc::new(handle::Catalog::of(&registry));

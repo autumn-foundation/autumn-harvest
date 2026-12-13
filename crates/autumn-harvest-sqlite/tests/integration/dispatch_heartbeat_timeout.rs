@@ -10,6 +10,10 @@
 //! clock counts from the last heartbeat, or from the claim. The timeout
 //! retries per the retry policy, and the next attempt keeps the checkpoint.
 //! The last attempt records `ActivityTimedOut { Heartbeat }`.
+//!
+//! A duration string of `#[activity]` takes whole seconds. So each test sets
+//! its millisecond timeouts on the `ActivityInfo`. The workflow schedules the
+//! same info that the runtime registers.
 
 #![allow(clippy::unused_async)]
 
@@ -23,17 +27,27 @@ use serde_json::{Value, json};
 
 use super::dispatch_support::{assert_completed, assert_replays, count};
 
-#[activity(
-    heartbeat_timeout = "100ms",
-    retry = RetryPolicy::fixed(2, Duration::from_millis(0))
-)]
+#[activity(retry = RetryPolicy::fixed(2, Duration::from_millis(0)))]
 async fn beating(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
     Ok(n)
 }
 
+/// `info` with a heartbeat timeout of `ms` milliseconds.
+fn with_heartbeat(info: ActivityInfo, ms: u64) -> ActivityInfo {
+    ActivityInfo {
+        default_heartbeat_timeout: Some(Duration::from_millis(ms)),
+        ..info
+    }
+}
+
+/// `beating` with a heartbeat timeout of 100 ms.
+fn beating_spec() -> ActivityInfo {
+    with_heartbeat(beating_info(), 100)
+}
+
 #[workflow]
 async fn beating_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
-    match ctx.execute_activity::<_, i64>(&beating_info(), n).await {
+    match ctx.execute_activity::<_, i64>(&beating_spec(), n).await {
         Ok(v) => Ok(format!("completed {v}")),
         Err(HarvestError::Timeout { timeout_type, .. }) => Ok(format!("timed out {timeout_type}")),
         Err(other) => Err(other.to_string()),
@@ -57,7 +71,7 @@ async fn a_silent_attempt_retries_and_keeps_its_heartbeat_details() {
     rt.register_workflow(&beating_wf_info());
     let seen = Arc::new(Mutex::new(Vec::<Seen>::new()));
     let log = Arc::clone(&seen);
-    rt.register_activity_with_context(&beating_info(), move |ctx, _input| {
+    rt.register_activity_with_context(&beating_spec(), move |ctx, _input| {
         let log = Arc::clone(&log);
         Box::pin(async move {
             log.lock().unwrap().push(Seen {
@@ -113,7 +127,7 @@ async fn a_silent_attempt_retries_and_keeps_its_heartbeat_details() {
 async fn regular_heartbeats_keep_a_long_attempt_alive() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&beating_wf_info());
-    rt.register_activity_with_context(&beating_info(), |ctx, _input| {
+    rt.register_activity_with_context(&beating_spec(), |ctx, _input| {
         Box::pin(async move {
             for step in 0..10 {
                 ctx.heartbeat(json!({ "step": step })).await.unwrap();
@@ -123,7 +137,11 @@ async fn regular_heartbeats_keep_a_long_attempt_alive() {
         })
     });
     let exec = rt.start_workflow("beating_wf", json!(1)).unwrap();
-    assert_completed(&rt.run_until_blocked(exec).await.unwrap(), &json!("completed 7"), "");
+    assert_completed(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        &json!("completed 7"),
+        "",
+    );
 }
 
 /// The auto heartbeat keeps a long, quiet body alive.
@@ -131,7 +149,7 @@ async fn regular_heartbeats_keep_a_long_attempt_alive() {
 async fn the_auto_heartbeat_keeps_a_quiet_body_alive() {
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&beating_wf_info());
-    rt.register_activity_with_context(&beating_info(), |ctx, _input| {
+    rt.register_activity_with_context(&beating_spec(), |ctx, _input| {
         Box::pin(async move {
             let _guard = ctx
                 .start_auto_heartbeat(Duration::from_millis(20))
@@ -141,21 +159,29 @@ async fn the_auto_heartbeat_keeps_a_quiet_body_alive() {
         })
     });
     let exec = rt.start_workflow("beating_wf", json!(1)).unwrap();
-    assert_completed(&rt.run_until_blocked(exec).await.unwrap(), &json!("completed 8"), "");
+    assert_completed(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        &json!("completed 8"),
+        "",
+    );
 }
 
 /// A synchronous body cannot heartbeat. One that runs past the timeout
 /// times out when it returns.
 #[tokio::test]
 async fn a_synchronous_body_past_the_timeout_times_out() {
-    #[activity(heartbeat_timeout = "50ms")]
+    #[activity]
     async fn blocking(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
         Ok(n)
     }
 
+    fn blocking_spec() -> ActivityInfo {
+        with_heartbeat(blocking_info(), 50)
+    }
+
     #[workflow]
     async fn blocking_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
-        match ctx.execute_activity::<_, i64>(&blocking_info(), n).await {
+        match ctx.execute_activity::<_, i64>(&blocking_spec(), n).await {
             Ok(v) => Ok(format!("completed {v}")),
             Err(HarvestError::Timeout { timeout_type, .. }) => {
                 Ok(format!("timed out {timeout_type}"))
@@ -166,12 +192,16 @@ async fn a_synchronous_body_past_the_timeout_times_out() {
 
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&blocking_wf_info());
-    rt.register_activity_with_body(&blocking_info(), |input| {
+    rt.register_activity_with_body(&blocking_spec(), |input| {
         std::thread::sleep(Duration::from_millis(150));
         Ok(input)
     });
     let exec = rt.start_workflow("blocking_wf", json!(1)).unwrap();
-    assert_completed(&rt.run_until_blocked(exec).await.unwrap(), &json!("timed out Heartbeat"), "");
+    assert_completed(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        &json!("timed out Heartbeat"),
+        "",
+    );
     assert_replays(
         "blocking_wf",
         blocking_wf_info().handler,
@@ -183,14 +213,21 @@ async fn a_synchronous_body_past_the_timeout_times_out() {
 /// A fresh heartbeat does not defeat a start-to-close budget.
 #[tokio::test]
 async fn a_fresh_heartbeat_does_not_defeat_start_to_close() {
-    #[activity(heartbeat_timeout = "1s", start_to_close = "100ms")]
+    #[activity(heartbeat_timeout = "1s")]
     async fn bounded(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
         Ok(n)
     }
 
+    fn bounded_spec() -> ActivityInfo {
+        ActivityInfo {
+            default_start_to_close: Some(Duration::from_millis(100)),
+            ..bounded_info()
+        }
+    }
+
     #[workflow]
     async fn bounded_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
-        match ctx.execute_activity::<_, i64>(&bounded_info(), n).await {
+        match ctx.execute_activity::<_, i64>(&bounded_spec(), n).await {
             Ok(v) => Ok(format!("completed {v}")),
             Err(HarvestError::Timeout { timeout_type, .. }) => {
                 Ok(format!("timed out {timeout_type}"))
@@ -201,7 +238,7 @@ async fn a_fresh_heartbeat_does_not_defeat_start_to_close() {
 
     let mut rt = SqliteRuntime::open_in_memory().unwrap();
     rt.register_workflow(&bounded_wf_info());
-    rt.register_activity_with_context(&bounded_info(), |ctx, _input| {
+    rt.register_activity_with_context(&bounded_spec(), |ctx, _input| {
         Box::pin(async move {
             for _ in 0..10 {
                 ctx.heartbeat(json!(null)).await.unwrap();
@@ -211,5 +248,9 @@ async fn a_fresh_heartbeat_does_not_defeat_start_to_close() {
         })
     });
     let exec = rt.start_workflow("bounded_wf", json!(1)).unwrap();
-    assert_completed(&rt.run_until_blocked(exec).await.unwrap(), &json!("timed out StartToClose"), "");
+    assert_completed(
+        &rt.run_until_blocked(exec).await.unwrap(),
+        &json!("timed out StartToClose"),
+        "",
+    );
 }
