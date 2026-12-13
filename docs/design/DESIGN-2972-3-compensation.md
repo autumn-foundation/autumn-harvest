@@ -1294,7 +1294,9 @@ tree and dropped the queue. So a late forward could land after the undo
 and stay. The fix has these parts:
 
 - `DueReadbacks::take` takes the queue out of the registry before
-  `fold_segment`. The `AgentRun` keeps it until the op ends.
+  `fold_segment`. A transient field of the state keeps it until the op
+  ends. It is not serialized, so no snapshot holds it. A `Mutex` in
+  `AgentRun` would hide a write from harvest-verify.
 - `AgentRun::handle` runs the readbacks after the op. So the peer reply
   and the delivery do not wait 1260 s. A peer sender waits 600 s by
   default, so a wait before the reply would time it out.
