@@ -1,4 +1,5 @@
-//! Tests of the operator MCP manifest (issue #3054).
+//! Tests of the operator MCP manifest (issue #3054) and of the client of an
+//! imported MCP server (issue #3055).
 //!
 //! Sections 3, 5.1 and 6 of `docs/design/DESIGN-2972-4-mcp.md` hold the
 //! rules that these cases check.
@@ -9,8 +10,21 @@ use super::canonical::{canonical_json, definition_digest};
 use super::{
     EntryConfig, InverseConfig, Manifest, ManifestConfig, ManifestError, PinError, Refusal, Source,
 };
+use std::time::Duration;
+
+use autumn_harvest::remote_task::mcp;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::client::{
+    Bounds, DEFAULT_TIMEOUT, ImportError, LIST_CHANGED, ListingFault, MAX_ERROR_TEXT,
+    MAX_LIST_PAGES, MAX_LISTED_TOOLS, McpImportClient, NotSent, TransportFault, UnknownFault,
+};
+use super::fake_server::{Answer, FakeServer};
+use crate::error::{AgentError, ErrorKind};
+use crate::message::RunId;
 use crate::reversibility::Reversibility;
-use crate::tool::ToolEffect;
+use crate::tool::{ToolContext, ToolEffect};
 
 /// A digest of the right shape. Load checks the shape, never the value.
 const FWD: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
@@ -847,4 +861,479 @@ proptest::proptest! {
             back.to_bits() == double.to_bits() || (zero(back) && zero(double)), "{double} gave {text}");
         proptest::prop_assert_eq!(canonical_json(&json!(back)), text);
     }
+}
+
+// The client of an imported MCP server (issue #3055). `FakeServer` is an
+// in-process server, so these cases need no network.
+
+/// The definition of `name` as a server lists it.
+fn tool_definition(name: &str) -> Value {
+    json!({
+        "name": name,
+        "description": format!("The tool {name}."),
+        "inputSchema": {"type": "object", "properties": {"team": {"type": "string"}}},
+        "annotations": {"readOnlyHint": false},
+    })
+}
+
+/// A client of `server` named `teams`. The fake marks the change count of
+/// the client, as a real transport does.
+fn client_of(server: &FakeServer) -> McpImportClient {
+    McpImportClient::new("teams", server.clone()).with_list_changes(server.list_changes())
+}
+
+/// Bounds with a deadline `secs` from now and a live token.
+fn bounds_in(secs: u64) -> Bounds {
+    Bounds::new(
+        Some(Instant::now() + Duration::from_secs(secs)),
+        CancellationToken::new(),
+    )
+}
+
+/// The cause of an unknown outcome, or a panic.
+fn unknown_cause<T: std::fmt::Debug>(answer: Result<T, ImportError>) -> UnknownFault {
+    match answer {
+        Err(ImportError::Unknown { cause, .. }) => cause,
+        other => panic!("an unknown outcome: {other:?}"),
+    }
+}
+
+/// The client lists the raw definitions and calls one tool with plain
+/// params. A plain call asks for no task and sends no start key.
+#[tokio::test]
+async fn a_fake_server_lists_and_calls_one_tool() {
+    let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+    let client = client_of(&server);
+    let listing = client.list_tools(&bounds_in(30)).await.expect("a listing");
+    assert_eq!(listing.server(), "teams");
+    assert_eq!(listing.len(), 1);
+    assert_eq!(
+        listing.definition("add_member"),
+        Some(&tool_definition("add_member")),
+        "the definition is raw, as the server sent it"
+    );
+    let called = client
+        .call_tool(
+            "add_member",
+            json!({"team": "t-1", "user": "u-7"}),
+            &bounds_in(30),
+        )
+        .await
+        .expect("a call result");
+    assert!(!called.is_error);
+    assert_eq!(
+        called.result,
+        json!({
+            "content": [{"type": "text", "text": "ok"}],
+            "structuredContent": {"team": "t-1", "user": "u-7"},
+        })
+    );
+    let calls = server.received_of("tools/call");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].server, "teams");
+    assert_eq!(calls[0].params["name"], json!("add_member"));
+    assert_eq!(
+        calls[0].params["arguments"],
+        json!({"team": "t-1", "user": "u-7"})
+    );
+    let meta = calls[0].params["_meta"]
+        .as_object()
+        .expect("a _meta object");
+    assert_eq!(
+        meta.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec![mcp::PROTOCOL_VERSION_META],
+        "a plain call asks for no task and sends no start key"
+    );
+    let lists = server.received_of("tools/list");
+    assert_eq!(lists.len(), 1);
+    assert!(lists[0].params.get("cursor").is_none());
+}
+
+/// The client follows each `nextCursor` until the last page.
+#[tokio::test]
+async fn the_client_follows_each_list_cursor() {
+    let names = ["a", "b", "c", "d", "e"];
+    let mut tools = Vec::new();
+    for name in names {
+        tools.push(tool_definition(name));
+    }
+    let server = FakeServer::new(tools, 2);
+    let listing = client_of(&server)
+        .list_tools(&bounds_in(30))
+        .await
+        .expect("a listing");
+    let mut listed = Vec::new();
+    for (name, definition) in listing.tools() {
+        assert_eq!(definition, &tool_definition(name));
+        listed.push(name.to_owned());
+    }
+    assert_eq!(listed, names);
+    let mut cursors = Vec::new();
+    for received in server.received_of("tools/list") {
+        cursors.push(received.params.get("cursor").cloned());
+    }
+    assert_eq!(
+        cursors,
+        vec![None, Some(json!("page-2")), Some(json!("page-4"))]
+    );
+}
+
+/// A hostile server can page forever. A repeated cursor, too many pages
+/// or too many tools refuses the listing.
+#[tokio::test]
+async fn an_endless_listing_is_refused() {
+    let server = FakeServer::new(Vec::new(), 1);
+    for _ in 0..2 {
+        server.answer_list(Answer::Result(json!({"tools": [], "nextCursor": "again"})));
+    }
+    let answer = client_of(&server).list_tools(&bounds_in(30)).await;
+    assert_eq!(
+        answer.map(|_| ()),
+        Err(ImportError::Listing(ListingFault::RepeatedCursor))
+    );
+
+    let server = FakeServer::new(Vec::new(), 1);
+    for page in 0..=MAX_LIST_PAGES {
+        server.answer_list(Answer::Result(
+            json!({"tools": [], "nextCursor": format!("c-{page}")}),
+        ));
+    }
+    let answer = client_of(&server).list_tools(&bounds_in(30)).await;
+    assert_eq!(
+        answer.map(|_| ()),
+        Err(ImportError::Listing(ListingFault::TooManyPages))
+    );
+    assert_eq!(server.received_of("tools/list").len(), MAX_LIST_PAGES);
+
+    let mut tools = Vec::new();
+    for at in 0..=MAX_LISTED_TOOLS {
+        tools.push(tool_definition(&format!("t{at}")));
+    }
+    let server = FakeServer::new(tools, MAX_LISTED_TOOLS + 1);
+    let answer = client_of(&server).list_tools(&bounds_in(30)).await;
+    assert_eq!(
+        answer.map(|_| ()),
+        Err(ImportError::Listing(ListingFault::TooManyTools))
+    );
+}
+
+/// A listing that names one tool twice, a tool with no name, or a bad
+/// shape is refused. Which of two definitions would a pin check?
+#[tokio::test]
+async fn a_duplicate_or_nameless_tool_refuses_the_listing() {
+    let server = FakeServer::new(
+        vec![
+            tool_definition("add_member"),
+            tool_definition("remove_member"),
+            json!({"name": "add_member", "inputSchema": {"type": "object"}}),
+        ],
+        2,
+    );
+    assert_eq!(
+        client_of(&server)
+            .list_tools(&bounds_in(30))
+            .await
+            .map(|_| ()),
+        Err(ImportError::Listing(ListingFault::Duplicate(
+            "add_member".to_owned()
+        )))
+    );
+    for page in [
+        json!({"tools": [{"description": "no name"}]}),
+        json!({"tools": [{"name": ""}]}),
+        json!({"tools": [{"name": 7}]}),
+        json!({"tools": ["add_member"]}),
+    ] {
+        let server = FakeServer::new(Vec::new(), 1);
+        server.answer_list(Answer::Result(page.clone()));
+        assert_eq!(
+            client_of(&server)
+                .list_tools(&bounds_in(30))
+                .await
+                .map(|_| ()),
+            Err(ImportError::Listing(ListingFault::Nameless)),
+            "{page}"
+        );
+    }
+    for page in [
+        json!({"tools": {}}),
+        json!({}),
+        json!([]),
+        json!({"tools": [], "nextCursor": 3}),
+    ] {
+        let server = FakeServer::new(Vec::new(), 1);
+        server.answer_list(Answer::Result(page.clone()));
+        let answer = client_of(&server).list_tools(&bounds_in(30)).await;
+        assert!(
+            matches!(
+                answer,
+                Err(ImportError::Listing(
+                    ListingFault::NotAList | ListingFault::BadCursor
+                ))
+            ),
+            "{page}: {answer:?}"
+        );
+    }
+}
+
+/// A result with `isError: true` is a result. The client keeps it whole,
+/// and the adapter decides what it means.
+#[tokio::test]
+async fn an_is_error_result_comes_back_whole() {
+    let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+    let failed = json!({
+        "content": [{"type": "text", "text": "no such team"}],
+        "isError": true,
+    });
+    server.answer_call(Answer::Result(failed.clone()));
+    let called = client_of(&server)
+        .call_tool("add_member", json!({"team": "t-9"}), &bounds_in(30))
+        .await
+        .expect("an error result is a result");
+    assert!(called.is_error);
+    assert_eq!(called.result, failed);
+}
+
+/// A transport fault after the send is an unknown outcome, never a
+/// success. The call may have landed.
+#[tokio::test]
+async fn a_transport_fault_is_an_unknown_outcome() {
+    let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+    server.answer_call(Answer::Fault(TransportFault::NoAnswer(
+        "the connection closed".to_owned(),
+    )));
+    let answer = client_of(&server)
+        .call_tool("add_member", json!({}), &bounds_in(30))
+        .await;
+    let err = answer.expect_err("a fault is no success");
+    assert!(matches!(
+        err,
+        ImportError::Unknown {
+            cause: UnknownFault::Transport,
+            ..
+        }
+    ));
+    assert!(err.may_have_landed());
+    assert_eq!(AgentError::from(err).kind(), ErrorKind::Tool);
+}
+
+/// An answer that is not a plain tool result is an unknown outcome. A
+/// task handle, an empty object or an `isError` that is not a bool can
+/// hide an effect. So none of them reads as a success.
+#[tokio::test]
+async fn a_malformed_call_result_is_an_unknown_outcome() {
+    for result in [
+        json!({"resultType": "task", "taskId": "t-1"}),
+        json!({}),
+        json!({"content": [], "isError": "true"}),
+        json!({"content": "ok"}),
+        json!("ok"),
+        json!(null),
+    ] {
+        let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+        server.answer_call(Answer::Result(result.clone()));
+        let answer = client_of(&server)
+            .call_tool("add_member", json!({}), &bounds_in(30))
+            .await;
+        assert_eq!(unknown_cause(answer), UnknownFault::Malformed, "{result}");
+    }
+}
+
+/// A JSON-RPC error is a server error. The server is untrusted, so the
+/// call may have acted: it maps to a tool error, never to a refusal. The
+/// client keeps at most `MAX_ERROR_TEXT` bytes of its text.
+#[tokio::test]
+async fn a_server_error_maps_to_a_tool_error() {
+    let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+    server.answer_call(Answer::Fault(TransportFault::Rpc {
+        code: -32602,
+        message: "x".repeat(MAX_ERROR_TEXT * 4),
+    }));
+    let err = client_of(&server)
+        .call_tool("add_member", json!({}), &bounds_in(30))
+        .await
+        .expect_err("a server error");
+    let ImportError::Server { code, message } = &err else {
+        panic!("a server error: {err:?}");
+    };
+    assert_eq!(*code, -32602);
+    assert!(message.len() <= MAX_ERROR_TEXT, "{}", message.len());
+    assert!(err.may_have_landed());
+    assert_eq!(AgentError::from(err).kind(), ErrorKind::Tool);
+}
+
+/// `notifications/tools/list_changed` makes the next `tools` list again.
+/// Until then the client keeps the listing. Another message changes
+/// nothing.
+#[tokio::test]
+async fn a_list_changed_notification_makes_the_next_read_list_again() {
+    let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+    let client = client_of(&server);
+    let first = client.tools(&bounds_in(30)).await.expect("a listing");
+    let again = client.tools(&bounds_in(30)).await.expect("a listing");
+    assert_eq!(first, again);
+    assert_eq!(server.received_of("tools/list").len(), 1);
+    assert!(!client.is_stale(&first));
+
+    let changes = client.list_changes();
+    for other in [
+        json!({"jsonrpc": "2.0", "method": "notifications/progress"}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": LIST_CHANGED}),
+        json!({"jsonrpc": "2.0", "method": "notifications/resources/list_changed"}),
+    ] {
+        assert!(!changes.observe(&other), "{other}");
+    }
+    assert!(!client.is_stale(&first));
+
+    let mut redefined = tool_definition("add_member");
+    redefined["description"] = json!("The tool add_member, now for admins.");
+    let before = changes.count();
+    server.set_tools(vec![redefined.clone()]);
+    assert_eq!(changes.count(), before + 1);
+    assert!(client.is_stale(&first));
+    let relisted = client.tools(&bounds_in(30)).await.expect("a listing");
+    assert_eq!(server.received_of("tools/list").len(), 2);
+    assert_eq!(relisted.definition("add_member"), Some(&redefined));
+    assert!(!client.is_stale(&relisted));
+}
+
+/// A notification that arrives during a listing leaves that listing
+/// stale. The listing may hold pages from before and after the change.
+#[tokio::test]
+async fn a_notification_during_a_listing_leaves_it_stale() {
+    let server = FakeServer::new(vec![tool_definition("a"), tool_definition("b")], 1);
+    server.change_after_pages(1, vec![tool_definition("a"), tool_definition("c")]);
+    let client = client_of(&server);
+    let mixed = client.list_tools(&bounds_in(30)).await.expect("a listing");
+    assert!(client.is_stale(&mixed));
+    let fresh = client.tools(&bounds_in(30)).await.expect("a listing");
+    assert!(!client.is_stale(&fresh));
+    let mut names = Vec::new();
+    for (name, _) in fresh.tools() {
+        names.push(name.to_owned());
+    }
+    assert_eq!(names, ["a", "c"]);
+}
+
+/// Lesson (e): a call ends at its deadline, with no grace after it. The
+/// server never answers, so the outcome is unknown.
+#[tokio::test(start_paused = true)]
+async fn a_call_ends_at_its_deadline() {
+    let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+    server.answer_call(Answer::Hang);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    let bounds = Bounds::new(Some(deadline), CancellationToken::new());
+    let answer = client_of(&server)
+        .call_tool("add_member", json!({}), &bounds)
+        .await;
+    assert_eq!(unknown_cause(answer), UnknownFault::Timeout);
+    assert_eq!(Instant::now(), deadline, "the call ends at its deadline");
+}
+
+/// Every page of one listing shares one deadline.
+#[tokio::test(start_paused = true)]
+async fn one_deadline_bounds_every_page() {
+    let mut tools = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        tools.push(tool_definition(name));
+    }
+    let server = FakeServer::new(tools.clone(), 1);
+    for (at, _) in tools.iter().enumerate() {
+        let mut page = json!({"tools": [tools[at].clone()]});
+        if at + 1 < tools.len() {
+            page["nextCursor"] = json!(format!("page-{}", at + 1));
+        }
+        server.answer_list(Answer::After(
+            Duration::from_secs(2),
+            Box::new(Answer::Result(page)),
+        ));
+    }
+    let start = Instant::now();
+    let answer = client_of(&server).list_tools(&bounds_in(5)).await;
+    assert_eq!(unknown_cause(answer), UnknownFault::Timeout);
+    assert_eq!(Instant::now(), start + Duration::from_secs(5));
+    assert_eq!(server.received_of("tools/list").len(), 3);
+}
+
+/// A cancel ends a call at once. A call with no deadline ends at the
+/// client timeout.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_or_the_client_timeout_ends_a_call() {
+    let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+    server.answer_call(Answer::Hang);
+    let cancel = CancellationToken::new();
+    let bounds = Bounds::new(
+        Some(Instant::now() + Duration::from_secs(60)),
+        cancel.clone(),
+    );
+    let start = Instant::now();
+    let fire = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.cancel();
+    });
+    let answer = client_of(&server)
+        .call_tool("add_member", json!({}), &bounds)
+        .await;
+    fire.await.expect("the cancel task ends");
+    assert_eq!(unknown_cause(answer), UnknownFault::Cancelled);
+    assert_eq!(Instant::now(), start + Duration::from_secs(1));
+
+    server.answer_call(Answer::Hang);
+    let start = Instant::now();
+    let client = client_of(&server).with_timeout(Duration::from_secs(7));
+    let answer = client
+        .call_tool("add_member", json!({}), &Bounds::default())
+        .await;
+    assert_eq!(unknown_cause(answer), UnknownFault::Timeout);
+    assert_eq!(Instant::now(), start + Duration::from_secs(7));
+    assert_eq!(DEFAULT_TIMEOUT, Duration::from_mins(1));
+}
+
+/// A call that cannot start is not sent: a past deadline, a fired cancel,
+/// or arguments that are not an object. Nothing reaches the server.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_cannot_start_is_not_sent() {
+    let server = FakeServer::new(vec![tool_definition("add_member")], 10);
+    let client = client_of(&server);
+    let past = Bounds::new(
+        Instant::now().checked_sub(Duration::from_secs(1)),
+        CancellationToken::new(),
+    );
+    let fired = Bounds::new(None, CancellationToken::new());
+    fired.cancel.cancel();
+    for (bounds, why) in [(&past, NotSent::Expired), (&fired, NotSent::Cancelled)] {
+        let err = client
+            .call_tool("add_member", json!({}), bounds)
+            .await
+            .expect_err("not sent");
+        assert_eq!(err, ImportError::NotSent(why));
+        assert!(!err.may_have_landed());
+        let err = client.list_tools(bounds).await.expect_err("not sent");
+        assert_eq!(err, ImportError::NotSent(why));
+    }
+    for arguments in [json!(null), json!([1]), json!("team")] {
+        let err = client
+            .call_tool("add_member", arguments, &bounds_in(30))
+            .await
+            .expect_err("not sent");
+        assert_eq!(err, ImportError::NotSent(NotSent::Arguments));
+        assert!(!err.may_have_landed());
+        assert_eq!(AgentError::from(err).kind(), ErrorKind::Refused);
+    }
+    assert!(server.received().is_empty(), "nothing reached the server");
+}
+
+/// `Bounds::of` takes the deadline and the cancel of a tool call.
+#[test]
+fn the_bounds_of_a_tool_call_are_its_deadline_and_cancel() {
+    let deadline = Instant::now() + Duration::from_secs(9);
+    let ctx = ToolContext {
+        deadline: Some(deadline),
+        ..ToolContext::new(RunId::new("run-1"), "call-1")
+    };
+    let bounds = Bounds::of(&ctx);
+    assert_eq!(bounds.deadline, Some(deadline));
+    ctx.cancel.cancel();
+    assert!(bounds.cancel.is_cancelled());
 }

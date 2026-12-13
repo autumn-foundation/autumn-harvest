@@ -38,7 +38,8 @@
 //!
 //! The [`mcp_import`] module holds the operator manifest of imported MCP
 //! tools (issue #3054). Only an entry of it lowers the class of an
-//! imported tool. A server hint never does.
+//! imported tool. A server hint never does. Its client lists and calls the
+//! tools of one server (issue #3055).
 //!
 //! The [`sampling`] module holds the operator sampling policy of each kind
 //! (issue #2439). [`sampling::agent_draws`] reads it once, then runs the
