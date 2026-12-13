@@ -2,7 +2,7 @@
 //!
 //! The new root of a pivot gets its own procfs. A procfs shows the PID
 //! namespace of the process that mounts it, so the run needs a namespace of
-//! its own. See `docs/design/DESIGN-3082.md`.
+//! its own. See the pivot section of `docs/sandbox-activities.md`.
 //!
 //! `unshare(CLONE_NEWPID)` moves only the next child of the caller. So the
 //! child setup makes three processes:
@@ -64,9 +64,14 @@ pub(super) unsafe fn enter() -> io::Result<Init> {
     let mut fds = [-1; 2];
     // SAFETY: each call is an async-signal-safe system call on plain values.
     unsafe {
-        // An inherited `SIG_IGN` would reap each child at once, so `waitpid`
-        // would lose the status. A handler of the worker would run its code.
-        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+        // A handler of the worker must not run in the relay or the init.
+        // The code can signal both. An inherited `SIG_IGN` of `SIGCHLD` would
+        // also make `waitpid` lose the status. The code gets the defaults.
+        for signal in 1..=libc::SIGRTMAX() {
+            if signal != libc::SIGKILL && signal != libc::SIGSTOP {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
         if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
             return Err(failed());
         }
@@ -281,14 +286,23 @@ mod tests {
 
     use super::*;
 
-    /// Enter a user namespace under a non-root worker, as a run does.
+    /// Enter a user namespace under a non-root worker, as a run does. A
+    /// signal of a test leaves no core.
     ///
     /// # Safety
     ///
     /// Call it only between fork and exec.
     unsafe fn enter_user_namespace() -> io::Result<()> {
-        // SAFETY: geteuid and unshare are async-signal-safe system calls.
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: geteuid, setrlimit and unshare are async-signal-safe
+        // system calls on plain values.
         unsafe {
+            if libc::setrlimit(libc::RLIMIT_CORE, &raw const none) != 0 {
+                return Err(io::Error::last_os_error());
+            }
             if libc::geteuid() != 0 && libc::unshare(libc::CLONE_NEWUSER) != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -317,7 +331,7 @@ mod tests {
     /// Whether this host lets the test make a PID namespace.
     fn has_pid_namespace() -> bool {
         let ok = spawn("true").is_ok_and(|out| out.status.success());
-        if !ok {
+        if !crate::sandbox::isolation_gate::host_has(ok, "PID namespace") {
             eprintln!("skipped: this host has no PID namespace");
         }
         ok

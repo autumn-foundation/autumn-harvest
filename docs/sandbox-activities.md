@@ -233,15 +233,28 @@ let backend = ProcessBackend::new(ExecOptions {
 - **`Pivot` gives the run its own `/proc`.** The run gets a new PID
   namespace and a new procfs, `nosuid,nodev,noexec,hidepid=2`. It shows
   only the processes of the run, so `/proc/self/exe` works for rustup,
-  `rustc`, the `lld` wrapper and `ps`. A small init is PID 1. It starts the
-  code, reaps each orphan and stays hidden. When the code exits, or the
-  executor kills the run, the kernel kills each process of the namespace,
-  also one that called `setsid`. Under a root worker, `/proc/sys`,
-  `/proc/bus`, `/proc/fs` and `/proc/irq` are read-only, and the runc list
-  of kernel controls, such as `/proc/kcore`, is masked. Under a non-root
-  worker, the process limit of the code adds two for the init and its
-  parent. A host that refuses a new procfs, such as a rootless container
-  with a masked `/proc`, fails the run closed.
+  `rustc`, the `lld` wrapper and `ps`. Python `multiprocessing` also needs
+  `/dev/shm`, which a pivot does not hold.
+- A small init is PID 1. It starts the code, reaps each orphan and stays
+  hidden. When the code exits, or the executor kills the run, the kernel
+  kills each process of the namespace, also one that called `setsid`. The
+  init and its parent start each signal at its default action.
+- Under a root worker, `/proc/sys`, `/proc/bus`, `/proc/fs` and `/proc/irq`
+  are read-only, and the runc list of kernel controls, such as
+  `/proc/kcore`, is masked. Under a non-root worker, the code cannot write
+  a control, but it can read the few that each uid can read.
+- The procfs shows host paths in `/proc/self/mountinfo` and
+  `/proc/self/cgroup`. When the policy allows the network,
+  `/proc/net/unix` lists the abstract socket names of the worker.
+- A host that refuses a new procfs, such as a rootless container with a
+  masked `/proc`, runs the code with an empty `/proc`.
+  `sandbox::fs_isolation::pivot_proc_available()` probes the host.
+- Under a non-root worker, the process limit of the code adds two for the
+  init and its parent. `ProcessBackend` checks the limits with them.
+- The init and its parent are copies of the worker that do not exec. Each
+  page that the worker writes during a run is copied for them. A worker
+  that is PID 1 must reap orphans, for example under `tini`, or each
+  killed run leaves a zombie init.
 - **`Mask`** fails open. A directory lists as empty, and the code cannot
   write it. A file, or a socket, reads as `/dev/null`. A mask hides a
   path, not an inode, so a hard link or a second path still reaches the
@@ -258,7 +271,8 @@ let backend = ProcessBackend::new(ExecOptions {
   its user namespace. When the host refuses, the run fails closed with
   `SandboxUnavailable`. `sandbox::fs_isolation::fs_isolation_available()`
   probes the host, as `network_isolation_available()` does for the network.
-  The probe tries the mount namespace only, so a `Pivot` run can still fail
+  The probe tries the mount namespace only. A `Pivot` also needs a PID
+  namespace, which the probe does not try. So a `Pivot` run can still fail
   closed.
 - Under `Pivot`, the code writes only the work directory and `/tmp`.
 - Neither setting hides abstract Unix sockets of the worker network

@@ -3,7 +3,8 @@
 `FsIsolation::Pivot` binds nothing in `/proc`. Many programs read
 `/proc/self/exe`, so they fail in the new root: the rustup proxies, each
 binary with `$ORIGIN` in its run path (`rustc`, `rustdoc`,
-`clippy-driver`), the `lld` wrapper, `ps` and Python `multiprocessing`.
+`clippy-driver`), the `lld` wrapper and `ps`. Python `multiprocessing` also
+needs `/dev/shm`, which stays out of scope.
 
 **No migration. No new `WorkflowEvent` variant. No replay impact. No API
 change.** The change is in the process executor only.
@@ -40,7 +41,8 @@ change.** The change is in the process executor only.
 | D. A `proc` flag on `Pivot` | Opt-in | Breaking change on a public variant |
 | E. A new variant `PivotWithProc` | Opt-in, no break | Two names for one feature |
 
-**Decision: C, always on for `Pivot`.** The new `/proc` shows only the run,
+**Decision: C, always on for `Pivot`.** A host that refuses a new procfs
+keeps the empty `/proc` of today. The new `/proc` shows only the run,
 so it adds no reach. Each `Pivot` user gets it with no code change. `Mask`
 and `Shared` do not change.
 
@@ -55,7 +57,11 @@ and `Shared` do not change.
 | The init exits with a code, so a signal of the code is lost | The init sends the raw wait status to the relay through a pipe. The relay exits with the same code, or kills itself with the same signal |
 | The relay dumps core when it re-raises a signal | It sets `RLIMIT_CORE` to 0 first |
 | A non-dumpable child cannot write its own id map | The init does the whole mount setup, as the child did before. The relay turns off its own dump flag after the fork |
-| The host refuses a new procfs (a masked `/proc` in a rootless container) | The mount step fails, and the run fails closed with `SandboxUnavailable` |
+| The host refuses a new procfs (a masked `/proc` in a rootless container) | The code runs with an empty `/proc`, as before. No isolation is lost. `pivot_proc_available()` probes the host |
+| A handler of the worker runs in the relay or the init when the code signals them | Both start each signal at its default action |
+| The relay and the init pin the memory of the worker | They do not exec, so each page that the worker writes is copied. A later change can exec a small init. The docs name the cost |
+| A worker that is PID 1 does not reap the init after a kill | The docs ask for an init such as `tini`, as for any orphan of the code |
+| The limit check does not count the relay and the init | `check_limits_for` adds them under a non-root worker |
 | A root worker lets the code write `/proc/sys` or `/proc/sysrq-trigger` | Under a root worker, mask the paths and make the paths read-only, as runc does |
 | A `read_only` entry names `/proc` | The walk stops at `/proc`, so it binds nothing there |
 | The relay and init count against `max_processes` | The limit of the code adds two under a non-root worker, where they share its uid |

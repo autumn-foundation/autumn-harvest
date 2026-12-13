@@ -29,8 +29,8 @@
 //! process in it.
 //!
 //! Without a cgroup or a new root, a process that calls `setsid` leaves the
-//! group, and the host executor cannot kill it. On a root host, concurrent runs share the uid `nobody`
-//! unless `run_as` names another. Inside a microVM, neither matters: the
+//! group, and the host executor cannot kill it. On a root host, concurrent
+//! runs share the uid `nobody` unless `run_as` names another. Inside a microVM, neither matters: the
 //! microVM ends after one run.
 
 use std::io::{self, Read as _, Write as _};
@@ -701,8 +701,8 @@ pub(super) fn spawn_error(command: &str, err: &io::Error) -> SandboxError {
                 .into(),
         ),
         Some(FS_FAILED) => SandboxError::Unavailable(
-            "the options ask for a private file system, and this host does not allow the mount \
-             namespace or one of its mounts, such as the procfs of a new root; the run fails \
+            "the options ask for a private file system. This host does not allow the mount \
+             namespace or one of its mounts, such as the procfs of a new root. The run fails \
              closed"
                 .into(),
         ),
@@ -985,19 +985,41 @@ pub(crate) fn hard_limit(resource: Resource) -> Option<libc::rlim_t> {
 /// child cannot raise it. Each run with such a limit would fail at
 /// `setrlimit`, and a retry cannot help.
 pub fn check_limits(max: &SandboxLimits) -> Result<(), SandboxError> {
+    check_limits_for(max, &ExecOptions::default())
+}
+
+/// [`check_limits`] for runs with `options`.
+///
+/// A pivot adds a relay and an init. Under a non-root worker, they count
+/// against the process limit of the code, so the check adds them.
+///
+/// # Errors
+///
+/// As for [`check_limits`].
+pub fn check_limits_for(max: &SandboxLimits, options: &ExecOptions) -> Result<(), SandboxError> {
+    // SAFETY: geteuid has no preconditions.
+    let extra = if options.fs.needs_root() && unsafe { libc::geteuid() } != 0 {
+        EXTRA_PROCESSES
+    } else {
+        0
+    };
     check_limits_with(
         max,
         can_raise_hard_limits(),
         crate::sandbox::firecracker::jailer::host_nr_open(),
+        extra,
         hard_limit,
     )
 }
 
 /// [`check_limits`] with the facts of a worker, so a test can set them.
+/// `extra` is the number of processes that the setup adds to the uid of the
+/// code.
 fn check_limits_with(
     max: &SandboxLimits,
     raise: bool,
     nr_open: u64,
+    extra: u32,
     hard: impl Fn(Resource) -> Option<libc::rlim_t>,
 ) -> Result<(), SandboxError> {
     let open_files = u64::from(max.max_open_files);
@@ -1027,7 +1049,7 @@ fn check_limits_with(
         (
             "max_processes",
             libc::RLIMIT_NPROC,
-            u64::from(max.max_processes),
+            u64::from(max.max_processes.saturating_add(extra)),
         ),
     ] {
         // getrlimit does not fail for these resources. A failure leaves the
@@ -1892,7 +1914,7 @@ mod tests {
     fn each_limit_must_fit_the_hard_limit_of_the_worker() {
         let max = SandboxPolicy::default().max_limits;
         let roomy = |_: Resource| Some(libc::RLIM_INFINITY);
-        check_limits_with(&max, false, 1 << 20, roomy).unwrap();
+        check_limits_with(&max, false, 1 << 20, 0, roomy).unwrap();
         // Each hard value that the child sets, one over the worker limit.
         for (resource, field, hard) in [
             (libc::RLIMIT_CPU, "cpu_seconds", max.cpu_seconds + 1),
@@ -1914,19 +1936,39 @@ mod tests {
             ),
         ] {
             let tight = |r: Resource| Some(if r == resource { hard - 1 } else { u64::MAX });
-            let err = check_limits_with(&max, false, 1 << 20, tight).expect_err(field);
+            let err = check_limits_with(&max, false, 1 << 20, 0, tight).expect_err(field);
             assert!(
                 matches!(&err, SandboxError::Config(m) if m.contains(field)),
                 "{err:?}"
             );
             // Root with CAP_SYS_RESOURCE raises the hard limit.
-            check_limits_with(&max, true, 1 << 20, tight).unwrap();
+            check_limits_with(&max, true, 1 << 20, 0, tight).unwrap();
             let exact = |r: Resource| Some(if r == resource { hard } else { u64::MAX });
-            check_limits_with(&max, false, 1 << 20, exact).unwrap();
+            check_limits_with(&max, false, 1 << 20, 0, exact).unwrap();
         }
+        // The relay and the init of a pivot need two more processes.
+        let nproc = u64::from(max.max_processes);
+        let exact = |r: Resource| {
+            Some(if r == libc::RLIMIT_NPROC {
+                nproc
+            } else {
+                u64::MAX
+            })
+        };
+        let err = check_limits_with(&max, false, 1 << 20, EXTRA_PROCESSES, exact)
+            .expect_err("the pivot adds two");
+        assert!(matches!(&err, SandboxError::Config(m) if m.contains("max_processes")));
+        let room = |r: Resource| {
+            Some(if r == libc::RLIMIT_NPROC {
+                nproc + 2
+            } else {
+                u64::MAX
+            })
+        };
+        check_limits_with(&max, false, 1 << 20, EXTRA_PROCESSES, room).unwrap();
         // No one can pass fs.nr_open.
         let nr_open = u64::from(max.max_open_files) - 1;
-        let err = check_limits_with(&max, true, nr_open, roomy).expect_err("nr_open");
+        let err = check_limits_with(&max, true, nr_open, 0, roomy).expect_err("nr_open");
         assert!(matches!(&err, SandboxError::Config(m) if m.contains("nr_open")));
     }
 
