@@ -2962,3 +2962,325 @@ async fn a_late_authorization_is_a_tool_error() {
     assert!(!outcome.is_error, "{outcome:?}");
     assert_eq!(server.received_of("tools/call").len(), sent + 1);
 }
+
+// The entry digest of an imported call (issue #3061). Section 5.1 of the
+// phase 4 record: the forward request records `entry_digest`, and only
+// `agent_tool_effect` reads it.
+
+/// Another digest of the right shape, which no entry of these cases has.
+const OTHER: &str = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+
+/// A model-turn request in `mode`, where phase 3 acts when `acts` holds.
+fn acting_request(mode: &str, acts: bool) -> ModelTurnRequest {
+    let mut request = turn_request(mode, false);
+    if let Some(rev) = request.rev.as_mut() {
+        rev.compensation = acts;
+    }
+    request
+}
+
+/// The turn of a harness that holds `tool`, whose model calls each of
+/// `names`, for `request`.
+async fn calls_turn(
+    tool: &McpTool,
+    names: Vec<&'static str>,
+    request: ModelTurnRequest,
+) -> ModelTurn {
+    AgentHarness::new(Arc::new(Calls(names)))
+        .tool(tool.clone().shared())
+        .model_turn(request)
+        .await
+        .expect("a turn")
+}
+
+/// An opted-in request of `tool` on the effect route, with `digest`.
+fn effect_request(name: &str, digest: Option<&str>) -> crate::types::ToolCallRequest {
+    let mut request = rev_request(name, &json!({"team": "ops"}), "enforce");
+    request.entry_digest = digest.map(str::to_owned);
+    request
+}
+
+/// The outcome of `request` on the effect route of a harness that holds
+/// `tool`.
+async fn effect_outcome(
+    tool: Arc<dyn Tool>,
+    request: crate::types::ToolCallRequest,
+) -> crate::types::ToolOutcome {
+    AgentHarness::new(Arc::new(Calls(Vec::new())))
+        .tool(tool)
+        .tool_effect_with_starts(request, CancellationToken::new(), None, 0)
+        .await
+        .expect("an outcome")
+}
+
+/// Assert that `outcome` is a refusal before the send.
+fn assert_refused(outcome: &crate::types::ToolOutcome, what: &str) {
+    assert!(outcome.is_error, "{what}: {outcome:?}");
+    assert_eq!(
+        outcome.kind,
+        Some(crate::reversibility::OutcomeKind::NoEffect),
+        "{what}: {outcome:?}"
+    );
+}
+
+/// The turn records the digest of the entry that applies, keyed by the
+/// index of the call, in the same pass as the class. Only a run where
+/// phase 3 acts records it. A tool with no entry, a stale pair and an
+/// unknown tool record none.
+#[tokio::test]
+async fn the_turn_records_the_entry_digest_with_the_class() {
+    let server = FakeServer::new(vec![definition()], 10);
+    let client = Arc::new(client_of(&server));
+    let tool = adapter_of(&client, &loaded(plain_entry())).await;
+    let digest = digest_of(plain_entry());
+    assert_eq!(tool.entry().map(Entry::entry_digest), Some(digest.as_str()));
+
+    let turn = calls_turn(
+        &tool,
+        vec!["nope", "add_member"],
+        acting_request("enforce", true),
+    )
+    .await;
+    assert_eq!(turn.classes.len(), 2);
+    assert_eq!(turn.entry_digests, BTreeMap::from([(1, digest.clone())]));
+
+    for (mode, acts) in [("enforce", false), ("shadow", false)] {
+        let turn = calls_turn(&tool, vec!["add_member"], acting_request(mode, acts)).await;
+        assert_eq!(turn.classes.len(), 1, "{mode}");
+        assert!(
+            turn.entry_digests.is_empty(),
+            "{mode}: {:?}",
+            turn.entry_digests
+        );
+    }
+    let plain = AgentHarness::new(Arc::new(Calls(vec!["add_member"])))
+        .tool(tool.clone().shared())
+        .model_turn(ModelTurnRequest {
+            rev: None,
+            ..acting_request("enforce", true)
+        })
+        .await
+        .expect("a turn");
+    assert!(plain.classes.is_empty() && plain.entry_digests.is_empty());
+
+    let unlisted = adapter_on(&server, "add_member", &Manifest::empty()).await;
+    let turn = calls_turn(
+        &unlisted,
+        vec!["add_member"],
+        acting_request("enforce", true),
+    )
+    .await;
+    assert!(turn.entry_digests.is_empty(), "{:?}", turn.entry_digests);
+
+    server.set_tools(vec![definition()]);
+    assert!(tool.is_stale());
+    let turn = calls_turn(&tool, vec!["add_member"], acting_request("enforce", true)).await;
+    assert_eq!(turn.classes, [top_class()]);
+    assert!(
+        turn.entry_digests.is_empty(),
+        "a stale pair has no live digest"
+    );
+}
+
+/// The adapter compares the recorded digest with its live entry before the
+/// send. The same digest sends the call. Another digest refuses it before
+/// the send, with the mark of a refusal before the send. So do a stale pair
+/// whose recheck finds a diff and a demoted pair. A benign change sends
+/// the call after its recheck. A call with no recorded digest skips the
+/// check.
+#[tokio::test]
+async fn the_adapter_refuses_a_digest_that_is_not_its_live_entry() {
+    let server = FakeServer::new(vec![definition()], 10);
+    let client = Arc::new(client_of(&server));
+    let tool = adapter_of(&client, &loaded(plain_entry())).await;
+    let digest = digest_of(plain_entry());
+    let args = json!({"team": "ops"});
+    let mut ctx = ToolContext::new(RunId::new("run-1"), "call-1");
+    ctx.deadline = Some(Instant::now() + Duration::from_secs(30));
+
+    ctx.entry_digest = Some(digest.clone());
+    tool.execute_effect(args.clone(), &ctx)
+        .await
+        .expect("the same digest sends");
+    assert_eq!(server.received_of("tools/call").len(), 1);
+
+    ctx.entry_digest = Some(OTHER.to_owned());
+    let err = tool
+        .execute_effect(args.clone(), &ctx)
+        .await
+        .expect_err("another digest refuses");
+    assert_eq!(err.kind(), ErrorKind::Refused, "{err}");
+    assert!(err.was_not_sent(), "{err}");
+    assert_eq!(server.received_of("tools/call").len(), 1, "nothing is sent");
+
+    server.set_tools(vec![definition()]);
+    assert!(tool.is_stale());
+    ctx.entry_digest = Some(digest.clone());
+    tool.execute_effect(args.clone(), &ctx)
+        .await
+        .expect("a benign change sends");
+    assert_eq!(server.received_of("tools/call").len(), 2);
+
+    ctx.entry_digest = None;
+    let unlisted = adapter_on(&server, "add_member", &Manifest::empty()).await;
+    unlisted
+        .execute_effect(args.clone(), &ctx)
+        .await
+        .expect("no digest, no check");
+    assert_eq!(server.received_of("tools/call").len(), 3);
+
+    server.set_tools(vec![drifted_definition()]);
+    ctx.entry_digest = Some(digest.clone());
+    let err = tool
+        .execute_effect(args.clone(), &ctx)
+        .await
+        .expect_err("a drift refuses");
+    assert_eq!(err.kind(), ErrorKind::Refused, "{err}");
+    assert!(tool.demotion().is_some());
+    let err = tool
+        .execute_effect(args, &ctx)
+        .await
+        .expect_err("a demoted pair refuses");
+    assert!(err.was_not_sent(), "{err}");
+    assert_eq!(server.received_of("tools/call").len(), 3, "nothing is sent");
+}
+
+/// The effect route passes the recorded digest to the adapter, and the
+/// activity records a refusal before the send as `NoEffect`. A digest that
+/// is not a digest, and a digest for a tool that is not imported, are
+/// refused before the tool runs. The plain route refuses a digest, which
+/// only the effect route reads.
+#[tokio::test]
+async fn only_the_effect_route_reads_the_entry_digest() {
+    let server = FakeServer::new(vec![definition()], 10);
+    let client = Arc::new(client_of(&server));
+    let tool = adapter_of(&client, &loaded(plain_entry())).await;
+    let digest = digest_of(plain_entry());
+
+    let outcome = effect_outcome(
+        tool.clone().shared(),
+        effect_request(tool.name(), Some(&digest)),
+    )
+    .await;
+    assert!(!outcome.is_error, "{outcome:?}");
+    assert_eq!(server.received_of("tools/call").len(), 1);
+
+    let refusals = [
+        ("another digest", tool.clone().shared(), Some(OTHER)),
+        ("not a digest", tool.clone().shared(), Some("sha256:nope")),
+        (
+            "a wrapper",
+            Arc::new(Forward(tool.clone())) as Arc<dyn Tool>,
+            Some(digest.as_str()),
+        ),
+    ];
+    for (what, shared, sent) in refusals {
+        let outcome = effect_outcome(shared, effect_request(tool.name(), sent)).await;
+        assert_refused(&outcome, what);
+    }
+    let mut plain = rev_request(tool.name(), &json!({"team": "ops"}), "enforce");
+    plain.entry_digest = Some(digest);
+    let outcome = AgentHarness::new(Arc::new(Calls(Vec::new())))
+        .tool(tool.clone().shared())
+        .tool_call(plain)
+        .await
+        .expect("an outcome");
+    assert_refused(&outcome, "the plain route");
+    assert_eq!(server.received_of("tools/call").len(), 1, "nothing is sent");
+}
+
+/// Lesson (a) of the phase record: the digests are part of the turn, so
+/// they count toward the result cap. At every cap the turn either fits
+/// whole, with each digest, or becomes the oversized turn, which holds
+/// none. Some cap fits the turn with no digest but not with them, and
+/// there the turn is oversized. It never fails as too large.
+#[tokio::test]
+async fn the_entry_digests_count_toward_the_result_cap() {
+    let server = FakeServer::new(vec![definition()], 10);
+    let client = Arc::new(client_of(&server));
+    let tool = adapter_of(&client, &loaded(plain_entry())).await;
+    let names = vec!["add_member"; 8];
+    let turn_at = |cap: u64| {
+        let harness = AgentHarness::new(Arc::new(Calls(names.clone())))
+            .tool(tool.clone().shared())
+            .max_result_bytes(cap);
+        async move {
+            harness
+                .model_turn(acting_request("enforce", true))
+                .await
+                .expect("a turn, never a failure")
+        }
+    };
+    let whole = turn_at(0).await;
+    assert_eq!(whole.entry_digests.len(), 8);
+    let full = crate::bounds::json_len(&whole);
+    let bare = ModelTurn {
+        entry_digests: BTreeMap::new(),
+        ..whole.clone()
+    };
+    let mut oversized = false;
+    let mut cap = 256;
+    while cap <= full + 8 {
+        let turn = turn_at(cap).await;
+        if turn.oversized {
+            assert!(turn.entry_digests.is_empty() && turn.decisions.is_empty());
+            oversized |= !crate::harness::fit_turn(bare.clone(), cap).oversized;
+        } else {
+            assert!(crate::bounds::json_len(&turn) <= cap, "{cap}");
+            assert_eq!(turn.entry_digests, whole.entry_digests, "{cap}");
+        }
+        cap += 8;
+    }
+    assert!(
+        oversized,
+        "a cap between the bare and the full turn drops it whole"
+    );
+}
+
+/// Lesson (h) of the phase record: every path that can run the forward
+/// again checks the digest. A reconcile of an idempotent pinned call runs
+/// the call again under the same key. It keeps the digest of the forward,
+/// so a changed entry refuses the re-run before the send, and the outcome
+/// stays unknown. The same digest runs it again.
+#[tokio::test]
+async fn a_reconcile_checks_the_entry_digest_of_the_forward() {
+    let (server, _client, tool) = pinned_pair().await;
+    assert!(tool.idempotent() && tool.reconciles());
+    let digest = digest_of(flagged_entry());
+    let reconcile = |sent: &str| {
+        let mut call = effect_request(tool.name(), Some(sent));
+        call.call.arguments = json!({"team": "ops", "user": "ann"});
+        let request = crate::reversibility::ReconcileRequest::new(
+            call,
+            crate::reversibility::UnknownOutcome {
+                cause: crate::reversibility::UnknownCause::Timeout,
+                reconcilable: true,
+                attempt: 1,
+            },
+        );
+        let harness = AgentHarness::new(Arc::new(Calls(Vec::new()))).tool(tool.clone().shared());
+        async move {
+            harness
+                .tool_reconcile(request, CancellationToken::new(), None)
+                .await
+                .expect("an outcome")
+        }
+    };
+    let outcome = reconcile(OTHER).await;
+    assert_eq!(
+        outcome.kind,
+        Some(crate::reversibility::OutcomeKind::Unknown),
+        "{outcome:?}"
+    );
+    assert!(
+        server.received_of("tools/call").is_empty(),
+        "nothing is sent"
+    );
+    let outcome = reconcile(&digest).await;
+    assert_eq!(
+        outcome.kind,
+        Some(crate::reversibility::OutcomeKind::Effect),
+        "{outcome:?}"
+    );
+    assert_eq!(server.received_of("tools/call").len(), 1);
+}

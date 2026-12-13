@@ -24,6 +24,7 @@ use crate::flow::{FlowRules, Released, call_labels};
 use crate::followup::FOLLOWUP_TOOL;
 use crate::heartbeat::{HeartbeatTask, Precheck};
 use crate::live::{Coalescer, LiveEvent, LiveSink};
+use crate::mcp_import::{imported, live_entry_digest};
 use crate::memory::{MEMORY_TOOL, MemoryScope, MemorySnapshot, MemoryStore, MemoryTool};
 use crate::mesh::{DELEGATE_TOOL, Peer, delegate_definition, valid_name};
 use crate::mesh_control::{MESH_BUDGET_EXCEEDED, MeshBudget, MeshBudgetExceeded, MeshSpend};
@@ -40,13 +41,13 @@ use crate::reversibility::outcome::{self, classified, trusted_read};
 use crate::reversibility::{
     Against, BASE_VOCAB, BeforeImage, CAPTURE_FAILED, CAPTURE_LATE_EXPIRY, CAPTURE_REFUSED,
     CAPTURE_TOO_LARGE, CallClass, CaptureRequest, Captured, CeilingRefused, Checked, Dropped,
-    EFFECT_NOT_OPTED_IN, Executed, Fence, IrreversibleEffect, Modifiers, OUTCOME_UNKNOWN,
-    OutcomeKind, Precondition, ReconcileRequest, Reconciled, RemoteCopy, Residue, RevMode, RevTurn,
-    UndoIntent, UndoToken, Violation, Waiver, WaiverRefused, call_request_refusal, capture_limit,
-    check_capture, check_ceiling, check_reconciled, check_waiver, clamp_token, confined,
-    copy_in_time, echo_holds, effect_request_refusal, fence_capture, live_key, recheck,
-    recorded_class, recorded_class_in, routes_to_effect, token_copy, waived, with_run_rules,
-    with_table,
+    EFFECT_NOT_OPTED_IN, ENTRY_DIGEST_ON_PLAIN_CALL, Executed, Fence, IrreversibleEffect,
+    Modifiers, OUTCOME_UNKNOWN, OutcomeKind, Precondition, ReconcileRequest, Reconciled,
+    RemoteCopy, Residue, RevMode, RevTurn, UndoIntent, UndoToken, Violation, Waiver, WaiverRefused,
+    call_request_refusal, capture_limit, check_capture, check_ceiling, check_reconciled,
+    check_waiver, clamp_token, confined, copy_in_time, echo_holds, effect_request_refusal,
+    entry_digest_refusal, fence_capture, live_key, recheck, recorded_class, recorded_class_in,
+    routes_to_effect, token_copy, waived, with_run_rules, with_table,
 };
 use crate::sampling::{
     AnswerKeyFn, PolicyRead, PolicyStoreError, SamplingPolicy, SamplingPolicyStore, SweepItem,
@@ -1530,7 +1531,9 @@ impl AgentHarness {
     ///
     /// A request that carries `rev` also records the class of each call in
     /// `turn.classes`, and adds the reversibility table as the last layer
-    /// (issue #2999). Under `Shadow` the layer changes no decision.
+    /// (issue #2999). Under `Shadow` the layer changes no decision. A run
+    /// where phase 3 acts also records the entry digest of each imported
+    /// call in `turn.entry_digests` (issue #3061).
     ///
     /// One deadline bounds the whole decision phase. A per-call budget would
     /// let many stalled calls add up past `start_to_close`. The phase spends
@@ -1582,7 +1585,7 @@ impl AgentHarness {
         // waits releases nothing for the calls after it.
         let mut seen = exercised.clone();
         let can_release = self.flow.can_release();
-        for call in turn.calls() {
+        for (index, call) in turn.calls().into_iter().enumerate() {
             if can_release {
                 turn.releases.push(Released::new());
             }
@@ -1592,6 +1595,16 @@ impl AgentHarness {
                 let tool = self.visible(builtins).find(|tool| tool.name() == call.name);
                 let class = recorded_class_in(tool, rev.vocab, self.lifts(rev.compensation));
                 turn.classes.push(class.clone());
+                // A run where phase 3 acts records the entry digest of an
+                // imported call with its class (issue #3061). The workflow
+                // copies it into the request, so a replay never reads the
+                // live manifest. Any other turn keeps its bytes.
+                if rev.compensation
+                    && let (Some(digest), Ok(at)) =
+                        (tool.and_then(live_entry_digest), u32::try_from(index))
+                {
+                    turn.entry_digests.insert(at, digest.to_owned());
+                }
                 // The key that a waiver must name. An unknown tool has none
                 // (issue #3058).
                 let key = tool.and_then(live_key);
@@ -1923,17 +1936,19 @@ impl AgentHarness {
     /// activity (issue #3037).
     ///
     /// `agent_tool_effect` calls it for a request with a capture, a
-    /// precondition or an undo intent. The call takes the path of
+    /// precondition, an undo intent or an entry digest. The call takes the path of
     /// [`tool_call_with_starts`](Self::tool_call_with_starts), with three
     /// changes:
     ///
     /// - The harness refuses some requests before the tool runs. It refuses
     ///   a request that does not opt in, an `Unknown` precondition and an
     ///   `Unknown` undo intent. It also refuses a precondition for a tool
-    ///   that does not capture or that uses the workspace. On a first start
-    ///   each refusal is `NoEffect`.
+    ///   that does not capture or that uses the workspace. It refuses an
+    ///   entry digest of another shape, or for a tool that is not imported
+    ///   (issue #3061). On a first start each refusal is `NoEffect`.
     /// - The tool runs [`Tool::execute_effect`] with
-    ///   [`ToolContext::precondition`] set from the request.
+    ///   [`ToolContext::precondition`] and [`ToolContext::entry_digest`] set
+    ///   from the request.
     /// - A result with a missing or different echo of the precondition
     ///   records [`Violation::PreconditionEcho`]. The outcome keeps its live
     ///   class and drops its undo token. A token stays only for a request
@@ -2160,13 +2175,11 @@ impl AgentHarness {
         // activity still reaches it, as a parent.
         let budget = self.stage_budget(deadline, SAVE_RESERVE);
         let call_cancel = cancel.child_token();
-        // Only the effect route reads the precondition and the undo intent
-        // (M6). The plain route never passes them to the tool.
-        let sent = route
-            .effect()
-            .then(|| request.precondition.take())
-            .flatten();
-        let intent = route.effect().then_some(request.undo_intent).flatten();
+        let (sent, intent, entry_digest) = route.guards(
+            &mut request.precondition,
+            request.undo_intent,
+            &mut request.entry_digest,
+        );
         let undo_deadline = self.effect_deadline(tool, request.rev.is_some(), route);
         let ctx = ToolContext {
             session_id: request.session_id,
@@ -2180,6 +2193,7 @@ impl AgentHarness {
             attempt,
             precondition: sent.clone(),
             undo_deadline,
+            entry_digest,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let ended = bounded(
@@ -2524,6 +2538,9 @@ impl AgentHarness {
         );
         let wants_token = request.undo_intent == Some(UndoIntent::Token) && tool.compensates();
         let call = request.call;
+        // A reconcile can run the forward again. So it keeps the entry
+        // digest of the forward, and the adapter of an imported tool checks
+        // it as on the effect route (issue #3061).
         let ctx = ToolContext {
             session_id: request.session_id,
             step: request.step,
@@ -2536,6 +2553,7 @@ impl AgentHarness {
             undo_deadline: compensable
                 .then(|| self.deadline_at(Timestamp::now()))
                 .flatten(),
+            entry_digest: request.entry_digest,
             ..ToolContext::new(RunId::new(request.run_id), call.id)
         };
         let answer = bounded(
@@ -3478,12 +3496,32 @@ impl Route {
         Box::pin(async move { run.await.map(Executed::new) })
     }
 
+    /// The precondition, the undo intent and the entry digest of a request
+    /// that the route passes to the tool.
+    ///
+    /// Only the effect route reads them (M6, issue #3061). It takes the
+    /// precondition and the digest out of the request. The plain route
+    /// never passes them to the tool. Only the adapter of an imported tool
+    /// reads the entry digest.
+    const fn guards(
+        self,
+        precondition: &mut Option<Precondition>,
+        intent: Option<UndoIntent>,
+        entry_digest: &mut Option<String>,
+    ) -> (Option<Precondition>, Option<UndoIntent>, Option<String>) {
+        if !self.effect() {
+            return (None, None, None);
+        }
+        (precondition.take(), intent, entry_digest.take())
+    }
+
     /// The refusal of a request that the route may not run, or `None`.
     /// `refuse` builds the outcome of a refusal text.
     ///
-    /// The plain route refuses a precondition and an undo intent, which
-    /// only the effect route reads. Each refusal comes before the tool
-    /// runs, so it is basis 1.
+    /// The plain route refuses a precondition, an undo intent and an entry
+    /// digest, which only the effect route reads. The effect route refuses
+    /// an entry digest that it cannot check (issue #3061). Each refusal
+    /// comes before the tool runs, so it is basis 1.
     fn checks(
         self,
         tool: &dyn Tool,
@@ -3493,7 +3531,12 @@ impl Route {
         // A client-built request must pass the opt-in before any code acts
         // on its precondition or its intent.
         let refusal = if !self.effect() {
-            call_request_refusal(request.precondition.as_ref(), request.undo_intent)
+            call_request_refusal(request.precondition.as_ref(), request.undo_intent).or_else(|| {
+                request
+                    .entry_digest
+                    .is_some()
+                    .then_some(ENTRY_DIGEST_ON_PLAIN_CALL)
+            })
         } else if request.rev.is_none() {
             Some(EFFECT_NOT_OPTED_IN)
         } else {
@@ -3503,6 +3546,9 @@ impl Route {
                 tool.captures(),
                 tool.uses_workspace(),
             )
+            .or_else(|| {
+                entry_digest_refusal(request.entry_digest.as_deref(), imported(tool).is_some())
+            })
         };
         refusal.map(|text| Ended::refused(refuse(text)))
     }
@@ -4543,6 +4589,7 @@ mod tests {
             waived: Vec::new(),
             captures: Vec::new(),
             compensates: Vec::new(),
+            entry_digests: std::collections::BTreeMap::new(),
         }
     }
 

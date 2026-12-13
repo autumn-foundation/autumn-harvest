@@ -247,8 +247,9 @@ pub(crate) use discard::recorded_copies;
 pub use discard::{DEFAULT_UNDO_WINDOW, DISCARD_TIMEOUT, MAX_UNDO_WINDOW, undo_deadline};
 pub(crate) use discard::{Dropped, clamp_token, copy_in_time, token_copy};
 pub use effect::{
-    EFFECT_NOT_OPTED_IN, GUARD_ON_PLAIN_CALL, PRECONDITION_WITHOUT_CAPTURE, UNKNOWN_PRECONDITION,
-    UNKNOWN_UNDO_INTENT, Violation, call_request_refusal, echo_holds, effect_request_refusal,
+    EFFECT_NOT_OPTED_IN, ENTRY_DIGEST_ON_PLAIN_CALL, ENTRY_DIGEST_REFUSED, GUARD_ON_PLAIN_CALL,
+    PRECONDITION_WITHOUT_CAPTURE, UNKNOWN_PRECONDITION, UNKNOWN_UNDO_INTENT, Violation,
+    call_request_refusal, echo_holds, effect_request_refusal, entry_digest_refusal,
     routes_to_effect,
 };
 pub(crate) use fence::fenced as fence_capture;

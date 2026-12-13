@@ -3,7 +3,7 @@
 //! This module holds the operator manifest (issue #3054), the client (issue
 //! #3055) and the adapter (issue #3056). It also holds the drift of a pair
 //! (issue #3057), the filled params (issue #3059) and the failure map (issue
-//! #3060).
+//! #3060). The recorded entry digest is issue #3061.
 //!
 //! Phase 4 of issue #2972 imports the tools of an MCP server. The server is
 //! untrusted, so its hints can only raise the class of a tool. Only an
@@ -44,6 +44,10 @@
 //!   entry with `trusts_refusal` reads a code of [`REFUSAL_CODES`] as
 //!   `Refused`. Only the transport asks for an authorization, before the
 //!   send.
+//! - The model-turn activity records the entry digest of an imported call
+//!   with its class ([`live_entry_digest`], issue #3061). The workflow
+//!   copies it into the request, so a replay never reads the live manifest.
+//!   The adapter refuses the send when its live entry has another digest.
 
 pub mod adapter;
 pub mod canonical;
@@ -53,7 +57,8 @@ pub mod fill;
 mod manifest;
 
 pub use adapter::{
-    AdapterError, Hints, MAX_DESCRIPTION, McpTool, REFUSAL_CODES, granted, imported, pinned,
+    AdapterError, Hints, MAX_DESCRIPTION, McpTool, REFUSAL_CODES, granted, imported,
+    live_entry_digest, pinned,
 };
 pub use client::{
     Bounds, CallResult, ImportError, ImportTransport, ListChanges, Listing, ListingFault,

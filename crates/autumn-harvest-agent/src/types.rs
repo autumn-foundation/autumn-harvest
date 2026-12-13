@@ -897,6 +897,16 @@ pub struct ModelTurn {
     /// Only a run that passed the phase 3 patch sets it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compensates: Vec<u32>,
+    /// The entry digest of each imported MCP call whose manifest entry
+    /// applied at the decision, keyed by the index of the call in
+    /// [`content`](Self::content) (issue #3061).
+    ///
+    /// The activity reads it in the same pass as the class. The workflow
+    /// copies it into the request of the call, so a replay never reads the
+    /// live manifest. Only a run that passed the phase 3 patch under
+    /// `Enforce` sets it. Any other turn writes no bytes for it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entry_digests: BTreeMap<u32, String>,
 }
 
 impl ModelTurn {
@@ -923,6 +933,7 @@ impl ModelTurn {
             waived: Vec::new(),
             captures: Vec::new(),
             compensates: Vec::new(),
+            entry_digests: BTreeMap::new(),
         }
     }
 
@@ -947,6 +958,7 @@ impl ModelTurn {
             waived: Vec::new(),
             captures: Vec::new(),
             compensates: Vec::new(),
+            entry_digests: BTreeMap::new(),
         }
     }
 
@@ -1059,6 +1071,15 @@ pub struct ToolCallRequest {
     /// other call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_intent: Option<UndoIntent>,
+    /// The digest of the manifest entry that the decision applied to an
+    /// imported MCP tool (issue #3061). The workflow copies it from the
+    /// recorded turn, so a replay never reads the live manifest.
+    ///
+    /// Only `agent_tool_effect` passes it to the tool, and a reconcile of
+    /// the call keeps it. The adapter refuses the send when the live entry
+    /// has another digest. `None` for any other call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_digest: Option<String>,
 }
 
 /// What a run holds for one `load_skill` call (issue #2373).
@@ -1484,6 +1505,7 @@ mod tests {
             waived: Vec::new(),
             captures: Vec::new(),
             compensates: Vec::new(),
+            entry_digests: BTreeMap::new(),
         };
         assert_eq!(turn.text(), "ab");
         let calls = turn.calls();
@@ -1642,5 +1664,49 @@ mod tests {
         let task: AgentTask = serde_json::from_value(old).unwrap();
         assert_eq!(task.run_id_source, RunIdSource::WorkflowId);
         assert_eq!(AgentTask::new("go").run_id_source, RunIdSource::ExecutionId);
+    }
+
+    /// Issue #3061, the failing test first. A tool-call request from before
+    /// the entry digest decodes with none, and a request with none writes
+    /// no bytes for it. A set digest survives a round trip.
+    #[test]
+    fn an_old_tool_call_request_decodes_and_an_unset_entry_digest_is_omitted() {
+        let old = json!({
+            "run_id": "r", "step": 0,
+            "call": {"id": "c", "name": "t", "arguments": {}},
+        });
+        let mut request: ToolCallRequest = serde_json::from_value(old).unwrap();
+        assert_eq!(request.entry_digest, None);
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert!(encoded.get("entry_digest").is_none(), "{encoded}");
+        let digest = format!("sha256:{}", "a".repeat(64));
+        request.entry_digest = Some(digest.clone());
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["entry_digest"], json!(digest));
+        let back: ToolCallRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(back.entry_digest, Some(digest));
+    }
+
+    /// Issue #3061. A turn from before the entry digests decodes with none,
+    /// and a turn with none writes no bytes for them. The map keys a digest
+    /// by the index of its call.
+    #[test]
+    fn an_old_turn_decodes_and_unset_entry_digests_are_omitted() {
+        let old = json!({
+            "content": [], "stop": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 2},
+            "decisions": [],
+        });
+        let mut turn: ModelTurn = serde_json::from_value(old).unwrap();
+        assert!(turn.entry_digests.is_empty());
+        let encoded = serde_json::to_value(&turn).unwrap();
+        assert!(encoded.get("entry_digests").is_none(), "{encoded}");
+        let digest = format!("sha256:{}", "b".repeat(64));
+        turn.entry_digests.insert(1, digest.clone());
+        let encoded = serde_json::to_value(&turn).unwrap();
+        assert_eq!(encoded["entry_digests"], json!({"1": digest}));
+        let back: ModelTurn = serde_json::from_value(encoded).unwrap();
+        assert_eq!(back.entry_digests.get(&1), Some(&digest));
+        assert!(turn.into_oversized().entry_digests.is_empty());
     }
 }

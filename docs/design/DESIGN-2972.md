@@ -499,6 +499,7 @@ variant.
 | `ToolOutcome` | `undo: Option<Box<UndoToken>>`; `Reconciled::Landed.undo` has the same type | workflow | 3 |
 | `ToolOutcome` | `violations: Vec<Violation>`, set only by `agent_tool_effect` (#3037) | workflow | 3 |
 | `ModelTurn` | `captures: Vec<u32>` (#3036), `compensates: Vec<u32>` (#3037) | workflow | 3 |
+| `ModelTurn` | `entry_digests: BTreeMap<u32, String>`, keyed by the index of an imported call (#3061) | workflow | 4 |
 | `ReconcileRequest` | `call`, `unknown` (phase 2); `capture: Option<Classified>` (phase 3) | `agent_tool_reconcile` | 2, 3 |
 | `AgentTask` | `attended: bool`, `reversibility: Option<RevMode>`, `waivers: Box<[Waiver]>` | workflow | 1 |
 | `AgentProfile` | `reversibility: Option<RevMode>`, `waivers: Vec<Waiver>` | profile read | 1 |

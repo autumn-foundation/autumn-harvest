@@ -444,6 +444,7 @@ fn sim_turn(content: Vec<ContentPart>, stop: StopReason) -> ModelTurn {
         waived: Vec::new(),
         captures: Vec::new(),
         compensates: Vec::new(),
+        entry_digests: std::collections::BTreeMap::new(),
     }
 }
 

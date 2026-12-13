@@ -381,6 +381,17 @@ impl McpTool {
         self.demotion().map(|Drift::Definition(err)| err)
     }
 
+    /// The digest of the entry that applies, or `None` when the tool gates
+    /// as top (issue #3061).
+    ///
+    /// The model-turn activity records it with the class of the call. It
+    /// reads through [`entry`](Self::entry), so a stale or demoted pair has
+    /// none.
+    #[must_use]
+    pub fn entry_digest(&self) -> Option<&str> {
+        self.entry().map(Entry::entry_digest)
+    }
+
     /// Fill the harness params of `input`, then call the tool on the
     /// server.
     ///
@@ -402,6 +413,12 @@ impl McpTool {
     /// the next turn. An unchanged pair applies its entry again at the next
     /// turn. A failed listing leaves the pair stale, and the call still
     /// goes.
+    ///
+    /// A call on the effect route carries the entry digest that its turn
+    /// recorded (issue #3061). The adapter compares it with its live entry
+    /// after the recheck, and refuses the send when they differ. Then the
+    /// decision read another entry, or the pair drifted. So the bound and
+    /// the inverse of the call are not the ones that the decision saw.
     async fn send(&self, input: Value, ctx: &ToolContext) -> Result<Sent, AgentError> {
         let filled = fill(self.pinned_entry.as_deref(), input, ctx)?;
         let bounds = Bounds::of(ctx);
@@ -422,6 +439,16 @@ impl McpTool {
                 error = %err,
                 "the pins of an imported MCP tool could not be checked again",
             );
+        }
+        if let Some(recorded) = ctx.entry_digest.as_deref()
+            && self.entry_digest() != Some(recorded)
+        {
+            return Err(AgentError::refused(format!(
+                "the manifest entry of the MCP tool {} changed after the decision; \
+                 call the tool again",
+                self.tool
+            ))
+            .not_sent());
         }
         let answer = match self
             .client
@@ -541,6 +568,15 @@ pub fn pinned(tool: &dyn Tool) -> bool {
 pub fn imported(tool: &dyn Tool) -> Option<&McpTool> {
     let any: &dyn Any = tool;
     any.downcast_ref::<McpTool>()
+}
+
+/// The digest of the entry that applies to `tool`, when `tool` is an
+/// adapter whose entry applies (issue #3061). Any other tool has none.
+///
+/// The check reads the concrete type of `tool`, as [`pinned`] does.
+#[must_use]
+pub fn live_entry_digest(tool: &dyn Tool) -> Option<&str> {
+    imported(tool).and_then(McpTool::entry_digest)
 }
 
 /// `text` cut to at most [`MAX_DESCRIPTION`] bytes, on a char boundary.

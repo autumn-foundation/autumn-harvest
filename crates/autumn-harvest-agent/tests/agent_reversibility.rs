@@ -13045,3 +13045,253 @@ mod lift {
         assert_replays(worker, exec, events).await;
     }
 }
+
+/// The entry digest of an imported MCP call (issue #3061, phase 4 record
+/// sections 5.1 and 6).
+///
+/// The model-turn activity records the digest of the manifest entry with
+/// the class of the call. The workflow copies it into the request, so a
+/// replay never reads the live manifest. Only `agent_tool_effect` reads it.
+#[cfg(feature = "sqlite")]
+mod mcp_entry {
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use autumn_harvest::remote_task::RemoteFuture;
+    use autumn_harvest_agent::mcp_import::canonical::definition_digest;
+    use autumn_harvest_agent::mcp_import::{
+        Bounds, EntryConfig, ImportTransport, Manifest, ManifestConfig, McpImportClient, McpTool,
+        TransportFault,
+    };
+    use autumn_harvest_agent::reversibility::Reversibility;
+    use autumn_harvest_agent::{AgentHarness, AgentTask, RevMode, Rule, ToolEffect, ToolRules};
+    use serde_json::{Value, json};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::capture::{assert_replays, fresh_db, outputs, run, scheduled, scheduled_count};
+    use crate::common::{ScriptedModel, answer, calls};
+
+    /// The name of the model-turn activity in a history.
+    const TURN: &str = "agent_model_turn";
+
+    /// The name of the tool-call activity in a history.
+    const TOOL_CALL: &str = "agent_tool_call";
+
+    /// The name of the guarded-write activity in a history.
+    const EFFECT: &str = "agent_tool_effect";
+
+    /// The definition of `add_member` that the server lists.
+    fn definition() -> Value {
+        json!({
+            "name": "add_member",
+            "description": "Add a user to a team.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"team": {"type": "string"}, "user": {"type": "string"}},
+            },
+        })
+    }
+
+    /// An in-process MCP server that lists `add_member` and answers each
+    /// call. It records the arguments of each call.
+    #[derive(Debug, Default)]
+    struct Server {
+        calls: Mutex<Vec<Value>>,
+    }
+
+    impl Server {
+        fn calls(&self) -> usize {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+        }
+    }
+
+    impl ImportTransport for Server {
+        fn tools_list<'a>(
+            &'a self,
+            _server: &'a str,
+            _params: Value,
+        ) -> RemoteFuture<'a, Result<Value, TransportFault>> {
+            Box::pin(std::future::ready(Ok(json!({"tools": [definition()]}))))
+        }
+
+        fn tools_call<'a>(
+            &'a self,
+            _server: &'a str,
+            params: Value,
+        ) -> RemoteFuture<'a, Result<Value, TransportFault>> {
+            self.calls
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(params["arguments"].clone());
+            Box::pin(std::future::ready(Ok(json!({
+                "content": [{"type": "text", "text": "added"}],
+            }))))
+        }
+    }
+
+    /// The manifest of `add_member` on `teams` at `(Write, Irreversible)`,
+    /// pinned to [`definition`]. `trusting` sets `trusts_refusal`, which
+    /// changes the entry digest and not the class.
+    fn manifest(trusting: bool) -> Manifest {
+        let mut entry = EntryConfig::new(
+            "teams",
+            "add_member",
+            definition_digest(&definition()),
+            ToolEffect::Write,
+            Reversibility::Irreversible,
+        );
+        entry.trusts_refusal = trusting;
+        Manifest::load(&ManifestConfig::new(vec![entry])).expect("the entry loads")
+    }
+
+    /// The entry digest of `add_member` in `manifest`.
+    fn digest(manifest: &Manifest) -> String {
+        manifest
+            .entry("teams", "add_member")
+            .expect("the entry")
+            .entry_digest()
+            .to_owned()
+    }
+
+    /// The adapter of `add_member` on `server`, under `manifest`.
+    async fn adapter(server: &Arc<Server>, manifest: &Manifest) -> McpTool {
+        let transport: Arc<dyn ImportTransport> = Arc::clone(server) as Arc<dyn ImportTransport>;
+        let client = Arc::new(McpImportClient::shared("teams", transport));
+        let bounds = Bounds::new(
+            Some(tokio::time::Instant::now() + Duration::from_secs(30)),
+            CancellationToken::new(),
+        );
+        let listing = client.list_tools(&bounds).await.expect("a listing");
+        let tool = McpTool::new(client, &listing, "add_member", manifest).expect("listed");
+        assert!(tool.entry().is_some(), "the pins match");
+        tool
+    }
+
+    /// An `Enforce` harness whose model is `model` and whose one tool is
+    /// `tool`.
+    fn harness(model: Arc<ScriptedModel>, tool: McpTool) -> AgentHarness {
+        AgentHarness::new(model)
+            .tool(tool.shared())
+            .policy(Arc::new(
+                ToolRules::new().effect(ToolEffect::Write, Rule::Allow),
+            ))
+            .reversibility_ceiling(RevMode::Enforce)
+            .expect("the ceiling is allowed")
+    }
+
+    /// One call of `add_member`, then an answer.
+    fn model() -> Arc<ScriptedModel> {
+        ScriptedModel::new(vec![
+            calls(
+                &[("m1", "add_member", json!({"team": "ops", "user": "ann"}))],
+                1,
+            ),
+            answer("done", 1),
+        ])
+    }
+
+    fn task() -> AgentTask {
+        let mut task = AgentTask::new("add ann to ops");
+        task.reversibility = Some(RevMode::Enforce);
+        task
+    }
+
+    /// The input of each scheduled activity named `name`.
+    fn inputs(events: &[autumn_harvest::event::WorkflowEvent], name: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        for event in events {
+            if let autumn_harvest::event::WorkflowEvent::ActivityScheduled {
+                name: scheduled,
+                input,
+                ..
+            } = event
+                && scheduled == name
+            {
+                out.push(input.clone());
+            }
+        }
+        out
+    }
+
+    /// Issue #3061, the failing test first. The turn records the entry
+    /// digest of the imported call with its class. The workflow copies it
+    /// into the request, and the call goes to `agent_tool_effect`. The
+    /// operator then changes the entry, so a new decision records another
+    /// digest. The history still replays strictly on a worker with the new
+    /// manifest: the workflow reads the digest from the recorded turn, never
+    /// from the live manifest.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manifest_change_after_the_decision_replays_unchanged() {
+        let server = Arc::new(Server::default());
+        let first = manifest(false);
+        let changed = manifest(true);
+        let (old, new) = (digest(&first), digest(&changed));
+        assert_ne!(old, new, "the change moves the digest");
+
+        let (_dir, db) = fresh_db();
+        let tool = adapter(&server, &first).await;
+        let (exec, results, events) = run(&db, harness(model(), tool), &task()).await;
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(server.calls(), 1, "the call ran once");
+        let turns = outputs(&events, TURN);
+        assert_eq!(turns[0]["entry_digests"], json!({"0": old}), "{}", turns[0]);
+        assert!(turns[1].get("entry_digests").is_none(), "{}", turns[1]);
+        assert_eq!(
+            scheduled_count(&events, TOOL_CALL),
+            0,
+            "{:?}",
+            scheduled(&events)
+        );
+        let effects = inputs(&events, EFFECT);
+        assert_eq!(effects.len(), 1, "{:?}", scheduled(&events));
+        assert_eq!(effects[0]["entry_digest"], json!(old), "{}", effects[0]);
+
+        let replay = adapter(&server, &changed).await;
+        assert_replays(
+            harness(ScriptedModel::new(Vec::new()), replay),
+            exec,
+            events,
+        )
+        .await;
+        assert_eq!(server.calls(), 1, "a replay calls nothing");
+
+        let (_dir, db) = fresh_db();
+        let tool = adapter(&server, &changed).await;
+        let (_, _, events) = run(&db, harness(model(), tool), &task()).await;
+        let effects = inputs(&events, EFFECT);
+        assert_eq!(effects.len(), 1, "{:?}", scheduled(&events));
+        assert_eq!(effects[0]["entry_digest"], json!(new), "{}", effects[0]);
+    }
+
+    /// A run with no opt-in, and a `Shadow` run, record no entry digest. An
+    /// imported call there takes the plain route, as before phase 4.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_does_not_act_records_no_entry_digest() {
+        let server = Arc::new(Server::default());
+        let manifest = manifest(false);
+        for mode in [None, Some(RevMode::Shadow)] {
+            let (_dir, db) = fresh_db();
+            let tool = adapter(&server, &manifest).await;
+            let mut task = task();
+            task.reversibility = mode;
+            let (exec, _, events) = run(&db, harness(model(), tool), &task).await;
+            for turn in outputs(&events, TURN) {
+                assert!(turn.get("entry_digests").is_none(), "{mode:?}: {turn}");
+            }
+            assert_eq!(scheduled_count(&events, EFFECT), 0, "{mode:?}");
+            for input in inputs(&events, TOOL_CALL) {
+                assert!(input.get("entry_digest").is_none(), "{mode:?}: {input}");
+            }
+            let replay = adapter(&server, &manifest).await;
+            assert_replays(
+                harness(ScriptedModel::new(Vec::new()), replay),
+                exec,
+                events,
+            )
+            .await;
+        }
+    }
+}

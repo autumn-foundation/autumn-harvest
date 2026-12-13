@@ -662,5 +662,6 @@ fn forward_request(tool: &dyn Tool, input: &Value) -> ToolCallRequest {
         approval: None,
         precondition: None,
         undo_intent: None,
+        entry_digest: None,
     }
 }

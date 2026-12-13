@@ -271,6 +271,46 @@ Three other records read the manifest:
   `Enforce` acts on an `Unknown` kind, as for any tool. The pre-send ask
   holds in every mode, as the ask of a compiled-in tool does.
 
+**As built (#3061).**
+
+- The model-turn activity reads the digest of the entry that applies in the
+  same pass as the class of the call. `ModelTurn.entry_digests` keys each
+  digest by the index of its call. A tool with no entry, a stale pair and a
+  demoted pair have no live entry, so they record none.
+- The workflow copies the digest into `ToolCallRequest.entry_digest`. It
+  never reads the live manifest, so a manifest change after the decision
+  replays unchanged.
+- Only a run where phase 3 acts records or copies a digest, as for the
+  captures and the undo intents. A `Shadow` run records none, so its
+  imported calls take the plain route.
+- A request with a digest goes to `agent_tool_effect`. That route passes
+  the digest to the tool in `ToolContext::entry_digest`. It refuses a
+  digest of another shape, and a digest for a tool that is not an adapter.
+  The plain route refuses a digest.
+- The adapter compares the digest with its live entry after its recheck of
+  a stale pair. When they differ, it refuses the send before anything
+  reaches the server, so the call is `NoEffect`. A benign
+  `tools/list_changed` passes, because the recheck applies the entry again.
+- A reconcile can run the forward again, so `agent_tool_reconcile` passes
+  the digest of the forward to the tool too. A changed entry then refuses
+  the re-run, and the outcome stays `Unknown`. No other activity reads it.
+- Within one adapter, the live entry is the pinned entry or none. So a
+  differing digest comes from another manifest, on another worker or after
+  a restart.
+- The activity reads the class and the digest one after the other. A
+  notification between the two reads can leave a class with no digest. The
+  call then takes the plain route, and the bound re-check still applies.
+- A worker from before #3061 drops the unknown field and runs the call with
+  no digest check. Phase 4 adds no patch id, so the drain precondition of
+  [hub section 2.3](DESIGN-2972.md#23-drain-precondition-and-old-workers)
+  covers it.
+- The digests are part of the turn, so they count toward the result cap. A
+  turn that does not fit with them becomes the oversized turn.
+- `Inverse::Mcp` already holds an `entry_digest` (phase 3). The adapter
+  does not compensate yet. The inverse of #3063 takes the digest from
+  `ToolContext::entry_digest`, and the undo of #3062 compares it with the
+  live entry.
+
 ### 5.2 Export hints
 
 Both export routes publish `#[workflow(mcp)]` workflows, not agent tools
