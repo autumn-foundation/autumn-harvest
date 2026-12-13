@@ -48,6 +48,9 @@ impl From<serde_json::Value> for StampedHeartbeat {
 pub enum HeartbeatSink {
     /// A channel of bare payloads, for tests.
     Plain(tokio::sync::mpsc::Sender<serde_json::Value>),
+    /// A channel of stamped payloads, for an embedded backend. The receiver
+    /// reads the send time, so a late drain does not make a heartbeat look new.
+    Timed(tokio::sync::mpsc::Sender<StampedHeartbeat>),
     /// The worker's flusher. Each payload carries its send time.
     #[cfg(feature = "db")]
     Stamped(crate::heartbeat::HeartbeatSlot),
@@ -58,6 +61,7 @@ impl HeartbeatSink {
     async fn send(&self, details: serde_json::Value) -> bool {
         match self {
             Self::Plain(tx) => tx.send(details).await.is_ok(),
+            Self::Timed(tx) => tx.send(StampedHeartbeat::now(details)).await.is_ok(),
             #[cfg(feature = "db")]
             Self::Stamped(slot) => slot.send(StampedHeartbeat::now(details)),
         }
@@ -67,6 +71,12 @@ impl HeartbeatSink {
 impl From<tokio::sync::mpsc::Sender<serde_json::Value>> for HeartbeatSink {
     fn from(tx: tokio::sync::mpsc::Sender<serde_json::Value>) -> Self {
         Self::Plain(tx)
+    }
+}
+
+impl From<tokio::sync::mpsc::Sender<StampedHeartbeat>> for HeartbeatSink {
+    fn from(tx: tokio::sync::mpsc::Sender<StampedHeartbeat>) -> Self {
+        Self::Timed(tx)
     }
 }
 

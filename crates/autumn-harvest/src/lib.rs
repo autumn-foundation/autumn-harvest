@@ -575,6 +575,8 @@ mod signal_stash;
 #[doc(hidden)]
 pub mod tx_retry;
 
+/// The keys of the dynamic rate-limit buckets. Each backend builds them.
+pub mod rate_bucket_key;
 /// `cfg(shuttle)` async-primitive shim (tokio under normal builds).
 ///
 /// Only the modules that opt into Shuttle model checking use it. See

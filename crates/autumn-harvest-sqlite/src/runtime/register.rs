@@ -11,9 +11,12 @@ use autumn_harvest::{
 use jiff::Timestamp;
 use serde_json::Value;
 
+use autumn_harvest::circuit_breaker::CircuitBreakerRegistry;
+
 use super::SqliteRuntime;
 use super::features::unsupported_activity_feature;
 use super::spec::{ActivityRunner, ActivitySpec, WorkflowPolicy};
+use crate::dispatch::DispatchSpec;
 
 impl SqliteRuntime {
     /// Register a workflow handler (by name) from its macro-generated
@@ -139,21 +142,26 @@ impl SqliteRuntime {
     ///   `start_to_close_override`, and the RAW path uses the same claim-time
     ///   registry fallback. `default_queue` is recorded. Its routing is a gap,
     ///   because one writer drains every queue.
+    ///   The dispatch options are honored as on Postgres:
+    ///   `default_heartbeat_timeout`, `default_schedule_to_start`,
+    ///   `circuit_breaker`, `rate_limit_*`, `max_concurrent`, `requires`, and
+    ///   a raised `max_input_bytes` / `max_result_bytes`. `is_local` is
+    ///   honored too (issue #2029).
     /// - **REJECTED** at registration (setup-time panic, mirroring
-    ///   [`register_workflow`]): `default_heartbeat_timeout`,
-    ///   `default_schedule_to_start`, `circuit_breaker`, `rate_limit_*`,
-    ///   `max_concurrent`, `requires`, a raised `max_input_bytes` /
-    ///   `max_result_bytes`, and `schedule_to_close` on a local activity.
-    ///   `is_local` itself is honored (issue #2029).
-    /// - **ACCEPTED, inert**: `name` (registration key), `module` (diagnostics),
-    ///   and a lone `concurrency_key` (groups a cap that is not set).
+    ///   [`register_workflow`]): only what Postgres refuses, which is
+    ///   `schedule_to_close` on a local activity.
+    /// - **ACCEPTED, inert**: `name` (registration key) and `module`
+    ///   (diagnostics).
     ///
     /// # Panics
     ///
-    /// Panics (setup-time) if `info` declares an unsupported `ActivityInfo`-level
-    /// feature (see the list above). The panic names the feature and points at the
-    /// supported alternative. Registering it anyway would silently drop the
-    /// setting and diverge from the declared `#[activity(...)]` contract. Use
+    /// Panics (setup-time) if `info` declares an option that Postgres refuses,
+    /// which is `schedule_to_close` on a local activity. The panic names the
+    /// feature and points at the supported alternative. Registering it anyway would silently drop the
+    /// setting and diverge from the declared `#[activity(...)]` contract. It
+    /// also panics on an invalid dispatch option, as the Postgres builder
+    /// refuses it. Examples are a zero `max_concurrent`, a `requires` that does
+    /// not parse, or a rate limit that conflicts with another activity. Use
     /// [`register_activity_raw`](Self::register_activity_raw) for a hand-made body
     /// that carries no declared defaults.
     pub fn register_activity(&mut self, info: &ActivityInfo) {
@@ -246,19 +254,50 @@ impl SqliteRuntime {
     fn register_audited_activity(&mut self, info: &ActivityInfo, body: ActivityRunner) {
         if let Some((feature, hint)) = unsupported_activity_feature(info) {
             panic!(
-                "autumn-harvest-sqlite (v0.1): activity `{}` declares the unsupported \
-                 `{feature}` feature. This embedded single-writer backend has no \
-                 dispatch-admission or cross-worker machinery to honor it, so \
-                 registering it anyway would silently drop the setting and diverge \
-                 from the #[activity(...)] contract (Codex #1069 P2, runtime.rs:39). \
-                 {hint}",
+                "autumn-harvest-sqlite: activity `{}` declares `{feature}`, which \
+                 Postgres refuses too. {hint}",
                 info.name,
             );
         }
+        let dispatch = DispatchSpec::of(info)
+            .and_then(|dispatch| {
+                let others = self
+                    .activities
+                    .iter()
+                    .map(|(name, spec)| (name.as_str(), &spec.dispatch));
+                dispatch.check_shared(info.name, others).map(|()| dispatch)
+            })
+            .unwrap_or_else(|reason| {
+                panic!(
+                    "autumn-harvest-sqlite: activity `{}` has an invalid dispatch option: \
+                     {reason}",
+                    info.name
+                )
+            });
         if info.is_local {
             self.check_local_activity_in_dags(info.name);
             self.local_activities.insert(info.name.to_string());
         }
+        // A local activity runs inline, so no breaker tracks it, as on
+        // Postgres.
+        //
+        // The registry builds its breakers once, from all policies. So a new
+        // registry comes only when a policy changes, and a registration with
+        // the same policy keeps the state of each breaker.
+        let previous = match info.circuit_breaker.filter(|_| !info.is_local) {
+            Some(policy) => self.breaker_policies.insert(info.name.to_string(), policy),
+            None => self.breaker_policies.remove(info.name),
+        };
+        if previous != info.circuit_breaker.filter(|_| !info.is_local) {
+            self.breakers =
+                std::sync::Arc::new(CircuitBreakerRegistry::new(self.breaker_policies.clone()));
+        }
+        match info.max_input_bytes {
+            Some(bytes) => self
+                .activity_input_caps
+                .insert(info.name.to_string(), bytes),
+            None => self.activity_input_caps.remove(info.name),
+        };
         // Derive the fallback attempt cap from the declared retry policy. On the
         // TYPED `execute_activity` path the WHOLE policy also reaches the worker in
         // the command's `retry_policy_override`, which wins over this fallback. On
@@ -283,6 +322,7 @@ impl SqliteRuntime {
                 // Store the declared start-to-close so the RAW path can fall back to it
                 // at claim time too (class-audit sibling of `default_retry_policy`).
                 start_to_close: info.default_start_to_close,
+                dispatch,
             },
         );
     }
@@ -298,6 +338,44 @@ impl SqliteRuntime {
     /// macro-generated `ActivityInfo`.
     pub fn register_activity_raw(&mut self, name: impl Into<String>, spec: ActivitySpec) {
         self.activities.insert(name.into(), spec);
+    }
+
+    /// Set the capability labels of this worker. They replace the labels
+    /// set before.
+    ///
+    /// A task of an activity with `requires` runs only on a worker whose
+    /// labels meet it, as on Postgres. A task that this worker cannot serve
+    /// stays `PENDING` and spends no attempt. Its start deadline still
+    /// applies. The call clears the park of each such task, so the next
+    /// drive checks it against the new labels. A worker starts with no
+    /// labels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SqliteError::Sqlite`](crate::SqliteError::Sqlite) when the
+    /// write that clears the parks fails.
+    pub fn set_worker_labels<K, V>(
+        &mut self,
+        labels: impl IntoIterator<Item = (K, V)>,
+    ) -> crate::SqliteResult<()>
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.worker_labels = std::sync::Arc::new(
+            labels
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        );
+        crate::queue::unpark_all(&self.conn)?;
+        Ok(())
+    }
+
+    /// The capability labels of this worker.
+    #[must_use]
+    pub fn worker_labels(&self) -> &std::collections::HashMap<String, String> {
+        &self.worker_labels
     }
 
     /// Set the time limit for one update handler. The default is 5 seconds.

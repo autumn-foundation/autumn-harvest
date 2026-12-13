@@ -406,6 +406,20 @@ pub enum HarvestBuilderError {
         field: &'static str,
     },
 
+    /// An activity's rate limit bucket holds less than one token.
+    ///
+    /// A claim debits one whole token, so such a bucket never admits a task.
+    /// The burst defaults to `rate_limit_rps`. Declare a burst of at least
+    /// one with a sub-unit rate.
+    #[error(
+        "activity '{activity}' has a rate limit burst below one token; \
+         a claim takes one whole token, so set rate_limit_burst to 1 or more"
+    )]
+    RateLimitBurstBelowOne {
+        /// The activity name.
+        activity: String,
+    },
+
     /// A completion trigger references an unknown workflow name as a source or target.
     #[non_exhaustive]
     #[error(
