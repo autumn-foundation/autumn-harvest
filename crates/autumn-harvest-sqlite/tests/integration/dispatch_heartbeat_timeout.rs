@@ -305,3 +305,70 @@ async fn a_heartbeat_retry_past_the_total_deadline_records_heartbeat() {
     )
     .await;
 }
+
+#[activity]
+async fn stalled(_ctx: &ActivityContext, n: i64) -> Result<i64, String> {
+    Ok(n)
+}
+
+/// `stalled` with a heartbeat timeout of 50 ms.
+fn stalled_spec() -> ActivityInfo {
+    with_heartbeat(stalled_info(), 50)
+}
+
+#[workflow]
+async fn stalled_wf(ctx: &WorkflowContext, n: i64) -> Result<String, String> {
+    match ctx.execute_activity::<_, i64>(&stalled_spec(), n).await {
+        Ok(v) => Ok(format!("completed {v}")),
+        Err(HarvestError::Timeout { timeout_type, .. }) => Ok(format!("timed out {timeout_type}")),
+        Err(other) => Err(other.to_string()),
+    }
+}
+
+/// Run `stalled_wf` with a body that beats and blocks in one poll.
+///
+/// `beat_first` sends the heartbeat before the block. Else the body sends it
+/// after the block.
+async fn run_stalled(beat_first: bool) -> String {
+    let mut rt = SqliteRuntime::open_in_memory().unwrap();
+    rt.register_workflow(&stalled_wf_info());
+    rt.register_activity_with_context(&stalled_spec(), move |ctx, _input| {
+        Box::pin(async move {
+            if beat_first {
+                ctx.heartbeat(json!("before")).await.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            if !beat_first {
+                ctx.heartbeat(json!("after")).await.unwrap();
+            }
+            Ok(json!(1))
+        })
+    });
+    let exec = rt.start_workflow("stalled_wf", json!(1)).unwrap();
+    let state = rt.run_until_blocked(exec).await.unwrap();
+    assert_replays(
+        "stalled_wf",
+        stalled_wf_info().handler,
+        rt.load_history(exec).unwrap(),
+    )
+    .await;
+    match state {
+        autumn_harvest_sqlite::RunState::Completed(output) => {
+            output.as_str().unwrap_or_default().to_owned()
+        }
+        other => panic!("the run ends: {other:?}"),
+    }
+}
+
+/// A heartbeat that a blocking poll delivers late keeps its send time. So a
+/// silent span after the heartbeat still times out the attempt.
+#[tokio::test]
+async fn a_heartbeat_before_a_block_does_not_hide_the_silent_span() {
+    assert_eq!(run_stalled(true).await, "timed out Heartbeat");
+}
+
+/// A silent span before a heartbeat times out the attempt too.
+#[tokio::test]
+async fn a_heartbeat_after_a_block_does_not_hide_the_silent_span() {
+    assert_eq!(run_stalled(false).await, "timed out Heartbeat");
+}

@@ -8,7 +8,8 @@ semantics:
 - **`heartbeat_timeout`.** An attempt with no heartbeat in the window fails
   with `timeout: Heartbeat for <name>`. It retries per the policy and keeps
   its checkpoint. The last attempt records `ActivityTimedOut { Heartbeat }`.
-  An async body is dropped when its watchdog fires.
+  An async body is dropped when its watchdog fires. The check uses the send
+  time of each heartbeat, so a body that blocks cannot hide a silent span.
 - **`schedule_to_start`.** A task that does not start in time records
   `ActivityTimedOut { ScheduleToStart }`. A retry and a circuit defer move
   the start. A rate-limit wait does not.

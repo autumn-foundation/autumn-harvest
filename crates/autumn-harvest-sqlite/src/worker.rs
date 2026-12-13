@@ -40,7 +40,7 @@ use autumn_harvest::builder::{DEFAULT_MAX_ACTIVITY_RESULT_BYTES, DEFAULT_RETRY_A
 use autumn_harvest::circuit_breaker::{
     AttemptOutcome, CircuitBreakerRegistry, DispatchDecision, DispatchToken,
 };
-use autumn_harvest::context::{ActivityIdentity, SharedState};
+use autumn_harvest::context::{ActivityIdentity, SharedState, StampedHeartbeat};
 use autumn_harvest::llm_ledger::LlmCall;
 use autumn_harvest::policy::RetryPolicy;
 use autumn_harvest::{
@@ -583,6 +583,9 @@ pub struct RunOwner<'a> {
 /// small bound is enough.
 const HEARTBEAT_CHANNEL_CAPACITY: usize = 16;
 
+/// The heartbeats of one attempt, each with its send time.
+type Heartbeats = mpsc::Receiver<StampedHeartbeat>;
+
 /// Build the `ActivityContext` for one attempt of `task` (issue #2024).
 ///
 /// The values match the Postgres worker for one process. `attempt` is 1-based.
@@ -598,7 +601,7 @@ fn activity_context(
     task: &ClaimedTask,
     claim_now: i64,
     max_attempts: u32,
-) -> (ActivityContext, mpsc::Receiver<Value>) {
+) -> (ActivityContext, Heartbeats) {
     let (tx, rx) = mpsc::channel(HEARTBEAT_CHANNEL_CAPACITY);
     let identity = ActivityIdentity::new(
         exec_id,
@@ -647,9 +650,9 @@ fn with_llm_budget(
     conn: &Connection,
     exec_id: ExecutionId,
     owner: &RunOwner<'_>,
-    (ctx, rx): (ActivityContext, mpsc::Receiver<Value>),
+    (ctx, rx): (ActivityContext, Heartbeats),
     claim_now: i64,
-) -> crate::error::SqliteResult<(ActivityContext, mpsc::Receiver<Value>)> {
+) -> crate::error::SqliteResult<(ActivityContext, Heartbeats)> {
     let budget = crate::runtime::llm_budget(conn, exec_id, owner.quota.as_ref(), claim_now)?;
     Ok(match budget {
         Some(snapshot) => (ctx.with_llm_budget(snapshot), rx),
@@ -705,6 +708,10 @@ struct HandlerRun {
 /// silent. A body that returns after a silent span is silent too. Postgres
 /// times out such an attempt while it runs, and refuses its late result.
 ///
+/// Each heartbeat carries its send time. A body that blocks in a poll delivers
+/// its heartbeats late. The watchdog and the silent check use the send times,
+/// so the late drain does not hide a silent span.
+///
 /// It also returns the LLM calls that the body recorded on its context
 /// (issue #2275). The finalize writes them only for a completion.
 // The `&mut` is load-bearing: `&mut Connection` is `Send`, `&Connection` is not.
@@ -712,7 +719,7 @@ struct HandlerRun {
 async fn run_handler(
     conn: &mut Connection,
     handler: &ContextFn,
-    (ctx, mut heartbeats): (ActivityContext, mpsc::Receiver<Value>),
+    (ctx, mut heartbeats): (ActivityContext, Heartbeats),
     task: &ClaimedTask,
 ) -> HandlerRun {
     let panicked = |payload| {
@@ -736,17 +743,22 @@ async fn run_handler(
     let timeout = task.dispatch.heartbeat_timeout();
     let mut watchdog = timeout.and_then(Watchdog::arm);
     let mut last_beat = std::time::Instant::now();
-    let beat = &mut last_beat;
+    let mut gap = false;
+    let (beat, gapped) = (&mut last_beat, &mut gap);
     // `move` takes the `&mut Connection` itself. A shared capture needs
     // `Connection: Sync`, so the drive future would not be `Send`.
     let result = std::future::poll_fn(move |cx| {
         let polled =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body.as_mut().poll(cx)));
         let wake = timeout.is_some().then_some(&mut *cx);
-        if persist_heartbeats(conn, &task.task_id, &mut heartbeats, wake) {
-            *beat = std::time::Instant::now();
-            if let (Some(dog), Some(timeout)) = (watchdog.as_mut(), timeout) {
-                dog.reset(timeout);
+        let sent = persist_heartbeats(conn, &task.task_id, &mut heartbeats, wake);
+        if let Some(timeout) = timeout
+            && !sent.is_empty()
+        {
+            *gapped |= silent_between(*beat, &sent, timeout);
+            *beat = sent.iter().copied().fold(*beat, std::time::Instant::max);
+            if let Some(dog) = watchdog.as_mut() {
+                dog.reset_from(*beat, timeout);
             }
         }
         match polled {
@@ -762,7 +774,8 @@ async fn run_handler(
         }
     })
     .await;
-    let silent = result.is_none() || timeout.is_some_and(|timeout| last_beat.elapsed() > timeout);
+    let silent =
+        result.is_none() || gap || timeout.is_some_and(|timeout| last_beat.elapsed() > timeout);
     HandlerRun {
         result: result.unwrap_or_else(|| Err(heartbeat_timeout_error(&task.name))),
         llm_calls: ctx.llm_calls(),
@@ -785,9 +798,9 @@ impl Watchdog {
             .map(|sleep| Self(Box::pin(sleep)))
     }
 
-    /// Start the timeout again from now.
-    fn reset(&mut self, timeout: std::time::Duration) {
-        if let Some(at) = tokio::time::Instant::now().checked_add(timeout) {
+    /// Start the timeout again from `from`, the send time of a heartbeat.
+    fn reset_from(&mut self, from: std::time::Instant, timeout: std::time::Duration) {
+        if let Some(at) = tokio::time::Instant::from_std(from).checked_add(timeout) {
             self.0.as_mut().reset(at);
         }
     }
@@ -1005,17 +1018,23 @@ fn run_ledger_body(
 /// With `wake`, a last `poll_recv` registers the waker of the drive. So a
 /// heartbeat wakes the drive, and the watchdog moves at once.
 ///
-/// Returns `true` when the channel held a heartbeat.
+/// Returns the send time of each heartbeat, in arrival order. A body that
+/// blocks after a heartbeat delivers it late, so the drain must not read the
+/// time of the drain as the time of the heartbeat.
 fn persist_heartbeats(
     conn: &Connection,
     task_id: &str,
-    heartbeats: &mut mpsc::Receiver<Value>,
+    heartbeats: &mut Heartbeats,
     wake: Option<&mut std::task::Context<'_>>,
-) -> bool {
+) -> Vec<std::time::Instant> {
     let mut latest = None;
-    let mut beat = false;
-    let mut take = |details: Value| {
-        beat = true;
+    let mut sent = Vec::new();
+    let mut take = |StampedHeartbeat {
+                        details,
+                        sent_order,
+                        ..
+                    }: StampedHeartbeat| {
+        sent.push(sent_order);
         if autumn_harvest::payload_depth::nests_past_cap(&details) {
             tracing::warn!(
                 task_id,
@@ -1039,7 +1058,27 @@ fn persist_heartbeats(
     {
         tracing::warn!(task_id, error = %err, "failed to persist an activity heartbeat");
     }
-    beat
+    sent
+}
+
+/// True when a span with no heartbeat passes `timeout`.
+///
+/// The spans run from `last`, the previous heartbeat or the start, through
+/// each send time of `sent`. The channel of one sender keeps the send order.
+/// The auto heartbeat is a second sender, so the spans use the sorted times.
+fn silent_between(
+    last: std::time::Instant,
+    sent: &[std::time::Instant],
+    timeout: std::time::Duration,
+) -> bool {
+    let mut times = sent.to_vec();
+    times.sort_unstable();
+    let mut previous = last;
+    times.into_iter().any(|at| {
+        let span = at.saturating_duration_since(previous);
+        previous = previous.max(at);
+        span > timeout
+    })
 }
 
 /// Freeze or read the four resolved activity defaults on a claimed task row
@@ -2307,7 +2346,7 @@ mod tests {
         commands_open_activity_race, drain_ready, finalize_within_tx, fire_timer,
         fire_timer_within_tx, handler_panic_activity_envelope, history_has_unsettled_activity_race,
         local_attempt_events, payload_too_large_activity_envelope, schedule_to_close_exceeded,
-        signal_timeout_name, start_to_close_exceeded,
+        signal_timeout_name, silent_between, start_to_close_exceeded,
     };
     use crate::queue::{self, ClaimedTask};
     use crate::runtime::ActivitySpec;
@@ -4213,5 +4252,19 @@ mod tests {
         assert!(claimed.is_some());
         assert_eq!(state_and_frozen(&conn, exec), ("RUNNING".to_string(), 1));
         assert_eq!(sync_level(&conn), 2);
+    }
+
+    /// A span between two send times longer than the timeout is silent,
+    /// whatever the arrival order of the heartbeats.
+    #[test]
+    fn a_span_between_heartbeats_past_the_timeout_is_silent() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let timeout = Duration::from_millis(50);
+        assert!(!silent_between(start, &[at(40), at(80)], timeout));
+        assert!(!silent_between(start, &[at(80), at(40)], timeout), "sorted");
+        assert!(silent_between(start, &[at(60)], timeout), "before the beat");
+        assert!(silent_between(start, &[at(10), at(70)], timeout), "between");
+        assert!(!silent_between(at(100), &[at(90)], timeout), "an old beat");
     }
 }
